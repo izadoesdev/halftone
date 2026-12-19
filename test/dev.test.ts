@@ -36,6 +36,11 @@ test("dev shares a build across redirects and concurrent pages, and keeps the pr
   const stylesheet = await get(first);
   expect(stylesheet.headers.get("cache-control")).toContain("immutable");
   const red = await stylesheet.text();
+  const etag = stylesheet.headers.get("etag")!;
+  expect(etag).toBeTruthy();
+  const style = (headers: HeadersInit) => fetch(new URL(first, server.url), { headers });
+  expect((await style({ "If-None-Match": etag })).status).toBe(304);
+  expect(await (await style({ Range: "bytes=0-2", "If-Range": etag })).text()).toBe(red.slice(0, 3));
   await write(".halftone-cache/ignored.txt", "cache");
   await write("dist/index.html", "build output");
   expect(await html()).toBe(home);

@@ -1,15 +1,18 @@
-const cache = ".halftone-cache/http/";
+import { contentCache, hash as key } from "./cache";
+
 const text = /^(text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:xml|json|javascript|wasm)\b)/;
 const compressible = (size: number, mime: string) => size >= 128 && text.test(mime);
-const key = (bytes: Uint8Array) => Bun.hash(bytes).toString(36);
+export const httpCache = (root: string) => contentCache(root, "http", "*.{br,gz}");
+type Cache = ReturnType<typeof httpCache>;
 
-async function brotli(bytes: Uint8Array<ArrayBuffer>) {
+async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string) {
+  if (ext === "gz") return Bun.gzipSync(bytes, { level: 9 });
   const stream = new CompressionStream("brotli" as CompressionFormat);
   return new Response(new Blob([bytes]).stream().pipeThrough(stream)).bytes();
 }
 
 export async function prepare(root: string, files: Map<string, Blob>) {
-  const unused = new Set(new Bun.Glob(cache + "*.{br,gz}").scanSync({ cwd: root }));
+  const cache = httpCache(root);
   const seen = new Set<string>();
   for (const [name, file] of files) {
     if (!compressible(file.size, Bun.file(name).type)) continue;
@@ -18,17 +21,13 @@ export async function prepare(root: string, files: Map<string, Blob>) {
     if (seen.has(hash)) continue;
     seen.add(hash);
     for (const ext of ["br", "gz"]) {
-      const path = cache + hash + "." + ext;
-      if (unused.delete(path)) continue;
-      const encoded = ext === "br" ? await brotli(bytes) : Bun.gzipSync(bytes, { level: 9 });
+      if (await cache.read(hash, ext)) continue;
+      const encoded = await compress(bytes, ext);
       if (encoded.length >= bytes.length) continue;
-      const target = root + "/" + path;
-      const temp = target + "." + Bun.randomUUIDv7();
-      await Bun.write(temp, encoded);
-      await Bun.$`mv ${temp} ${target}`;
+      await cache.write(hash, ext, encoded);
     }
   }
-  for (const path of unused) await Bun.file(root + "/" + path).delete();
+  await cache.prune();
 }
 
 function choose<T>(header: string | null, plain: T, br?: T, gzip?: T) {
@@ -47,10 +46,10 @@ function choose<T>(header: string | null, plain: T, br?: T, gzip?: T) {
   const wildcard = weights.get("*");
   const brotli = br ? (weights.get("br") ?? wildcard ?? 0) : 0;
   const gz = gzip ? (weights.get("gzip") ?? wildcard ?? 0) : 0;
-  const identity = weights.get("identity");
+  const identity = weights.get("identity") ?? wildcard;
   if (brotli > 0 && brotli >= gz && brotli >= (identity ?? 0)) return br;
   if (gz > 0 && gz >= (identity ?? 0)) return gzip;
-  return (identity ?? wildcard) === 0 ? undefined : plain;
+  return identity === 0 ? undefined : plain;
 }
 
 function unacceptable() {
@@ -78,46 +77,115 @@ export function privatePage(req: Request, html: string) {
   });
 }
 
+function matches(list: string, tag: string, weak: boolean) {
+  if (list === "*" || list === tag) return true;
+  return list.split(",").some((value) => {
+    const candidate = value.trim();
+    return candidate === tag || (weak && candidate === "W/" + tag);
+  });
+}
+
+function httpDate(value: string | null) {
+  // Date.parse also accepts bare years and ISO dates, neither of which is an HTTP date.
+  return value && /^[A-Za-z]{3}.* \d\d:\d\d:\d\d (?:GMT|\d{4})$/.test(value) ? Date.parse(value) : NaN;
+}
+
+// RFC 9110 §13.2.2. Check preconditions before ranges, and prefer tags to second-resolution dates.
+function precondition(headers: Headers, tag: string, modified: number) {
+  const match = headers.get("if-match");
+  if (match !== null ? !matches(match, tag, false) : modified > httpDate(headers.get("if-unmodified-since")))
+    return 412;
+  const none = headers.get("if-none-match");
+  if (none !== null ? matches(none, tag, true) : modified <= httpDate(headers.get("if-modified-since")))
+    return 304;
+}
+
+function partial(request: Headers, body: Blob, headers: Headers) {
+  const range = request.get("range");
+  if (!range) return;
+  // File dates can hide two writes in one second. Only strong tags can safely resume a download.
+  const validator = request.get("if-range");
+  if (validator !== null && validator !== headers.get("etag")) return;
+  // Ignore malformed and multipart requests.
+  const parts = /^bytes=(\d*)-(\d*)$/i.exec(range);
+  if (!parts || (!parts[1] && !parts[2])) return;
+  const size = body.size;
+  const start = parts[1] ? Number(parts[1]) : Math.max(0, size - Number(parts[2]));
+  const end = parts[1] && parts[2] ? Number(parts[2]) : size - 1;
+  if (parts[1] && parts[2] && end < start) return;
+  if (start >= size) {
+    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
+  }
+  const stop = Math.min(end + 1, size);
+  const response = new Response(body.slice(start, stop), { status: 206, headers });
+  response.headers.set("Content-Range", `bytes ${start}-${stop - 1}/${size}`);
+  return response;
+}
+
+// Keep temporary input buffers out of the long-lived request handler's closure.
+async function snapshot(
+  cache: Cache | undefined,
+  file: Blob,
+  headers: Record<string, string>,
+  status: number,
+) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const hash = key(bytes);
+  const mtime = "lastModified" in file ? Number(file.lastModified) : NaN;
+  const modified = mtime <= Date.now() ? Math.floor(mtime / 1000) * 1000 : NaN;
+  const { "Content-Type": type = file.type, ...metadata } = headers;
+  const canCompress = cache && compressible(bytes.length, type);
+  const common = {
+    ...metadata,
+    ...(Number.isFinite(modified) && { "Last-Modified": new Date(modified).toUTCString() }),
+    ...(canCompress && { Vary: "Accept-Encoding" }),
+  };
+  function representation(payload: BodyInit, digest: string, encoding?: string) {
+    const tag = `"${digest}"`;
+    const validators = { ...common, ETag: tag };
+    const valid = new Response(null, { status: 304, headers: validators });
+    const full = new Response(payload, {
+      status,
+      headers: {
+        ...validators,
+        "Content-Type": type,
+        ...(encoding ? { "Content-Encoding": encoding } : status === 200 && { "Accept-Ranges": "bytes" }),
+      },
+    });
+    return { tag, full, valid };
+  }
+  const body = new Blob([bytes]);
+  const plain = representation(body, hash);
+  async function variant(ext: string, encoding: string) {
+    if (!cache || !canCompress) return;
+    const stored = await cache.read(hash, ext);
+    // A copied dist still compresses even when its build cache was left behind.
+    const data = stored?.bytes ?? (await compress(bytes, ext));
+    if (data.length >= bytes.length) return;
+    return representation(data, stored?.digest ?? key(data), encoding);
+  }
+  const [br, gzip] = await Promise.all([variant("br", "br"), variant("gz", "gzip")]);
+  return { body, plain, br, gzip, modified };
+}
+
 export async function asset(
-  root: string | undefined,
+  cache: Cache | undefined,
   file: Blob,
   headers: Record<string, string>,
   status = 200,
 ) {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const hash = key(bytes);
-  const etag = `W/"${hash}"`;
-  const canCompress = root && compressible(bytes.length, file.type);
-  const common = { ...headers, ETag: etag, ...(canCompress && { Vary: "Accept-Encoding" }) };
-  const plain = new Response(bytes, { status, headers: common });
-  async function variant(ext: string, encoding: string) {
-    if (!root || !canCompress) return;
-    const sidecar = Bun.file(root + "/" + cache + hash + "." + ext);
-    const encoded = await sidecar.bytes().catch((error: Bun.SystemError) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    // A copied dist still compresses even when its build cache was left behind.
-    const data = encoded ?? (ext === "br" ? await brotli(bytes) : Bun.gzipSync(bytes));
-    if (data.length >= bytes.length) return;
-    return new Response(data, {
-      status,
-      headers: { ...common, "Content-Encoding": encoding },
-    });
-  }
-  const [br, gzip] = await Promise.all([variant("br", "br"), variant("gz", "gzip")]);
+  const { body, plain, br, gzip, modified } = await snapshot(cache, file, headers, status);
   return (req: Request) => {
     const response = choose(req.headers.get("accept-encoding"), plain, br, gzip);
     if (!response) return unacceptable();
-    const match = req.headers.get("if-none-match");
-    if (
-      status === 200 &&
-      match &&
-      (match === etag ||
-        match === "*" ||
-        match.split(",").some((tag) => tag.trim().replace(/^W\//, "") === etag.slice(2)))
-    ) {
-      return new Response(null, { status: 304, headers: common });
+    if (status !== 200) return response.full.clone();
+    const result = precondition(req.headers, response.tag, modified);
+    if (result === 304) return response.valid.clone();
+    if (result === 412) return new Response(null, { status: 412 });
+    if (response === plain && req.method === "GET") {
+      const part = partial(req.headers, body, response.full.headers);
+      if (part) return part;
     }
-    return response.clone();
+    return response.full.clone();
   };
 }

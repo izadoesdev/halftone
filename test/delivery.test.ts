@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { asset, prepare } from "../src/delivery";
+import { asset, httpCache, prepare } from "../src/delivery";
 
 let root: string;
 const data = JSON.stringify({ countries: Array(240).fill("Palestine") });
@@ -19,13 +19,17 @@ test("negotiates the prepared snapshot, including weighted and excluded encoding
   const file = Bun.file(root + "/dist/world.geojson");
   await Bun.write(file, data);
   await prepare(root, new Map([["/world.geojson", file]]));
-  const get = await asset(root, file, { "Content-Type": file.type });
-  const missing = await asset(root, file, { "Content-Type": file.type }, 404);
+  const get = await asset(httpCache(root), file, { "Content-Type": file.type, "Cache-Control": "no-cache" });
+  const missing = await asset(httpCache(root), file, { "Content-Type": file.type }, 404);
   await Bun.$`rm -rf ${root}`;
   for (const [accept, expected] of [
     ["GZip, BR", "br"],
     ["br;q=0.3, gzip;q=0.8", "gzip"],
+    ["gzip;q=0.8, br;q=0.9", "br"],
     ["br;q=0, *;q=1", "gzip"],
+    ["br;q=0.3, *;q=0.6", "gzip"],
+    ["br;q=0.3, gzip;q=0, *;q=0.6", null],
+    ["br;q=0.3, gzip;q=0, *;q=0.6, identity;q=0", "br"],
     ["*;q=0, br; q=0.9", "br"],
     ["identity;q=1, *;q=0.3", null],
     ["br;q=0, gzip;q=0", null],
@@ -37,11 +41,44 @@ test("negotiates the prepared snapshot, including weighted and excluded encoding
     expect(await new Response(body).text()).toBe(data);
   }
   expect(get(request("identity;q=0, br;q=0")).status).toBe(406);
-  const etag = get(request("br")).headers.get("etag")!;
-  const valid = get(request("gzip", `"old", ${etag.slice(2)}`));
+  expect(get(request("*;q=0")).status).toBe(406);
+  const tags = ["br", "gzip", "identity"].map((format) => get(request(format)).headers.get("etag")!);
+  expect(new Set(tags).size).toBe(3);
+  for (const tag of tags) expect(tag).toMatch(/^"[^"]+"$/);
+  expect(get(request("gzip", tags[0])).status).toBe(200);
+  const valid = get(request("br", `"old", W/${tags[0]}`));
   expect(valid.status).toBe(304);
+  expect(valid.body).toBeNull();
+  expect(valid.headers.get("etag")).toBe(tags[0]);
+  expect(valid.headers.get("cache-control")).toBe("no-cache");
   expect(valid.headers.get("vary")).toBe("Accept-Encoding");
   expect(missing(request("br", "*")).status).toBe(404);
+});
+
+test("recovers from damaged compression files at startup and repairs them on the next build", async () => {
+  const file = Bun.file(root + "/dist/page.html");
+  await Bun.write(file, data);
+  const files = new Map([["/page.html", file]]);
+  await prepare(root, files);
+  const stored = [...new Bun.Glob(".halftone-cache/http/*").scanSync({ cwd: root })];
+  expect(stored).toHaveLength(2);
+  for (const path of stored) await Bun.write(root + "/" + path, "corrupt");
+  const get = await asset(httpCache(root), file, {});
+  for (const [ext, format] of [
+    ["br", "brotli"],
+    ["gzip", "gzip"],
+  ]) {
+    const body = get(request(ext)).body?.pipeThrough(new DecompressionStream(format as CompressionFormat));
+    expect(await new Response(body).text()).toBe(data);
+  }
+  await prepare(root, files);
+  for (const path of stored) {
+    const format = path.endsWith(".br") ? ("brotli" as CompressionFormat) : "gzip";
+    const body = Bun.file(root + "/" + path)
+      .stream()
+      .pipeThrough(new DecompressionStream(format));
+    expect(await new Response(body).text()).toBe(data);
+  }
 });
 
 test("skips tiny and binary assets and ignores stale sidecars after deployment", async () => {
@@ -54,13 +91,14 @@ test("skips tiny and binary assets and ignores stale sidecars after deployment",
     await Bun.write(path, body);
     const file = Bun.file(path);
     await prepare(root, new Map([["/" + name, file]]));
-    const get = await asset(root, file, { "Content-Type": file.type });
+    const get = await asset(httpCache(root), file, { "Content-Type": file.type });
     const res = get(request("br, gzip"));
     expect(res.headers.get("content-encoding")).toBe(name === "page.html" ? "br" : null);
     const etag = res.headers.get("etag")!;
-    expect(get(request("identity", etag)).status).toBe(304);
+    expect(get(request("br, gzip", etag)).status).toBe(304);
     await Bun.write(path, body + " changed");
-    const cold = await asset(root, Bun.file(path), { "Content-Type": file.type });
+    const cold = await asset(httpCache(root), Bun.file(path), { "Content-Type": file.type });
+    expect(cold(request("br, gzip", etag)).status).toBe(200);
     const refreshed = cold(request("gzip", etag));
     const decoded = refreshed.headers.has("content-encoding")
       ? refreshed.body?.pipeThrough(new DecompressionStream("gzip"))
@@ -68,4 +106,75 @@ test("skips tiny and binary assets and ignores stale sidecars after deployment",
     expect(await new Response(decoded).text()).toBe(body + " changed");
     expect(cold(request("gzip, identity;q=0")).status).toBe(name === "page.html" ? 200 : 406);
   }
+});
+
+test("applies tag and date preconditions in order, even for writes in the same second", async () => {
+  const stamp = Date.UTC(2025, 0, 2);
+  const current = new Date(stamp).toUTCString();
+  const earlier = new Date(stamp - 1000).toUTCString();
+  const snapshot = async (file: Blob) => {
+    const handler = await asset(undefined, file, {});
+    return (headers: HeadersInit = {}) => handler(new Request("http://localhost/", { headers }));
+  };
+  const old = await snapshot(new File(["first"], "page", { lastModified: stamp }));
+  const get = await snapshot(new File(["changed"], "page", { lastModified: stamp + 900 }));
+  const tag = get().headers.get("etag")!;
+  const previous = old().headers.get("etag")!;
+  expect(get().headers.get("last-modified")).toBe(current);
+  expect(get({ "If-Modified-Since": current }).status).toBe(304);
+  expect(get({ "If-Modified-Since": earlier }).status).toBe(200);
+  expect(get({ "If-Modified-Since": "2099" }).status).toBe(200);
+  expect(await get({ "If-None-Match": previous, "If-Modified-Since": current }).text()).toBe("changed");
+  expect(get({ "If-Unmodified-Since": earlier }).status).toBe(412);
+  expect(get({ "If-Match": tag, "If-Unmodified-Since": earlier }).status).toBe(200);
+  expect(get({ "If-Match": "W/" + tag, "If-None-Match": "*" }).status).toBe(412);
+  const generated = await snapshot(new Blob(["generated"]));
+  expect(generated().headers.has("last-modified")).toBe(false);
+  expect(generated({ "If-Modified-Since": current }).status).toBe(200);
+});
+
+test("serves resumable downloads from a stable snapshot, with bodyless HEAD and conditional responses", async () => {
+  const file = Bun.file(root + "/video.mp4");
+  await Bun.write(file, "0123456789");
+  const handler = await asset(httpCache(root), file, { "Content-Type": file.type });
+  using server = Bun.serve({ hostname: "127.0.0.1", port: 0, routes: { "/": { GET: handler } } });
+  const get = (headers: HeadersInit = {}, method = "GET") => fetch(server.url, { headers, method });
+  const first = await get();
+  const tag = first.headers.get("etag")!;
+  const date = first.headers.get("last-modified")!;
+  expect(first.headers.get("accept-ranges")).toBe("bytes");
+  expect(date).toBe(new Date(file.lastModified).toUTCString());
+  expect(await first.text()).toBe("0123456789");
+  await file.delete();
+  for (const [range, contentRange, text] of [
+    ["bytes=2-4", "2-4", "234"],
+    ["bytes=8-", "8-9", "89"],
+    ["bytes=-3", "7-9", "789"],
+    ["bytes=6-999999999999999999999", "6-9", "6789"],
+  ]) {
+    const part = await get({ Range: range, "If-Range": tag });
+    expect(part.status).toBe(206);
+    expect(part.headers.get("content-range")).toBe(`bytes ${contentRange}/10`);
+    expect(part.headers.get("content-length")).toBe(String(text.length));
+    expect(part.headers.get("etag")).toBe(tag);
+    expect(await part.text()).toBe(text);
+  }
+  for (const range of ["bytes=10-", "bytes=-0"]) {
+    const unsatisfied = await get({ Range: range });
+    expect(unsatisfied.status).toBe(416);
+    expect(unsatisfied.headers.get("content-range")).toBe("bytes */10");
+    expect(await unsatisfied.text()).toBe("");
+  }
+  const Range = "bytes=1-2";
+  for (const validator of ['"stale"', "W/" + tag, date]) {
+    const full = await get({ Range, "If-Range": validator });
+    expect(full.status).toBe(200);
+    expect(await full.text()).toBe("0123456789");
+  }
+  expect((await get({ Range, "If-None-Match": tag })).status).toBe(304);
+  expect((await get({ Range, "If-Modified-Since": date })).status).toBe(304);
+  const head = await get({ Range }, "HEAD");
+  expect(head.status).toBe(200);
+  expect(head.headers.get("content-length")).toBe("10");
+  expect(await head.text()).toBe("");
 });

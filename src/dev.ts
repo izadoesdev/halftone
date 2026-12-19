@@ -11,7 +11,8 @@ function revision(root: string) {
       if (name === "node_modules" || name === ".git" || name === ".DS_Store") continue;
       const path = dir + "/" + name;
       if (entry.isDirectory()) {
-        if (dir === root && (name === "dist" || name.startsWith(".halftone-"))) continue;
+        if (dir === root && (name === "dist" || name === ".vercel" || name.startsWith(".halftone-")))
+          continue;
         inputs.push(path);
         scan(path);
       } else {

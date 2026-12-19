@@ -2,10 +2,10 @@
 import { resolve } from "node:path";
 import { version } from "../package.json";
 import { assetPrefix, manifestPath, serverPages } from "./build";
-import { asset, prepare } from "./delivery";
+import { asset, httpCache, prepare } from "./delivery";
 import { devSite } from "./dev";
 
-const missing = new Response("Page not found", { status: 404 });
+const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 
 async function build(root: string) {
@@ -71,6 +71,10 @@ function fileHeaders(key: string, revalidate = "no-cache") {
 export function dev(root: string, port: number) {
   const site = devSite(root);
   const responses = new WeakMap<Blob, ReturnType<typeof asset>>();
+  async function serve(req: Request, key: string, file: Blob) {
+    const respond = await responses.getOrInsertComputed(file, () => asset(undefined, file, fileHeaders(key)));
+    return respond(req);
+  }
   const server = Bun.serve({
     port,
     hostname: "127.0.0.1",
@@ -85,7 +89,7 @@ export function dev(root: string, port: number) {
       const path = new URL(req.url).pathname;
       if (path === manifestPath) return missing.clone();
       const cached = site.asset(path);
-      if (cached) return new Response(cached, { headers: fileHeaders(path) });
+      if (cached) return serve(req, path, cached);
       const snapshot = await site.load();
       if (snapshot.files.has(path + "/index.html")) return redirect(req);
       const key = path.endsWith("/") ? path + "index.html" : path;
@@ -94,12 +98,7 @@ export function dev(root: string, port: number) {
         if (live) return live;
       }
       const file = !path.endsWith("/index.html") && key !== "/404.html" && snapshot.files.get(key);
-      if (file) {
-        const respond = await responses.getOrInsertComputed(file, () =>
-          asset(undefined, file, fileHeaders(key)),
-        );
-        return respond(req);
-      }
+      if (file) return serve(req, key, file);
       const fallback = snapshot.files.get("/404.html");
       return fallback
         ? new Response(fallback, { status: 404, headers: fileHeaders("/404.html", "no-store") })
@@ -118,18 +117,19 @@ export async function start(root: string, port: number) {
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const routes = apiRoutes(root);
   const live = await serverPages(root);
+  const cache = httpCache(root);
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const file = Bun.file(dir + "/" + name);
     if (name === "404.html") continue;
     const page = name === "index.html" || name.endsWith("/index.html");
     const path = "/" + (page ? name.slice(0, -"index.html".length) : name);
-    const GET = live.get("/" + name) ?? (await asset(root, file, fileHeaders("/" + name)));
+    const GET = live.get("/" + name) ?? (await asset(cache, file, fileHeaders("/" + name)));
     routes[path] = { GET };
     if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
   }
   const page = Bun.file(dir + "/404.html");
   const fallback = (await page.exists())
-    ? await asset(root, page, fileHeaders("/404.html"), 404)
+    ? await asset(cache, page, fileHeaders("/404.html", "no-store"), 404)
     : () => missing.clone();
   return Bun.serve({
     hostname: Bun.env.HOST ?? "127.0.0.1",

@@ -1,4 +1,4 @@
-import { createContext, isValidElement, type ComponentChildren, type ComponentType } from "preact";
+import { createContext, isValidElement, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
 
 export interface Page {
@@ -19,10 +19,34 @@ export interface Site {
   /** Absolute public origin for canonical links and sitemap.xml. */
   origin?: string;
   style?: string;
-  /** Fail the build when a page exceeds this many minified JS bytes before compression. */
+  /** Fail the build when a page exceeds this many initial bundled and inline JS bytes before compression. */
   maxClientBytes?: number;
   head?: ComponentChildren;
   layout?: ComponentType<{ path: string; children: ComponentChildren }>;
+}
+
+type ImageProps = JSX.IntrinsicElements["img"] & {
+  srcset?: never;
+  srcSet?: never;
+  src: `./${string}`;
+  alt: string;
+  widths?: readonly number[];
+  priority?: boolean;
+};
+
+/** Local, responsive image. Use priority for the image visible on first paint. */
+export function Image({ src, alt, priority, widths, ...props }: ImageProps) {
+  return (
+    <img
+      {...props}
+      src={src}
+      alt={alt}
+      loading={priority ? "eager" : (props.loading ?? "lazy")}
+      fetchpriority={priority ? "high" : props.fetchpriority}
+      data-avif=""
+      data-widths={widths?.join(" ")}
+    />
+  );
 }
 
 type Hydration = "load" | "visible" | "idle";

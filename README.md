@@ -60,7 +60,21 @@ Each command accepts an optional site directory. Both servers default to `127.0.
 - Provide a home page at `/`. Other routes use lowercase letters, digits and hyphens in slash-separated segments. Halftone writes directory indexes and redirects to trailing slashes. The optional `/404` entry provides the error page.
 - Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
 - Local images, favicon links and download links use `./` paths relative to the site directory. Use regular files without hidden segments or symlinks. Treat the site module and its markup as trusted build inputs.
-- Write `<img src="./photo.jpg" width={320} alt="…" />`. Halftone uses [Bun.Image](https://bun.com/docs/runtime/image) for PNG, JPEG and WebP, infers missing height and generates up to 1× and 2× candidates without upscaling. It keeps the original when smaller. Set `sizes` for responsive layouts and leave `srcset` to Halftone. Omit width to copy the file unchanged. Mark a critical local image with `fetchpriority="high"` for a matching responsive preload. Use `loading="lazy"` for offscreen images. For cards that switch between list and grid layouts, add smaller candidates with `data-widths="67 134"` and let the browser use the rendered width with `sizes="auto, 360px"`.
+
+## Images
+
+```tsx
+import { Image } from "halftonejs";
+
+<Image src="./portrait.jpg" alt="Issa" width={76} priority />
+<Image src="./cover.png" alt="Album artwork" width={360} widths={[72, 144]} />
+```
+
+Use `Image` in page templates and server-rendered layouts. It generates a native `picture` when the AVIF set saves bytes over the fallback set. The browser chooses a file with no client script. The default is lazy loading with asynchronous decoding. Set `priority` for the main image on the first screen to load eagerly and preload only its preferred format. Use `sizes` for layout-specific widths. Lazy images default to `auto` with a fallback for browsers that need one.
+
+A plain `<img src="./photo.jpg" alt="…" />` also gets dimensions and responsive WebP or original files. Set `width` for 1× and 2× candidates or omit it for viewport widths capped at the source size. With plain `img`, use `loading="lazy"` for offscreen content and `fetchpriority="high"` for a responsive preload. Halftone owns `srcset`. Keep unmodified files in `public/` and link them with root-relative paths.
+
+[Sharp](https://sharp.pixelplumbing.com/) ships with Halftone and runs during compilation. It reads oriented dimensions from JPEG, PNG, GIF, WebP and AVIF. Animated images pass through intact. No requests go to an image service. The cache keys include source content, encoder versions, dimensions and quality settings. Builds reuse unchanged widths, repair damaged files and prune unused variants. Keep `.halftone-cache/` between CI builds. On Vercel, Halftone uses [the persistent build cache](https://vercel.com/docs/deployments/troubleshoot-a-build#understanding-build-cache) under `.vercel/cache/halftone/`.
 
 ## Attach a browser control
 
@@ -94,7 +108,7 @@ function Counter({ start }: { start: number }) {
 export default island(import.meta, Counter);
 ```
 
-Import the default export and use `<Counter start={1} />` in a page. Halftone renders the initial HTML, bundles the interactive components used on that page and hydrates each instance in its own div. Keep browser-only work in events or effects. Pass public JSON data as props. Define callbacks inside the component. Use ordinary Preact children inside it and avoid nesting islands.
+Import the default export and use `<Counter start={1} />` in a page. Halftone renders the initial HTML, bundles the interactive components used on that page and hydrates each instance in its own div. Visible and idle islands load their renderer on demand. Halftone follows the bundle graph to preload shared dependencies in parallel only when needed. Keep browser-only work in events or effects. Pass public JSON data as props. Define callbacks inside the component. Use ordinary Preact children inside it and avoid nesting islands.
 
 The optional third argument to `island` sets when to load the component.
 
@@ -126,7 +140,7 @@ Deploy the site source, dependencies and `dist/` together for request rendering.
 
 ## Watch page weight
 
-Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes static dependencies of the generated entry and excludes lazy chunks, inline scripts and external analytics. Check actual requests in the browser on a direct visit to each route. A dynamic import called during startup is still an initial download and cannot be identified from the static import graph.
+Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes the entry, its static dependencies and executable inline scripts in the built HTML. Lazy chunks, data blocks and separately linked scripts are excluded. Check actual requests in the browser on a direct visit to each route. A dynamic import called during startup is still an initial download and cannot be identified from the static import graph.
 
 ## Deployment
 
@@ -134,7 +148,7 @@ A static host only needs the contents of `dist/`, directory indexes and a `404.h
 
 The build prepares Brotli and gzip variants for compressible files in `.halftone-cache/http/`, reuses unchanged content and prunes old variants. Keep that directory outside the public root. Bring it alongside `dist/` for fast startup on Bun. Without the cache, Bun recomputes the variants at startup. Static hosts and CDNs handle their own compression.
 
-The production server stores a snapshot in memory and registers exact [Bun routes](https://bun.com/docs/runtime/http/routing). HTML and public files support ETag revalidation. Fingerprinted assets can be cached for a year. Memory use grows with the built site, so host large downloads separately.
+The production server stores a snapshot in memory and registers exact [Bun routes](https://bun.com/docs/runtime/http/routing). Static responses have a strong ETag per encoding. Files with timestamps also support Last-Modified revalidation. Uncompressed responses support single byte ranges and safe resumption with a strong If-Range tag. A date alone cannot distinguish two writes in one second, so a date-only If-Range gets the full file. Fingerprinted assets can be cached for a year. Memory use grows with the built site, so host large downloads separately.
 
 Files in `public/` keep their root-relative URLs, including references in CSS. Use simple file names with extensions and keep private material outside this folder. HTML and the `/_halftone/` and `/api/` prefixes are reserved. Public files revalidate on the Bun server.
 

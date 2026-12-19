@@ -333,3 +333,144 @@ test("responsive preloads match escaped sizes and reuse unchanged variants acros
   await site(image.replace("8 16 32 256", "12 -1"));
   await assert.rejects(build, /Invalid image widths/);
 });
+
+test("builds responsive pictures once per size, repairs damaged cache entries and drops stale sizes", async () => {
+  const { default: sharp } = await import("sharp");
+  const data = Buffer.alloc(1024 * 512);
+  for (let i = 0; i < data.length; i++) data[i] = ((i >> 1) ^ (i >> 11)) & 1 ? 200 : 0;
+  const photo = sharp(data, { raw: { width: 1024, height: 512, channels: 1 } });
+  await write("grid.png", new Blob([new Uint8Array(await photo.png({ compressionLevel: 0 }).toBuffer())]));
+  await write(
+    "site.tsx",
+    `
+    import {Image} from "halftonejs";
+    const picture = <Image src="./grid.png" alt="Grid" priority width={512} sizes="(width < 600px) 100vw, 512px"/>;
+    export default { pages: [{path:"/",title:"Test", body:<>{picture}{picture}</>,render:()=>picture}] }`,
+  );
+  await publish(root);
+  const html = await home();
+  expect(html).toContain('<picture><source type="image/avif"');
+  expect(html).toContain("></picture>");
+  expect(html).not.toContain("data-avif");
+  expect(html).not.toContain("<script");
+  expect(html.match(/rel="preload"/g)).toHaveLength(1);
+  const avif = html.match(/<source [^>]*srcset="([^"]+)"/)![1];
+  const webp = html.match(/<img [^>]*srcset="([^"]+)"/)![1];
+  expect(html).toContain(`imagesrcset="${avif}"`);
+  expect(html.match(/sizes="\(width &lt; 600px\) 100vw, 512px"/g)).toHaveLength(5);
+  for (const set of [avif, webp]) {
+    expect(set.split(",")).toHaveLength(2);
+    for (const pair of set.split(",")) {
+      const [url, w] = pair.split(" ");
+      const meta = await sharp(root + "/dist" + url).metadata();
+      expect(meta.width).toBe(parseInt(w));
+      expect(meta.height).toBe(meta.width / 2);
+      expect(meta.mediaType).toBe(set === avif ? "image/avif" : "image/webp");
+    }
+  }
+  using server = await start(root, 0);
+  expect(await (await fetch(server.url)).text()).toContain(`srcset="${avif}"`);
+  const cached = () => [...new Bun.Glob(".halftone-cache/images/*").scanSync({ cwd: root })].sort();
+  const entries = cached();
+  expect(entries).toHaveLength(4);
+  const timestamps = () => entries.map((path) => Bun.file(root + "/" + path).lastModified);
+  const before = timestamps();
+  await publish(root);
+  expect(timestamps()).toEqual(before);
+  await write(entries[0], "broken");
+  await publish(root);
+  expect(await home()).toBe(html);
+  expect(timestamps()[0]).toBeGreaterThan(before[0]);
+  expect(timestamps().slice(1)).toEqual(before.slice(1));
+  await site('<><img src="./grid.png" loading="lazy" alt=""/><a download href="./grid.png">Original</a></>');
+  await publish(root);
+  const resized = await home();
+  expect(resized).toContain('width="1024"');
+  expect(resized).toContain('height="512"');
+  expect(resized).toContain('sizes="auto, (max-width: 1024px) 100vw, 1024px"');
+  expect(resized).toContain(" 480w");
+  expect(resized).toContain(" 768w");
+  expect(resized).toMatch(/<a [^>]*href="[^"]+\.png"/);
+  expect(cached().some((p) => p.endsWith(".avif"))).toBe(false);
+});
+
+test("keeps animation intact and uses oriented image dimensions", async () => {
+  const { default: sharp } = await import("sharp");
+  // Two 1px frames, red then blue. libvips alone decodes just the red pixel.
+  const apng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEAAgAAVGxhaAAAAAxJREFUeJxj+M/AAAADAQEAyf6S7wAAABpmY1RMAAAAAQAAAAEAAAABAAAAAAAAAAAAAQACAADPH4u8AAAAEGZkQVQAAAACeJxjYGD4DwABAwEAaL/t9AAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  await write("animated.png", new Blob([apng]));
+  const frames = Buffer.concat([Buffer.alloc(16 * 16 * 3), Buffer.alloc(16 * 16 * 3, 255)]);
+  const image = sharp(frames, { raw: { width: 16, height: 32, channels: 3, pageHeight: 16 } });
+  const motion = await image.clone().webp().toBuffer();
+  await write("motion.webp", new Blob([new Uint8Array(motion)]));
+  const jpg = await sharp({ create: { width: 80, height: 40, channels: 3, background: "blue" } })
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toBuffer();
+  await write("photo.jpg", new Blob([new Uint8Array(jpg)]));
+  await site(
+    '<><img src="./motion.webp" width={8}/><img src="./photo.jpg" width={20}/><img src="./animated.png"/></>',
+  );
+  await publish(root);
+  const [animated, upright, png] = [...(await home()).matchAll(/<img [^>]+>/g)].map((m) => m[0]);
+  expect(animated).not.toContain("srcset");
+  const file = (tag: string) => root + "/dist" + tag.match(/src="([^"]+)"/)![1];
+  expect(await Bun.file(file(animated)).bytes()).toEqual(new Uint8Array(motion));
+  expect((await sharp(file(animated)).metadata()).pages).toBe(2);
+  expect(await Bun.file(file(png)).bytes()).toEqual(new Uint8Array(apng));
+  expect(upright).toContain('height="40"');
+  expect((await sharp(file(upright)).metadata()).autoOrient).toEqual({ width: 20, height: 40 });
+});
+
+test("counts inline executable bytes in the budget and ignores data blocks", async () => {
+  const markup = `<><script type="application/ld+json">{"{}"}</script><script type="module">{'void 0//🟢'}</script></>`;
+  const build = async (n: number) => {
+    await write(
+      "site.tsx",
+      `export default {maxClientBytes:${n},pages:[{path:"/",title:"",body:${markup}}]}`,
+    );
+    return publish(root);
+  };
+  const bytes = Buffer.byteLength("void 0//🟢");
+  await build(bytes);
+  await expect(build(bytes - 1)).rejects.toThrow("maxClientBytes");
+});
+
+test("one lazy island takes one deferred request and shared styles load only once", async () => {
+  for (const id of ["a", "b"]) {
+    await write(id + ".css", "." + id + "{color:red}");
+    await write(
+      id + ".tsx",
+      `import {island} from "halftonejs";import "./${id}.css";
+       export default island(import.meta,()=><p class="${id}">${id}</p>,"visible");`,
+    );
+  }
+  await write(
+    "site.tsx",
+    `import A from "./a";import B from "./b";
+    export default {pages:[{path:"/",title:"",body:<A/>},{path:"/both",title:"",body:<><A/><B/></>}]}`,
+  );
+  await publish(root);
+  for (const path of ["", "both/"]) {
+    const html = await Bun.file(root + "/dist/" + path + "index.html").text();
+    expect(html).not.toContain("modulepreload");
+    const styles = [...html.matchAll(/rel="stylesheet" href="([^"]+)"/g)];
+    expect(styles).toHaveLength(1);
+    const css = await Bun.file(root + "/dist" + styles[0][1]).text();
+    expect(css).toContain(".a");
+    const entry = await Bun.file(root + "/dist" + html.match(/type="module" src="([^"]+)"/)![1]).text();
+    if (path) {
+      expect(css).toContain(".b");
+      expect(entry).toContain("modulepreload");
+    } else {
+      expect(css).not.toContain(".b");
+      expect(entry.match(/import\(/g)).toHaveLength(1);
+      expect(entry).not.toContain("modulepreload");
+      const deferred = await Bun.file(root + "/dist" + entry.match(/import\("([^"]+)"/)![1]).text();
+      expect(deferred).not.toMatch(/from\s*["']/);
+    }
+  }
+});
