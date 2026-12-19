@@ -78,15 +78,20 @@ export function privatePage(req: Request, html: string) {
   });
 }
 
-export async function asset(root: string, file: Bun.BunFile, headers: Record<string, string>, status = 200) {
+export async function asset(
+  root: string | undefined,
+  file: Blob,
+  headers: Record<string, string>,
+  status = 200,
+) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const hash = key(bytes);
   const etag = `W/"${hash}"`;
-  const canCompress = compressible(bytes.length, file.type);
+  const canCompress = root && compressible(bytes.length, file.type);
   const common = { ...headers, ETag: etag, ...(canCompress && { Vary: "Accept-Encoding" }) };
   const plain = new Response(bytes, { status, headers: common });
   async function variant(ext: string, encoding: string) {
-    if (!canCompress) return;
+    if (!root || !canCompress) return;
     const sidecar = Bun.file(root + "/" + cache + hash + "." + ext);
     const encoded = await sidecar.bytes().catch((error: Bun.SystemError) => {
       if (error.code !== "ENOENT") throw error;

@@ -86,14 +86,59 @@ async function bundle(files: Files, entry: string, code?: string) {
   return urls;
 }
 
-function media(root: string, files: Files) {
-  function emit(bytes: Uint8Array, ext: string) {
-    const url = `${assetPrefix}${Bun.hash(bytes).toString(36)}.${ext}`;
-    files.set(url, new Blob([bytes.slice()]));
+export function createBuildCache() {
+  return new Map<string, { asset: Media; files: Files }>();
+}
+
+type BuildCache = ReturnType<typeof createBuildCache>;
+
+async function variants(
+  input: Uint8Array,
+  ext: string,
+  width: number,
+  extra: string,
+  outputs: Files,
+): Promise<Media> {
+  function emit(bytes: Uint8Array, extension: string) {
+    const url = `${assetPrefix}${Bun.hash(bytes).toString(36)}.${extension}`;
+    outputs.set(url, new Blob([bytes.slice()]));
     return url;
   }
+  if (!/^(png|jpe?g|webp)$/.test(ext) || !Number.isSafeInteger(width) || width <= 0) {
+    return { src: emit(input, ext) };
+  }
+  const size = await new Bun.Image(input).metadata();
+  const height = Math.max(1, Math.round((width * size.height) / size.width));
+  const candidates = [width, width * 2];
+  if (extra) {
+    for (const w of extra.trim().split(/\s+/).map(Number)) {
+      if (!Number.isSafeInteger(w) || w < 1) throw new Error(`Invalid image widths: ${extra}`);
+      candidates.push(w);
+    }
+  }
+  const widths = [...new Set(candidates.map((w) => Math.min(size.width, w)))];
+  const results = await Promise.all(
+    widths.map(async (w) => {
+      if (w < size.width || ext !== "webp") {
+        const h = Math.max(1, Math.min(size.height, Math.round(height * (w / width))));
+        const bytes = await new Bun.Image(input).resize(w, h).webp({ quality: 80 }).bytes();
+        if (bytes.length < input.length) return [w, emit(bytes, "webp")] as const;
+      }
+      return [size.width, emit(input, ext)] as const;
+    }),
+  );
+  const sources = new Map(results);
+  return {
+    src: results[0][1],
+    height: String(height),
+    srcset: sources.size > 1 ? [...sources].map(([w, url]) => `${url} ${w}w`).join(",") : undefined,
+  };
+}
 
-  async function optimize(src: string, width: number) {
+function media(root: string, files: Files, previous?: BuildCache, next?: BuildCache) {
+  const pending = new Map<string, Promise<Media>>();
+
+  async function optimize(src: string, width: number, extra: string) {
     const relative = src.slice(2);
     if (
       relative.split("/").some((part) => !part || part.startsWith(".")) ||
@@ -101,37 +146,23 @@ function media(root: string, files: Files) {
     ) {
       throw new Error(`Expected a non-hidden file inside the site: ${src}`);
     }
-    const file = Bun.file(`${root}/${relative}`);
     const ext = src.slice(src.lastIndexOf(".") + 1).toLowerCase();
-    if (!/^(png|jpe?g|webp)$/.test(ext) || !Number.isSafeInteger(width) || width <= 0) {
-      if (!/^[a-z0-9]+$/.test(ext)) throw new Error(`Invalid file extension: ${src}`);
-      return { src: emit(await file.bytes(), ext) };
+    if (!/^[a-z0-9]+$/.test(ext)) throw new Error(`Invalid file extension: ${src}`);
+    const input = await Bun.file(`${root}/${relative}`).bytes();
+    const key = previous && `${Bun.hash(input)}:${ext}:${width}:${extra}`;
+    let result = key ? previous?.get(key) : undefined;
+    if (!result) {
+      const outputs: Files = new Map();
+      const asset = await variants(input, ext, width, extra, outputs);
+      result = { asset, files: outputs };
     }
-    const size = await new Bun.Image(file).metadata();
-    const height = Math.max(1, Math.round((width * size.height) / size.width));
-    const widths = [...new Set([1, 2].map((d) => Math.min(size.width, width * d)))];
-    const variants = await Promise.all(
-      widths.map(async (w) => {
-        if (w < size.width || ext !== "webp") {
-          // Reserve the same ratio in HTML and both density variants. Bun otherwise truncates height.
-          const h = w === size.width ? size.height : Math.min(size.height, height * (w / width));
-          const bytes = await new Bun.Image(file).resize(w, h).webp({ quality: 80 }).bytes();
-          if (bytes.length < file.size) return [w, emit(bytes, "webp")] as const;
-        }
-        return [size.width, emit(await file.bytes(), ext)] as const;
-      }),
-    );
-    const sources = new Map(variants);
-    return {
-      src: variants[0][1],
-      height: String(height),
-      srcset: sources.size > 1 ? [...sources].map(([w, url]) => `${url} ${w}w`).join(",") : undefined,
-    };
+    for (const [path, blob] of result.files) files.set(path, blob);
+    if (key) next?.set(key, result);
+    return result.asset;
   }
 
-  const cache = new Map<string, Promise<Media>>();
-  return (src: string, width: number) =>
-    cache.getOrInsertComputed(`${src}:${width}`, () => optimize(src, width));
+  return (src: string, width: number, extra: string) =>
+    pending.getOrInsertComputed(`${src}:${width}:${extra}`, () => optimize(src, width, extra));
 }
 
 const hash = (value: string) => Bun.hash(value).toString(36);
@@ -200,8 +231,10 @@ async function document(
         if (el.hasAttribute("srcset"))
           throw new Error(`Remove srcset from ${src}. Halftone generates it from width and sizes.`);
         const width = Number(el.getAttribute("width"));
-        const key = hash(`${src}:${width}`);
-        const asset = build ? await build.optimize(src, width) : manifest.assets[key];
+        const extra = el.getAttribute("data-widths") ?? "";
+        el.removeAttribute("data-widths");
+        const key = hash(`${src}:${width}:${extra}`);
+        const asset = build ? await build.optimize(src, width, extra) : manifest.assets[key];
         if (!asset) throw new Error("Include local images and downloads in the static page body");
         if (page.render && build) manifest.assets[key] = asset;
         el.setAttribute(attr, asset.src);
@@ -211,7 +244,8 @@ async function document(
           if (!el.hasAttribute("sizes")) el.setAttribute("sizes", `${width}px`);
         }
         if (el.tagName === "img" && el.getAttribute("fetchpriority") === "high") {
-          const sizes = Bun.escapeHTML(el.getAttribute("sizes") ?? "");
+          // HTMLRewriter returns attribute values with their entities still encoded.
+          const sizes = (el.getAttribute("sizes") ?? "").replaceAll('"', "&quot;");
           const responsive = asset.srcset ? ` imagesrcset="${asset.srcset}" imagesizes="${sizes}"` : "";
           tags.push(`<link rel="preload" as="image" fetchpriority="high" href="${asset.src}"${responsive}>`);
         }
@@ -223,7 +257,10 @@ async function document(
   return { html: htmlText, urls: route.urls };
 }
 
-export async function compile(directory: string, request?: Request, report = false): Promise<Files> {
+export async function compile(
+  directory: string,
+  { cache, report }: { cache?: BuildCache; report?: boolean } = {},
+): Promise<Files> {
   const entry = Bun.resolveSync("./site.tsx", directory);
   const root = entry.slice(0, -"/site.tsx".length);
   const { default: site }: { default: Site } = await import(entry);
@@ -245,8 +282,9 @@ export async function compile(directory: string, request?: Request, report = fal
     throw new Error("maxClientBytes must be a non-negative integer");
   const bundles = new Map<string, Promise<string[]>>();
   const styles = site.style ? await bundle(files, `${root}/${site.style}`) : [];
+  const next = cache && createBuildCache();
   const build = {
-    optimize: media(root, files),
+    optimize: media(root, files, cache, next),
     async links(clients: Client[]) {
       if (!clients.length) return styles;
       const js = bootstrap(clients);
@@ -256,14 +294,12 @@ export async function compile(directory: string, request?: Request, report = fal
   };
   const manifest: Manifest = { routes: {}, assets: {} };
   const paths = new Set<string>();
-  const target = request && new URL(request.url).pathname;
   await Promise.all(
     site.pages.map(async (page) => {
       const output = filename(page.path);
       if (paths.has(output)) throw new Error(`Duplicate route: ${page.path}`);
       paths.add(output);
-      const live = target && target + "index.html" === output ? request : undefined;
-      const { html, urls } = await document(root, site, page, manifest, build, live);
+      const { html, urls } = await document(root, site, page, manifest, build);
       const blob = new Blob([html], { type: "text/html;charset=utf-8" });
       let js = 0;
       for (const url of urls) if (url.endsWith(".js")) js += files.get(url)!.size;
@@ -295,14 +331,18 @@ export async function compile(directory: string, request?: Request, report = fal
       files.set("/robots.txt", new Blob([`User-agent: *\nAllow: /\nSitemap: ${url.origin}/sitemap.xml\n`]));
   }
   if (Object.keys(manifest.routes).length) files.set(manifestPath, new Blob([JSON.stringify(manifest)]));
+  if (cache && next) {
+    cache.clear();
+    for (const [key, value] of next) cache.set(key, value);
+  }
   return files;
 }
 
-export async function serverPages(root: string) {
-  const file = Bun.file(root + "/dist" + manifestPath);
+export async function serverPages(root: string, files?: Files) {
+  const file = files ? files.get(manifestPath) : Bun.file(root + "/dist" + manifestPath);
   const routes = new Map<string, (request: Request) => Promise<Response>>();
-  if (!file.size) return routes;
-  const manifest: Manifest = await file.json();
+  if (!file?.size) return routes;
+  const manifest: Manifest = JSON.parse(await file.text());
   const { default: site }: { default: Site } = await import(root + "/site.tsx");
   for (const page of site.pages) {
     if (!page.render) continue;

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { dev, publish, start } from "../src/cli";
 
@@ -287,7 +288,48 @@ test("the CLI reports its version and fails on unknown commands", async () => {
   const cli = (arg: string) => Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", arg]);
   const version = cli("--version");
   expect(version.exitCode).toBe(0);
-  expect(version.stdout.toString().trim()).toBe((await Bun.file(import.meta.dir + "/../package.json").json()).version);
+  expect(version.stdout.toString().trim()).toBe(
+    (await Bun.file(import.meta.dir + "/../package.json").json()).version,
+  );
   expect(cli("--help").exitCode).toBe(0);
   expect(cli("buid").exitCode).toBe(1);
+});
+
+test("responsive preloads match escaped sizes and reuse unchanged variants across edits", async () => {
+  const { createBuildCache } = await import("../src/build");
+  const cache = createBuildCache();
+  const build = async () => {
+    using graph = new Bun.ModuleGraph();
+    const { compile } = await graph.import<typeof import("../src/build")>(
+      import.meta.dir + "/../src/build.tsx",
+    );
+    return await graph.run(compile, root, { cache });
+  };
+  const photo = Bun.file(import.meta.dir + "/fixture.png");
+  await write("photo.png", photo);
+  const image =
+    '<img src="./photo.png" width={32} data-widths="8 16 32 256" sizes="(width < 600px) 16px, 64px" fetchpriority="high"/>';
+  await site(image);
+  const files = await build();
+  const html = await files.get("/index.html")!.text();
+  expect(html.match(/sizes="\(width &lt; 600px\) 16px, 64px"/g)).toHaveLength(2);
+  expect(html).not.toContain("data-widths");
+  const variants = html.match(/<img [^>]*srcset="([^"]+)"/)![1].split(",");
+  expect(variants.map((v) => Number(v.split(" ")[1].slice(0, -1))).sort((a, b) => a - b)).toEqual([
+    8, 16, 32, 64, 192,
+  ]);
+  await site(`<div>${image}</div>`);
+  const changed = await build();
+  for (const variant of variants) {
+    const [url, width] = variant.split(" ");
+    expect(changed.get(url)).toBe(files.get(url));
+    expect((await new Bun.Image(changed.get(url)!).metadata()).width).toBe(parseInt(width));
+  }
+  await write("photo.png", new Blob([(await new Bun.Image(photo).resize(48, 24).png().bytes()).slice()]));
+  const resized = await build();
+  expect(await resized.get("/index.html")!.text()).toContain('height="16"');
+  expect(resized.has(variants[0].split(" ")[0])).toBe(false);
+  expect(cache.size).toBe(1);
+  await site(image.replace("8 16 32 256", "12 -1"));
+  await assert.rejects(build, /Invalid image widths/);
 });

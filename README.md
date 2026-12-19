@@ -42,11 +42,13 @@ export default {
 } satisfies Site;
 ```
 
-Run `bun run halftone dev` and open [localhost:4381](http://127.0.0.1:4381/). Edit the site and refresh. Each request loads a fresh [Bun module graph](https://bun.com/docs/runtime/module-graph), including after a build error.
+Run `bun run halftone dev` and open [localhost:4381](http://127.0.0.1:4381/). Edit the site and refresh. Concurrent requests share one build. Dev checks the site directory on refresh and uses a fresh [Bun module graph](https://bun.com/docs/runtime/module-graph) after edits. It reuses image variants by content and keeps the previous build’s fingerprinted assets available to open tabs. Unchanged HTML and public files can revalidate with an ETag. Live pages still render per request against the same asset manifest used in production.
+
+Keep generated files in `.halftone-cache/` or `dist/`. Restart dev after changing dependencies in `node_modules/`, editing inputs outside the site directory or adding API routes.
 
 | Command | What it does |
 | --- | --- |
-| `bun run halftone dev` | Rebuilds on each page request. |
+| `bun run halftone dev` | Reuses the last successful build until site inputs change. |
 | `bun run halftone build` | Writes HTML and fingerprinted assets to `dist/`. A failed build leaves the previous site intact. |
 | `bun run halftone start` | Serves the built site from memory. Restart after rebuilding. |
 
@@ -58,7 +60,7 @@ Each command accepts an optional site directory. Both servers default to `127.0.
 - Provide a home page at `/`. Other routes use lowercase letters, digits and hyphens in slash-separated segments. Halftone writes directory indexes and redirects to trailing slashes. The optional `/404` entry provides the error page.
 - Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
 - Local images, favicon links and download links use `./` paths relative to the site directory. Use regular files without hidden segments or symlinks. Treat the site module and its markup as trusted build inputs.
-- Write `<img src="./photo.jpg" width={320} alt="…" />`. Halftone uses [Bun.Image](https://bun.com/docs/runtime/image) for PNG, JPEG and WebP, infers missing height and generates up to 1× and 2× candidates without upscaling. It keeps the original when smaller. Set `sizes` for responsive layouts and leave `srcset` to Halftone. Omit width to copy the file unchanged. Mark a critical local image with `fetchpriority="high"` for a matching responsive preload. Use `loading="lazy"` for offscreen images.
+- Write `<img src="./photo.jpg" width={320} alt="…" />`. Halftone uses [Bun.Image](https://bun.com/docs/runtime/image) for PNG, JPEG and WebP, infers missing height and generates up to 1× and 2× candidates without upscaling. It keeps the original when smaller. Set `sizes` for responsive layouts and leave `srcset` to Halftone. Omit width to copy the file unchanged. Mark a critical local image with `fetchpriority="high"` for a matching responsive preload. Use `loading="lazy"` for offscreen images. For cards that switch between list and grid layouts, add smaller candidates with `data-widths="67 134"` and let the browser use the rendered width with `sizes="auto, 360px"`.
 
 ## Attach a browser control
 
@@ -124,7 +126,7 @@ Deploy the site source, dependencies and `dist/` together for request rendering.
 
 ## Watch page weight
 
-Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes static dependencies of the generated entry and excludes lazy chunks, inline scripts and external analytics. Measure actual transferred bytes separately in the browser.
+Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes static dependencies of the generated entry and excludes lazy chunks, inline scripts and external analytics. Check actual requests in the browser on a direct visit to each route. A dynamic import called during startup is still an initial download and cannot be identified from the static import graph.
 
 ## Deployment
 

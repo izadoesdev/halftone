@@ -1,16 +1,17 @@
 #!/usr/bin/env bun
 import { resolve } from "node:path";
 import { version } from "../package.json";
-import { assetPrefix, type Files, manifestPath, serverPages } from "./build";
+import { assetPrefix, manifestPath, serverPages } from "./build";
 import { asset, prepare } from "./delivery";
+import { devSite } from "./dev";
 
 const missing = new Response("Page not found", { status: 404 });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 
-async function build(root: string, request?: Request) {
+async function build(root: string) {
   using graph = new Bun.ModuleGraph();
   const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
-  return await graph.run(compile, root, request, !request);
+  return await graph.run(compile, root, { report: true });
 }
 
 export async function publish(root: string) {
@@ -59,43 +60,57 @@ function redirect(req: Request) {
   return new Response(null, { status: 308, headers: { Location: url.pathname + "/" + url.search } });
 }
 
+function fileHeaders(key: string, revalidate = "no-cache") {
+  return {
+    "Content-Type": Bun.file(key).type,
+    "Cache-Control": key.startsWith(assetPrefix) ? "public,max-age=31536000,immutable" : revalidate,
+    "X-Content-Type-Options": "nosniff",
+  };
+}
+
 export function dev(root: string, port: number) {
-  let files: Files = new Map();
-  return Bun.serve({
+  const site = devSite(root);
+  const responses = new WeakMap<Blob, ReturnType<typeof asset>>();
+  const server = Bun.serve({
     port,
     hostname: "127.0.0.1",
     development: false,
     routes: apiRoutes(root),
+    error(error) {
+      console.error(error);
+      return new Response(String(error), { status: 500, headers: { "Cache-Control": "no-store" } });
+    },
     async fetch(req) {
       if (req.method !== "GET" && req.method !== "HEAD") return methodError.clone();
       const path = new URL(req.url).pathname;
       if (path === manifestPath) return missing.clone();
-      let snapshot = files;
-      if (
-        !path.startsWith(assetPrefix) &&
-        !(path.includes(".") && !path.endsWith(".html") && files.has(path))
-      ) {
-        try {
-          snapshot = await build(root, req);
-          files = snapshot;
-        } catch (error) {
-          console.error(error);
-          return new Response(String(error), { status: 500, headers: { "Cache-Control": "no-store" } });
-        }
-      }
-      if (snapshot.has(path + "/index.html")) return redirect(req);
+      const cached = site.asset(path);
+      if (cached) return new Response(cached, { headers: fileHeaders(path) });
+      const snapshot = await site.load();
+      if (snapshot.files.has(path + "/index.html")) return redirect(req);
       const key = path.endsWith("/") ? path + "index.html" : path;
-      const file = snapshot.get(key) ?? snapshot.get("/404.html");
-      if (!file) return missing.clone();
-      return new Response(file, {
-        status: snapshot.has(key) && key !== "/404.html" ? 200 : 404,
-        headers: {
-          "Content-Type": snapshot.has(key) ? Bun.file(key).type : "text/html;charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      });
+      if (path.endsWith("/")) {
+        const live = site.render(snapshot, key, req);
+        if (live) return live;
+      }
+      const file = !path.endsWith("/index.html") && key !== "/404.html" && snapshot.files.get(key);
+      if (file) {
+        const respond = await responses.getOrInsertComputed(file, () =>
+          asset(undefined, file, fileHeaders(key)),
+        );
+        return respond(req);
+      }
+      const fallback = snapshot.files.get("/404.html");
+      return fallback
+        ? new Response(fallback, { status: 404, headers: fileHeaders("/404.html", "no-store") })
+        : missing.clone();
     },
   });
+  // Bun exposes both stop() and synchronous disposal for a "using" declaration.
+  const stop = server.stop.bind(server);
+  server.stop = (force) => stop(force).finally(site.close);
+  Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
+  return server;
 }
 
 export async function start(root: string, port: number) {
@@ -105,27 +120,16 @@ export async function start(root: string, port: number) {
   const live = await serverPages(root);
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const file = Bun.file(dir + "/" + name);
-    const immutable = name.startsWith(assetPrefix.slice(1));
     if (name === "404.html") continue;
     const page = name === "index.html" || name.endsWith("/index.html");
     const path = "/" + (page ? name.slice(0, -"index.html".length) : name);
-    const headers = {
-      "Content-Type": file.type,
-      "Cache-Control": immutable ? "public,max-age=31536000,immutable" : "no-cache",
-      "X-Content-Type-Options": "nosniff",
-    };
-    const GET = live.get("/" + name) ?? (await asset(root, file, headers));
+    const GET = live.get("/" + name) ?? (await asset(root, file, fileHeaders("/" + name)));
     routes[path] = { GET };
     if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
   }
   const page = Bun.file(dir + "/404.html");
   const fallback = (await page.exists())
-    ? await asset(
-        root,
-        page,
-        { "Content-Type": page.type, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff" },
-        404,
-      )
+    ? await asset(root, page, fileHeaders("/404.html"), 404)
     : () => missing.clone();
   return Bun.serve({
     hostname: Bun.env.HOST ?? "127.0.0.1",
@@ -156,7 +160,7 @@ if (import.meta.main) {
 
 Usage: halftone <command> [site-directory]
 
-  dev     Rebuild on each page request
+  dev     Rebuild when site inputs change
   build   Write the site to dist/
   start   Serve the built site
 
