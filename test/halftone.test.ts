@@ -474,3 +474,34 @@ test("one lazy island takes one deferred request and shared styles load only onc
     }
   }
 });
+
+test("build data survives a new graph, expires and recovers without caching a fallback", async () => {
+  await write("source.json", '{"day":1,"value":"first"}');
+  await write(
+    "site.tsx",
+    `
+    import {cacheJSON} from "halftonejs/build";
+    const day = Number(await Bun.file(import.meta.dir + "/day").text());
+    const load = async () => Bun.file(import.meta.dir + "/source.json").json();
+    const read = () => cacheJSON(import.meta.dir, "feed", load, (data) => data.day === day);
+    const [a,b] = await Promise.all([read(),read()]);
+    export default { pages: [{path:"/", title:a.value,body:b.value}] }`,
+  );
+  await write("day", "1");
+  await publish(root);
+  await write("source.json", '{"day":1,"value":"fallback"}');
+  await publish(root);
+  expect(await home()).toContain("<title>first</title>");
+  await write("day", "2");
+  await publish(root);
+  expect(await home()).toContain("fallback");
+  await write("source.json", '{"day":2,"value":"recovered"}');
+  await publish(root);
+  expect(await home()).toContain("recovered");
+  const files = [...new Bun.Glob(".halftone-cache/data/*.json").scanSync({ cwd: root })];
+  expect(files).toHaveLength(1);
+  await write(files[0], "broken");
+  await write("source.json", '{"day":2,"value":"repaired"}');
+  await publish(root);
+  expect(await home()).toContain("repaired");
+});

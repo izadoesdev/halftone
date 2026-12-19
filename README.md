@@ -61,6 +61,16 @@ Each command accepts an optional site directory. Both servers default to `127.0.
 - Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
 - Local images, favicon links and download links use `./` paths relative to the site directory. Use regular files without hidden segments or symlinks. Treat the site module and its markup as trusted build inputs.
 
+## Public build data
+
+Reuse a public JSON result across processes with a stable key and a freshness check. Concurrent reads in the same build share one load. A result that fails the check can be displayed as a fallback for that build and is never saved. Use a different key when the source or its shape changes. Keep private or request-specific data out of this cache.
+
+```ts
+import { cacheJSON } from "halftonejs/build";
+
+const feed = await cacheJSON(import.meta.dir, "posts", fetchPosts, posts => posts.expiresAt > Date.now());
+```
+
 ## Images
 
 ```tsx

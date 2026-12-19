@@ -4,6 +4,7 @@ import { createBuildCache, media, type Media } from "./images";
 import { privatePage } from "./delivery";
 import { Islands, type Mode, type Page, type Site } from "./index";
 
+export { cacheJSON } from "./cache";
 export { createBuildCache };
 export type Files = Map<string, Blob>;
 export const assetPrefix = "/_halftone/";
