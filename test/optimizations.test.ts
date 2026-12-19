@@ -143,3 +143,34 @@ test("the opt-in dev waterfall works for static and live HTML without entering p
   await publish(root);
   expect(await Bun.file(root + "/dist/index.html").text()).not.toContain("PerformanceObserver");
 });
+
+test("deferred image hints stay in their template and select the same resource as the destination", async () => {
+  const { default: sharp } = await import("sharp");
+  const pattern = Buffer.alloc(600 * 400);
+  for (let i = 0; i < pattern.length; i++) pattern[i] = ((i % 600) ^ Math.floor(i / 600)) % 256;
+  await Bun.write(
+    root + "/photo.png",
+    await sharp(pattern, { raw: { width: 600, height: 400, channels: 1 } })
+      .png()
+      .toBuffer(),
+  );
+  await write("icon.svg", "<svg/>");
+  await write(
+    "site.tsx",
+    `import {Image,ImagePreload} from "halftonejs";
+  const props={src:"./photo.png",width:180,widths:[220],sizes:"(width < 500px) 44vw, 180px"};
+  export default {pages:[
+    {path:"/",title:"",body:<template><ImagePreload {...props}/><ImagePreload src="./icon.svg"/></template>},
+    {path:"/project",title:"",body:<><Image {...props} alt="photo" priority/><Image src="./icon.svg" alt="" priority/></>}
+  ]}`,
+  );
+  await publish(root);
+  const home = await Bun.file(root + "/dist/index.html").text();
+  const page = await Bun.file(root + "/dist/project/index.html").text();
+  const hints = page.match(/<link rel="preload"[^>]+>/g)!;
+  expect(hints.length).toBe(2);
+  expect(hints.join("")).toContain('imagesizes="(width &lt; 500px) 44vw, 180px"');
+  expect(hints.join("")).toContain(" 220w");
+  expect(home).toContain("<template>" + hints.join("") + "</template>");
+  expect(home.split("</head>")[0]).not.toContain('rel="preload"');
+});

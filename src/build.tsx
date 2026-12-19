@@ -209,7 +209,7 @@ async function document(
     return `<link rel="modulepreload" href="${url}">`;
   });
   const rewriter = new HTMLRewriter().on(
-    'img[src^="./"],link[rel="icon"][href^="./"],a[download][href^="./"]',
+    'img[src^="./"],link[rel="icon"][href^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
     {
       async element(el) {
         const attr = el.tagName === "img" ? "src" : "href";
@@ -217,7 +217,9 @@ async function document(
         if (src.startsWith("./public/")) build?.publicPaths?.delete(src.slice(8));
         if (el.hasAttribute("srcset"))
           throw new Error(`Remove srcset from ${src}. Halftone generates it from width and sizes.`);
-        const width = attr === "src" ? Number(el.getAttribute("width")) : undefined;
+        const hint = el.tagName === "link" && el.getAttribute("as") === "image";
+        const width =
+          hint || attr === "src" ? Number(el.getAttribute(hint ? "data-width" : "width")) : undefined;
         const extra = el.getAttribute("data-widths") ?? "";
         const picture = el.hasAttribute("data-avif");
         el.removeAttribute("data-widths");
@@ -228,22 +230,37 @@ async function document(
         const asset = optimized?.asset ?? manifest.assets[key];
         if (!asset) throw new Error("Include local images and downloads in the static page body");
         if (page.render && build) manifest.assets[key] = asset;
-        el.setAttribute(attr, asset.src);
-        if (attr !== "src") return;
-        if (asset.width && !width) el.setAttribute("width", String(asset.width));
-        if (asset.height && !el.hasAttribute("height")) el.setAttribute("height", String(asset.height));
-        if (!el.hasAttribute("decoding")) el.setAttribute("decoding", "async");
+        if (!hint) el.setAttribute(attr, asset.src);
+        if (attr !== "src" && !hint) return;
         const high = el.getAttribute("fetchpriority") === "high";
         if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
         const auto = el.getAttribute("loading") === "lazy" ? "auto, " : "";
         const fallback = width ? `${width}px` : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
         // HTMLRewriter returns attribute values with their entities still encoded.
-        const sizes = (el.getAttribute("sizes") ?? auto + fallback).replaceAll('"', "&quot;");
+        const sizes = (el.getAttribute(hint ? "data-sizes" : "sizes") ?? auto + fallback).replaceAll(
+          '"',
+          "&quot;",
+        );
+        const preferred = asset.avif ?? asset;
+        if (high || hint) {
+          const type = asset.avif ? ' type="image/avif"' : "";
+          const responsive = preferred.srcset
+            ? ` imagesrcset="${preferred.srcset}" imagesizes="${sizes}"`
+            : "";
+          const preload = `<link rel="preload" as="image" fetchpriority="high"${type} href="${preferred.src}"${responsive}>`;
+          if (hint) {
+            el.replace(preload, { html: true });
+            return;
+          }
+          if (!tags.includes(preload)) tags.push(preload);
+        }
+        if (asset.width && !width) el.setAttribute("width", String(asset.width));
+        if (asset.height && !el.hasAttribute("height")) el.setAttribute("height", String(asset.height));
+        if (!el.hasAttribute("decoding")) el.setAttribute("decoding", "async");
         if (asset.srcset) {
           el.setAttribute("srcset", asset.srcset);
           if (!el.hasAttribute("sizes")) el.setAttribute("sizes", sizes);
         }
-        const preferred = asset.avif ?? asset;
         if (asset.avif) {
           const attrs = asset.avif.srcset ? ` sizes="${sizes}"` : "";
           el.before(
@@ -251,14 +268,6 @@ async function document(
             { html: true },
           );
           el.after("</picture>", { html: true });
-        }
-        if (high) {
-          const type = asset.avif ? ' type="image/avif"' : "";
-          const responsive = preferred.srcset
-            ? ` imagesrcset="${preferred.srcset}" imagesizes="${sizes}"`
-            : "";
-          const preload = `<link rel="preload" as="image" fetchpriority="high"${type} href="${preferred.src}"${responsive}>`;
-          if (!tags.includes(preload)) tags.push(preload);
         }
       },
     },

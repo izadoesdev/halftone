@@ -55,6 +55,26 @@ export function Image({ src, alt, priority, widths, ...props }: ImageProps) {
   );
 }
 
+/** The same responsive hint as a priority Image, usable inside an inert template. */
+export function ImagePreload({
+  src,
+  width,
+  widths,
+  sizes,
+}: Pick<ImageProps, "src" | "width" | "widths" | "sizes">) {
+  return (
+    <link
+      rel="preload"
+      as="image"
+      href={src}
+      data-width={width}
+      data-widths={widths?.join(" ")}
+      data-avif=""
+      data-sizes={sizes}
+    />
+  );
+}
+
 type Hydration = "load" | "visible" | "idle";
 export type Mode = Hydration | "enhance";
 

@@ -90,6 +90,8 @@ A plain `<img src="./photo.jpg" alt="…" />` also gets dimensions and responsiv
 
 [Sharp](https://sharp.pixelplumbing.com/) ships with Halftone and runs during compilation. It reads oriented dimensions from JPEG, PNG, GIF, WebP and AVIF. Animated images pass through intact. No requests go to an image service. The cache keys include source content, encoder versions, dimensions and quality settings. Builds reuse unchanged widths, repair damaged files and prune unused variants. Keep `.halftone-cache/` between CI builds. On Vercel, Halftone uses [the persistent build cache](https://vercel.com/docs/deployments/troubleshoot-a-build#understanding-build-cache) under `.vercel/cache/halftone/`.
 
+For a dialog that loads on demand, place `<ImagePreload {...preview} />` inside a `<template>` by its trigger. On intent, append the template’s `content` to `document.head`. The browser picks one candidate alongside the dialog request. Use the same `src`, `width`, `widths` and explicit `sizes` for `<Image {...preview} priority alt="…" />` on the destination. Keep the template inert until intent to avoid loading every dialog image.
+
 ## Attach a browser control
 
 Use `enhance` when the browser only needs to attach behavior to the HTML. In [copy.tsx](example/copy.tsx) Preact renders the install command and button on the server.
@@ -154,7 +156,7 @@ Deploy the site source, dependencies and `dist/` together for request rendering.
 
 ## Watch page weight
 
-For project dialogs or custom navigation, import `onIntent` from `"halftonejs/prefetch"`. Call `onIntent(link, load)` in an enhancement. It invokes `load` on an 80 ms hover, keyboard focus or a primary press, skipping external links, downloads, data saver and 2G. Share one promise with the click handler, catch speculative failures and clear them for retry. Normal links keep working without JavaScript.
+For project dialogs or custom navigation, import `onIntent` from `"halftonejs/prefetch"`. Call `onIntent(link, load)` in an enhancement. It invokes `load` on an 80 ms hover, keyboard focus, a primary press or a completed touch, skipping external links, downloads, data saver and 2G. Share one promise with the click handler, catch speculative failures and clear them for retry. Normal links keep working without JavaScript.
 
 Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes the entry, its static dependencies and executable inline scripts in the built HTML. Lazy chunks, data blocks and separately linked scripts are excluded.
 

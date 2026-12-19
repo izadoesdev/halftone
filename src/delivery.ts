@@ -1,38 +1,49 @@
+import { promisify } from "node:util";
+import { brotliCompress, constants } from "node:zlib";
 import { contentCache, hash as key } from "./cache";
 
 const text = /^(text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:xml|json|javascript|wasm)\b)/;
 const compressible = (size: number, mime: string) => size >= 128 && text.test(mime);
 export const httpCache = (root: string) => contentCache(root, "http", "*.{br,gz}");
 type Cache = ReturnType<typeof httpCache>;
+const brotli = promisify(brotliCompress);
 
 async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string) {
   if (ext === "gz") return Bun.gzipSync(bytes, { level: 9 });
-  const stream = new CompressionStream("brotli" as CompressionFormat);
-  return new Response(new Blob([bytes]).stream().pipeThrough(stream)).bytes();
+  return brotli(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } });
 }
 
 export async function prepare(root: string, files: Map<string, Blob>) {
   const cache = httpCache(root);
   const sizes = new Map<string, number>();
-  const seen = new Map<string, number>();
-  for (const [name, file] of files) {
-    sizes.set(name, file.size);
-    if (!compressible(file.size, Bun.file(name).type)) continue;
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const hash = key(bytes);
-    if (!seen.has(hash)) {
-      let size = file.size;
-      for (const ext of ["br", "gz"]) {
-        const stored = await cache.read(hash, ext);
-        const encoded = stored?.bytes ?? (await compress(bytes, ext));
-        if (encoded.length >= bytes.length) continue;
-        if (!stored) await cache.write(hash, ext, encoded);
-        if (ext === "br") size = encoded.length;
-      }
-      seen.set(hash, size);
+  const seen = new Map<string, Promise<number>>();
+  async function encode(hash: string, bytes: Uint8Array<ArrayBuffer>) {
+    let size = bytes.length;
+    for (const ext of ["br", "gz"]) {
+      const stored = await cache.read(hash, ext);
+      const encoded = stored?.bytes ?? (await compress(bytes, ext));
+      if (encoded.length >= bytes.length) continue;
+      if (!stored) await cache.write(hash, ext, encoded);
+      if (ext === "br") size = encoded.length;
     }
-    sizes.set(name, seen.get(hash)!);
+    return size;
   }
+
+  const entries = files.entries();
+  // Share the iterator to bound simultaneous Brotli jobs and input buffers.
+  async function worker() {
+    for (const [name, file] of entries) {
+      sizes.set(name, file.size);
+      if (!compressible(file.size, Bun.file(name).type)) continue;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const hash = key(bytes);
+      const size = await seen.getOrInsertComputed(hash, () => encode(hash, bytes));
+      sizes.set(name, size);
+    }
+  }
+  // Finish outstanding cache writes before a failed build can be retried.
+  const jobs = await Promise.allSettled(Array.from({ length: 4 }, worker));
+  for (const job of jobs) if (job.status === "rejected") throw job.reason;
   await cache.prune();
   return sizes;
 }

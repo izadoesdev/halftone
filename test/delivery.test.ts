@@ -81,6 +81,30 @@ test("recovers from damaged compression files at startup and repairs them on the
   }
 });
 
+test("failed preparation drains shared work and preserves the last cache until a successful retry", async () => {
+  await prepare(root, new Map([["/old.html", new Blob([data])]]));
+  const path = root + "/removed.css";
+  await Bun.write(path, data);
+  const missing = Bun.file(path);
+  expect(missing.size).toBe(data.length);
+  await Bun.file(path).delete();
+  const page = new Blob(["new", data]);
+  const files = new Map<string, Blob>([
+    ["/removed.css", missing],
+    ["/a.html", page],
+    ["/b.html", page],
+  ]);
+  const cached = () => [...new Bun.Glob(".halftone-cache/http/*").scanSync({ cwd: root })];
+  await expect(prepare(root, files)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(cached()).toHaveLength(4);
+  files.delete("/removed.css");
+  const sizes = await prepare(root, files);
+  expect(cached()).toHaveLength(2);
+  const size = Bun.file(root + "/" + cached().find((name) => name.endsWith(".br"))).size;
+  expect(sizes.get("/a.html")).toBe(size);
+  expect(sizes.get("/b.html")).toBe(size);
+});
+
 test("skips tiny and binary assets and ignores stale sidecars after deployment", async () => {
   for (const [name, body] of [
     ["tiny.css", "p{}"],

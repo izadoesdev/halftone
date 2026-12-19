@@ -24,5 +24,11 @@ export function onIntent(link: HTMLAnchorElement, warm: () => void) {
   link.addEventListener("focus", () => {
     if (link.matches(":focus-visible")) run();
   });
-  link.addEventListener("pointerdown", run);
+  // A touch that turns into a scroll is cancelled before pointerup.
+  link.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "touch") run(e);
+  });
+  link.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "touch") run(e);
+  });
 }
