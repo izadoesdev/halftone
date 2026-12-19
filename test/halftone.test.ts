@@ -329,7 +329,7 @@ test("responsive preloads match escaped sizes and reuse unchanged variants acros
   const resized = await build();
   expect(await resized.get("/index.html")!.text()).toContain('height="16"');
   expect(resized.has(variants[0].split(" ")[0])).toBe(false);
-  expect(cache.size).toBe(1);
+  expect(cache.images.size).toBe(1);
   await site(image.replace("8 16 32 256", "12 -1"));
   await assert.rejects(build, /Invalid image widths/);
 });

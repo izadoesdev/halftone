@@ -4,11 +4,11 @@ import type { Files } from "./build";
 type Sources = { src: string; srcset?: string };
 export type Media = Sources & { width?: number; height?: number; avif?: Sources };
 
-export function createBuildCache() {
+export function createImageCache() {
   return new Map<string, { asset: Media; files: Files }>();
 }
 
-type BuildCache = ReturnType<typeof createBuildCache>;
+type BuildCache = ReturnType<typeof createImageCache>;
 const formats = { webp: { quality: 74 }, avif: { quality: 50, effort: 4 } };
 
 // libvips reports animated PNGs as still images. acTL must precede the first IDAT.
@@ -29,7 +29,7 @@ function sources(candidates: Map<number, string>): Sources {
 }
 
 export function media(root: string, prefix: string, files: Files, previous?: BuildCache, next?: BuildCache) {
-  const pending = new Map<string, Promise<Media>>();
+  const pending = new Map<string, ReturnType<typeof optimize>>();
   const cache = contentCache(root, "images", "*.{avif,webp}");
   const encodings = new Map<string, Promise<Uint8Array>>();
   function encode(recipe: string, format: keyof typeof formats, run: () => Promise<Uint8Array>) {
@@ -127,7 +127,7 @@ export function media(root: string, prefix: string, files: Files, previous?: Bui
     }
     for (const [path, blob] of result.files) files.set(path, blob);
     if (key) next?.set(key, result);
-    return result.asset;
+    return { ...result, key, path: root + "/" + relative };
   }
 
   return {

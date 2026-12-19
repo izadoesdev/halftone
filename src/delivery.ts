@@ -13,21 +13,28 @@ async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string) {
 
 export async function prepare(root: string, files: Map<string, Blob>) {
   const cache = httpCache(root);
-  const seen = new Set<string>();
+  const sizes = new Map<string, number>();
+  const seen = new Map<string, number>();
   for (const [name, file] of files) {
+    sizes.set(name, file.size);
     if (!compressible(file.size, Bun.file(name).type)) continue;
     const bytes = new Uint8Array(await file.arrayBuffer());
     const hash = key(bytes);
-    if (seen.has(hash)) continue;
-    seen.add(hash);
-    for (const ext of ["br", "gz"]) {
-      if (await cache.read(hash, ext)) continue;
-      const encoded = await compress(bytes, ext);
-      if (encoded.length >= bytes.length) continue;
-      await cache.write(hash, ext, encoded);
+    if (!seen.has(hash)) {
+      let size = file.size;
+      for (const ext of ["br", "gz"]) {
+        const stored = await cache.read(hash, ext);
+        const encoded = stored?.bytes ?? (await compress(bytes, ext));
+        if (encoded.length >= bytes.length) continue;
+        if (!stored) await cache.write(hash, ext, encoded);
+        if (ext === "br") size = encoded.length;
+      }
+      seen.set(hash, size);
     }
+    sizes.set(name, seen.get(hash)!);
   }
   await cache.prune();
+  return sizes;
 }
 
 function choose<T>(header: string | null, plain: T, br?: T, gzip?: T) {

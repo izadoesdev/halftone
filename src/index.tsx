@@ -5,6 +5,8 @@ export interface Page {
   path: string;
   title: string;
   description?: string;
+  /** Loaded after the site stylesheet, only on this route. */
+  style?: string;
   head?: ComponentChildren;
   /** Static HTML, also the fallback for a route with live content. */
   body: ComponentChildren;
@@ -21,6 +23,10 @@ export interface Site {
   style?: string;
   /** Fail the build when a page exceeds this many initial bundled and inline JS bytes before compression. */
   maxClientBytes?: number;
+  /** Brotli bytes for initial local HTML, styles and scripts in a production build. */
+  maxTransferBytes?: number;
+  /** Generated file contents keyed by site-relative import path. */
+  assets?: Record<string, string>;
   head?: ComponentChildren;
   layout?: ComponentType<{ path: string; children: ComponentChildren }>;
 }

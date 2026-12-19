@@ -42,7 +42,7 @@ export default {
 } satisfies Site;
 ```
 
-Run `bun run halftone dev` and open [localhost:4381](http://127.0.0.1:4381/). Edit the site and refresh. Concurrent requests share one build. Dev checks the site directory on refresh and uses a fresh [Bun module graph](https://bun.com/docs/runtime/module-graph) after edits. It reuses image variants by content and keeps the previous build’s fingerprinted assets available to open tabs. Unchanged HTML and public files can revalidate with an ETag. Live pages still render per request against the same asset manifest used in production.
+Run `bun run halftone dev` and open [localhost:4381](http://127.0.0.1:4381/). Edit the site and refresh. Concurrent requests share one build. Dev checks the site directory on refresh and uses a fresh [Bun module graph](https://bun.com/docs/runtime/module-graph) after edits. It checks known files without relisting unchanged directories. It reruns server code after an edit, reuses client bundles whose inputs are unchanged, skips rewriting identical pages, reuses image variants by content and keeps the previous build’s fingerprinted assets available to open tabs. Unchanged HTML and public files can revalidate with an ETag. Live pages still render per request against the same asset manifest used in production.
 
 Keep generated files in `.halftone-cache/` or `dist/`. Restart dev after changing dependencies in `node_modules/`, editing inputs outside the site directory or adding API routes.
 
@@ -58,7 +58,7 @@ Each command accepts an optional site directory. Both servers default to `127.0.
 
 - Use top-level `await` for build-time data. The layout receives `path` and `children`. A page can override the site's `description`.
 - Provide a home page at `/`. Other routes use lowercase letters, digits and hyphens in slash-separated segments. Halftone writes directory indexes and redirects to trailing slashes. The optional `/404` entry provides the error page.
-- Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
+- Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Add a page-level `style` for a second stylesheet on selected routes. Shared CSS loads first and each URL appears once. Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
 - Local images, favicon links and download links use `./` paths relative to the site directory. Use regular files without hidden segments or symlinks. Treat the site module and its markup as trusted build inputs.
 
 ## Public build data
@@ -70,6 +70,10 @@ import { cacheJSON } from "halftonejs/build";
 
 const feed = await cacheJSON(import.meta.dir, "posts", fetchPosts, posts => posts.expiresAt > Date.now());
 ```
+
+## Generated assets
+
+Set `assets: { "app/map.json": JSON.stringify(compactMap) }` on the site and `import url from "./map.json" with { type: "file" }` from a client module in `app/`. Bun emits a fingerprinted file only when imported. This lets a build transform an existing file for the browser while server code reads the original. Use site-relative keys and public data.
 
 ## Images
 
@@ -150,7 +154,13 @@ Deploy the site source, dependencies and `dist/` together for request rendering.
 
 ## Watch page weight
 
-Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes the entry, its static dependencies and executable inline scripts in the built HTML. Lazy chunks, data blocks and separately linked scripts are excluded. Check actual requests in the browser on a direct visit to each route. A dynamic import called during startup is still an initial download and cannot be identified from the static import graph.
+For project dialogs or custom navigation, import `onIntent` from `"halftonejs/prefetch"`. Call `onIntent(link, load)` in an enhancement. It invokes `load` on an 80 ms hover, keyboard focus or a primary press, skipping external links, downloads, data saver and 2G. Share one promise with the click handler, catch speculative failures and clear them for retry. Normal links keep working without JavaScript.
+
+Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes the entry, its static dependencies and executable inline scripts in the built HTML. Lazy chunks, data blocks and separately linked scripts are excluded.
+
+Set `maxTransferBytes: 16384` for a 16 KiB production budget on each page’s local HTML, stylesheets, scripts and module preloads. Each local path counts once at its prepared Brotli size or original size if smaller. A failure leaves the last successful output intact. The estimate excludes media, fonts, dynamically loaded code and external resources. CDNs may compress differently.
+
+The report lists external scripts without query strings, total image output across all variants and public paths with no static reference. Dynamic URLs and host rewrites can still use those files. Nothing is deleted. In dev, append `?__halftone` to see actual request starts, finishes and transfer sizes in the browser console, including later interactions. Normal visits and production ship no diagnostic script.
 
 ## Deployment
 

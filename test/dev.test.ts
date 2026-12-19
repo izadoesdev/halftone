@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
 import { dev, publish, start } from "../src/cli";
+import { inputChanges } from "../src/dev";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -9,6 +11,39 @@ beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
 afterEach(() => rm(root, { force: true, recursive: true }));
+
+test("dev tracks same-tick saves and invalidates import resolution when names change", async () => {
+  await write("app/file.ts", "before");
+  await write("app/other.ts", "untouched");
+  const file = root + "/app/file.ts";
+  utimesSync(file, 0, 0); // Keep the save observable on filesystems with coarse timestamps.
+  const poll = inputChanges(root);
+  const changes = () => [...poll()].map((path) => path.slice(root.length)).sort();
+  poll();
+  writeFileSync(file, "second");
+  expect(changes()).toEqual(["/app/file.ts"]);
+  writeFileSync(file + ".tmp", "second");
+  renameSync(file + ".tmp", file);
+  expect(changes()).toEqual(["/app/file.ts"]);
+  await write("dist/temp.txt", "built");
+  await write(".halftone-cache/images/x.avif", "ignored");
+  await write(".vercel/cache/data.json", "ignored");
+  expect(changes()).toEqual([]);
+  await write("app.ts", "export {}");
+  expect(changes()).toEqual(["", "/app.ts"]);
+  await write("app/new/deep/data.json", "[]");
+  const added = ["/app", "/app/new", "/app/new/deep", "/app/new/deep/data.json"];
+  expect(changes()).toEqual(added);
+  rmSync(root + "/app/new", { recursive: true });
+  expect(changes()).toEqual(added);
+  rmSync(file);
+  await write("app/file.ts/index.ts", "directory");
+  expect(changes()).toEqual(["/app", "/app/file.ts", "/app/file.ts/index.ts"]);
+  rmSync(file, { recursive: true });
+  writeFileSync(file, "regular");
+  expect(changes()).toEqual(["/app", "/app/file.ts", "/app/file.ts/index.ts"]);
+  expect(changes()).toEqual([]);
+});
 
 test("dev shares a build across redirects and concurrent pages, and keeps the previous assets", async () => {
   await write("app/theme.css", "body { color: red }");

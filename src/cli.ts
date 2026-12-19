@@ -2,8 +2,9 @@
 import { resolve } from "node:path";
 import { version } from "../package.json";
 import { assetPrefix, manifestPath, serverPages } from "./build";
-import { asset, httpCache, prepare } from "./delivery";
+import { asset, httpCache } from "./delivery";
 import { devSite } from "./dev";
+import { waterfall } from "./report";
 
 const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
@@ -16,17 +17,16 @@ async function build(root: string) {
 
 export async function publish(root: string) {
   const start = performance.now();
-  const files = await build(root);
   const dist = root + "/dist";
   const temp = root + "/.halftone-" + Bun.randomUUIDv7();
   const replace = await Bun.file(dist + manifestPath).exists();
   if (!replace && (await Bun.$`test -e ${dist}`.nothrow()).exitCode === 0) {
     throw new Error("Refusing to overwrite a non-Halftone dist directory");
   }
+  const files = await build(root);
   try {
     await Promise.all([...files].map(([name, data]) => Bun.write(temp + name, data)));
     if (!files.has(manifestPath)) await Bun.write(temp + manifestPath, "");
-    await prepare(root, files);
     if (replace) await Bun.$`mv ${dist} ${temp + "-previous"}`;
     try {
       await Bun.$`mv ${temp} ${dist}`;
@@ -86,7 +86,7 @@ export function dev(root: string, port: number) {
     },
     async fetch(req) {
       if (req.method !== "GET" && req.method !== "HEAD") return methodError.clone();
-      const path = new URL(req.url).pathname;
+      const { pathname: path, searchParams } = new URL(req.url);
       if (path === manifestPath) return missing.clone();
       const cached = site.asset(path);
       if (cached) return serve(req, path, cached);
@@ -94,7 +94,20 @@ export function dev(root: string, port: number) {
       if (snapshot.files.has(path + "/index.html")) return redirect(req);
       const key = path.endsWith("/") ? path + "index.html" : path;
       if (path.endsWith("/")) {
+        const inspect = req.method === "GET" && searchParams.has("__halftone");
+        if (inspect) req.headers.set("accept-encoding", "identity");
         const live = site.render(snapshot, key, req);
+        if (inspect) {
+          const page = live ? await live : snapshot.files.get(key);
+          if (page)
+            return new Response(
+              (await page.text()).replace(
+                "</head>",
+                () => "<script>(" + waterfall.toString() + ")()</script></head>",
+              ),
+              { headers: fileHeaders(key, "no-store") },
+            );
+        }
         if (live) return live;
       }
       const file = !path.endsWith("/index.html") && key !== "/404.html" && snapshot.files.get(key);
