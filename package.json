@@ -1,0 +1,41 @@
+{
+  "name": "halftonejs",
+  "version": "0.1.0",
+  "description": "Build sites with Bun and Preact. Render HTML ahead of time or per request, and ship JavaScript only for interactive components.",
+  "license": "MIT",
+  "author": "Issa Nassar",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/izadoesdev/halftone.git"
+  },
+  "homepage": "https://github.com/izadoesdev/halftone#readme",
+  "bugs": "https://github.com/izadoesdev/halftone/issues",
+  "keywords": ["bun", "preact", "static-site-generator", "islands", "ssr"],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.tsx",
+    "./build": "./src/build.tsx"
+  },
+  "files": ["src", "tsconfig.json"],
+  "bin": {
+    "halftone": "./src/cli.ts"
+  },
+  "engines": {
+    "bun": ">=1.4.5"
+  },
+  "scripts": {
+    "dev": "bun --hot src/cli.ts dev example",
+    "build": "bun src/cli.ts build example",
+    "start": "bun src/cli.ts start example"
+  },
+  "peerDependencies": {
+    "preact": "^11.3.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "preact": "^11.3.0"
+  },
+  "dependencies": {
+    "preact-render-to-string": "^6.8.4"
+  }
+}

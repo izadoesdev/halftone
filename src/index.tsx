@@ -1,0 +1,80 @@
+import { createContext, isValidElement, type ComponentChildren, type ComponentType } from "preact";
+import { useContext } from "preact/hooks";
+
+export interface Page {
+  path: string;
+  title: string;
+  description?: string;
+  head?: ComponentChildren;
+  /** Static HTML, also the fallback for a route with live content. */
+  body: ComponentChildren;
+  /** Private, per-request server rendering on Bun. */
+  render?: (request: Request) => ComponentChildren | Promise<ComponentChildren>;
+}
+
+export interface Site {
+  pages: Page[];
+  lang?: string;
+  description?: string;
+  /** Absolute public origin for canonical links and sitemap.xml. */
+  origin?: string;
+  style?: string;
+  /** Fail the build when a page exceeds this many minified JS bytes before compression. */
+  maxClientBytes?: number;
+  head?: ComponentChildren;
+  layout?: ComponentType<{ path: string; children: ComponentChildren }>;
+}
+
+type Hydration = "load" | "visible" | "idle";
+export type Mode = Hydration | "enhance";
+
+/** @internal One registry per document, including concurrent server renders. */
+export const Islands = createContext<((path: string, mode: Mode) => number) | null>(null);
+
+function interactive<P extends object>(
+  Component: ComponentType<P>,
+  path: string,
+  mode: Mode,
+): ComponentType<P> {
+  return function Island(props: P) {
+    const register = useContext(Islands);
+    if (!register) throw new Error("An island must be rendered inside a page, outside other islands");
+    const id = register(path, mode);
+    const data = JSON.stringify(props, (key, value) => {
+      if (
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "boolean" ||
+        Number.isFinite(value) ||
+        Array.isArray(value) ||
+        (typeof value === "object" &&
+          !isValidElement(value) &&
+          Object.getPrototypeOf(value) === Object.prototype)
+      ) {
+        return value;
+      }
+      throw new TypeError(`${path}: island prop "${key}" must be JSON data`);
+    });
+    return (
+      <div data-island={id} data-props={data}>
+        <Islands.Provider value={null}>
+          <Component {...JSON.parse(data)} />
+        </Islands.Provider>
+      </div>
+    );
+  };
+}
+
+/** Wrap a default export to hydrate just this component in the browser. */
+export function island<P extends object>(
+  meta: ImportMeta,
+  Component: ComponentType<P>,
+  when: Hydration = "load",
+) {
+  return process.browser ? Component : interactive(Component, meta.path, when);
+}
+
+/** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */
+export function enhance<P extends object>(meta: ImportMeta, Component: ComponentType<P>, client: string) {
+  return interactive(Component, Bun.resolveSync(client, meta.dir), "enhance");
+}

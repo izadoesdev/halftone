@@ -1,0 +1,157 @@
+# Halftone
+
+Halftone is a small [Bun](https://bun.com/) framework for building websites with Preact. It renders HTML at build time or on request. Static pages ship zero JavaScript by default. A page with a copy button can load just the handler, and a stateful component can hydrate on its own.
+
+I built Halftone for [my portfolio](https://www.izadoesdev.com/). The [example](example/site.tsx) shows two pages sharing one layout, one with an interactive button and one with no client code.
+
+## Install
+
+In a Bun project, install the tagged GitHub release with Bun 1.4.5 or later.
+
+```sh
+bun add preact@11 github:izadoesdev/halftone#v0.1.0
+bun add --dev @types/bun
+```
+
+Use the [example TypeScript settings](tsconfig.json). The important options are `"jsx": "react-jsx"` and `"jsxImportSource": "preact"`. Add `dist/` and `.halftone-cache/` to your `.gitignore`.
+
+## Write a site
+
+Create `site.tsx` at your project root.
+
+```tsx
+import type { Site } from "halftonejs";
+
+const posts = [{ slug: "first", title: "First post", text: "Hello!" }];
+
+export default {
+  layout: ({ children }) => <main>{children}</main>,
+  pages: [
+    {
+      path: "/",
+      title: "Notes",
+      body: posts.map(post => <a key={post.slug} href={`/${post.slug}/`}>{post.title}</a>),
+    },
+    ...posts.map(post => ({
+      path: `/${post.slug}/`,
+      title: post.title,
+      body: <article><h1>{post.title}</h1><p>{post.text}</p></article>,
+    })),
+    { path: "/404", title: "Page not found", body: <a href="/">Back to notes</a> },
+  ],
+} satisfies Site;
+```
+
+Run `bun run halftone dev` and open [localhost:4381](http://127.0.0.1:4381/). Edit the site and refresh. Each request loads a fresh [Bun module graph](https://bun.com/docs/runtime/module-graph), including after a build error.
+
+| Command | What it does |
+| --- | --- |
+| `bun run halftone dev` | Rebuilds on each page request. |
+| `bun run halftone build` | Writes HTML and fingerprinted assets to `dist/`. A failed build leaves the previous site intact. |
+| `bun run halftone start` | Serves the built site from memory. Restart after rebuilding. |
+
+Each command accepts an optional site directory. Both servers default to `127.0.0.1:4381`, so stop dev before running start. Set `PORT` to change the port. The built server also accepts `HOST`.
+
+## Pages and assets
+
+- Use top-level `await` for build-time data. The layout receives `path` and `children`. A page can override the site's `description`.
+- Provide a home page at `/`. Other routes use lowercase letters, digits and hyphens in slash-separated segments. Halftone writes directory indexes and redirects to trailing slashes. The optional `/404` entry provides the error page.
+- Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
+- Local images, favicon links and download links use `./` paths relative to the site directory. Use regular files without hidden segments or symlinks. Treat the site module and its markup as trusted build inputs.
+- Write `<img src="./photo.jpg" width={320} alt="…" />`. Halftone uses [Bun.Image](https://bun.com/docs/runtime/image) for PNG, JPEG and WebP, infers missing height and generates up to 1× and 2× candidates without upscaling. It keeps the original when smaller. Set `sizes` for responsive layouts and leave `srcset` to Halftone. Omit width to copy the file unchanged. Mark a critical local image with `fetchpriority="high"` for a matching responsive preload. Use `loading="lazy"` for offscreen images.
+
+## Attach a browser control
+
+Use `enhance` when the browser only needs to attach behavior to the HTML. In [copy.tsx](example/copy.tsx) Preact renders the install command and button on the server.
+
+```tsx
+import { enhance } from "halftonejs";
+
+function Install({ command }: { command: string }) {
+  return <div><code>{command}</code><button type="button">Copy</button></div>;
+}
+
+export default enhance(import.meta, Install, "./copy.client.ts");
+```
+
+Halftone bundles the default export of [copy.client.ts](example/copy.client.ts) and calls it once per instance with the wrapper element and JSON props. That module can use TypeScript, browser APIs and dynamic `import()`. The example handles clipboard errors and ships no Preact runtime.
+
+## Hydrate a Preact component
+
+Put the component in its own file, for example `counter.tsx`.
+
+```tsx
+import { useState } from "preact/hooks";
+import { island } from "halftonejs";
+
+function Counter({ start }: { start: number }) {
+  const [count, setCount] = useState(start);
+  return <button onClick={() => setCount(count + 1)}>{count}</button>;
+}
+
+export default island(import.meta, Counter);
+```
+
+Import the default export and use `<Counter start={1} />` in a page. Halftone renders the initial HTML, bundles the interactive components used on that page and hydrates each instance in its own div. Keep browser-only work in events or effects. Pass public JSON data as props. Define callbacks inside the component. Use ordinary Preact children inside it and avoid nesting islands.
+
+The optional third argument to `island` sets when to load the component.
+
+- `"load"` is the default. Use it for immediately interactive controls.
+- `"visible"` starts loading within 200 pixels of the viewport. Browsers without an intersection observer load immediately.
+- `"idle"` waits for a browser idle period with a 1.5 second timeout. It falls back to a timer.
+
+Deferred components still have server-rendered HTML. Choose native links or immediate loading for controls that must handle the first click.
+
+## Render fresh HTML on Bun
+
+Keep public content in `body` and add an async `render` function to the page when the HTML depends on the incoming request.
+
+```tsx
+{
+  path: "/search/",
+  title: "Search",
+  body: <SearchResults query="" />,
+  render: async (request: Request) => {
+    const query = new URL(request.url).searchParams.get("q") ?? "";
+    return <SearchResults query={query} />;
+  },
+}
+```
+
+Both Bun servers render the request inside the same layout. Live HTML uses `private, no-store` and can use fast gzip. The static fallback defines which client modules and local image sizes are available. Include them there so Halftone can bundle everything ahead of time. Use absolute public image URLs for assets only known at request time.
+
+Deploy the site source, dependencies and `dist/` together for request rendering. Keep `dist/.halftone` with the build. A static host serves the fallback HTML only. Put per-request data access inside `render`, since top-level module code runs at build or startup.
+
+## Watch page weight
+
+Each build reports raw HTML bytes and the size of initial minified app JavaScript per page. Set `maxClientBytes: 8192` on the site to fail the build if any page exceeds 8 KiB of initial app JS. The count includes static dependencies of the generated entry and excludes lazy chunks, inline scripts and external analytics. Measure actual transferred bytes separately in the browser.
+
+## Deployment
+
+A static host only needs the contents of `dist/`, directory indexes and a `404.html` error page. Keep your own files outside `dist/`.
+
+The build prepares Brotli and gzip variants for compressible files in `.halftone-cache/http/`, reuses unchanged content and prunes old variants. Keep that directory outside the public root. Bring it alongside `dist/` for fast startup on Bun. Without the cache, Bun recomputes the variants at startup. Static hosts and CDNs handle their own compression.
+
+The production server stores a snapshot in memory and registers exact [Bun routes](https://bun.com/docs/runtime/http/routing). HTML and public files support ETag revalidation. Fingerprinted assets can be cached for a year. Memory use grows with the built site, so host large downloads separately.
+
+Files in `public/` keep their root-relative URLs, including references in CSS. Use simple file names with extensions and keep private material outside this folder. HTML and the `/_halftone/` and `/api/` prefixes are reserved. Public files revalidate on the Bun server.
+
+For an optional live data endpoint, export `GET(request: Request)` returning a Response or Promise<Response> from `api/data.ts`. Both Bun servers handle `/api/data`. Use lowercase letters, digits and hyphens in endpoint names. Restart after changing an endpoint. Deploy the endpoint separately when hosting `dist/` as static files.
+
+## Run the example and tests
+
+```sh
+git clone https://github.com/izadoesdev/halftone.git
+cd halftone
+bun install --frozen-lockfile
+bun check
+bun test
+bun run build
+bun run dev
+```
+
+Open [the example](http://127.0.0.1:4381/). The build log reports the initial JavaScript size of each page.
+
+## License
+
+[MIT](LICENSE) © Issa Nassar
