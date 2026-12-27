@@ -21,6 +21,7 @@ import type { LlmsConfig } from "./llms";
 import type { UserAgentDetectionConfig } from "./negotiate";
 import type { Metadata, WebManifest } from "./seo";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
+import type { CacheStore } from "./shared/cache-store";
 export type {
   HeaderRule,
   LlmsConfig,
@@ -162,6 +163,12 @@ export interface Page {
   action?(request: Request, context: Context): unknown;
   /** Share one rendered page between visitors and refresh it in the background after this many seconds. */
   revalidate?: number;
+  /** Extra stale-while-revalidate window in seconds after revalidate (default max(revalidate, 86400)). */
+  swr?: number;
+  /** Cache tags attached to this shared page for revalidateTag() and CDN Cache-Tag. */
+  tags?: readonly string[];
+  /** Query parameter names included in this shared page's cache key and render Request. */
+  cacheQuery?: readonly string[];
   /** Fallback shown while an async render() streams on live GET requests. */
   loading?: ComponentChildren | ComponentType;
   /** Route error boundary rendered when render() or SSR throws. */
@@ -229,6 +236,8 @@ export interface Site {
   headers?: HeaderRule[];
   /** Validated environment variables from defineEnv(). Exposes only PUBLIC_* to browser bundles and guards server secrets. */
   env?: DefinedEnv;
+  /** Shared cache store for both revalidate pages and cached() data (defaults to bounded in-memory LRU). */
+  cache?: CacheStore;
 }
 
 type ImageProps = JSX.IntrinsicElements["img"] & {

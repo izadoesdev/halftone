@@ -9,14 +9,23 @@ export interface CacheEntry {
   createdAt: number;
   staleAt: number;
   expireAt: number;
+  monoAt?: number;
 }
 
 export interface CacheStore {
+  readonly shared?: boolean;
+  /** Monotonic mutation counter for local stores so L1 caches can skip store.get() when unchanged. */
+  version?(): number;
   get(key: string): CacheEntry | undefined | Promise<CacheEntry | undefined>;
-  set(key: string, entry: CacheEntry): void | Promise<void>;
+  set(
+    key: string,
+    entry: CacheEntry,
+    expectedGens?: ReadonlyMap<string, number>,
+  ): boolean | void | Promise<boolean | void>;
   delete(key: string): void | Promise<void>;
   deleteByPrefix?(prefix: string): void | Promise<void>;
   deleteByTag(tag: string, mode: "stale" | "expire"): void | Promise<void>;
+  getTagGens?(tags: readonly string[]): ReadonlyMap<string, number> | Promise<ReadonlyMap<string, number>>;
   clear?(): void | Promise<void>;
   close?(): void | Promise<void>;
 }
@@ -24,89 +33,154 @@ export interface CacheStore {
 export interface MemoryCacheStoreOptions {
   maxEntries?: number;
   maxBytes?: number;
+  maxTagGens?: number;
 }
 
 function entryBytes(key: string, entry: CacheEntry): number {
   let bytes = Buffer.byteLength(key) + Buffer.byteLength(entry.value) + 64;
-  for (const t of entry.tags) bytes += Buffer.byteLength(t);
+  for (const tag of entry.tags) bytes += Buffer.byteLength(tag);
   return bytes;
 }
 
-/** Bounded LRU in-memory CacheStore with reverse tag index. */
+/** Bounded LRU in-memory CacheStore with monotonic expiry, reverse tag index, and bounded tag generations. */
 export function memoryCacheStore(options: MemoryCacheStoreOptions = {}): CacheStore {
   const maxEntries = options.maxEntries ?? 1000;
   const maxBytes = options.maxBytes ?? 50 * 1024 * 1024;
-  const store = new Map<string, { entry: CacheEntry; bytes: number }>();
-  const tagIndex = new Map<string, Set<string>>();
-  let totalBytes = 0;
+  const maxTagGens = options.maxTagGens ?? 10_000;
+  if (
+    !Number.isFinite(maxEntries) ||
+    maxEntries < 0 ||
+    !Number.isFinite(maxBytes) ||
+    maxBytes < 0 ||
+    !Number.isFinite(maxTagGens) ||
+    maxTagGens < 1
+  ) {
+    throw new RangeError("Cache store budget limits must be non-negative finite numbers");
+  }
 
-  function removeKey(key: string) {
-    const existing = store.get(key);
+  const entries = new Map<string, { entry: CacheEntry; bytes: number }>();
+  const tagIndex = new Map<string, Set<string>>();
+  const tagGens = new Map<string, number>();
+  let tagGenFloor = 0;
+  let totalBytes = 0;
+  let mutationVersion = 0;
+
+  function removeKey(key: string): void {
+    const existing = entries.get(key);
     if (!existing) return;
     totalBytes -= existing.bytes;
-    store.delete(key);
+    entries.delete(key);
     for (const tag of existing.entry.tags) {
-      const set = tagIndex.get(tag);
-      if (set) {
-        set.delete(key);
-        if (set.size === 0) tagIndex.delete(tag);
+      const keysForTag = tagIndex.get(tag);
+      if (keysForTag) {
+        keysForTag.delete(key);
+        if (keysForTag.size === 0) tagIndex.delete(tag);
       }
     }
   }
 
+  function pruneTagGens(): void {
+    if (tagGens.size <= maxTagGens) return;
+    const dropCount = Math.max(1, Math.floor(maxTagGens * 0.1));
+    for (let i = 0; i < dropCount; i++) {
+      const oldest = tagGens.entries().next().value;
+      if (!oldest) break;
+      const [oldTag, oldGen] = oldest;
+      tagGens.delete(oldTag);
+      if (oldGen > tagGenFloor) tagGenFloor = oldGen;
+    }
+  }
+
   return {
+    shared: false,
+    version: () => mutationVersion,
     get(key) {
-      const hit = store.get(key);
+      const hit = entries.get(key);
       if (!hit) return undefined;
-      if (Date.now() >= hit.entry.expireAt) {
+      const { entry } = hit;
+      const expired =
+        entry.monoAt !== undefined
+          ? performance.now() - entry.monoAt >= entry.expireAt - entry.createdAt
+          : Date.now() >= entry.expireAt;
+      if (expired) {
         removeKey(key);
+        mutationVersion++;
         return undefined;
       }
-      store.delete(key);
-      store.set(key, hit);
-      return hit.entry;
+      entries.delete(key);
+      entries.set(key, hit);
+      return entry;
     },
-    set(key, entry) {
+    getTagGens(tags) {
+      const snapshot = new Map<string, number>();
+      for (const tag of tags) snapshot.set(tag, tagGens.get(tag) ?? tagGenFloor);
+      return snapshot;
+    },
+    set(key, entry, expectedGens) {
+      if (expectedGens) {
+        for (const [tag, expected] of expectedGens) {
+          if ((tagGens.get(tag) ?? tagGenFloor) > expected) return false;
+        }
+      }
+      const normalized: CacheEntry = {
+        ...entry,
+        tags: [...new Set(entry.tags)],
+        monoAt: entry.monoAt ?? performance.now(),
+      };
+      const bytes = entryBytes(key, normalized);
+      if (maxEntries === 0 || bytes > maxBytes) return false;
       removeKey(key);
-      const bytes = entryBytes(key, entry);
-      if (bytes > maxBytes) return;
-      while (store.size >= maxEntries || totalBytes + bytes > maxBytes) {
-        const oldest = store.keys().next().value;
-        if (oldest === undefined) break;
-        removeKey(oldest);
+      while (entries.size > 0 && (entries.size >= maxEntries || totalBytes + bytes > maxBytes)) {
+        const oldestKey = entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        removeKey(oldestKey);
       }
-      store.set(key, { entry: { ...entry, tags: [...entry.tags] }, bytes });
+      entries.set(key, { entry: normalized, bytes });
       totalBytes += bytes;
-      for (const tag of entry.tags) {
-        let set = tagIndex.get(tag);
-        if (!set) tagIndex.set(tag, (set = new Set()));
-        set.add(key);
+      for (const tag of normalized.tags) {
+        let keysForTag = tagIndex.get(tag);
+        if (!keysForTag) {
+          keysForTag = new Set();
+          tagIndex.set(tag, keysForTag);
+        }
+        keysForTag.add(key);
       }
+      mutationVersion++;
+      return true;
     },
     delete(key) {
       removeKey(key);
+      mutationVersion++;
     },
     deleteByPrefix(prefix) {
-      for (const key of [...store.keys()]) {
+      for (const key of [...entries.keys()]) {
         if (key.startsWith(prefix)) removeKey(key);
       }
+      mutationVersion++;
     },
     deleteByTag(tag, mode) {
-      const keys = tagIndex.get(tag);
-      if (!keys) return;
-      for (const key of [...keys]) {
-        if (mode === "expire") {
-          removeKey(key);
-        } else {
-          const hit = store.get(key);
-          if (hit) hit.entry.staleAt = 0;
+      const nextGen = Math.max(tagGens.get(tag) ?? tagGenFloor, tagGenFloor) + 1;
+      tagGens.delete(tag);
+      tagGens.set(tag, nextGen);
+      pruneTagGens();
+      const keysForTag = tagIndex.get(tag);
+      if (keysForTag) {
+        for (const key of [...keysForTag]) {
+          if (mode === "expire") {
+            removeKey(key);
+          } else {
+            const hit = entries.get(key);
+            if (hit) hit.entry.staleAt = 0;
+          }
         }
       }
+      mutationVersion++;
     },
     clear() {
-      store.clear();
+      entries.clear();
       tagIndex.clear();
       totalBytes = 0;
+      mutationVersion++;
     },
   };
 }

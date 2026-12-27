@@ -186,6 +186,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       const req = checked !== rawReq ? setPeer(checked, rawReq) : checked;
       const reqStart = performance.now();
       const urlPath = new URL(req.url).pathname;
+      if (urlPath === "/_bloodjet/cache") return (await import("./mcp-dev")).devCacheView(req);
       if (urlPath === "/_bloodjet/mcp" || urlPath.endsWith("/_bloodjet/mcp")) {
         const cfg = site.config();
         if (urlPath === "/_bloodjet/mcp" || (cfg?.basePath && urlPath === cfg.basePath + "/_bloodjet/mcp")) {
@@ -220,7 +221,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       }
       if (response?.headers.get("Content-Type")?.startsWith("text/html")) {
         const headers = new Headers(response.headers);
-        headers.set("Server-Timing", `bloodjet;desc="${builds.get(req) ?? ""}"`);
+        headers.append("Server-Timing", `bloodjet;desc="${builds.get(req) ?? ""}"`);
         return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
       }
       return response;

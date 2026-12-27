@@ -8,7 +8,7 @@ Bloodjet is a fast Bun web framework that renders static HTML at build time, dyn
 - `bloodjet/seo` — JSON-LD helpers (`article`, `blogPosting`, `webSite`, `organization`, `person`, `product`, `breadcrumbs`, `breadcrumbsFromPath`, `graph`, `serializeJsonLd`, ...), `htmlToMarkdown`, `AI_SEARCH_BOTS`, `AI_TRAINING_BOTS`, `submitIndexNow`
 - `bloodjet/mcp` — opt-in Streamable HTTP (`2026-07-28`, `2025-11-25`, `2025-06-18`) MCP server (`createMcpHandler`, `defineTool`, `defineResource`, `pageResources`)
 - `bloodjet/build` — `cacheJSON`, `compile`
-- `bloodjet/server` — `revalidate`
+- `bloodjet/server` — `cached`, `revalidate`, `revalidateTag`, `dedupe`, `after`, `memoryCacheStore`, `sqliteCacheStore`, `redisCacheStore`
 - `bloodjet/prefetch` — `onIntent`
 - `bloodjet/test` — `createTestApp`, `renderIsland`, `TestClient`
 
@@ -96,6 +96,7 @@ export default {
 ## Further Reading
 
 - [Routing, Forms & Middleware](./routing-and-forms.md)
+- [Caching, Revalidation, Dedupe & after()](./caching.md)
 - [SEO, Sitemaps, Markdown Twins & MCP](./seo-and-agents.md)
 - [Sign-In & Authentication](./sign-in.md)
 - [CLI & Dev MCP](./cli-and-dev.md)

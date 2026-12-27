@@ -237,7 +237,12 @@ async function main() {
         const server = await (await import("./serve")).start(root, port, isWorker);
         if (isWorker) process.send!({ ready: true });
         else console.log(serverLine("start", server.url));
-        process.once("SIGTERM", () => server.stop().then(() => process.exit()));
+        process.once("SIGTERM", () =>
+          server
+            .stop()
+            .then(() => import("./shared/request-scope").then((m) => m.drainPendingAfter(5000)))
+            .finally(() => process.exit()),
+        );
       }
     } else {
       const hint = suggestCommand(command);

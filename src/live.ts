@@ -39,9 +39,30 @@ import {
 } from "./negotiate";
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
 import type { ResolvedConfig } from "./rules";
-import { tellWorkers } from "./workers";
 import { createRouteMatcher, type RouteMatcher, type RouteParamsRecord } from "./route-match";
 import type { FileEndpoint } from "./routes";
+import {
+  assertNotCaching,
+  buildCdnHeaders,
+  cacheFetch,
+  filterQueryString,
+  formatCacheStatus,
+  getCacheStore,
+  isCacheTraceOn,
+  isPrivateHeaders,
+  memoL1,
+  memoryCacheStore,
+  normalizePath,
+  patchHeaders,
+  revalidate,
+  runPageScope,
+  runSyncRequestScope,
+  setCacheStore,
+  setCacheTrace,
+  type CacheEntry,
+  type CacheStore,
+} from "./batteries/cache";
+export { revalidate };
 import { Defer, notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
 type Params = RouteParamsRecord;
@@ -68,18 +89,25 @@ class ReqContext implements RequestContext {
     return this as unknown as Context;
   }
   get locals(): Record<string, unknown> {
+    assertNotCaching("locals");
     return (this._locals ??= {});
   }
   get cookies(): Bun.CookieMap {
+    assertNotCaching("cookies");
     return (this._cookies ??= new Bun.CookieMap(this._req.headers.get("cookie") ?? ""));
   }
   send(response: Response): Response {
     const changes = this._cookies?.toSetCookieHeaders();
     if (!changes?.length) return response;
-    // Responses such as Response.redirect() can have immutable headers.
     const { status, statusText } = response;
     const copy = new Response(response.body, { status, statusText, headers: response.headers });
     for (const cookie of changes) copy.headers.append("Set-Cookie", cookie);
+    if (!copy.headers.get("Cache-Control")?.toLowerCase().includes("no-store")) {
+      copy.headers.set("Cache-Control", "private, no-store");
+      copy.headers.delete("CDN-Cache-Control");
+      copy.headers.delete("Cache-Tag");
+      copy.headers.delete("Vercel-Cache-Tag");
+    }
     return copy;
   }
 }
@@ -99,13 +127,27 @@ function isView(reply: unknown): reply is View {
 type SharedPair = {
   html: Handler;
   personal?: (request: Request, params: Params, current?: RequestContext) => Response | Promise<Response>;
+  plainBytes: Uint8Array<ArrayBuffer>;
   markdown?: Handler;
   markdownExplicit?: Handler;
 };
-type Entry = { expires: number; respond?: SharedPair; pending?: Promise<SharedPair> };
-const entries = new Map<string, Entry>();
-const maxEntries = 1000;
-const explicitMdRequests = new WeakSet<Request>();
+type StoredPage = {
+  html: string;
+  headers: Record<string, string>;
+  md?: string;
+  mdHeaders?: Record<string, string>;
+  mdExpHeaders?: Record<string, string>;
+};
+type SecondBake = { sec: number; plain?: Response; gzip?: Response; br?: Response };
+type FastPageSlot = {
+  store: CacheStore;
+  storeVersion: number;
+  entry: CacheEntry;
+  pair: SharedPair;
+  monoAt: number;
+  ttlMs: number;
+  bake: SecondBake;
+};
 let peerOn = false;
 const peers = new WeakMap<Request, [Bun.Server<unknown>, Request]>();
 export const enablePeers = () => {
@@ -122,14 +164,28 @@ export const requestIp = (req: Request) => {
   return p?.[0].requestIP(p[1])?.address;
 };
 
-/** Drop the shared copies of a page, for every query string, so the next visit renders it again. */
-export async function revalidate(path: string) {
-  clear(path);
-  await tellWorkers(path);
+const explicitMdRequests = new WeakSet<Request>();
+const sharedHandlers = new WeakSet<Handler>();
+const warnedUnlistedQuery = new Set<string>();
+
+function pickSimpleEncoding(request: Request, compress: boolean): "plain" | "br" | "gzip" | null {
+  if (!compress) return "plain";
+  const acceptEncoding = request.headers.get("accept-encoding");
+  if (!acceptEncoding) return "plain";
+  if (acceptEncoding.includes(";")) return null;
+  if (acceptEncoding.includes("br")) return "br";
+  if (acceptEncoding.includes("gzip")) return "gzip";
+  return "plain";
 }
-export function clear(path: string) {
-  const clean = (v: string) => v.replace(/\/?$/, "/");
-  for (const url of entries.keys()) if (clean(new URL(url).pathname) === clean(path)) entries.delete(url);
+
+function hasPreconditionOrRange(headers: Headers): boolean {
+  return (
+    headers.has("if-none-match") ||
+    headers.has("if-modified-since") ||
+    headers.has("if-match") ||
+    headers.has("if-unmodified-since") ||
+    headers.has("range")
+  );
 }
 
 function shared(
@@ -138,150 +194,310 @@ function shared(
   page: (view: View, request: Request) => Promise<{ html: string; personal?: PersonalRenderer }>,
   config: ResolvedConfig,
   opts: {
+    dev: boolean;
     preview: boolean;
     mdEnabled: boolean;
     detector: AgentDetector | null;
     varyHeader: string;
     llmsPath?: string;
     origin?: string;
+    swr?: number;
+    tags?: readonly string[];
+    cacheQuery?: readonly string[];
     toMarkdown: (rawHtml: string, pagePath: string, params: Params, view: View) => Promise<string | null>;
   },
 ): Handler {
-  async function refresh(url: string, entry: Entry, params: Params): Promise<SharedPair> {
-    const request = new Request(url);
-    const reply = await render(request, params);
-    const status = reply instanceof Response ? reply.status : (reply.status ?? 200);
-    if (entry.respond && status >= 500) throw new Error(`Shared page refresh returned HTTP ${status}`);
-    if (reply instanceof Response || status !== 200) {
-      if (entries.get(url) === entry) entries.delete(url);
-      if (reply instanceof Response) return { html: () => reply.clone() };
-      const rendered = await page(reply, request);
-      const htmlStr = rendered.html.includes("data-ai-only")
-        ? (await import("./markdown")).stripAgentOnlyHtml(rendered.html)
-        : rendered.html;
-      return { html: (req: Request) => privatePage(req, { html: htmlStr }, reply.status, reply.headers) };
-    }
-    const renderedDoc = await page(reply, request);
-    const rawHtml = renderedDoc.html;
-    const pagePath = stripBasePath(pathnameOf(url), config.basePath);
-    const twinPath = toMarkdownPath(pagePath);
-    const canonical = opts.origin ? buildCanonicalUrl(pagePath, opts.origin, config) : config.basePath + pagePath;
-    let mdText: string | null = null;
-    if (opts.mdEnabled) {
-      try {
-        mdText = await opts.toMarkdown(rawHtml, pagePath, params, reply);
-      } catch (err) {
-        console.error(redactError(err));
+  const staticTags = opts.tags ? [...new Set(opts.tags.filter(Boolean))] : [];
+  const safeOrigin = (opts.origin ?? "http://localhost").replace(/\/+$/, "");
+  const fastSlots = new Map<string, FastPageSlot>();
+  const urlFast = new Map<string, FastPageSlot>();
+
+  function buildPair(store: CacheStore, key: string, raw: string): SharedPair | Promise<SharedPair> {
+    return memoL1<SharedPair>(store, key, raw, async () => {
+      const stored = JSON.parse(raw) as StoredPage;
+      const cache = uncached;
+      const plainBytes = new TextEncoder().encode(stored.html) as Uint8Array<ArrayBuffer>;
+      const html = await asset(cache, new Blob([plainBytes], { type: "text/html;charset=utf-8" }), stored.headers, 200);
+      let markdown: Handler | undefined;
+      let markdownExplicit: Handler | undefined;
+      if (stored.md !== undefined && stored.mdHeaders && stored.mdExpHeaders) {
+        [markdown, markdownExplicit] = await Promise.all([
+          asset(cache, new Blob([stored.md], { type: "text/markdown; charset=utf-8" }), stored.mdHeaders, 200),
+          asset(cache, new Blob([stored.md], { type: "text/markdown; charset=utf-8" }), stored.mdExpHeaders, 200),
+        ]);
+      }
+      return { html, plainBytes, markdown, markdownExplicit };
+    });
+  }
+
+  function tryFastHtml(slot: FastPageSlot | undefined, store: CacheStore, request: Request): Response | null {
+    if (!slot || slot.store !== store || slot.storeVersion !== store.version!()) return null;
+    const ageMs = performance.now() - slot.monoAt;
+    if (ageMs >= slot.ttlMs || slot.entry.staleAt === 0) return null;
+    const accept = request.headers.get("accept");
+    const checkMd =
+      slot.pair.markdown !== undefined && ((accept !== null && accept.includes("markdown")) || opts.detector !== null);
+    if (checkMd && wantsMarkdown(request, opts.detector)) return null;
+    if (request.method !== "GET" || hasPreconditionOrRange(request.headers)) return null;
+    const encoding = pickSimpleEncoding(request, true);
+    if (encoding === null) return null;
+    const ageSec = (ageMs / 1000) | 0;
+    if (slot.bake.sec !== ageSec) slot.bake = { sec: ageSec };
+    let baked = slot.bake[encoding];
+    if (!baked) {
+      const base = slot.pair.html(request) as Response;
+      const hdrs = Object.fromEntries(base.headers);
+      hdrs["cache-status"] = formatCacheStatus("hit", "fresh", slot.ttlMs, ageMs);
+      hdrs.age = String(ageSec);
+      if (encoding === "plain") {
+        baked = new Response(slot.pair.plainBytes, { status: base.status, headers: hdrs });
+        slot.bake.plain = baked;
+      } else {
+        const targetBake = slot.bake;
+        void base
+          .clone()
+          .bytes()
+          .then((bytes) => {
+            targetBake[encoding] = new Response(bytes, { status: base.status, headers: hdrs });
+          });
+        return patchHeaders(base, (headers) => {
+          headers.set("Cache-Status", hdrs["cache-status"]);
+          headers.set("Age", hdrs.age);
+        });
       }
     }
-    const extraPersonalHeaders = new Headers({
-      ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
-      ...(mdText !== null
-        ? { Vary: opts.varyHeader, Link: htmlLinkHeader(twinPath, config.basePath, opts.llmsPath) }
-        : {}),
-    });
-    if (reply.headers) setHeaders(extraPersonalHeaders, reply.headers);
-    if (extraPersonalHeaders.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
-    let htmlAsset: Handler;
-    let personalHandler: SharedPair["personal"];
-    if (renderedDoc.personal) {
-      const renderVisitor = renderedDoc.personal;
-      const personalExtra = [...extraPersonalHeaders].length ? extraPersonalHeaders : undefined;
-      personalHandler = (req, p, passed) => {
-        if (req.method === "HEAD") {
-          const h = new Headers({
-            "Content-Type": "text/html;charset=utf-8",
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-          });
-          if (personalExtra) setHeaders(h, personalExtra);
-          return new Response(null, { status: 200, headers: h });
-        }
-        const ctx = passed?.value ?? new ReqContext(req, p);
-        const out = renderVisitor(req, ctx as Context);
-        const finish = async (doc: { html: string; parts?: Parts }) => {
-          const cleaned = doc.html.includes("data-ai-only")
-            ? { html: (await import("./markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
-            : doc;
-          return privatePage(req, cleaned, 200, personalExtra);
-        };
-        return "then" in out ? out.then(finish) : finish(out);
-      };
-      htmlAsset = () => new Response(null, { status: 500 });
-    } else {
-      const htmlHeaders = new Headers({
-        "Content-Type": "text/html;charset=utf-8",
-        "Cache-Control": "public, no-cache",
-        "X-Content-Type-Options": "nosniff",
-      });
-      setHeaders(htmlHeaders, extraPersonalHeaders);
-      const cleanHtml = rawHtml.includes("data-ai-only")
-        ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml)
-        : rawHtml;
-      htmlAsset = await asset(
-        uncached,
-        new Blob([cleanHtml], { type: "text/html;charset=utf-8" }),
-        Object.fromEntries(htmlHeaders),
-        200,
-      );
-    }
-    let markdown: Handler | undefined, markdownExplicit: Handler | undefined;
-    if (mdText !== null) {
-      const { estimateTokens } = await import("./markdown");
-      const baseMd: Record<string, string> = {
-        "Content-Type": "text/markdown; charset=utf-8",
-        "Cache-Control": "public, no-cache",
-        "X-Content-Type-Options": "nosniff",
-        "X-Markdown-Tokens": String(estimateTokens(mdText)),
-        Vary: opts.varyHeader,
-        Link: markdownLinkHeader(canonical, config.basePath, opts.llmsPath),
-        ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
-      };
-      [markdown, markdownExplicit] = await Promise.all([
-        asset(uncached, new Blob([mdText], { type: "text/markdown; charset=utf-8" }), baseMd, 200),
-        asset(
-          uncached,
-          new Blob([mdText], { type: "text/markdown; charset=utf-8" }),
-          { ...baseMd, "X-Robots-Tag": opts.preview ? "noindex, nofollow" : "noindex" },
-          200,
-        ),
-      ]);
-    }
-    const pair: SharedPair = { html: htmlAsset, personal: personalHandler, markdown, markdownExplicit };
-    entry.respond = pair;
-    entry.expires = Date.now() + seconds * 1000;
-    return pair;
+    return baked.clone();
   }
-  return (request, params = {}, passed) => {
+
+  const handler: Handler = (request, params = {}, current) => {
+    const store = getCacheStore();
     const explicitMd = explicitMdRequests.has(request);
     const url = request.url;
-    const entry = entries.get(url) ?? { expires: 0 };
-    entries.delete(url);
-    entries.set(url, entry);
-    if (entries.size > maxEntries) entries.delete(entries.keys().next().value!);
-    if (Date.now() >= entry.expires) {
-      const stale = !!entry.respond;
-      entry.pending ??= refresh(url, entry, params)
-        .catch((err) => {
-          if (!stale) throw err;
-          entry.expires = Date.now() + Math.min(seconds, 5) * 1000;
-          console.error(redactError(err));
-          return entry.respond!;
-        })
-        .finally(() => (entry.pending = undefined));
+    const canFast = !isCacheTraceOn() && !store.shared && !!store.version && !explicitMd;
+
+    if (canFast) {
+      const directHit = tryFastHtml(urlFast.get(url), store, request);
+      if (directHit) return directHit;
     }
-    const dispatch = (pair: SharedPair) =>
-      explicitMd
-        ? pair.markdownExplicit
-          ? pair.markdownExplicit(request)
-          : new Response("Page not found", { status: 404, headers: noStore })
-        : pair.markdown && wantsMarkdown(request, opts.detector)
-          ? pair.markdown(request)
-          : pair.personal
-            ? pair.personal(request, params, passed)
+
+    const queryIdx = url.indexOf("?");
+    const pathname = pathnameOf(url);
+    const rawSearch = queryIdx === -1 ? "" : url.slice(queryIdx);
+    const { canonicalSearch, unlisted } = rawSearch
+      ? filterQueryString(rawSearch, opts.cacheQuery)
+      : { canonicalSearch: "", unlisted: [] };
+    const normPath = normalizePath(pathname);
+    const key = `p:${normPath}\0${canonicalSearch}`;
+    const anonUrl = safeOrigin + pathname + canonicalSearch;
+
+    if (canFast) {
+      const keyHit = tryFastHtml(fastSlots.get(key), store, request);
+      if (keyHit) return keyHit;
+    }
+
+    const pathTag = `p:${normPath}`;
+    const baseSwr = opts.swr ?? Math.max(seconds, 86400);
+    return cacheFetch<SharedPair | Response | Promise<Response>>(
+      store,
+      "page",
+      key,
+      pathname,
+      seconds * 1000,
+      baseSwr * 1000,
+      [pathTag, ...staticTags.map((tag) => `u:${tag}`)],
+      async (hasStale) => {
+        const anonRequest = new Request(anonUrl);
+        if (opts.dev && unlisted.length > 0) {
+          Object.defineProperty(anonRequest, "url", {
+            get() {
+              const warnKey = `${pathname}:${unlisted.join(",")}`;
+              if (!warnedUnlistedQuery.has(warnKey)) {
+                warnedUnlistedQuery.add(warnKey);
+                console.warn(
+                  `[bloodjet] Shared page ${pathname} ignored unlisted query param(s) (${unlisted.join(", ")}). ` +
+                    `Add cacheQuery: [${unlisted.map((n) => JSON.stringify(n)).join(", ")}] to cache by them.`,
+                );
+              }
+              return anonUrl;
+            },
+          });
+        }
+
+        const { value: reply, collector } = await runPageScope(() => render(anonRequest, params));
+        const status = reply instanceof Response ? reply.status : (reply.status ?? 200);
+        if (hasStale && status >= 500) throw new Error(`Shared page refresh returned HTTP ${status}`);
+        if (reply instanceof Response || status !== 200) {
+          if (reply instanceof Response) {
+            return { value: { html: () => reply.clone(), plainBytes: new Uint8Array(0) }, bypass: `status-${status}` };
+          }
+          const rendered = await page(reply, anonRequest);
+          const stripped = rendered.html.includes("data-ai-only")
+            ? (await import("./markdown")).stripAgentOnlyHtml(rendered.html)
+            : rendered.html;
+          return {
+            value: {
+              html: (req) => privatePage(req, { html: stripped }, reply.status, reply.headers),
+              plainBytes: new Uint8Array(0),
+            },
+            bypass: `status-${status}`,
+          };
+        }
+
+        const replyHeaders = reply.headers ? new Headers(reply.headers) : undefined;
+        if (replyHeaders?.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
+        const renderedDoc = await page(reply, anonRequest);
+        const rawHtml = renderedDoc.html;
+        const cleanHtml = rawHtml.includes("data-ai-only")
+          ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml)
+          : rawHtml;
+        if (replyHeaders && isPrivateHeaders(replyHeaders)) {
+          return {
+            value: {
+              html: (req) => privatePage(req, { html: cleanHtml }, 200, reply.headers),
+              plainBytes: new Uint8Array(0),
+            },
+            bypass: "private-header",
+          };
+        }
+
+        const pagePath = stripBasePath(pathname, config.basePath);
+        const twinPath = toMarkdownPath(pagePath);
+        const canonical = opts.origin ? buildCanonicalUrl(pagePath, opts.origin, config) : config.basePath + pagePath;
+        let mdText: string | null = null;
+        if (opts.mdEnabled) {
+          try {
+            mdText = await opts.toMarkdown(rawHtml, pagePath, params, reply);
+          } catch (err) {
+            console.error(err);
+          }
+        }
+        const effectiveTtl = collector.minTtl !== undefined ? Math.min(seconds, collector.minTtl) : seconds;
+        const effectiveSwr = opts.swr ?? Math.max(effectiveTtl, 86400);
+        const userTags = [...new Set([...staticTags, ...collector.tags])];
+        const cdn = buildCdnHeaders(effectiveTtl, effectiveSwr, userTags, opts.cacheQuery);
+        const htmlHeaders = new Headers({
+          "Content-Type": "text/html;charset=utf-8",
+          ...cdn,
+          "X-Content-Type-Options": "nosniff",
+          ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
+          ...(mdText !== null
+            ? { Vary: opts.varyHeader, Link: htmlLinkHeader(twinPath, config.basePath, opts.llmsPath) }
+            : {}),
+        });
+        if (reply.headers) setHeaders(htmlHeaders, reply.headers);
+        if (htmlHeaders.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
+
+        const stored: StoredPage = { html: cleanHtml, headers: Object.fromEntries(htmlHeaders) };
+        if (mdText !== null) {
+          const { estimateTokens } = await import("./markdown");
+          const baseMd: Record<string, string> = {
+            "Content-Type": "text/markdown; charset=utf-8",
+            ...cdn,
+            "X-Content-Type-Options": "nosniff",
+            "X-Markdown-Tokens": String(estimateTokens(mdText)),
+            Vary: opts.varyHeader,
+            Link: markdownLinkHeader(canonical, config.basePath, opts.llmsPath),
+            ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
+          };
+          stored.md = mdText;
+          stored.mdHeaders = baseMd;
+          stored.mdExpHeaders = { ...baseMd, "X-Robots-Tag": opts.preview ? "noindex, nofollow" : "noindex" };
+        }
+        const raw = JSON.stringify(stored);
+        const builtPair = await buildPair(store, key, raw);
+        if (renderedDoc.personal) {
+          const renderVisitor = renderedDoc.personal;
+          const extraPersonal = new Headers({
+            ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
+            ...(mdText !== null
+              ? { Vary: opts.varyHeader, Link: htmlLinkHeader(twinPath, config.basePath, opts.llmsPath) }
+              : {}),
+          });
+          if (reply.headers) setHeaders(extraPersonal, reply.headers);
+          const personalExtra = [...extraPersonal].length ? extraPersonal : undefined;
+          builtPair.personal = (req, p, passed) => {
+            if (req.method === "HEAD") {
+              const h = new Headers({
+                "Content-Type": "text/html;charset=utf-8",
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+              });
+              if (personalExtra) setHeaders(h, personalExtra);
+              return new Response(null, { status: 200, headers: h });
+            }
+            const ctx = passed?.value ?? new ReqContext(req, p);
+            const res = renderVisitor(req, ctx as Context);
+            const finish = async (doc: { html: string; parts?: Parts }) => {
+              const cleaned = doc.html.includes("data-ai-only")
+                ? { html: (await import("./markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
+                : doc;
+              return privatePage(req, cleaned, 200, personalExtra);
+            };
+            return "then" in res ? res.then(finish) : finish(res);
+          };
+        }
+        return {
+          raw,
+          value: builtPair,
+          tags: [pathTag, ...userTags.map((tag) => `u:${tag}`)],
+          ttlMs: effectiveTtl * 1000,
+          swrMs: effectiveSwr * 1000,
+          gens: collector.gens,
+        };
+      },
+      (raw) => buildPair(store, key, raw),
+      (resolvedPair, outcome, reason, ttlMs, ageMs, entry) => {
+        const pair = resolvedPair as SharedPair;
+        if (
+          !pair.personal &&
+          !store.shared &&
+          store.version &&
+          entry &&
+          entry.monoAt !== undefined &&
+          (outcome === "hit" || outcome === "miss")
+        ) {
+          const nextSlot: FastPageSlot = {
+            store,
+            storeVersion: store.version(),
+            entry,
+            pair,
+            monoAt: entry.monoAt,
+            ttlMs,
+            bake: { sec: -1 },
+          };
+          fastSlots.delete(key);
+          fastSlots.set(key, nextSlot);
+          if (fastSlots.size > 256) fastSlots.delete(fastSlots.keys().next().value!);
+          if (unlisted.length === 0) {
+            urlFast.delete(url);
+            urlFast.set(url, nextSlot);
+            if (urlFast.size > 256) urlFast.delete(urlFast.keys().next().value!);
+          }
+        }
+        const statusHdr = formatCacheStatus(outcome, reason, ttlMs, ageMs);
+        const ageSec = outcome === "bypass" ? undefined : Math.floor(ageMs / 1000);
+        if (!explicitMd && !(pair.markdown && wantsMarkdown(request, opts.detector)) && pair.personal) {
+          return pair.personal(request, params, current);
+        }
+        const response = explicitMd
+          ? pair.markdownExplicit
+            ? pair.markdownExplicit(request)
+            : new Response("Page not found", { status: 404, headers: noStore })
+          : pair.markdown && wantsMarkdown(request, opts.detector)
+            ? pair.markdown(request)
             : pair.html(request);
-    return entry.respond ? dispatch(entry.respond) : entry.pending!.then(dispatch);
+        const attach = (res: Response) =>
+          patchHeaders(res, (headers) => {
+            headers.set("Cache-Status", statusHdr);
+            if (ageSec !== undefined) headers.set("Age", String(Math.max(0, ageSec)));
+          });
+        return response instanceof Promise ? response.then(attach) : attach(response);
+      },
+    ) as Response | Promise<Response>;
   };
+
+  sharedHandlers.add(handler);
+  return handler;
 }
 
 function pathnameOf(url: string) {
@@ -617,12 +833,16 @@ function pageRoute(
           (view, request) => Promise.resolve(html(view, request)),
           config,
           {
+            dev,
             preview: prepared.preview,
             mdEnabled,
             detector,
             varyHeader,
             llmsPath,
             origin: site.origin,
+            swr: page.swr,
+            tags: page.tags,
+            cacheQuery: page.cacheQuery,
             toMarkdown: convertToMarkdown,
           },
         )
@@ -722,6 +942,8 @@ function compileFileEndpoints(list: readonly FileEndpoint[]): Route[] {
 /** Everything that runs per request, most specific first. */
 export async function serverRoutes(root: string, files?: Files, dev = !!files) {
   const { root: projectRoot, srcDir, site, config, middleware, mwMatches, fileRoutes } = await loadSite(root);
+  setCacheStore(site.cache ?? memoryCacheStore());
+  if (dev) setCacheTrace(true);
   const distDir = resolve(projectRoot, config.distDir);
   const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
   const [legacyEndpoints, toStatusResponse] = await Promise.all([
@@ -795,6 +1017,22 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
           return current.send(toStatusResponse(reply) ?? (reply as Response));
         };
       }
+    }
+  }
+  const isDev = dev;
+  const attachTiming = isDev
+    ? async (res: Response, events: unknown[]) => {
+        const val = (await import("./mcp-dev")).formatServerTiming(
+          events as { kind: string; key: string; outcome: string; reason: string }[],
+        );
+        return patchHeaders(res, (headers) => headers.append("Server-Timing", val));
+      }
+    : undefined;
+  for (const route of routes) {
+    for (const [method, handle] of Object.entries(route.methods)) {
+      if (!isDev && method === "GET" && sharedHandlers.has(handle)) continue;
+      route.methods[method] = (req, params, cur) =>
+        runSyncRequestScope(req, () => handle(req, params, cur), attachTiming, isCacheTraceOn());
     }
   }
   // Fixed segments sort first, then :param (|), :opt? (~), *rest (\x7f), *rest? (\u0080).

@@ -1,6 +1,12 @@
-/** Shared request scope (dedupe + after) and Middleware composition helpers. */
+/** Shared request scope (dedupe + after + cache isolation) and Middleware composition helpers. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Middleware } from "../index";
+
+export interface PageCacheCollector {
+  tags: Set<string>;
+  gens: Map<string, number>;
+  minTtl?: number;
+}
 
 export interface RequestScope {
   request: Request;
@@ -9,31 +15,45 @@ export interface RequestScope {
   dedupe: Map<string, Promise<unknown>>;
   after: Array<() => unknown | Promise<unknown>>;
   draft?: boolean;
+  locked?: boolean;
+  collect?: PageCacheCollector;
+  cacheEvents?: unknown[];
 }
 
-const als = new AsyncLocalStorage<RequestScope>();
-const inFlight = new Set<Promise<void>>();
+const storage = new AsyncLocalStorage<RequestScope>();
+const inFlightAfter = new Set<Promise<void>>();
 
-export const getRequestScope = () => als.getStore();
+export const getRequestScope = () => storage.getStore();
 
-function drainScope(scope: RequestScope): Promise<void> {
+export function runInScope<T>(scope: RequestScope, fn: () => T): T {
+  return storage.run(scope, fn);
+}
+
+function trackAfterPromise(promise: Promise<void>): Promise<void> {
+  inFlightAfter.add(promise);
+  promise.finally(() => inFlightAfter.delete(promise));
+  return promise;
+}
+
+export function drainScope(scope: RequestScope, defer = false): Promise<void> {
   if (!scope.after.length) return Promise.resolve();
-  const run = (async () => {
+  const runWaves = async () => {
     while (scope.after.length) {
+      const batch = scope.after.splice(0);
       await Promise.all(
-        scope.after.splice(0).map(async (task) => {
-          try {
-            await task();
-          } catch (err) {
-            console.error("[bloodjet] after() failed:", err);
-          }
-        }),
+        batch.map((task) =>
+          storage.run(scope, async () => {
+            try {
+              await task();
+            } catch (err) {
+              console.error("[bloodjet] after() failed:", err);
+            }
+          }),
+        ),
       );
     }
-  })();
-  inFlight.add(run);
-  run.finally(() => inFlight.delete(run));
-  return run;
+  };
+  return trackAfterPromise(defer ? Promise.resolve().then(runWaves) : runWaves());
 }
 
 export async function runWithRequestScope<T>(
@@ -41,7 +61,7 @@ export async function runWithRequestScope<T>(
   fn: () => T | Promise<T>,
 ): Promise<{ result: T; drained: Promise<void> }> {
   const scope: RequestScope = { ...input, dedupe: new Map(), after: [] };
-  return als.run(scope, async () => {
+  return storage.run(scope, async () => {
     try {
       return { result: await fn(), drained: drainScope(scope) };
     } catch (err) {
@@ -52,33 +72,57 @@ export async function runWithRequestScope<T>(
 }
 
 export function after(task: () => unknown | Promise<unknown>): void {
-  const scope = als.getStore();
+  if (typeof task !== "function") throw new TypeError("after() expects a function");
+  const scope = storage.getStore();
   if (!scope) throw new Error("after() must be called inside a request scope.");
+  if (scope.locked) {
+    trackAfterPromise(
+      Promise.resolve().then(async () => {
+        try {
+          await task();
+        } catch (err) {
+          console.error("[bloodjet] after() failed:", err);
+        }
+      }),
+    );
+    return;
+  }
   scope.after.push(task);
 }
 
 export function dedupe<T>(key: string, load: () => T | Promise<T>): Promise<T> {
-  const scope = als.getStore();
+  const scope = storage.getStore();
   if (!scope) return Promise.resolve().then(load);
   const hit = scope.dedupe.get(key);
   if (hit) return hit as Promise<T>;
-  const p = Promise.resolve().then(load);
-  scope.dedupe.set(key, p);
-  return p;
+  const promise = Promise.resolve().then(load);
+  scope.dedupe.set(key, promise);
+  promise.then(undefined, () => {
+    if (scope.dedupe.get(key) === promise) scope.dedupe.delete(key);
+  });
+  return promise;
 }
 
 export async function drainPendingAfter(timeoutMs = 5000): Promise<void> {
-  if (!inFlight.size) return;
-  const all = Promise.allSettled([...inFlight]).then(() => {});
-  if (timeoutMs <= 0) return all;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new RangeError("drainPendingAfter timeoutMs must be >= 0");
+  }
+  if (!inFlightAfter.size) return;
+  const drainAll = async () => {
+    while (inFlightAfter.size) await Promise.allSettled([...inFlightAfter]);
+  };
+  if (timeoutMs === 0) return drainAll();
   let timer: Timer | undefined;
-  await Promise.race([
-    all,
-    new Promise<void>((r) => {
-      timer = setTimeout(r, timeoutMs);
-    }),
-  ]);
-  if (timer) clearTimeout(timer);
+  try {
+    await Promise.race([
+      drainAll(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export function composeMiddleware(...middlewares: readonly Middleware[]): Middleware {
@@ -90,7 +134,8 @@ export function composeMiddleware(...middlewares: readonly Middleware[]): Middle
       if (i <= index) throw new Error("next() called multiple times in middleware");
       index = i;
       const fn = middlewares[i];
-      return fn ? fn(request, context, () => Promise.resolve(dispatch(i + 1)) as Promise<Response>) : finalNext();
+      if (!fn) return finalNext();
+      return fn(request, context, () => Promise.resolve(dispatch(i + 1)) as Promise<Response>);
     };
     return dispatch(0);
   };

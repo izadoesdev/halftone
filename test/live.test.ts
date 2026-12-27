@@ -112,7 +112,7 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     await write(
       "site.tsx",
       `const state = globalThis[import.meta.dir];
-      export default { pages: [{ path: "/", meta: { title: "News" }, body: null, revalidate: 0.15, async render(request, context) {
+      export default { pages: [{ path: "/", meta: { title: "News" }, body: null, revalidate: 0.15, cacheQuery: ["q"], async render(request, context) {
         const count = ++state.renders;
         state.headers += request.headers.get("cookie") ?? "";
         await Bun.sleep(5);

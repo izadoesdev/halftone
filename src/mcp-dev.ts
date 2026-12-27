@@ -210,3 +210,64 @@ export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promi
           },
         );
 }
+
+export function devCacheView(req: Request): Response {
+  const sym = Symbol.for("bloodjet.devCacheEvents");
+  const events =
+    (
+      globalThis as Record<
+        symbol,
+        {
+          ts: string;
+          kind: string;
+          outcome: string;
+          key: string;
+          reason: string;
+          ageMs?: number;
+          ttlMs?: number;
+          tags?: string[];
+        }[]
+      >
+    )[sym] ?? [];
+  if (!req.headers.get("accept")?.includes("text/html")) {
+    return Response.json({ events }, { headers: { "Cache-Control": "no-store" } });
+  }
+  const rows = events
+    .slice()
+    .reverse()
+    .map(
+      (event) =>
+        `<tr><td>${event.ts.slice(11, 23)}</td><td>${event.kind}</td><td><b>${event.outcome}</b></td>` +
+        `<td>${Bun.escapeHTML(event.key)}</td><td>${Bun.escapeHTML(event.reason)}</td>` +
+        `<td>${event.ageMs ?? "-"}</td><td>${event.ttlMs ?? "-"}</td>` +
+        `<td>${Bun.escapeHTML((event.tags ?? []).join(", "))}</td></tr>`,
+    )
+    .join("");
+  const html =
+    `<!doctype html><meta charset=utf-8><title>Bloodjet Cache</title>` +
+    `<style>body{font:13px/1.5 ui-monospace,monospace;margin:20px}` +
+    `table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:4px 8px;text-align:left}</style>` +
+    `<h1>Cache Events (${events.length})</h1>` +
+    `<table><thead><tr><th>Time</th><th>Kind</th><th>Outcome</th><th>Key</th>` +
+    `<th>Why</th><th>Age ms</th><th>TTL ms</th><th>Tags</th></tr></thead><tbody>${rows}</tbody></table>`;
+  return new Response(html, { headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } });
+}
+
+export function formatServerTiming(events: { kind: string; key: string; outcome: string; reason: string }[]): string {
+  let hits = 0;
+  let stales = 0;
+  let misses = 0;
+  let bypasses = 0;
+  let notes = "";
+  for (const event of events) {
+    if (event.outcome === "hit" || event.outcome === "coalesced") hits++;
+    else if (event.outcome === "stale") stales++;
+    else if (event.outcome === "miss") misses++;
+    else if (event.outcome === "bypass") bypasses++;
+    if (notes.length < 96 && event.kind !== "invalidate") {
+      notes += ` ${event.key}:${event.outcome}(${event.reason})`;
+    }
+  }
+  const desc = `${hits}h ${stales}s ${misses}m ${bypasses}b${notes}`.replace(/"/g, "'");
+  return `bj-cache;desc="${desc}"`;
+}

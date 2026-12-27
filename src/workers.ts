@@ -1,5 +1,5 @@
 import { serverLine } from "./terminal";
-type Message = { ready?: true; clear?: string; id?: number; cleared?: number };
+type Message = { ready?: true; clear?: string; mode?: "expire" | "stale"; id?: number; cleared?: number };
 
 /** Whether this process is one of several behind the same port. */
 export const worker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;
@@ -8,24 +8,24 @@ const waiting = new Map<number, () => void>();
 let ids = 0;
 
 if (worker)
-  process.on("message", async ({ clear: path, id, cleared }: Message) => {
+  process.on("message", async ({ clear: tag, mode, id, cleared }: Message) => {
     if (cleared !== undefined) {
       waiting.get(cleared)?.();
       waiting.delete(cleared);
     }
-    if (path === undefined) return;
-    const { clear } = await import("./live");
-    clear(path);
+    if (tag === undefined) return;
+    const { applyLocalInvalidation } = await import("./batteries/cache");
+    await applyLocalInvalidation(tag, mode ?? "expire");
     process.send!({ cleared: id });
   });
 
 /** Wait until every other worker has dropped its shared copies of a page. */
-export function tellWorkers(path: string) {
+export function tellWorkers(tag: string, mode: "expire" | "stale" = "expire") {
   if (!worker) return;
   const { promise, resolve } = Promise.withResolvers<void>();
   const id = ids++;
   waiting.set(id, resolve);
-  process.send!({ clear: path, id });
+  process.send!({ clear: tag, mode, id });
   return promise;
 }
 
@@ -52,11 +52,11 @@ export async function runWorkers(setting: string, port: number) {
   let stopping = false;
   let messages = 0;
 
-  function clear(child: Child, path: string) {
+  function clear(child: Child, tag: string, mode?: "expire" | "stale") {
     const { promise, resolve } = Promise.withResolvers<void>();
     const id = messages++;
     acks.set(id, { child, done: resolve });
-    child.send({ clear: path, id });
+    child.send({ clear: tag, mode, id });
     return promise;
   }
   function settle(id: number) {
@@ -78,7 +78,7 @@ export async function runWorkers(setting: string, port: number) {
         if (message.cleared !== undefined) settle(message.cleared);
         if (message.clear === undefined) return;
         const others = [...children].filter((other) => other !== child);
-        await Promise.all(others.map((other) => clear(other, message.clear!)));
+        await Promise.all(others.map((other) => clear(other, message.clear!, message.mode)));
         if (children.has(child)) child.send({ cleared: message.id });
       },
       onExit() {
