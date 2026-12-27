@@ -543,7 +543,8 @@ test.skipIf(!CHROMIUM)(
       using server = await open(root, 0);
 
       // Desktop viewport (1280px): media:(max-width: 600px) must NOT hydrate yet
-      const page = await browser!.openPage(server.url.href, { width: 1280, height: 800 });
+      const b = (await getBrowser())!;
+      const page = await b.openPage(server.url.href, { width: 1280, height: 800 });
       await Bun.sleep(450);
 
       // 1. Error isolation + nested islands + shared state
@@ -582,7 +583,7 @@ test.skipIf(!CHROMIUM)(
       await page.close();
 
       // 6. Streamed page: idle island inside Defer mounts STRICTLY ONCE + lazy typed prop decoder works on live route!
-      const sp = await browser!.openPage(new URL("/stream/", server.url).href);
+      const sp = await (await getBrowser())!.openPage(new URL("/stream/", server.url).href);
       await Bun.sleep(600);
       const mounts = await sp.evalJs<string[]>(`window.__idleMounts`);
       expect(mounts.sort()).toEqual(["deferred", "shell"]);
