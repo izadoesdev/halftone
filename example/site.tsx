@@ -94,7 +94,7 @@ export default {
       <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
       <link rel="preload" as="font" href="/hanken.woff2" type="font/woff2" crossOrigin="anonymous" />
       <meta name="theme-color" content="#10090c" />
-      <meta property="og:image" content={`https://raw.githubusercontent.com/${repo}/${branch}/example/public/bloodjet.png`} />
+      <meta property="og:image" content={`https://raw.githubusercontent.com/${repo}/${ref}/example/public/bloodjet.png`} />
       <meta property="og:image:alt" content="Bloodjet · Render Preact with Bun and send JavaScript only where you need it." />
       <meta name="twitter:card" content="summary_large_image" />
     </>
