@@ -352,6 +352,66 @@ export function applyHeaders(response: Response, rules: CompiledRules, req: Requ
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+const HOST_NAME_RE = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i;
+const PORT_RE = /^[1-9]\d{0,4}$/;
+const BAD_HOST_HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+
+/** Validate HTTP Host header (allows underscores and WHATWG empty port; rejects /, ?, #, @, \, spaces, bad ports). */
+export function isValidHost(raw: string | null): boolean {
+  if (!raw || raw.length > 255 || CTRL.test(raw)) return false;
+  let host = raw;
+  let port: string | undefined;
+  if (raw.startsWith("[")) {
+    const close = raw.indexOf("]");
+    if (close === -1) return false;
+    const bracketed = raw.slice(0, close + 1);
+    if (!/^\[[0-9a-f:.]+\]$/i.test(bracketed) || !URL.parse(`http://${bracketed}`)) return false;
+    const rest = raw.slice(close + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return false;
+      port = rest.slice(1);
+    }
+  } else {
+    const colon = raw.indexOf(":");
+    if (colon !== -1) {
+      if (raw.indexOf(":", colon + 1) !== -1) return false;
+      host = raw.slice(0, colon);
+      port = raw.slice(colon + 1);
+    }
+    if (!HOST_NAME_RE.test(host)) return false;
+  }
+  return port === undefined || port === "" || (PORT_RE.test(port) && Number(port) <= 65535);
+}
+
+let cachedOriginPrefix = "";
+const badHostRes = () => new Response("Invalid Host header", { status: 400, headers: BAD_HOST_HEADERS });
+
+/**
+ * Validate Host and normalize hostless HTTP/1.0 requests onto a safe absolute origin.
+ * Returns the (possibly normalized) Request, or a 400 Response on malformed Host headers.
+ */
+export function normalizeHostRequest(req: Request, fallbackOrigin?: string): Request | Response {
+  const url = req.url;
+  if (cachedOriginPrefix && url.startsWith(cachedOriginPrefix)) return req;
+  const host = req.headers.get("host");
+  if (host === null) {
+    // HTTP/1.0 without Host (Bun already rejects HTTP/1.1 without Host with 400).
+    if (!url.startsWith("/") || url.startsWith("//") || CTRL.test(url)) return badHostRes();
+    const parsedOrigin = fallbackOrigin ? URL.parse(fallbackOrigin) : null;
+    const base = parsedOrigin && /^https?:$/.test(parsedOrigin.protocol) ? parsedOrigin.origin : "http://localhost";
+    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    return new Request(base + url, {
+      method: req.method,
+      headers: req.headers,
+      body: hasBody ? req.body : undefined,
+    });
+  }
+  if (url.charCodeAt(0) === 47 || !isValidHost(host)) return badHostRes();
+  const prefix = (url.startsWith("https://") ? "https://" : "http://") + host + "/";
+  if (url.startsWith(prefix)) cachedOriginPrefix = prefix;
+  return req;
+}
+
 export type MiddlewareMatcher = (pathname: string) => boolean;
 
 export function createMiddlewareMatcher(patterns?: readonly string[]): MiddlewareMatcher {

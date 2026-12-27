@@ -8,7 +8,7 @@ import {
   outputToPath, resolveSiteRuntime, STATUS_PAGES, type SiteRuntime, type StatusResponder,
 } from "./render";
 import {
-  applyHeaders, evaluateRedirects, evaluateRewrites, proxyRewrite,
+  applyHeaders, evaluateRedirects, evaluateRewrites, normalizeHostRequest, proxyRewrite,
   type CompiledRules, type MiddlewareMatcher, type ResolvedConfig,
 } from "./rules";
 
@@ -151,8 +151,12 @@ export async function start(root: string, port: number, reusePort = false) {
   const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
   const allowedMethods: Record<string, string> = {};
   const fixedMap = new Map<string, { methods: Record<string, (req: Request) => Response | Promise<Response>>; allow?: string }>();
+  const withHostCheck = (fn: (req: Request) => Response | Promise<Response>) => (req: Request) => {
+    const checked = normalizeHostRequest(req, origin);
+    return checked instanceof Response ? checked : fn(checked);
+  };
   const setGet = (path: string, GET: (req: Request) => Response | Promise<Response>) => {
-    if (useNativeRoutes) routes[path] = { GET };
+    if (useNativeRoutes) routes[path] = { GET: withHostCheck(GET) };
     else fixedMap.set(path, { methods: { GET } });
   };
   const allRoutes = hasSiteEntry ? await serverRoutes(root) : [];
@@ -170,21 +174,24 @@ export async function start(root: string, port: number, reusePort = false) {
       if (allow !== undefined) allowedMethods[path] = allow;
       for (const [method, handle] of Object.entries(methods))
         routes[path][method] = (req) => {
-          if (!path.includes(":") || !req.url.includes("%")) return handle(req, req.params);
-          const found = match([route], new URL(req.url).pathname);
-          return found ? handle(req, found.params) : fallback(req);
+          const checked = normalizeHostRequest(req, origin);
+          if (checked instanceof Response) return checked;
+          if (!path.includes(":") || !checked.url.includes("%")) return handle(checked, req.params);
+          const found = match([route], new URL(checked.url).pathname);
+          return found ? handle(checked, found.params) : fallback(checked);
         };
       if (path !== "/" && path.endsWith("/")) {
+        const checkedRedirect = withHostCheck(redirect);
         routes[path.slice(0, -1)] = path.includes(":")
           ? {
-              GET: (req) => {
+              GET: withHostCheck((req) => {
                 const found = dynamic.length ? match(dynamic, new URL(req.url).pathname) : undefined;
                 const handle = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
                 return handle ? handle(req, found!.params) : redirect(req);
-              },
-              POST: redirect,
+              }),
+              POST: checkedRedirect,
             }
-          : { GET: redirect, POST: redirect };
+          : { GET: checkedRedirect, POST: checkedRedirect };
       }
     } else {
       const wrapped: Record<string, (req: Request) => Response | Promise<Response>> = {};
@@ -232,7 +239,9 @@ export async function start(root: string, port: number, reusePort = false) {
     };
     const htmlH = await asset(cache, Bun.file(dir + "/" + name), hdrs, 200, assetOptions);
     setGet(path, guard.wrap(path, pairedMd ? (req) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH));
-    if (useNativeRoutes && page && path !== "/") routes[path.slice(0, -1)] = { GET: guard.wrap(path, redirect) };
+    if (useNativeRoutes && page && path !== "/") {
+      routes[path.slice(0, -1)] = { GET: withHostCheck(guard.wrap(path, redirect)) };
+    }
   });
 
   const page404 = Bun.file(dir + "/404.html"), page500 = Bun.file(dir + "/500.html");
@@ -282,7 +291,9 @@ export async function start(root: string, port: number, reusePort = false) {
     ...(config.maxRequestBodySize !== undefined ? { maxRequestBodySize: config.maxRequestBodySize } : {}),
     idleTimeout: 60, development: false,
     error(error) { console.error(error); return serverError.clone(); },
-    fetch(req) {
+    fetch(rawReq) {
+      const req = normalizeHostRequest(rawReq, origin);
+      if (req instanceof Response) return req;
       if (!useNativeRoutes) return dispatchUnified(req);
       if (dynamic.length) {
         const pathname = new URL(req.url).pathname;

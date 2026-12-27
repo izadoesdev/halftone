@@ -7,7 +7,7 @@ import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePath } from "./render";
 import { waterfall } from "./report";
-import { applyHeaders, isAllowedDevOrigin, type ResolvedConfig } from "./rules";
+import { applyHeaders, isAllowedDevOrigin, normalizeHostRequest, type ResolvedConfig } from "./rules";
 import {
   buildStatusResponder, createStaticGuard, isReadMethod, mdRedirectPath,
   methodError, missing, prepareRequest, redirectTo, slashRedirectPath,
@@ -90,8 +90,12 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       message() {},
       close() { if (!server.subscriberCount(channel)) { stopWatching(); status = ""; } },
     },
-    fetch: async (req) => {
-      const reqStart = performance.now(), urlPath = new URL(req.url).pathname;
+    fetch: async (rawReq) => {
+      const checked = normalizeHostRequest(rawReq, site.config()?.basePath ? undefined : undefined);
+      if (checked instanceof Response) return checked;
+      const req = checked;
+      const reqStart = performance.now();
+      const urlPath = new URL(req.url).pathname;
       if (urlPath === "/_bloodjet/mcp" || urlPath.endsWith("/_bloodjet/mcp")) {
         const cfg = site.config();
         if (urlPath === "/_bloodjet/mcp" || (cfg?.basePath && urlPath === cfg.basePath + "/_bloodjet/mcp")) {

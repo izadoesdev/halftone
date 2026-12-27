@@ -224,7 +224,8 @@ function shared(
 }
 
 function pathnameOf(url: string) {
-  const start = url.indexOf("/", url.indexOf("://") + 3);
+  const proto = url.indexOf("://");
+  const start = proto === -1 ? 0 : url.indexOf("/", proto + 3);
   if (start === -1) return "/";
   const end = url.indexOf("?", start);
   return end === -1 ? url.slice(start) : url.slice(start, end);

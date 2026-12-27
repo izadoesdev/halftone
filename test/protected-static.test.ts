@@ -306,3 +306,90 @@ test("middlewareMatch fails closed on malformed percent-encoding and omits llms-
   expect((await fetch(new URL("/llms.txt", server.url))).status).toBe(200);
   expect((await fetch(new URL("/llms-full.txt", server.url))).status).toBe(404);
 });
+
+test("Host validation blocks forged headers (0 leaks), allows real hosts (underscores, empty port) and HTTP/1.0 without Host", async () => {
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      origin: "https://example.com",
+      middlewareMatch: ["/members/*", "/account/*", "/shared/*"],
+      middleware(req, _ctx, next) {
+        if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
+        return next();
+      },
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: "PUBLIC" },
+        { path: "/live/", meta: { title: "Live" }, body: null, render: () => "PUBLIC_LIVE" },
+        { path: "/members/", meta: { title: "Members" }, body: <main>STATIC_HOST_SECRET</main> },
+        { path: "/account/", meta: { title: "Account" }, body: null, render: () => <main>LIVE_HOST_SECRET</main> },
+        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: () => <main>SHARED_HOST_SECRET</main> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root, { json: true });
+
+  async function rawGet(port: number, path: string, hostHeader: string | null, version = "1.1") {
+    let buf = "";
+    let closed = false;
+    const sock = await Bun.connect({
+      hostname: "127.0.0.1",
+      port,
+      socket: {
+        data(_s, d) { buf += Buffer.from(d).toString("utf8"); },
+        open(s) {
+          const h = hostHeader === null ? "" : `Host: ${hostHeader}\r\n`;
+          s.write(`GET ${path} HTTP/${version}\r\n${h}Connection: close\r\n\r\n`);
+        },
+        close() { closed = true; },
+        error() { closed = true; },
+      },
+    });
+    for (let i = 0; i < 60 && !closed; i++) await Bun.sleep(5);
+    sock.end();
+    const idx = buf.indexOf("\r\n\r\n");
+    const head = idx === -1 ? buf : buf.slice(0, idx);
+    const body = idx === -1 ? "" : buf.slice(idx + 4);
+    return { status: Number(head.split(" ")[1] ?? 0), body };
+  }
+
+  for (const open of [start, dev]) {
+    using server = await open(root, 0);
+    const port = server.port!;
+
+    // 1. Forged Host headers after priming the prefix cache -> all 400, 0 leaks
+    for (const good of ["x", "example.com", `127.0.0.1:${port}`, "[::1]:80"]) {
+      await rawGet(port, "/", good);
+      for (const tail of ["/fake?", "/?", "/#", "/live?", "\\?", "@evil/", "/"]) {
+        for (const path of ["/members/", "/account/", "/shared/"]) {
+          const res = await rawGet(port, path, good + tail);
+          expect(res.status).toBe(400);
+          expect(res.body).not.toContain("HOST_SECRET");
+        }
+      }
+    }
+    for (const bad of ["a.com, b.com", "bad host", "example.com:99999", "example.com:abc", "[::gggg]", ""]) {
+      expect((await rawGet(port, "/account/", bad)).status).toBe(400);
+    }
+
+    // 2. Real hosts (underscores for Docker/K8s, empty port x:, trailing dot, uppercase, IPv6) -> 200!
+    for (const h of [
+      "example.com", "EXAMPLE.com", "example.com.", "web_app:3000", "my_service",
+      "_x.example.com", "xn--mnchen-3ya.de", `localhost:${port}`, "10.0.0.5",
+      `[::1]:${port}`, "a.b-c.d", "x:80", "x:", "[::1]:", "a-.com", "-a.com",
+    ]) {
+      expect((await rawGet(port, "/", h)).status).toBe(200);
+      expect((await rawGet(port, "/live/", h)).status).toBe(200);
+      expect((await rawGet(port, "/account/", h)).status).toBe(401);
+    }
+
+    // 3. HTTP/1.0 without Host (HAProxy health checks): public pages 200, protected pages 401; HTTP/1.1 without Host 400
+    expect((await rawGet(port, "/", null, "1.0")).status).toBe(200);
+    expect((await rawGet(port, "/live/", null, "1.0")).status).toBe(200);
+    const p10 = await rawGet(port, "/account/", null, "1.0");
+    expect(p10.status).toBe(401);
+    expect(p10.body).not.toContain("HOST_SECRET");
+    expect((await rawGet(port, "/members/", null, "1.0")).status).toBe(401);
+    expect((await rawGet(port, "/", null, "1.1")).status).toBe(400);
+  }
+});
