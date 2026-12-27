@@ -424,8 +424,7 @@ export function island<P extends object>(
   when: Hydration = "load",
   fallback?: ComponentChildren,
 ) {
-  if (process.browser) return Component;
-  return interactive(Component, meta.path, when, fallback);
+  return process.browser ? Component : interactive(Component, meta.path, when, fallback);
 }
 
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */

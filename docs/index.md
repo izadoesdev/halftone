@@ -6,6 +6,7 @@ Bloodjet is a fast Bun web framework that renders static HTML at build time, dyn
 
 - `bloodjet` — `Site`, `Page`, `View`, `Context`, `RouteParams`, `Handler`, `Layout`, `Metadata`, `withMeta`, `Image`, `ImagePreload`, `Defer`, `ErrorBoundary`, `island`, `enhance`, `redirect`, `notFound`, `unauthorized`, `forbidden`
 - `bloodjet/seo` — JSON-LD helpers (`article`, `blogPosting`, `webSite`, `organization`, `person`, `product`, `breadcrumbs`, `breadcrumbsFromPath`, `graph`, `serializeJsonLd`, ...), `htmlToMarkdown`, `AI_SEARCH_BOTS`, `AI_TRAINING_BOTS`, `submitIndexNow`
+- `bloodjet/db` — `openDb`, `raw`, `sql` (plus `bloodjet/db/migrate` and `bloodjet/db/test`)
 - `bloodjet/mcp` — opt-in Streamable HTTP (`2026-07-28`, `2025-11-25`, `2025-06-18`) MCP server (`createMcpHandler`, `defineTool`, `defineResource`, `pageResources`)
 - `bloodjet/build` — `cacheJSON`, `compile`
 - `bloodjet/server` — `cached`, `revalidate`, `revalidateTag`, `dedupe`, `after`, `memoryCacheStore`, `sqliteCacheStore`, `redisCacheStore`
@@ -99,5 +100,6 @@ export default {
 - [Caching, Revalidation, Dedupe & after()](./caching.md)
 - [SEO, Sitemaps, Markdown Twins & MCP](./seo-and-agents.md)
 - [Sign-In & Authentication](./sign-in.md)
+- [Database (`bloodjet/db`, Migrations, Drizzle/Kysely/Prisma)](./database.md)
 - [CLI & Dev MCP](./cli-and-dev.md)
 - [Testing](./testing.md)

@@ -26,7 +26,7 @@ export type IslandRegister = (
   name?: string,
   suffix?: string,
 ) => [number | string, [string, number]];
-export const registeredClients = new Map<
+export const registeredClients = /* @__PURE__ */ new Map<
   string,
   { path: string; mode: Mode; suffix?: string; exportName?: string; ref?: unknown; name?: string }
 >();
@@ -85,10 +85,10 @@ export function redactError(error: unknown): string {
 }
 
 /** @internal Tracks islands/enhancements registered at module import time for import-graph discovery. */
-export const islandRegistry = new Map<
+export const islandRegistry = /* @__PURE__ */ new Map<
   string,
   { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }[]
 >();
 
 /** @internal Maps a live Page to its originating route/layout/boundary source files for island discovery. */
-export const pageSources = new WeakMap<object, readonly string[]>();
+export const pageSources = /* @__PURE__ */ new WeakMap<object, readonly string[]>();

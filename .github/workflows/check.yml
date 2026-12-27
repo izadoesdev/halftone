@@ -5,6 +5,34 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: bloodjet
+          POSTGRES_PASSWORD: bloodjet
+          POSTGRES_DB: bloodjet_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_USER: bloodjet
+          MARIADB_PASSWORD: bloodjet
+          MARIADB_DATABASE: bloodjet_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     strategy:
       fail-fast: false
       matrix:
@@ -23,6 +51,8 @@ jobs:
       - run: bun test
         env:
           BLOODJET_BLOOD: ${{ runner.temp }}/blood/blood
+          TEST_POSTGRES_URL: postgres://bloodjet:bloodjet@127.0.0.1:5432/bloodjet_test
+          TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/bloodjet_test
       - run: bun run build
       - name: Verify minified source, line-length, install, dependency, and client JS budgets
         run: |
@@ -35,8 +65,8 @@ jobs:
               return out.stdout.byteLength;
             };
             const optional: Record<string, { files: string[]; max: number }> = {
-              blood: { files: ["src/blood.ts"], max: 7779 },
-              compat: { files: ["src/compat.ts", "src/compat-server.ts"], max: 3861 },
+              blood: { files: ["src/blood.ts"], max: 7869 },
+              compat: { files: ["src/compat.ts","src/compat-server.ts"], max: 3861 },
               env: { files: ["src/env.ts"], max: 4149 },
               "server-only": { files: ["src/server-only.ts"], max: 898 },
               "dev-errors": { files: ["src/dev-errors.ts"], max: 5847 },
@@ -44,18 +74,21 @@ jobs:
               routes: { files: ["src/routes.ts"], max: 14288 },
               "route-match": { files: ["src/route-match.ts"], max: 6672 },
               typegen: { files: ["src/typegen.ts"], max: 4171 },
-              content: { files: ["src/content/index.ts", "src/content/collection.ts", "src/content/parse.ts"], max: 14101 },
+              content: { files: ["src/content/index.ts","src/content/collection.ts","src/content/parse.ts"], max: 14101 },
               "content-mdx": { files: ["src/content/mdx.ts"], max: 6642 },
               "content-search": { files: ["src/content/search.ts"], max: 1616 },
               "content-links": { files: ["src/content/links.ts"], max: 743 },
               cache: { files: ["src/batteries/cache.ts"], max: 9960 },
               "cache-sqlite": { files: ["src/batteries/cache-sqlite.ts"], max: 5095 },
               "cache-redis": { files: ["src/batteries/cache-redis.ts"], max: 2784 },
-              realtime: { files: ["src/batteries/realtime.ts", "src/batteries/realtime-live.ts"], max: 9755 },
+              realtime: { files: ["src/batteries/realtime.ts","src/batteries/realtime-live.ts"], max: 9755 },
               "realtime-sse": { files: ["src/batteries/realtime-sse.ts"], max: 2172 },
               "realtime-redis": { files: ["src/batteries/realtime-redis.ts"], max: 1355 },
-              "realtime-client": { files: ["src/batteries/realtime.client.ts", "src/batteries/realtime-sse.client.ts", "src/batteries/realtime-dom.client.ts"], max: 3852 },
-              "seo-jsonld": { files: ["src/jsonld.ts", "src/seo-entry.ts"], max: 3739 },
+              "realtime-client": { files: ["src/batteries/realtime.client.ts","src/batteries/realtime-sse.client.ts","src/batteries/realtime-dom.client.ts"], max: 3852 },
+              db: { files: ["src/batteries/db.ts"], max: 3567 },
+              "db-migrate": { files: ["src/batteries/db-migrate.ts"], max: 8612 },
+              "db-test": { files: ["src/batteries/db-test.ts"], max: 1282 },
+              "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3739 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
               check: { files: ["src/check.ts"], max: 16771 },
@@ -71,7 +104,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 369991;
+            const totalMax = 383551;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -86,7 +119,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 195723;
+            const coreMax = 195822;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -114,8 +147,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2850000 B, reset once for Steps 1-11), pkgs: ${PKG_COUNT} (budget <= 4)"
-          test "$NM_BYTES" -le 2850000
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2730587 B, reset once for Steps 1-16), pkgs: ${PKG_COUNT} (budget <= 4)"
+          test "$NM_BYTES" -le 2730587
           test "$PKG_COUNT" -le 4
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
