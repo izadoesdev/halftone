@@ -36,24 +36,32 @@ function bootstrap(entry: string, clients: Client[], live = false) {
     ? "const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{const p=$d(e.dataset.props);p&&p.then?p.then(v=>{try{f(e,v)}catch(x){console.error(x)}},console.error):f(e,p)}catch(x){console.error(x)}};"
     : `const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{f(e,${eagerDecode ? "$d" : "JSON.parse"}(e.dataset.props))}catch(x){console.error(x)}};`);
   let body = "";
-  for (const [id, { path, mode }] of clients.entries()) {
-    const spec = JSON.stringify(path), els = `${live ? "root" : "document"}.querySelectorAll('[data-island="${id}"]')`;
+  const importSpec = (exp: string | undefined, alias: string, spec: string) =>
+    exp && exp !== "default" ? `import {${exp} as ${alias}} from ${spec};` : `import ${alias} from ${spec};`;
+  for (const [id, { path, mode, exportName }] of clients.entries()) {
+    const spec = JSON.stringify(path);
+    const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${id}"]')`;
     if (mode === "enhance" || mode === "load" || mode === "only") {
-      imports += `import C${id} from ${spec};`;
-      const mount = mode === "enhance" ? `C${id}(e,p)`
-        : mode === "only" ? `(e.textContent="",render(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e))`
-          : `hydrate(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e)`;
-      body += `for(const el of ${els})$r(el,(e,p)=>${mount});`;
+      imports += importSpec(exportName, `C${id}`, spec);
+      const mount =
+        mode === "enhance"
+          ? `C${id}(e,p)`
+          : mode === "only"
+            ? `(e.textContent="",render(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e))`
+            : `hydrate(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e)`;
+      body += `for(const el of ${elements})$r(el,(e,p)=>${mount});`;
       continue;
     }
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] = `${PREACT_IMPORTS}import C from ${spec};${SCOPE_CLASS}export default (el,p)=>hydrate(jsx($s,{p:el.dataset.scope,c:jsx(C,p)}),el);`;
-    body += `{const els=[...${els}];if(els.length){const mount=el=>$r(el,async(e,p)=>{try{(await import(${JSON.stringify(lazy)})).default(e,p)}catch(x){console.error(x)}});const all=()=>els.forEach(mount);`;
-    body += mode === "idle"
-      ? 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}}'
-      : mode.startsWith("media:")
-        ? `const mq=matchMedia(${JSON.stringify(mode.slice(6))});if(mq.matches)all();else{const on=e=>{if(e.matches){mq.removeEventListener("change",on);all()}};mq.addEventListener("change",on);}}}`
-        : 'if("IntersectionObserver"in window){const io=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){io.unobserve(e.target);mount(e.target)}},{rootMargin:"200px"});els.forEach(el=>io.observe(el))}else all();}}';
+    modules[lazy] = `${PREACT_IMPORTS}${importSpec(exportName, "C", spec)}${SCOPE_CLASS}export default (el,p)=>hydrate(jsx($s,{p:el.dataset.scope,c:jsx(C,p)}),el);`;
+    body += `{const els=[...${elements}];if(els.length){const mount=el=>$r(el,async(e,p)=>{try{(await import(${JSON.stringify(lazy)})).default(e,p)}catch(x){console.error(x)}});const all=()=>els.forEach(mount);`;
+    if (mode === "idle") {
+      body += 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}}';
+    } else if (mode.startsWith("media:")) {
+      body += `const mq=matchMedia(${JSON.stringify(mode.slice(6))});if(mq.matches)all();else{const on=e=>{if(e.matches){mq.removeEventListener("change",on);all()}};mq.addEventListener("change",on);}}}`;
+    } else {
+      body += 'if("IntersectionObserver"in window){const io=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){io.unobserve(e.target);mount(e.target)}},{rootMargin:"200px"});els.forEach(el=>io.observe(el))}else all();}}';
+    }
   }
   modules[entry] = imports + preamble + (live ? `(globalThis.$mount=root=>{${body}})(document);` : body);
   return modules;
@@ -62,22 +70,89 @@ function bootstrap(entry: string, clients: Client[], live = false) {
 export type Bundle = { urls: string[]; files: Files; inputs: Set<string> };
 type BundleOptions = { publicAssetPrefix?: string; localAssetPrefix?: string; sourcemap?: boolean };
 
-async function bundle(entry: string, assets: Record<string, string>, code?: Record<string, string>, modulePreload = false, options?: BundleOptions): Promise<Bundle> {
-  const pub = options?.publicAssetPrefix ?? assetPrefix, loc = options?.localAssetPrefix ?? assetPrefix, name = "[hash].[ext]";
-  const { outputs, metafile } = await Bun.build({
-    metafile: true, entrypoints: [entry], files: { ...assets, ...code }, modulePreload,
-    target: "browser", jsx: { development: false }, minify: true, sourcemap: options?.sourcemap ? "external" : "none",
-    splitting: !!code, external: code ? [] : ["/*"], publicPath: pub, naming: { entry: name, asset: name, chunk: name },
+function formatBuildError(error: unknown, root: string): Error {
+  const list = error instanceof AggregateError && error.errors.length ? error.errors : [error];
+  const lines = list.map((item) => {
+    const pos = (item as { position?: { file?: string; line?: number; column?: number } })?.position;
+    const msg = (item as { message?: string })?.message ?? String(item);
+    if (!pos?.file) return msg;
+    const file = pos.file.startsWith(root + "/") ? pos.file.slice(root.length + 1) : pos.file;
+    return `${file}:${pos.line ?? 0}:${pos.column ?? 0}: ${msg}`;
   });
+  return new Error(`Client bundle failed:\n${lines.join("\n")}`, { cause: error });
+}
+
+async function resolveClientExports(root: string, clients: Client[]) {
+  for (const client of clients) {
+    const rel = client.path.startsWith(root + "/") ? client.path.slice(root.length + 1) : client.path;
+    if (client.mode === "enhance") {
+      const src = await Bun.file(client.path).text();
+      const loader = client.path.endsWith(".tsx") ? "tsx" : client.path.endsWith(".ts") ? "ts" : client.path.endsWith(".jsx") ? "jsx" : "js";
+      if (!new Bun.Transpiler({ loader }).scan(src).exports.includes("default")) {
+        throw new Error(`Enhance client "${rel}" must have a default export function (element, props) => void.`);
+      }
+      client.exportName = "default";
+      continue;
+    }
+    const mod = (await import(client.path)) as Record<string, unknown>;
+    if (mod.default === client.ref) { client.exportName = "default"; continue; }
+    const named = Object.entries(mod).find(([k, v]) => k !== "default" && v === client.ref);
+    if (named) { client.exportName = named[0]; continue; }
+    const cname = client.name || "Component";
+    throw new Error(`Island "${cname}" in ${rel} is not exported. Export it as default (export default island(import.meta, ${cname})) or by name (export const ${cname} = island(import.meta, ${cname})).`);
+  }
+}
+
+async function bundle(
+  entry: string,
+  assets: Record<string, string>,
+  code?: Record<string, string>,
+  modulePreload = false,
+  options?: BundleOptions,
+  root = "",
+): Promise<Bundle> {
+  const pub = options?.publicAssetPrefix ?? assetPrefix;
+  const loc = options?.localAssetPrefix ?? assetPrefix;
+  const name = "[hash].[ext]";
+  let outputs: Bun.BuildArtifact[], metafile: Bun.BuildMetafile | undefined;
+  try {
+    ({ outputs, metafile } = await Bun.build({
+      metafile: true,
+      entrypoints: [entry],
+      files: { ...assets, ...code },
+      modulePreload,
+      target: "browser",
+      jsx: { development: false },
+      minify: true,
+      sourcemap: options?.sourcemap ? "external" : "none",
+      splitting: !!code,
+      external: code ? [] : ["/*"],
+      publicPath: pub,
+      naming: { entry: name, asset: name, chunk: name },
+    }));
+  } catch (error) {
+    throw formatBuildError(error, root);
+  }
   if (!metafile) throw new Error("Missing bundle metadata for " + entry);
   const main = outputs.find((o) => (code ? o.kind === "entry-point" : o.path.endsWith(".css")))!;
   const css = metafile.outputs[main.path].cssBundle, eager = new Set([main.path]);
   if (code) {
-    for (const p of eager)
-      for (const d of metafile.outputs[p].imports)
-        if (d.kind === "import-statement" && metafile.outputs[d.path]) eager.add(d.path);
-    if (!modulePreload && outputs.some((o) => o.kind === "chunk" && !eager.has(o.path) && metafile.outputs[o.path].imports.some((d) => d.kind === "import-statement" && !eager.has(d.path))))
-      return bundle(entry, assets, code, true, options);
+    for (const path of eager) {
+      for (const dep of metafile.outputs[path].imports) {
+        if (dep.kind === "import-statement" && metafile.outputs[dep.path]) eager.add(dep.path);
+      }
+    }
+    if (
+      !modulePreload &&
+      outputs.some(
+        (o) =>
+          o.kind === "chunk" &&
+          !eager.has(o.path) &&
+          metafile.outputs[o.path].imports.some((dep) => dep.kind === "import-statement" && !eager.has(dep.path)),
+      )
+    ) {
+      return bundle(entry, assets, code, true, options, root);
+    }
   }
   const files: Files = new Map();
   for (const o of outputs) {
@@ -151,9 +226,12 @@ export async function compile(
     const key = clients ? JSON.stringify([clients, live, runtime?.url]) : entry;
     return bundles.getOrInsertComputed(key, async () => {
       const old = reusable && before.bundles.get(key);
-      const built = old && !updates.some((p) => old.inputs.has(p)) ? old
-        : clients && runtime ? await refreshBundle(root, entry, assets, clients, runtime)
-          : await bundle(entry, assets, clients && bootstrap(entry, clients, live), false, bundleOptions);
+      const built =
+        old && !updates.some((path) => old.inputs.has(path))
+          ? old
+          : clients && runtime
+            ? await refreshBundle(root, entry, assets, clients, runtime)
+            : await bundle(entry, assets, clients && bootstrap(entry, clients, live), false, bundleOptions, root);
       next?.bundles.set(key, built);
       for (const [u, f] of built.files) files.set(u, f);
       return built.urls;
@@ -173,6 +251,7 @@ export async function compile(
     optimize: images.optimize, before, next, changed, config,
     publicPaths: report ? new Set(files.keys()) : undefined,
     async links(clients: Client[], page: Page) {
+      if (clients.length) await resolveClientExports(root, clients);
       const styles = await Promise.all([site.style, page.style].filter(Boolean).map((p) => link(resolveStyle(p!))));
       const entry = root + "/.bloodjet.js";
       const join = (urls: string[]) => [...new Set([...styles.flat(), ...urls])];

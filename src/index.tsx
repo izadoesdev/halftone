@@ -267,18 +267,23 @@ export function Defer(
   );
 }
 
+const ordinals = new Map<string, number>();
+
 function interactive<P extends object>(
   Component: ComponentType<P>,
   path: string,
   mode: Mode,
   fallback?: ComponentChildren,
 ): ComponentType<P> {
+  const slot = mode === "enhance" ? 0 : (ordinals.get(path) ?? 0);
+  if (mode !== "enhance") ordinals.set(path, slot + 1);
+  const suffix = slot ? "#" + slot : "";
   return function Island(props: P) {
     const register = useContext(Islands);
     if (register === "nested" && mode !== "enhance") return <Component {...props} />;
     if (!register || register === "nested") throw new Error("An island must be rendered inside a page");
     const { data, typed, value } = encodeProps(props, path);
-    const [id, mask] = register(path, mode, typed);
+    const [id, mask] = register(path, mode, typed, Island, Component.name, suffix);
     const isEnhance = mode === "enhance";
     const isOnly = mode === "only";
     const inner = isOnly ? (fallback ?? null) : <Component {...(value as P)} />;
@@ -292,7 +297,7 @@ function interactive<P extends object>(
   };
 }
 
-/** Wrap a default export to hydrate just this component in the browser. */
+/** Wrap an exported component (default or named) to hydrate just this component in the browser. */
 export function island<P extends object>(
   meta: ImportMeta,
   Component: ComponentType<P>,

@@ -665,7 +665,7 @@ export default function Fake() {}
     "site.tsx",
     `import { island } from "bloodjet";
     import Demo from "./demo";
-    const Wrapped = island(import.meta, Demo);
+    export const Wrapped = island(import.meta, Demo);
     export default {
       async middleware(request, _ctx, next) {
         if (new URL(request.url).pathname === "/sync-throw/") {

@@ -101,7 +101,7 @@ export async function mapPool<T>(items: T[], limit: number, fn: (item: T, index:
   );
 }
 
-export type Client = { path: string; mode: Mode; typed?: boolean };
+export type Client = { path: string; mode: Mode; typed?: boolean; exportName?: string; ref?: unknown; name?: string };
 type Route = { urls: string[]; clients: string[] };
 export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media>; middleware?: boolean };
 export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
@@ -272,11 +272,11 @@ function wrapLayouts(layouts: Layout[], path: string, body: ComponentChildren) {
   return content;
 }
 
-function islandKey(root: string, keys: Map<string, string> | undefined, sourcePath: string, mode: Mode) {
-  const source = mode + ":" + sourcePath;
+function islandKey(root: string, keys: Map<string, string> | undefined, sourcePath: string, mode: Mode, suffix = "") {
+  const source = mode + ":" + sourcePath + suffix;
   const cached = keys?.get(source);
   if (cached !== undefined) return cached;
-  const key = hash(mode + ":" + (sourcePath.startsWith(root + "/") ? sourcePath.slice(root.length) : sourcePath));
+  const key = hash(mode + ":" + (sourcePath.startsWith(root + "/") ? sourcePath.slice(root.length) : sourcePath) + suffix);
   keys?.set(source, key);
   return key;
 }
@@ -397,11 +397,11 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     } else {
       const ids = (live.ids ??= new Map());
       counts.fill(0);
-      const register = (sourcePath: string, mode: Mode): [number, [string, number]] => {
-        const source = mode + ":" + sourcePath;
+      const register = (sourcePath: string, mode: Mode, _typed?: boolean, _ref?: unknown, _name?: string, suffix = ""): [number, [string, number]] => {
+        const source = mode + ":" + sourcePath + suffix;
         let id = ids.get(source);
         if (id === undefined) {
-          id = prep.route.clients.indexOf(islandKey(root, live.keys, sourcePath, mode));
+          id = prep.route.clients.indexOf(islandKey(root, live.keys, sourcePath, mode, suffix));
           if (id === -1) throw new Error("Include all interactive components in the static page body");
           ids.set(source, id);
         }
@@ -451,21 +451,21 @@ export async function document(
   const output = prep ? prep.output : filename(page.path);
   const route: Route = build ? { urls: [], clients: [] } : (prep?.route ?? manifest.routes[output]);
   const clients: Client[] = [];
-  function registerId(path: string, mode: Mode, typed?: boolean) {
-    const key = islandKey(root, live?.keys, path, mode);
+  function registerId(path: string, mode: Mode, typed?: boolean, ref?: unknown, name?: string, suffix = "") {
+    const key = islandKey(root, live?.keys, path, mode, suffix);
     const id = route.clients.indexOf(key);
     if (id !== -1) {
       if (typed && clients[id]) clients[id].typed = true;
       return id;
     }
     if (!build) throw new Error("Include all interactive components in the static page body");
-    clients.push({ path, mode, typed });
+    clients.push({ path, mode, typed, ref, name });
     return route.clients.push(key) - 1;
   }
   function registerScope(scope: string) {
     const counts = new Map<number, number>();
-    return (path: string, mode: Mode, typed?: boolean): [number, [string, number]] => {
-      const id = registerId(path, mode, typed);
+    return (path: string, mode: Mode, typed?: boolean, ref?: unknown, name?: string, suffix = ""): [number, [string, number]] => {
+      const id = registerId(path, mode, typed, ref, name, suffix);
       const index = counts.get(id) ?? 0;
       counts.set(id, index + 1);
       return [id, [`${scope}I${id}-${index}`, 0]];

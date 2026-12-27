@@ -134,12 +134,15 @@ export async function refreshBundle(
   runtime: { url: string; shared: string[] },
 ): Promise<Bundle> {
   const none: Bundle = { urls: [], files: new Map(), inputs: new Set() };
-  const eager = clients.map(({ path, mode }, id) =>
-    mode === "load" || mode === "only" || mode === "enhance" ? `import C${id} from ${JSON.stringify(path)};` : "",
-  );
+  const eager = clients.map(({ path, mode, exportName }, id) => {
+    if (mode !== "load" && mode !== "only" && mode !== "enhance") return "";
+    return exportName && exportName !== "default"
+      ? `import {${exportName} as C${id}} from ${JSON.stringify(path)};`
+      : `import C${id} from ${JSON.stringify(path)};`;
+  });
   const versionsPlaceholder = "__BLOODJET_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
-  const list = clients.map(({ path, mode }, id) => {
-    const load = eager[id] ? `C${id}` : `import(${JSON.stringify(path)}).then(m => m.default)`;
+  const list = clients.map(({ path, mode, exportName }, id) => {
+    const load = eager[id] ? `C${id}` : `import(${JSON.stringify(path)}).then(m => m[${JSON.stringify(exportName ?? "default")}])`;
     const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
     return `{ mode: "${mode}"${ver}, load: async () => ${load} }`;
   });
