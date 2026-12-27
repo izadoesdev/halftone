@@ -19,7 +19,7 @@
     "./prefetch": "./src/prefetch.ts",
     "./server": "./src/public-server.ts"
   },
-  "files": ["src", "native", "tsconfig.json", "example/public/mark.svg"],
+  "files": ["src", "native"],
   "bin": {
     "bloodjet": "./src/cli.ts"
   },

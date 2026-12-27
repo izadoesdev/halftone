@@ -102,6 +102,8 @@ function Counter({ start = 0 }: { start?: number }) {
 export default island(import.meta, Counter);
 `;
 
+const markSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\">\n  <style>@media(prefers-color-scheme:dark){path{fill:#ff394b}}</style>\n  <path fill=\"#e01432\" fill-rule=\"evenodd\" d=\"M0 3h22c12 0 11 10 4 13 7 3 4 13-6 13H0l5-10h-5l7-6h2l2-4zm15 7-1.5 3H21c3 0 4-3 1-3zm-4 9-1.5 3H19c3 0 4-3 1-3z\"/>\n</svg>\n";
+
 const site = `import { redirect, type Context, type Site } from "bloodjet";
 import Counter from "./counter";
 
@@ -220,7 +222,7 @@ export async function init(directory: string) {
     Bun.write(root + "/tsconfig.json", tsconfig),
     Bun.write(root + "/.gitignore", gitignore),
     Bun.write(root + "/style.css", style),
-    Bun.write(root + "/mark.svg", Bun.file(import.meta.dir + "/../example/public/mark.svg")),
+    Bun.write(root + "/mark.svg", markSvg),
     Bun.write(root + "/counter.tsx", counter),
     Bun.write(root + "/site.tsx", site),
   ]);
