@@ -1,10 +1,12 @@
 import { resolve } from "node:path";
 import { statSync } from "node:fs";
+import type { ComponentChildren } from "preact";
 import { renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
-import { Islands, type Mode, type Page, type Site, type View } from "./index";
+import { refreshBundle, refreshRuntime } from "./refresh";
+import { Deferred, Islands, type Mode, type Page, type Site, type View } from "./index";
 
 export { cacheJSON } from "./cache";
 export type Files = Map<string, Blob>;
@@ -28,20 +30,22 @@ export function filename(path: string) {
   return path.replace(/\/?$/, "/index.html");
 }
 
-type Client = { path: string; mode: Mode };
+export type Client = { path: string; mode: Mode };
 type Route = { urls: string[]; clients: string[] };
 export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media> };
 
-function bootstrap(entry: string, clients: Client[]) {
+function bootstrap(entry: string, clients: Client[], live = false) {
   const modules: Record<string, string> = {};
-  let js = clients.some((c) => c.mode === "load") ? 'import { h, hydrate } from "preact";' : "";
+  let imports = clients.some((c) => c.mode === "load") ? 'import { h, hydrate } from "preact";' : "";
+  let js = "";
   for (const [id, { path, mode }] of clients.entries()) {
     const spec = JSON.stringify(path);
-    const elements = `document.querySelectorAll('[data-island="${id}"]')`;
+    const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${id}"]')`;
     const props = "JSON.parse(el.dataset.props)";
     if (mode === "enhance" || mode === "load") {
       const mount = mode === "enhance" ? `C${id}(el, ${props})` : `hydrate(h(C${id}, ${props}), el)`;
-      js += `import C${id} from ${spec}; for(const el of ${elements}) ${mount};`;
+      imports += `import C${id} from ${spec};`;
+      js += `for(const el of ${elements}) ${mount};`;
       continue;
     }
     const lazy = `${entry}.${id}.js`;
@@ -60,11 +64,12 @@ function bootstrap(entry: string, clients: Client[]) {
            ${elements}.forEach(el => io.observe(el));
          } else all();}`;
   }
-  modules[entry] = js;
+  // A streamed part calls $mount once its islands are in the document.
+  modules[entry] = imports + (live ? `(globalThis.$mount = root => {${js}})(document);` : js);
   return modules;
 }
 
-type Bundle = { urls: string[]; files: Files; inputs: Set<string> };
+export type Bundle = { urls: string[]; files: Files; inputs: Set<string> };
 async function bundle(
   entry: string,
   assets: Record<string, string>,
@@ -129,6 +134,7 @@ export function createBuildCache() {
   return {
     images: createImageCache(),
     bundles: new Map<string, Bundle>(),
+    refresh: undefined as Awaited<ReturnType<typeof refreshRuntime>> | undefined,
     pages: new Map<string, CachedPage>(),
     publicFiles: new Map<string, Blob>(),
     assets: "",
@@ -152,7 +158,9 @@ const links = JSON.stringify([
   },
 ]);
 
-export type Live = { view: View; path: string; keys: Map<string, string>; dev: boolean };
+const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
+
+export type Live = { view: View; path: string; keys: Map<string, string>; dev: boolean; stream: boolean };
 
 export async function document(
   root: string,
@@ -160,7 +168,7 @@ export async function document(
   page: Page,
   manifest: Manifest,
   build?: {
-    links: (clients: Client[], style?: string) => Promise<string[]>;
+    links: (clients: Client[], page: Page) => Promise<{ urls: string[]; dev?: string[] }>;
     optimize: ReturnType<typeof media>["optimize"];
     before?: BuildCache;
     next?: BuildCache;
@@ -185,11 +193,33 @@ export async function document(
     return route.clients.push(key) - 1;
   }
 
+  const jobs: { owner: number; html: Promise<string> }[] = [];
+  const streams = !!live?.stream;
+  function deferTo(owner: number) {
+    return Object.assign(
+      (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object) => {
+        const id = jobs.length;
+        const part = async (body: ComponentChildren) =>
+          renderToStringAsync(<Deferred.Provider value={deferTo(id)}>{body}</Deferred.Provider>, context);
+        const html = (async () => part(await load()))().catch((cause) => {
+          if (!streams) throw cause;
+          console.error(cause);
+          return part(error);
+        });
+        // The page itself can fail first.
+        html.catch(() => {});
+        jobs.push({ owner, html });
+        return id;
+      },
+      { streams },
+    );
+  }
+
   const Layout = site.layout;
   const view: View = live ? live.view : page;
   const path = live?.path ?? page.path;
   const description = view.description ?? page.description ?? site.description;
-  const html = await renderToStringAsync(
+  let html = await renderToStringAsync(
     <html lang={site.lang ?? "en"}>
       <head>
         <meta charset="utf-8" />
@@ -206,17 +236,30 @@ export async function document(
       </head>
       <body>
         <Islands.Provider value={register}>
-          {Layout ? <Layout path={path}>{view.body}</Layout> : view.body}
+          <Deferred.Provider value={deferTo(-1)}>
+            {Layout ? <Layout path={path}>{view.body}</Layout> : view.body}
+          </Deferred.Provider>
         </Islands.Provider>
       </body>
     </html>,
   );
+  if (!streams) {
+    // Finished parts can add more of their own.
+    for (const [id, job] of jobs.entries()) {
+      const part = await job.html;
+      const [open, close] = ['<div data-defer="' + id + '" style="display:contents">', "</div>"];
+      html = html.replace(open + close, () => '<div style="display:contents">' + part + close);
+    }
+  }
+  let urls = route.urls;
   if (build) {
-    route.urls = await build.links(clients, page.style);
+    const built = await build.links(clients, page);
+    urls = built.urls;
+    route.urls = built.dev ?? urls;
     if (page.render) manifest.routes[output] = route;
   }
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
-  const signature = build?.next ? hash(html + JSON.stringify(route.urls)) : "";
+  const signature = build?.next ? hash(html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions])) : "";
   const previous = build?.before?.pages.get(output);
   if (
     previous?.signature === signature &&
@@ -228,13 +271,15 @@ export async function document(
       if (ref.key) build.next.images.set(ref.key, ref);
     }
     build.next.pages.set(output, previous);
-    return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls: route.urls };
+    return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls };
   }
   const refs = new Map<string, Optimized>();
   const entry = route.urls.find((url) => url.endsWith(".js"));
+  // Module scripts wait for the whole document. A streamed page starts its script after the first part instead.
+  const deferred = streams && jobs.length > 0;
   const tags = route.urls.map((url) => {
     if (url.endsWith(".css")) return `<link rel="stylesheet" href="${url}">`;
-    if (url === entry) return `<script type="module" src="${url}"></script>`;
+    if (url === entry && !deferred) return `<script type="module" src="${url}"></script>`;
     return `<link rel="modulepreload" href="${url}">`;
   });
   if (site.viewTransitions) tags.push(transitions);
@@ -242,94 +287,125 @@ export async function document(
     const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
     tags.push(`<script type="speculationrules">{"${kind}":${links}}</script>`);
   }
-  if (live?.dev || build?.next) tags.push(`<script type="module" src="${devScript}"></script>`);
+  // Dev compares pages as they arrived, so it runs before anything else.
+  if (live?.dev || build?.next) tags.unshift(`<script type="module" src="${devScript}"></script>`);
   const finish = (html: string) =>
     "<!doctype html>" + html.replace("</head>", () => tags.join("") + "</head>");
-  // Every rewritten reference starts with ./ and most live pages have none.
-  if (live && !html.includes("./")) return { html: finish(html) };
-  const rewriter = new HTMLRewriter().on(
-    'img[src^="./"],link[rel="icon"][href^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
-    {
-      async element(el) {
-        const attr = el.tagName === "img" ? "src" : "href";
-        const src = el.getAttribute(attr)!;
-        if (src.startsWith("./public/")) build?.publicPaths?.delete(src.slice(8));
-        if (el.hasAttribute("srcset"))
-          throw new Error(`Remove srcset from ${src}. Halftone generates it from width and sizes.`);
-        const hint = el.tagName === "link" && el.getAttribute("as") === "image";
-        const width =
-          hint || attr === "src" ? Number(el.getAttribute(hint ? "data-width" : "width")) : undefined;
-        const extra = el.getAttribute("data-widths") ?? "";
-        const picture = el.hasAttribute("data-avif");
-        el.removeAttribute("data-widths");
-        el.removeAttribute("data-avif");
-        const key = hash(`${src}:${width}:${extra}:${picture}`);
-        const optimized = build && (await build.optimize(src, width, extra, picture));
-        if (optimized && build?.next) refs.set(key, optimized);
-        const asset = optimized?.asset ?? manifest.assets[key];
-        if (!asset) throw new Error("Include local images and downloads in the static page body");
-        if (page.render && build) manifest.assets[key] = asset;
-        if (!hint) el.setAttribute(attr, asset.src);
-        if (attr !== "src" && !hint) return;
-        const high = el.getAttribute("fetchpriority") === "high";
-        if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
-        const auto = el.getAttribute("loading") === "lazy" ? "auto, " : "";
-        const fallback = width ? `${width}px` : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
-        // HTMLRewriter returns attribute values with their entities still encoded.
-        const sizes = (el.getAttribute(hint ? "data-sizes" : "sizes") ?? auto + fallback).replaceAll(
-          '"',
-          "&quot;",
-        );
-        const preferred = asset.avif ?? asset;
-        if (high || hint) {
-          const type = asset.avif ? ' type="image/avif"' : "";
-          const responsive = preferred.srcset
-            ? ` imagesrcset="${preferred.srcset}" imagesizes="${sizes}"`
-            : "";
-          const preload = `<link rel="preload" as="image" fetchpriority="high"${type} href="${preferred.src}"${responsive}>`;
-          if (hint) {
-            el.replace(preload, { html: true });
-            return;
-          }
-          if (!tags.includes(preload)) tags.push(preload);
-        }
-        if (asset.width && !width) el.setAttribute("width", String(asset.width));
-        if (asset.height && !el.hasAttribute("height")) el.setAttribute("height", String(asset.height));
-        if (!el.hasAttribute("decoding")) el.setAttribute("decoding", "async");
-        if (asset.srcset) {
-          el.setAttribute("srcset", asset.srcset);
-          if (!el.hasAttribute("sizes")) el.setAttribute("sizes", sizes);
-        }
-        if (asset.avif) {
-          const attrs = asset.avif.srcset ? ` sizes="${sizes}"` : "";
-          el.before(
-            `<picture><source type="image/avif" srcset="${preferred.srcset ?? preferred.src}"${attrs}>`,
-            { html: true },
-          );
-          el.after("</picture>", { html: true });
-        }
-      },
-    },
-  );
   let inlineBytes = 0;
-  let executable = false;
-  if (build)
-    rewriter.on("script:not([src])", {
-      element(el) {
-        const type = el.getAttribute("type")?.trim().toLowerCase();
-        executable =
-          !type || type === "module" || /^(?:application|text)\/(?:x-)?(?:java|ecma)script$/.test(type);
+  async function localize(html: string, tags: string[]) {
+    // Every rewritten reference starts with ./ and most live pages have none.
+    if (live && !html.includes("./")) return html;
+    const rewriter = new HTMLRewriter().on(
+      'img[src^="./"],link[rel="icon"][href^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
+      {
+        async element(el) {
+          const attr = el.tagName === "img" ? "src" : "href";
+          const src = el.getAttribute(attr)!;
+          if (src.startsWith("./public/")) build?.publicPaths?.delete(src.slice(8));
+          if (el.hasAttribute("srcset"))
+            throw new Error(`Remove srcset from ${src}. Halftone generates it from width and sizes.`);
+          const hint = el.tagName === "link" && el.getAttribute("as") === "image";
+          const width =
+            hint || attr === "src" ? Number(el.getAttribute(hint ? "data-width" : "width")) : undefined;
+          const extra = el.getAttribute("data-widths") ?? "";
+          const picture = el.hasAttribute("data-avif");
+          el.removeAttribute("data-widths");
+          el.removeAttribute("data-avif");
+          const key = hash(`${src}:${width}:${extra}:${picture}`);
+          const optimized = build && (await build.optimize(src, width, extra, picture));
+          if (optimized && build?.next) refs.set(key, optimized);
+          const asset = optimized?.asset ?? manifest.assets[key];
+          if (!asset) throw new Error("Include local images and downloads in the static page body");
+          if (page.render && build) manifest.assets[key] = asset;
+          if (!hint) el.setAttribute(attr, asset.src);
+          if (attr !== "src" && !hint) return;
+          const high = el.getAttribute("fetchpriority") === "high";
+          if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
+          const auto = el.getAttribute("loading") === "lazy" ? "auto, " : "";
+          const fallback = width ? `${width}px` : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
+          // HTMLRewriter returns attribute values with their entities still encoded.
+          const sizes = (el.getAttribute(hint ? "data-sizes" : "sizes") ?? auto + fallback).replaceAll(
+            '"',
+            "&quot;",
+          );
+          const preferred = asset.avif ?? asset;
+          if (high || hint) {
+            const type = asset.avif ? ' type="image/avif"' : "";
+            const responsive = preferred.srcset
+              ? ` imagesrcset="${preferred.srcset}" imagesizes="${sizes}"`
+              : "";
+            const preload = `<link rel="preload" as="image" fetchpriority="high"${type} href="${preferred.src}"${responsive}>`;
+            if (hint) {
+              el.replace(preload, { html: true });
+              return;
+            }
+            if (!tags.includes(preload)) tags.push(preload);
+          }
+          if (asset.width && !width) el.setAttribute("width", String(asset.width));
+          if (asset.height && !el.hasAttribute("height")) el.setAttribute("height", String(asset.height));
+          if (!el.hasAttribute("decoding")) el.setAttribute("decoding", "async");
+          if (asset.srcset) {
+            el.setAttribute("srcset", asset.srcset);
+            if (!el.hasAttribute("sizes")) el.setAttribute("sizes", sizes);
+          }
+          if (asset.avif) {
+            const attrs = asset.avif.srcset ? ` sizes="${sizes}"` : "";
+            el.before(
+              `<picture><source type="image/avif" srcset="${preferred.srcset ?? preferred.src}"${attrs}>`,
+              { html: true },
+            );
+            el.after("</picture>", { html: true });
+          }
+        },
       },
-      text(chunk) {
-        if (executable) inlineBytes += Buffer.byteLength(chunk.text);
-      },
-    });
-  const result = await rewriter.transform(new Response(html)).text();
+    );
+    let executable = false;
+    if (build)
+      rewriter.on("script:not([src])", {
+        element(el) {
+          const type = el.getAttribute("type")?.trim().toLowerCase();
+          executable =
+            !type || type === "module" || /^(?:application|text)\/(?:x-)?(?:java|ecma)script$/.test(type);
+        },
+        text(chunk) {
+          if (executable) inlineBytes += Buffer.byteLength(chunk.text);
+        },
+      });
+    return rewriter.transform(new Response(html)).text();
+  }
+
+  const result = await localize(html, tags);
+  if (deferred) {
+    const start = entry ? `<script type="module" async src="${entry}"></script>` : "";
+    const end = result.lastIndexOf("</body>");
+    return {
+      html: finish(result.slice(0, end)) + start + swap,
+      parts: parts(result.slice(end)),
+    };
+  }
+  async function* parts(end: string) {
+    const waiting = new Map<number, Promise<[number, string]>>();
+    // A nested part can only be placed after the one that contains it.
+    const add = (owner: number) =>
+      jobs.forEach((job, id) => {
+        if (job.owner === owner) waiting.set(id, job.html.then((html) => [id, html]));
+      });
+    add(-1);
+    while (waiting.size) {
+      const [id, html] = await Promise.race(waiting.values());
+      waiting.delete(id);
+      const preloads: string[] = [];
+      const part = await localize(html, preloads);
+      yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+      add(id);
+    }
+    yield end;
+  }
   const htmlText = finish(result);
   if (live) return { html: htmlText };
   const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
   build?.next?.pages.set(output, { signature, blob, inlineBytes, refs });
-  return { blob, urls: route.urls, inlineBytes };
+  return { blob, urls, inlineBytes };
 }
 
 export async function compile(
@@ -382,14 +458,16 @@ export async function compile(
         statSync(path, { throwIfNoEntry: false })?.isDirectory(),
     );
   const bundles = new Map<string, Promise<string[]>>();
-  function link(entry: string, clients?: Client[]) {
-    const key = clients ? JSON.stringify(clients) : entry;
+  function link(entry: string, clients?: Client[], live?: boolean, runtime?: string) {
+    const key = clients ? JSON.stringify([clients, live, runtime]) : entry;
     return bundles.getOrInsertComputed(key, async () => {
       const old = reusable && before.bundles.get(key);
       const built =
         old && !updates.some((path) => old.inputs.has(path))
           ? old
-          : await bundle(entry, assets, clients && bootstrap(entry, clients));
+          : clients && runtime
+            ? await refreshBundle(entry, assets, clients, runtime)
+            : await bundle(entry, assets, clients && bootstrap(entry, clients, live));
       next?.bundles.set(key, built);
       for (const [url, file] of built.files) files.set(url, file);
       return built.urls;
@@ -402,12 +480,19 @@ export async function compile(
     next,
     changed,
     publicPaths: report ? new Set(files.keys()) : undefined,
-    async links(clients: Client[], style?: string) {
-      const tasks = [site.style, style]
-        .filter((path): path is string => !!path)
-        .map((path) => link(resolve(root, path)));
-      if (clients.length) tasks.push(link(root + "/.halftone.js", clients));
-      return [...new Set((await Promise.all(tasks)).flat())];
+    async links(clients: Client[], page: Page) {
+      const styles = await Promise.all(
+        [site.style, page.style].filter((path) => !!path).map((path) => link(resolve(root, path!))),
+      );
+      const entry = root + "/.halftone.js";
+      const join = (urls: string[]) => [...new Set([...styles.flat(), ...urls])];
+      const urls = join(clients.length ? await link(entry, clients, !!page.render) : []);
+      // Budgets measure the production bundle. Dev pages load one that keeps component state across edits.
+      if (!next || !clients.some((client) => client.mode !== "enhance")) return { urls };
+      next.refresh ??= await (cache.refresh ?? refreshRuntime(root));
+      files.set(next.refresh.url, next.refresh.file);
+      const dev = await link(entry, clients, true, next.refresh.url);
+      return { urls, dev: dev.length ? join(dev) : undefined };
     },
   };
   const manifest: Manifest = { routes: {}, assets: {} };

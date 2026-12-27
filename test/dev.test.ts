@@ -164,6 +164,8 @@ test("dev recovers from a malformed site on first use and keeps existing assets 
   await write("site.tsx", "export default {");
   expect((await fetch(server.url)).status).toBe(500);
   expect((await fetch(url)).status).toBe(200);
+  await write("site.tsx", source.replace("app.css", "missing.css"));
+  expect(await (await fetch(server.url)).text()).toContain("missing.css");
   await write("site.tsx", source.replace("Ready", "Changed"));
   expect(await (await fetch(server.url)).text()).toContain("Changed");
 });

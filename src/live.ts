@@ -1,6 +1,7 @@
 import { isValidElement } from "preact";
 import { document, filename, manifestPath, type Files, type Live, type Manifest } from "./build";
 import { asset, privatePage, setHeaders, uncached } from "./delivery";
+import { tellWorkers } from "./workers";
 import { notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
 type Params = Record<string, string>;
@@ -49,7 +50,12 @@ const entries = new Map<string, Entry>();
 const maxEntries = 1000;
 
 /** Drop the shared copies of a page, for every query string, so the next visit renders it again. */
-export function revalidate(path: string) {
+export async function revalidate(path: string) {
+  clear(path);
+  await tellWorkers(path);
+}
+
+export function clear(path: string) {
   const clean = (value: string) => value.replace(/\/?$/, "/");
   for (const url of entries.keys()) if (clean(new URL(url).pathname) === clean(path)) entries.delete(url);
 }
@@ -57,7 +63,7 @@ export function revalidate(path: string) {
 function shared(
   seconds: number,
   render: (request: Request, params: Params) => Promise<Response | View>,
-  page: (view: View, request: Request) => Promise<string>,
+  page: (view: View, request: Request) => Promise<{ html: string }>,
 ): Handler {
   async function refresh(url: string, entry: Entry, params: Params) {
     // Visitors share the result, so render never sees who asked for it.
@@ -76,7 +82,7 @@ function shared(
     });
     if (reply.headers) setHeaders(headers, reply.headers);
     if (headers.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
-    const respond = await asset(uncached, new Blob([await page(reply, request)]), Object.fromEntries(headers));
+    const respond = await asset(uncached, new Blob([(await page(reply, request)).html]), Object.fromEntries(headers));
     entry.respond = respond;
     entry.expires = Date.now() + seconds * 1000;
     return respond;
@@ -116,9 +122,16 @@ function pageRoute(
   const keys: Live["keys"] = new Map();
   const dynamic = page.path.includes("[");
 
-  async function html(view: View, request: Request) {
+  async function html(view: View, request: Request, stream = false) {
     const path = dynamic ? new URL(request.url).pathname : page.path;
-    return (await document(root, site, page, manifest, undefined, { view, path, keys, dev })).html!;
+    const { html, parts } = await document(root, site, page, manifest, undefined, {
+      view,
+      path,
+      keys,
+      dev,
+      stream,
+    });
+    return { html: html!, parts };
   }
   async function render(request: Request, value: Context): Promise<Response | View> {
     const reply = await page.render!(request, value);
@@ -126,24 +139,24 @@ function pageRoute(
     if (reply instanceof Response || isView(reply)) return reply;
     return { body: reply as View["body"] };
   }
-  async function fresh(request: Request, { value, send }: ReturnType<typeof context>) {
+  async function fresh(request: Request, { value, send }: ReturnType<typeof context>, visitor = request) {
     const reply = await render(request, value);
     if (reply instanceof Response) return send(reply);
-    return send(privatePage(request, await html(reply, request), reply.status, reply.headers));
+    const document = await html(reply, request, request.method !== "HEAD");
+    return send(privatePage(visitor, document, reply.status, reply.headers));
   }
 
+  // A shared page never sees the visitor, including when it shows the result of their form.
+  const anonymous = (params: Params, result?: unknown): Context => ({
+    params,
+    result,
+    get cookies(): never {
+      throw new Error(`${page.path} is shared between visitors by revalidate and cannot use cookies`);
+    },
+  });
+
   const GET: Handler = page.revalidate
-    ? shared(
-        page.revalidate,
-        (request, params) =>
-          render(request, {
-            params,
-            get cookies(): never {
-              throw new Error(`${page.path} is shared between visitors by revalidate and cannot use cookies`);
-            },
-          }),
-        html,
-      )
+    ? shared(page.revalidate, (request, params) => render(request, anonymous(params)), html)
     : (request, params = {}) => fresh(request, context(request, params));
   const methods: Route["methods"] = { GET };
   const { action } = page;
@@ -153,11 +166,13 @@ function pageRoute(
       const current = context(request, params);
       const { pathname, search } = new URL(request.url);
       const result = await action.call(page, request, current.value);
-      revalidate(pathname);
+      await revalidate(pathname);
       if (result === notFound) return current.send(missing());
       if (result instanceof Response) return current.send(result);
       if (result === undefined)
         return current.send(redirect(pathname + search));
+      if (page.revalidate)
+        return fresh(new Request(request.url), { value: anonymous(params, result), send: current.send }, request);
       current.value.result = result;
       return fresh(request, current);
     };
@@ -219,7 +234,7 @@ export async function serverRoutes(root: string, files?: Files) {
   return routes.sort((a, b) => (rank(a.path) < rank(b.path) ? -1 : 1));
 }
 
-/** Match like Bun's router does in production. */
+/** Match like Bun's router, and treat an address that cannot be decoded as missing. */
 export function match(routes: Route[], pathname: string) {
   const parts = pathname.split("/");
   search: for (const route of routes) {

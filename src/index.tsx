@@ -120,6 +120,38 @@ export type Mode = Hydration | "enhance";
 /** @internal One registry per document, including concurrent server renders. */
 export const Islands = createContext<((path: string, mode: Mode) => number) | null>(null);
 
+type Start = {
+  (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object): number;
+  streams: boolean;
+};
+/** @internal Collects slow parts of the document being rendered. */
+export const Deferred = createContext<Start | null>(null);
+
+/**
+ * Send the rest of a live page right away and this part when it is ready.
+ * Static and shared pages wait for it instead. The error replaces the fallback if a streamed part fails.
+ */
+export function Defer(
+  {
+    children,
+    fallback = null,
+    error = null,
+  }: {
+    children: () => ComponentChildren | Promise<ComponentChildren>;
+    fallback?: ComponentChildren;
+    error?: ComponentChildren;
+  },
+  context: object = {},
+) {
+  const start = useContext(Deferred);
+  if (!start || !useContext(Islands)) throw new Error("Use Defer inside a page and outside islands");
+  return (
+    <div data-defer={start(children, error, context)} style="display:contents">
+      {start.streams ? fallback : null}
+    </div>
+  );
+}
+
 function interactive<P extends object>(
   Component: ComponentType<P>,
   path: string,

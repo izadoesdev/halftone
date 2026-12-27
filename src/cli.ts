@@ -6,6 +6,7 @@ import { asset, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { match, serverRoutes } from "./live";
 import { waterfall } from "./report";
+import { runWorkers, worker } from "./workers";
 
 const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
@@ -58,6 +59,12 @@ function fileHeaders(key: string, revalidate = "no-cache") {
   };
 }
 
+// Bun prints a failed bundle once and then inspects it as an empty string, but its parts stay readable.
+function describe(error: unknown) {
+  const errors = error instanceof AggregateError && error.errors.length ? error.errors : [error];
+  return errors.map((item) => Bun.inspect(item)).join("\n\n");
+}
+
 export function dev(root: string, port: number) {
   const site = devSite(root);
   const responses = new WeakMap<Blob, ReturnType<typeof asset>>();
@@ -84,7 +91,7 @@ export function dev(root: string, port: number) {
           ({ id }) => ({ id }),
           (error) => {
             log(error);
-            return { error: Bun.inspect(error) };
+            return { error: describe(error) };
           },
         ),
       );
@@ -96,6 +103,7 @@ export function dev(root: string, port: number) {
   const server = Bun.serve({
     port,
     hostname: "127.0.0.1",
+    idleTimeout: 60,
     development: false,
     websocket: {
       open(ws) {
@@ -111,58 +119,71 @@ export function dev(root: string, port: number) {
         status = "";
       },
     },
-    error(error) {
-      log(error);
-      // The reload script replaces this page after the next successful build.
-      return new Response(
-        `<!doctype html><html data-halftone-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Error</title><pre>${Bun.escapeHTML(Bun.inspect(error))}</pre><script type="module" src="${devScript}"></script>`,
-        { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
-      );
-    },
-    async fetch(req) {
-      const { pathname: path, searchParams, host } = new URL(req.url);
-      if (path === devScript) {
-        if (req.headers.get("upgrade") !== "websocket")
-          return new Response(`(${liveReload})()`, {
-            headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
-          });
-        // Build errors include source, so other sites cannot listen in.
-        const allowed = URL.parse(req.headers.get("origin") ?? "")?.host === host;
-        if (allowed && server.upgrade(req)) return;
-        return new Response(null, { status: 403 });
-      }
-      if (path === manifestPath) return missing.clone();
-      const cached = site.asset(path);
-      if (cached) return serve(req, path, cached);
-      const snapshot = await site.load();
-      const inspect = req.method === "GET" && searchParams.has("__halftone");
-      if (inspect) req.headers.set("accept-encoding", "identity");
-      const key = path.endsWith("/") ? path + "index.html" : path;
-      const live = site.render(snapshot, path, req);
-      if (live && !(inspect && path.endsWith("/"))) return live;
-      if (req.method !== "GET" && req.method !== "HEAD") return methodError.clone();
-      if (snapshot.files.has(path + "/index.html") || match(snapshot.routes, path + "/")) return redirect(req);
-      if (path.endsWith("/")) {
-        if (inspect) {
-          const page = live ? await live : snapshot.files.get(key);
-          if (page)
-            return new Response(
-              (await page.text()).replace(
-                "</head>",
-                () => "<script>(" + waterfall.toString() + ")()</script></head>",
-              ),
-              { headers: fileHeaders(key, "no-store") },
-            );
-        }
-      }
-      const file = !path.endsWith("/index.html") && key !== "/404.html" && snapshot.files.get(key);
-      if (file) return serve(req, key, file);
-      const fallback = snapshot.files.get("/404.html");
-      return fallback
-        ? new Response(fallback, { status: 404, headers: fileHeaders("/404.html", "no-store") })
-        : missing.clone();
+    // Bun answers some failed bundles itself without calling its error handler.
+    fetch: async (req) => {
+      const response = await respond(req).catch(failed);
+      // A tab compares this with the current build, in case an edit lands while it is still loading.
+      if (response?.headers.get("Content-Type")?.startsWith("text/html"))
+        response.headers.set("Server-Timing", `halftone;desc="${builds.get(req) ?? ""}"`);
+      return response;
     },
   });
+  const builds = new WeakMap<Request, string>();
+  async function respond(req: Request) {
+    const { pathname: path, searchParams, host } = new URL(req.url);
+    if (path === devScript) {
+      if (req.headers.get("upgrade") !== "websocket")
+        return new Response(`(${liveReload})()`, {
+          headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
+        });
+      // Build errors include source, so other sites cannot listen in.
+      const allowed = URL.parse(req.headers.get("origin") ?? "")?.host === host;
+      if (allowed && server.upgrade(req)) return;
+      return new Response(null, { status: 403 });
+    }
+    if (path === manifestPath) return missing.clone();
+    const cached = site.asset(path);
+    const reads = req.method === "GET" || req.method === "HEAD";
+    if (cached) return reads ? serve(req, path, cached) : methodError.clone();
+    const snapshot = await site.load();
+    builds.set(req, snapshot.id);
+    const inspect = req.method === "GET" && searchParams.has("__halftone");
+    if (inspect) req.headers.set("accept-encoding", "identity");
+    const key = path.endsWith("/") ? path + "index.html" : path;
+    const live = site.render(snapshot, path, req);
+    if (live && !(inspect && path.endsWith("/"))) return live;
+    const slash = match(snapshot.routes, path + "/");
+    if (slash && (reads || req.method === "POST")) return redirect(req);
+    if (!reads) return methodError.clone();
+    if (snapshot.files.has(path + "/index.html")) return redirect(req);
+    if (path.endsWith("/")) {
+      if (inspect) {
+        const page = live ? await live : snapshot.files.get(key);
+        if (page)
+          return new Response(
+            (await page.text()).replace(
+              "</head>",
+              () => "<script>(" + waterfall.toString() + ")()</script></head>",
+            ),
+            { headers: fileHeaders(key, "no-store") },
+          );
+      }
+    }
+    const file = !path.endsWith("/index.html") && key !== "/404.html" && snapshot.files.get(key);
+    if (file) return serve(req, key, file);
+    const fallback = snapshot.files.get("/404.html");
+    return fallback
+      ? new Response(fallback, { status: 404, headers: fileHeaders("/404.html", "no-store") })
+      : missing.clone();
+  }
+  function failed(error: unknown) {
+    log(error);
+    // The reload script replaces this page after the next successful build.
+    return new Response(
+      `<!doctype html><html data-halftone-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Error</title><pre>${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devScript}"></script>`,
+      { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
+    );
+  }
   // Bun exposes both stop() and synchronous disposal for a "using" declaration.
   const stop = server.stop.bind(server);
   server.stop = (force) => {
@@ -173,14 +194,19 @@ export function dev(root: string, port: number) {
   return server;
 }
 
-export async function start(root: string, port: number) {
+export async function start(root: string, port: number, reusePort = false) {
   const dir = root + "/dist";
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
-  for (const { path, methods } of await serverRoutes(root)) {
+  for (const route of await serverRoutes(root)) {
+    const { path, methods } = route;
     routes[path] = {};
     for (const [method, handle] of Object.entries(methods))
-      routes[path][method] = (req) => handle(req, req.params);
+      routes[path][method] = (req) => {
+        if (!path.includes(":") || !req.url.includes("%")) return handle(req, req.params);
+        const found = match([route], new URL(req.url).pathname);
+        return found ? handle(req, found.params) : fallback(req);
+      };
     if (path !== "/" && path.endsWith("/")) routes[path.slice(0, -1)] = { GET: redirect, POST: redirect };
   }
   const cache = httpCache(root);
@@ -200,7 +226,10 @@ export async function start(root: string, port: number) {
   return Bun.serve({
     hostname: Bun.env.HOST ?? "127.0.0.1",
     port,
+    reusePort,
     routes,
+    // Slow data must not look like a dead connection.
+    idleTimeout: 60,
     development: false,
     error(error) {
       console.error(error);
@@ -218,9 +247,11 @@ if (import.meta.main) {
   const port = Number(Bun.env.PORT ?? 4381);
   if (command === "--version" || command === "-v") console.log(version);
   else if (command === "build") await publish(root);
+  else if (command === "start" && !worker && Bun.env.WORKERS) await runWorkers(Bun.env.WORKERS, port);
   else if (command === "dev" || command === "start") {
-    const server = command === "dev" ? dev(root, port) : await start(root, port);
-    console.log(`Halftone ${command}  ${server.url}`);
+    const server = command === "dev" ? dev(root, port) : await start(root, port, worker);
+    if (worker) process.send!({ ready: true });
+    else console.log(`Halftone ${command}  ${server.url}`);
     // Let requests in progress finish when a host replaces this process.
     if (command === "start") process.once("SIGTERM", () => server.stop().then(() => process.exit()));
   } else {
@@ -232,7 +263,8 @@ Usage: halftone <command> [site-directory]
   build   Write the site to dist/
   start   Serve the built site
 
-The site directory defaults to the current directory. Set PORT to override 4381.`;
+The site directory defaults to the current directory. Set PORT to override 4381.
+On Linux, set WORKERS to a number or "max" to start one server process per CPU.`;
     if (!command || command === "--help" || command === "-h") console.log(help);
     else {
       console.error(`Unknown command: ${command}\n\n${help}`);

@@ -71,5 +71,5 @@ button:hover { background: #ff724d; }
 @media (max-width: 540px) {
   .install { flex-direction: column; align-items: stretch; padding: 14px; }
   code { font-size: 13px; }
-  button { width: 100%; }
+  button, form button { width: 100%; }
 }

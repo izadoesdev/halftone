@@ -141,11 +141,33 @@ export function devSite(root: string) {
       const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
       if (!handler) return;
       snapshot.rendering++;
-      return snapshot.graph.run(async () => handler(req, found.params)).finally(() => {
+      let finished = false;
+      function done() {
+        if (finished) return;
+        finished = true;
         // Disposing a graph cancels its timers and I/O, including in-flight renders.
         snapshot.rendering--;
         if (!snapshot.rendering && snapshot !== current) snapshot.graph.dispose();
-      });
+      }
+      return snapshot.graph
+        .run(async () => handler(req, found.params))
+        .then(
+          (response) => {
+            if (!response.headers.has("X-Accel-Buffering") || !response.body) {
+              done();
+              return response;
+            }
+            // A streamed page is still rendering after its response starts.
+            const body = response.body.pipeThrough(
+              new TransformStream({ flush: done, cancel: done } as Transformer),
+            );
+            return new Response(body, response);
+          },
+          (error) => {
+            done();
+            throw error;
+          },
+        );
     },
     close() {
       session.dispose();
@@ -160,11 +182,15 @@ export function devSite(root: string) {
 export function liveReload() {
   const page = document.documentElement;
   const failed = page.dataset.halftoneError;
-  let current = failed;
+  const [visit] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+  const timing = visit?.serverTiming?.find(({ name }) => name === "halftone");
+  let current = failed ?? (timing?.description || undefined);
+  const parse = (html: string) => new DOMParser().parseFromString(html, "text/html").documentElement;
   // The browser still has the exact HTML it just loaded, unless the response was private.
+  const parsed = page.cloneNode(true) as HTMLElement;
   let source = fetch(location.href, { cache: "only-if-cached", mode: "same-origin" })
-    .then((res) => (res.ok ? res.text() : undefined))
-    .catch(() => undefined);
+    .then(async (res) => (res.ok ? parse(await res.text()) : parsed))
+    .catch(() => parsed);
 
   function overlay(error?: string) {
     document.getElementById("halftone-error")?.remove();
@@ -180,27 +206,44 @@ export function liveReload() {
     "position:fixed;inset:0;z-index:2147483647;margin:0;padding:24px;overflow:auto;background:#161616;color:#fff;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
   if (failed !== undefined) document.querySelector("pre")!.style.cssText = look;
 
+  const styles = (root: Element) => [
+    ...root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_halftone/"]'),
+  ];
+  const entry = (root: Element) =>
+    root.querySelector('script[type="module"][src^="/_halftone/"]:not([src$="/dev.js"])')?.getAttribute("src");
+
+  /** The page without the parts that can change in place. */
+  function outline(root: HTMLElement) {
+    const copy = root.cloneNode(true) as HTMLElement;
+    for (const el of copy.querySelectorAll("[data-island],noscript")) el.textContent = "";
+    for (const el of styles(copy)) el.href = "";
+    for (const el of copy.querySelectorAll('[src^="/_halftone/"][type="module"]')) el.removeAttribute("src");
+    for (const el of copy.querySelectorAll('link[rel="modulepreload"]')) el.remove();
+    return copy.outerHTML;
+  }
+
   async function update() {
+    if (failed !== undefined) return location.reload();
     const before = await source;
-    if (before === undefined || failed !== undefined) return location.reload();
     const res = await fetch(location.href);
-    const after = await res.text();
-    const styles = /<link rel="stylesheet" href="([^"]+)">/g;
-    const next = [...after.matchAll(styles)].map((match) => match[1]);
-    const links = [...document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_halftone/"]')];
-    if (
-      !res.ok ||
-      before.replace(styles, "") !== after.replace(styles, "") ||
-      next.length !== links.length
-    )
+    const after = parse(await res.text());
+    const links = styles(page);
+    const next = styles(after);
+    if (!res.ok || next.length !== links.length || outline(before) !== outline(after))
       return location.reload();
+    const script = entry(after);
+    if (script !== entry(before)) {
+      const { $halftone } = globalThis as { $halftone?: { update(url: string): Promise<boolean> } };
+      if (!script || !(await $halftone?.update(script))) return location.reload();
+    }
     source = Promise.resolve(after);
     for (const [i, link] of links.entries()) {
-      if (link.getAttribute("href") === next[i]) continue;
+      const href = next[i].getAttribute("href")!;
+      if (link.getAttribute("href") === href) continue;
       // Keep the old styles until the new file is ready to avoid a flash.
       const fresh = link.cloneNode() as HTMLLinkElement;
       fresh.onload = () => link.remove();
-      fresh.href = next[i];
+      fresh.href = href;
       link.after(fresh);
     }
   }

@@ -1,5 +1,5 @@
 import { promisify } from "node:util";
-import { brotliCompress, constants } from "node:zlib";
+import { brotliCompress, constants, createGzip } from "node:zlib";
 import { contentCache, hash as key } from "./cache";
 
 const text = /^(text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:xml|json|javascript|wasm)\b)/;
@@ -76,7 +76,39 @@ function unacceptable() {
   return new Response(null, { status: 406, headers: { Vary: "Accept-Encoding" } });
 }
 
-export function privatePage(req: Request, html: string, status = 200, extra?: HeadersInit) {
+type Parts = AsyncIterable<string>;
+
+/** Send each part as soon as it exists. Compression would otherwise hold small parts back. */
+async function* stream(html: string, parts: Parts, gzip: boolean) {
+  if (!gzip) {
+    yield Buffer.from(html);
+    for await (const part of parts) yield Buffer.from(part);
+    return;
+  }
+  const zip = createGzip({ level: 1 });
+  const ready: Buffer[] = [];
+  zip.on("data", (data: Buffer) => ready.push(data));
+  async function* all() {
+    yield html;
+    yield* parts;
+  }
+  for await (const part of all()) {
+    zip.write(part);
+    await new Promise<void>((done) => zip.flush(constants.Z_SYNC_FLUSH, done));
+    yield Buffer.concat(ready.splice(0));
+  }
+  const ended = new Promise((done) => zip.once("end", done));
+  zip.end();
+  await ended;
+  yield Buffer.concat(ready);
+}
+
+export function privatePage(
+  req: Request,
+  { html, parts }: { html: string; parts?: Parts },
+  status = 200,
+  extra?: HeadersInit,
+) {
   // Compress live HTML with fast gzip. Static responses get the slower Brotli pass at build time.
   const format = choose(
     req.headers.get("accept-encoding"),
@@ -86,7 +118,8 @@ export function privatePage(req: Request, html: string, status = 200, extra?: He
   );
   if (!format) return unacceptable();
   const gzip = format === "gzip";
-  const response = new Response(gzip ? Bun.gzipSync(html, { level: 1 }) : html, {
+  const body = parts ? stream(html, parts, gzip) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
+  const response = new Response(body as BodyInit, {
     status,
     headers: {
       "Content-Type": "text/html;charset=utf-8",
@@ -94,6 +127,8 @@ export function privatePage(req: Request, html: string, status = 200, extra?: He
       "X-Content-Type-Options": "nosniff",
       Vary: "Accept-Encoding",
       ...(gzip && { "Content-Encoding": "gzip" }),
+      // Proxies such as nginx collect the whole response unless told otherwise.
+      ...(parts && { "X-Accel-Buffering": "no" }),
     },
   });
   if (extra) setHeaders(response.headers, extra);
@@ -104,7 +139,10 @@ export function setHeaders(headers: Headers, extra: HeadersInit) {
   const added = new Headers(extra);
   for (const cookie of added.getSetCookie()) headers.append("Set-Cookie", cookie);
   added.delete("Set-Cookie");
+  // Compression still depends on Accept-Encoding when a page adds its own Vary.
+  const vary = [headers.get("Vary"), added.get("Vary")].filter(Boolean).join(", ");
   added.forEach((value, name) => headers.set(name, value));
+  if (vary) headers.set("Vary", vary);
 }
 
 function matches(list: string, tag: string, weak: boolean) {

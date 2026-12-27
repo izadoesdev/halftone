@@ -29,7 +29,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
       { path: "/shows/[city]", title: "Show", body: null, render(request, { params }) {
         if (params.city === "nowhere") return notFound;
         return { title: params.city + " & co", description: "In " + params.city, status: 203,
-          headers: { "X-City": "yes" }, body: <h1>{params.city}</h1> };
+          headers: { "X-City": "yes", Vary: "Cookie" }, body: <h1>{params.city}</h1> };
       }},
       { path: "/[team]/new/", title: "Team", body: null, render: (request, { params }) => params.team },
       { path: "/404", title: "Missing", body: "Nothing here" },
@@ -39,6 +39,8 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     const oslo = await get("/shows/S%C3%A3o%20Paulo%3Cb%3E/");
     expect(oslo.status).toBe(203);
     expect(oslo.headers.get("x-city")).toBe("yes");
+    expect(oslo.headers.get("vary")).toBe("Accept-Encoding, Cookie");
+    expect((await get("/shows/Oslo", { method: "POST" })).status).toBe(308);
     const html = await oslo.text();
     expect(html).toContain("<title>São Paulo&lt;b> &amp; co</title>");
     expect(html).toContain("<h1>São Paulo&lt;b></h1>");
@@ -49,7 +51,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     const moved = await get("/shows/Oslo?day=1");
     expect(moved.status).toBe(308);
     expect(moved.headers.get("location")).toBe("/shows/Oslo/?day=1");
-    for (const path of ["/shows/nowhere/", "/shows/a/b/", "/shows//"]) {
+    for (const path of ["/shows/nowhere/", "/shows/a/b/", "/shows//", "/shows/%E0%A4%A/"]) {
       const missing = await get(path);
       expect(missing.status).toBe(404);
       expect(await missing.text()).toContain("Nothing here");
@@ -106,13 +108,13 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     await write(
       "site.tsx",
       `const state = globalThis[import.meta.dir];
-      export default { pages: [{ path: "/", title: "News", body: null, revalidate: 0.15, async render(request) {
+      export default { pages: [{ path: "/", title: "News", body: null, revalidate: 0.15, async render(request, context) {
         const count = ++state.renders;
         state.headers += request.headers.get("cookie") ?? "";
         await Bun.sleep(5);
         if (state.fail) throw Error("Feed is down");
-        return { status: state.status, body: "Render " + count + new URL(request.url).search };
-      }, action() {} },
+        return { status: state.status, body: "Render " + count + new URL(request.url).search + (context.result ?? "") };
+      }, action: async request => (await request.text()) || undefined },
       { path: "/private/", title: "", body: null, revalidate: 1, render: (request, { cookies }) => cookies.get("a") }]}`,
     );
     await publish(root);
@@ -139,6 +141,9 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     expect(log).toHaveBeenCalledTimes(1);
     state.fail = false;
     expect((await get("/", { method: "POST", redirect: "manual" })).status).toBe(303);
+    const reply = await get("/", { method: "POST", body: "Thanks", headers: { Cookie: "session=secret" } });
+    expect(await reply.text()).toContain("Thanks");
+    expect(state.headers).toBe("");
     const latest = state.renders + 1;
     expect(await text()).toContain("Render " + latest);
     state.status = 503;
@@ -219,8 +224,12 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
   await write("site.tsx", source);
   const server = dev(root, 0);
   try {
-    for (const path of ["/", "/live/"])
-      expect(await (await fetch(new URL(path, server.url))).text()).toContain('src="/_halftone/dev.js"');
+    let build = "";
+    for (const path of ["/", "/live/"]) {
+      const res = await fetch(new URL(path, server.url));
+      expect(await res.text()).toContain('src="/_halftone/dev.js"');
+      build = res.headers.get("server-timing")!;
+    }
     const url = new URL("/_halftone/dev.js", server.url);
     const open = (origin: string) => {
       const socket = new WebSocket(url.href.replace("http", "ws"), { headers: { Origin: origin } } as never);
@@ -236,7 +245,7 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
     const { socket, messages } = open(url.origin);
     await until(() => messages.length === 1);
     const first = messages[0].id;
-    expect(first).toBeTruthy();
+    expect(build).toBe(`halftone;desc="${first}"`);
     await write("site.tsx", "export default {");
     await until(() => messages.length === 2);
     expect(messages[1].error).toContain("site.tsx");
@@ -251,4 +260,140 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
   } finally {
     await server.stop(true);
   }
+});
+
+test("a slow part streams after the page, brings its islands and waits its turn when nested", async () => {
+  await write("tag.ts", "export default el => { el.title = 'ready' }");
+  await write(
+    "site.tsx",
+    `import { createContext } from "preact";
+    import { useContext } from "preact/hooks";
+    import { Defer, enhance } from "halftonejs";
+    const Tag = enhance(import.meta, ({ name }) => <b>{name}</b>, "./tag.ts");
+    const Theme = createContext("light");
+    const Themed = () => <i>{useContext(Theme)}</i>;
+    const slow = (request) => <Theme.Provider value="dark"><h1>Shell</h1>
+      <Defer fallback={<p>Loading</p>}>{async () => {
+        await Bun.sleep(120);
+        return <><Tag name="<Slow>"/><Themed/><Defer fallback="Inner">{async () => <em>Nested</em>}</Defer></>;
+      }}</Defer>
+      <Defer fallback="Wait" error={<p>Sorry</p>}>{async () => {
+        if (new URL(request?.url ?? "http://x").search) throw Error("Down");
+        return "Fine";
+      }}</Defer></Theme.Provider>;
+    export default { pages: [
+      { path: "/", title: "Static", body: slow() },
+      { path: "/live/", title: "Live", body: <Tag name=""/>, render: slow },
+      { path: "/shared/", title: "Shared", body: <Tag name=""/>, revalidate: 60, render: slow },
+    ]}`,
+  );
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  await onBothServers(async (get) => {
+    for (const path of ["/", "/shared/"]) {
+      const whole = await (await get(path)).text();
+      expect(whole).toContain("&lt;Slow>");
+      expect(whole).toContain("<i>dark</i>");
+      expect(whole).toContain("<em>Nested</em>");
+      expect(whole).toContain("Fine");
+      expect(whole).not.toMatch(/Loading|Inner|data-defer|<template/);
+    }
+    for (const encoding of ["identity", "gzip"]) {
+      const res = await get("/live/?fail", { headers: { "Accept-Encoding": encoding } });
+      expect(res.headers.get("content-encoding")).toBe(encoding === "gzip" ? "gzip" : null);
+      const parts: string[] = [];
+      const times: number[] = [];
+      for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) {
+        parts.push(chunk);
+        times.push(performance.now());
+      }
+      expect(times.at(-1)! - times[0]).toBeGreaterThan(80);
+      expect(parts[0]).toContain("Shell");
+      expect(parts[0]).toContain("Loading");
+      expect(parts[0]).toMatch(/<script type="module" async src="[^"]+"><\/script>/);
+      const html = parts.join("");
+      expect(html.indexOf("<p>Sorry</p>")).toBeLessThan(html.indexOf("&lt;Slow>"));
+      expect(html.indexOf("&lt;Slow>")).toBeLessThan(html.indexOf("Nested"));
+      expect(html).toContain("<i>dark</i>");
+      expect(html).not.toContain("Down");
+      expect(html.endsWith("</body></html>")).toBe(true);
+    }
+    expect((await get("/live/", { method: "HEAD" })).status).toBe(200);
+  });
+  expect(log).toHaveBeenCalled();
+});
+
+test("dev islands get a bundle that keeps state, and production does not", async () => {
+  await write("part.tsx", 'import { useState } from "preact/hooks";\nexport default function Part() {\n  const [n] = useState(1);\n  return <b>{n}</b>;\n}');
+  await write(
+    "counter.tsx",
+    'import { island } from "halftonejs"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter);',
+  );
+  await write(
+    "lazy.tsx",
+    'import { island } from "halftonejs"; import Part from "./part"; const Lazy = () => <Part />; export default island(import.meta, Lazy, "visible");',
+  );
+  await write(
+    "site.tsx",
+    'import C from "./counter"; import L from "./lazy"; export default { maxClientBytes: 20000, pages: [{ path: "/", title: "", body: <><C/><L/></> }] }',
+  );
+  await publish(root);
+  using server = dev(root, 0);
+  const scripts = async () => {
+    const html = await (await fetch(server.url)).text();
+    return html.match(/type="module" src="(\/_halftone\/(?!dev)[^"]+)"/)![1];
+  };
+  const first = await scripts();
+  expect(await Bun.file(root + "/dist" + first).exists()).toBe(false);
+  const code = await (await fetch(new URL(first, server.url))).text();
+  expect(code).toContain("$RefreshReg$(Counter, ");
+  const runtime = code.match(/"(\/_halftone\/refresh-[^"]+)"/)![1];
+  expect((await fetch(new URL(runtime, server.url))).status).toBe(200);
+  const chunks = [code];
+  for (const [, url] of code.matchAll(/from "(\/_halftone\/[^"]+)"/g))
+    chunks.push(await (await fetch(new URL(url, server.url))).text());
+  expect(chunks.length).toBeGreaterThan(1);
+  for (const chunk of chunks) {
+    if (chunk.includes("$halftone.modules")) expect(chunk).toContain(`import "${runtime}"`.replace(" ", ""));
+  }
+  await write("part.tsx", "export default function Part() { return <b>changed</b> }");
+  expect(await scripts()).not.toBe(first);
+});
+
+test.skipIf(process.platform !== "linux")("workers share a port and clear each other's pages", async () => {
+  await write(
+    "site.tsx",
+    `const start = process.pid; let n = 0;
+    export default { pages: [{ path: "/", title: "", body: null, revalidate: 60, render: () => start + ":" + ++n, action() {} },
+      { path: "/crash/", title: "", body: null, render: () => process.exit(1) }] }`,
+  );
+  await publish(root);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
+    env: { ...process.env, PORT: String(port), WORKERS: "3" },
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  try {
+    for await (const chunk of cli.stdout) if (new TextDecoder().decode(chunk).includes("3 processes")) break;
+    const url = `http://127.0.0.1:${port}/`;
+    const visit = async () => {
+      const seen = new Map<string, number>();
+      for (let i = 0; i < 60; i++) {
+        const html = await (await fetch(url, { headers: { Connection: "close" }, keepalive: false })).text();
+        const [, pid, n] = html.match(/<body>(\d+):(\d+)/)!;
+        seen.set(pid, Number(n));
+      }
+      return seen;
+    };
+    const before = await visit();
+    expect(before.size).toBe(3);
+    expect((await fetch(url, { method: "POST", redirect: "manual" })).status).toBe(303);
+    for (const [pid, n] of await visit()) expect(n).toBe(before.get(pid)! + 1);
+    await fetch(url + "crash/").catch(() => {});
+    await Bun.sleep(1000);
+    expect((await visit()).size).toBe(3);
+  } finally {
+    cli.kill("SIGTERM");
+  }
+  expect(await cli.exited).toBe(0);
 });
