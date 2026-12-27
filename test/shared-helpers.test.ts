@@ -1,4 +1,11 @@
 import { expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
+import {
+  AtomicStoreFullError,
+  memoryAtomicStore,
+  redisAtomicStore,
+  sqliteAtomicStore,
+} from "../src/shared/atomic-store";
 import {
   clearSecureCookie,
   fromBase64Url,
@@ -150,4 +157,96 @@ test("shared request-scope isolates dedupe per request and drains after() tasks 
   expect(res instanceof Response && (await res.text())).toBe("hi");
   await drainPendingAfter(1000);
   expect(order).toEqual(["a:before", "b:ok:true", "a:after", "after"]);
+});
+
+test("AtomicStore: 100 parallel increments allow exactly N, 100 parallel takes succeed once, memory never evicts live entries, and SQLite is atomic across 2 processes", async () => {
+  const N = 10;
+
+  // 1. Memory store: 100 parallel increments + 100 parallel takes + full-capacity non-eviction
+  const mem = memoryAtomicStore({ maxEntries: 5, onFull: "reject" });
+  const memIncs = await Promise.all(Array.from({ length: 100 }, () => mem.increment("ip:1", 60_000)));
+  expect(memIncs.filter((r) => r.count <= N)).toHaveLength(N);
+  expect(Math.max(...memIncs.map((r) => r.count))).toBe(100);
+
+  await mem.put("ch:1", "secret-challenge", 60_000);
+  const memTakes = await Promise.all(Array.from({ length: 100 }, () => mem.take("ch:1")));
+  expect(memTakes.filter((v) => v === "secret-challenge")).toHaveLength(1);
+  expect(memTakes.filter((v) => v === null)).toHaveLength(99);
+
+  // Fill memory store with 5 live entries (ip:1 already occupies 1) -> 6th MUST NOT evict ip:1!
+  for (let i = 2; i <= 5; i++) await mem.increment(`ip:${i}`, 60_000);
+  expect(() => mem.increment("ip:6", 60_000)).toThrow(AtomicStoreFullError);
+  expect(() => mem.put("ch:full", "v", 60_000)).toThrow(AtomicStoreFullError);
+  expect((await mem.increment("ip:1", 60_000)).count).toBe(101); // live counter intact!
+
+  // Fail-closed mode returns MAX_SAFE_INTEGER instead of resetting limits
+  const fc = memoryAtomicStore({ maxEntries: 1, onFull: "fail-closed" });
+  await fc.increment("k1", 60_000);
+  expect((await fc.increment("k2", 60_000)).count).toBe(Number.MAX_SAFE_INTEGER);
+
+  // 2. SQLite store: 100 parallel calls in-process + 100 parallel calls across TWO separate OS processes!
+  const dbPath = import.meta.dir + "/.atomic-" + Bun.randomUUIDv7() + ".sqlite";
+  try {
+    const sql = sqliteAtomicStore(dbPath);
+    const inProcIncs = await Promise.all(Array.from({ length: 100 }, () => sql.increment("inproc", 60_000)));
+    expect(inProcIncs.filter((r) => r.count <= N)).toHaveLength(N);
+    sql.put("ch:inproc", "once", 60_000);
+    const inProcTakes = await Promise.all(Array.from({ length: 100 }, () => sql.take("ch:inproc")));
+    expect(inProcTakes.filter((v) => v === "once")).toHaveLength(1);
+
+    // Seed single-use challenge for 2-process race
+    sql.put("ch:mp", "token-mp", 60_000);
+    sql.close!();
+
+    const workerScript = `
+      import { sqliteAtomicStore } from ${JSON.stringify(import.meta.dir + "/../src/shared/atomic-store.ts")};
+      const store = sqliteAtomicStore(${JSON.stringify(dbPath)});
+      const incs = await Promise.all(Array.from({ length: 50 }, () => store.increment("mp:rate", 60_000)));
+      const takes = await Promise.all(Array.from({ length: 50 }, () => store.take("ch:mp")));
+      store.close!();
+      console.log(JSON.stringify({ allowed: incs.filter((r) => r.count <= ${N}).length, taken: takes.filter((v) => v === "token-mp").length }));
+    `;
+    const spawnWorker = () =>
+      Bun.spawn([process.execPath, "-e", workerScript], { stdout: "pipe", stderr: "pipe" });
+    const [p1, p2] = [spawnWorker(), spawnWorker()];
+    const [o1, o2, c1, c2] = await Promise.all([
+      new Response(p1.stdout).text(),
+      new Response(p2.stdout).text(),
+      p1.exited,
+      p2.exited,
+    ]);
+    expect(c1).toBe(0);
+    expect(c2).toBe(0);
+    const r1 = JSON.parse(o1.trim());
+    const r2 = JSON.parse(o2.trim());
+    // 50 + 50 = 100 parallel calls across 2 OS processes: EXACTLY N allowed, challenge taken EXACTLY once!
+    expect(r1.allowed + r2.allowed).toBe(N);
+    expect(r1.taken + r2.taken).toBe(1);
+  } finally {
+    await rm(dbPath, { force: true });
+    await rm(dbPath + "-wal", { force: true });
+    await rm(dbPath + "-shm", { force: true });
+  }
+
+  // 3. Redis adapter executes single-command EVAL (increment+expiry) and GETDEL (take)
+  const kv = new Map<string, string>();
+  const counts = new Map<string, number>();
+  const redis = redisAtomicStore({
+    async send(cmd, args) {
+      if (cmd === "EVAL") {
+        const k = String(args[2]);
+        const c = (counts.get(k) ?? 0) + 1;
+        counts.set(k, c);
+        return [c, Number(args[3])];
+      }
+      if (cmd === "SET") { kv.set(String(args[0]), String(args[1])); return "OK"; }
+      if (cmd === "GETDEL") { const k = String(args[0]); const v = kv.get(k) ?? null; kv.delete(k); return v; }
+      throw new Error("unexpected " + cmd);
+    },
+  });
+  const rIncs = await Promise.all(Array.from({ length: 100 }, () => redis.increment("rk", 60_000)));
+  expect(rIncs.filter((r) => r.count <= N)).toHaveLength(N);
+  await redis.put("rc", "val", 60_000);
+  const rTakes = await Promise.all(Array.from({ length: 100 }, () => redis.take("rc")));
+  expect(rTakes.filter((v) => v === "val")).toHaveLength(1);
 });

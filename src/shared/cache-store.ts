@@ -1,7 +1,7 @@
 /**
- * Shared CacheStore interface and bounded LRU memory implementation.
- * Backends (SQLite, Redis, custom) implement `CacheStore` so page revalidation,
- * data cache, rate limits, and auth challenge stores share one contract.
+ * Shared CacheStore interface and bounded LRU memory implementation for DATA & PAGE CACHING ONLY.
+ * NEVER use CacheStore for rate limits, single-use auth challenges, or nonces — use `AtomicStore`
+ * in `src/shared/atomic-store.ts` instead (CacheStore get+set is non-atomic and LRU evicts live keys).
  */
 export interface CacheEntry {
   value: string;

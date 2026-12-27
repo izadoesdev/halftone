@@ -32,7 +32,6 @@ function staticHostEnv(): string | null {
   if (e.VERCEL === "1") return "VERCEL=1";
   if (e.CF_PAGES === "1") return "CF_PAGES=1";
   if (e.NETLIFY === "true") return "NETLIFY=true";
-  if (e.GITHUB_PAGES === "true") return "GITHUB_PAGES=true";
   return null;
 }
 

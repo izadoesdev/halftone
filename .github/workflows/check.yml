@@ -36,6 +36,7 @@ jobs:
               "mcp-dev": { files: ["src/mcp-dev.ts"], max: 12288 },
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 8192 },
               "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 4096 },
+              "shared-atomic-store": { files: ["src/shared/atomic-store.ts"], max: 6144 },
               "shared-request-scope": { files: ["src/shared/request-scope.ts"], max: 4096 },
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
