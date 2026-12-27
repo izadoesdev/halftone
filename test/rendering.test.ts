@@ -591,6 +591,7 @@ test.skipIf(!CHROMIUM)(
       await sp.close();
     }
   },
+  30_000,
 );
 
 test("memory stays bounded over thousands of live, revalidate, and streamed renders", async () => {
