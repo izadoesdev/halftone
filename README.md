@@ -6,7 +6,16 @@ I built Halftone for [my portfolio](https://www.izadoesdev.com/). The [example](
 
 ## Install
 
-In a Bun project, install the tagged GitHub release with Bun 1.4.5 or later.
+Create a starter site with Bun 1.4.5 or later:
+
+```sh
+bunx github:izadoesdev/halftone#v0.1.0 init my-site
+cd my-site
+bun install
+bun run dev
+```
+
+Or add Halftone to an existing Bun project:
 
 ```sh
 bun add preact@11 github:izadoesdev/halftone#v0.1.0
@@ -48,6 +57,7 @@ Keep generated files in `.halftone-cache/` or `dist/`. Restart dev after changin
 
 | Command | What it does |
 | --- | --- |
+| `bun run halftone init [dir]` | Scaffolds a starter site in an empty directory. |
 | `bun run halftone dev` | Reuses the last successful build until site inputs change. |
 | `bun run halftone build` | Writes HTML and fingerprinted assets to `dist/`. A failed build leaves the previous site intact. |
 | `bun run halftone start` | Serves the built site from memory. Restart after rebuilding. |
@@ -56,8 +66,8 @@ Each command accepts an optional site directory. Both servers default to `127.0.
 
 ## Pages and assets
 
-- Use top-level `await` for build-time data. The layout receives `path` and `children`. A page can override the site's `description`.
-- Provide a home page at `/`. Other routes use lowercase letters, digits and hyphens in slash-separated segments. Halftone writes directory indexes and redirects to trailing slashes. The optional `/404` entry provides the error page.
+- Use top-level `await` for build-time data. The layout receives `path` and `children`. Set `layout` on a page to nest one or more section layouts inside the site layout, or `layout: false` to omit the site layout. A page can override the site's `description`.
+- Provide a home page at `/`. Other routes use lowercase letters, digits and hyphens in slash-separated segments. Halftone writes directory indexes and redirects to trailing slashes. The optional `/404` and `/500` entries provide the error pages.
 - Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Add a page-level `style` for a second stylesheet on selected routes. Shared CSS loads first and each URL appears once. Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
 - Local images, favicon links and download links use `./` paths relative to the site directory. Use regular files without hidden segments or symlinks. Treat the site module and its markup as trusted build inputs.
 
@@ -167,7 +177,25 @@ import { notFound, type Context } from "halftonejs";
 }
 ```
 
-`params` are decoded. A page with a fixed address wins over a pattern. `notFound` answers with your `/404` page. You can also return any `Response`, or `redirect("/login/")`. For pages you know at build time, map your data into `pages` as in the first example, and they stay static.
+`params` are decoded. Use `[...slug]` as the final segment (such as `/docs/[...slug]/` or `api/files/[...path].ts`) to match one or more segments as a single `"a/b"` string. A fixed address wins over `[param]`, which wins over `[...slug]`. `notFound` answers with your `/404` page. You can also return any `Response`, or `redirect("/login/")`. For pages you know at build time, map your data into `pages` as in the first example, and they stay static.
+
+Add `middleware` to `Site` to share auth guards, security headers or per-request `locals` across all live pages and API endpoints.
+
+```tsx
+export default {
+  async middleware(request, { cookies, locals }, next) {
+    const user = await loadUser(cookies.get("session"));
+    if (new URL(request.url).pathname.startsWith("/app/") && !user) return redirect("/login/");
+    locals.user = user;
+    const response = await next();
+    response.headers.set("X-Frame-Options", "DENY");
+    return response;
+  },
+  pages,
+} satisfies Site;
+```
+
+`middleware` can return a `Response`, `redirect(…)` or `notFound`, and `render`, `action` and endpoints read `locals` from their context. `revalidate` pages stay anonymous inside `render` even when guarded by `middleware`.
 
 Per-request HTML uses `private, no-store` and can use fast gzip. The static fallback defines which client modules and local image sizes are available. Include them there so Halftone can bundle everything ahead of time. Use absolute public image URLs for assets only known at request time.
 

@@ -457,6 +457,174 @@ test("dev tracks enhance client versions separately from islands so unchanged en
   expect(v3).not.toBe(v2);
 });
 
+test("middleware guards live pages and endpoints, passes locals, sets cookies and keeps revalidate anonymous", async () => {
+  await write(
+    "api/me.ts",
+    `export const GET = (req, { locals, cookies }) => {
+      cookies.set("api", "1");
+      return Response.json({ user: locals.user });
+    };`,
+  );
+  await write(
+    "site.tsx",
+    `import { notFound, redirect } from "halftonejs";
+    export default {
+      async middleware(request, { cookies, locals }, next) {
+        const path = new URL(request.url).pathname;
+        if (path === "/hidden/") return notFound;
+        const user = cookies.get("user");
+        if (path.startsWith("/app/") && !user) return redirect("/login/");
+        locals.user = user ?? "guest";
+        cookies.set("mw", "yes");
+        const res = await next();
+        res.headers.set("X-Guard", "ok");
+        return res;
+      },
+      pages: [
+        { path: "/", title: "Home", body: "Static" },
+        { path: "/login/", title: "Login", body: "Please sign in" },
+        { path: "/app/", title: "App", body: null, render: (_, { locals }) => "User:" + locals.user },
+        { path: "/hidden/", title: "Hidden", body: null, render: () => "Secret" },
+        { path: "/shared/", title: "Shared", body: null, revalidate: 60, render: (_, { locals }) => "Shared:" + String(locals.user) },
+        { path: "/404", title: "Missing", body: "Custom 404" },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    const denied = await get("/app/");
+    expect(denied.status).toBe(303);
+    expect(denied.headers.get("location")).toBe("/login/");
+    const allowed = await get("/app/", { headers: { Cookie: "user=ada" } });
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get("x-guard")).toBe("ok");
+    expect(allowed.headers.get("set-cookie")).toContain("mw=yes");
+    expect(await allowed.text()).toContain("User:ada");
+    const hidden = await get("/hidden/");
+    expect(hidden.status).toBe(404);
+    expect(await hidden.text()).toContain("Custom 404");
+    const shared = await get("/shared/", { headers: { Cookie: "user=ada" } });
+    expect(shared.headers.get("x-guard")).toBe("ok");
+    expect(shared.headers.get("set-cookie")).toContain("mw=yes");
+    expect(await shared.text()).toContain("Shared:undefined");
+    const api = await get("/api/me", { headers: { Cookie: "user=ada" } });
+    expect(api.headers.get("x-guard")).toBe("ok");
+    expect(api.headers.getSetCookie().join(";")).toContain("mw=yes");
+    expect(api.headers.getSetCookie().join(";")).toContain("api=1");
+    expect(await api.json()).toEqual({ user: "ada" });
+  });
+});
+
+test("pages can nest one or more layouts or opt out of the site layout", async () => {
+  await write(
+    "site.tsx",
+    `const SiteLayout = ({ path, children }) => <div data-site={path}>{children}</div>;
+    const DocsLayout = ({ children }) => <section data-docs="">{children}</section>;
+    const InnerLayout = ({ children }) => <article data-inner="">{children}</article>;
+    export default {
+      layout: SiteLayout,
+      pages: [
+        { path: "/", title: "Home", body: "Home" },
+        { path: "/docs/", title: "Docs", layout: DocsLayout, body: "Guide" },
+        { path: "/docs/deep/", title: "Deep", layout: [DocsLayout, InnerLayout], body: "Deep" },
+        { path: "/bare/", title: "Bare", layout: false, body: "Bare", render: () => "Bare live" },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    const docs = await (await get("/docs/")).text();
+    expect(docs).toContain('<div data-site="/docs/"><section data-docs>Guide</section></div>');
+    const deep = await (await get("/docs/deep/")).text();
+    expect(deep).toContain(
+      '<div data-site="/docs/deep/"><section data-docs><article data-inner>Deep</article></section></div>',
+    );
+    const bare = await (await get("/bare/")).text();
+    expect(bare).toContain("<body>Bare live</body>");
+    expect(bare).not.toContain("data-site");
+  });
+});
+
+test("catch-all routes match multi-segment pages and endpoints with proper precedence and validation", async () => {
+  await write("api/files/[...path].ts", "export const GET = (_, { params }) => Response.json(params.path);");
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://example.org",
+      pages: [
+        { path: "/", title: "Home", body: "Home" },
+        { path: "/docs/intro/", title: "Intro", body: "Fixed intro" },
+        { path: "/docs/[section]/", title: "Section", body: null, render: (_, { params }) => "Section:" + params.section },
+        { path: "/docs/[...slug]/", title: "Docs", body: null, render: (_, { params }) => "Catch:" + params.slug },
+        { path: "/404", title: "404", body: "Not here" },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    expect(await (await get("/docs/intro/")).text()).toContain("Fixed intro");
+    expect(await (await get("/docs/routing/")).text()).toContain("Section:routing");
+    expect(await (await get("/docs/guides/getting%20started/")).text()).toContain("Catch:guides/getting started");
+    const moved = await get("/docs/a/b?x=1");
+    expect(moved.status).toBe(308);
+    expect(moved.headers.get("location")).toBe("/docs/a/b/?x=1");
+    expect((await get("/docs/a//b/")).status).toBe(404);
+    expect((await get("/docs/%E0%A4%A/b/")).status).toBe(404);
+    expect((await get("/docs/a/b/", { method: "POST" })).status).toBe(405);
+    expect(await (await get("/api/files/a/b%20c/d.txt")).json()).toBe("a/b c/d.txt");
+    expect(await (await get("/sitemap.xml")).text()).not.toContain("slug");
+  });
+  await write(
+    "site.tsx",
+    'export default { pages: [{ path: "/", title: "", body: "" }, { path: "/docs/[...slug]/edit/", title: "", body: null, render: () => "" }] }',
+  );
+  await expect(publish(root)).rejects.toThrow("Invalid route");
+  await write(
+    "site.tsx",
+    'export default { pages: [{ path: "/", title: "", body: "" }, { path: "/docs/[...a]/", title: "", body: null, render: () => "" }, { path: "/docs/[...b]/", title: "", body: null, render: () => "" }] }',
+  );
+  await expect(publish(root)).rejects.toThrow("same addresses");
+});
+
+test("custom /500 page serves production errors without appearing in sitemap or direct routes", async () => {
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://example.org",
+      pages: [
+        { path: "/", title: "Home", body: "Home" },
+        { path: "/boom/", title: "Boom", body: null, render() { throw new Error("kaboom"); } },
+        { path: "/500", title: "Oops", body: <h1>Custom 500</h1> },
+      ],
+    };`,
+  );
+  await publish(root);
+  const sitemap = await Bun.file(root + "/dist/sitemap.xml").text();
+  expect(sitemap).not.toContain("500");
+  expect(await Bun.file(root + "/dist/500.html").text()).toContain('content="noindex"');
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  using server = await start(root, 0);
+  const boom = await fetch(new URL("/boom/", server.url));
+  expect(boom.status).toBe(500);
+  expect(boom.headers.get("cache-control")).toBe("no-store");
+  expect(await boom.text()).toContain("<h1>Custom 500</h1>");
+  expect((await fetch(new URL("/500.html", server.url))).status).toBe(404);
+  expect(log).toHaveBeenCalled();
+});
+
+test("halftone init scaffolds a buildable site and refuses non-empty directories", async () => {
+  const { init } = await import("../src/init");
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const target = root + "/starter";
+  await init(target);
+  await expect(init(target)).rejects.toThrow("non-empty");
+  await mkdir(target + "/node_modules", { recursive: true });
+  await symlink(import.meta.dir + "/..", target + "/node_modules/halftonejs");
+  await symlink(import.meta.dir + "/../node_modules/preact", target + "/node_modules/preact");
+  await publish(target);
+  using server = await start(target, 0);
+  expect(await (await fetch(server.url)).text()).toContain("Hello from Halftone");
+  expect(await (await fetch(new URL("/about/", server.url))).text()).not.toContain('type="module"');
+  expect(await (await fetch(new URL("/hello/Ada/", server.url))).text()).toContain("Hello Ada");
+});
+
 test.skipIf(process.platform !== "linux")("workers share a port and clear each other's pages", async () => {
   await write(
     "site.tsx",

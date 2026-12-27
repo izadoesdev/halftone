@@ -6,7 +6,7 @@ import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
 import { refreshBundle, refreshRuntime } from "./refresh";
-import { Deferred, IdScope, Islands, type Mode, type Page, type Site, type View } from "./index";
+import { Deferred, IdScope, Islands, type Layout, type Mode, type Page, type Site, type View } from "./index";
 
 export { cacheJSON } from "./cache";
 export type Files = Map<string, Blob>;
@@ -14,15 +14,17 @@ export const assetPrefix = "/_halftone/";
 export const manifestPath = "/.halftone";
 export const devScript = assetPrefix + "dev.js";
 
-const route = /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))+\/?$/;
+const route = /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]))\/?$/;
 export function filename(path: string) {
   if (path === "/") return "/index.html";
   if (path === "/404") return "/404.html";
-  const names = path.match(/\[\w+\]/g) ?? [];
+  if (path === "/500") return "/500.html";
+  const names = [...path.matchAll(/\[(?:\.\.\.)?(\w+)\]/g)].map((m) => m[1]);
   if (
     path.startsWith("/api/") ||
     !route.test(path) ||
     path === "/404/" ||
+    path === "/500/" ||
     new Set(names).size !== names.length
   ) {
     throw new Error(`Invalid route: ${path}`);
@@ -242,10 +244,22 @@ export async function document(
     );
   }
 
-  const Layout = site.layout;
   const view: View = live ? live.view : page;
   const path = live?.path ?? page.path;
+  const layouts: Layout[] =
+    page.layout === false
+      ? []
+      : [
+          ...(site.layout ? [site.layout] : []),
+          ...(page.layout ? (Array.isArray(page.layout) ? page.layout : [page.layout]) : []),
+        ];
+  let content = view.body;
+  for (let i = layouts.length - 1; i >= 0; i--) {
+    const Wrap = layouts[i];
+    content = <Wrap path={path}>{content}</Wrap>;
+  }
   const description = view.description ?? page.description ?? site.description;
+  const errorPage = output === "/404.html" || output === "/500.html";
   let html = await renderToStringAsync(
     <html lang={site.lang ?? "en"}>
       <head>
@@ -253,7 +267,7 @@ export async function document(
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>{view.title ?? page.title}</title>
         {description && <meta name="description" content={description} />}
-        {output === "/404.html" ? (
+        {errorPage ? (
           <meta name="robots" content="noindex" />
         ) : (
           site.origin && <link rel="canonical" href={new URL(path, site.origin).href} />
@@ -263,9 +277,7 @@ export async function document(
       </head>
       <body>
         <Islands.Provider value={register}>
-          <Deferred.Provider value={deferTo(-1)}>
-            {Layout ? <Layout path={path}>{view.body}</Layout> : view.body}
-          </Deferred.Provider>
+          <Deferred.Provider value={deferTo(-1)}>{content}</Deferred.Provider>
         </Islands.Provider>
       </body>
     </html>,
@@ -534,7 +546,7 @@ export async function compile(
   await Promise.all(
     site.pages.map(async (page) => {
       const output = filename(page.path);
-      const shape = output.replace(/\[\w+\]/g, "[]");
+      const shape = output.replace(/\[\.\.\.\w+\]/g, "[...]").replace(/\[\w+\]/g, "[]");
       const twin = shapes.get(shape);
       if (twin === page.path) throw new Error(`Duplicate route: ${page.path}`);
       if (twin) throw new Error(`${twin} and ${page.path} match the same addresses`);
@@ -562,7 +574,10 @@ export async function compile(
       throw new Error("Expected an HTTP(S) origin");
     if (!files.has("/sitemap.xml")) {
       const entries = site.pages
-        .filter((page) => filename(page.path) !== "/404.html" && !page.path.includes("["))
+        .filter((page) => {
+          const out = filename(page.path);
+          return out !== "/404.html" && out !== "/500.html" && !page.path.includes("[");
+        })
         .map((page) => `<url><loc>${new URL(page.path, url).href}</loc></url>`);
       files.set(
         "/sitemap.xml",

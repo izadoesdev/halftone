@@ -9,14 +9,30 @@ import {
 import { useContext } from "preact/hooks";
 
 /** What a live page or endpoint knows about the current request. */
-export interface Context<Params extends string = string, Result = unknown> {
-  /** Decoded values for the [name] segments of the path. */
+export interface Context<
+  Params extends string = string,
+  Result = unknown,
+  Locals extends Record<string, unknown> = Record<string, unknown>,
+> {
+  /** Decoded values for the [name] and [...name] segments of the path. */
   params: Record<Params, string>;
   /** Changes are sent with the response. */
   cookies: Bun.CookieMap;
+  /** Per-request values set by site middleware. */
+  locals: Locals;
   /** What the page's action returned, when this render follows a form post. */
   result?: Result;
 }
+
+/** Shared wrapper around a page's body. */
+export type Layout = ComponentType<{ path: string; children: ComponentChildren }>;
+
+/** Runs around live pages and API endpoints. */
+export type Middleware = (
+  request: Request,
+  context: { cookies: Bun.CookieMap; locals: Record<string, unknown> },
+  next: () => Promise<Response>,
+) => Response | typeof notFound | Promise<Response | typeof notFound>;
 
 /** A live page that also sets its own metadata, status or headers. */
 export interface View {
@@ -39,13 +55,15 @@ export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 =
 type Reply = ComponentChildren | View | Response | typeof notFound;
 
 export interface Page {
-  /** Use [name] for a segment that render reads from params. */
+  /** Use [name] for a dynamic segment, or [...name] as the final segment to match the rest of the path. */
   path: string;
   title: string;
   description?: string;
   /** Loaded after the site stylesheet, only on this route. */
   style?: string;
   head?: ComponentChildren;
+  /** Nested inside the site layout, or false to omit the site layout. */
+  layout?: Layout | readonly Layout[] | false;
   /** Static HTML, also the fallback for a route with live content. */
   body: ComponentChildren;
   /** Server rendering on Bun, private to each request unless revalidate is set. */
@@ -74,7 +92,9 @@ export interface Site {
   prefetch?: boolean | "prerender";
   /** Cross-fade between pages in browsers that support it. */
   viewTransitions?: boolean;
-  layout?: ComponentType<{ path: string; children: ComponentChildren }>;
+  layout?: Layout;
+  /** Runs around live pages and API endpoints for shared guards, headers, and per-request locals. */
+  middleware?: Middleware;
 }
 
 type ImageProps = JSX.IntrinsicElements["img"] & {

@@ -5,7 +5,8 @@ import { version } from "../package.json";
 import { assetPrefix, devScript, manifestPath } from "./build";
 import { asset, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
-import { match, serverRoutes } from "./live";
+import { init } from "./init";
+import { match, serverRoutes, type Route } from "./live";
 import { waterfall } from "./report";
 import { runWorkers, worker } from "./workers";
 
@@ -202,7 +203,8 @@ export function dev(root: string, port: number) {
           );
       }
     }
-    const file = !path.endsWith("/index.html") && key !== "/404.html" && snapshot.files.get(key);
+    const file =
+      !path.endsWith("/index.html") && key !== "/404.html" && key !== "/500.html" && snapshot.files.get(key);
     if (file) return serve(req, key, file);
     const fallback = snapshot.files.get("/404.html");
     return fallback
@@ -231,8 +233,13 @@ export async function start(root: string, port: number, reusePort = false) {
   const dir = root + "/dist";
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
+  const catchAlls: Route[] = [];
   for (const route of await serverRoutes(root)) {
     const { path, methods } = route;
+    if (path.includes("*")) {
+      catchAlls.push(route);
+      continue;
+    }
     routes[path] = {};
     for (const [method, handle] of Object.entries(methods))
       routes[path][method] = (req) => {
@@ -245,17 +252,21 @@ export async function start(root: string, port: number, reusePort = false) {
   const cache = httpCache(root);
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const file = Bun.file(dir + "/" + name);
-    if (name === "404.html") continue;
+    if (name === "404.html" || name === "500.html") continue;
     const page = name === "index.html" || name.endsWith("/index.html");
     const path = "/" + (page ? name.slice(0, -"index.html".length) : name);
     if (routes[path]) continue;
     routes[path] = { GET: await asset(cache, file, fileHeaders("/" + name)) };
     if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
   }
-  const page = Bun.file(dir + "/404.html");
-  const fallback = (await page.exists())
-    ? await asset(cache, page, fileHeaders("/404.html", "no-store"), 404)
+  const page404 = Bun.file(dir + "/404.html");
+  const fallback = (await page404.exists())
+    ? await asset(cache, page404, fileHeaders("/404.html", "no-store"), 404)
     : () => missing.clone();
+  const page500 = Bun.file(dir + "/500.html");
+  const serverError = (await page500.exists())
+    ? new Response(await page500.arrayBuffer(), { status: 500, headers: fileHeaders("/500.html", "no-store") })
+    : new Response("Internal Server Error", { status: 500, headers: { "Cache-Control": "no-store" } });
   return Bun.serve({
     hostname: Bun.env.HOST ?? "127.0.0.1",
     port,
@@ -266,9 +277,26 @@ export async function start(root: string, port: number, reusePort = false) {
     development: false,
     error(error) {
       console.error(error);
-      return new Response("Internal Server Error", { status: 500, headers: { "Cache-Control": "no-store" } });
+      return serverError.clone();
     },
     fetch(req) {
+      if (catchAlls.length) {
+        const pathname = new URL(req.url).pathname;
+        const found = match(catchAlls, pathname);
+        if (found) {
+          const verb = req.method === "HEAD" ? "GET" : req.method;
+          const handle = found.route.methods[verb];
+          if (handle) return handle(req, found.params);
+          const allowed = Object.keys(found.route.methods);
+          if (found.route.methods.GET) allowed.push("HEAD");
+          return new Response(null, { status: 405, headers: { Allow: allowed.join(", ") } });
+        }
+        if (
+          (req.method === "GET" || req.method === "HEAD" || req.method === "POST") &&
+          match(catchAlls, pathname + "/")
+        )
+          return redirect(req);
+      }
       return req.method === "GET" || req.method === "HEAD" ? fallback(req) : methodError.clone();
     },
   });
@@ -279,6 +307,7 @@ if (import.meta.main) {
   const root = resolve(directory);
   const port = Number(Bun.env.PORT ?? 4381);
   if (command === "--version" || command === "-v") console.log(version);
+  else if (command === "init") await init(directory);
   else if (command === "build") await publish(root);
   else if (command === "start" && !worker && Bun.env.WORKERS) await runWorkers(Bun.env.WORKERS, port);
   else if (command === "dev" || command === "start") {
@@ -292,6 +321,7 @@ if (import.meta.main) {
 
 Usage: halftone <command> [site-directory]
 
+  init    Create a starter site in an empty directory
   dev     Rebuild when site inputs change
   build   Write the site to dist/
   start   Serve the built site
