@@ -505,9 +505,12 @@ class Compiler {
               continue;
             }
           }
-          out +=
-            src.slice(last, start) +
-            `__bj_h(${args.map((a, idx) => (idx ? this.transformCode(a, childSvg) : a)).join(",")})`;
+          const isComp = tagLit === null && args[0] !== "__bj_f";
+          const keepKids = isComp && args.length >= 2 && /\basChild\b/.test(args[1]);
+          const mapped = args.map((a, i) =>
+            i === 0 || (isComp && i === 1) || (keepKids && i >= 2) ? a : this.transformCode(a, childSvg),
+          );
+          out += src.slice(last, start) + `__bj_h(${mapped.join(",")})`;
           last = i = callEnd;
           prev = ")";
           continue;
@@ -521,9 +524,10 @@ class Compiler {
 }
 
 const CUSTOM_JSX_PRAGMA = /@jsxImportSource\s+(?!preact\b)|@jsx\s+/;
+const DYNAMIC_VNODE_FILE = /\bisland\s*\(\s*import\.meta\b|\bcloneElement\b|\bChildren\./;
 
 export function precompileJsx(source: string, isTsx: boolean): string | null {
-  if (CUSTOM_JSX_PRAGMA.test(source)) return null;
+  if (CUSTOM_JSX_PRAGMA.test(source) || DYNAMIC_VNODE_FILE.test(source)) return null;
   let shebang = "",
     input = source;
   if (source.startsWith("#!")) {

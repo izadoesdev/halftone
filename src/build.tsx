@@ -6,6 +6,7 @@ import { createImageCache, media } from "./images";
 import type { Page } from "./index";
 import { toMarkdownPath } from "./negotiate";
 import { clientPropsDecoder } from "./props";
+import { reactCompatPlugin } from "./compat";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import {
   assetPrefix,
@@ -165,6 +166,7 @@ async function bundle(
       external: code ? [] : ["/*"],
       publicPath: pub,
       naming: { entry: name, asset: name, chunk: name },
+      plugins: code ? [reactCompatPlugin(root || process.cwd(), "browser")] : undefined,
     }));
   } catch (error) {
     throw formatBuildError(error, root);

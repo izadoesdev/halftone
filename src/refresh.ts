@@ -1,5 +1,6 @@
 import { dirname, resolve } from "node:path";
 import type { Bundle } from "./build";
+import { checkIncompatiblePackage, INCOMPATIBLE_SPECIFIER, REACT_COMPAT_MAP, REACT_SPECIFIER } from "./compat";
 import { assetPrefix, type Client } from "./render";
 import { hash } from "./cache";
 import { scanNonPunct } from "./jsx-precompile";
@@ -176,6 +177,22 @@ export async function refreshBundle(
           build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) =>
             runtime.shared.includes(path) ? { path, namespace: "shared" } : undefined,
           );
+          build.onResolve({ filter: INCOMPATIBLE_SPECIFIER }, ({ path }) => {
+            checkIncompatiblePackage(path);
+            return undefined;
+          });
+          build.onResolve({ filter: REACT_SPECIFIER }, ({ path }) => {
+            const shared =
+              path === "react/jsx-runtime"
+                ? "preact/jsx-runtime"
+                : path === "react/jsx-dev-runtime"
+                  ? "preact/jsx-dev-runtime"
+                  : REACT_COMPAT_MAP[path];
+            if (!shared) return;
+            if (runtime.shared.includes(shared)) return { path: shared, namespace: "shared" };
+            const mapped = path.startsWith("react-dom/server") ? "preact/compat/server.browser" : shared;
+            return { path: Bun.resolveSync(mapped, root) };
+          });
           build.onLoad({ filter: /.*/, namespace: "shared" }, async ({ path }) => {
             const names = Object.keys(await import(Bun.resolveSync(path, root)));
             const lines = names.map((name) =>

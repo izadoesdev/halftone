@@ -29,6 +29,7 @@ import {
   type PersonalSlot,
 } from "./internal";
 import type { Parts } from "./delivery";
+import { enableReactCompat } from "./compat";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
 import {
@@ -86,6 +87,7 @@ export function resolveSiteEntry(directory: string): { root: string; entry: stri
 export async function loadSite(directory: string) {
   enableJsxPrecompile();
   const resolved = resolveSiteEntry(directory);
+  enableReactCompat(resolved.root);
   const { default: site }: { default: Site } = await import(resolved.entry);
   return { ...resolved, site, ...resolveSiteRuntime(site, resolved.root) };
 }
