@@ -5,12 +5,14 @@ import { contentCache, hash as key } from "./cache";
 const text = /^(text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:xml|json|javascript|wasm)\b)/;
 const compressible = (size: number, mime: string) => size >= 128 && text.test(mime);
 export const httpCache = (root: string) => contentCache(root, "http", "*.{br,gz}");
-type Cache = ReturnType<typeof httpCache>;
+type Cache = Pick<ReturnType<typeof httpCache>, "read"> & { quality?: number };
+/** For pages rendered while visitors wait, where maximum Brotli costs more time than it saves. */
+export const uncached: Cache = { read: async () => undefined, quality: 5 };
 const brotli = promisify(brotliCompress);
 
-async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string) {
+async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string, quality = 11) {
   if (ext === "gz") return Bun.gzipSync(bytes, { level: 9 });
-  return brotli(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } });
+  return brotli(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: quality } });
 }
 
 export async function prepare(root: string, files: Map<string, Blob>) {
@@ -74,7 +76,7 @@ function unacceptable() {
   return new Response(null, { status: 406, headers: { Vary: "Accept-Encoding" } });
 }
 
-export function privatePage(req: Request, html: string) {
+export function privatePage(req: Request, html: string, status = 200, extra?: HeadersInit) {
   // Compress live HTML with fast gzip. Static responses get the slower Brotli pass at build time.
   const format = choose(
     req.headers.get("accept-encoding"),
@@ -84,7 +86,8 @@ export function privatePage(req: Request, html: string) {
   );
   if (!format) return unacceptable();
   const gzip = format === "gzip";
-  return new Response(gzip ? Bun.gzipSync(html, { level: 1 }) : html, {
+  const response = new Response(gzip ? Bun.gzipSync(html, { level: 1 }) : html, {
+    status,
     headers: {
       "Content-Type": "text/html;charset=utf-8",
       "Cache-Control": "private, no-store",
@@ -93,6 +96,15 @@ export function privatePage(req: Request, html: string) {
       ...(gzip && { "Content-Encoding": "gzip" }),
     },
   });
+  if (extra) setHeaders(response.headers, extra);
+  return response;
+}
+
+export function setHeaders(headers: Headers, extra: HeadersInit) {
+  const added = new Headers(extra);
+  for (const cookie of added.getSetCookie()) headers.append("Set-Cookie", cookie);
+  added.delete("Set-Cookie");
+  added.forEach((value, name) => headers.set(name, value));
 }
 
 function matches(list: string, tag: string, weak: boolean) {
@@ -178,7 +190,7 @@ async function snapshot(
     if (!cache || !canCompress) return;
     const stored = await cache.read(hash, ext);
     // A copied dist still compresses even when its build cache was left behind.
-    const data = stored?.bytes ?? (await compress(bytes, ext));
+    const data = stored?.bytes ?? (await compress(bytes, ext, cache.quality));
     if (data.length >= bytes.length) return;
     return representation(data, stored?.digest ?? key(data), encoding);
   }

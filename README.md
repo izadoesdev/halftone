@@ -1,6 +1,6 @@
 # Halftone
 
-Halftone is a small [Bun](https://bun.com/) framework for building websites with Preact. It renders HTML at build time or on request. Static pages ship zero JavaScript by default. A page with a copy button can load just the handler, and a stateful component can hydrate on its own.
+Halftone is a small [Bun](https://bun.com/) framework for building websites with Preact. It renders HTML at build time, on request, or once for everyone with background refresh. Static pages ship zero JavaScript by default. A page with a copy button can load just the handler, and a stateful component can hydrate on its own.
 
 I built Halftone for [my portfolio](https://www.izadoesdev.com/). The [example](example/site.tsx) shows two pages sharing one layout, one with an interactive button and one with no client code.
 
@@ -42,9 +42,9 @@ export default {
 } satisfies Site;
 ```
 
-Run `bun run halftone dev` and open [localhost:4381](http://127.0.0.1:4381/). Edit the site and refresh. Concurrent requests share one build. Dev checks the site directory on refresh and uses a fresh [Bun module graph](https://bun.com/docs/runtime/module-graph) after edits. It checks known files without relisting unchanged directories. It reruns server code after an edit, reuses client bundles whose inputs are unchanged, skips rewriting identical pages, reuses image variants by content and keeps the previous build’s fingerprinted assets available to open tabs. Unchanged HTML and public files can revalidate with an ETag. Live pages still render per request against the same asset manifest used in production.
+Run `bun run halftone dev` and open [localhost:4381](http://127.0.0.1:4381/). Save a file and open tabs update by themselves. A stylesheet edit swaps in place, an edit that leaves the page unchanged does nothing and anything else reloads. A build error covers the page with the failing source until you fix it. Concurrent requests share one build. Dev checks the site directory on every request, and while a tab is open, and uses a fresh [Bun module graph](https://bun.com/docs/runtime/module-graph) after edits. It checks known files without relisting unchanged directories. It reruns server code after an edit, reuses client bundles whose inputs are unchanged, skips rewriting identical pages, reuses image variants by content and keeps the previous build’s fingerprinted assets available to open tabs. Unchanged HTML and public files can revalidate with an ETag. Live pages still render per request against the same asset manifest used in production.
 
-Keep generated files in `.halftone-cache/` or `dist/`. Restart dev after changing dependencies in `node_modules/`, editing inputs outside the site directory or adding API routes.
+Keep generated files in `.halftone-cache/` or `dist/`. Restart dev after changing dependencies in `node_modules/` or editing inputs outside the site directory.
 
 | Command | What it does |
 | --- | --- |
@@ -150,9 +150,75 @@ Keep public content in `body` and add an async `render` function to the page whe
 }
 ```
 
-Both Bun servers render the request inside the same layout. Live HTML uses `private, no-store` and can use fast gzip. The static fallback defines which client modules and local image sizes are available. Include them there so Halftone can bundle everything ahead of time. Use absolute public image URLs for assets only known at request time.
+Both Bun servers render the request inside the same layout. Put a name in brackets to read that part of the address, and return an object when the page needs its own metadata, status or headers.
 
-Deploy the site source, dependencies and `dist/` together for request rendering. Keep `dist/.halftone` with the build. A static host serves the fallback HTML only. Put per-request data access inside `render`, since top-level module code runs at build or startup.
+```tsx
+import { notFound, type Context } from "halftonejs";
+
+{
+  path: "/shows/[city]/",
+  title: "Shows",
+  body: null,
+  render: async (request, { params }: Context<"city">) => {
+    const show = await findShow(params.city);
+    if (!show) return notFound;
+    return { title: `Live in ${show.city}`, description: show.summary, body: <Show {...show} /> };
+  },
+}
+```
+
+`params` are decoded. A page with a fixed address wins over a pattern. `notFound` answers with your `/404` page. You can also return any `Response`, or `redirect("/login/")`. For pages you know at build time, map your data into `pages` as in the first example, and they stay static.
+
+ Live HTML uses `private, no-store` and can use fast gzip. The static fallback defines which client modules and local image sizes are available. Include them there so Halftone can bundle everything ahead of time. Use absolute public image URLs for assets only known at request time.
+
+The production server finishes requests in progress when it receives `SIGTERM`. Deploy the site source, dependencies and `dist/` together for request rendering. Keep `dist/.halftone` with the build. A static host serves the fallback HTML only. Put per-request data access inside `render`, since top-level module code runs at build or startup.
+
+## Handle a form
+
+Add `action` to a live page. A plain `<form method="post">` works before and without any JavaScript.
+
+```tsx
+{
+  path: "/guests/",
+  title: "Guests",
+  body: null,
+  render: async (request, { result }: Context<string, string>) => (
+    <form method="post">
+      <input name="name" aria-label="Name" />
+      <button>Sign</button>
+      {result && <p role="alert">{result}</p>}
+    </form>
+  ),
+  async action(request, { cookies }) {
+    const name = (await request.formData()).get("name");
+    if (!name) return "Enter your name.";
+    await addGuest(name);
+    cookies.set("signed", "yes", { httpOnly: true });
+  },
+}
+```
+
+Return data to render the page again with `result`. Return nothing to send the visitor back to the page with a GET, so a refresh cannot post twice. Return `redirect(…)` to go elsewhere. Posts from other sites get a 403. Behind a proxy, keep the original `Host` header. Validate the form and check who is signed in inside `action`.
+
+## Share a live page
+
+Set `revalidate` on a live page whose content is the same for everyone.
+
+```tsx
+{ path: "/news/", title: "News", body: null, revalidate: 60, render: async () => <News items={await loadNews()} /> }
+```
+
+The first visit renders it. Later visits get the finished, compressed page. After 60 seconds the next visitor still gets the finished page at once while Halftone renders a new one. If that render fails, the last good page stays up and Halftone tries again within 5 seconds.
+
+`render` gets a request with the address only, with no cookies or other headers, and throws if it reads or sets cookies. That way one visitor's details cannot reach another. Each address and query string has its own copy, up to the 1,000 most recently used, in the memory of one server process. An `action` on the page clears its copies. To clear them from elsewhere, call `revalidate("/news/")` from `"halftonejs/server"`.
+
+## Faster navigation
+
+```tsx
+export default { prefetch: true, viewTransitions: true, pages } satisfies Site;
+```
+
+`prefetch` loads a page as the visitor reaches for its link, with the browser's own [speculation rules](https://developer.mozilla.org/en-US/docs/Web/API/Speculation_Rules_API). `"prerender"` also draws it and runs its scripts, so check that your analytics handle it. `viewTransitions` cross-fades between pages unless the visitor prefers reduced motion. Neither ships JavaScript, and other browsers ignore them. A prefetch runs `render`, so keep changes in `action`. Add `data-no-prefetch` to a link to leave it out.
 
 ## Watch page weight
 
@@ -174,7 +240,7 @@ The production server stores a snapshot in memory and registers exact [Bun route
 
 Files in `public/` keep their root-relative URLs, including references in CSS. Use simple file names with extensions and keep private material outside this folder. HTML and the `/_halftone/` and `/api/` prefixes are reserved. Public files revalidate on the Bun server.
 
-For an optional live data endpoint, export `GET(request: Request)` returning a Response or Promise<Response> from `api/data.ts`. Both Bun servers handle `/api/data`. Use lowercase letters, digits and hyphens in endpoint names. Restart after changing an endpoint. Deploy the endpoint separately when hosting `dist/` as static files.
+For a data endpoint, export `GET`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS` from `api/data.ts`. Each takes `(request, { params, cookies })` and returns a Response. Both Bun servers handle `/api/data`, and `api/items/[id].ts` handles `/api/items/7`. Use lowercase letters, digits and hyphens in other names. Unlike `action`, endpoints accept requests from other sites, so check who is calling. Dev picks up edits. In production, restart after changing one. Deploy the endpoint separately when hosting `dist/` as static files.
 
 ## Run the example and tests
 

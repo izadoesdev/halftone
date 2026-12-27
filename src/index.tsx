@@ -1,7 +1,38 @@
 import { createContext, isValidElement, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
 
+/** What a live page or endpoint knows about the current request. */
+export interface Context<Params extends string = string, Result = unknown> {
+  /** Decoded values for the [name] segments of the path. */
+  params: Record<Params, string>;
+  /** Changes are sent with the response. */
+  cookies: Bun.CookieMap;
+  /** What the page's action returned, when this render follows a form post. */
+  result?: Result;
+}
+
+/** A live page that also sets its own metadata, status or headers. */
+export interface View {
+  body: ComponentChildren;
+  title?: string;
+  description?: string;
+  head?: ComponentChildren;
+  status?: number;
+  headers?: HeadersInit;
+}
+
+/** Return this from render or action to answer with the site's 404 page. */
+export const notFound: unique symbol = Symbol.for("halftone.notFound") as never;
+
+/** Send the browser elsewhere. The default turns a form post into a GET. */
+export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 = 303) {
+  return new Response(null, { status, headers: { Location: location, "Cache-Control": "no-store" } });
+}
+
+type Reply = ComponentChildren | View | Response | typeof notFound;
+
 export interface Page {
+  /** Use [name] for a segment that render reads from params. */
   path: string;
   title: string;
   description?: string;
@@ -10,8 +41,12 @@ export interface Page {
   head?: ComponentChildren;
   /** Static HTML, also the fallback for a route with live content. */
   body: ComponentChildren;
-  /** Private, per-request server rendering on Bun. */
-  render?: (request: Request) => ComponentChildren | Promise<ComponentChildren>;
+  /** Server rendering on Bun, private to each request unless revalidate is set. */
+  render?(request: Request, context: Context): Reply | Promise<Reply>;
+  /** Handle a form posted to this page. Return data to render it, or nothing to reload the page. */
+  action?(request: Request, context: Context): unknown;
+  /** Share one rendered page between visitors and refresh it in the background after this many seconds. */
+  revalidate?: number;
 }
 
 export interface Site {
@@ -28,6 +63,10 @@ export interface Site {
   /** Generated file contents keyed by site-relative import path. */
   assets?: Record<string, string>;
   head?: ComponentChildren;
+  /** Load a page when a visitor is about to open its link. "prerender" also runs its scripts. */
+  prefetch?: boolean | "prerender";
+  /** Cross-fade between pages in browsers that support it. */
+  viewTransitions?: boolean;
   layout?: ComponentType<{ path: string; children: ComponentChildren }>;
 }
 

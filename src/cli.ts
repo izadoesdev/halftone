@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 import { resolve } from "node:path";
 import { version } from "../package.json";
-import { assetPrefix, manifestPath, serverPages } from "./build";
+import { assetPrefix, devScript, manifestPath } from "./build";
 import { asset, httpCache } from "./delivery";
-import { devSite } from "./dev";
+import { devSite, liveReload } from "./dev";
+import { match, serverRoutes } from "./live";
 import { waterfall } from "./report";
 
 const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
@@ -44,17 +45,6 @@ export async function publish(root: string) {
   );
 }
 
-function apiRoutes(root: string) {
-  const routes: Record<string, { GET: Response | ((req: Request) => Response | Promise<Response>) }> = {};
-  for (const name of new Bun.Glob("api/*.ts").scanSync({ cwd: root })) {
-    if (!/^api\/[a-z0-9-]+\.ts$/.test(name)) continue;
-    routes["/" + name.slice(0, -3)] = {
-      GET: async (req) => (await import(`${root}/${name}`)).GET(req),
-    };
-  }
-  return routes;
-}
-
 function redirect(req: Request) {
   const url = new URL(req.url);
   return new Response(null, { status: 308, headers: { Location: url.pathname + "/" + url.search } });
@@ -75,28 +65,84 @@ export function dev(root: string, port: number) {
     const respond = await responses.getOrInsertComputed(file, () => asset(undefined, file, fileHeaders(key)));
     return respond(req);
   }
+  // Open tabs learn about each new build, or the error that prevented it.
+  const channel = "halftone";
+  let checking = false;
+  let status = "";
+  let timer: Timer | undefined;
+  let logged: unknown;
+  function log(error: unknown) {
+    if (error !== logged) console.error(error);
+    logged = error;
+  }
+  async function check() {
+    if (checking) return;
+    checking = true;
+    try {
+      const next = JSON.stringify(
+        await site.check().then(
+          ({ id }) => ({ id }),
+          (error) => {
+            log(error);
+            return { error: Bun.inspect(error) };
+          },
+        ),
+      );
+      if (next !== status) server.publish(channel, (status = next));
+    } finally {
+      checking = false;
+    }
+  }
   const server = Bun.serve({
     port,
     hostname: "127.0.0.1",
     development: false,
-    routes: apiRoutes(root),
+    websocket: {
+      open(ws) {
+        ws.subscribe(channel);
+        if (status) ws.send(status);
+        timer ??= setInterval(check, 300);
+      },
+      message() {},
+      close() {
+        if (server.subscriberCount(channel)) return;
+        clearInterval(timer);
+        timer = undefined;
+        status = "";
+      },
+    },
     error(error) {
-      console.error(error);
-      return new Response(String(error), { status: 500, headers: { "Cache-Control": "no-store" } });
+      log(error);
+      // The reload script replaces this page after the next successful build.
+      return new Response(
+        `<!doctype html><html data-halftone-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Error</title><pre>${Bun.escapeHTML(Bun.inspect(error))}</pre><script type="module" src="${devScript}"></script>`,
+        { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
+      );
     },
     async fetch(req) {
-      if (req.method !== "GET" && req.method !== "HEAD") return methodError.clone();
-      const { pathname: path, searchParams } = new URL(req.url);
+      const { pathname: path, searchParams, host } = new URL(req.url);
+      if (path === devScript) {
+        if (req.headers.get("upgrade") !== "websocket")
+          return new Response(`(${liveReload})()`, {
+            headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
+          });
+        // Build errors include source, so other sites cannot listen in.
+        const allowed = URL.parse(req.headers.get("origin") ?? "")?.host === host;
+        if (allowed && server.upgrade(req)) return;
+        return new Response(null, { status: 403 });
+      }
       if (path === manifestPath) return missing.clone();
       const cached = site.asset(path);
       if (cached) return serve(req, path, cached);
       const snapshot = await site.load();
-      if (snapshot.files.has(path + "/index.html")) return redirect(req);
+      const inspect = req.method === "GET" && searchParams.has("__halftone");
+      if (inspect) req.headers.set("accept-encoding", "identity");
       const key = path.endsWith("/") ? path + "index.html" : path;
+      const live = site.render(snapshot, path, req);
+      if (live && !(inspect && path.endsWith("/"))) return live;
+      if (req.method !== "GET" && req.method !== "HEAD") return methodError.clone();
+      if (snapshot.files.has(path + "/index.html") || match(snapshot.routes, path + "/")) return redirect(req);
       if (path.endsWith("/")) {
-        const inspect = req.method === "GET" && searchParams.has("__halftone");
-        if (inspect) req.headers.set("accept-encoding", "identity");
-        const live = site.render(snapshot, key, req);
         if (inspect) {
           const page = live ? await live : snapshot.files.get(key);
           if (page)
@@ -108,7 +154,6 @@ export function dev(root: string, port: number) {
               { headers: fileHeaders(key, "no-store") },
             );
         }
-        if (live) return live;
       }
       const file = !path.endsWith("/index.html") && key !== "/404.html" && snapshot.files.get(key);
       if (file) return serve(req, key, file);
@@ -120,7 +165,10 @@ export function dev(root: string, port: number) {
   });
   // Bun exposes both stop() and synchronous disposal for a "using" declaration.
   const stop = server.stop.bind(server);
-  server.stop = (force) => stop(force).finally(site.close);
+  server.stop = (force) => {
+    clearInterval(timer);
+    return stop(force).finally(site.close);
+  };
   Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
   return server;
 }
@@ -128,16 +176,21 @@ export function dev(root: string, port: number) {
 export async function start(root: string, port: number) {
   const dir = root + "/dist";
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
-  const routes = apiRoutes(root);
-  const live = await serverPages(root);
+  const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
+  for (const { path, methods } of await serverRoutes(root)) {
+    routes[path] = {};
+    for (const [method, handle] of Object.entries(methods))
+      routes[path][method] = (req) => handle(req, req.params);
+    if (path !== "/" && path.endsWith("/")) routes[path.slice(0, -1)] = { GET: redirect, POST: redirect };
+  }
   const cache = httpCache(root);
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const file = Bun.file(dir + "/" + name);
     if (name === "404.html") continue;
     const page = name === "index.html" || name.endsWith("/index.html");
     const path = "/" + (page ? name.slice(0, -"index.html".length) : name);
-    const GET = live.get("/" + name) ?? (await asset(cache, file, fileHeaders("/" + name)));
-    routes[path] = { GET };
+    if (routes[path]) continue;
+    routes[path] = { GET: await asset(cache, file, fileHeaders("/" + name)) };
     if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
   }
   const page = Bun.file(dir + "/404.html");
@@ -168,6 +221,8 @@ if (import.meta.main) {
   else if (command === "dev" || command === "start") {
     const server = command === "dev" ? dev(root, port) : await start(root, port);
     console.log(`Halftone ${command}  ${server.url}`);
+    // Let requests in progress finish when a host replaces this process.
+    if (command === "start") process.once("SIGTERM", () => server.stop().then(() => process.exit()));
   } else {
     const help = `Halftone ${version}
 

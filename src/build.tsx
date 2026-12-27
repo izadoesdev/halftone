@@ -3,19 +3,26 @@ import { statSync } from "node:fs";
 import { renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
-import { privatePage } from "./delivery";
 import { reportBuild } from "./report";
-import { Islands, type Mode, type Page, type Site } from "./index";
+import { Islands, type Mode, type Page, type Site, type View } from "./index";
 
 export { cacheJSON } from "./cache";
 export type Files = Map<string, Blob>;
 export const assetPrefix = "/_halftone/";
 export const manifestPath = "/.halftone";
+export const devScript = assetPrefix + "dev.js";
 
-function filename(path: string) {
+const route = /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))+\/?$/;
+export function filename(path: string) {
   if (path === "/") return "/index.html";
   if (path === "/404") return "/404.html";
-  if (path.startsWith("/api/") || !/^\/[a-z0-9-]+(?:\/[a-z0-9-]+)*\/?$/.test(path) || path === "/404/") {
+  const names = path.match(/\[\w+\]/g) ?? [];
+  if (
+    path.startsWith("/api/") ||
+    !route.test(path) ||
+    path === "/404/" ||
+    new Set(names).size !== names.length
+  ) {
     throw new Error(`Invalid route: ${path}`);
   }
   return path.replace(/\/?$/, "/index.html");
@@ -23,7 +30,7 @@ function filename(path: string) {
 
 type Client = { path: string; mode: Mode };
 type Route = { urls: string[]; clients: string[] };
-type Manifest = { routes: Record<string, Route>; assets: Record<string, Media> };
+export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media> };
 
 function bootstrap(entry: string, clients: Client[]) {
   const modules: Record<string, string> = {};
@@ -130,7 +137,24 @@ export function createBuildCache() {
 
 type BuildCache = ReturnType<typeof createBuildCache>;
 
-async function document(
+const transitions =
+  "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
+const links = JSON.stringify([
+  {
+    where: {
+      and: [
+        { href_matches: "/*" },
+        { not: { href_matches: "/api/*" } },
+        { not: { selector_matches: "[download],[data-no-prefetch]" } },
+      ],
+    },
+    eagerness: "moderate",
+  },
+]);
+
+export type Live = { view: View; path: string; keys: Map<string, string>; dev: boolean };
+
+export async function document(
   root: string,
   site: Site,
   page: Page,
@@ -143,13 +167,17 @@ async function document(
     changed?: ReadonlySet<string>;
     publicPaths?: Set<string>;
   },
-  request?: Request,
+  live?: Live,
 ) {
   const output = filename(page.path);
   const route: Route = build ? { urls: [], clients: [] } : manifest.routes[output];
   const clients: Client[] = [];
   function register(path: string, mode: Mode) {
-    const key = hash(mode + ":" + (path.startsWith(root + "/") ? path.slice(root.length) : path));
+    const source = mode + ":" + path;
+    const key =
+      live?.keys.get(source) ??
+      hash(mode + ":" + (path.startsWith(root + "/") ? path.slice(root.length) : path));
+    live?.keys.set(source, key);
     const id = route.clients.indexOf(key);
     if (id !== -1) return id;
     if (!build) throw new Error("Include all interactive components in the static page body");
@@ -158,26 +186,27 @@ async function document(
   }
 
   const Layout = site.layout;
-  const description = page.description ?? site.description;
-  const body = request && page.render ? await page.render(request) : page.body;
+  const view: View = live ? live.view : page;
+  const path = live?.path ?? page.path;
+  const description = view.description ?? page.description ?? site.description;
   const html = await renderToStringAsync(
     <html lang={site.lang ?? "en"}>
       <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>{page.title}</title>
+        <title>{view.title ?? page.title}</title>
         {description && <meta name="description" content={description} />}
         {output === "/404.html" ? (
           <meta name="robots" content="noindex" />
         ) : (
-          site.origin && <link rel="canonical" href={new URL(page.path, site.origin).href} />
+          site.origin && <link rel="canonical" href={new URL(path, site.origin).href} />
         )}
         {site.head}
-        {page.head}
+        {view.head ?? page.head}
       </head>
       <body>
         <Islands.Provider value={register}>
-          {Layout ? <Layout path={page.path}>{body}</Layout> : body}
+          {Layout ? <Layout path={path}>{view.body}</Layout> : view.body}
         </Islands.Provider>
       </body>
     </html>,
@@ -208,6 +237,16 @@ async function document(
     if (url === entry) return `<script type="module" src="${url}"></script>`;
     return `<link rel="modulepreload" href="${url}">`;
   });
+  if (site.viewTransitions) tags.push(transitions);
+  if (site.prefetch) {
+    const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
+    tags.push(`<script type="speculationrules">{"${kind}":${links}}</script>`);
+  }
+  if (live?.dev || build?.next) tags.push(`<script type="module" src="${devScript}"></script>`);
+  const finish = (html: string) =>
+    "<!doctype html>" + html.replace("</head>", () => tags.join("") + "</head>");
+  // Every rewritten reference starts with ./ and most live pages have none.
+  if (live && !html.includes("./")) return { html: finish(html) };
   const rewriter = new HTMLRewriter().on(
     'img[src^="./"],link[rel="icon"][href^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
     {
@@ -286,8 +325,8 @@ async function document(
       },
     });
   const result = await rewriter.transform(new Response(html)).text();
-  const htmlText = "<!doctype html>" + result.replace("</head>", () => tags.join("") + "</head>");
-  if (request) return { html: htmlText };
+  const htmlText = finish(result);
+  if (live) return { html: htmlText };
   const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
   build?.next?.pages.set(output, { signature, blob, inlineBytes, refs });
   return { blob, urls: route.urls, inlineBytes };
@@ -373,11 +412,20 @@ export async function compile(
   };
   const manifest: Manifest = { routes: {}, assets: {} };
   const paths = new Map<string, number>();
+  const shapes = new Map<string, string>();
+  const patterns: Files = new Map();
   await Promise.all(
     site.pages.map(async (page) => {
       const output = filename(page.path);
-      if (paths.has(output)) throw new Error(`Duplicate route: ${page.path}`);
-      paths.set(output, 0);
+      const shape = output.replace(/\[\w+\]/g, "[]");
+      const twin = shapes.get(shape);
+      if (twin === page.path) throw new Error(`Duplicate route: ${page.path}`);
+      if (twin) throw new Error(`${twin} and ${page.path} match the same addresses`);
+      shapes.set(shape, page.path);
+      if (page.revalidate !== undefined && !(page.render && page.revalidate > 0))
+        throw new Error(`${page.path} needs render and a positive number of seconds to use revalidate`);
+      if ((page.action || output.includes("[")) && !page.render)
+        throw new Error(`${page.path} needs render to use an action or a [name] segment`);
       const built = await document(root, site, page, manifest, build);
       if (!built.blob) throw new Error("Missing static document");
       const { blob, urls, inlineBytes } = built;
@@ -386,7 +434,8 @@ export async function compile(
       if (budget !== undefined && js > budget)
         throw new Error(`${page.path} needs ${js} initial JS bytes, exceeding maxClientBytes (${budget})`);
       paths.set(output, js);
-      files.set(output, blob);
+      // A pattern has no address of its own. Its fallback only declares assets and counts toward budgets.
+      (output.includes("[") ? patterns : files).set(output, blob);
     }),
   );
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
@@ -396,7 +445,7 @@ export async function compile(
       throw new Error("Expected an HTTP(S) origin");
     if (!files.has("/sitemap.xml")) {
       const entries = site.pages
-        .filter((page) => filename(page.path) !== "/404.html")
+        .filter((page) => filename(page.path) !== "/404.html" && !page.path.includes("["))
         .map((page) => `<url><loc>${new URL(page.path, url).href}</loc></url>`);
       files.set(
         "/sitemap.xml",
@@ -415,24 +464,8 @@ export async function compile(
     for (const image of next.images.values()) for (const [name, file] of image.files) files.set(name, file);
   }
   if (report || (!cache && site.maxTransferBytes !== undefined))
-    await reportBuild(root, files, paths, site, build.publicPaths);
+    await reportBuild(root, new Map([...files, ...patterns]), paths, site, build.publicPaths);
   if (!cache) await images.prune();
   if (cache && next) Object.assign(cache, next);
   return files;
-}
-
-export async function serverPages(root: string, files?: Files) {
-  const file = files ? files.get(manifestPath) : Bun.file(root + "/dist" + manifestPath);
-  const routes = new Map<string, (request: Request) => Promise<Response>>();
-  if (!file?.size) return routes;
-  const manifest: Manifest = JSON.parse(await file.text());
-  const { default: site }: { default: Site } = await import(root + "/site.tsx");
-  for (const page of site.pages) {
-    if (!page.render) continue;
-    routes.set(filename(page.path), async (request) => {
-      const { html } = await document(root, site, page, manifest, undefined, request);
-      return privatePage(request, html!);
-    });
-  }
-  return routes;
 }

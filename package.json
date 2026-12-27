@@ -15,7 +15,8 @@
   "exports": {
     ".": "./src/index.tsx",
     "./build": "./src/build.tsx",
-    "./prefetch": "./src/prefetch.ts"
+    "./prefetch": "./src/prefetch.ts",
+    "./server": "./src/live.ts"
   },
   "files": ["src", "tsconfig.json"],
   "bin": {
@@ -25,7 +26,7 @@
     "bun": ">=1.4.5"
   },
   "scripts": {
-    "dev": "bun --hot src/cli.ts dev example",
+    "dev": "bun src/cli.ts dev example",
     "build": "bun src/cli.ts build example",
     "start": "bun src/cli.ts start example"
   },

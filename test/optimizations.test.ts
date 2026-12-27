@@ -63,7 +63,7 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
     expect(third.get(b)).not.toBe(second.get(b));
     expect(third.get(a)).not.toBe(second.get(a));
     expect(third.get(home)).toBe(second.get(home));
-    const rendered = await site.render(await site.load(), home, new Request("http://localhost/"))!;
+    const rendered = await site.render(await site.load(), "/", new Request("http://localhost/"))!;
     expect(await rendered.text()).toContain('src="/_halftone/');
     await write("version", "2");
     const edited = await load();
@@ -74,7 +74,7 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
     const last = await load();
     expect(last.get(home)).not.toBe(edited.get(home));
     expect(last.get(a)).toBe(edited.get(a));
-    const icon = (await last.get(home)!.text()).match(/src="([^"]+)"/)![1];
+    const icon = (await last.get(home)!.text()).match(/<img [^>]*src="([^"]+)"/)![1];
     expect(await last.get(icon)!.text()).toContain("different");
   } finally {
     site.close();

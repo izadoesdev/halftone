@@ -1,4 +1,4 @@
-import type { Site } from "halftonejs";
+import { redirect, type Site } from "halftonejs";
 import { version } from "../package.json";
 import Install from "./copy";
 
@@ -20,6 +20,8 @@ function Print({ flipped }: { flipped: boolean }) {
 
 export default {
   style: "style.css",
+  prefetch: true,
+  viewTransitions: true,
   layout: ({ children, path }) => (
     <main>
       <header><a href="/">Halftone</a><a href={repo}>Source on GitHub ↗</a></header>
@@ -37,6 +39,7 @@ export default {
           <p>Bun renders this page to HTML with Preact. Only the copy button needs JavaScript in your browser.</p>
           <Install command={`bun add preact@11 github:izadoesdev/halftone#v${version}`} />
           <a href="/static/">See the static page →</a>
+          <a href="/hello/world/">See a live page →</a>
         </>
       ),
     },
@@ -50,6 +53,31 @@ export default {
           <a href="/">← Back to Halftone</a>
         </>
       ),
+    },
+    {
+      path: "/hello/[name]/",
+      title: "Hello · Halftone",
+      body: null,
+      render: (_, { params, result }) => ({
+        title: `Hello ${params.name} · Halftone`,
+        status: result ? 422 : 200,
+        body: (
+          <>
+            <h1>Hello {params.name}</h1>
+            <p>Bun rendered this page when you asked for it. The form works without JavaScript.</p>
+            <form method="post">
+              <label>Your name <input name="name" autocomplete="given-name" /></label>
+              <button>Say hello</button>
+              {result ? <p role="alert">{String(result)}</p> : null}
+            </form>
+            <a href="/">← Back to Halftone</a>
+          </>
+        ),
+      }),
+      async action(request) {
+        const name = String((await request.formData()).get("name") ?? "").trim();
+        return name ? redirect(`/hello/${encodeURIComponent(name)}/`) : "Enter your name first.";
+      },
     },
     { path: "/404", title: "Page not found", body: <><h1>Page not found</h1><a href="/">← Back to Halftone</a></> },
   ],
