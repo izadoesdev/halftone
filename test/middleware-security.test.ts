@@ -803,6 +803,7 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
         "--no-sandbox",
         "--disable-gpu",
         "--disable-dev-shm-usage",
+        `--user-data-dir=${root}/.cdp-${cdpPort}`,
         `--remote-debugging-port=${cdpPort}`,
         "about:blank",
       ],
@@ -810,7 +811,7 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
     );
     try {
       let wsUrl = "";
-      for (let i = 0; i < 50 && !wsUrl; i++) {
+      for (let i = 0; i < 120 && !wsUrl; i++) {
         try {
           const list = (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()) as any[];
           wsUrl = list.find((t) => t.type === "page")?.webSocketDebuggerUrl ?? "";
@@ -871,7 +872,7 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
       chrome.kill();
     }
   }
-});
+}, 25_000);
 
 test("composeMiddleware(csp(), auth) preserves StatusSymbol (unauthorized/forbidden) instead of turning it into 200", async () => {
   await write(
