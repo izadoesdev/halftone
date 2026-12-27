@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { assetPrefix, devScript, errorOutputs, manifestPath, resolveSiteEntry } from "./build";
+import { assetPrefix, devScript, errorOutputs, errorPages, manifestPath, resolveSiteEntry } from "./build";
 import { asset, fileHeaders, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { match, serverRoutes, type Route } from "./live";
@@ -26,19 +26,39 @@ import { forbidden, notFound, unauthorized, type Middleware, type Site } from ".
 const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 
+function staticHostEnv(): string | null {
+  const e = Bun.env;
+  if (e.BLOODJET_STATIC_HOST === "1") return "BLOODJET_STATIC_HOST=1";
+  if (e.VERCEL === "1") return "VERCEL=1";
+  if (e.CF_PAGES === "1") return "CF_PAGES=1";
+  if (e.NETLIFY === "true") return "NETLIFY=true";
+  if (e.GITHUB_PAGES === "true") return "GITHUB_PAGES=true";
+  return null;
+}
+
 async function build(root: string, fast = false, report = true) {
   using graph = new Bun.ModuleGraph();
   const { compile, loadSite } = await graph.import<typeof import("./build")>(
     import.meta.dir + "/build.tsx",
   );
+  const { site, config } = await graph.run(loadSite, root);
+  const mwMatch = site.middleware ? createMiddlewareMatcher(site.middlewareMatch) : null;
+  const protectedStatic = mwMatch
+    ? site.pages.filter((p) => !p.render && !errorPages.has(p.path) && mwMatch(p.path)).map((p) => p.path)
+    : [];
+  const host = protectedStatic.length ? staticHostEnv() : null;
+  if (host) {
+    throw new Error(
+      `Site.middleware covers static page(s) (${protectedStatic.join(", ")}), which static hosting (${host}) cannot protect. Serve with "bloodjet start", add render() to those pages, or narrow Site.middlewareMatch.`,
+    );
+  }
   const files = await graph.run(compile, root, { report, fast });
-  const { config } = await graph.run(loadSite, root);
-  return { files, config };
+  return { files, config, protectedStatic };
 }
 
 export async function publish(root: string, options?: { fast?: boolean; json?: boolean }) {
   const start = performance.now();
-  const { files, config } = await build(root, options?.fast, !options?.json);
+  const { files, config, protectedStatic } = await build(root, options?.fast, !options?.json);
   const dist = resolve(root, config.distDir);
   const temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
   const replace = await Bun.file(dist + manifestPath).exists();
@@ -70,9 +90,12 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
   const assets = files.size - pages - Number(files.has(manifestPath));
   const durationMs = Math.round(performance.now() - start);
   if (options?.json) {
-    console.log(JSON.stringify({ ok: true, root, distDir: dist, pages, assets, durationMs }));
+    console.log(JSON.stringify({ ok: true, root, distDir: dist, pages, assets, durationMs, ...(protectedStatic.length ? { protectedStatic } : {}) }));
   } else {
     console.log(`Bloodjet built ${pages} pages and ${assets} assets in ${durationMs} ms`);
+    if (protectedStatic.length) {
+      console.log(`Note: Site.middleware protects static page(s) in dist/ (${protectedStatic.join(", ")}); serve with "bloodjet start", not a static host.`);
+    }
   }
 }
 

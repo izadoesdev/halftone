@@ -214,3 +214,67 @@ test("middleware protects static pages with basePath and trailingSlash: false, a
   await publish(root);
   await expect(prepareBloodIndex(root)).rejects.toThrow(/Site\.middleware/);
 });
+
+test("static-host builds (VERCEL=1) fail with one clear line when Site.middleware covers static pages, and normal builds warn to use bloodjet start", async () => {
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      middleware: (req, _ctx, next) => (req.headers.get("cookie") === "s=1" ? next() : unauthorized),
+      middlewareMatch: ["/members/*"],
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        { path: "/members/", meta: { title: "Members" }, body: <main><h1>Members</h1><p>STATICSECRET</p></main> },
+      ],
+    } satisfies Site;`,
+  );
+
+  // VERCEL=1 static-host build must fail before writing dist/ with a single clear error line (no stack trace).
+  const cli = import.meta.dir + "/../src/cli.ts";
+  const staticBuild = Bun.spawnSync([process.execPath, cli, "build", root], {
+    env: { ...process.env, VERCEL: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(staticBuild.exitCode).toBe(1);
+  const errLines = staticBuild.stderr.toString().trim().split("\n");
+  expect(errLines).toHaveLength(1);
+  expect(errLines[0]).toContain("Site.middleware covers static page(s)");
+  expect(errLines[0]).toContain("VERCEL=1");
+  expect(await Bun.file(root + "/dist/members/index.html").exists()).toBe(false);
+
+  // Normal local build succeeds and prints one clear note to serve with bloodjet start.
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.VERCEL;
+  delete cleanEnv.CF_PAGES;
+  delete cleanEnv.NETLIFY;
+  delete cleanEnv.GITHUB_PAGES;
+  delete cleanEnv.BLOODJET_STATIC_HOST;
+  const localBuild = Bun.spawnSync([process.execPath, cli, "build", root], {
+    env: cleanEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(localBuild.exitCode).toBe(0);
+  expect(localBuild.stdout.toString()).toContain('serve with "bloodjet start", not a static host');
+
+  // If middlewareMatch only covers live routes, VERCEL=1 build succeeds cleanly.
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      middleware: () => unauthorized,
+      middlewareMatch: ["/live/*"],
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        { path: "/live/", meta: { title: "Live" }, body: null, render: () => <p>ok</p> },
+      ],
+    } satisfies Site;`,
+  );
+  const liveOnlyBuild = Bun.spawnSync([process.execPath, cli, "build", root], {
+    env: { ...cleanEnv, VERCEL: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(liveOnlyBuild.exitCode).toBe(0);
+});

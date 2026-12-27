@@ -157,7 +157,13 @@ if (import.meta.main) {
       const { publish } = await import("./serve");
       await publish(root, { fast, json });
     } catch (err) {
-      failCli(err, "Check site.tsx for syntax, route, or asset errors, then re-run bloodjet build.", 1);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!json && msg.startsWith("Site.middleware covers static")) {
+        console.error(msg);
+        process.exitCode = 1;
+      } else {
+        failCli(err, "Check site.tsx for syntax, route, or asset errors, then re-run bloodjet build.", 1);
+      }
     }
   } else if (command === "start" && engine !== "bun" && engine !== "blood") {
     console.error(`Unknown engine: ${engine} (expected "bun" or "blood")`);
