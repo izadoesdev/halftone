@@ -537,3 +537,37 @@ export function applyHeaders(
   }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
+
+export type MiddlewareMatcher = (pathname: string) => boolean;
+
+/**
+ * Compile `Site.middlewareMatch` patterns into a fast canonical-path matcher.
+ * Normalizes duplicate slashes, percent-encoding, and `.md` twin suffixes so variants
+ * like `/%6dembers/`, `//members/`, `/members.md`, or `/members/index.md` cannot bypass middleware.
+ */
+export function createMiddlewareMatcher(patterns?: readonly string[]): MiddlewareMatcher {
+  if (!patterns || !patterns.length) return () => true;
+  const compiled = patterns.map((raw) => {
+    const clean = raw.trim();
+    if (!clean.startsWith("/")) throw new Error(`Invalid middlewareMatch pattern "${raw}": must start with "/"`);
+    // Prefix wildcard "/members/*" matches "/members", "/members/", and "/members/anything".
+    if (clean.endsWith("/*")) {
+      const prefix = clean.slice(0, -2) || "/";
+      return (p: string) => prefix === "/" || p === prefix || p === prefix + "/" || p.startsWith(prefix + "/");
+    }
+    const pat = compilePattern(clean);
+    const alt = clean !== "/" ? compilePattern(clean.endsWith("/") ? clean.slice(0, -1) : clean + "/") : null;
+    return (p: string) => !!matchPattern(pat, p) || (!!alt && !!matchPattern(alt, p));
+  });
+
+  return (rawPath: string) => {
+    let p = rawPath.replace(/\/{2,}/g, "/");
+    try { p = decodeURIComponent(p); } catch { return true; } // Fail closed on malformed encoding
+    p = p.replace(/\/{2,}/g, "/");
+    if (p === "/index.md" || p === "/.md") p = "/";
+    else if (p.endsWith("/index.md")) p = p.slice(0, -"/index.md".length) + "/";
+    else if (p.endsWith("/.md")) p = p.slice(0, -"/.md".length) + "/";
+    else if (p.endsWith(".md")) p = p.slice(0, -3) + "/";
+    return compiled.some((fn) => fn(p));
+  };
+}

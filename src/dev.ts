@@ -2,7 +2,8 @@ import { type BigIntStats, readdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { assetPrefix, createBuildCache, type Files } from "./build";
 import { match, type Route } from "./live";
-import type { CompiledRules, ResolvedConfig } from "./rules";
+import { createMiddlewareMatcher, type CompiledRules, type MiddlewareMatcher, type ResolvedConfig } from "./rules";
+import type { Middleware } from "./index";
 import { createAgentDetector, type AgentDetector } from "./negotiate";
 import { isPreviewDeployment } from "./seo";
 
@@ -99,6 +100,8 @@ export type Snapshot = {
   preview: boolean;
   origin?: string;
   detector: AgentDetector | null;
+  middleware?: Middleware;
+  mwMatches: MiddlewareMatcher | null;
 };
 
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
@@ -146,6 +149,8 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         const preview = isPreviewDeployment(site);
         const origin = site.origin;
         const detector = typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null;
+        const middleware = site.middleware;
+        const mwMatches = middleware ? createMiddlewareMatcher(site.middlewareMatch) : null;
         distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
@@ -164,7 +169,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           }
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules, preview, origin, detector };
+        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules, preview, origin, detector, middleware, mwMatches };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
       } catch (error) {

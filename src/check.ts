@@ -7,7 +7,7 @@ import { join, posix, relative, resolve } from "node:path";
 import { probeImageSize } from "./images";
 import type { Site } from "./index";
 import { resolveSiteEntry } from "./build";
-import { resolveConfig } from "./rules";
+import { createMiddlewareMatcher, resolveConfig } from "./rules";
 
 export type CheckSeverity = "error" | "warning";
 
@@ -46,7 +46,7 @@ export interface CheckReport {
 const ERROR_FILES = new Set(["401.html", "403.html", "404.html", "500.html"]);
 const BCP47_RE = /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|\d{3}))?$/;
 const DEPRECATED_LD = new Set(["FAQPage", "HowTo", "PracticeProblem", "CourseInfo", "SpecialAnnouncement", "VehicleListing"]);
-const PRIVATE_PATH_HINT = /^\/(?:account|admin|dashboard|settings|billing|private|internal)(?:\/|$)/i;
+const PRIVATE_PATH_HINT = /^\/(?:account|admin|dashboard|settings|billing|members|private|internal)(?:\/|$)/i;
 
 type PageRef = { kind: "link" | "asset" | "initial"; raw: string; line: number };
 type PageScan = {
@@ -313,6 +313,8 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   const files = new Map<string, number>();
   const htmls: string[] = [];
   const issues: CheckFinding[] = [];
+  const push = (kind: string, severity: CheckSeverity, page: string, file: string, line: number, detail: string, fix: string) =>
+    issues.push({ kind, severity, page, file, sourceFile, line, detail, fix });
   await walkDist(distDir, "", files, htmls, issues, sourceFile, options.maxAssetBytes ?? 0);
   htmls.sort();
 
@@ -321,7 +323,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   );
 
   if (!pages.length) {
-    issues.push({ kind: "empty-build", severity: "error", page: "/", file: ".", sourceFile, line: 1, detail: "No HTML pages found in build directory", fix: 'Run "bloodjet build" and define at least a "/" page.' });
+    push("empty-build", "error", "/", ".", 1, "No HTML pages found in build directory", 'Run "bloodjet build" and define at least a "/" page.');
   }
 
   const pageByUrl = new Map<string, PageScan>();
@@ -404,13 +406,13 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
 
     if (options.maxTransferBytes && options.maxTransferBytes > 0 && transfer > options.maxTransferBytes) {
-      issues.push({ kind: "transfer-budget", severity: "error", page: p.page, file: p.rel, sourceFile, line: 1, detail: `${transfer} B initial local transfer exceeds ${options.maxTransferBytes} B`, fix: "Reduce page HTML/CSS/JS or raise --max-transfer-bytes." });
+      push("transfer-budget", "error", p.page, p.rel, 1, `${transfer} B initial local transfer exceeds ${options.maxTransferBytes} B`, "Reduce page HTML/CSS/JS or raise --max-transfer-bytes.");
     }
 
     // 2. Canonical checks
     if (!ERROR_FILES.has(p.rel)) {
       if (origin && !p.canonicals.length && !p.noindex) {
-        issues.push({ kind: "missing-canonical", severity: "warning", page: p.page, file: p.rel, sourceFile, line: 1, detail: "Missing <link rel=\"canonical\">", fix: "Keep Site.origin set and avoid setting meta.canonical: false." });
+        push("missing-canonical", "warning", p.page, p.rel, 1, "Missing <link rel=\"canonical\">", "Keep Site.origin set and avoid setting meta.canonical: false.");
       }
       for (const c of p.canonicals) {
         const parsed = URL.parse(c.href);
@@ -419,7 +421,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
             needsOriginHint = true;
             continue;
           }
-          issues.push({ kind: "bad-canonical", severity: "error", page: p.page, file: p.rel, sourceFile, line: c.line, detail: `Canonical "${c.href}" must be an absolute http(s) URL`, fix: `Set Site.origin or pass a full https:// URL to meta.canonical.` });
+          push("bad-canonical", "error", p.page, p.rel, c.line, `Canonical "${c.href}" must be an absolute http(s) URL`, `Set Site.origin or pass a full https:// URL to meta.canonical.`);
         } else if (origin && parsed.origin === origin) {
           const target = pageByUrl.get(parsed.pathname) ?? pageByUrl.get(parsed.pathname + "/");
           if (!target) {
@@ -439,7 +441,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
           needsOriginHint = true;
           continue;
         }
-        issues.push({ kind: "unusable-social-image", severity: "error", page: p.page, file: p.rel, sourceFile, line: img.line, detail: `${img.prop} "${img.url}" must be an absolute http(s) URL`, fix: "Set Site.origin or use an absolute https:// image URL." });
+        push("unusable-social-image", "error", p.page, p.rel, img.line, `${img.prop} "${img.url}" must be an absolute http(s) URL`, "Set Site.origin or use an absolute https:// image URL.");
         continue;
       }
       if (/\.svg$/i.test(parsed.pathname)) {
@@ -449,12 +451,12 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       if (!origin || parsed.origin === origin) {
         const localFile = parsed.pathname;
         if (!files.has(localFile)) {
-          issues.push({ kind: "unusable-social-image", severity: "error", page: p.page, file: p.rel, sourceFile, line: img.line, detail: `${img.prop} local file "${localFile}" does not exist in dist/`, fix: `Put the image in public/ or reference it with "./..." in meta.openGraph.images.` });
+          push("unusable-social-image", "error", p.page, p.rel, img.line, `${img.prop} local file "${localFile}" does not exist in dist/`, `Put the image in public/ or reference it with "./..." in meta.openGraph.images.`);
         } else {
           const ext = localFile.slice(localFile.lastIndexOf(".") + 1).toLowerCase();
           const probed = probeImageSize(await Bun.file(join(distDir, localFile.slice(1))).bytes(), ext);
           if (probed && (probed.width < 200 || probed.height < 200)) {
-            issues.push({ kind: "unusable-social-image", severity: "warning", page: p.page, file: p.rel, sourceFile, line: img.line, detail: `${img.prop} "${localFile}" is ${probed.width}x${probed.height} (minimum 200x200; recommended 1200x630)`, fix: "Use at least a 1200x630 PNG/JPEG for reliable social cards." });
+            push("unusable-social-image", "warning", p.page, p.rel, img.line, `${img.prop} "${localFile}" is ${probed.width}x${probed.height} (minimum 200x200; recommended 1200x630)`, "Use at least a 1200x630 PNG/JPEG for reliable social cards.");
           }
         }
       }
@@ -465,7 +467,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       let hasSelf = false;
       for (const hl of p.hreflangs) {
         if (hl.code !== "x-default" && !BCP47_RE.test(hl.code)) {
-          issues.push({ kind: "invalid-hreflang", severity: "error", page: p.page, file: p.rel, sourceFile, line: hl.line, detail: `Invalid hreflang code "${hl.code}"`, fix: 'Use ISO 639-1 (+ optional ISO 3166-1 region, e.g. "en-GB") or "x-default".' });
+          push("invalid-hreflang", "error", p.page, p.rel, hl.line, `Invalid hreflang code "${hl.code}"`, 'Use ISO 639-1 (+ optional ISO 3166-1 region, e.g. "en-GB") or "x-default".');
         }
         const parsed = URL.parse(hl.href);
         if (!parsed || !/^https?:$/.test(parsed.protocol)) {
@@ -473,7 +475,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
             needsOriginHint = true;
             continue;
           }
-          issues.push({ kind: "invalid-hreflang", severity: "error", page: p.page, file: p.rel, sourceFile, line: hl.line, detail: `hreflang "${hl.code}" href "${hl.href}" must be an absolute http(s) URL`, fix: "Set Site.origin so hreflang links resolve to full https:// URLs." });
+          push("invalid-hreflang", "error", p.page, p.rel, hl.line, `hreflang "${hl.code}" href "${hl.href}" must be an absolute http(s) URL`, "Set Site.origin so hreflang links resolve to full https:// URLs.");
           continue;
         }
         if (origin && parsed.origin === origin) {
@@ -531,14 +533,17 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
   }
 
-  // 7. Warn if middleware-protected / private-looking routes appear in sitemap.xml without noindex
+  // 7. Warn when routes covered by Site.middleware (static OR live) or private-looking paths appear in sitemap.xml without noindex
   const smFile = Bun.file(join(distDir, "sitemap.xml"));
   if (await smFile.exists()) {
     const smXml = await smFile.text();
     const smPaths = new Set([...smXml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => URL.parse(m[1])?.pathname ?? ""));
-    const liveRoutes = new Set((site?.pages ?? []).filter((pg) => !!pg.render).map((pg) => pg.path));
+    const mwMatches = site?.middleware ? createMiddlewareMatcher(site.middlewareMatch) : null;
     for (const sp of smPaths) {
-      if ((site?.middleware && liveRoutes.has(sp)) || PRIVATE_PATH_HINT.test(sp)) {
+      if (!sp) continue;
+      const stripped = site?.basePath && sp.startsWith(site.basePath) ? (sp.slice(site.basePath.length) || "/") : sp;
+      const coveredByMw = !!mwMatches && (!!site?.middlewareMatch?.length ? mwMatches(stripped) : stripped !== "/");
+      if (coveredByMw || PRIVATE_PATH_HINT.test(stripped)) {
         issues.push({
           kind: "private-sitemap-candidate",
           severity: "warning",
@@ -546,8 +551,8 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
           file: "sitemap.xml",
           sourceFile,
           line: 1,
-          detail: `Route "${sp}" appears in sitemap.xml${site?.middleware && liveRoutes.has(sp) ? " while Site.middleware is active" : " and looks private"}`,
-          fix: `If "${sp}" requires authentication, add meta: { robots: { index: false } } so it is excluded from sitemaps and search engines.`,
+          detail: `Route "${sp}" appears in sitemap.xml${coveredByMw ? " while covered by Site.middleware" : " and looks private"}`,
+          fix: `If "${sp}" requires authentication, add meta: { robots: { index: false } } (or scope Site.middlewareMatch) so it stays out of sitemaps.`,
         });
       }
     }

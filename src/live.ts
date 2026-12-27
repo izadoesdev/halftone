@@ -15,7 +15,7 @@ import {
 import { asset, createPrivateHeaderSet, privateMarkdown, privatePage, setHeaders, uncached } from "./delivery";
 import { createAgentDetector, htmlLinkHeader, markdownLinkHeader, toMarkdownPath, wantsMarkdown, type AgentDetector } from "./negotiate";
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
-import { resolveConfig, type ResolvedConfig } from "./rules";
+import { createMiddlewareMatcher, resolveConfig, type ResolvedConfig } from "./rules";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { tellWorkers } from "./workers";
 import {
@@ -536,11 +536,14 @@ export async function serverRoutes(root: string, files?: Files) {
     alias.methods.GET = (req, params, cur) => orig(toCanonicalMdReq(req), params, cur);
   }
   if (middleware) {
+    const mwMatches = createMiddlewareMatcher(site.middlewareMatch);
     for (const route of routes) {
       const isAlias = mdAliases.has(route);
       for (const [method, handle] of Object.entries(route.methods)) {
         route.methods[method] = async (request, params = {}) => {
           const req = isAlias ? toCanonicalMdReq(request) : request;
+          const relPath = stripBasePath(pathnameOf(req.url), config.basePath);
+          if (!mwMatches(relPath)) return handle(req, params);
           const current = context(req, params);
           const reply = await middleware(req, current.value, async () => handle(req, params, current));
           return current.send(toStatusResponse(reply) ?? (reply as Response));

@@ -1,0 +1,216 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
+import { prepareBloodIndex } from "../src/blood";
+import { auditSite } from "../src/check";
+import { dev, publish, start } from "../src/serve";
+
+let root: string;
+const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
+
+beforeEach(() => {
+  root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
+});
+afterEach(() => rm(root, { force: true, recursive: true }));
+
+test("Site.middleware protects static pages, .md twins, Accept: text/markdown, HEAD, encoded/doubled-slash paths, and leaves hashed assets public", async () => {
+  await write("style.css", "body{color:#111}");
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      style: "style.css",
+      middleware(req, _ctx, next) {
+        const p = new URL(req.url).pathname;
+        if ((p.startsWith("/members") || p.startsWith("/account")) && req.headers.get("authorization") !== "Bearer ok") {
+          return unauthorized;
+        }
+        return next();
+      },
+      pages: [
+        { path: "/", meta: { title: "Home", description: "Public home desc" }, body: <main><h1>Home</h1><a href="/members/">Members</a></main> },
+        { path: "/members/", meta: { title: "Members", description: "Secret member text" }, body: <main><h1>Members Only</h1><p>Secret static content.</p></main> },
+        { path: "/account/", meta: { title: "Account", robots: { index: false } }, body: null, render: () => <main><h1>Account Live</h1><p>Secret live content.</p></main> },
+        { path: "/401", meta: { title: "Sign in" }, body: <main><h1>Sign in required</h1></main> },
+      ],
+    } satisfies Site;`,
+  );
+
+  await publish(root);
+  for (const open of [start, dev]) {
+    using server = await open(root, 0);
+    const get = (path: string, init?: RequestInit) =>
+      fetch(server.url.origin + path, { redirect: "manual", ...init });
+
+    // Unauthenticated probes across static, live, .md, Accept, HEAD, encoded & doubled-slash paths MUST NEVER leak!
+    const probes: [string, RequestInit?][] = [
+      ["/members/"],
+      ["/members"],
+      ["/members.md"],
+      ["/members/.md"],
+      ["/members/index.md"],
+      ["/members/", { headers: { Accept: "text/markdown" } }],
+      ["/members/", { method: "HEAD" }],
+      ["/members.md", { method: "HEAD" }],
+      ["/%6dembers/"],
+      ["/%6dembers.md"],
+      ["//members/"],
+      ["//members.md"],
+      ["/account/"],
+      ["/account.md"],
+      ["/account/", { headers: { Accept: "text/markdown" } }],
+      ["/account/", { method: "HEAD" }],
+    ];
+    for (const [p, init] of probes) {
+      const res = await get(p, init);
+      expect(res.status).not.toBe(200);
+      const body = await res.text();
+      expect(body).not.toContain("Secret static content");
+      expect(body).not.toContain("Secret live content");
+    }
+
+    // Authenticated access works for static HTML, static .md, Accept: text/markdown, and HEAD, with private no-store!
+    const auth = { Authorization: "Bearer ok" };
+    const mHtml = await get("/members/", { headers: auth });
+    expect(mHtml.status).toBe(200);
+    expect(mHtml.headers.get("cache-control")).toBe("private, no-store");
+    expect(mHtml.headers.get("etag")).toBeNull();
+    expect(await mHtml.text()).toContain("Secret static content");
+
+    const mMd = await get("/members.md", { headers: auth });
+    expect(mMd.status).toBe(200);
+    expect(mMd.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+    expect(mMd.headers.get("cache-control")).toBe("private, no-store");
+    expect(await mMd.text()).toContain("Secret static content");
+
+    const mNeg = await get("/members/", { headers: { ...auth, Accept: "text/markdown" } });
+    expect(mNeg.status).toBe(200);
+    expect(mNeg.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
+    expect(mNeg.headers.get("cache-control")).toBe("private, no-store");
+
+    const mHead = await get("/members.md", { method: "HEAD", headers: auth });
+    expect(mHead.status).toBe(200);
+    expect(mHead.headers.get("cache-control")).toBe("private, no-store");
+    expect(await mHead.text()).toBe("");
+
+    // Hashed CSS asset stays OUTSIDE middleware (200 without auth, immutable in prod)
+    const homeHtml = await (await get("/")).text();
+    const cssHref = homeHtml.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1];
+    const cssRes = await get(cssHref);
+    expect(cssRes.status).toBe(200);
+
+    // llms-full.txt is omitted by default when Site.middleware is set
+    expect((await get("/llms-full.txt", { headers: auth })).status).toBe(404);
+  }
+
+  // bloodjet check warns about /members/ in sitemap.xml!
+  const report = await auditSite(root);
+  expect(report.issues.some((i) => i.kind === "private-sitemap-candidate" && i.page === "/members/")).toBe(true);
+});
+
+test("Site.middlewareMatch keeps unmatched public static pages fast & public, omits page text from llms.txt, and honors explicit llms.full: true", async () => {
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      middlewareMatch: ["/members/*"],
+      middleware(req, _ctx, next) {
+        if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
+        return next();
+      },
+      llms: { full: true },
+      pages: [
+        { path: "/", meta: { title: "Home", description: "SHOULD_NOT_LEAK_DESC" }, body: <main><h1>Home</h1><a href="/about/">About</a><a href="/members/">Members</a></main> },
+        { path: "/about/", meta: { title: "About", description: "ABOUT_DESC_HIDDEN" }, body: <main><h1>About</h1><a href="/">Home</a></main> },
+        { path: "/members/", meta: { title: "Members" }, body: <main><h1>Members</h1><p>Private club text.</p></main> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  using server = await start(root, 0);
+  const get = (path: string, init?: RequestInit) =>
+    fetch(server.url.origin + path, { redirect: "manual", ...init });
+
+  // Unmatched public static page keeps fast public path + ETag (not private, no-store)
+  const about = await get("/about/");
+  expect(about.status).toBe(200);
+  expect(about.headers.get("etag")).toBeTruthy();
+  expect(about.headers.get("cache-control")).not.toContain("no-store");
+
+  // Matched /members/ and /members.md are blocked without auth
+  expect((await get("/members/")).status).toBe(401);
+  expect((await get("/members.md")).status).toBe(401);
+  expect((await get("/members/", { headers: { Accept: "text/markdown" } })).status).toBe(401);
+
+  // llms.txt lists public pages WITHOUT page description text, and excludes /members/
+  const llmsTxt = await (await get("/llms.txt")).text();
+  expect(llmsTxt).toContain("- [About](https://acme.example/about.md)");
+  expect(llmsTxt).not.toContain("SHOULD_NOT_LEAK_DESC");
+  expect(llmsTxt).not.toContain("ABOUT_DESC_HIDDEN");
+  expect(llmsTxt).not.toContain("/members");
+
+  // Explicit llms: { full: true } generates llms-full.txt for public pages only (never /members/)
+  const llmsFull = await (await get("/llms-full.txt")).text();
+  expect(llmsFull).toContain("# About");
+  expect(llmsFull).not.toContain("Private club text");
+
+  // bloodjet check warns on /members/ (covered by middlewareMatch) and NOT on public / or /about/!
+  const report = await auditSite(root);
+  const privPages = report.issues.filter((i) => i.kind === "private-sitemap-candidate").map((i) => i.page);
+  expect(privPages).toEqual(["/members/"]);
+});
+
+test("middleware protects static pages with basePath and trailingSlash: false, and --engine blood refuses middleware sites", async () => {
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      basePath: "/app",
+      trailingSlash: false,
+      middlewareMatch: ["/members/*"],
+      middleware(req, _ctx, next) {
+        if (new URL(req.url).pathname.startsWith("/app/members") && req.headers.get("authorization") !== "Bearer ok") {
+          return unauthorized;
+        }
+        return next();
+      },
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        { path: "/members/", meta: { title: "Members" }, body: <main><h1>Members</h1><p>Secret app members.</p></main> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  for (const open of [start, dev]) {
+    using server = await open(root, 0);
+    const get = (path: string, init?: RequestInit) =>
+      fetch(server.url.origin + path, { redirect: "manual", ...init });
+
+    expect((await get("/app")).status).toBe(200);
+    expect((await get("/app/members")).status).toBe(401);
+    expect((await get("/app/members/")).status).toBe(401);
+    expect((await get("/app/members.md")).status).toBe(401);
+    expect((await get("/app/members", { headers: { Accept: "text/markdown" } })).status).toBe(401);
+    expect((await get("/app/%6dembers")).status).toBe(401);
+    expect((await get("/app//members")).status).toBe(401);
+
+    const ok = await get("/app/members.md", { headers: { Authorization: "Bearer ok" } });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("cache-control")).toBe("private, no-store");
+    expect(await ok.text()).toContain("Secret app members");
+  }
+
+  // Static-only site with Site.middleware (no basePath/trailingSlash customization) MUST fail --engine blood cleanly!
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      middleware: () => unauthorized,
+      pages: [{ path: "/", meta: { title: "Home" }, body: <main><h1>Private Static</h1></main> }],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  await expect(prepareBloodIndex(root)).rejects.toThrow(/Site\.middleware/);
+});

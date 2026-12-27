@@ -12,6 +12,7 @@ import { buildCanonicalUrl, isNoindex, isPreviewDeployment, renderSeoHead, resol
 import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "./sitemaps";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import { assetPrefix, compileRules, resolveConfig, type ResolvedConfig } from "./rules";
+import { createMiddlewareMatcher } from "./rules";
 import { Deferred, IdScope, Islands, type Mode } from "./internal";
 import type { Layout, Page, Site, View } from "./index";
 
@@ -72,7 +73,7 @@ export function filename(path: string) {
 
 export type Client = { path: string; mode: Mode };
 type Route = { urls: string[]; clients: string[] };
-export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media> };
+export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media>; middleware?: boolean };
 
 function bootstrap(entry: string, clients: Client[], live = false) {
   const modules: Record<string, string> = {};
@@ -932,6 +933,7 @@ export async function compile(
 
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
 
+  const mwMatcher = createMiddlewareMatcher(site.middlewareMatch);
   const mdEnabled = site.markdown !== false;
   if (mdEnabled) {
     const { htmlToMarkdown, stripAgentOnlyHtml } = await import("./markdown");
@@ -963,10 +965,14 @@ export async function compile(
           });
         }
         if (!files.has(twinPath)) files.set(twinPath, new Blob([mdText], { type: "text/markdown; charset=utf-8" }));
-        if (site.llms !== false && page.llms !== false && !previewMd) {
+        const mwCoversPage = !!site.middleware && mwMatcher(page.path);
+        const includeInLlms = site.llms !== false && page.llms !== false && !previewMd && (!site.middleware || !mwCoversPage);
+        if (includeInLlms) {
           llmsPages.push({
             path: page.path, title: resolved.title || page.path,
-            description: (typeof page.llms === "object" ? page.llms.description : undefined) ?? resolved.description,
+            description: site.middleware
+              ? undefined
+              : ((typeof page.llms === "object" ? page.llms.description : undefined) ?? resolved.description),
             section: typeof page.llms === "object" ? page.llms.section : undefined,
             markdown: mdText, canonicalUrl: canonical,
           });
@@ -979,15 +985,17 @@ export async function compile(
     if (site.llms !== false && llmsPages.length > 0 && !previewMd) {
       const { generateLlmsFullTxt, generateLlmsTxt } = await import("./llms");
       const llmsCfg = typeof site.llms === "object" ? site.llms : undefined;
+      const includeFull = site.middleware ? llmsCfg?.full === true : llmsCfg?.full !== false;
       const siteMeta = resolveMetadata({ layers: [site.meta] });
       if (!files.has("/llms.txt")) {
         files.set("/llms.txt", new Blob([generateLlmsTxt({
           title: llmsCfg?.title ?? (siteMeta.title || "Site"),
-          description: llmsCfg?.description ?? siteMeta.description,
-          origin: site.origin, basePath: config.basePath, pages: llmsPages, config: llmsCfg,
+          description: site.middleware ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
+          origin: site.origin, basePath: config.basePath, pages: llmsPages,
+          config: { ...llmsCfg, full: includeFull },
         })], { type: "text/plain; charset=utf-8" }));
       }
-      if (llmsCfg?.full !== false && !files.has("/llms-full.txt")) {
+      if (includeFull && !files.has("/llms-full.txt")) {
         files.set("/llms-full.txt", new Blob([generateLlmsFullTxt(llmsPages)], { type: "text/plain; charset=utf-8" }));
       }
     }
@@ -1070,7 +1078,8 @@ export async function compile(
   } else if ((preview || site.robots) && !files.has("/robots.txt")) {
     files.set("/robots.txt", new Blob([generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })]));
   }
-  if (Object.keys(manifest.routes).length) files.set(manifestPath, new Blob([JSON.stringify(manifest)]));
+  if (site.middleware) manifest.middleware = true;
+  if (Object.keys(manifest.routes).length || manifest.middleware) files.set(manifestPath, new Blob([JSON.stringify(manifest)]));
   if (next) {
     for (const image of next.images.values())
       for (const [name, file] of image.files) files.set(toLocalKey(name), file);

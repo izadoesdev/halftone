@@ -446,7 +446,7 @@ test("literal HTML in headings/text/llms.txt is escaped while code blocks stay v
   expect(llms).toContain('- [Home "q" & &lt;b&gt;](https://acme.example/index.md)');
 });
 
-test("middleware guards live pages (and their .md twins), while static pages stay public and live pages stay out of static llms.txt", async () => {
+test("middleware guards both static and live pages (and their .md twins), and omits llms-full.txt by default", async () => {
   await write(
     "site.tsx",
     `import { unauthorized, type Site } from "bloodjet";
@@ -457,7 +457,7 @@ test("middleware guards live pages (and their .md twins), while static pages sta
         return next();
       },
       pages: [
-        { path: "/", meta: { title: "Public Static" }, body: <main><h1>Public</h1></main> },
+        { path: "/", meta: { title: "Guarded Static" }, body: <main><h1>Guarded</h1></main> },
         {
           path: "/account/",
           meta: { title: "Account", robots: { index: false } },
@@ -470,16 +470,14 @@ test("middleware guards live pages (and their .md twins), while static pages sta
   await publish(root);
   using server = await start(root, 0);
 
-  // Static page & its twin are public (middleware only wraps live pages and API endpoints)
-  expect((await fetch(new URL("/", server.url))).status).toBe(200);
-  expect((await fetch(new URL("/index.md", server.url))).status).toBe(200);
-
-  // Live page is guarded at both /account/ and /account.md and Accept: text/markdown, and absent from llms-full.txt & sitemap.xml
+  // Full-site middleware guards static "/" & "/index.md" as well as live "/account/" & "/account.md"
+  expect((await fetch(new URL("/", server.url))).status).toBe(401);
+  expect((await fetch(new URL("/index.md", server.url))).status).toBe(401);
   expect((await fetch(new URL("/account/", server.url))).status).toBe(401);
   expect((await fetch(new URL("/account.md", server.url))).status).toBe(401);
   expect((await fetch(new URL("/account/", server.url), { headers: { Accept: "text/markdown" } })).status).toBe(401);
-  const llmsFull = await (await fetch(new URL("/llms-full.txt", server.url))).text();
-  expect(llmsFull).not.toContain("Private Account");
+  // llms-full.txt is omitted by default when Site.middleware is set
+  expect((await fetch(new URL("/llms-full.txt", server.url), { headers: { Authorization: "Bearer ok" } })).status).toBe(404);
   const sitemap = await (await fetch(new URL("/sitemap.xml", server.url))).text();
   expect(sitemap).not.toContain("/account/");
 });

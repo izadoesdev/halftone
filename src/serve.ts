@@ -11,6 +11,8 @@ import { buildCanonicalUrl, isPreviewDeployment } from "./seo";
 import {
   applyHeaders,
   compileRules,
+  createMiddlewareMatcher,
+  type MiddlewareMatcher,
   evaluateRedirects,
   evaluateRewrites,
   isAllowedDevOrigin,
@@ -19,7 +21,7 @@ import {
   type CompiledRules,
   type ResolvedConfig,
 } from "./rules";
-import type { Site } from "./index";
+import { forbidden, notFound, unauthorized, type Middleware, type Site } from "./index";
 
 const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
@@ -168,6 +170,67 @@ async function prepareRequest(
   const finish = (response: Response) =>
     applyHeaders(response, rules, effectiveReq, effectiveUrl, originalPath, effectivePath);
   return { kind: "dispatch", originalPath, effectivePath, effectiveReq, effectiveUrl, finish };
+}
+
+
+const STATIC_NO_STORE = { "Cache-Control": "no-store" };
+
+function canonicalPageUrlForMiddleware(req: Request, config: ResolvedConfig): Request {
+  const u = new URL(req.url);
+  let p = u.pathname.replace(/\/{2,}/g, "/");
+  try { p = decodeURIComponent(p); } catch {}
+  p = p.replace(/\/{2,}/g, "/");
+  if (config.basePath && p.startsWith(config.basePath + "/")) p = p.slice(config.basePath.length);
+  else if (config.basePath && p === config.basePath) p = "/";
+  let target = p;
+  if (p.endsWith(".md")) {
+    if (p === "/index.md" || p === "/.md") target = "/";
+    else if (p.endsWith("/index.md")) target = p.slice(0, -"/index.md".length) + (config.trailingSlash ? "/" : "");
+    else if (p.endsWith("/.md")) target = p.slice(0, -"/.md".length) + (config.trailingSlash ? "/" : "");
+    else target = p.slice(0, -3) + (config.trailingSlash ? "/" : "");
+  }
+  const nextPath = config.basePath
+    ? (target === "/" ? (config.trailingSlash ? config.basePath + "/" : config.basePath) : config.basePath + target)
+    : target;
+  if (nextPath === u.pathname) return req;
+  u.pathname = nextPath;
+  return new Request(u.href, { method: req.method, headers: req.headers });
+}
+
+function makePrivateResponse(res: Response, method: string, cookies: Bun.CookieMap): Response {
+  const headers = new Headers(res.headers);
+  headers.set("Cache-Control", "private, no-store");
+  headers.delete("ETag");
+  headers.delete("Last-Modified");
+  for (const c of cookies.toSetCookieHeaders()) headers.append("Set-Cookie", c);
+  return new Response(method === "HEAD" ? null : res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+async function runStaticMiddleware(
+  req: Request,
+  middleware: Middleware,
+  config: ResolvedConfig,
+  statusRes: (reply: unknown) => Response | undefined,
+  next: () => Response | Promise<Response>,
+): Promise<Response> {
+  const mapped = canonicalPageUrlForMiddleware(req, config);
+  const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
+  const locals: Record<string, unknown> = {};
+  const reply = await middleware(mapped, { cookies, locals }, async () => await next());
+  const sym = statusRes(reply);
+  if (sym) return makePrivateResponse(sym, req.method, cookies);
+  return makePrivateResponse(reply as Response, req.method, cookies);
+}
+
+const PUBLIC_STATIC_EXT = /\.(?:css|m?js|map|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|wav|pdf|zip|gz|wasm|json|xml|webmanifest)$/i;
+function isStaticProtectedCandidate(path: string, localAssetPrefix: string): boolean {
+  if (path.startsWith(localAssetPrefix) || path.startsWith(assetPrefix)) return false;
+  if (path === "/llms.txt" || path === "/llms-full.txt" || path.endsWith(".md") || path.endsWith(".html")) return true;
+  return !PUBLIC_STATIC_EXT.test(path);
 }
 
 // Bun prints a failed bundle once and then inspects it as an empty string, but its parts stay readable.
@@ -404,6 +467,25 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     const live = site.render(snapshot, effectivePath, effectiveReq);
     if (live && !(inspect && isPagePath)) return finish(await live);
 
+    const devStatusRes = (reply: unknown): Response | undefined => {
+      const pair: [unknown, string, number, string][] = [
+        [notFound, "/404.html", 404, "Page not found"],
+        [unauthorized, "/401.html", 401, "Unauthorized"],
+        [forbidden, "/403.html", 403, "Forbidden"],
+      ];
+      for (const [sym, p, st, txt] of pair) {
+        if (reply !== sym) continue;
+        const f = snapshot.files.get(p);
+        return f
+          ? new Response(f, { status: st, headers: fileHeaders(p, config.localAssetPrefix, "no-store") })
+          : new Response(txt, { status: st, headers: { ...STATIC_NO_STORE, "Content-Type": "text/plain;charset=utf-8" } });
+      }
+    };
+    const guardDev = (next: () => Response | Promise<Response>) =>
+      snapshot.middleware && snapshot.mwMatches && isStaticProtectedCandidate(effectivePath, config.localAssetPrefix) && snapshot.mwMatches(effectivePath)
+        ? runStaticMiddleware(effectiveReq, snapshot.middleware, config, devStatusRes, next)
+        : next();
+
     {
       if (config.trailingSlash && !effectivePath.endsWith("/")) {
         const withSlash = effectivePath + "/";
@@ -411,7 +493,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
           ((reads || req.method === "POST") && match(snapshot.routes, withSlash)) ||
           (reads && snapshot.files.has(withSlash + "index.html"))
         ) {
-          return finish(redirectTo(config.basePath + withSlash + effectiveUrl.search));
+          return finish(await guardDev(() => redirectTo(config.basePath + withSlash + effectiveUrl.search)));
         }
       } else if (!config.trailingSlash && effectivePath !== "/" && effectivePath.endsWith("/")) {
         const trimmed = effectivePath.slice(0, -1);
@@ -419,7 +501,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
           ((reads || req.method === "POST") && match(snapshot.routes, trimmed)) ||
           (reads && snapshot.files.has(trimmed + "/index.html"))
         ) {
-          return finish(redirectTo(config.basePath + trimmed + effectiveUrl.search));
+          return finish(await guardDev(() => redirectTo(config.basePath + trimmed + effectiveUrl.search)));
         }
       }
     }
@@ -455,7 +537,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
 
     const canonMd = canonicalMarkdownRedirect(effectivePath);
     if (canonMd && (snapshot.files.has(canonMd) || match(snapshot.routes, canonMd))) {
-      return finish(redirectTo(config.basePath + canonMd + effectiveUrl.search));
+      return finish(await guardDev(() => redirectTo(config.basePath + canonMd + effectiveUrl.search)));
     }
     const file = staticKey && !errorOutputs.has(staticKey) ? snapshot.files.get(staticKey) : undefined;
     if (file) {
@@ -468,36 +550,38 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
           if (wantsMarkdown(effectiveReq, snapshot.detector)) {
             const { estimateTokens } = await import("./markdown");
             const canonical = snapshot.origin ? buildCanonicalUrl(effectivePath, snapshot.origin, config) : config.basePath + effectivePath;
-            return finish(await serve(effectiveReq, twinPath, twinFile, config, snapshot.preview, {
+            return finish(await guardDev(async () => serve(effectiveReq, twinPath, twinFile, config, snapshot.preview, {
               Vary: vary, Link: markdownLinkHeader(canonical, config.basePath, llmsPath),
               "X-Markdown-Tokens": String(estimateTokens(await twinFile.text())),
               ...(snapshot.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
-            }));
+            })));
           }
-          return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview, {
+          return finish(await guardDev(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview, {
             Vary: vary, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath),
-          }));
+          })));
         }
       } else if (staticKey!.endsWith(".md")) {
         const { estimateTokens } = await import("./markdown");
         const pagePath = staticKey === "/index.md" ? "/" : config.trailingSlash ? staticKey!.slice(0, -3) + "/" : staticKey!.slice(0, -3);
         const canonical = snapshot.origin ? buildCanonicalUrl(pagePath, snapshot.origin, config) : config.basePath + pagePath;
-        return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview, {
+        return finish(await guardDev(async () => serve(effectiveReq, staticKey!, file, config, snapshot.preview, {
           Vary: vary, Link: markdownLinkHeader(canonical, config.basePath, llmsPath),
           "X-Markdown-Tokens": String(estimateTokens(await file.text())),
           "X-Robots-Tag": snapshot.preview ? "noindex, nofollow" : "noindex",
-        }));
+        })));
       }
-      return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview));
+      return finish(await guardDev(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview)));
     }
     const fallback = snapshot.files.get("/404.html");
     return finish(
-      fallback
-        ? new Response(fallback, {
-            status: 404,
-            headers: fileHeaders("/404.html", config.localAssetPrefix, "no-store"),
-          })
-        : missing.clone(),
+      await guardDev(() =>
+        fallback
+          ? new Response(fallback, {
+              status: 404,
+              headers: fileHeaders("/404.html", config.localAssetPrefix, "no-store"),
+            })
+          : missing.clone(),
+      ),
     );
   }
   function failed(error: unknown) {
@@ -526,6 +610,8 @@ export async function loadStartConfig(root: string): Promise<{
   preview: boolean;
   origin?: string;
   detector: AgentDetector | null;
+  middleware?: Middleware;
+  mwMatches: MiddlewareMatcher | null;
 }> {
   let entry: string;
   try {
@@ -538,6 +624,7 @@ export async function loadStartConfig(root: string): Promise<{
         hasSiteEntry: false,
         preview: isPreviewDeployment({}),
         detector: null,
+        mwMatches: null,
       };
     }
     throw error;
@@ -552,11 +639,13 @@ export async function loadStartConfig(root: string): Promise<{
     preview: isPreviewDeployment(site),
     origin: site.origin,
     detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
+    middleware: site.middleware,
+    mwMatches: site.middleware ? createMiddlewareMatcher(site.middlewareMatch) : null,
   };
 }
 
 export async function start(root: string, port: number, reusePort = false) {
-  const { config, rules, hasSiteEntry, preview, origin, detector } = await loadStartConfig(root);
+  const { config, rules, hasSiteEntry, preview, origin, detector, middleware, mwMatches } = await loadStartConfig(root);
   const dir = resolve(root, config.distDir);
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
 
@@ -624,6 +713,29 @@ export async function start(root: string, port: number, reusePort = false) {
     if (useNativeRoutes ? routes[path] : fixedMap.has(path)) continue;
     pending.push({ name, path, page });
   }
+  const makeStartErr = async (p: string, st: number, txt: string) => {
+    const f = Bun.file(dir + p);
+    const exists = await f.exists();
+    const body = exists ? await f.text() : txt;
+    const type = exists ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
+    return () => new Response(body, { status: st, headers: { ...STATIC_NO_STORE, "Content-Type": type } });
+  };
+  const [start404, start401, start403] = middleware
+    ? await Promise.all([
+        makeStartErr("/404.html", 404, "Page not found"),
+        makeStartErr("/401.html", 401, "Unauthorized"),
+        makeStartErr("/403.html", 403, "Forbidden"),
+      ])
+    : [undefined, undefined, undefined];
+  const startStatusRes = (reply: unknown): Response | undefined =>
+    reply === notFound ? start404?.() : reply === unauthorized ? start401?.() : reply === forbidden ? start403?.() : undefined;
+  const wrapStatic = (path: string, handler: (req: Request) => Response | Promise<Response>) => {
+    if (!middleware || !mwMatches || !isStaticProtectedCandidate(path, config.localAssetPrefix) || !mwMatches(path)) {
+      return handler;
+    }
+    return (req: Request) => runStaticMiddleware(req, middleware, config, startStatusRes, () => handler(req));
+  };
+
   const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
   const varyToken = detector ? "Accept, User-Agent" : "Accept";
   const negMd = new Map<string, (req: Request) => Response>();
@@ -648,8 +760,9 @@ export async function start(root: string, port: number, reusePort = false) {
         asset(cache, file, { ...baseMd, ...(preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}) }, 200, assetOptions),
       ]);
       negMd.set(path, negH);
-      if (useNativeRoutes) routes[path] = { GET: expH };
-      else fixedMap.set(path, { methods: { GET: expH } });
+      const guardedExp = wrapStatic(path, expH);
+      if (useNativeRoutes) routes[path] = { GET: guardedExp };
+      else fixedMap.set(path, { methods: { GET: guardedExp } });
     });
   }
   await runPar(pending.filter((p) => !p.name.endsWith(".md")), async ({ name, path, page }) => {
@@ -660,10 +773,11 @@ export async function start(root: string, port: number, reusePort = false) {
       ...(pairedMd && twinPath ? { Vary: varyToken, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) } : {}),
     };
     const htmlH = await asset(cache, Bun.file(dir + "/" + name), hdrs, 200, assetOptions);
-    const handler = pairedMd ? (req: Request) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH;
+    const baseHandler = pairedMd ? (req: Request) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH;
+    const handler = wrapStatic(path, baseHandler);
     if (useNativeRoutes) {
       routes[path] = { GET: handler };
-      if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
+      if (page && path !== "/") routes[path.slice(0, -1)] = { GET: wrapStatic(path, redirect) };
     } else fixedMap.set(path, { methods: { GET: handler } });
   });
 
@@ -715,7 +829,7 @@ export async function start(root: string, port: number, reusePort = false) {
 
     const canonMd = canonicalMarkdownRedirect(effectivePath);
     if (canonMd && (fixedMap.has(canonMd) || match(dynamic, canonMd))) {
-      return finish(redirectTo(config.basePath + canonMd + effectiveUrl.search));
+      return finish(await wrapStatic(canonMd, () => redirectTo(config.basePath + canonMd + effectiveUrl.search))(effectiveReq));
     }
 
     {
@@ -725,7 +839,7 @@ export async function start(root: string, port: number, reusePort = false) {
         const matchesFixed = targetFixed && (reads || (req.method === "POST" && !!targetFixed.methods.POST));
         const matchesDynamic = (reads || req.method === "POST") && !!match(dynamic, withSlash);
         if (matchesFixed || matchesDynamic) {
-          return finish(redirectTo(config.basePath + withSlash + effectiveUrl.search));
+          return finish(await wrapStatic(withSlash, () => redirectTo(config.basePath + withSlash + effectiveUrl.search))(effectiveReq));
         }
       } else if (!config.trailingSlash && effectivePath !== "/" && effectivePath.endsWith("/")) {
         const withoutSlash = effectivePath.slice(0, -1);
@@ -733,12 +847,13 @@ export async function start(root: string, port: number, reusePort = false) {
         const matchesFixed = targetFixed && (reads || (req.method === "POST" && !!targetFixed.methods.POST));
         const matchesDynamic = (reads || req.method === "POST") && !!match(dynamic, withoutSlash);
         if (matchesFixed || matchesDynamic) {
-          return finish(redirectTo(config.basePath + withoutSlash + effectiveUrl.search));
+          return finish(await wrapStatic(withoutSlash, () => redirectTo(config.basePath + withoutSlash + effectiveUrl.search))(effectiveReq));
         }
       }
     }
 
-    return finish(reads ? fallback(effectiveReq) : methodError.clone());
+    if (!reads) return finish(methodError.clone());
+    return finish(await wrapStatic(effectivePath, () => fallback(effectiveReq))(effectiveReq));
   }
 
   return Bun.serve({
@@ -783,8 +898,10 @@ export async function start(root: string, port: number, reusePort = false) {
       if (req.method === "GET" || req.method === "HEAD") {
         const u = new URL(req.url);
         const canonMd = canonicalMarkdownRedirect(u.pathname);
-        if (canonMd && (Object.hasOwn(routes, canonMd) || match(dynamic, canonMd))) return redirectTo(canonMd + u.search);
-        return fallback(req);
+        if (canonMd && (Object.hasOwn(routes, canonMd) || match(dynamic, canonMd))) return wrapStatic(canonMd, () => redirectTo(canonMd + u.search))(req);
+        return middleware && mwMatches && isStaticProtectedCandidate(u.pathname, config.localAssetPrefix) && mwMatches(u.pathname)
+          ? runStaticMiddleware(req, middleware, config, startStatusRes, () => fallback(req))
+          : fallback(req);
       }
       return methodError.clone();
     },

@@ -33,6 +33,9 @@ export async function prepareBloodIndex(root: string) {
     const resolved = resolveSiteEntry(root);
     srcDir = resolved.srcDir;
     const { default: site }: { default: Site } = await import(resolved.entry);
+    if (site.middleware) {
+      throw new Error("--engine blood cannot serve a site with Site.middleware because a static listener cannot protect static pages. Use 'bloodjet start' with Bun.");
+    }
     config = resolveConfig(site, resolved.root);
     rules = compileRules(site);
   } catch (error) {
@@ -55,6 +58,16 @@ export async function prepareBloodIndex(root: string) {
   const manifest = Bun.file(dir + manifestPath);
   const hasLivePages = (await manifest.exists()) && manifest.size > 0;
   const hasEndpoints = scanEndpoints(resolve(root), srcDir).length > 0;
+  if (hasLivePages) {
+    try {
+      const m = JSON.parse(await manifest.text()) as { middleware?: boolean };
+      if (m.middleware) {
+        throw new Error("--engine blood cannot serve a site with Site.middleware because a static listener cannot protect static pages. Use 'bloodjet start' with Bun.");
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes("Site.middleware")) throw e;
+    }
+  }
   if (hasLivePages || hasEndpoints) {
     throw new Error(
       "--engine blood serves static sites only. Use the default Bun engine for live pages and API endpoints.",

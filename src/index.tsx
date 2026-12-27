@@ -125,8 +125,10 @@ export interface Site {
   /** Cross-fade between pages in browsers that support it. */
   viewTransitions?: boolean;
   layout?: Layout;
-  /** Runs around live pages and API endpoints for shared guards, headers, and per-request locals. */
+  /** Runs around pages (static and live), their .md twins, llms.txt, and API endpoints. */
   middleware?: Middleware;
+  /** Optional path patterns (e.g. ["/members/*", "/api/*"]) limiting where Site.middleware runs so other static pages stay fast and public. */
+  middlewareMatch?: readonly string[];
   /** Mount path prefix starting with "/" and without a trailing slash (e.g. "/app"). */
   basePath?: string;
   /** Prefix or absolute CDN origin for built assets (default "/_bloodjet/"). */
