@@ -1,12 +1,13 @@
 /** @jsxImportSource preact */
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
-import { Fragment, type ComponentChildren, type VNode } from "preact";
+import { Fragment, options, type ComponentChildren, type VNode } from "preact";
+(options as { errorBoundaries?: boolean }).errorBoundaries = true;
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import type { Media } from "./images";
 import { forbidden, notFound, unauthorized, type Layout, type Middleware, type Page, type Site, type View } from "./index";
-import { Deferred, IdScope, Islands, type Mode } from "./internal";
+import { Deferred, IdScope, Islands, type DeferError, type Mode } from "./internal";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
 import {
@@ -100,7 +101,7 @@ export async function mapPool<T>(items: T[], limit: number, fn: (item: T, index:
   );
 }
 
-export type Client = { path: string; mode: Mode };
+export type Client = { path: string; mode: Mode; typed?: boolean };
 type Route = { urls: string[]; clients: string[] };
 export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media>; middleware?: boolean };
 export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
@@ -178,7 +179,7 @@ const prefetchLinks = (basePath: string) =>
     },
   ]);
 
-export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
+export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);if(t&&d){d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();window.$mount&&$mount(d)}document.currentScript&&document.currentScript.remove()}</script>`;
 const deferredTail = (entry: string | undefined, xo: string) =>
   (entry ? `<script type="module" async src="${entry}"${xo}></script>` : "") + swap;
 
@@ -361,6 +362,7 @@ export type Live = {
   ids?: Map<string, number>;
   dev: boolean;
   stream: boolean;
+  signal?: AbortSignal;
   prepared?: PreparedLive;
 };
 
@@ -400,7 +402,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
         prep.hasDefer = true;
         return null;
       }
-      if (!counts && error.message === "An island must be rendered inside a page, outside other islands") return null;
+      if (!counts && error.message === "An island must be rendered inside a page") return null;
     }
     throw error;
   }
@@ -434,18 +436,21 @@ export async function document(
   const output = prep ? prep.output : filename(page.path);
   const route: Route = build ? { urls: [], clients: [] } : (prep?.route ?? manifest.routes[output]);
   const clients: Client[] = [];
-  function registerId(path: string, mode: Mode) {
+  function registerId(path: string, mode: Mode, typed?: boolean) {
     const key = islandKey(root, live?.keys, path, mode);
     const id = route.clients.indexOf(key);
-    if (id !== -1) return id;
+    if (id !== -1) {
+      if (typed && clients[id]) clients[id].typed = true;
+      return id;
+    }
     if (!build) throw new Error("Include all interactive components in the static page body");
-    clients.push({ path, mode });
+    clients.push({ path, mode, typed });
     return route.clients.push(key) - 1;
   }
   function registerScope(scope: string) {
     const counts = new Map<number, number>();
-    return (path: string, mode: Mode): [number, [string, number]] => {
-      const id = registerId(path, mode);
+    return (path: string, mode: Mode, typed?: boolean): [number, [string, number]] => {
+      const id = registerId(path, mode, typed);
       const index = counts.get(id) ?? 0;
       counts.set(id, index + 1);
       return [id, [`${scope}I${id}-${index}`, 0]];
@@ -453,11 +458,20 @@ export async function document(
   }
   const register = registerScope("");
 
+  const ac = new AbortController();
+  if (live?.signal) {
+    if (live.signal.aborted) ac.abort();
+    else live.signal.addEventListener("abort", () => ac.abort(), { once: true });
+  }
   const jobs: { owner: number; html: Promise<string> }[] = [];
   const streams = !!live?.stream;
   function deferTo(owner: number) {
     return Object.assign(
-      (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object) => {
+      (
+        load: (signal: AbortSignal) => ComponentChildren | Promise<ComponentChildren>,
+        error: DeferError | undefined,
+        context: object,
+      ) => {
         const id = jobs.length;
         const part = (body: ComponentChildren) =>
           renderVNode(
@@ -468,10 +482,17 @@ export async function document(
             </Islands.Provider>,
             context,
           );
-        const html = (async () => part(await load()))().catch((cause) => {
-          if (!streams) throw cause;
+        const html = (async () => part(await load(ac.signal)))().catch(async (cause) => {
+          if (!streams && error === undefined) throw cause;
           console.error(cause);
-          return part(error);
+          try {
+            const err = cause instanceof Error ? cause : new Error(String(cause));
+            const fallbackNode = typeof error === "function" ? error(err) : (error ?? null);
+            return await part(fallbackNode);
+          } catch (fallbackCause) {
+            console.error(fallbackCause);
+            return "";
+          }
         });
         // The page itself can fail first.
         html.catch(() => {});
@@ -635,28 +656,36 @@ export async function document(
     const end = result.lastIndexOf("</body>");
     return { html: finish(result.slice(0, end)) + deferredTail(entry, xo), parts: parts(result.slice(end)) };
   }
-  async function* parts(end: string) {
-    const waiting = new Map<number, Promise<[number, string]>>();
-    // A nested part can only be placed after the one that contains it.
-    const add = (owner: number) =>
-      jobs.forEach((job, id) => {
-        if (job.owner === owner) waiting.set(id, job.html.then((partHtml) => [id, partHtml]));
-      });
-    add(-1);
-    while (waiting.size) {
-      const [id, partHtml] =
-        waiting.size === 1 ? await waiting.values().next().value! : await Promise.race(waiting.values());
-      waiting.delete(id);
-      if (!partHtml.includes("./")) {
-        yield `<template data-defer="${id}">${partHtml}</template><script>$defer(${id})</script>`;
-      } else {
-        const preloads: string[] = [];
-        const part = await localize(partHtml, preloads);
-        yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+  function parts(end: string) {
+    const aborted = new Promise<null>((resolve) => {
+      if (ac.signal.aborted) resolve(null);
+      else ac.signal.addEventListener("abort", () => resolve(null), { once: true });
+    });
+    async function* gen() {
+      const waiting = new Map<number, Promise<[number, string]>>();
+      // A nested part can only be placed after the one that contains it.
+      const add = (owner: number) =>
+        jobs.forEach((job, id) => {
+          if (job.owner === owner) waiting.set(id, job.html.then((partHtml) => [id, partHtml]));
+        });
+      add(-1);
+      while (waiting.size && !ac.signal.aborted) {
+        const next = await Promise.race([aborted, ...waiting.values()]);
+        if (!next) return;
+        const [id, partHtml] = next;
+        waiting.delete(id);
+        if (!partHtml.includes("./")) {
+          yield `<template data-defer="${id}">${partHtml}</template><script>$defer(${id})</script>`;
+        } else {
+          const preloads: string[] = [];
+          const part = await localize(partHtml, preloads);
+          yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+        }
+        add(id);
       }
-      add(id);
+      if (!ac.signal.aborted) yield end;
     }
-    yield end;
+    return Object.assign(gen(), { cancel: () => ac.abort() });
   }
   const htmlText = finish(result);
   if (live) return { html: htmlText };

@@ -1,7 +1,8 @@
 /** @jsxImportSource preact */
 import { Component, createContext, type ComponentChildren } from "preact";
 
-export type Mode = "load" | "visible" | "idle" | "enhance";
+export type Mode = "load" | "visible" | "idle" | "only" | `media:${string}` | "enhance";
+export type DeferError = ComponentChildren | ((error: Error) => ComponentChildren);
 
 /** @internal Give a separately rendered subtree its own useId prefix without adding DOM nodes. */
 export class IdScope extends Component<{
@@ -16,13 +17,17 @@ export class IdScope extends Component<{
   }
 }
 
+export type IslandRegister = (path: string, mode: Mode, typed?: boolean) => [number, [string, number]];
+
 /** @internal One registry per document, including concurrent server renders. */
-export const Islands = /* @__PURE__ */ createContext<
-  ((path: string, mode: Mode) => [number, [string, number]]) | null
->(null);
+export const Islands = /* @__PURE__ */ createContext<IslandRegister | "nested" | null>(null);
 
 type Start = {
-  (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object): number;
+  (
+    load: (signal: AbortSignal) => ComponentChildren | Promise<ComponentChildren>,
+    error: DeferError | undefined,
+    context: object,
+  ): number;
   streams: boolean;
 };
 

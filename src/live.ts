@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { isValidElement } from "preact";
+import { Fragment, h, isValidElement, type ComponentType } from "preact";
 import {
   document,
   errorPages,
@@ -18,12 +18,13 @@ import {
   type Manifest,
   type StatusResponder,
 } from "./render";
-import { asset, createPrivateHeaderSet, privateMarkdown, privatePage, setHeaders, uncached } from "./delivery";
+import { asset, createPrivateHeaderSet, privateMarkdown, privatePage, setHeaders, uncached, type Parts } from "./delivery";
 import { createAgentDetector, htmlLinkHeader, markdownLinkHeader, toMarkdownPath, wantsMarkdown, type AgentDetector } from "./negotiate";
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
 import type { ResolvedConfig } from "./rules";
 import { tellWorkers } from "./workers";
 import {
+  Defer,
   notFound,
   redirect,
   type Context,
@@ -210,16 +211,35 @@ function pageRoute(
   const ids = new Map<string, number>();
   const dynamic = page.path.includes("[");
   const prepared = prepareLive(site, page, manifest, dev, config);
+  const ErrorComp = page.error;
+  const Loading = page.loading;
+  const toError = (err: unknown) => (err instanceof Error ? err : new Error(String(err)));
+  const errorView = (err: unknown): View => ({ status: 500, body: h(ErrorComp!, { error: toError(err) }) });
 
-  function html(view: View, request: Request, stream = false) {
+  function html(view: View, request: Request, stream = false): { html: string; parts?: Parts; status?: number } | Promise<{ html: string; parts?: Parts; status?: number }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
-    const live: Live = { view, path, keys, ids, dev, stream, prepared };
-    const fast = renderLiveSync(root, site, page, live);
-    if (fast) return fast;
-    return document(root, site, page, manifest, undefined, live).then(({ html, parts }) => ({
-      html: html!,
-      parts,
-    }));
+    const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, prepared };
+    const renderDoc = () =>
+      document(root, site, page, manifest, undefined, live).then(({ html, parts }) => ({
+        html: html!,
+        parts,
+      }));
+    if (!ErrorComp) {
+      const fast = renderLiveSync(root, site, page, live);
+      return fast ?? renderDoc();
+    }
+    const onErr = (err: unknown) => {
+      console.error(err);
+      const fb: Live = { view: errorView(err), path, keys, ids, dev, stream: false, prepared };
+      return document(root, site, page, manifest, undefined, fb).then(({ html }) => ({ html: html!, status: 500 }));
+    };
+    try {
+      const fast = renderLiveSync(root, site, page, live);
+      if (fast) return fast;
+    } catch (err) {
+      return onErr(err);
+    }
+    return renderDoc().catch(onErr);
   }
   function normalize(reply: unknown): Response | View {
     const statusRes = toStatusResponse(reply);
@@ -227,10 +247,43 @@ function pageRoute(
     if (reply instanceof Response || isView(reply)) return reply;
     return { body: reply as View["body"] };
   }
-  function render(request: Request, value: Context): Response | View | Promise<Response | View> {
-    const reply = page.render!(request, value);
-    if (reply && typeof (reply as PromiseLike<unknown>).then === "function")
-      return (reply as Promise<unknown>).then(normalize);
+  function render(request: Request, value: Context, canStream = false): Response | View | Promise<Response | View> {
+    let reply: unknown;
+    if (ErrorComp) {
+      try { reply = page.render!(request, value); }
+      catch (err) { console.error(err); return errorView(err); }
+    } else {
+      reply = page.render!(request, value);
+    }
+    if (reply && typeof (reply as PromiseLike<unknown>).then === "function") {
+      if (Loading && canStream) {
+        const fallback = typeof Loading === "function" ? h(Loading as ComponentType, null) : Loading;
+        return {
+          body: h(Defer, {
+            fallback,
+            error: ErrorComp ? (err: Error) => h(ErrorComp, { error: err }) : undefined,
+            children: async () => {
+              const norm = normalize(await (reply as Promise<unknown>));
+              if (norm instanceof Response) {
+                const loc = norm.headers.get("location");
+                if (loc && norm.status >= 300 && norm.status < 400 && /^(?:\/(?!\/)|https?:\/\/)/i.test(loc)) {
+                  return h(Fragment, null,
+                    h("script", { dangerouslySetInnerHTML: { __html: `location.replace(${JSON.stringify(loc)})` } }),
+                    h("noscript", null, h("meta", { httpEquiv: "refresh", content: `0;url=${loc}` })),
+                  );
+                }
+                return h("div", null, await norm.text());
+              }
+              return norm.body;
+            },
+          }),
+        };
+      }
+      return (reply as Promise<unknown>).then(
+        normalize,
+        ErrorComp ? (err) => { console.error(err); return errorView(err); } : undefined,
+      );
+    }
     return normalize(reply);
   }
   const mdEnabled = site.markdown !== false && page.markdown !== false;
@@ -321,11 +374,11 @@ function pageRoute(
     const usePrebaked = includeLink && !reply.headers && !!prebakedHtml;
     const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink);
     const baked = usePrebaked ? prebakedHtml : undefined;
-    const sendHtml = async (doc: { html: string; parts?: AsyncIterable<string> }) =>
-      out(privatePage(visitor, { html: await stripAi(doc.html), parts: doc.parts }, reply.status, extraHeaders, config.compress, baked));
+    const sendHtml = async (doc: { html: string; parts?: Parts; status?: number }) =>
+      out(privatePage(visitor, { html: await stripAi(doc.html), parts: doc.parts }, doc.status ?? reply.status, extraHeaders, config.compress, baked));
     if ("then" in rendered) return rendered.then(sendHtml);
     if (rendered.html.includes("data-ai-only")) return sendHtml(rendered);
-    return out(privatePage(visitor, rendered, reply.status, extraHeaders, config.compress, baked));
+    return out(privatePage(visitor, rendered, rendered.status ?? reply.status, extraHeaders, config.compress, baked));
   }
   function fresh(
     request: Request,
@@ -333,7 +386,8 @@ function pageRoute(
     flush: boolean,
     visitor = request,
   ): Response | Promise<Response> {
-    const reply = render(request, current.value);
+    const canStream = request.method !== "HEAD" && !page.revalidate && !explicitMdRequests.has(visitor) && !(mdEnabled && wantsMarkdown(visitor, detector));
+    const reply = render(request, current.value, canStream);
     if ("then" in reply) return reply.then((r) => sendReply(r, request, current, flush, visitor));
     return sendReply(reply, request, current, flush, visitor);
   }

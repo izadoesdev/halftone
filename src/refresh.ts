@@ -2,6 +2,7 @@ import { dirname, resolve } from "node:path";
 import type { Bundle } from "./build";
 import { assetPrefix, type Client } from "./render";
 import { hash } from "./cache";
+import { scanNonPunct } from "./jsx-precompile";
 
 // Every edit produces a new bundle. State only survives if all of them share one copy of Preact.
 const baseShared = [
@@ -99,114 +100,27 @@ async function enhanceVersions(
 /** Rewrite a real module-top-level `export default function Name` without matching strings, regexes, comments, or JSX text. */
 function rewriteDefaultFunction(source: string, loader: "tsx" | "jsx") {
   if (!new Bun.Transpiler({ loader }).scan(source).exports.includes("default")) return source;
-  let lineStart = true;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let prevToken = "";
-  const exprDepth: number[] = [];
-  const regexBefore = new Set(["", "(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">", "return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "yield", "await"]);
-  for (let i = 0; i < source.length; i++) {
+  let lineStart = true, brace = 0, paren = 0, prevTok = "";
+  for (let i = 0; i < source.length; ) {
     const ch = source[i];
-    const next = source[i + 1];
-    if (ch === "/" && next === "/") {
-      i = source.indexOf("\n", i + 2);
-      if (i === -1) break;
-      lineStart = true;
+    if (lineStart && brace === 0 && paren === 0 && ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+      const m = /^export default (function ([A-Za-z_$][\w$]*))/.exec(source.slice(i));
+      if (m) return source.slice(0, i) + m[1] + source.slice(i + m[0].length) + `\nexport { ${m[2]} as default };`;
+    }
+    const step = scanNonPunct(source, i, source.length, prevTok);
+    if (step) {
+      const [nextI, nextTok] = step;
+      lineStart = ch === "\n" || ((ch === "/" && source[i + 1] === "*") && source.slice(i, nextI).includes("\n")) || (lineStart && (ch === " " || ch === "\t" || ch === "\r"));
+      i = nextI;
+      prevTok = nextTok;
       continue;
     }
-    if (ch === "/" && next === "*") {
-      const end = source.indexOf("*/", i + 2);
-      if (end === -1) break;
-      if (source.slice(i, end).includes("\n")) lineStart = true;
-      i = end + 1;
-      continue;
-    }
-    if (ch === "/" && regexBefore.has(prevToken)) {
-      lineStart = false;
-      let inClass = false;
-      for (i++; i < source.length; i++) {
-        if (source[i] === "\\") i++;
-        else if (source[i] === "[") inClass = true;
-        else if (source[i] === "]") inClass = false;
-        else if (source[i] === "/" && !inClass) break;
-        else if (source[i] === "\n") break;
-      }
-      prevToken = ")";
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      lineStart = false;
-      for (i++; i < source.length && source[i] !== ch; i++) if (source[i] === "\\") i++;
-      prevToken = ")";
-      continue;
-    }
-    if (ch === "`") {
-      lineStart = false;
-      for (i++; i < source.length; i++) {
-        if (source[i] === "\\") i++;
-        else if (source[i] === "$" && source[i + 1] === "{") {
-          exprDepth.push(0);
-          i++;
-          prevToken = "{";
-          break;
-        } else if (source[i] === "`") {
-          prevToken = ")";
-          break;
-        }
-      }
-      continue;
-    }
-    if (exprDepth.length) {
-      if (ch === "{") exprDepth[exprDepth.length - 1]++;
-      else if (ch === "}") {
-        if (exprDepth[exprDepth.length - 1] === 0) {
-          exprDepth.pop();
-          for (i++; i < source.length; i++) {
-            if (source[i] === "\\") i++;
-            else if (source[i] === "$" && source[i + 1] === "{") {
-              exprDepth.push(0);
-              i++;
-              prevToken = "{";
-              break;
-            } else if (source[i] === "`") {
-              prevToken = ")";
-              break;
-            }
-          }
-          lineStart = false;
-          continue;
-        } else exprDepth[exprDepth.length - 1]--;
-      }
-      lineStart = ch === "\n";
-      if (!/\s/.test(ch)) prevToken = ch;
-      continue;
-    }
-    if (lineStart && braceDepth === 0 && parenDepth === 0) {
-      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") continue;
-      const match = /^export default (function ([A-Za-z_$][\w$]*))/.exec(source.slice(i));
-      if (match) {
-        return (
-          source.slice(0, i) +
-          match[1] +
-          source.slice(i + match[0].length) +
-          `\nexport { ${match[2]} as default };`
-        );
-      }
-    }
-    if (ch === "{") braceDepth++;
-    else if (ch === "}" && braceDepth > 0) braceDepth--;
-    else if (ch === "(") parenDepth++;
-    else if (ch === ")" && parenDepth > 0) parenDepth--;
-    if (/[A-Za-z_$]/.test(ch)) {
-      let end = i + 1;
-      while (end < source.length && /[\w$]/.test(source[end])) end++;
-      prevToken = source.slice(i, end);
-      i = end - 1;
-      lineStart = false;
-      continue;
-    }
-    if (!/\s/.test(ch)) prevToken = ch;
-    lineStart = ch === "\n";
+    if (ch === "{") brace++;
+    else if (ch === "}" && brace > 0) brace--;
+    else if (ch === "(") paren++;
+    else if (ch === ")" && paren > 0) paren--;
+    lineStart = false;
+    prevTok = source[i++];
   }
   return source;
 }
@@ -221,7 +135,7 @@ export async function refreshBundle(
 ): Promise<Bundle> {
   const none: Bundle = { urls: [], files: new Map(), inputs: new Set() };
   const eager = clients.map(({ path, mode }, id) =>
-    mode === "load" || mode === "enhance" ? `import C${id} from ${JSON.stringify(path)};` : "",
+    mode === "load" || mode === "only" || mode === "enhance" ? `import C${id} from ${JSON.stringify(path)};` : "",
   );
   const versionsPlaceholder = "__BLOODJET_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
   const list = clients.map(({ path, mode }, id) => {

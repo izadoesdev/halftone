@@ -82,7 +82,7 @@ function unacceptable() {
   return new Response(null, { status: 406, headers: { Vary: "Accept-Encoding" } });
 }
 
-type Parts = AsyncIterable<string>;
+export type Parts = AsyncIterable<string> & { cancel?: () => void };
 
 type SyncGzip = ReturnType<typeof createGzip> & {
   _handle?: {
@@ -119,25 +119,41 @@ function releaseGzip(g: SyncGzip, ok: boolean) {
   else g.close();
 }
 
-function directStream(pull: (controller: ReadableStreamDirectController) => Promise<void>) {
-  return new ReadableStream({ type: "direct", pull } as unknown as UnderlyingSource);
+function directStream(
+  pull: (controller: ReadableStreamDirectController) => Promise<void>,
+  cancel: () => void,
+) {
+  return new ReadableStream({ type: "direct", pull, cancel } as unknown as UnderlyingSource);
 }
 
 /** Send each part as soon as it exists. Uses Bun direct streams + pooled synchronous Z_SYNC_FLUSH. */
-function stream(html: string, parts: Parts, gzip: boolean) {
+function stream(html: string, parts: Parts, gzip: boolean, signal?: AbortSignal) {
+  let cancelled = false;
+  const onCancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    parts.cancel?.();
+  };
+  if (signal) {
+    if (signal.aborted) onCancel();
+    else signal.addEventListener("abort", onCancel, { once: true });
+  }
   if (!gzip) {
     return directStream(async (controller) => {
+      if (cancelled) return;
       controller.write(html);
       await controller.flush();
       for await (const part of parts) {
+        if (cancelled) return;
         if (!part) continue;
         controller.write(part);
         await controller.flush();
       }
-      controller.close();
-    });
+      if (!cancelled) controller.close();
+    }, onCancel);
   }
   return directStream(async (controller) => {
+    if (cancelled) return;
     const g = acquireGzip();
     const handle = g._handle!;
     const state = g._writeState!;
@@ -163,17 +179,19 @@ function stream(html: string, parts: Parts, gzip: boolean) {
       writeChunk(Buffer.from(html), constants.Z_SYNC_FLUSH);
       await controller.flush();
       for await (const part of parts) {
+        if (cancelled) return;
         if (!part) continue;
         writeChunk(Buffer.from(part), constants.Z_SYNC_FLUSH);
         await controller.flush();
       }
+      if (cancelled) return;
       writeChunk(emptyBuf, constants.Z_FINISH);
       ok = true;
       controller.close();
     } finally {
       releaseGzip(g, ok);
     }
-  });
+  }, onCancel);
 }
 
 const privatePlainBase = {
@@ -235,7 +253,7 @@ export function privatePage(
   prebaked?: PrivateHeaderSet,
 ) {
   if (!compress) {
-    const body = parts ? stream(html, parts, false) : html;
+    const body = parts ? stream(html, parts, false, req.signal) : html;
     const headers = prebaked ? (parts ? prebaked.noCompressStream : prebaked.noCompress) : (parts ? privateNoCompressStreamHeaders : privateNoCompressHeaders);
     const response = new Response(body as BodyInit, { status, headers });
     if (extra) setHeaders(response.headers, extra);
@@ -251,7 +269,7 @@ export function privatePage(
       : "identity";
   if (!format) return unacceptable();
   const gzip = format === "gzip";
-  const body = parts ? stream(html, parts, gzip) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
+  const body = parts ? stream(html, parts, gzip, req.signal) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
   const headers = prebaked
     ? (parts ? (gzip ? prebaked.gzipStream : prebaked.plainStream) : (gzip ? prebaked.gzip : prebaked.plain))
     : (parts ? (gzip ? privateGzipStreamHeaders : privatePlainStreamHeaders) : (gzip ? privateGzipHeaders : privatePlainHeaders));

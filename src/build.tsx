@@ -5,6 +5,7 @@ import { hash } from "./cache";
 import { createImageCache, media } from "./images";
 import type { Page } from "./index";
 import { toMarkdownPath } from "./negotiate";
+import { clientPropsDecoder } from "./props";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import {
   assetPrefix,
@@ -33,32 +34,55 @@ const SCOPE_CLASS = "class $s extends Component{render(){return(this.__m??=[this
 function bootstrap(entry: string, clients: Client[], live = false) {
   const modules: Record<string, string> = {};
   const hasLoad = clients.some((c) => c.mode === "load");
-  let imports = hasLoad ? PREACT_IMPORTS : "";
-  let js = hasLoad ? SCOPE_CLASS : "";
+  const hasOnly = clients.some((c) => c.mode === "only");
+  const eagerDecode = clients.some((c) => c.typed);
+  const lazyDecode = live && !eagerDecode;
+  const fns = [...(hasLoad ? ["hydrate"] : []), ...(hasOnly ? ["render"] : [])];
+  let imports = fns.length
+    ? `import { Component, ${fns.join(", ")} } from "preact";import { jsx } from "preact/jsx-runtime";`
+    : "";
+  let decodeDecl = "";
+  if (eagerDecode) {
+    decodeDecl = clientPropsDecoder;
+  } else if (lazyDecode) {
+    const decFile = `${entry}.props.js`;
+    modules[decFile] = `${clientPropsDecoder}export default $d;`;
+    decodeDecl = `const $d=s=>s.includes('"$t"')?import(${JSON.stringify(decFile)}).then(m=>m.default(s)):JSON.parse(s);`;
+  }
+  const preamble =
+    (fns.length ? SCOPE_CLASS : "") +
+    decodeDecl +
+    (lazyDecode
+      ? "const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{const p=$d(e.dataset.props);p&&p.then?p.then(v=>{try{f(e,v)}catch(x){console.error(x)}},console.error):f(e,p)}catch(x){console.error(x)}};"
+      : `const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{f(e,${eagerDecode ? "$d" : "JSON.parse"}(e.dataset.props))}catch(x){console.error(x)}};`);
+  let body = "";
   for (const [id, { path, mode }] of clients.entries()) {
     const spec = JSON.stringify(path);
     const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${id}"]')`;
-    const props = "JSON.parse(el.dataset.props)";
-    if (mode === "enhance" || mode === "load") {
+    if (mode === "enhance" || mode === "load" || mode === "only") {
       imports += `import C${id} from ${spec};`;
       const mount =
         mode === "enhance"
-          ? `C${id}(el, ${props})`
-          : `hydrate(jsx($s, { p: el.dataset.scope, c: jsx(C${id}, ${props}) }), el)`;
-      js += `for(const el of ${elements}) ${mount};`;
+          ? `C${id}(e,p)`
+          : mode === "only"
+            ? `(e.textContent="",render(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e))`
+            : `hydrate(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e)`;
+      body += `for(const el of ${elements})$r(el,(e,p)=>${mount});`;
       continue;
     }
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] =
-      `${PREACT_IMPORTS}import C from ${spec};${SCOPE_CLASS}export default el=>hydrate(jsx($s,{p:el.dataset.scope,c:jsx(C,${props})}),el);`;
-    js += `{const mount=async el=>(await import(${JSON.stringify(lazy)})).default(el);const all=()=>${elements}.forEach(mount);`;
-    js +=
-      mode === "idle"
-        ? 'if("requestIdleCallback" in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}'
-        : `if("IntersectionObserver" in window){const io=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){io.unobserve(e.target);mount(e.target);}},{rootMargin:"200px"});${elements}.forEach(el=>io.observe(el));}else all();}`;
+    modules[lazy] = `${PREACT_IMPORTS}import C from ${spec};${SCOPE_CLASS}export default (el,p)=>hydrate(jsx($s,{p:el.dataset.scope,c:jsx(C,p)}),el);`;
+    body += `{const els=[...${elements}];if(els.length){const mount=el=>$r(el,async(e,p)=>{try{(await import(${JSON.stringify(lazy)})).default(e,p)}catch(x){console.error(x)}});const all=()=>els.forEach(mount);`;
+    if (mode === "idle") {
+      body += 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}}';
+    } else if (mode.startsWith("media:")) {
+      body += `const mq=matchMedia(${JSON.stringify(mode.slice(6))});if(mq.matches)all();else{const on=e=>{if(e.matches){mq.removeEventListener("change",on);all()}};mq.addEventListener("change",on);}}}`;
+    } else {
+      body += 'if("IntersectionObserver"in window){const io=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){io.unobserve(e.target);mount(e.target)}},{rootMargin:"200px"});els.forEach(el=>io.observe(el))}else all();}}';
+    }
   }
   // A streamed part calls $mount once its islands are in the document.
-  modules[entry] = imports + (live ? `(globalThis.$mount = root => {${js}})(document);` : js);
+  modules[entry] = imports + preamble + (live ? `(globalThis.$mount=root=>{${body}})(document);` : body);
   return modules;
 }
 

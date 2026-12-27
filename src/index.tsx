@@ -1,12 +1,13 @@
 /** @jsxImportSource preact */
 import {
-  isValidElement,
+  Component,
   type ComponentChildren,
   type ComponentType,
   type JSX,
 } from "preact";
 import { useContext } from "preact/hooks";
-import { Deferred, IdScope, Islands, type Mode } from "./internal";
+import { Deferred, IdScope, Islands, type DeferError, type Mode } from "./internal";
+import { encodeProps } from "./props";
 import type {
   HeaderRule,
   RedirectRule,
@@ -92,6 +93,10 @@ export interface Page {
   action?(request: Request, context: Context): unknown;
   /** Share one rendered page between visitors and refresh it in the background after this many seconds. */
   revalidate?: number;
+  /** Fallback shown while an async render() streams on live GET requests. */
+  loading?: ComponentChildren | ComponentType;
+  /** Route error boundary rendered when render() or SSR throws. */
+  error?: ComponentType<{ error: Error }>;
   /** Hand-written Markdown twin string/function, or `false` to opt out. */
   markdown?: false | string | ((ctx: { path: string; html: string; params: Record<string, string> }) => string | Promise<string>);
   /** Per-page llms.txt options, or `false` to exclude from llms.txt & llms-full.txt. */
@@ -201,26 +206,53 @@ export function ImagePreload({
   );
 }
 
-type Hydration = "load" | "visible" | "idle";
+/** Catch render errors in a subtree on both server and client. */
+export class ErrorBoundary extends Component<
+  {
+    fallback: ComponentChildren | ((error: Error, reset: () => void) => ComponentChildren);
+    onError?: (error: Error) => void;
+    children: ComponentChildren;
+  },
+  { error: Error | null }
+> {
+  override state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: unknown) {
+    return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+  override componentDidCatch(error: unknown) {
+    this.props.onError?.(error instanceof Error ? error : new Error(String(error)));
+  }
+  render() {
+    const { error } = this.state;
+    if (!error) return this.props.children;
+    const { fallback } = this.props;
+    return typeof fallback === "function"
+      ? fallback(error, () => this.setState({ error: null }))
+      : fallback;
+  }
+}
+
+export type Hydration = "load" | "visible" | "idle" | "only" | `media:${string}`;
 
 /**
  * Send the rest of a live page right away and this part when it is ready.
- * Static and shared pages wait for it instead. The error replaces the fallback if a streamed part fails.
+ * Static and shared pages wait for it instead. The error replaces the fallback if a part fails.
  */
 export function Defer(
   {
     children,
     fallback = null,
-    error = null,
+    error,
   }: {
-    children: () => ComponentChildren | Promise<ComponentChildren>;
+    children: (signal: AbortSignal) => ComponentChildren | Promise<ComponentChildren>;
     fallback?: ComponentChildren;
-    error?: ComponentChildren;
+    error?: DeferError;
   },
   context: object = {},
 ) {
   const start = useContext(Deferred);
-  if (!start || !useContext(Islands)) throw new Error("Use Defer inside a page and outside islands");
+  const islands = useContext(Islands);
+  if (!start || !islands || islands === "nested") throw new Error("Use Defer inside a page and outside islands");
   return (
     <div data-defer={start(children, error, context)} style="display:contents">
       {start.streams ? fallback : null}
@@ -232,31 +264,21 @@ function interactive<P extends object>(
   Component: ComponentType<P>,
   path: string,
   mode: Mode,
+  fallback?: ComponentChildren,
 ): ComponentType<P> {
   return function Island(props: P) {
     const register = useContext(Islands);
-    if (!register) throw new Error("An island must be rendered inside a page, outside other islands");
-    const [id, mask] = register(path, mode);
-    const data = JSON.stringify(props, (key, value) => {
-      if (
-        value === null ||
-        typeof value === "string" ||
-        typeof value === "boolean" ||
-        Number.isFinite(value) ||
-        Array.isArray(value) ||
-        (typeof value === "object" &&
-          !isValidElement(value) &&
-          Object.getPrototypeOf(value) === Object.prototype)
-      ) {
-        return value;
-      }
-      throw new TypeError(`${path}: island prop "${key}" must be JSON data`);
-    });
-    const rendered = <Component {...JSON.parse(data)} />;
+    if (register === "nested" && mode !== "enhance") return <Component {...props} />;
+    if (!register || register === "nested") throw new Error("An island must be rendered inside a page");
+    const { data, typed, value } = encodeProps(props, path);
+    const [id, mask] = register(path, mode, typed);
+    const isEnhance = mode === "enhance";
+    const isOnly = mode === "only";
+    const inner = isOnly ? (fallback ?? null) : <Component {...(value as P)} />;
     return (
-      <div data-island={id} data-scope={mode === "enhance" ? undefined : mask[0]} data-props={data}>
-        <Islands.Provider value={null}>
-          {mode === "enhance" ? rendered : <IdScope mask={mask}>{rendered}</IdScope>}
+      <div data-island={id} data-scope={isEnhance ? undefined : mask[0]} data-props={data}>
+        <Islands.Provider value={isEnhance || isOnly ? null : "nested"}>
+          {isEnhance || isOnly ? inner : <IdScope mask={mask}>{inner}</IdScope>}
         </Islands.Provider>
       </div>
     );
@@ -268,8 +290,9 @@ export function island<P extends object>(
   meta: ImportMeta,
   Component: ComponentType<P>,
   when: Hydration = "load",
+  fallback?: ComponentChildren,
 ) {
-  return process.browser ? Component : interactive(Component, meta.path, when);
+  return process.browser ? Component : interactive(Component, meta.path, when, fallback);
 }
 
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */

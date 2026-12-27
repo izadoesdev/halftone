@@ -1,11 +1,13 @@
 import "@prefresh/core";
-import { Component, h, hydrate, type ComponentChildren, type ComponentType } from "preact";
+import { Component, h, hydrate, render, type ComponentChildren, type ComponentType } from "preact";
+import type { Mode } from "./internal";
+import { decodeProps } from "./props";
 
 type Cleanup = (() => void) | void;
 type Enhance = (el: HTMLElement, props: unknown) => Cleanup;
 type Mount = Enhance | ComponentType<object>;
 type Client = {
-  mode: "load" | "visible" | "idle" | "enhance";
+  mode: Mode;
   version?: string;
   load: () => Promise<Mount>;
 };
@@ -32,6 +34,7 @@ class IdScope extends Component<{ p: string; c: ComponentChildren }> {
 export default function start(modules: Record<string, unknown>) {
   const { __PREFRESH__: refresh } = globalThis as unknown as { __PREFRESH__: Refresh };
   const mounted = new Set<number>();
+  const mountedEls = new WeakSet<HTMLElement>();
   const enhanced = new Map<number, Map<HTMLElement, (() => void) | null>>();
   let clients: Client[] = [];
   let updating = false;
@@ -39,28 +42,41 @@ export default function start(modules: Record<string, unknown>) {
   let queue: Promise<boolean> = Promise.resolve(true);
 
   async function mount(id: number, el: HTMLElement) {
-    // Re-check after awaiting in case an edit replaced the loader while it was in flight.
-    let current = clients[id];
-    const props = JSON.parse(el.dataset.props!);
-    mounted.add(id);
-    let Loaded = await current.load();
-    while (clients[id] !== current) {
-      current = clients[id];
-      Loaded = await current.load();
-    }
-    if (current.mode === "enhance") {
-      const cleanup = (Loaded as Enhance)(el, props);
-      let instances = enhanced.get(id);
-      if (!instances) enhanced.set(id, (instances = new Map()));
-      instances.set(el, typeof cleanup === "function" ? cleanup : null);
-    } else {
-      hydrate(h(IdScope, { p: el.dataset.scope ?? `I${id}`, c: h(Loaded as ComponentType<object>, props) }), el);
+    if (mountedEls.has(el)) return;
+    mountedEls.add(el);
+    try {
+      // Re-check after awaiting in case an edit replaced the loader while it was in flight.
+      let current = clients[id];
+      const props = decodeProps(el.dataset.props!);
+      mounted.add(id);
+      let Loaded = await current.load();
+      while (clients[id] !== current) {
+        current = clients[id];
+        Loaded = await current.load();
+      }
+      if (current.mode === "enhance") {
+        const cleanup = (Loaded as Enhance)(el, props);
+        let instances = enhanced.get(id);
+        if (!instances) enhanced.set(id, (instances = new Map()));
+        instances.set(el, typeof cleanup === "function" ? cleanup : null);
+      } else {
+        const vnode = h(IdScope, { p: el.dataset.scope ?? `I${id}`, c: h(Loaded as ComponentType<object>, props) });
+        if (current.mode === "only") {
+          el.textContent = "";
+          render(vnode, el);
+        } else {
+          hydrate(vnode, el);
+        }
+      }
+    } catch (error) {
+      console.error(error);
     }
   }
 
   function mountAll(root: ParentNode) {
     for (const [id, { mode }] of clients.entries()) {
-      const elements = root.querySelectorAll<HTMLElement>(`[data-island="${id}"]`);
+      const elements = [...root.querySelectorAll<HTMLElement>(`[data-island="${id}"]`)];
+      if (!elements.length) continue;
       const all = () => elements.forEach((el) => void mount(id, el));
       if (mode === "visible" && "IntersectionObserver" in window) {
         const observer = new IntersectionObserver(
@@ -74,9 +90,22 @@ export default function start(modules: Record<string, unknown>) {
           { rootMargin: "200px" },
         );
         elements.forEach((el) => observer.observe(el));
-      } else if (mode === "idle" && "requestIdleCallback" in window)
+      } else if (mode === "idle" && "requestIdleCallback" in window) {
         requestIdleCallback(all, { timeout: 1500 });
-      else all();
+      } else if (mode.startsWith("media:")) {
+        const mq = matchMedia(mode.slice(6));
+        if (mq.matches) all();
+        else {
+          const on = (e: MediaQueryListEvent) => {
+            if (!e.matches) return;
+            mq.removeEventListener("change", on);
+            all();
+          };
+          mq.addEventListener("change", on);
+        }
+      } else {
+        all();
+      }
     }
   }
 
@@ -97,7 +126,7 @@ export default function start(modules: Record<string, unknown>) {
         const attach = (await load()) as Enhance;
         for (const [el, cleanup] of instances) {
           cleanup!();
-          const nextCleanup = attach(el, JSON.parse(el.dataset.props!));
+          const nextCleanup = attach(el, decodeProps(el.dataset.props!));
           instances.set(el, typeof nextCleanup === "function" ? nextCleanup : null);
         }
         continue;
