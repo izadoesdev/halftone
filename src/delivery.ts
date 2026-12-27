@@ -198,16 +198,45 @@ const privateGzipStreamHeaders = new Headers({
 const privateNoCompressHeaders = new Headers(privateNoCompressBase);
 const privateNoCompressStreamHeaders = new Headers({ ...privateNoCompressBase, "X-Accel-Buffering": "no" });
 
+export type PrivateHeaderSet = {
+  plain: Headers; gzip: Headers; plainStream: Headers; gzipStream: Headers; noCompress: Headers; noCompressStream: Headers;
+};
+export function createPrivateHeaderSet(extra: HeadersInit): PrivateHeaderSet {
+  const bake = (base: Headers) => { const h = new Headers(base); setHeaders(h, extra); return h; };
+  return {
+    plain: bake(privatePlainHeaders), gzip: bake(privateGzipHeaders),
+    plainStream: bake(privatePlainStreamHeaders), gzipStream: bake(privateGzipStreamHeaders),
+    noCompress: bake(privateNoCompressHeaders), noCompressStream: bake(privateNoCompressStreamHeaders),
+  };
+}
+export function privateMarkdown(req: Request, markdown: string, status = 200, extra?: HeadersInit, compress = true) {
+  const headers = new Headers({
+    "Content-Type": "text/markdown; charset=utf-8",
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  let body: BodyInit | null = markdown;
+  if (compress) {
+    headers.set("Vary", "Accept-Encoding");
+    const ae = req.headers.get("accept-encoding");
+    const format = markdown.length >= 512 ? choose(ae, "identity", undefined, "gzip") : ae?.includes(";") ? choose(ae, "identity") : "identity";
+    if (!format) return unacceptable();
+    if (format === "gzip") { body = Bun.gzipSync(markdown, { level: 1 }); headers.set("Content-Encoding", "gzip"); }
+  }
+  if (extra) setHeaders(headers, extra);
+  return new Response(req.method === "HEAD" ? null : body, { status, headers });
+}
 export function privatePage(
   req: Request,
   { html, parts }: { html: string; parts?: Parts },
   status = 200,
   extra?: HeadersInit,
   compress = true,
+  prebaked?: PrivateHeaderSet,
 ) {
   if (!compress) {
     const body = parts ? stream(html, parts, false) : html;
-    const headers = parts ? privateNoCompressStreamHeaders : privateNoCompressHeaders;
+    const headers = prebaked ? (parts ? prebaked.noCompressStream : prebaked.noCompress) : (parts ? privateNoCompressStreamHeaders : privateNoCompressHeaders);
     const response = new Response(body as BodyInit, { status, headers });
     if (extra) setHeaders(response.headers, extra);
     return response;
@@ -223,19 +252,16 @@ export function privatePage(
   if (!format) return unacceptable();
   const gzip = format === "gzip";
   const body = parts ? stream(html, parts, gzip) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
-  const headers = parts
-    ? gzip
-      ? privateGzipStreamHeaders
-      : privatePlainStreamHeaders
-    : gzip
-      ? privateGzipHeaders
-      : privatePlainHeaders;
+  const headers = prebaked
+    ? (parts ? (gzip ? prebaked.gzipStream : prebaked.plainStream) : (gzip ? prebaked.gzip : prebaked.plain))
+    : (parts ? (gzip ? privateGzipStreamHeaders : privatePlainStreamHeaders) : (gzip ? privateGzipHeaders : privatePlainHeaders));
   const response = new Response(body as BodyInit, { status, headers });
   if (extra) setHeaders(response.headers, extra);
   return response;
 }
 
 export function mergeVary(existing: string | null, added: string | null): string | null {
+  if (existing?.trim() === "*") return "*";
   if (!added) return existing;
   if (!existing) return added;
   const seen = new Set(existing.split(",").map((v) => v.trim().toLowerCase()));
@@ -261,7 +287,11 @@ export function fileHeaders(key: string, localAssetPrefix = "/_bloodjet/", reval
           ? "application/atom+xml;charset=utf-8"
           : key.endsWith(".xml")
             ? "application/xml;charset=utf-8"
-            : Bun.file(key).type,
+            : key.endsWith(".md")
+              ? "text/markdown; charset=utf-8"
+              : key === "/llms.txt" || key === "/llms-full.txt"
+                ? "text/plain; charset=utf-8"
+                : Bun.file(key).type,
     "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
     "X-Content-Type-Options": "nosniff",
     ...(preview && key.endsWith(".html") ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
@@ -353,10 +383,13 @@ async function snapshot(
     else metadata[name] = value;
   }
   const canCompress = allowCompress && !!cache && compressible(bytes.length, type);
+  const existingVary = metadata.Vary ?? metadata.vary ?? null;
+  if ("vary" in metadata) delete metadata.vary;
+  const varyVal = canCompress ? mergeVary(existingVary, "Accept-Encoding") : existingVary;
   const common = {
     ...metadata,
     ...(Number.isFinite(modified) && { "Last-Modified": new Date(modified).toUTCString() }),
-    ...(canCompress && { Vary: "Accept-Encoding" }),
+    ...(varyVal && { Vary: varyVal }),
   };
   function representation(payload: BodyInit, digest: string, encoding?: string) {
     const tag = `"${digest}"`;

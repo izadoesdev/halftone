@@ -6,7 +6,8 @@ import { asset, fileHeaders, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { match, serverRoutes, type Route } from "./live";
 import { waterfall } from "./report";
-import { isPreviewDeployment } from "./seo";
+import { canonicalMarkdownRedirect, createAgentDetector, htmlLinkHeader, markdownLinkHeader, toMarkdownPath, wantsMarkdown, type AgentDetector } from "./negotiate";
+import { buildCanonicalUrl, isPreviewDeployment } from "./seo";
 import {
   applyHeaders,
   compileRules,
@@ -178,16 +179,13 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     console.log(`  rebuilt in ${ms} ms  (${label})`);
   } : undefined);
   const responses = new WeakMap<Blob, Map<string, ReturnType<typeof asset>>>();
-  async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig, isPreview = false) {
+  async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig, isPreview = false, extra?: Record<string, string>) {
     const prefix = cfg?.localAssetPrefix ?? assetPrefix;
-    const cacheKey = `${prefix}:${isPreview}:${key}`;
+    const cacheKey = `${prefix}:${isPreview}:${key}:${extra ? JSON.stringify(extra) : ""}`;
     let byKey = responses.get(file);
-    if (!byKey) {
-      byKey = new Map();
-      responses.set(file, byKey);
-    }
+    if (!byKey) { byKey = new Map(); responses.set(file, byKey); }
     const respond = await byKey.getOrInsertComputed(cacheKey, () =>
-      asset(undefined, file, fileHeaders(key, prefix, "no-cache", isPreview), 200, { compress: false }),
+      asset(undefined, file, { ...fileHeaders(key, prefix, "no-cache", isPreview), ...extra }, 200, { compress: false }),
     );
     return respond(req);
   }
@@ -405,8 +403,43 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       }
     }
 
+    const canonMd = canonicalMarkdownRedirect(effectivePath);
+    if (canonMd && (snapshot.files.has(canonMd) || match(snapshot.routes, canonMd))) {
+      return finish(redirectTo(config.basePath + canonMd + effectiveUrl.search));
+    }
     const file = staticKey && !errorOutputs.has(staticKey) ? snapshot.files.get(staticKey) : undefined;
-    if (file) return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview));
+    if (file) {
+      const vary = snapshot.detector ? "Accept, User-Agent" : "Accept";
+      const llmsPath = snapshot.files.has("/llms.txt") ? "/llms.txt" : undefined;
+      if (staticKey!.endsWith(".html")) {
+        const twinPath = toMarkdownPath(effectivePath);
+        const twinFile = snapshot.files.get(twinPath);
+        if (twinFile) {
+          if (wantsMarkdown(effectiveReq, snapshot.detector)) {
+            const { estimateTokens } = await import("./markdown");
+            const canonical = snapshot.origin ? buildCanonicalUrl(effectivePath, snapshot.origin, config) : config.basePath + effectivePath;
+            return finish(await serve(effectiveReq, twinPath, twinFile, config, snapshot.preview, {
+              Vary: vary, Link: markdownLinkHeader(canonical, config.basePath, llmsPath),
+              "X-Markdown-Tokens": String(estimateTokens(await twinFile.text())),
+              ...(snapshot.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
+            }));
+          }
+          return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview, {
+            Vary: vary, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath),
+          }));
+        }
+      } else if (staticKey!.endsWith(".md")) {
+        const { estimateTokens } = await import("./markdown");
+        const pagePath = staticKey === "/index.md" ? "/" : config.trailingSlash ? staticKey!.slice(0, -3) + "/" : staticKey!.slice(0, -3);
+        const canonical = snapshot.origin ? buildCanonicalUrl(pagePath, snapshot.origin, config) : config.basePath + pagePath;
+        return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview, {
+          Vary: vary, Link: markdownLinkHeader(canonical, config.basePath, llmsPath),
+          "X-Markdown-Tokens": String(estimateTokens(await file.text())),
+          "X-Robots-Tag": snapshot.preview ? "noindex, nofollow" : "noindex",
+        }));
+      }
+      return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview));
+    }
     const fallback = snapshot.files.get("/404.html");
     return finish(
       fallback
@@ -441,6 +474,8 @@ export async function loadStartConfig(root: string): Promise<{
   rules: CompiledRules;
   hasSiteEntry: boolean;
   preview: boolean;
+  origin?: string;
+  detector: AgentDetector | null;
 }> {
   let entry: string;
   try {
@@ -452,6 +487,7 @@ export async function loadStartConfig(root: string): Promise<{
         rules: compileRules({}),
         hasSiteEntry: false,
         preview: isPreviewDeployment({}),
+        detector: null,
       };
     }
     throw error;
@@ -464,11 +500,13 @@ export async function loadStartConfig(root: string): Promise<{
     rules: compileRules(site),
     hasSiteEntry: true,
     preview: isPreviewDeployment(site),
+    origin: site.origin,
+    detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
   };
 }
 
 export async function start(root: string, port: number, reusePort = false) {
-  const { config, rules, hasSiteEntry, preview } = await loadStartConfig(root);
+  const { config, rules, hasSiteEntry, preview, origin, detector } = await loadStartConfig(root);
   const dir = resolve(root, config.distDir);
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
 
@@ -487,7 +525,7 @@ export async function start(root: string, port: number, reusePort = false) {
   for (const route of allRoutes) {
     const { path, methods, allow } = route;
     // When catch-alls exist or when running the unified dispatcher, route dynamic patterns through match().
-    if (path.includes("*") || ((hasCatchAll || !useNativeRoutes) && path.includes(":"))) {
+    if (path.includes("*") || (path.includes(":") && (hasCatchAll || !useNativeRoutes || path.endsWith(".md")))) {
       dynamic.push(route);
       continue;
     }
@@ -500,7 +538,19 @@ export async function start(root: string, port: number, reusePort = false) {
           const found = match([route], new URL(req.url).pathname);
           return found ? handle(req, found.params) : fallback(req);
         };
-      if (path !== "/" && path.endsWith("/")) routes[path.slice(0, -1)] = { GET: redirect, POST: redirect };
+      if (path !== "/" && path.endsWith("/")) {
+        const noSlash = path.slice(0, -1);
+        routes[noSlash] = path.includes(":")
+          ? {
+              GET: (req) => {
+                const found = dynamic.length ? match(dynamic, new URL(req.url).pathname) : undefined;
+                const handle = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
+                return handle ? handle(req, found!.params) : redirect(req);
+              },
+              POST: redirect,
+            }
+          : { GET: redirect, POST: redirect };
+      }
     } else {
       const wrapped: Record<string, (req: Request) => Response | Promise<Response>> = {};
       for (const [method, handle] of Object.entries(methods)) {
@@ -512,43 +562,60 @@ export async function start(root: string, port: number, reusePort = false) {
 
   const cache = config.compress ? httpCache(root) : undefined;
   const assetOptions = { compress: config.compress };
+  const allDisk = new Set<string>();
   const pending: { name: string; path: string; page: boolean }[] = [];
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
+    allDisk.add("/" + name);
     if (errorOutputs.has("/" + name)) continue;
     const page = name === "index.html" || name.endsWith("/index.html");
-    let path: string;
-    if (page) {
-      if (name === "index.html") path = "/";
-      else if (config.trailingSlash) path = "/" + name.slice(0, -"index.html".length);
-      else path = "/" + name.slice(0, -"/index.html".length);
-    } else {
-      path = "/" + name;
-    }
+    const path = page
+      ? name === "index.html" ? "/" : config.trailingSlash ? "/" + name.slice(0, -"index.html".length) : "/" + name.slice(0, -"/index.html".length)
+      : "/" + name;
     if (useNativeRoutes ? routes[path] : fixedMap.has(path)) continue;
     pending.push({ name, path, page });
   }
-  let nextIdx = 0;
-  const loadConcurrency = Math.min(32, Math.max(1, pending.length));
-  await Promise.all(
-    Array.from({ length: loadConcurrency }, async () => {
-      while (nextIdx < pending.length) {
-        const { name, path, page } = pending[nextIdx++];
-        const handler = await asset(
-          cache,
-          Bun.file(dir + "/" + name),
-          fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
-          200,
-          assetOptions,
-        );
-        if (useNativeRoutes) {
-          routes[path] = { GET: handler };
-          if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
-        } else {
-          fixedMap.set(path, { methods: { GET: handler } });
-        }
-      }
-    }),
-  );
+  const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
+  const varyToken = detector ? "Accept, User-Agent" : "Accept";
+  const negMd = new Map<string, (req: Request) => Response>();
+  const runPar = async <T,>(items: T[], fn: (it: T) => Promise<void>) => {
+    let idx = 0;
+    await Promise.all(Array.from({ length: Math.min(32, Math.max(1, items.length)) }, async () => { while (idx < items.length) await fn(items[idx++]); }));
+  };
+  const mdItems = pending.filter((p) => p.name.endsWith(".md"));
+  if (mdItems.length) {
+    const { estimateTokens } = await import("./markdown");
+    await runPar(mdItems, async ({ name, path }) => {
+      const file = Bun.file(dir + "/" + name);
+      const pagePath = path === "/index.md" ? "/" : config.trailingSlash ? path.slice(0, -3) + "/" : path.slice(0, -3);
+      const canonical = origin ? buildCanonicalUrl(pagePath, origin, config) : config.basePath + pagePath;
+      const baseMd = {
+        ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
+        Vary: varyToken, Link: markdownLinkHeader(canonical, config.basePath, llmsPath),
+        "X-Markdown-Tokens": String(estimateTokens(await file.text())),
+      };
+      const [expH, negH] = await Promise.all([
+        asset(cache, file, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }, 200, assetOptions),
+        asset(cache, file, { ...baseMd, ...(preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}) }, 200, assetOptions),
+      ]);
+      negMd.set(path, negH);
+      if (useNativeRoutes) routes[path] = { GET: expH };
+      else fixedMap.set(path, { methods: { GET: expH } });
+    });
+  }
+  await runPar(pending.filter((p) => !p.name.endsWith(".md")), async ({ name, path, page }) => {
+    const twinPath = page ? toMarkdownPath(path) : undefined;
+    const pairedMd = twinPath ? negMd.get(twinPath) : undefined;
+    const hdrs = {
+      ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
+      ...(pairedMd && twinPath ? { Vary: varyToken, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) } : {}),
+    };
+    const htmlH = await asset(cache, Bun.file(dir + "/" + name), hdrs, 200, assetOptions);
+    const handler = pairedMd ? (req: Request) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH;
+    if (useNativeRoutes) {
+      routes[path] = { GET: handler };
+      if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
+    } else fixedMap.set(path, { methods: { GET: handler } });
+  });
 
   const page404 = Bun.file(dir + "/404.html");
   const fallback = (await page404.exists())
@@ -594,6 +661,11 @@ export async function start(root: string, port: number, reusePort = false) {
         if (found.route.methods.GET) allowed.push("HEAD");
         return finish(new Response(null, { status: 405, headers: { Allow: allowed.join(", ") } }));
       }
+    }
+
+    const canonMd = canonicalMarkdownRedirect(effectivePath);
+    if (canonMd && (fixedMap.has(canonMd) || match(dynamic, canonMd))) {
+      return finish(redirectTo(config.basePath + canonMd + effectiveUrl.search));
     }
 
     {
@@ -658,7 +730,13 @@ export async function start(root: string, port: number, reusePort = false) {
         )
           return redirect(req);
       }
-      return req.method === "GET" || req.method === "HEAD" ? fallback(req) : methodError.clone();
+      if (req.method === "GET" || req.method === "HEAD") {
+        const u = new URL(req.url);
+        const canonMd = canonicalMarkdownRedirect(u.pathname);
+        if (canonMd && (Object.hasOwn(routes, canonMd) || match(dynamic, canonMd))) return redirectTo(canonMd + u.search);
+        return fallback(req);
+      }
+      return methodError.clone();
     },
   });
 }

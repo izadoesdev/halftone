@@ -7,7 +7,8 @@ import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
-import { isNoindex, isPreviewDeployment, renderSeoHead, resolveMetadata, serializeManifest, type Metadata } from "./seo";
+import { toMarkdownPath } from "./negotiate";
+import { buildCanonicalUrl, isNoindex, isPreviewDeployment, renderSeoHead, resolveMetadata, serializeManifest, type Metadata } from "./seo";
 import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "./sitemaps";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import { assetPrefix, compileRules, resolveConfig, type ResolvedConfig } from "./rules";
@@ -233,6 +234,10 @@ function prefetchLinks(basePath: string) {
 
 const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
 
+function mdAlternateHref(site: Site, page: Page, pagePath: string, config: ResolvedConfig): string | undefined {
+  if (site.markdown === false || page.markdown === false) return undefined;
+  return config.basePath + toMarkdownPath(pagePath);
+}
 function manifestHref(site: Site, config: ResolvedConfig): string | undefined {
   return site.manifest ? config.basePath + "/manifest.webmanifest" : undefined;
 }
@@ -349,7 +354,7 @@ export function prepareLive(
   if (!dynamic && siteHeadHtml !== null && pageHeadHtml !== null) {
     const resolved = resolveMetadata({ layers: pageMetaLayers(site, layouts, page), siteManifestPath, feedAlternates });
     const base =
-      renderSeoHead({ resolved, pagePath: page.path, origin: site.origin, config: cfg, errorPage, preview }) +
+      renderSeoHead({ resolved, pagePath: page.path, origin: site.origin, config: cfg, errorPage, preview, markdownAlternate: mdAlternateHref(site, page, page.path, cfg) }) +
       siteHeadHtml +
       pageHeadHtml;
     if (!base.includes("./")) {
@@ -431,7 +436,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   }
   const resolved = resolveMetadata({ layers: pageMetaLayers(site, prep.layouts, page, view.meta), siteManifestPath: prep.siteManifestPath, feedAlternates: prep.feedAlternates });
   const head =
-    renderSeoHead({ resolved, pagePath: path, origin: site.origin, config: prep.config, errorPage: prep.errorPage, preview: prep.preview }) +
+    renderSeoHead({ resolved, pagePath: path, origin: site.origin, config: prep.config, errorPage: prep.errorPage, preview: prep.preview, markdownAlternate: mdAlternateHref(site, page, path, prep.config) }) +
     prep.siteHeadHtml +
     prep.pageHeadHtml;
   if (head.includes("./")) return null;
@@ -554,7 +559,7 @@ export async function document(
       : (view.head ?? page.head) == null ? "" : await renderVNode(<>{view.head ?? page.head}</>);
   const resolvedMeta = resolveMetadata({ layers: pageMetaLayers(site, layouts, page, live ? live.view.meta : undefined), siteManifestPath, feedAlternates });
   const headBase =
-    renderSeoHead({ resolved: resolvedMeta, pagePath: path, origin: site.origin, config, errorPage, preview }) +
+    renderSeoHead({ resolved: resolvedMeta, pagePath: path, origin: site.origin, config, errorPage, preview, markdownAlternate: mdAlternateHref(site, page, path, config) }) +
     siteHeadHtml +
     pageHeadHtml;
 
@@ -926,6 +931,67 @@ export async function compile(
   await Promise.all(Array.from({ length: maxConcurrency }, renderPageWorker));
 
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
+
+  const mdEnabled = site.markdown !== false;
+  if (mdEnabled) {
+    const { htmlToMarkdown, stripAgentOnlyHtml } = await import("./markdown");
+    const previewMd = isPreviewDeployment(site);
+    const mdFrontmatter = typeof site.markdown === "object" && !!site.markdown.frontmatter;
+    const llmsPages: import("./llms").LlmsPageEntry[] = [];
+    for (const { page, output } of validatedPages) {
+      if (errorOutputs.has(output) || output.includes("[")) continue;
+      const htmlBlob = files.get(output);
+      if (!htmlBlob) continue;
+      const rawHtml = await htmlBlob.text();
+      const resolved = resolveMetadata({
+        layers: pageMetaLayers(site, pageLayouts(site, page), page),
+        siteManifestPath: manifestHref(site, config),
+        feedAlternates: siteFeedAlternates(site, config),
+      });
+      if (page.markdown !== false && !isNoindex(resolved, false, false) && !page.render) {
+        const twinPath = toMarkdownPath(page.path);
+        const canonical = site.origin ? buildCanonicalUrl(page.path, site.origin, config) : config.basePath + page.path;
+        let mdText: string;
+        if (typeof page.markdown === "string") mdText = page.markdown.endsWith("\n") ? page.markdown : page.markdown + "\n";
+        else if (typeof page.markdown === "function") {
+          const c = await page.markdown({ path: page.path, html: rawHtml, params: {} });
+          mdText = c.endsWith("\n") ? c : c + "\n";
+        } else {
+          mdText = htmlToMarkdown(rawHtml, {
+            origin: site.origin, pagePath: config.basePath + page.path,
+            title: resolved.title, description: resolved.description, canonicalUrl: canonical, frontmatter: mdFrontmatter,
+          });
+        }
+        if (!files.has(twinPath)) files.set(twinPath, new Blob([mdText], { type: "text/markdown; charset=utf-8" }));
+        if (site.llms !== false && page.llms !== false && !previewMd) {
+          llmsPages.push({
+            path: page.path, title: resolved.title || page.path,
+            description: (typeof page.llms === "object" ? page.llms.description : undefined) ?? resolved.description,
+            section: typeof page.llms === "object" ? page.llms.section : undefined,
+            markdown: mdText, canonicalUrl: canonical,
+          });
+        }
+      }
+      if (rawHtml.includes("data-ai-only")) {
+        files.set(output, new Blob([stripAgentOnlyHtml(rawHtml)], { type: "text/html;charset=utf-8" }));
+      }
+    }
+    if (site.llms !== false && llmsPages.length > 0 && !previewMd) {
+      const { generateLlmsFullTxt, generateLlmsTxt } = await import("./llms");
+      const llmsCfg = typeof site.llms === "object" ? site.llms : undefined;
+      const siteMeta = resolveMetadata({ layers: [site.meta] });
+      if (!files.has("/llms.txt")) {
+        files.set("/llms.txt", new Blob([generateLlmsTxt({
+          title: llmsCfg?.title ?? (siteMeta.title || "Site"),
+          description: llmsCfg?.description ?? siteMeta.description,
+          origin: site.origin, basePath: config.basePath, pages: llmsPages, config: llmsCfg,
+        })], { type: "text/plain; charset=utf-8" }));
+      }
+      if (llmsCfg?.full !== false && !files.has("/llms-full.txt")) {
+        files.set("/llms-full.txt", new Blob([generateLlmsFullTxt(llmsPages)], { type: "text/plain; charset=utf-8" }));
+      }
+    }
+  }
   if (site.manifest && !files.has("/manifest.webmanifest")) {
     files.set("/manifest.webmanifest", new Blob([serializeManifest(site.manifest, config)], { type: "application/manifest+json;charset=utf-8" }));
   }

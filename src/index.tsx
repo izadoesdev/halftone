@@ -16,9 +16,11 @@ import type {
 } from "./rules";
 
 import type { SiteFeedsConfig } from "./feeds";
+import type { LlmsConfig } from "./llms";
+import type { UserAgentDetectionConfig } from "./negotiate";
 import type { Metadata, WebManifest } from "./seo";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
-export type { HeaderRule, Metadata, PageSitemapConfig, RedirectRule, RewriteRule, RobotsConfig, RuleCondition, SiteFeedsConfig, SitemapConfig, StaticGenerationConfig, WebManifest };
+export type { HeaderRule, LlmsConfig, Metadata, PageSitemapConfig, RedirectRule, RewriteRule, RobotsConfig, RuleCondition, SiteFeedsConfig, SitemapConfig, StaticGenerationConfig, UserAgentDetectionConfig, WebManifest };
 export { withMeta } from "./seo";
 
 /** What a live page or endpoint knows about the current request. */
@@ -90,6 +92,10 @@ export interface Page {
   action?(request: Request, context: Context): unknown;
   /** Share one rendered page between visitors and refresh it in the background after this many seconds. */
   revalidate?: number;
+  /** Hand-written Markdown twin string/function, or `false` to opt out. */
+  markdown?: false | string | ((ctx: { path: string; html: string; params: Record<string, string> }) => string | Promise<string>);
+  /** Per-page llms.txt options, or `false` to exclude from llms.txt & llms-full.txt. */
+  llms?: false | { section?: string; description?: string };
 }
 
 export interface Site {
@@ -102,6 +108,10 @@ export interface Site {
   sitemap?: false | SitemapConfig;
   robots?: RobotsConfig;
   feeds?: SiteFeedsConfig;
+  /** Disable automatic Markdown twins (`false`), or configure frontmatter / opt-in UA detection. */
+  markdown?: false | { frontmatter?: boolean; userAgentDetection?: boolean | UserAgentDetectionConfig };
+  /** Configure `/llms.txt` and `/llms-full.txt` (on by default), or `false` to disable. */
+  llms?: false | LlmsConfig;
   style?: string;
   /** Fail the build when a page exceeds this many initial bundled and inline JS bytes before compression. */
   maxClientBytes?: number;

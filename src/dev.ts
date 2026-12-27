@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { assetPrefix, createBuildCache, type Files } from "./build";
 import { match, type Route } from "./live";
 import type { CompiledRules, ResolvedConfig } from "./rules";
+import { createAgentDetector, type AgentDetector } from "./negotiate";
 import { isPreviewDeployment } from "./seo";
 
 // Watch events can land after refresh. A directory stamp detects new names but misses in-place
@@ -79,6 +80,8 @@ export type Snapshot = {
   config: ResolvedConfig;
   rules: CompiledRules;
   preview: boolean;
+  origin?: string;
+  detector: AgentDetector | null;
 };
 
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
@@ -124,6 +127,8 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
         const { site, config, rules } = await graph.run(loadSite, root);
         const preview = isPreviewDeployment(site);
+        const origin = site.origin;
+        const detector = typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null;
         distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
@@ -142,7 +147,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           }
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules, preview };
+        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules, preview, origin, detector };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
       } catch (error) {

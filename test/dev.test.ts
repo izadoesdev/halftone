@@ -61,7 +61,7 @@ test("dev shares a build across redirects and concurrent pages, and keeps the pr
   const html = async (path = "/") => (await get(path)).text();
   const css = (body: string) => body.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1];
   const [home, about] = await Promise.all([html(), html("/about")]);
-  expect(about).toBe(home);
+  expect(about.replace("/about.md", "/index.md")).toBe(home);
   expect(home).toContain("Before");
   const first = css(home);
   expect((await get(first)).headers.get("cache-control")).toContain("immutable");
