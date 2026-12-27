@@ -2,9 +2,11 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { chmod, copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { crc32 } from "node:zlib";
-import { assetPrefix, manifestPath } from "./build";
+import { assetPrefix, errorOutputs, manifestPath, resolveSiteEntry } from "./build";
 import { hash } from "./cache";
 import { asset, httpCache, prepare } from "./delivery";
+import { compileRules, resolveConfig } from "./rules";
+import type { Site } from "./index";
 
 const nativeDir = resolve(import.meta.dir, "../native");
 const staticPkgDir = resolve(nativeDir, "static");
@@ -20,29 +22,60 @@ const supportedTarget =
   (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||
   (process.platform === "darwin" && process.arch === "arm64");
 
-function fileHeaders(key: string, revalidate = "no-cache") {
+function fileHeaders(key: string, localAssetPrefix = assetPrefix, revalidate = "no-cache") {
+  const immutable = key.startsWith(localAssetPrefix) || key.startsWith(assetPrefix);
   return {
     "Content-Type": Bun.file(key).type,
-    "Cache-Control": key.startsWith(assetPrefix) ? "public,max-age=31536000,immutable" : revalidate,
+    "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
     "X-Content-Type-Options": "nosniff",
   };
 }
 
 const endpointFile =
-  /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]))\.ts$/;
+  /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
 
 /** Ensure the site is static-only, repair any missing/corrupt HTTP cache sidecars, and write the Blood index. */
 export async function prepareBloodIndex(root: string) {
-  const dir = root + "/dist";
+  let config = resolveConfig({}, root);
+  let rules = compileRules({});
+  let srcDir = resolve(root);
+  try {
+    const resolved = resolveSiteEntry(root);
+    srcDir = resolved.srcDir;
+    const { default: site }: { default: Site } = await import(resolved.entry);
+    config = resolveConfig(site, resolved.root);
+    rules = compileRules(site);
+  } catch (error) {
+    if (!(error instanceof Error && error.message.startsWith("Could not find site.tsx"))) throw error;
+  }
+
+  if (
+    rules.hasAny ||
+    config.basePath ||
+    !config.trailingSlash ||
+    config.skipTrailingSlashRedirect ||
+    !config.compress ||
+    !config.generateEtags
+  ) {
+    throw new Error(
+      "--engine blood supports default static sites only. Use the default Bun engine for custom basePath, trailingSlash, rules, or delivery options.",
+    );
+  }
+
+  const dir = resolve(root, config.distDir);
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const manifest = Bun.file(dir + manifestPath);
   const hasLivePages = (await manifest.exists()) && manifest.size > 0;
   let hasEndpoints = false;
-  for (const name of new Bun.Glob("api/**/*.ts").scanSync({ cwd: root })) {
-    if (endpointFile.test(name)) {
-      hasEndpoints = true;
-      break;
+  const apiDirs = srcDir !== resolve(root) ? [root, srcDir] : [root];
+  for (const apiDir of apiDirs) {
+    for (const name of new Bun.Glob("api/**/*.ts").scanSync({ cwd: apiDir })) {
+      if (endpointFile.test(name)) {
+        hasEndpoints = true;
+        break;
+      }
     }
+    if (hasEndpoints) break;
   }
   if (hasLivePages || hasEndpoints) {
     throw new Error(
@@ -52,7 +85,7 @@ export async function prepareBloodIndex(root: string) {
 
   const distFiles = new Map<string, Blob>();
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
-    if (name === "500.html") continue;
+    if (name !== "404.html" && errorOutputs.has("/" + name)) continue;
     distFiles.set("/" + name, Bun.file(dir + "/" + name));
   }
   // Verify and repair any missing or damaged .br/.gz sidecars before Blood loads them.
@@ -77,7 +110,7 @@ export async function prepareBloodIndex(root: string) {
         const serve = await asset(
           cache,
           blob,
-          fileHeaders(key, missing ? "no-store" : "no-cache"),
+          fileHeaders(key, config.localAssetPrefix, missing ? "no-store" : "no-cache"),
           missing ? 404 : 200,
         );
         const variants = [];

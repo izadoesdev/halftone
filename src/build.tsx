@@ -9,6 +9,7 @@ import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
 import { refreshBundle, refreshRuntime } from "./refresh";
+import { compileRules, resolveConfig, type ResolvedConfig } from "./rules";
 import { Deferred, IdScope, Islands, type Layout, type Mode, type Page, type Site, type View } from "./index";
 
 export { cacheJSON } from "./cache";
@@ -16,16 +17,50 @@ export type Files = Map<string, Blob>;
 export const assetPrefix = "/_bloodjet/";
 export const manifestPath = "/.bloodjet";
 export const devScript = assetPrefix + "dev.js";
+export const errorPages = new Set(["/401", "/403", "/404", "/500"]);
+export const errorOutputs = new Set(["/401.html", "/403.html", "/404.html", "/500.html"]);
 
-const route = /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]))\/?$/;
+/** Auto-detect site.tsx or src/site.tsx inside directory, rejecting ambiguous or missing entries. */
+export function resolveSiteEntry(directory: string): { root: string; entry: string; srcDir: string } {
+  const root = resolve(directory);
+  const rootEntry = root + "/site.tsx";
+  const srcEntry = root + "/src/site.tsx";
+  const hasRoot = statSync(rootEntry, { throwIfNoEntry: false })?.isFile() ?? false;
+  const hasSrc = statSync(srcEntry, { throwIfNoEntry: false })?.isFile() ?? false;
+  if (hasRoot && hasSrc) {
+    throw new Error(`Found both site.tsx and src/site.tsx in ${root}. Keep only one site entry.`);
+  }
+  if (!hasRoot && !hasSrc) {
+    throw new Error(`Could not find site.tsx or src/site.tsx in ${root}`);
+  }
+  return hasSrc
+    ? { root, entry: srcEntry, srcDir: root + "/src" }
+    : { root, entry: rootEntry, srcDir: root };
+}
+
+export async function loadSite(directory: string) {
+  const resolved = resolveSiteEntry(directory);
+  const { default: site }: { default: Site } = await import(resolved.entry);
+  const config = resolveConfig(site, resolved.root);
+  const rules = compileRules(site);
+  return { ...resolved, site, config, rules };
+}
+
+export async function loadSiteConfig(directory: string) {
+  return (await loadSite(directory)).config;
+}
+
+const route =
+  /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\/?$/;
 export function filename(path: string) {
   if (path === "/") return "/index.html";
-  if (path === "/404") return "/404.html";
-  if (path === "/500") return "/500.html";
-  const names = [...path.matchAll(/\[(?:\.\.\.)?(\w+)\]/g)].map((m) => m[1]);
+  if (errorPages.has(path)) return path + ".html";
+  const names = [...path.matchAll(/\[+(?:\.\.\.)?(\w+)\]+/g)].map((m) => m[1]);
   if (
     path.startsWith("/api/") ||
     !route.test(path) ||
+    path === "/401/" ||
+    path === "/403/" ||
     path === "/404/" ||
     path === "/500/" ||
     new Set(names).size !== names.length
@@ -82,13 +117,24 @@ function bootstrap(entry: string, clients: Client[], live = false) {
 }
 
 export type Bundle = { urls: string[]; files: Files; inputs: Set<string> };
+type BundleOptions = {
+  publicAssetPrefix?: string;
+  localAssetPrefix?: string;
+  outputHashSalt?: string;
+  sourcemap?: boolean;
+};
+
 async function bundle(
   entry: string,
   assets: Record<string, string>,
   code?: Record<string, string>,
   modulePreload = false,
+  options?: BundleOptions,
 ): Promise<Bundle> {
-  const name = "[hash].[ext]";
+  const publicPrefix = options?.publicAssetPrefix ?? assetPrefix;
+  const localPrefix = options?.localAssetPrefix ?? assetPrefix;
+  const saltPrefix = options?.outputHashSalt ? hash(options.outputHashSalt).slice(0, 6) + "-" : "";
+  const name = `${saltPrefix}[hash].[ext]`;
   const { outputs, metafile } = await Bun.build({
     metafile: true,
     entrypoints: [entry],
@@ -97,9 +143,10 @@ async function bundle(
     target: "browser",
     jsx: { development: false },
     minify: true,
+    sourcemap: options?.sourcemap ? "external" : "none",
     splitting: !!code,
     external: code ? [] : ["/*"],
-    publicPath: assetPrefix,
+    publicPath: publicPrefix,
     naming: { entry: name, asset: name, chunk: name },
   });
   if (!metafile) throw new Error("Missing bundle metadata for " + entry);
@@ -124,18 +171,19 @@ async function bundle(
           ),
       )
     ) {
-      return bundle(entry, assets, code, true);
+      return bundle(entry, assets, code, true, options);
     }
   }
   const files: Files = new Map();
-  const url = (path: string) => assetPrefix + path.slice(2);
+  const fileUrl = (path: string) => localPrefix + path.slice(2);
+  const publicUrl = (path: string) => publicPrefix + path.slice(2);
   for (const output of outputs) {
     // Bun already includes lazy component styles in the entry stylesheet.
     if (css && output.path.endsWith(".css") && output.path !== css) continue;
-    files.set(url(output.path), output);
+    files.set(fileUrl(output.path), output);
   }
-  const urls = [...eager].map(url);
-  if (css) urls.unshift(url(css));
+  const urls = [...eager].map(publicUrl);
+  if (css) urls.unshift(publicUrl(css));
   return { urls, files, inputs: new Set(Object.keys(metafile.inputs).map((name) => resolve(name))) };
 }
 
@@ -169,6 +217,33 @@ const links = JSON.stringify([
     eagerness: "moderate",
   },
 ]);
+
+function prefetchLinks(basePath: string) {
+  if (!basePath) return links;
+  return JSON.stringify([
+    {
+      where: {
+        and: [
+          { href_matches: basePath + "/*" },
+          { not: { href_matches: basePath + "/api/*" } },
+          { not: { selector_matches: "[download],[data-no-prefetch]" } },
+        ],
+      },
+      eagerness: "moderate",
+    },
+  ]);
+}
+
+function canonicalUrl(pagePath: string, origin: string, config: ResolvedConfig) {
+  let full: string;
+  if (pagePath === "/") {
+    full = config.basePath ? (config.trailingSlash ? config.basePath + "/" : config.basePath) : "/";
+  } else {
+    const normalized = config.trailingSlash ? pagePath : pagePath.replace(/\/+$/, "");
+    full = config.basePath + normalized;
+  }
+  return new URL(full, origin).href;
+}
 
 const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
 
@@ -204,27 +279,30 @@ function pageLayouts(site: Site, page: Page): Layout[] {
   return site.layout ? [site.layout, ...extra] : [...extra];
 }
 
-function headTags(site: Site, urls: string[], deferred: boolean, dev: boolean) {
+function headTags(site: Site, urls: string[], deferred: boolean, dev: boolean, config: ResolvedConfig) {
   const entry = urls.find((url) => url.endsWith(".js"));
+  const xo = config.crossOrigin ? ` crossorigin="${config.crossOrigin}"` : "";
   const tags = urls.map((url) => {
-    if (url.endsWith(".css")) return `<link rel="stylesheet" href="${url}">`;
-    if (url === entry && !deferred) return `<script type="module" src="${url}"></script>`;
-    return `<link rel="modulepreload" href="${url}">`;
+    if (url.endsWith(".css")) return `<link rel="stylesheet" href="${url}"${xo}>`;
+    if (url === entry && !deferred) return `<script type="module" src="${url}"${xo}></script>`;
+    return `<link rel="modulepreload" href="${url}"${xo}>`;
   });
   if (site.viewTransitions) tags.push(transitions);
   if (site.prefetch) {
     const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
-    tags.push(`<script type="speculationrules">{"${kind}":${links}}</script>`);
+    tags.push(`<script type="speculationrules">{"${kind}":${prefetchLinks(config.basePath)}}</script>`);
   }
   // Dev compares pages as they arrived, so it runs before anything else.
-  if (dev) tags.unshift(`<script type="module" src="${devScript}"></script>`);
-  return { entry, tags };
+  if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
+  return { entry, tags, xo };
 }
 
 export type PreparedLive = {
   output: string;
   route: Route;
   layouts: Layout[];
+  config: ResolvedConfig;
+  crossOriginAttr: string;
   entry: string | undefined;
   tagsHtml: string;
   deferredTagsHtml: string;
@@ -242,12 +320,19 @@ export type PreparedLive = {
 };
 
 /** Precompute constant HTML shell fragments once per live route instead of per request. */
-export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boolean): PreparedLive {
+export function prepareLive(
+  site: Site,
+  page: Page,
+  manifest: Manifest,
+  dev: boolean,
+  config?: ResolvedConfig,
+): PreparedLive {
+  const cfg = config ?? resolveConfig(site);
   const output = filename(page.path);
   const route = manifest.routes[output];
   const layouts = pageLayouts(site, page);
-  const normal = headTags(site, route.urls, false, dev);
-  const deferred = headTags(site, route.urls, true, dev);
+  const normal = headTags(site, route.urls, false, dev, cfg);
+  const deferred = headTags(site, route.urls, true, dev, cfg);
   const tagsHtml = normal.tags.join("");
   const deferredTagsHtml = deferred.tags.join("");
   const langPrefix = `<!doctype html><html lang="${escapeHtml(site.lang ?? "en")}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>`;
@@ -261,14 +346,14 @@ export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boo
       ? ""
       : renderToString(<>{page.head}</>)
     : null;
-  const errorPage = output === "/404.html" || output === "/500.html";
+  const errorPage = errorOutputs.has(output);
   const dynamic = page.path.includes("[");
   const defaultTitle = escapeHtml(page.title);
   const defaultDescription = page.description ?? site.description;
   const defaultCanonical = errorPage
     ? '<meta name="robots" content="noindex"/>'
     : !dynamic && site.origin
-      ? `<link rel="canonical" href="${escapeHtml(new URL(page.path, site.origin).href)}"/>`
+      ? `<link rel="canonical" href="${escapeHtml(canonicalUrl(page.path, site.origin, cfg))}"/>`
       : "";
   let defaultPrefix: string | null = null;
   let defaultDeferredPrefix: string | null = null;
@@ -289,6 +374,8 @@ export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boo
     output,
     route,
     layouts,
+    config: cfg,
+    crossOriginAttr: normal.xo,
     entry: normal.entry,
     tagsHtml,
     deferredTagsHtml,
@@ -381,7 +468,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     : prep.defaultCanonical && path === page.path
       ? prep.defaultCanonical
       : site.origin
-        ? `<link rel="canonical" href="${escapeHtml(new URL(path, site.origin).href)}"/>`
+        ? `<link rel="canonical" href="${escapeHtml(canonicalUrl(path, site.origin, prep.config))}"/>`
         : "";
   const head =
     prep.langPrefix +
@@ -406,10 +493,12 @@ export async function document(
     next?: BuildCache;
     changed?: ReadonlySet<string>;
     publicPaths?: Set<string>;
+    config?: ResolvedConfig;
   },
   live?: Live,
 ) {
   const prep = live?.prepared;
+  const config = prep?.config ?? build?.config ?? resolveConfig(site);
   const output = prep ? prep.output : filename(page.path);
   const route: Route = build ? { urls: [], clients: [] } : (prep?.route ?? manifest.routes[output]);
   const clients: Client[] = [];
@@ -498,7 +587,9 @@ export async function document(
     prep.defaultPrefix !== null
   ) {
     if (!deferred) return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
-    const start = prep.entry ? `<script type="module" async src="${prep.entry}"></script>` : "";
+    const start = prep.entry
+      ? `<script type="module" async src="${prep.entry}"${prep.crossOriginAttr}></script>`
+      : "";
     return {
       html: prep.defaultDeferredPrefix! + bodyHtml + start + swap,
       parts: parts("</body></html>"),
@@ -506,7 +597,7 @@ export async function document(
   }
 
   const description = view.description ?? (prep ? prep.defaultDescription : (page.description ?? site.description));
-  const errorPage = prep ? prep.errorPage : output === "/404.html" || output === "/500.html";
+  const errorPage = prep ? prep.errorPage : errorOutputs.has(output);
   const siteHeadHtml =
     prep?.siteHeadHtml !== undefined && prep.siteHeadHtml !== null
       ? prep.siteHeadHtml
@@ -524,7 +615,7 @@ export async function document(
     : prep && prep.defaultCanonical && path === page.path
       ? prep.defaultCanonical
       : site.origin
-        ? `<link rel="canonical" href="${escapeHtml(new URL(path, site.origin).href)}"/>`
+        ? `<link rel="canonical" href="${escapeHtml(canonicalUrl(path, site.origin, config))}"/>`
         : "";
   const titleHtml =
     view.title === undefined && prep ? prep.defaultTitle : escapeHtml(String(view.title ?? page.title));
@@ -541,7 +632,9 @@ export async function document(
   // Live fast path for dynamic routes or custom metadata with no local ./ references.
   if (prep && !headBase.includes("./") && !bodyHtml.includes("./")) {
     if (!deferred) return { html: headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>" };
-    const start = prep.entry ? `<script type="module" async src="${prep.entry}"></script>` : "";
+    const start = prep.entry
+      ? `<script type="module" async src="${prep.entry}"${prep.crossOriginAttr}></script>`
+      : "";
     return {
       html: headBase + prep.deferredTagsHtml + "</head><body>" + bodyHtml + start + swap,
       parts: parts("</body></html>"),
@@ -557,7 +650,20 @@ export async function document(
   }
   const html = headBase + "</head><body>" + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
-  const signature = build?.next ? hash(html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions])) : "";
+  const signature = build?.next
+    ? hash(
+        html +
+          JSON.stringify([
+            route.urls,
+            site.prefetch,
+            site.viewTransitions,
+            config.crossOrigin,
+            config.basePath,
+            config.trailingSlash,
+            config.outputHashSalt,
+          ]),
+      )
+    : "";
   const previous = build?.before?.pages.get(output);
   if (
     previous?.signature === signature &&
@@ -572,7 +678,7 @@ export async function document(
     return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls };
   }
   const refs = new Map<string, Optimized>();
-  const { entry, tags } = headTags(site, route.urls, deferred, !!(live?.dev || build?.next));
+  const { entry, tags, xo } = headTags(site, route.urls, deferred, !!(live?.dev || build?.next), config);
   const finish = (doc: string) => doc.replace("</head>", () => tags.join("") + "</head>");
   let inlineBytes = 0;
   async function localize(snippet: string, extraTags: string[]) {
@@ -659,7 +765,7 @@ export async function document(
 
   const result = await localize(html, tags);
   if (deferred) {
-    const start = entry ? `<script type="module" async src="${entry}"></script>` : "";
+    const start = entry ? `<script type="module" async src="${entry}"${xo}></script>` : "";
     const end = result.lastIndexOf("</body>");
     return {
       html: finish(result.slice(0, end)) + start + swap,
@@ -698,6 +804,20 @@ export async function document(
   return { blob, urls, inlineBytes };
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, path: string): Promise<T> {
+  promise.catch(() => {});
+  let timer: Timer | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Static generation timed out for ${path} after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 export async function compile(
   directory: string,
   {
@@ -707,9 +827,14 @@ export async function compile(
     fast,
   }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
 ): Promise<Files> {
-  const entry = Bun.resolveSync("./site.tsx", directory);
-  const root = entry.slice(0, -"/site.tsx".length);
+  const { root, entry, srcDir } = resolveSiteEntry(directory);
   const { default: site }: { default: Site } = await import(entry);
+  const config = resolveConfig(site, root);
+  compileRules(site);
+  const toLocalKey = (url: string) =>
+    url.startsWith(config.publicAssetPrefix)
+      ? config.localAssetPrefix + url.slice(config.publicAssetPrefix.length)
+      : url;
   const next = cache && createBuildCache();
   const updates = changed ? [...changed] : [];
   const before = changed && cache;
@@ -722,6 +847,7 @@ export async function compile(
       if (
         !/^\/(?:[\w-]+\/)*[\w.-]+\.\w+$/.test(path) ||
         path.toLowerCase().startsWith(assetPrefix) ||
+        path.toLowerCase().startsWith(config.localAssetPrefix.toLowerCase()) ||
         /^\/api\/|\.html$/i.test(path) ||
         Bun.resolveSync("./" + name, root) !== root + "/" + name
       ) {
@@ -735,6 +861,7 @@ export async function compile(
     if (!/^(?:[\w-]+\/)*[\w-][\w.-]*\.\w+$/.test(name) || typeof data !== "string")
       throw new Error("Invalid generated asset: " + name);
     assets[root + "/" + name] = data;
+    if (srcDir !== root) assets[srcDir + "/" + name] = data;
   }
   const limit = site.maxTransferBytes;
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0))
@@ -742,7 +869,13 @@ export async function compile(
   const budget = site.maxClientBytes;
   if (budget !== undefined && (!Number.isSafeInteger(budget) || budget < 0))
     throw new Error("maxClientBytes must be a non-negative integer");
-  if (next) next.assets = hash(JSON.stringify(assets));
+  const bundleOptions: BundleOptions = {
+    publicAssetPrefix: config.publicAssetPrefix,
+    localAssetPrefix: config.localAssetPrefix,
+    outputHashSalt: config.outputHashSalt,
+    sourcemap: config.productionBrowserSourceMaps && !next,
+  };
+  if (next) next.assets = hash(JSON.stringify([assets, bundleOptions]));
   // A new sibling can shadow a previously resolved module.
   const reusable =
     before &&
@@ -767,28 +900,54 @@ export async function compile(
           ? old
           : clients && runtime
             ? await refreshBundle(root, entry, assets, clients, runtime)
-            : await bundle(entry, assets, clients && bootstrap(entry, clients, live));
+            : await bundle(entry, assets, clients && bootstrap(entry, clients, live), false, bundleOptions);
       next?.bundles.set(key, built);
       for (const [url, file] of built.files) files.set(url, file);
       return built.urls;
     });
   }
-  const images = media(root, assetPrefix, files, cache?.images, next?.images);
+  const saltPrefix = config.outputHashSalt ? hash(config.outputHashSalt).slice(0, 6) + "-" : "";
+  const imageFiles =
+    config.publicAssetPrefix === config.localAssetPrefix
+      ? files
+      : ({ set: (path: string, blob: Blob) => files.set(toLocalKey(path), blob) } as Files);
+  const images = media(
+    root,
+    config.publicAssetPrefix + saltPrefix,
+    imageFiles,
+    cache?.images,
+    next?.images,
+  );
+  const resolveStyle = (stylePath: string) => {
+    if (srcDir !== root) {
+      const fromSrc = resolve(srcDir, stylePath);
+      if (statSync(fromSrc, { throwIfNoEntry: false })?.isFile()) return fromSrc;
+    }
+    return resolve(root, stylePath);
+  };
   const build = {
     optimize: images.optimize,
     before,
     next,
     changed,
+    config,
     publicPaths: report ? new Set(files.keys()) : undefined,
     async links(clients: Client[], page: Page) {
       const styles = await Promise.all(
-        [site.style, page.style].filter((path) => !!path).map((path) => link(resolve(root, path!))),
+        [site.style, page.style].filter((path) => !!path).map((path) => link(resolveStyle(path!))),
       );
       const entry = root + "/.bloodjet.js";
       const join = (urls: string[]) => [...new Set([...styles.flat(), ...urls])];
       const urls = join(clients.length ? await link(entry, clients, !!page.render) : []);
       // Budgets measure the production bundle. Dev pages load one that keeps component state across edits.
-      if (!next || !clients.some((client) => client.mode !== "enhance")) return { urls };
+      if (
+        !next ||
+        config.publicAssetPrefix !== assetPrefix ||
+        config.outputHashSalt ||
+        !clients.some((client) => client.mode !== "enhance")
+      ) {
+        return { urls };
+      }
       next.refresh ??= await (cache.refresh ?? refreshRuntime(root));
       files.set(next.refresh.url, next.refresh.file);
       const dev = await link(entry, clients, true, next.refresh);
@@ -799,30 +958,47 @@ export async function compile(
   const paths = new Map<string, number>();
   const shapes = new Map<string, string>();
   const patterns: Files = new Map();
-  await Promise.all(
-    site.pages.map(async (page) => {
-      const output = filename(page.path);
-      const shape = output.replace(/\[\.\.\.\w+\]/g, "[...]").replace(/\[\w+\]/g, "[]");
-      const twin = shapes.get(shape);
-      if (twin === page.path) throw new Error(`Duplicate route: ${page.path}`);
-      if (twin) throw new Error(`${twin} and ${page.path} match the same addresses`);
-      shapes.set(shape, page.path);
-      if (page.revalidate !== undefined && !(page.render && page.revalidate > 0))
-        throw new Error(`${page.path} needs render and a positive number of seconds to use revalidate`);
-      if ((page.action || output.includes("[")) && !page.render)
-        throw new Error(`${page.path} needs render to use an action or a [name] segment`);
-      const built = await document(root, site, page, manifest, build);
+  const validatedPages = site.pages.map((page) => {
+    const output = filename(page.path);
+    const shape = output
+      .replace(/\[\[\.\.\.\w+\]\]/g, "[[...]]")
+      .replace(/\[\.\.\.\w+\]/g, "[...]")
+      .replace(/\[\w+\]/g, "[]");
+    const twin = shapes.get(shape);
+    if (twin === page.path) throw new Error(`Duplicate route: ${page.path}`);
+    if (twin) throw new Error(`${twin} and ${page.path} match the same addresses`);
+    shapes.set(shape, page.path);
+    if (page.revalidate !== undefined && !(page.render && page.revalidate > 0))
+      throw new Error(`${page.path} needs render and a positive number of seconds to use revalidate`);
+    if ((page.action || output.includes("[")) && !page.render)
+      throw new Error(`${page.path} needs render to use an action or a [name] segment`);
+    return { page, output };
+  });
+
+  const timeoutMs = config.staticGeneration?.timeoutMs;
+  const maxConcurrency = Math.max(
+    1,
+    Math.min(config.staticGeneration?.concurrency ?? validatedPages.length, validatedPages.length || 1),
+  );
+  let pageCursor = 0;
+  async function renderPageWorker() {
+    while (pageCursor < validatedPages.length) {
+      const { page, output } = validatedPages[pageCursor++];
+      const job = document(root, site, page, manifest, build);
+      const built = timeoutMs !== undefined ? await withTimeout(job, timeoutMs, page.path) : await job;
       if (!built.blob) throw new Error("Missing static document");
       const { blob, urls, inlineBytes } = built;
       let js = inlineBytes;
-      for (const url of urls) if (url.endsWith(".js")) js += files.get(url)!.size;
+      for (const url of urls) if (url.endsWith(".js")) js += files.get(toLocalKey(url))!.size;
       if (budget !== undefined && js > budget)
         throw new Error(`${page.path} needs ${js} initial JS bytes, exceeding maxClientBytes (${budget})`);
       paths.set(output, js);
       // A pattern has no address of its own. Its fallback only declares assets and counts toward budgets.
       (output.includes("[") ? patterns : files).set(output, blob);
-    }),
-  );
+    }
+  }
+  await Promise.all(Array.from({ length: maxConcurrency }, renderPageWorker));
+
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
   if (site.origin) {
     const url = new URL(site.origin);
@@ -832,9 +1008,9 @@ export async function compile(
       const entries = site.pages
         .filter((page) => {
           const out = filename(page.path);
-          return out !== "/404.html" && out !== "/500.html" && !page.path.includes("[");
+          return !errorOutputs.has(out) && !page.path.includes("[");
         })
-        .map((page) => `<url><loc>${new URL(page.path, url).href}</loc></url>`);
+        .map((page) => `<url><loc>${canonicalUrl(page.path, url.origin, config)}</loc></url>`);
       files.set(
         "/sitemap.xml",
         new Blob([
@@ -845,11 +1021,15 @@ export async function compile(
       );
     }
     if (!files.has("/robots.txt"))
-      files.set("/robots.txt", new Blob([`User-agent: *\nAllow: /\nSitemap: ${url.origin}/sitemap.xml\n`]));
+      files.set(
+        "/robots.txt",
+        new Blob([`User-agent: *\nAllow: /\nSitemap: ${url.origin}${config.basePath}/sitemap.xml\n`]),
+      );
   }
   if (Object.keys(manifest.routes).length) files.set(manifestPath, new Blob([JSON.stringify(manifest)]));
   if (next) {
-    for (const image of next.images.values()) for (const [name, file] of image.files) files.set(name, file);
+    for (const image of next.images.values())
+      for (const [name, file] of image.files) files.set(toLocalKey(name), file);
   }
   if (report || (!cache && site.maxTransferBytes !== undefined))
     await reportBuild(root, new Map([...files, ...patterns]), paths, site, build.publicPaths, fast ? 9 : 11);

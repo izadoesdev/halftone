@@ -8,6 +8,15 @@ import {
   type JSX,
 } from "preact";
 import { useContext } from "preact/hooks";
+import type {
+  HeaderRule,
+  RedirectRule,
+  RewriteRule,
+  RuleCondition,
+  StaticGenerationConfig,
+} from "./rules";
+
+export type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, StaticGenerationConfig };
 
 /** What a live page or endpoint knows about the current request. */
 export interface Context<
@@ -15,7 +24,7 @@ export interface Context<
   Result = unknown,
   Locals extends Record<string, unknown> = Record<string, unknown>,
 > {
-  /** Decoded values for the [name] and [...name] segments of the path. */
+  /** Decoded values for the [name], [...name], and [[...name]] segments of the path. */
   params: Record<Params, string>;
   /** Changes are sent with the response. */
   cookies: Bun.CookieMap;
@@ -28,12 +37,21 @@ export interface Context<
 /** Shared wrapper around a page's body. */
 export type Layout = ComponentType<{ path: string; children: ComponentChildren }>;
 
+/** Return this from render, action, or middleware to answer with the site's 404 page. */
+export const notFound: unique symbol = Symbol.for("bloodjet.notFound") as never;
+/** Return this from render, action, or middleware to answer with the site's 401 page. */
+export const unauthorized: unique symbol = Symbol.for("bloodjet.unauthorized") as never;
+/** Return this from render, action, or middleware to answer with the site's 403 page. */
+export const forbidden: unique symbol = Symbol.for("bloodjet.forbidden") as never;
+
+export type StatusSymbol = typeof notFound | typeof unauthorized | typeof forbidden;
+
 /** Runs around live pages and API endpoints. */
 export type Middleware = (
   request: Request,
   context: { cookies: Bun.CookieMap; locals: Record<string, unknown> },
   next: () => Promise<Response>,
-) => Response | typeof notFound | Promise<Response | typeof notFound>;
+) => Response | StatusSymbol | Promise<Response | StatusSymbol>;
 
 /** A live page that also sets its own metadata, status or headers. */
 export interface View {
@@ -45,18 +63,15 @@ export interface View {
   headers?: HeadersInit;
 }
 
-/** Return this from render or action to answer with the site's 404 page. */
-export const notFound: unique symbol = Symbol.for("bloodjet.notFound") as never;
-
 /** Send the browser elsewhere. The default turns a form post into a GET. */
 export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 = 303) {
   return new Response(null, { status, headers: { Location: location, "Cache-Control": "no-store" } });
 }
 
-type Reply = ComponentChildren | View | Response | typeof notFound;
+type Reply = ComponentChildren | View | Response | StatusSymbol;
 
 export interface Page {
-  /** Use [name] for a dynamic segment, or [...name] as the final segment to match the rest of the path. */
+  /** Use [name] for a dynamic segment, [...name] for a catch-all, or [[...name]] for an optional catch-all. */
   path: string;
   title: string;
   description?: string;
@@ -96,6 +111,38 @@ export interface Site {
   layout?: Layout;
   /** Runs around live pages and API endpoints for shared guards, headers, and per-request locals. */
   middleware?: Middleware;
+  /** Mount path prefix starting with "/" and without a trailing slash (e.g. "/app"). */
+  basePath?: string;
+  /** Prefix or absolute CDN origin for built assets (default "/_bloodjet/"). */
+  assetPrefix?: string;
+  /** Build output directory relative to the project root (default "dist"). */
+  distDir?: string;
+  /** Whether page routes end with a trailing slash (default true). */
+  trailingSlash?: boolean;
+  /** Disable automatic 308 trailing-slash normalization redirects (default false). */
+  skipTrailingSlashRedirect?: boolean;
+  /** Emitted as crossorigin on built script and stylesheet/modulepreload link tags. */
+  crossOrigin?: "anonymous" | "use-credentials";
+  /** Optional salt mixed into built asset hashes. */
+  outputHashSalt?: string;
+  /** Additional origins permitted to connect to the dev live-reload WebSocket. */
+  allowedDevOrigins?: string[];
+  /** Emit external source maps for production browser bundles. */
+  productionBrowserSourceMaps?: boolean;
+  /** Maximum HTTP request body size in bytes passed to Bun.serve. */
+  maxRequestBodySize?: number;
+  /** Enable HTTP response compression (default true). */
+  compress?: boolean;
+  /** Emit ETag headers on static and shared responses (default true). */
+  generateEtags?: boolean;
+  /** Concurrency and per-page timeout controls for static generation during compile(). */
+  staticGeneration?: StaticGenerationConfig;
+  /** Declarative HTTP redirects evaluated before route dispatch. */
+  redirects?: RedirectRule[];
+  /** Declarative internal or external proxy rewrites evaluated before route dispatch. */
+  rewrites?: RewriteRule[];
+  /** Declarative response headers applied to matching requests. */
+  headers?: HeaderRule[];
 }
 
 type ImageProps = JSX.IntrinsicElements["img"] & {

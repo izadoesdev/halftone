@@ -1,17 +1,30 @@
+import { resolve } from "node:path";
 import { isValidElement } from "preact";
 import {
   document,
+  errorPages,
   filename,
   manifestPath,
   prepareLive,
   renderLiveSync,
+  resolveSiteEntry,
   type Files,
   type Live,
   type Manifest,
 } from "./build";
 import { asset, privatePage, setHeaders, uncached } from "./delivery";
+import { resolveConfig, type ResolvedConfig } from "./rules";
 import { tellWorkers } from "./workers";
-import { notFound, redirect, type Context, type Page, type Site, type View } from "./index";
+import {
+  forbidden,
+  notFound,
+  redirect,
+  unauthorized,
+  type Context,
+  type Page,
+  type Site,
+  type View,
+} from "./index";
 
 type Params = Record<string, string>;
 type RequestContext = { value: Context; send(response: Response): Response };
@@ -94,6 +107,7 @@ function shared(
   seconds: number,
   render: (request: Request, params: Params) => Promise<Response | View>,
   page: (view: View, request: Request) => Promise<{ html: string }>,
+  config: ResolvedConfig,
 ): Handler {
   async function refresh(url: string, entry: Entry, params: Params) {
     // Visitors share the result, so render never sees who asked for it.
@@ -105,7 +119,7 @@ function shared(
       if (entries.get(url) === entry) entries.delete(url);
       if (reply instanceof Response) return () => reply.clone();
       const html = await page(reply, request);
-      return (req: Request) => privatePage(req, html, reply.status, reply.headers);
+      return (req: Request) => privatePage(req, html, reply.status, reply.headers, config.compress);
     }
     const headers = new Headers({
       "Content-Type": "text/html;charset=utf-8",
@@ -115,9 +129,11 @@ function shared(
     if (reply.headers) setHeaders(headers, reply.headers);
     if (headers.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
     const respond = await asset(
-      uncached,
+      config.compress ? uncached : undefined,
       new Blob([(await page(reply, request)).html], { type: "text/html;charset=utf-8" }),
       Object.fromEntries(headers),
+      200,
+      { compress: config.compress, etag: config.generateEtags },
     );
     entry.respond = respond;
     entry.expires = Date.now() + seconds * 1000;
@@ -154,21 +170,31 @@ function pathnameOf(url: string) {
   return end === -1 ? url.slice(start) : url.slice(start, end);
 }
 
+function stripBasePath(pathname: string, basePath: string) {
+  if (!basePath) return pathname;
+  if (pathname === basePath) return "/";
+  if (pathname.startsWith(basePath + "/")) return pathname.slice(basePath.length);
+  return pathname;
+}
+
+type StatusResponder = (reply: unknown) => Response | undefined;
+
 function pageRoute(
   root: string,
   site: Site,
   page: Page,
   manifest: Manifest,
-  missing: () => Response,
+  toStatusResponse: StatusResponder,
   dev: boolean,
+  config: ResolvedConfig,
 ): Route {
   const keys: Live["keys"] = new Map();
   const ids = new Map<string, number>();
   const dynamic = page.path.includes("[");
-  const prepared = prepareLive(site, page, manifest, dev);
+  const prepared = prepareLive(site, page, manifest, dev, config);
 
   function html(view: View, request: Request, stream = false) {
-    const path = dynamic ? pathnameOf(request.url) : page.path;
+    const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
     const live: Live = { view, path, keys, ids, dev, stream, prepared };
     const fast = renderLiveSync(root, site, page, live);
     if (fast) return fast;
@@ -178,7 +204,8 @@ function pageRoute(
     }));
   }
   function normalize(reply: unknown): Response | View {
-    if (reply === notFound) return missing();
+    const statusRes = toStatusResponse(reply);
+    if (statusRes) return statusRes;
     if (reply instanceof Response || isView(reply)) return reply;
     return { body: reply as View["body"] };
   }
@@ -199,11 +226,11 @@ function pageRoute(
     const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate);
     if ("then" in rendered) {
       return rendered.then((doc) => {
-        const res = privatePage(visitor, doc, reply.status, reply.headers);
+        const res = privatePage(visitor, doc, reply.status, reply.headers, config.compress);
         return flush ? current.send(res) : res;
       });
     }
-    const res = privatePage(visitor, rendered, reply.status, reply.headers);
+    const res = privatePage(visitor, rendered, reply.status, reply.headers, config.compress);
     return flush ? current.send(res) : res;
   }
   function fresh(
@@ -232,6 +259,7 @@ function pageRoute(
         page.revalidate,
         (request, params) => Promise.resolve(render(request, anonymous(params))),
         (view, request) => Promise.resolve(html(view, request)),
+        config,
       )
     : (request, params = emptyParams, passed) => fresh(request, passed ?? new ReqContext(request, params), !passed);
   const methods: Route["methods"] = { GET };
@@ -244,7 +272,8 @@ function pageRoute(
       const { pathname, search } = new URL(request.url);
       const result = await action.call(page, request, current.value);
       await revalidate(pathname);
-      if (result === notFound) return finish(missing());
+      const statusRes = toStatusResponse(result);
+      if (statusRes) return finish(statusRes);
       if (result instanceof Response) return finish(result);
       if (result === undefined) return finish(redirect(pathname + search));
       if (page.revalidate)
@@ -257,7 +286,13 @@ function pageRoute(
       current.value.result = result;
       return fresh(request, current, !passed);
     };
-  return { path: page.path === "/" ? "/" : filename(page.path).slice(0, -"index.html".length), methods };
+  const routePath =
+    page.path === "/"
+      ? "/"
+      : config.trailingSlash
+        ? filename(page.path).slice(0, -"index.html".length)
+        : filename(page.path).slice(0, -"/index.html".length);
+  return { path: routePath, methods };
 }
 
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
@@ -266,18 +301,23 @@ type Endpoint = Record<
   ((request: Request, context: Context) => Response | Promise<Response>) | undefined
 >;
 const endpointFile =
-  /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]))\.ts$/;
+  /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
 
-async function endpoints(root: string) {
-  const names: string[] = [];
-  for (const name of new Bun.Glob("api/**/*.ts").scanSync({ cwd: root })) {
-    if (!endpointFile.test(name)) continue;
-    const params = [...name.matchAll(/\[(?:\.\.\.)?(\w+)\]/g)].map((m) => m[1]);
-    if (new Set(params).size !== params.length) throw new Error(`Invalid route: /${name.slice(0, -3)}`);
-    names.push(name);
+async function endpoints(root: string, srcDir: string) {
+  const dirs = srcDir !== root ? [root, srcDir] : [root];
+  const found: { dir: string; name: string }[] = [];
+  for (const dir of dirs) {
+    for (const name of new Bun.Glob("api/**/*.ts").scanSync({ cwd: dir })) {
+      if (!endpointFile.test(name)) continue;
+      const params = [...name.matchAll(/\[+(?:\.\.\.)?(\w+)\]+/g)].map((m) => m[1]);
+      if (new Set(params).size !== params.length) throw new Error(`Invalid route: /${name.slice(0, -3)}`);
+      found.push({ dir, name });
+    }
   }
-  const modules = await Promise.all(names.map((name) => import(`${root}/${name}`) as Promise<Endpoint>));
-  return names.map((name, index): Route => {
+  const modules = await Promise.all(
+    found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>),
+  );
+  return found.map(({ name }, index): Route => {
     const endpoint = modules[index];
     const allowed = verbs.filter((verb) => endpoint[verb]);
     if (endpoint.GET) allowed.push("HEAD");
@@ -302,29 +342,53 @@ async function endpoints(root: string) {
 
 /** Everything that runs per request, most specific first. */
 export async function serverRoutes(root: string, files?: Files) {
-  const read = (path: string) => (files ? files.get(path) : Bun.file(root + "/dist" + path));
-  const routes = await endpoints(root);
+  const { root: projectRoot, entry, srcDir } = resolveSiteEntry(root);
+  const { default: site }: { default: Site } = await import(entry);
+  const config = resolveConfig(site, projectRoot);
+  const distDir = resolve(projectRoot, config.distDir);
+  const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
+  const routes = await endpoints(projectRoot, srcDir);
   const file = read(manifestPath);
-  const page404 = read("/404.html");
-  const text = page404?.size ? await page404.text() : "Page not found";
-  const type = page404?.size ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
-  const missing = () => new Response(text, { status: 404, headers: { ...noStore, "Content-Type": type } });
-  let middleware: Site["middleware"];
-  if (file?.size || routes.length) {
-    const { default: site }: { default: Site } = await import(root + "/site.tsx");
-    middleware = site.middleware;
-    if (file?.size) {
-      const manifest: Manifest = JSON.parse(await file.text());
-      for (const page of site.pages)
-        if (page.render && page.path !== "/404" && page.path !== "/500")
-          routes.push(pageRoute(root, site, page, manifest, missing, !!files));
-    }
+
+  async function makeErrorResponder(path: string, status: number, fallbackText: string) {
+    const pageFile = read(path);
+    const exists = pageFile ? (files ? pageFile.size > 0 : await (pageFile as Bun.BunFile).exists()) : false;
+    const text = exists && pageFile ? await pageFile.text() : fallbackText;
+    const type = exists ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
+    return () => new Response(text, { status, headers: { ...noStore, "Content-Type": type } });
   }
+
+  const [respond404, respond401, respond403] = await Promise.all([
+    makeErrorResponder("/404.html", 404, "Page not found"),
+    makeErrorResponder("/401.html", 401, "Unauthorized"),
+    makeErrorResponder("/403.html", 403, "Forbidden"),
+  ]);
+  const toStatusResponse: StatusResponder = (reply) => {
+    if (reply === notFound) return respond404();
+    if (reply === unauthorized) return respond401();
+    if (reply === forbidden) return respond403();
+  };
+
+  const middleware = site.middleware;
+  const manifestExists = file ? (files ? file.size > 0 : (await (file as Bun.BunFile).exists()) && file.size > 0) : false;
+  if (manifestExists && file) {
+    const manifest: Manifest = JSON.parse(await file.text());
+    for (const page of site.pages)
+      if (page.render && !errorPages.has(page.path))
+        routes.push(pageRoute(projectRoot, site, page, manifest, toStatusResponse, !!files, config));
+  }
+
   for (const route of routes)
-    route.path = route.path.replace(/\[\.\.\.(\w+)\]/g, "*$1").replace(/\[(\w+)\]/g, ":$1");
+    route.path = route.path
+      .replace(/\[\[\.\.\.(\w+)\]\]/g, "*$1?")
+      .replace(/\[\.\.\.(\w+)\]/g, "*$1")
+      .replace(/\[(\w+)\]/g, ":$1");
   const seen = new Map<string, string>();
   for (const { path } of routes) {
-    const shape = path.replace(/\*\w+/g, "*").replace(/:\w+/g, ":");
+    const shape = path
+      .replace(/\*\w+\?/g, "*?")
+      .replace(/\*\w+/g, "*")
+      .replace(/:\w+/g, ":");
     if (seen.has(shape)) throw new Error(`${seen.get(shape)} and ${path} match the same addresses`);
     seen.set(shape, path);
   }
@@ -334,26 +398,33 @@ export async function serverRoutes(root: string, files?: Files) {
         route.methods[method] = async (request, params = {}) => {
           const current = context(request, params);
           const reply = await middleware(request, current.value, async () => handle(request, params, current));
-          return current.send(reply === notFound ? missing() : reply);
+          return current.send(toStatusResponse(reply) ?? (reply as Response));
         };
       }
     }
   }
-  // Fixed segments sort first, then :param (~), then *rest (\x7f), ignoring parameter names.
-  const rank = (path: string) => path.replace(/\*\w+/g, "\x7f").replace(/:\w+/g, "~");
+  // Fixed segments sort first, then :param (~), then *rest (\x7f), then *rest? (\u0080), ignoring parameter names.
+  const rank = (path: string) =>
+    path
+      .replace(/\*\w+\?/g, "\u0080")
+      .replace(/\*\w+/g, "\x7f")
+      .replace(/:\w+/g, "~");
   return routes.sort((a, b) => (rank(a.path) < rank(b.path) ? -1 : rank(a.path) > rank(b.path) ? 1 : 0));
 }
 
-/** Match like Bun's router, plus final *name catch-all segments, rejecting invalid percent-encoding. */
+/** Match like Bun's router, plus final *name catch-all and *name? optional catch-all segments, rejecting invalid percent-encoding. */
 export function match(routes: Route[], pathname: string) {
   const parts = pathname.split("/");
   search: for (const route of routes) {
     const pattern = route.path.split("/");
     const trailing = route.path.endsWith("/");
     const starIndex = pattern.length - (trailing ? 2 : 1);
-    const catchAll = starIndex >= 0 && pattern[starIndex].startsWith("*");
+    const starSegment = starIndex >= 0 ? pattern[starIndex] : "";
+    const catchAll = starSegment.startsWith("*");
+    const optional = catchAll && starSegment.endsWith("?");
     if (catchAll) {
-      if (parts.length < pattern.length) continue;
+      const minParts = optional ? pattern.length - 1 : pattern.length;
+      if (parts.length < minParts) continue;
       if (trailing && parts.at(-1) !== "") continue;
     } else if (pattern.length !== parts.length) {
       continue;
@@ -374,18 +445,23 @@ export function match(routes: Route[], pathname: string) {
       }
     }
     if (catchAll) {
-      const rest = trailing ? parts.slice(starIndex, -1) : parts.slice(starIndex);
-      if (!rest.length) continue;
-      const decoded: string[] = [];
-      for (const segment of rest) {
-        if (!segment) continue search;
-        try {
-          decoded.push(decodeURIComponent(segment));
-        } catch {
-          continue search;
+      const name = optional ? starSegment.slice(1, -1) : starSegment.slice(1);
+      if (optional && !trailing && starIndex === 1 && pathname === "/") {
+        params[name] = "";
+      } else {
+        const rest = trailing ? parts.slice(starIndex, -1) : parts.slice(starIndex);
+        if (!rest.length && !optional) continue;
+        const decoded: string[] = [];
+        for (const segment of rest) {
+          if (!segment) continue search;
+          try {
+            decoded.push(decodeURIComponent(segment));
+          } catch {
+            continue search;
+          }
         }
+        params[name] = decoded.join("/");
       }
-      params[pattern[starIndex].slice(1)] = decoded.join("/");
     }
     return { route, params };
   }

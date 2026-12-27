@@ -1,10 +1,12 @@
 import { type BigIntStats, readdirSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { assetPrefix, createBuildCache, type Files } from "./build";
 import { match, type Route } from "./live";
+import type { CompiledRules, ResolvedConfig } from "./rules";
 
 // Watch events can land after refresh. A directory stamp detects new names but misses in-place
 // writes, so retain its listing and check each known file without rescanning or sorting the tree.
-export function inputChanges(root: string) {
+export function inputChanges(root: string, getDistDir?: () => string) {
   const inputs = new Map<string, { stat?: BigIntStats; children?: Set<string> }>();
   inputs.set(root, { children: new Set() });
 
@@ -17,6 +19,7 @@ export function inputChanges(root: string) {
   }
 
   return () => {
+    const distPath = getDistDir ? resolve(root, getDistDir()) : root + "/dist";
     // Parents precede children. The iterator also visits directories added during this pass.
     for (const [path, input] of inputs) {
       const current = statSync(path, { bigint: true, throwIfNoEntry: false });
@@ -34,13 +37,14 @@ export function inputChanges(root: string) {
           const name = entry.name;
           if (name === "node_modules" || name === ".git" || name === ".DS_Store") continue;
           const directory = entry.isDirectory();
+          const child = path + "/" + name;
           if (
             directory &&
-            path === root &&
-            (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"))
+            (child === distPath ||
+              (path === root &&
+                (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"))))
           )
             continue;
-          const child = path + "/" + name;
           next.add(child);
           if (input.children.delete(child)) {
             if (directory === !!inputs.get(child)?.children) continue;
@@ -64,20 +68,23 @@ export function inputChanges(root: string) {
   };
 }
 
-type Snapshot = {
+export type Snapshot = {
   id: string;
   pub: number;
   files: Files;
   graph: Bun.ModuleGraph;
   routes: Route[];
   rendering: number;
+  config: ResolvedConfig;
+  rules: CompiledRules;
 };
 
 export function devSite(root: string) {
   // Stopping the server must also cancel any builds or requests still in progress.
   const session = new Bun.ModuleGraph();
   const cache = createBuildCache();
-  const poll = inputChanges(root);
+  let distDir = "dist";
+  const poll = inputChanges(root, () => distDir);
   let valid = false;
   let pub = 0;
   let publicTouched = false;
@@ -97,9 +104,11 @@ export function devSite(root: string) {
       if (current && [...changed].some(isPublic)) publicTouched = true;
       const graph = session.run(() => new Bun.ModuleGraph());
       try {
-        const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
+        const { compile, loadSite } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
+        const { config, rules } = await graph.run(loadSite, root);
+        distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
         valid = true;
@@ -111,12 +120,13 @@ export function devSite(root: string) {
         // Pages already open can still request a lazy chunk from the preceding build.
         previous.clear();
         if (current) {
+          const prevPrefix = current.config.localAssetPrefix;
           for (const [path, file] of current.files) {
-            if (path.startsWith(assetPrefix) && !files.has(path)) previous.set(path, file);
+            if (path.startsWith(prevPrefix) && !files.has(path)) previous.set(path, file);
           }
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        return (current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0 });
+        return (current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules });
       } catch (error) {
         valid = false;
         if (!poll().size) {
@@ -132,8 +142,11 @@ export function devSite(root: string) {
   }
 
   return {
+    config: () => current?.config,
+    rules: () => current?.rules,
     asset(path: string) {
-      if (path.startsWith(assetPrefix)) return current?.files.get(path) ?? previous.get(path);
+      const prefix = current?.config.localAssetPrefix ?? assetPrefix;
+      if (path.startsWith(prefix)) return current?.files.get(path) ?? previous.get(path);
     },
     /** The build a request failed on, or nothing when the build itself failed. */
     build: () => (failure ? "" : (current?.id ?? "")),
@@ -146,11 +159,12 @@ export function devSite(root: string) {
     render(snapshot: Snapshot, path: string, req: Request) {
       const found = match(snapshot.routes, path);
       // As in production, a fixed page or public file wins over a pattern.
-      if (
-        (found?.route.path.includes(":") || found?.route.path.includes("*")) &&
-        (snapshot.files.has(path) || snapshot.files.has(path + "index.html"))
-      )
-        return;
+      const staticMatch =
+        snapshot.files.has(path) ||
+        (snapshot.config.trailingSlash
+          ? snapshot.files.has(path + "index.html")
+          : snapshot.files.has(path === "/" ? "/index.html" : path + "/index.html"));
+      if ((found?.route.path.includes(":") || found?.route.path.includes("*")) && staticMatch) return;
       const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
       if (!handler) return;
       snapshot.rendering++;
@@ -192,7 +206,7 @@ export function devSite(root: string) {
 }
 
 // Runs in the browser on every dev page. Production never includes it.
-export function liveReload() {
+export function liveReload(devUrl = "/_bloodjet/dev.js") {
   const page = document.documentElement;
   const failed = page.dataset.bloodjetError;
   const [visit] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
@@ -342,7 +356,7 @@ export function liveReload() {
   }
 
   function connect() {
-    const socket = new WebSocket(new URL("/_bloodjet/dev.js", location.href.replace(/^http/, "ws")));
+    const socket = new WebSocket(new URL(devUrl, location.href.replace(/^http/, "ws")));
     socket.onmessage = ({ data }) => {
       const { id, pub, error } = JSON.parse(data);
       if (failed === undefined) overlay(error);

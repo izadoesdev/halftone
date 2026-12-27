@@ -207,6 +207,11 @@ const privatePlainBase = {
   "X-Content-Type-Options": "nosniff",
   Vary: "Accept-Encoding",
 };
+const privateNoCompressBase = {
+  "Content-Type": "text/html;charset=utf-8",
+  "Cache-Control": "private, no-store",
+  "X-Content-Type-Options": "nosniff",
+};
 const privatePlainHeaders = new Headers(privatePlainBase);
 const privateGzipHeaders = new Headers({ ...privatePlainBase, "Content-Encoding": "gzip" });
 const privatePlainStreamHeaders = new Headers({ ...privatePlainBase, "X-Accel-Buffering": "no" });
@@ -215,13 +220,23 @@ const privateGzipStreamHeaders = new Headers({
   "Content-Encoding": "gzip",
   "X-Accel-Buffering": "no",
 });
+const privateNoCompressHeaders = new Headers(privateNoCompressBase);
+const privateNoCompressStreamHeaders = new Headers({ ...privateNoCompressBase, "X-Accel-Buffering": "no" });
 
 export function privatePage(
   req: Request,
   { html, parts }: { html: string; parts?: Parts },
   status = 200,
   extra?: HeadersInit,
+  compress = true,
 ) {
+  if (!compress) {
+    const body = parts ? stream(html, parts, false) : html;
+    const headers = parts ? privateNoCompressStreamHeaders : privateNoCompressHeaders;
+    const response = new Response(body as BodyInit, { status, headers });
+    if (extra) setHeaders(response.headers, extra);
+    return response;
+  }
   // Compress live HTML with fast gzip. Streamed pages can grow past the shell size.
   const ae = req.headers.get("accept-encoding");
   const canGzip = parts !== undefined || html.length >= 512;
@@ -269,12 +284,20 @@ function httpDate(value: string | null) {
 }
 
 // RFC 9110 §13.2.2. Check preconditions before ranges, and prefer tags to second-resolution dates.
-function precondition(headers: Headers, tag: string, modified: number) {
+function precondition(headers: Headers, tag: string | undefined, modified: number) {
   const match = headers.get("if-match");
-  if (match !== null ? !matches(match, tag, false) : modified > httpDate(headers.get("if-unmodified-since")))
+  if (
+    match !== null
+      ? !tag || !matches(match, tag, false)
+      : modified > httpDate(headers.get("if-unmodified-since"))
+  )
     return 412;
   const none = headers.get("if-none-match");
-  if (none !== null ? matches(none, tag, true) : modified <= httpDate(headers.get("if-modified-since")))
+  if (
+    none !== null
+      ? !!tag && matches(none, tag, true)
+      : modified <= httpDate(headers.get("if-modified-since"))
+  )
     return 304;
 }
 
@@ -300,13 +323,18 @@ function partial(request: Headers, body: Blob, headers: Headers) {
   return response;
 }
 
+export type AssetOptions = { compress?: boolean; etag?: boolean };
+
 // Keep temporary input buffers out of the long-lived request handler's closure.
 async function snapshot(
   cache: Cache | undefined,
   file: Blob,
   headers: Record<string, string>,
   status: number,
+  options?: AssetOptions,
 ) {
+  const allowCompress = options?.compress ?? true;
+  const allowEtag = options?.etag ?? true;
   const bytes = new Uint8Array(await file.arrayBuffer());
   const hash = key(bytes);
   const mtime = "lastModified" in file ? Number(file.lastModified) : NaN;
@@ -317,15 +345,15 @@ async function snapshot(
     if (name.toLowerCase() === "content-type") type = value;
     else metadata[name] = value;
   }
-  const canCompress = cache && compressible(bytes.length, type);
+  const canCompress = allowCompress && !!cache && compressible(bytes.length, type);
   const common = {
     ...metadata,
     ...(Number.isFinite(modified) && { "Last-Modified": new Date(modified).toUTCString() }),
     ...(canCompress && { Vary: "Accept-Encoding" }),
   };
   function representation(payload: BodyInit, digest: string, encoding?: string) {
-    const tag = `"${digest}"`;
-    const validators = { ...common, ETag: tag };
+    const tag = allowEtag ? `"${digest}"` : undefined;
+    const validators = tag ? { ...common, ETag: tag } : { ...common };
     const valid = new Response(null, { status: 304, headers: validators });
     const full = new Response(payload, {
       status,
@@ -348,7 +376,7 @@ async function snapshot(
     return representation(data, stored?.digest ?? key(data), encoding);
   }
   const [br, gzip] = await Promise.all([variant("br", "br"), variant("gz", "gzip")]);
-  return { body, plain, br, gzip, modified };
+  return { body, plain, br, gzip, modified, allowCompress };
 }
 
 export async function asset(
@@ -356,10 +384,13 @@ export async function asset(
   file: Blob,
   headers: Record<string, string>,
   status = 200,
+  options?: AssetOptions,
 ) {
-  const { body, plain, br, gzip, modified } = await snapshot(cache, file, headers, status);
+  const { body, plain, br, gzip, modified, allowCompress } = await snapshot(cache, file, headers, status, options);
   return (req: Request) => {
-    const response = choose(req.headers.get("accept-encoding"), plain, br, gzip);
+    const response = allowCompress
+      ? choose(req.headers.get("accept-encoding"), plain, br, gzip)
+      : plain;
     if (!response) return unacceptable();
     if (status !== 200) return response.full.clone();
     const result = precondition(req.headers, response.tag, modified);
