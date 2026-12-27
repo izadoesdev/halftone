@@ -184,6 +184,16 @@ export interface Page {
   feed?: false | Omit<FeedItem, "url">;
 }
 
+/** Opt-in realtime hub returned by createRealtime() from "bloodjet/realtime". */
+export interface RealtimeServer {
+  readonly path: string;
+  attach(server: Bun.Server<unknown>): void;
+  detach?(server: Bun.Server<unknown>): void;
+  handle(request: Request, server: Bun.Server<unknown>): Response | undefined | Promise<Response | undefined>;
+  owns?(ws: Bun.ServerWebSocket<any>): boolean;
+  websocket: Bun.WebSocketHandler<any>;
+}
+
 export interface Site {
   /** Programmatic pages. Optional when `routes/` or `src/routes/` defines file-based routes. */
   pages?: Page[];
@@ -238,6 +248,8 @@ export interface Site {
   env?: DefinedEnv;
   /** Shared cache store for both revalidate pages and cached() data (defaults to bounded in-memory LRU). */
   cache?: CacheStore;
+  /** Opt-in realtime hub created with createRealtime() from "bloodjet/realtime". */
+  realtime?: RealtimeServer;
 }
 
 type ImageProps = JSX.IntrinsicElements["img"] & {

@@ -1,7 +1,7 @@
 import { type BigIntStats, readdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createBuildCache } from "./build";
-import type { Middleware } from "./index";
+import type { Middleware, RealtimeServer } from "./index";
 import { match, type Route } from "./live";
 import type { AgentDetector } from "./negotiate";
 import { assetPrefix, type Files } from "./render";
@@ -106,6 +106,7 @@ export type Snapshot = {
   middleware?: Middleware;
   mwMatches: MiddlewareMatcher | null;
   routeManifest?: RouteManifest;
+  realtime?: RealtimeServer;
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
@@ -142,10 +143,8 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         const { loadSite } = await graph.import<typeof import("./render")>(import.meta.dir + "/render.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
-        const { config, rules, preview, origin, detector, middleware, mwMatches, routeManifest } = await graph.run(
-          loadSite,
-          root,
-        );
+        const { config, rules, preview, origin, detector, middleware, mwMatches, routeManifest, realtime } =
+          await graph.run(loadSite, root);
         distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
@@ -176,6 +175,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           middleware,
           mwMatches,
           routeManifest,
+          realtime,
         };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;

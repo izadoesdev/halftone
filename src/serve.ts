@@ -274,10 +274,11 @@ export async function loadStartConfig(
 export const createFetch = (root: string, files?: Files) =>
   init(root, 0, false, true, files) as Promise<(req: Request) => Promise<Response>>;
 export const start = (root: string, port: number, reusePort = false) =>
-  init(root, port, reusePort, false) as Promise<Bun.Server<undefined>>;
+  init(root, port, reusePort, false) as Promise<Bun.Server<any>>;
 async function init(root: string, port: number, reusePort: boolean, inMem: boolean, files?: Files) {
-  const { config, rules, hasSiteEntry, srcDir, routesDir, preview, origin, detector, middleware, mwMatches } =
+  const { config, rules, hasSiteEntry, srcDir, routesDir, preview, origin, detector, middleware, mwMatches, realtime } =
     await loadStartConfig(root);
+  const rtPath = realtime ? config.basePath + realtime.path : "";
   const dir = resolve(root, config.distDir);
   const blob = (p: string) => (files ? files.get(p) : Bun.file(dir + p));
   const has = async (b?: Blob) => (b ? (files ? true : await (b as Bun.BunFile).exists()) : false);
@@ -526,11 +527,11 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
       try {
         return await dispatchUnified(req);
       } catch (e) {
-        console.error(e);
+        console.error(redactError(e));
         return serverError.clone();
       }
     };
-  return Bun.serve({
+  const baseServe = {
     hostname: Bun.env.HOST ?? "127.0.0.1",
     port,
     reusePort,
@@ -538,52 +539,80 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
     ...(config.maxRequestBodySize !== undefined ? { maxRequestBodySize: config.maxRequestBodySize } : {}),
     idleTimeout: 60,
     development: false,
-    error(error) {
+    error(error: Error) {
       console.error(redactError(error));
       return serverError.clone();
     },
-    fetch(rawReq, s) {
-      setPeer(rawReq, s);
-      const req = normalizeHostRequest(rawReq, origin);
-      if (req instanceof Response) return req;
-      if (req !== rawReq) setPeer(req, rawReq);
-      if (!useNativeRoutes) return dispatchUnified(req);
-      const u = new URL(req.url),
-        pathname = u.pathname,
-        verb = req.method === "HEAD" ? "GET" : req.method;
-      if (pathname.includes("%")) {
-        const dec = decodePathname(pathname);
-        if (!dec) return isReadMethod(req.method) ? fallback(req) : methodError.clone();
-        if (!dec.hasSlash) {
-          const hit = fixedMap.get(dec.normalized);
-          if (hit) {
-            const handle = hit.methods[verb];
-            return handle ? handle(req) : methodNotAllowed(hit.methods, hit.allow);
-          }
-          if (
-            (isReadMethod(req.method) || req.method === "POST") &&
-            !dec.trailing &&
-            fixedMap.has(dec.normalized + "/")
-          ) {
-            return redirect(req);
-          }
+  };
+  function fetchHttp(rawReq: Request, s?: Bun.Server<any>): Response | Promise<Response> {
+    if (s) setPeer(rawReq, s);
+    const req = normalizeHostRequest(rawReq, origin);
+    if (req instanceof Response) return req;
+    if (req !== rawReq) setPeer(req, rawReq);
+    if (!useNativeRoutes) return dispatchUnified(req);
+    const u = new URL(req.url),
+      pathname = u.pathname,
+      verb = req.method === "HEAD" ? "GET" : req.method;
+    if (pathname.includes("%")) {
+      const dec = decodePathname(pathname);
+      if (!dec) return isReadMethod(req.method) ? fallback(req) : methodError.clone();
+      if (!dec.hasSlash) {
+        const hit = fixedMap.get(dec.normalized);
+        if (hit) {
+          const handle = hit.methods[verb];
+          return handle ? handle(req) : methodNotAllowed(hit.methods, hit.allow);
+        }
+        if (
+          (isReadMethod(req.method) || req.method === "POST") &&
+          !dec.trailing &&
+          fixedMap.has(dec.normalized + "/")
+        ) {
+          return redirect(req);
         }
       }
-      if (Object.hasOwn(routes, pathname)) {
-        if (!routes[pathname][verb]) return methodNotAllowed(routes[pathname], allowedMethods[pathname]);
-        return fallback(req);
-      }
-      if (dynamic.length) {
-        const dyn = dispatchDynamic(req, pathname);
-        if (dyn) return dyn;
-        if ((isReadMethod(req.method) || req.method === "POST") && match(dynamic, pathname + "/")) return redirect(req);
-      }
-      if (isReadMethod(req.method)) {
-        const canonMd = mdRedirectPath(pathname, (t) => Object.hasOwn(routes, t) || !!match(dynamic, t));
-        if (canonMd) return guard.run(canonMd, req, () => redirectTo(canonMd + u.search));
-        return guard.run(pathname, req, () => fallback(req));
-      }
-      return methodError.clone();
-    },
-  });
+    }
+    if (Object.hasOwn(routes, pathname)) {
+      if (!routes[pathname][verb]) return methodNotAllowed(routes[pathname], allowedMethods[pathname]);
+      return fallback(req);
+    }
+    if (dynamic.length) {
+      const dyn = dispatchDynamic(req, pathname);
+      if (dyn) return dyn;
+      if ((isReadMethod(req.method) || req.method === "POST") && match(dynamic, pathname + "/")) return redirect(req);
+    }
+    if (isReadMethod(req.method)) {
+      const canonMd = mdRedirectPath(pathname, (t) => Object.hasOwn(routes, t) || !!match(dynamic, t));
+      if (canonMd) return guard.run(canonMd, req, () => redirectTo(canonMd + u.search));
+      return guard.run(pathname, req, () => fallback(req));
+    }
+    return methodError.clone();
+  }
+  const server: Bun.Server<any> = realtime
+    ? Bun.serve({
+        ...baseServe,
+        websocket: realtime.websocket,
+        fetch(rawReq, srv) {
+          setPeer(rawReq, srv);
+          const req = normalizeHostRequest(rawReq, origin);
+          if (req instanceof Response) return req;
+          if (req !== rawReq) setPeer(req, rawReq);
+          const startIdx = req.url.indexOf("/", req.url.indexOf("://") + 3);
+          const endIdx = startIdx === -1 ? -1 : req.url.indexOf("?", startIdx);
+          const pathname =
+            startIdx === -1 ? "/" : endIdx === -1 ? req.url.slice(startIdx) : req.url.slice(startIdx, endIdx);
+          if (pathname === rtPath) return realtime.handle(req, srv);
+          return fetchHttp(req);
+        },
+      })
+    : Bun.serve({ ...baseServe, fetch: fetchHttp });
+  if (realtime) {
+    realtime.attach(server);
+    const stop = server.stop.bind(server);
+    server.stop = (force) => {
+      realtime.detach?.(server);
+      return stop(force);
+    };
+    Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
+  }
+  return server;
 }

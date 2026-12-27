@@ -16,6 +16,7 @@ import {
   type Layout,
   type Middleware,
   type Page,
+  type RealtimeServer,
   type Site,
   type View,
 } from "./index";
@@ -64,6 +65,7 @@ export type SiteRuntime = {
   detector: AgentDetector | null;
   middleware?: Middleware;
   mwMatches: MiddlewareMatcher | null;
+  realtime?: RealtimeServer;
 };
 
 export function resolveSiteRuntime(site: Partial<Site>, root: string): SiteRuntime {
@@ -75,6 +77,7 @@ export function resolveSiteRuntime(site: Partial<Site>, root: string): SiteRunti
     detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
     middleware: resolveMiddleware(site.middleware)?.handle,
     mwMatches: resolveMiddleware(site.middleware)?.matches ?? null,
+    realtime: site.realtime,
   };
 }
 

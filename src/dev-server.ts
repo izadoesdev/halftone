@@ -3,7 +3,7 @@ import { asset, fileHeaders } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { formatDevError } from "./dev-errors";
 import { secretGuard } from "./internal";
-import { notFound } from "./index";
+import { notFound, type RealtimeServer } from "./index";
 import { match, setPeer } from "./live";
 import { decodePathname } from "./route-match";
 import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
@@ -146,20 +146,29 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     watcher?.close();
     watcher = undefined;
   };
+  let activeRt: RealtimeServer | undefined;
+  function syncRt(next?: RealtimeServer) {
+    if (next === activeRt) return;
+    activeRt?.detach?.(server);
+    activeRt = next;
+    activeRt?.attach(server);
+  }
 
-  const server = Bun.serve({
+  const server: Bun.Server<any> = Bun.serve({
     port,
     hostname: "127.0.0.1",
     idleTimeout: 60,
     development: false,
     websocket: {
       open(ws) {
+        if (activeRt?.owns?.(ws)) return activeRt.websocket.open?.(ws);
         ws.subscribe(channel);
         if (status) ws.send(status);
         startWatching();
         void check();
       },
-      message(_, raw) {
+      message(ws, raw) {
+        if (activeRt?.owns?.(ws)) return activeRt.websocket.message?.(ws, raw);
         try {
           const msg = JSON.parse(String(raw))?.clientError;
           if (typeof msg !== "string" || !msg.trim()) return;
@@ -172,11 +181,24 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
           }
         } catch {}
       },
-      close() {
+      close(ws, code, reason) {
+        if (ws.data !== undefined) {
+          if (activeRt?.owns?.(ws)) return activeRt.websocket.close?.(ws, code, reason);
+          return;
+        }
         if (!server.subscriberCount(channel)) {
           stopWatching();
           status = "";
         }
+      },
+      drain(ws) {
+        if (activeRt?.owns?.(ws)) return activeRt.websocket.drain?.(ws);
+      },
+      ping(ws, data) {
+        if (activeRt?.owns?.(ws)) return activeRt.websocket.ping?.(ws, data);
+      },
+      pong(ws, data) {
+        if (activeRt?.owns?.(ws)) return activeRt.websocket.pong?.(ws, data);
       },
     },
     fetch: async (rawReq) => {
@@ -285,6 +307,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     if (prepared.kind === "miss") return statusRes(notFound)!;
     if (prepared.kind === "response") return prepared.response;
     const { originalPath, effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
+    syncRt(snapshot.realtime);
+    if (snapshot.realtime && effectivePath === snapshot.realtime.path) {
+      return snapshot.realtime.handle(effectiveReq, server);
+    }
     if (originalPath === manifestPath) return missing.clone();
     if (effectivePath === manifestPath) return finish(missing.clone());
     const assetAfterLoad = site.asset(effectivePath);
@@ -400,6 +426,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   const stop = server.stop.bind(server);
   server.stop = (force) => {
     stopWatching();
+    activeRt?.detach?.(server);
+    activeRt = undefined;
     return stop(force).finally(site.close);
   };
   Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });

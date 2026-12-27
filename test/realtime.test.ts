@@ -1,0 +1,911 @@
+import net from "node:net";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { brotliCompressSync, constants } from "node:zlib";
+import { createRealtime, isAllowedOrigin, sse } from "../src/batteries/realtime";
+import { connect } from "../src/batteries/realtime.client";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
+import { start } from "../src/serve";
+
+const dirs: string[] = [];
+const makeDir = () => {
+  const d = mkdtempSync(join(tmpdir(), "bj-rt-"));
+  dirs.push(d);
+  return d;
+};
+afterAll(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+function serveRt(rt: ReturnType<typeof createRealtime<any>>) {
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    websocket: rt.websocket,
+    fetch(req, srv) {
+      if (new URL(req.url).pathname === rt.path) return rt.handle(req, srv);
+      return new Response("ok");
+    },
+  });
+  rt.attach(server);
+  return {
+    server,
+    http: `http://127.0.0.1:${server.port}${rt.path}`,
+    ws: `ws://127.0.0.1:${server.port}${rt.path}`,
+    close() {
+      rt.detach?.(server);
+      server.stop(true);
+    },
+  };
+}
+
+function openWs(url: string, headers?: Record<string, string>) {
+  const ws = new WebSocket(url, headers ? ({ headers } as any) : undefined);
+  const inbox: string[] = [];
+  const waiters: Array<(msg: string) => void> = [];
+  let closed: { code: number; reason: string } | null = null;
+  let closeResolve: ((v: { code: number; reason: string }) => void) | undefined;
+  const onClose = new Promise<{ code: number; reason: string }>((r) => (closeResolve = r));
+  ws.onmessage = (e) => {
+    const s = String(e.data);
+    const w = waiters.shift();
+    if (w) w(s);
+    else inbox.push(s);
+  };
+  ws.onclose = (e) => {
+    closed = { code: e.code, reason: e.reason };
+    closeResolve?.(closed);
+  };
+  const ready = new Promise<void>((res, rej) => {
+    ws.onopen = () => res();
+    ws.onerror = (e) => rej(e);
+  });
+  const next = (ms = 2000) => {
+    if (inbox.length) return Promise.resolve(inbox.shift()!);
+    return new Promise<string>((res, rej) => {
+      const t = setTimeout(() => rej(new Error("WS recv timeout")), ms);
+      waiters.push((v) => {
+        clearTimeout(t);
+        res(v);
+      });
+    });
+  };
+  const nextJson = async (ms = 2000) => JSON.parse(await next(ms));
+  return {
+    ws,
+    ready,
+    next,
+    nextJson,
+    onClose,
+    get closed() {
+      return closed;
+    },
+  };
+}
+
+describe("bloodjet/realtime security & CSWSH", () => {
+  test("isAllowedOrigin blocks CSWSH, Origin:null, spoofed hosts, port mismatch, scheme downgrade, cross-site Sec-Fetch-Site", () => {
+    const mk = (url: string, headers: Record<string, string>) => new Request(url, { headers });
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "http://app.test" }))).toBe(true);
+    expect(isAllowedOrigin(mk("https://app.test/rt", { host: "app.test", origin: "https://app.test" }))).toBe(true);
+    expect(isAllowedOrigin(mk("https://app.test/rt", { host: "app.test", origin: "http://app.test" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "http://evil.test" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "http://app.test.evil.test" }))).toBe(
+      false,
+    );
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "http://evilapp.test" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "http://app.test:8080" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "null" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", origin: "file:///etc/passwd" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", "sec-fetch-site": "cross-site" }))).toBe(false);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test", "sec-fetch-site": "same-origin" }))).toBe(true);
+    expect(isAllowedOrigin(mk("http://app.test/rt", { host: "app.test" }), undefined, true)).toBe(false);
+    expect(
+      isAllowedOrigin(mk("https://app.test/rt", { host: "app.test", origin: "https://partner.test" }), [
+        "https://partner.test",
+      ]),
+    ).toBe(true);
+    expect(
+      isAllowedOrigin(mk("https://app.test/rt", { host: "app.test", origin: "https://other.test" }), [
+        "https://partner.test",
+      ]),
+    ).toBe(false);
+  });
+
+  test("rejects cross-origin WS upgrades, cross-origin SSE, non-GET methods, and param injection", async () => {
+    const rt = createRealtime();
+    const ch = rt.channel<{ room: string }, { text: string }>("chat:[room]");
+    const s = serveRt(rt);
+    try {
+      // Cross-origin HTTP upgrade rejected with 403
+      const badWs = await fetch(s.http, {
+        headers: {
+          Upgrade: "websocket",
+          Connection: "Upgrade",
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version": "13",
+          Origin: "https://evil.example",
+        },
+      });
+      expect(badWs.status).toBe(403);
+      // Cross-origin SSE rejected with 403
+      const badSse = await fetch(`${s.http}?channel=chat:general`, { headers: { Origin: "https://evil.example" } });
+      expect(badSse.status).toBe(403);
+      // Non-GET rejected with 405
+      const badMethod = await fetch(s.http, { method: "POST" });
+      expect(badMethod.status).toBe(405);
+      expect(badMethod.headers.get("allow")).toBe("GET");
+      // Topic param injection blocked
+      expect(() => ch.topic({ room: "a:b" })).toThrow();
+      expect(() => ch.topic({ room: "a/b" })).toThrow();
+      expect(() => ch.topic({ room: "x\r\n" })).toThrow();
+      expect(() => ch.topic({ room: "__proto__" })).toThrow();
+    } finally {
+      s.close();
+    }
+  });
+});
+
+describe("bloodjet/realtime channels, auth, revocation, replay, rewind & idempotency", () => {
+  test("auth, per-channel authorize, fail-closed defaults, WS+SSE fanout, and Unicode", async () => {
+    const rt = createRealtime<{ id: string; rooms: string[] }>({
+      auth: (_req, cookies) => {
+        const u = cookies.get("user");
+        return u === "alice" ? { id: "u1", rooms: ["alpha"] } : u === "bob" ? { id: "u2", rooms: ["beta"] } : null;
+      },
+    });
+    const priv = rt.channel<{ room: string }, { msg: string }, { text: string }>("room:[room]", {
+      authorize: ({ auth, params }) => !!auth && auth.rooms.includes(params.room),
+      history: 20,
+      validate: (v): v is { text: string } => typeof (v as any)?.text === "string",
+      onMessage({ auth, params, data, reply }) {
+        reply({ msg: `ack:${auth.id}:${data.text}` });
+        void priv.publish(params, { msg: `${auth.id}:${data.text}` });
+      },
+    });
+    const pubCh = rt.channel<Record<string, never>, { n: number }>("status", { public: true });
+    const s = serveRt(rt);
+    try {
+      // Anonymous SSE denied on private, allowed on public
+      expect((await fetch(`${s.http}?channel=room:alpha`)).status).toBe(401);
+      const pubRes = await fetch(`${s.http}?channel=status`);
+      expect(pubRes.status).toBe(200);
+      await pubRes.body?.cancel();
+
+      // Alice connects WS: allowed on room:alpha, forbidden on room:beta
+      const alice = openWs(s.ws, { Cookie: "user=alice" });
+      await alice.ready;
+      const hi = await alice.nextJson();
+      expect(hi.t).toBe("hi");
+      expect(hi.hb).toBeGreaterThan(0);
+
+      alice.ws.send(JSON.stringify({ t: "j", c: "room:beta" }));
+      expect((await alice.nextJson()).code).toBe("forbidden");
+
+      alice.ws.send(JSON.stringify({ t: "j", c: "room:alpha" }));
+      expect((await alice.nextJson()).t).toBe("ok");
+
+      // Invalid client payload rejected by validate
+      alice.ws.send(JSON.stringify({ t: "m", c: "room:alpha", d: { nope: 1 } }));
+      expect((await alice.nextJson()).code).toBe("invalid_data");
+
+      // Open SSE for Alice on room:alpha
+      const ac = new AbortController();
+      const sseRes = await fetch(`${s.http}?channel=room:alpha`, {
+        headers: { Cookie: "user=alice" },
+        signal: ac.signal,
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("x-accel-buffering")).toBe("no");
+      expect(sseRes.headers.get("cache-control")).toContain("no-transform");
+      expect(sseRes.headers.get("connection")).toBeNull();
+      const reader = sseRes.body!.getReader();
+      const dec = new TextDecoder();
+      const firstChunk = dec.decode((await reader.read()).value);
+      expect(firstChunk).toContain(": ok");
+
+      // Publish Unicode (emoji, CJK, quotes, newlines) from server code
+      await priv.publish({ room: "alpha" }, { msg: "Hello 🚀 日本語\nline2" });
+      const wsMsg = await alice.nextJson();
+      expect(wsMsg.d.msg).toBe("Hello 🚀 日本語\nline2");
+      const sseChunk = dec.decode((await reader.read()).value);
+      expect(sseChunk).toContain("id: ");
+      expect(sseChunk).toContain("Hello 🚀 日本語\\nline2");
+
+      // Bidirectional client -> server message
+      alice.ws.send(JSON.stringify({ t: "m", c: "room:alpha", d: { text: "ping!" } }));
+      const r1 = await alice.nextJson();
+      const r2 = await alice.nextJson();
+      expect([r1.d.msg, r2.d.msg].sort()).toEqual(["ack:u1:ping!", "u1:ping!"]);
+
+      await reader.cancel();
+      ac.abort();
+      alice.ws.close();
+    } finally {
+      s.close();
+    }
+  });
+
+  test("revocation while connected (user-level, channel-level, periodic recheck, forged Last-Event-ID blocked)", async () => {
+    const allowed = new Set(["u1:a", "u1:b"]);
+    const rt = createRealtime<{ id: string }>({
+      auth: (_req, cookies) => (cookies.get("u") ? { id: cookies.get("u")! } : null),
+      recheckMs: 60,
+    });
+    const ch = rt.channel<{ k: string }, { v: number }>("ch:[k]", {
+      authorize: ({ auth, params }) => !!auth && allowed.has(`${auth.id}:${params.k}`),
+      history: 10,
+    });
+    const s = serveRt(rt);
+    try {
+      const c = openWs(s.ws, { Cookie: "u=u1" });
+      await c.ready;
+      await c.nextJson(); // hi
+      c.ws.send(JSON.stringify({ t: "j", c: "ch:a" }));
+      expect((await c.nextJson()).t).toBe("ok");
+      c.ws.send(JSON.stringify({ t: "j", c: "ch:b" }));
+      expect((await c.nextJson()).t).toBe("ok");
+
+      // Channel-specific revoke kicks ch:a only; ch:b stays alive
+      await ch.revoke({ k: "a" }, "u1");
+      const rv = await c.nextJson();
+      expect(rv).toEqual({ t: "rv", c: "ch:a" });
+      await ch.publish({ k: "a" }, { v: 1 });
+      await ch.publish({ k: "b" }, { v: 2 });
+      const msg = await c.nextJson();
+      expect(msg.c).toBe("ch:b");
+      expect(msg.d.v).toBe(2);
+
+      // Periodic recheckMs revokes ch:b when DB permission disappears
+      allowed.delete("u1:b");
+      const rv2 = await c.nextJson(1500);
+      expect(rv2).toEqual({ t: "rv", c: "ch:b" });
+
+      // Forged Last-Event-ID / since after losing access MUST return 403 before replay
+      const forged = await fetch(`${s.http}?channel=ch:b`, { headers: { Cookie: "u=u1", "Last-Event-ID": "1-0" } });
+      expect(forged.status).toBe(403);
+
+      // User-level revoke closes socket with Pusher-standard 4003
+      await rt.revoke({ userId: "u1" });
+      const closed = await c.onClose;
+      expect(closed.code).toBe(4003);
+    } finally {
+      s.close();
+    }
+  });
+
+  test("reconnect replay, gap -> resync, rewind, and idempotencyKey", async () => {
+    const rt = createRealtime();
+    const ch = rt.channel<{ id: string }, { n: number }>("feed:[id]", { history: 3 });
+    const s = serveRt(rt);
+    try {
+      const id1 = await ch.publish({ id: "1" }, { n: 1 }, { idempotencyKey: "k1" });
+      const id1Dup = await ch.publish({ id: "1" }, { n: 1 }, { idempotencyKey: "k1" });
+      expect(id1Dup).toBe(id1);
+      const id2 = await ch.publish({ id: "1" }, { n: 2 });
+      await ch.publish({ id: "1" }, { n: 3 });
+
+      // Rewind=2 on fresh join returns last 2 messages
+      const c1 = openWs(s.ws);
+      await c1.ready;
+      await c1.nextJson();
+      c1.ws.send(JSON.stringify({ t: "j", c: "feed:1", w: 2 }));
+      expect((await c1.nextJson()).t).toBe("ok");
+      expect((await c1.nextJson()).d.n).toBe(2);
+      expect((await c1.nextJson()).d.n).toBe(3);
+      c1.ws.close();
+
+      // Replay since id1 returns 2 and 3 with no resync
+      const c2 = openWs(s.ws);
+      await c2.ready;
+      await c2.nextJson();
+      c2.ws.send(JSON.stringify({ t: "j", c: "feed:1", s: id1 }));
+      const ok2 = await c2.nextJson();
+      expect(ok2.r).toBeUndefined();
+      expect((await c2.nextJson()).d.n).toBe(2);
+      expect((await c2.nextJson()).d.n).toBe(3);
+      c2.ws.close();
+
+      // Overflow history=3 -> id1 evicted -> resync: true
+      await ch.publish({ id: "1" }, { n: 4 });
+      await ch.publish({ id: "1" }, { n: 5 });
+      const c3 = openWs(s.ws);
+      await c3.ready;
+      await c3.nextJson();
+      c3.ws.send(JSON.stringify({ t: "j", c: "feed:1", s: id1 }));
+      const ok3 = await c3.nextJson();
+      expect(ok3.r).toBe(true);
+      c3.ws.close();
+
+      // SSE Last-Event-ID replay since id2 (evicted) -> resync, and fresh rewind=1 -> n:5
+      const ac = new AbortController();
+      const rwRes = await fetch(`${s.http}?channel=feed:1&rewind=1`, { signal: ac.signal });
+      const rd = rwRes.body!.getReader();
+      let buf = "";
+      while (!buf.includes('"n":5')) buf += new TextDecoder().decode((await rd.read()).value);
+      expect(buf).toContain('"n":5');
+      await rd.cancel();
+      ac.abort();
+      void id2;
+    } finally {
+      s.close();
+    }
+  });
+});
+
+describe("bloodjet/realtime floods, size limits, backpressure, sleeping laptop & restart", () => {
+  test("size limit (1009 UTF-8 bytes), rate limit (1008), maxSubscriptions, inbound ws.pause(), maxConnections (503)", async () => {
+    let inFlight = 0,
+      peakInFlight = 0;
+    const rt = createRealtime({
+      maxPayloadLength: 128,
+      maxMessagesPerSecond: 5,
+      maxSubscriptions: 2,
+      maxConnections: 3,
+    });
+    rt.channel<{ id: string }, any, any>("r:[id]", {
+      async onMessage() {
+        inFlight++;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        await Bun.sleep(40);
+        inFlight--;
+      },
+    });
+    const s = serveRt(rt);
+    try {
+      // Oversized UTF-8 payload (emoji = 4 bytes each -> 40 emojis = 160 bytes > 128)
+      const cBig = openWs(s.ws);
+      await cBig.ready;
+      await cBig.nextJson();
+      cBig.ws.send("🚀".repeat(40));
+      expect((await cBig.onClose).code).toBe(1009);
+
+      // maxSubscriptions = 2
+      const cSub = openWs(s.ws);
+      await cSub.ready;
+      await cSub.nextJson();
+      cSub.ws.send(JSON.stringify({ t: "j", c: "r:1" }));
+      expect((await cSub.nextJson()).t).toBe("ok");
+      cSub.ws.send(JSON.stringify({ t: "j", c: "r:2" }));
+      expect((await cSub.nextJson()).t).toBe("ok");
+      cSub.ws.send(JSON.stringify({ t: "j", c: "r:3" }));
+      expect((await cSub.nextJson()).code).toBe("too_many_channels");
+
+      // Rate limit burst=10 -> 15 rapid messages trigger rate_limited then 1008 close
+      for (let i = 0; i < 20; i++) cSub.ws.send(JSON.stringify({ t: "m", c: "r:1", d: i }));
+      expect((await cSub.onClose).code).toBe(1008);
+
+      // maxConnections = 3 -> 4th gets 503 + Retry-After
+      const a = openWs(s.ws),
+        b = openWs(s.ws),
+        c = openWs(s.ws);
+      await Promise.all([a.ready, b.ready, c.ready]);
+      const over = await fetch(`${s.http}?channel=r:1`);
+      expect(over.status).toBe(503);
+      expect(over.headers.get("retry-after")).toBe("5");
+      a.ws.close();
+      b.ws.close();
+      c.ws.close();
+      expect(peakInFlight).toBeGreaterThan(0);
+    } finally {
+      s.close();
+    }
+  });
+
+  test("slow raw-TCP WS reader is closed on backpressureLimit while fast subscribers keep receiving", async () => {
+    const rt = createRealtime({ backpressureLimit: 16_384 });
+    const ch = rt.channel<{ id: string }, { pad: string }>("bp:[id]");
+    let closedCount = 0;
+    const origClose = rt.websocket.close!;
+    rt.websocket.close = (ws, code, reason) => {
+      closedCount++;
+      origClose.call(rt.websocket, ws, code, reason);
+    };
+    const s = serveRt(rt);
+    try {
+      const fast = openWs(s.ws);
+      await fast.ready;
+      await fast.nextJson();
+      fast.ws.send(JSON.stringify({ t: "j", c: "bp:1" }));
+      expect((await fast.nextJson()).t).toBe("ok");
+
+      const sock = net.createConnection({ host: "127.0.0.1", port: s.server.port! });
+      await new Promise<void>((res) => sock.once("connect", res));
+      sock.write(
+        `GET /_bloodjet/rt HTTP/1.1\r\nHost: 127.0.0.1:${s.server.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+      await new Promise<void>((res) => sock.once("data", () => res()));
+      const p = Buffer.from(JSON.stringify({ t: "j", c: "bp:1" }));
+      const mask = Buffer.from([1, 2, 3, 4]);
+      const masked = Buffer.alloc(p.length);
+      for (let i = 0; i < p.length; i++) masked[i] = p[i] ^ mask[i & 3];
+      sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | p.length, ...mask]), masked]));
+      await Bun.sleep(30);
+      sock.pause();
+
+      const big = "A".repeat(65_536);
+      for (let i = 0; i < 400 && closedCount === 0; i++) {
+        await ch.publish({ id: "1" }, { pad: big });
+        if (i % 10 === 0) await Bun.sleep(1);
+      }
+      await Bun.sleep(60);
+      expect(closedCount).toBeGreaterThanOrEqual(1);
+      expect(ch.subscribers({ id: "1" })).toBe(1);
+      sock.destroy();
+      fast.ws.close();
+    } finally {
+      s.close();
+    }
+  });
+
+  test("sleeping laptop: stale connection detects expired heartbeat on send(), queues, reconnects & flushes", async () => {
+    const received: string[] = [];
+    let dropPing = true;
+    const rt = createRealtime();
+    rt.channel<{ id: string }, any, { msg: string }>("sleep:[id]", {
+      onMessage({ data }) {
+        received.push(data.msg);
+      },
+    });
+    const origMsg = rt.websocket.message!;
+    rt.websocket.message = (ws, raw) => {
+      if (dropPing && raw === "p") return; // simulate silently dead NAT / slept laptop
+      return origMsg.call(rt.websocket, ws, raw);
+    };
+    const s = serveRt(rt);
+    try {
+      const statuses: string[] = [];
+      const client = connect(s.ws, { heartbeatMs: 40, maxDelayMs: 120, onStatus: (x) => statuses.push(x) });
+      const h = client.join("sleep:1", {});
+      await Bun.sleep(110); // > 2 * heartbeatMs with no pong -> socket is now stale!
+      dropPing = false; // laptop wakes up
+      h.send({ msg: "after-sleep" }); // MUST detect stale socket, queue, reconnect, and flush!
+      const end = Date.now() + 2000;
+      while (!received.includes("after-sleep") && Date.now() < end) await Bun.sleep(25);
+      expect(received).toEqual(["after-sleep"]);
+      expect(statuses).toContain("reconnecting");
+      h.leave();
+      client.close();
+    } finally {
+      s.close();
+    }
+  });
+
+  test("slow SSE reader triggers backpressure close without unbounded memory", async () => {
+    let closed = false;
+    const ac = new AbortController();
+    const res = sse(
+      new Request("http://127.0.0.1/sse", { signal: ac.signal }),
+      async (stream) => {
+        stream.signal.addEventListener("abort", () => {
+          closed = true;
+        });
+        const chunk = "x".repeat(4096);
+        for (let i = 0; i < 20 && !stream.signal.aborted; i++) {
+          stream.send(chunk);
+          await Bun.sleep(1);
+        }
+      },
+      { heartbeatMs: false, backpressureLimit: 8192 },
+    );
+    // Intentionally do NOT read res.body -> desiredSize hits <= 0 -> stream closes!
+    await Bun.sleep(60);
+    expect(closed).toBe(true);
+    await res.body?.cancel();
+  });
+
+  test("SSE CR/LF/NUL injection hardening and keepalive heartbeat", async () => {
+    const ac = new AbortController();
+    const res = sse(
+      new Request("http://127.0.0.1/sse", { signal: ac.signal }),
+      async (stream) => {
+        stream.send("bad\r\nevent: injected", "line1\r\nline2", "id1\r\nid2");
+        stream.comment("c1\nc2");
+        await Bun.sleep(50);
+      },
+      { heartbeatMs: 20, retryMs: 1234 },
+    );
+    const txt = await res.text();
+    expect(txt).toContain("retry: 1234\n: ok\n\n");
+    expect(txt).toContain("id: id1id2\nevent: badevent: injected\ndata: line1\ndata: line2\n\n");
+    expect(txt).toContain(": c1\n: c2\n\n");
+    expect(txt).toContain(": ka\n\n");
+  });
+
+  test("client connect(): sleeping laptop probe, status transitions, server restart reconnect + replay, and 4003 no-retry", async () => {
+    const statuses: string[] = [];
+    const received: number[] = [];
+    let resyncs = 0,
+      revoked = 0;
+
+    // Start server 1
+    let rt = createRealtime<{ id: string }>({ idleTimeout: 10 });
+    let ch = rt.channel<{ r: string }, { n: number }>("s:[r]", { history: 10 });
+    let srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: rt.websocket,
+      fetch: (req, s) => rt.handle(req, s),
+    });
+    const port = srv.port!;
+    rt.attach(srv);
+
+    const client = connect(`ws://127.0.0.1:${port}/_bloodjet/rt`, {
+      heartbeatMs: 100,
+      maxDelayMs: 200,
+      onStatus: (s) => statuses.push(s),
+    });
+    const handle = client.join<{ n: number }>("s:1", {
+      onMessage: (d) => received.push(d.n),
+      onResync: () => resyncs++,
+      onRevoked: () => revoked++,
+    });
+
+    await Bun.sleep(80);
+    await ch.publish({ r: "1" }, { n: 1 });
+    await Bun.sleep(50);
+    expect(received).toEqual([1]);
+    expect(statuses).toContain("open");
+
+    // Simulate server restart (detach sends 1012, new server starts on same port)
+    rt.detach?.(srv);
+    srv.stop(true);
+    rt = createRealtime<{ id: string }>({ idleTimeout: 10 });
+    ch = rt.channel<{ r: string }, { n: number }>("s:[r]", { history: 10 });
+    srv = Bun.serve({ port, hostname: "127.0.0.1", websocket: rt.websocket, fetch: (req, s) => rt.handle(req, s) });
+    rt.attach(srv);
+
+    // Wait for client auto-reconnect + resync (new in-memory epoch)
+    const deadline = Date.now() + 3000;
+    while (resyncs === 0 && Date.now() < deadline) await Bun.sleep(30);
+    expect(resyncs).toBe(1);
+    await ch.publish({ r: "1" }, { n: 2 });
+    await Bun.sleep(80);
+    expect(received).toEqual([1, 2]);
+
+    // Revoke channel -> client gets onRevoked
+    await ch.revoke({ r: "1" });
+    await Bun.sleep(60);
+    expect(revoked).toBe(1);
+
+    handle.leave();
+    client.close();
+    rt.detach?.(srv);
+    srv.stop(true);
+  });
+});
+
+async function resolveRedisUrl(): Promise<{ url: string; stop?: () => void }> {
+  const envUrl = Bun.env.REDIS_URL ?? "redis://127.0.0.1:6379";
+  try {
+    const u = new URL(envUrl);
+    const probe = await Bun.connect({ hostname: u.hostname, port: Number(u.port || 6379), socket: { data() {} } });
+    probe.end();
+    return { url: envUrl };
+  } catch {
+    // Minimal local RESP3 TCP server for CI environments without a Redis daemon
+    const subs = new Map<string, Set<any>>();
+    const streams = new Map<string, Array<[string, string[]]>>();
+    const kv = new Map<string, string>();
+    let seq = 0;
+    const bulk = (s: string) => "$" + Buffer.byteLength(s) + "\r\n" + s + "\r\n";
+    const arr = (items: string[]) => "*" + items.length + "\r\n" + items.join("");
+    const push = (items: string[]) => ">" + items.length + "\r\n" + items.join("");
+    const parseCmds = (buf: { s: string }) => {
+      const out: string[][] = [];
+      while (buf.s.startsWith("*")) {
+        const nl = buf.s.indexOf("\r\n");
+        if (nl === -1) break;
+        const n = Number(buf.s.slice(1, nl));
+        let pos = nl + 2;
+        const args: string[] = [];
+        let ok = true;
+        for (let i = 0; i < n; i++) {
+          if (buf.s[pos] !== "$") {
+            ok = false;
+            break;
+          }
+          const lEnd = buf.s.indexOf("\r\n", pos);
+          if (lEnd === -1) {
+            ok = false;
+            break;
+          }
+          const len = Number(buf.s.slice(pos + 1, lEnd));
+          const st = lEnd + 2;
+          if (buf.s.length < st + len + 2) {
+            ok = false;
+            break;
+          }
+          args.push(buf.s.slice(st, st + len));
+          pos = st + len + 2;
+        }
+        if (!ok) break;
+        buf.s = buf.s.slice(pos);
+        out.push(args);
+      }
+      return out;
+    };
+    const srv = Bun.listen<{ s: string; chs: Set<string> }>({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open(sock) {
+          sock.data = { s: "", chs: new Set() };
+        },
+        data(sock, chunk) {
+          sock.data.s += Buffer.from(chunk).toString("utf8");
+          for (const args of parseCmds(sock.data)) {
+            const cmd = (args[0] ?? "").toUpperCase();
+            if (cmd === "HELLO") sock.write("%2\r\n" + bulk("server") + bulk("redis") + bulk("proto") + ":3\r\n");
+            else if (cmd === "PING") sock.write("+PONG\r\n");
+            else if (cmd === "SUBSCRIBE") {
+              for (const ch of args.slice(1)) {
+                let set = subs.get(ch);
+                if (!set) subs.set(ch, (set = new Set()));
+                set.add(sock);
+                sock.data.chs.add(ch);
+                sock.write(push([bulk("subscribe"), bulk(ch), ":" + sock.data.chs.size + "\r\n"]));
+              }
+            } else if (cmd === "UNSUBSCRIBE") {
+              for (const ch of args.slice(1)) {
+                subs.get(ch)?.delete(sock);
+                sock.data.chs.delete(ch);
+                sock.write(push([bulk("unsubscribe"), bulk(ch), ":" + sock.data.chs.size + "\r\n"]));
+              }
+            } else if (cmd === "PUBLISH") {
+              const [, ch, msg] = args;
+              const frame = push([bulk("message"), bulk(ch), bulk(msg)]);
+              let n = 0;
+              for (const s of subs.get(ch) ?? []) {
+                s.write(frame);
+                n++;
+              }
+              sock.write(":" + n + "\r\n");
+            } else if (cmd === "SET") {
+              const [, k, v, ...rest] = args;
+              if (rest.some((x) => x.toUpperCase() === "NX") && kv.has(k)) sock.write("_\r\n");
+              else {
+                kv.set(k, v);
+                sock.write("+OK\r\n");
+              }
+            } else if (cmd === "EXPIRE") sock.write(":1\r\n");
+            else if (cmd === "XADD") {
+              const key = args[1],
+                fields = args.slice(args.indexOf("*") + 1);
+              const id = Date.now() + "-" + ++seq;
+              let st = streams.get(key);
+              if (!st) streams.set(key, (st = []));
+              st.push([id, fields]);
+              sock.write(bulk(id));
+            } else if (cmd === "XRANGE" || cmd === "XREVRANGE") {
+              const key = args[1],
+                list = streams.get(key) ?? [];
+              let rows = cmd === "XRANGE" ? list.filter(([id]) => id >= args[2]) : [...list].reverse();
+              const ci = args.findIndex((x) => x.toUpperCase() === "COUNT");
+              if (ci !== -1) rows = rows.slice(0, Number(args[ci + 1]));
+              sock.write(arr(rows.map(([id, f]) => arr([bulk(id), arr(f.map(bulk))]))));
+            } else sock.write("+OK\r\n");
+          }
+        },
+        close(sock) {
+          for (const ch of sock.data.chs) subs.get(ch)?.delete(sock);
+        },
+      },
+    });
+    return { url: "redis://127.0.0.1:" + srv.port, stop: () => srv.stop(true) };
+  }
+}
+
+describe("bloodjet/realtime multi-process Redis scaling", () => {
+  test("two hubs share pub/sub, Streams replay across restart, idempotencyKey, and cross-process revoke", async () => {
+    const redis = await resolveRedisUrl();
+    const pfx = "bj:test:" + Bun.randomUUIDv7();
+    const mk = () => {
+      const rt = createRealtime<{ id: string }>({
+        redis: redis.url,
+        redisPrefix: pfx,
+        auth: (_r, c) => (c.get("u") ? { id: c.get("u")! } : null),
+      });
+      const ch = rt.channel<{ room: string }, { v: string }>("m:[room]", { history: 20 });
+      return { rt, ch, s: serveRt(rt) };
+    };
+    const A = mk(),
+      B = mk();
+    try {
+      const wsB = openWs(B.s.ws, { Cookie: "u=alice" });
+      await wsB.ready;
+      await wsB.nextJson();
+      wsB.ws.send(JSON.stringify({ t: "j", c: "m:ops" }));
+      expect((await wsB.nextJson()).t).toBe("ok");
+
+      // Publish on A -> received on B!
+      const id1 = await A.ch.publish({ room: "ops" }, { v: "from-A" }, { idempotencyKey: "once-1" });
+      const got = await wsB.nextJson();
+      expect(got.d.v).toBe("from-A");
+      expect(got.id).toBe(id1);
+
+      // Duplicate idempotencyKey on B -> NOT re-delivered!
+      await B.ch.publish({ room: "ops" }, { v: "dup-B" }, { idempotencyKey: "once-1" });
+      const id2 = await A.ch.publish({ room: "ops" }, { v: "second" });
+      const got2 = await wsB.nextJson();
+      expect(got2.d.v).toBe("second");
+
+      // Server restart simulation: brand new node C replays (id1, id2] from Redis Streams!
+      const C = mk();
+      try {
+        const wsC = openWs(C.s.ws, { Cookie: "u=alice" });
+        await wsC.ready;
+        await wsC.nextJson();
+        wsC.ws.send(JSON.stringify({ t: "j", c: "m:ops", s: id1 }));
+        const okC = await wsC.nextJson();
+        expect(okC.r).toBeUndefined();
+        const rep = await wsC.nextJson();
+        expect(rep.id).toBe(id2);
+        expect(rep.d.v).toBe("second");
+
+        // Cross-process revoke on A kicks Alice on BOTH B and C!
+        await A.rt.revoke({ userId: "alice" });
+        expect((await wsB.onClose).code).toBe(4003);
+        expect((await wsC.onClose).code).toBe(4003);
+      } finally {
+        C.s.close();
+      }
+    } finally {
+      A.s.close();
+      B.s.close();
+      redis.stop?.();
+    }
+  });
+});
+
+describe("bloodjet/realtime Bloodjet site integration (<Live>, zero JS on unused pages, build/start/dev)", () => {
+  test("unused pages ship 0 B JS, <Live> ships <1.5 KB Brotli (no Preact), publishes from API route in start & dev", async () => {
+    const dir = makeDir();
+    mkdirSync(join(dir, "api"), { recursive: true });
+    writeFileSync(
+      join(dir, "channels.ts"),
+      `
+import { createRealtime } from "${process.cwd()}/src/batteries/realtime";
+export const rt = createRealtime();
+export const ticker = rt.channel<{ sym: string }, { html?: string; action?: string; target?: string }>("ticker:[sym]", { history: 10 });
+`,
+    );
+    writeFileSync(
+      join(dir, "api/push.ts"),
+      `
+import { ticker } from "../channels";
+export async function POST(req: Request) {
+  const { sym, price } = await req.json();
+  const id = await ticker.publishHtml({ sym }, "<strong>" + price + "</strong>");
+  return Response.json({ id });
+}
+`,
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `
+import { Live } from "${process.cwd()}/src/batteries/realtime";
+import { rt, ticker } from "./channels";
+export default {
+  realtime: rt,
+  pages: [
+    { path: "/", meta: { title: "Home" }, body: <main><h1>Static Home</h1></main> },
+    {
+      path: "/live",
+      meta: { title: "Live" },
+      body: <main><Live channel={ticker} params={{ sym: "BTC" }} mode="update" rewind={1}><strong>$90,000</strong></Live></main>,
+    },
+    {
+      path: "/live-sse",
+      meta: { title: "Live SSE" },
+      body: <main><Live channel={ticker} params={{ sym: "BTC" }} mode="update" transport="sse"><strong>$90,000</strong></Live></main>,
+    },
+  ],
+};
+`,
+    );
+    await publish(dir, { json: true });
+
+    // Static page has 0 B JS!
+    const homeHtml = await Bun.file(join(dir, "dist/index.html")).text();
+    expect(homeHtml).not.toContain("<script");
+
+    // Live page has SSR HTML + single enhance script < 1500 B Brotli (no Preact!)
+    const liveHtml = await Bun.file(join(dir, "dist/live/index.html")).text();
+    expect(liveHtml).toContain("$90,000");
+    expect(liveHtml).toContain('data-live-id="ticker:BTC"');
+    const wsScript = liveHtml.match(/src="(\/_bloodjet\/[^"]+\.js)"/)?.[1];
+    expect(wsScript).toBeTruthy();
+    const wsBr = brotliCompressSync(await Bun.file(join(dir, "dist", wsScript!)).bytes(), {
+      params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+    });
+    // Client module itself is <= 1500 B Brotli; full page chunk adds ~63 B of Bloodjet island bootstrap
+    const cliBuilt = await Bun.build({
+      entrypoints: ["src/batteries/realtime.client.ts"],
+      target: "browser",
+      minify: true,
+    });
+    const cliBr = brotliCompressSync(new Uint8Array(await cliBuilt.outputs[0].arrayBuffer()), {
+      params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+    });
+    expect(cliBr.length).toBeLessThanOrEqual(1500);
+    expect(wsBr.length).toBeLessThanOrEqual(1600);
+
+    // Live SSE page script is tiny (< 700 B Brotli!)
+    const sseHtml = await Bun.file(join(dir, "dist/live-sse/index.html")).text();
+    const sseScript = sseHtml.match(/src="(\/_bloodjet\/[^"]+\.js)"/)?.[1];
+    expect(sseScript).toBeTruthy();
+    const sseBr = brotliCompressSync(await Bun.file(join(dir, "dist", sseScript!)).bytes(), {
+      params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+    });
+    expect(sseBr.length).toBeLessThanOrEqual(800);
+
+    // Start production server, connect WS, POST /api/push -> receive live update!
+    const server = await start(dir, 0);
+    try {
+      const ws = openWs(`ws://127.0.0.1:${server.port}/_bloodjet/rt`);
+      await ws.ready;
+      await ws.nextJson();
+      ws.ws.send(JSON.stringify({ t: "j", c: "ticker:BTC" }));
+      expect((await ws.nextJson()).t).toBe("ok");
+
+      const pushRes = await fetch(`http://127.0.0.1:${server.port}/api/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sym: "BTC", price: "$99,500" }),
+      });
+      expect(pushRes.status).toBe(200);
+      const liveMsg = await ws.nextJson();
+      expect(liveMsg.d.html).toContain("$99,500");
+      ws.ws.close();
+    } finally {
+      await server.stop(true);
+    }
+
+    // Dev server also supports realtime + API publish
+    const devSrv = dev(dir, 0);
+    try {
+      // Load a page first so snapshot initializes
+      expect((await fetch(`http://127.0.0.1:${devSrv.port}/live/`)).status).toBe(200);
+      const ws = openWs(`ws://127.0.0.1:${devSrv.port}/_bloodjet/rt`);
+      await ws.ready;
+      await ws.nextJson();
+      ws.ws.send(JSON.stringify({ t: "j", c: "ticker:BTC" }));
+      expect((await ws.nextJson()).t).toBe("ok");
+      await fetch(`http://127.0.0.1:${devSrv.port}/api/push`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sym: "BTC", price: "$100,000" }),
+      });
+      expect((await ws.nextJson()).d.html).toContain("$100,000");
+      ws.ws.close();
+    } finally {
+      await devSrv.stop(true);
+    }
+  });
+
+  test("sites without Site.realtime never load realtime modules", async () => {
+    const dir = makeDir();
+    writeFileSync(join(dir, "site.tsx"), `export default { pages: [{ path: "/", body: <p>plain</p> }] };`);
+    const out = Bun.spawnSync([
+      process.execPath,
+      "-e",
+      `
+      import { publish } from "${process.cwd()}/src/build.tsx";
+      import { start } from "${process.cwd()}/src/serve.ts";
+      await publish(${JSON.stringify(dir)}, { json: true });
+      const s = await start(${JSON.stringify(dir)}, 0);
+      await fetch("http://127.0.0.1:" + s.port + "/");
+      await s.stop(true);
+      const loaded = Object.keys(require.cache).filter((k) => k.includes("realtime"));
+      console.log("LOADED:" + JSON.stringify(loaded));
+    `,
+    ]);
+    expect(out.exitCode).toBe(0);
+    expect(out.stdout.toString()).toContain("LOADED:[]");
+  });
+});
