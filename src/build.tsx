@@ -250,12 +250,12 @@ export async function compile(
   const build = {
     optimize: images.optimize, before, next, changed, config,
     publicPaths: report ? new Set(files.keys()) : undefined,
-    async links(clients: Client[], page: Page) {
+    async links(clients: Client[], page: Page, hasPersonal?: boolean) {
       if (clients.length) await resolveClientExports(root, clients);
       const styles = await Promise.all([site.style, page.style].filter(Boolean).map((p) => link(resolveStyle(p!))));
       const entry = root + "/.bloodjet.js";
       const join = (urls: string[]) => [...new Set([...styles.flat(), ...urls])];
-      const urls = join(clients.length ? await link(entry, clients, !!page.render) : []);
+      const urls = join(clients.length ? await link(entry, clients, !!(page.render || hasPersonal)) : []);
       if (!next || config.publicAssetPrefix !== assetPrefix || !clients.some((c) => c.mode !== "enhance")) return { urls };
       next.refresh ??= await (cache.refresh ?? refreshRuntime(root));
       files.set(next.refresh.url, next.refresh.file);
@@ -285,8 +285,8 @@ export async function compile(
     const job = document(root, site, page, manifest, build);
     const built = timeoutMs !== undefined ? await withTimeout(job, timeoutMs, page.path) : await job;
     if (!built.blob) throw new Error("Missing static document");
-    let js = built.inlineBytes;
-    for (const u of built.urls) if (u.endsWith(".js")) js += files.get(toLocalKey(u))!.size;
+    let js = built.inlineBytes ?? 0;
+    for (const u of built.urls ?? []) if (u.endsWith(".js")) js += files.get(toLocalKey(u))!.size;
     if (site.maxClientBytes !== undefined && js > site.maxClientBytes)
       throw new Error(`${page.path} needs ${js} initial JS bytes, exceeding maxClientBytes (${site.maxClientBytes})`);
     paths.set(output, js);

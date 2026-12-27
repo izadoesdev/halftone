@@ -1,12 +1,14 @@
 /** @jsxImportSource preact */
 import {
   Component,
+  Fragment,
+  h,
   type ComponentChildren,
   type ComponentType,
   type JSX,
 } from "preact";
 import { useContext } from "preact/hooks";
-import { Deferred, IdScope, Islands, type DeferError, type Mode } from "./internal";
+import { Deferred, IdScope, Islands, PersonalCtx, type DeferError, type Mode, type PersonalLoad } from "./internal";
 import { encodeProps } from "./props";
 import type {
   HeaderRule,
@@ -263,6 +265,39 @@ export function Defer(
   return (
     <div data-defer={start(children, error, context)} style="display:contents">
       {start.streams ? fallback : null}
+    </div>
+  );
+}
+
+/**
+ * Render visitor-specific content inside a cached (static or revalidate) or live page.
+ * Never runs during static builds, shared cache refreshes, Markdown twins, or llms.txt generation.
+ * Without fallback: streams in-order in the same response (0 B browser JS, 0 CLS, works without JS).
+ * With fallback: flushes the cached shell + fallback immediately and streams the personal part in the same response.
+ */
+export function Personal(
+  {
+    children,
+    fallback,
+    error,
+  }: {
+    children: PersonalLoad;
+    fallback?: ComponentChildren;
+    error?: DeferError;
+  },
+  context: object = {},
+) {
+  const start = useContext(PersonalCtx);
+  const islands = useContext(Islands);
+  if (!start || !islands || islands === "nested") {
+    throw new Error("Use Personal inside a page and outside islands");
+  }
+  const hasFallback = fallback !== undefined;
+  const [id, marker] = start(children, error, context, hasFallback);
+  if (!hasFallback) return h(Fragment, { key: marker, UNSTABLE_comment: marker } as never);
+  return (
+    <div data-defer={`p${id}`} style="display:contents">
+      {fallback}
     </div>
   );
 }

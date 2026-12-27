@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 import { Component, createContext, type ComponentChildren } from "preact";
+import type { Context } from "./index";
 
 export type Mode = "load" | "visible" | "idle" | "only" | `media:${string}` | "enhance";
 export type DeferError = ComponentChildren | ((error: Error) => ComponentChildren);
@@ -33,3 +34,28 @@ type Start = {
 
 /** @internal Collects slow parts of the document being rendered. */
 export const Deferred = /* @__PURE__ */ createContext<Start | null>(null);
+
+export type PersonalLoad = (
+  request: Request,
+  context: Context,
+  signal: AbortSignal,
+) => ComponentChildren | Promise<ComponentChildren>;
+
+export type PersonalSlot = {
+  id: number;
+  load: PersonalLoad;
+  error: DeferError | undefined;
+  context: object;
+  hasFallback: boolean;
+  marker: string;
+};
+
+type PersonalStart = (
+  load: PersonalLoad,
+  error: DeferError | undefined,
+  context: object,
+  hasFallback: boolean,
+) => [number, string];
+
+/** @internal Collects per-visitor personal holes that never enter shared caches or static output. */
+export const PersonalCtx = /* @__PURE__ */ createContext<PersonalStart | null>(null);

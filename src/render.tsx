@@ -6,8 +6,9 @@ import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import type { Media } from "./images";
-import { forbidden, notFound, unauthorized, type BodyAttrs, type Layout, type Middleware, type Page, type Site, type View } from "./index";
-import { Deferred, IdScope, Islands, type DeferError, type Mode } from "./internal";
+import { forbidden, notFound, unauthorized, type BodyAttrs, type Context, type Layout, type Middleware, type Page, type Site, type View } from "./index";
+import { Deferred, IdScope, Islands, PersonalCtx, type DeferError, type Mode, type PersonalLoad, type PersonalSlot } from "./internal";
+import type { Parts } from "./delivery";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
 import {
@@ -102,7 +103,7 @@ export async function mapPool<T>(items: T[], limit: number, fn: (item: T, index:
 }
 
 export type Client = { path: string; mode: Mode; typed?: boolean; exportName?: string; ref?: unknown; name?: string };
-type Route = { urls: string[]; clients: string[] };
+type Route = { urls: string[]; clients: string[]; personal?: boolean };
 export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media>; middleware?: boolean };
 export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
 export type CachedPage = { signature: string; blob: Blob; inlineBytes: number; refs: Map<string, OptimizedAsset> };
@@ -369,6 +370,11 @@ export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boo
   };
 }
 
+export type PersonalRenderer = (
+  request: Request,
+  context: Context,
+) => { html: string; parts?: Parts } | Promise<{ html: string; parts?: Parts }>;
+
 export type Live = {
   view: View;
   path: string;
@@ -377,6 +383,8 @@ export type Live = {
   dev: boolean;
   stream: boolean;
   signal?: AbortSignal;
+  /** Visitor request + context when rendering a live page (omitted during anonymous shared shell capture). */
+  visitor?: { request: Request; context: Context };
   prepared?: PreparedLive;
 };
 
@@ -412,7 +420,10 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   } catch (error) {
     if (error instanceof Error) {
       if (error.message.includes("renderToStringAsync")) return null;
-      if (error.message === "Use Defer inside a page and outside islands") {
+      if (
+        error.message === "Use Defer inside a page and outside islands" ||
+        error.message === "Use Personal inside a page and outside islands"
+      ) {
         prep.hasDefer = true;
         return null;
       }
@@ -436,7 +447,7 @@ export async function document(
   page: Page,
   manifest: Manifest,
   build?: {
-    links: (clients: Client[], page: Page) => Promise<{ urls: string[]; dev?: string[] }>;
+    links: (clients: Client[], page: Page, hasPersonal?: boolean) => Promise<{ urls: string[]; dev?: string[] }>;
     optimize: (src: string, width: number | undefined, extra: string, picture: boolean) => Promise<OptimizedAsset>;
     before?: RenderCache;
     next?: RenderCache;
@@ -445,7 +456,7 @@ export async function document(
     config?: ResolvedConfig;
   },
   live?: Live,
-) {
+): Promise<{ html?: string; parts?: Parts; personal?: PersonalRenderer; blob?: Blob; inlineBytes?: number; urls?: string[] }> {
   const prep = live?.prepared;
   const config = prep?.config ?? build?.config ?? resolveConfig(site);
   const output = prep ? prep.output : filename(page.path);
@@ -472,6 +483,14 @@ export async function document(
     };
   }
   const register = registerScope("");
+  const personalSlots: PersonalSlot[] = [];
+  const personalToken = Bun.randomUUIDv7().slice(-12);
+  const personalStart = (load: PersonalLoad, error: DeferError | undefined, context: object, hasFallback: boolean): [number, string] => {
+    const id = personalSlots.length;
+    const marker = hasFallback ? "" : `$p:${id}:${personalToken}`;
+    personalSlots.push({ id, load, error, context, hasFallback, marker });
+    return [id, marker];
+  };
 
   const ac = new AbortController();
   if (live?.signal) {
@@ -523,7 +542,9 @@ export async function document(
   const layouts = prep ? prep.layouts : pageLayouts(site, page);
   let bodyHtml = await renderVNode(
     <Islands.Provider value={register}>
-      <Deferred.Provider value={deferTo(-1)}>{wrapLayouts(layouts, path, view.body)}</Deferred.Provider>
+      <Deferred.Provider value={deferTo(-1)}>
+        <PersonalCtx.Provider value={personalStart}>{wrapLayouts(layouts, path, view.body)}</PersonalCtx.Provider>
+      </Deferred.Provider>
     </Islands.Provider>,
   );
   if (!streams && jobs.length) {
@@ -537,9 +558,151 @@ export async function document(
     }
   }
 
-  const deferred = streams && jobs.length > 0;
+  const hasPersonal = personalSlots.length > 0;
+  const hasOutOfOrderPersonal = personalSlots.some((s) => s.hasFallback);
+  const deferred = streams && (jobs.length > 0 || (hasOutOfOrderPersonal && !!live?.visitor));
+  const stripPersonalMarkers = (s: string) => {
+    let out = s;
+    for (const slot of personalSlots) if (slot.marker) out = out.replace(`<!--${slot.marker}-->`, "");
+    return out;
+  };
+  function makePersonalRenderer(shellHtml: string, entryUrl: string | undefined, xoAttr: string): PersonalRenderer {
+    const inOrder = personalSlots.filter((s) => !s.hasFallback);
+    const outOfOrder = personalSlots.filter((s) => s.hasFallback);
+    const bodyEnd = shellHtml.lastIndexOf("</body>");
+    const preTail = outOfOrder.length ? shellHtml.slice(0, bodyEnd) : shellHtml;
+    const endTag = outOfOrder.length ? shellHtml.slice(bodyEnd) : "";
+    const segments: string[] = [];
+    let rest = preTail;
+    for (const slot of inOrder) {
+      const token = `<!--${slot.marker}-->`;
+      const idx = rest.indexOf(token);
+      if (idx === -1) {
+        segments.push(rest);
+        rest = "";
+      } else {
+        segments.push(rest.slice(0, idx));
+        rest = rest.slice(idx + token.length);
+      }
+    }
+    segments.push(rest);
+    const tailScript = outOfOrder.length ? deferredTail(entryUrl, xoAttr) : "";
+    const readOnlyCookies = (cookies: Bun.CookieMap) =>
+      new Proxy(cookies, {
+        get(target, prop, receiver) {
+          if (prop === "set" || prop === "delete") {
+            return () => {
+              throw new Error("Personal cannot modify cookies while streaming; set cookies in middleware, action, or an API route");
+            };
+          }
+          const val = Reflect.get(target, prop, target);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+    return (request: Request, visitorCtx: Context) => {
+      const vac = new AbortController();
+      if (request.signal.aborted) vac.abort();
+      else request.signal.addEventListener("abort", () => vac.abort(), { once: true });
+      const safeCtx: Context = {
+        params: visitorCtx.params,
+        locals: visitorCtx.locals,
+        result: visitorCtx.result,
+        get cookies() {
+          return readOnlyCookies(visitorCtx.cookies);
+        },
+      };
+      const runSlot = (slot: PersonalSlot): string | Promise<string> => {
+        const wrap = (body: ComponentChildren) =>
+          renderVNode(
+            <Islands.Provider value={registerScope("P" + slot.id)}>
+              <IdScope prefix={"P" + slot.id}>{body}</IdScope>
+            </Islands.Provider>,
+            slot.context,
+          );
+        const onFail = (cause: unknown): string | Promise<string> => {
+          console.error(cause);
+          try {
+            const err = cause instanceof Error ? cause : new Error(String(cause));
+            return wrap(typeof slot.error === "function" ? slot.error(err) : (slot.error ?? null));
+          } catch (e) {
+            console.error(e);
+            return "";
+          }
+        };
+        try {
+          const val = slot.load(request, safeCtx, vac.signal);
+          if (val && typeof (val as PromiseLike<unknown>).then === "function") {
+            return (val as Promise<ComponentChildren>).then((node) => wrap(node)).catch(onFail);
+          }
+          const out = wrap(val);
+          return typeof out === "string" ? out : out.catch(onFail);
+        } catch (cause) {
+          return onFail(cause);
+        }
+      };
+
+      // Start all personal slots concurrently for this visitor.
+      const inOrderRuns = inOrder.map(runSlot);
+      const outRuns = outOfOrder.map((s) => ({ id: s.id, res: runSlot(s) }));
+
+      // Synchronous fast path: all slots are in-order and resolved synchronously -> zero stream, zero JS!
+      if (!outRuns.length && inOrderRuns.every((r) => typeof r === "string")) {
+        let joined = segments[0];
+        for (let i = 0; i < inOrderRuns.length; i++) joined += (inOrderRuns[i] as string) + segments[i + 1];
+        if (!joined.includes("./")) return { html: joined };
+        return localize(joined, []).then((html) => ({ html }));
+      }
+
+      const aborted = new Promise<null>((resolve) => {
+        if (vac.signal.aborted) resolve(null);
+        else vac.signal.addEventListener("abort", () => resolve(null), { once: true });
+      });
+      async function* gen() {
+        for (let i = 0; i < inOrderRuns.length; i++) {
+          if (vac.signal.aborted) return;
+          const raw = typeof inOrderRuns[i] === "string"
+            ? (inOrderRuns[i] as string)
+            : await Promise.race([aborted, inOrderRuns[i] as Promise<string>]);
+          if (raw === null) return;
+          const partHtml = raw.includes("./") ? await localize(raw, []) : raw;
+          yield partHtml + segments[i + 1];
+        }
+        if (outRuns.length && !vac.signal.aborted) {
+          if (inOrderRuns.length) yield tailScript;
+          const waiting = new Map<number, Promise<[number, string]>>();
+          for (const { id, res } of outRuns) {
+            waiting.set(id, Promise.resolve(res).then((h) => [id, h]));
+          }
+          while (waiting.size && !vac.signal.aborted) {
+            const next = await Promise.race([aborted, ...waiting.values()]);
+            if (!next) return;
+            const [id, raw] = next;
+            waiting.delete(id);
+            if (!raw.includes("./")) {
+              yield `<template data-defer="p${id}">${raw}</template><script>$defer("p${id}")</script>`;
+            } else {
+              const preloads: string[] = [];
+              const part = await localize(raw, preloads);
+              yield `${preloads.join("")}<template data-defer="p${id}">${part}</template><script>$defer("p${id}")</script>`;
+            }
+          }
+          if (!vac.signal.aborted) yield endTag;
+        }
+      }
+      const firstChunk = !inOrderRuns.length && outRuns.length ? segments[0] + tailScript : segments[0];
+      return { html: firstChunk, parts: Object.assign(gen(), { cancel: () => vac.abort() }) };
+    };
+  }
+
   // Live fast path: precomputed static shell with no local ./ references to rewrite.
   if (prep && !bodyHtml.includes("./") && view.meta === undefined && view.head === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
+    if (hasPersonal && (!streams || !jobs.length)) {
+      const shell = (hasOutOfOrderPersonal ? prep.defaultDeferredPrefix! : prep.defaultPrefix) + bodyHtml + "</body></html>";
+      const personal = makePersonalRenderer(shell, prep.entry, prep.crossOriginAttr);
+      if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
+      return { html: stripPersonalMarkers(prep.defaultPrefix + bodyHtml + "</body></html>"), personal };
+    }
     return deferred
       ? { html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
       : { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
@@ -561,6 +724,13 @@ export async function document(
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, live ? view.bodyAttrs : undefined);
   // Live fast path for dynamic routes or custom metadata with no local ./ references.
   if (prep && !headBase.includes("./") && !bodyHtml.includes("./")) {
+    if (hasPersonal && (!streams || !jobs.length)) {
+      const tagsStr = hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml;
+      const shell = headBase + tagsStr + "</head><body>" + bodyHtml + "</body></html>";
+      const personal = makePersonalRenderer(shell, prep.entry, prep.crossOriginAttr);
+      if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
+      return { html: stripPersonalMarkers(headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>"), personal };
+    }
     return deferred
       ? { html: headBase + prep.deferredTagsHtml + "</head>" + bodyTag + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
       : { html: headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
@@ -568,10 +738,11 @@ export async function document(
 
   let urls = route.urls;
   if (build) {
-    const built = await build.links(clients, page);
+    if (hasPersonal) route.personal = true;
+    const built = await build.links(clients, page, hasPersonal);
     urls = built.urls;
     route.urls = built.dev ?? urls;
-    if (page.render) manifest.routes[output] = route;
+    if (page.render || hasPersonal) manifest.routes[output] = route;
   }
   const html = headBase + "</head>" + bodyTag + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
@@ -668,6 +839,11 @@ export async function document(
   }
 
   const result = await localize(html, tags);
+  if (hasPersonal && live && (!streams || !jobs.length)) {
+    const personal = makePersonalRenderer(finish(result), entry, xo);
+    if (live.visitor) return personal(live.visitor.request, live.visitor.context);
+    return { html: stripPersonalMarkers(finish(result)), personal };
+  }
   if (deferred) {
     const end = result.lastIndexOf("</body>");
     return { html: finish(result.slice(0, end)) + deferredTail(entry, xo), parts: parts(result.slice(end)) };
@@ -703,7 +879,7 @@ export async function document(
     }
     return Object.assign(gen(), { cancel: () => ac.abort() });
   }
-  const htmlText = finish(result);
+  const htmlText = hasPersonal ? stripPersonalMarkers(finish(result)) : finish(result);
   if (live) return { html: htmlText };
   const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
   build?.next?.pages.set(output, { signature, blob, inlineBytes, refs });

@@ -16,6 +16,7 @@ import {
   type Files,
   type Live,
   type Manifest,
+  type PersonalRenderer,
   type StatusResponder,
 } from "./render";
 import { asset, createPrivateHeaderSet, privateMarkdown, privatePage, setHeaders, uncached, type Parts } from "./delivery";
@@ -91,7 +92,12 @@ function isView(reply: unknown): reply is View {
   );
 }
 
-type SharedPair = { html: Handler; markdown?: Handler; markdownExplicit?: Handler };
+type SharedPair = {
+  html: Handler;
+  personal?: (request: Request, params: Params, current?: RequestContext) => Response | Promise<Response>;
+  markdown?: Handler;
+  markdownExplicit?: Handler;
+};
 type Entry = { expires: number; respond?: SharedPair; pending?: Promise<SharedPair> };
 const entries = new Map<string, Entry>();
 const maxEntries = 1000;
@@ -107,7 +113,7 @@ export function clear(path: string) {
 function shared(
   seconds: number,
   render: (request: Request, params: Params) => Promise<Response | View>,
-  page: (view: View, request: Request) => Promise<{ html: string }>,
+  page: (view: View, request: Request) => Promise<{ html: string; personal?: PersonalRenderer }>,
   config: ResolvedConfig,
   opts: {
     preview: boolean; mdEnabled: boolean; detector: AgentDetector | null; varyHeader: string;
@@ -129,7 +135,8 @@ function shared(
         : rendered.html;
       return { html: (req: Request) => privatePage(req, { html: htmlStr }, reply.status, reply.headers, config.compress) };
     }
-    const rawHtml = (await page(reply, request)).html;
+    const renderedDoc = await page(reply, request);
+    const rawHtml = renderedDoc.html;
     const pagePath = stripBasePath(pathnameOf(url), config.basePath);
     const twinPath = toMarkdownPath(pagePath);
     const canonical = opts.origin ? buildCanonicalUrl(pagePath, opts.origin, config) : config.basePath + pagePath;
@@ -137,15 +144,46 @@ function shared(
     if (opts.mdEnabled) {
       try { mdText = await opts.toMarkdown(rawHtml, pagePath, params, reply); } catch (err) { console.error(err); }
     }
-    const htmlHeaders = new Headers({
-      "Content-Type": "text/html;charset=utf-8", "Cache-Control": "public, no-cache", "X-Content-Type-Options": "nosniff",
+    const extraPersonalHeaders = new Headers({
       ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
       ...(mdText !== null ? { Vary: opts.varyHeader, Link: htmlLinkHeader(twinPath, config.basePath, opts.llmsPath) } : {}),
     });
-    if (reply.headers) setHeaders(htmlHeaders, reply.headers);
-    if (htmlHeaders.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
-    const cleanHtml = rawHtml.includes("data-ai-only") ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml) : rawHtml;
-    const htmlAsset = await asset(config.compress ? uncached : undefined, new Blob([cleanHtml], { type: "text/html;charset=utf-8" }), Object.fromEntries(htmlHeaders), 200, { compress: config.compress });
+    if (reply.headers) setHeaders(extraPersonalHeaders, reply.headers);
+    if (extraPersonalHeaders.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
+    let htmlAsset: Handler;
+    let personalHandler: SharedPair["personal"];
+    if (renderedDoc.personal) {
+      const renderVisitor = renderedDoc.personal;
+      const personalExtra = [...extraPersonalHeaders].length ? extraPersonalHeaders : undefined;
+      personalHandler = (req, p, passed) => {
+        if (req.method === "HEAD") {
+          const h = new Headers({
+            "Content-Type": "text/html;charset=utf-8",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+          });
+          if (personalExtra) setHeaders(h, personalExtra);
+          return new Response(null, { status: 200, headers: h });
+        }
+        const ctx = passed?.value ?? new ReqContext(req, p);
+        const out = renderVisitor(req, ctx);
+        const finish = async (doc: { html: string; parts?: Parts }) => {
+          const cleaned = doc.html.includes("data-ai-only")
+            ? { html: (await import("./markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
+            : doc;
+          return privatePage(req, cleaned, 200, personalExtra, config.compress);
+        };
+        return "then" in out ? out.then(finish) : finish(out);
+      };
+      htmlAsset = () => new Response(null, { status: 500 });
+    } else {
+      const htmlHeaders = new Headers({
+        "Content-Type": "text/html;charset=utf-8", "Cache-Control": "public, no-cache", "X-Content-Type-Options": "nosniff",
+      });
+      setHeaders(htmlHeaders, extraPersonalHeaders);
+      const cleanHtml = rawHtml.includes("data-ai-only") ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml) : rawHtml;
+      htmlAsset = await asset(config.compress ? uncached : undefined, new Blob([cleanHtml], { type: "text/html;charset=utf-8" }), Object.fromEntries(htmlHeaders), 200, { compress: config.compress });
+    }
     let markdown: Handler | undefined, markdownExplicit: Handler | undefined;
     if (mdText !== null) {
       const { estimateTokens } = await import("./markdown");
@@ -160,12 +198,12 @@ function shared(
         asset(config.compress ? uncached : undefined, new Blob([mdText], { type: "text/markdown; charset=utf-8" }), { ...baseMd, "X-Robots-Tag": opts.preview ? "noindex, nofollow" : "noindex" }, 200, { compress: config.compress }),
       ]);
     }
-    const pair: SharedPair = { html: htmlAsset, markdown, markdownExplicit };
+    const pair: SharedPair = { html: htmlAsset, personal: personalHandler, markdown, markdownExplicit };
     entry.respond = pair;
     entry.expires = Date.now() + seconds * 1000;
     return pair;
   }
-  return (request, params = {}) => {
+  return (request, params = {}, passed) => {
     const explicitMd = explicitMdRequests.has(request);
     const url = request.url;
     const entry = entries.get(url) ?? { expires: 0 };
@@ -179,7 +217,8 @@ function shared(
     }
     const dispatch = (pair: SharedPair) =>
       explicitMd ? (pair.markdownExplicit ? pair.markdownExplicit(request) : new Response("Page not found", { status: 404, headers: noStore }))
-        : pair.markdown && wantsMarkdown(request, opts.detector) ? pair.markdown(request) : pair.html(request);
+        : pair.markdown && wantsMarkdown(request, opts.detector) ? pair.markdown(request)
+        : pair.personal ? pair.personal(request, params, passed) : pair.html(request);
     return entry.respond ? dispatch(entry.respond) : entry.pending!.then(dispatch);
   };
 }
@@ -216,13 +255,19 @@ function pageRoute(
   const toError = (err: unknown) => (err instanceof Error ? err : new Error(String(err)));
   const errorView = (err: unknown): View => ({ status: 500, body: h(ErrorComp!, { error: toError(err) }) });
 
-  function html(view: View, request: Request, stream = false): { html: string; parts?: Parts; status?: number } | Promise<{ html: string; parts?: Parts; status?: number }> {
+  function html(
+    view: View,
+    request: Request,
+    stream = false,
+    visitor?: { request: Request; context: Context },
+  ): { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number } | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
-    const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, prepared };
+    const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, visitor, prepared };
     const renderDoc = () =>
-      document(root, site, page, manifest, undefined, live).then(({ html, parts }) => ({
+      document(root, site, page, manifest, undefined, live).then(({ html, parts, personal }) => ({
         html: html!,
         parts,
+        personal,
       }));
     if (!ErrorComp) {
       const fast = renderLiveSync(root, site, page, live);
@@ -369,7 +414,7 @@ function pageRoute(
       }
     }
 
-    const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate);
+    const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate, { request: visitor, context: current.value });
     const includeLink = mdEnabled && (reply.status ?? 200) === 200;
     const usePrebaked = includeLink && !reply.headers && !!prebakedHtml;
     const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink);
@@ -402,10 +447,11 @@ function pageRoute(
     },
   });
 
-  const GET: Handler = page.revalidate
+  const staticPersonal = !page.render && !!prepared.route.personal;
+  const GET: Handler = page.revalidate || staticPersonal
     ? shared(
-        page.revalidate,
-        (request, params) => Promise.resolve(render(request, anonymous(params))),
+        page.revalidate ?? 86400 * 365,
+        (request, params) => Promise.resolve(staticPersonal ? { body: page.body } : render(request, anonymous(params))),
         (view, request) => Promise.resolve(html(view, request)),
         config,
         { preview: prepared.preview, mdEnabled, detector, varyHeader, llmsPath, origin: site.origin, toMarkdown: convertToMarkdown },
@@ -504,7 +550,8 @@ export async function serverRoutes(root: string, files?: Files) {
   if (manifestExists && file) {
     const manifest: Manifest = JSON.parse(await file.text());
     for (const page of site.pages) {
-      if (page.render && !errorPages.has(page.path)) {
+      const hasPersonal = !!manifest.routes[filename(page.path)]?.personal;
+      if ((page.render || hasPersonal) && !errorPages.has(page.path)) {
         const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, !!files, config);
         routes.push(pr);
         if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[...")) {
