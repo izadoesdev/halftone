@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { bloodVersion, execBlood, prepareBloodIndex, resolveBloodBinary, startBlood } from "../src/blood";
-import { publish, start } from "../src/cli";
+import { publish, start } from "../src/serve";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);

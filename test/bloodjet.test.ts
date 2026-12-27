@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { dev, publish, start } from "../src/cli";
+import { dev, publish, start } from "../src/serve";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);
@@ -284,15 +284,22 @@ test("does not publish a public symlink to a file outside the site", async () =>
   expect(await Bun.file(root + "/dist/private.txt").exists()).toBe(false);
 });
 
-test("the CLI reports its version and fails on unknown commands", async () => {
-  const cli = (arg: string) => Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", arg]);
+test("the CLI reports its version, suggests command typos, and rejects unknown flags", async () => {
+  const cli = (...args: string[]) => Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", ...args]);
   const version = cli("--version");
   expect(version.exitCode).toBe(0);
   expect(version.stdout.toString().trim()).toBe(
     (await Bun.file(import.meta.dir + "/../package.json").json()).version,
   );
   expect(cli("--help").exitCode).toBe(0);
-  expect(cli("buid").exitCode).toBe(1);
+  const typo = cli("biuld");
+  expect(typo.exitCode).toBe(1);
+  const typoErr = typo.stderr.toString();
+  expect(typoErr).toContain('Did you mean "build"?');
+  expect(typoErr).not.toContain("Usage:");
+  const badFlag = cli("build", "--bogus");
+  expect(badFlag.exitCode).toBe(1);
+  expect(badFlag.stderr.toString()).toContain("Unknown option: --bogus");
 });
 
 test("responsive preloads match escaped sizes and reuse unchanged variants across edits", async () => {
