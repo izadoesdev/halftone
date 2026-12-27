@@ -236,3 +236,102 @@ test("check skips placeholder content on live/noindex pages, respects trailingSl
   expect(bad.issues.some((i) => i.kind === "broken-anchor" && i.page === "/404")).toBe(true);
   expect(bad.issues.some((i) => i.kind === "missing-description" && i.page === "/about")).toBe(true);
 });
+
+test("bloodjet check avoids false alarms on /404 #anchors, relative ../ sibling links, i18n fallbacks, non-English canonicals/anchors, and trailingSlash: false", async () => {
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      trailingSlash: false,
+      pages: [
+        {
+          path: "/",
+          meta: {
+            title: "Getting Started",
+            description: "Start building with Bloodjet.",
+            lang: "en",
+            alternates: { languages: { en: "/", ja: "/ja" } },
+          },
+          body: (
+            <main>
+              <h1>Getting Started</h1>
+              <a href="/docs/guides/validation">Validation</a>
+              <a href="/ja">日本語</a>
+            </main>
+          ),
+        },
+        {
+          path: "/docs/api/request/",
+          meta: { title: "Request API", description: "Request helper docs." },
+          body: <main><h1>Request API</h1><a href="/">Home</a></main>,
+        },
+        {
+          path: "/docs/guides/validation/",
+          meta: { title: "Validation", description: "Validate requests." },
+          body: (
+            <main>
+              <h1>Validation</h1>
+              <a href="../api/request">Sibling API link</a>
+            </main>
+          ),
+        },
+        {
+          path: "/ja/",
+          meta: {
+            title: "Getting Started",
+            description: "Start building with Bloodjet.",
+            lang: "ja",
+            alternates: { languages: { en: "/", ja: "/ja" } },
+          },
+          body: (
+            <main>
+              <h1 id="はじめに">はじめに</h1>
+              <a href="#%E3%81%AF%E3%81%98%E3%82%81%E3%81%AB">Encoded Japanese anchor</a>
+              <a href="/">English</a>
+            </main>
+          ),
+        },
+        {
+          path: "/404",
+          meta: { title: "Not Found" },
+          body: (
+            <>
+              <a href="#main-content">Skip to content</a>
+              <main id="main-content"><h1>404</h1><a href="/">Home</a></main>
+            </>
+          ),
+        },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+
+  // Add a real non-English Unicode built page with percent-encoded canonical & anchor
+  await Bun.write(
+    root + "/dist/de/über/index.html",
+    `<!doctype html><html lang="de"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Über uns</title><meta name="description" content="Über unsere Seite"/><link rel="canonical" href="https://acme.example/de/%C3%BCber"/></head><body><main><h1 id="über-uns">Über uns</h1><a href="#%C3%BCber-uns">Abschnitt</a><a href="/">Start</a></main></body></html>`,
+  );
+  const idxHtml = await Bun.file(root + "/dist/index.html").text();
+  await Bun.write(root + "/dist/index.html", idxHtml.replace("</main>", '<a href="/de/%C3%BCber">Deutsch</a></main>'));
+
+  const report = await auditSite(root);
+  expect(report.issues).toEqual([]);
+  expect(report.errors).toBe(0);
+  expect(report.warnings).toBe(0);
+
+  // Verify trailingSlash: false reports pages WITHOUT trailing slashes when an issue exists
+  const valPath = root + "/dist/docs/guides/validation/index.html";
+  await Bun.write(
+    valPath,
+    (await Bun.file(valPath).text()).replace("</main>", '<a href="/missing-page">broken</a></main>'),
+  );
+  const report2 = await auditSite(root);
+  const broken = report2.issues.find((i) => i.kind === "broken-link");
+  expect(broken?.page).toBe("/docs/guides/validation");
+
+  // Escaping above root ("../../../etc/passwd") is STILL caught as path-traversal!
+  await Bun.write(valPath, (await Bun.file(valPath).text()).replace("/missing-page", "../../../../etc/passwd"));
+  const report3 = await auditSite(root);
+  expect(report3.issues.some((i) => i.kind === "path-traversal")).toBe(true);
+});

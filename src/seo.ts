@@ -10,6 +10,8 @@ export type BreadcrumbItem = { name: string; url?: string };
 export type BreadcrumbsFromPathOptions = {
   homeLabel?: string;
   labels?: Record<string, string>;
+  lang?: string;
+  siteName?: string;
   trailingSlash?: boolean;
   basePath?: string;
   includeLastUrl?: boolean;
@@ -57,34 +59,89 @@ export const breadcrumbs = (items: readonly BreadcrumbItem[]): JsonLdNode => ({
   })),
 });
 
-export function breadcrumbsFromPath(path: string, origin: string, opts?: BreadcrumbsFromPathOptions): JsonLdNode {
-  const trailing = opts?.trailingSlash ?? true;
-  const basePath = (opts?.basePath ?? "").replace(/\/+$/, "");
+const HOME_LABELS: Record<string, string> = {
+  en: "Home",
+  es: "Inicio",
+  fr: "Accueil",
+  de: "Startseite",
+  it: "Home",
+  pt: "Início",
+  ja: "ホーム",
+  ko: "홈",
+  zh: "首页",
+  "zh-hant": "首頁",
+  "zh-tw": "首頁",
+  "zh-hk": "首頁",
+  ar: "الرئيسية",
+  fa: "خانه",
+  ru: "Главная",
+  uk: "Головна",
+  tr: "Ana Sayfa",
+  hi: "मुख्य पृष्ठ",
+  id: "Beranda",
+  da: "Forside",
+  nl: "Home",
+  pl: "Strona główna",
+  sv: "Hem",
+  vi: "Trang chủ",
+  he: "דף הבית",
+  fi: "Etusivu",
+  cs: "Domů",
+  no: "Hjem",
+  nb: "Hjem",
+};
+
+function localizedHomeLabel(lang?: string, siteName?: string): string {
+  if (!lang) return siteName || "Home";
+  const norm = lang.trim().toLowerCase().replaceAll("_", "-");
+  const base = norm.split("-", 1)[0];
+  return HOME_LABELS[norm] ?? HOME_LABELS[base] ?? siteName ?? (base === "en" ? "Home" : norm);
+}
+
+function localizedLocaleSegment(seg: string, lang?: string): string | null {
+  if (!lang) return null;
+  const normSeg = seg.toLowerCase().replaceAll("_", "-");
+  const normLang = lang.trim().toLowerCase().replaceAll("_", "-");
+  if (normSeg !== normLang && normSeg !== normLang.split("-", 1)[0]) return null;
+  try {
+    const display = new Intl.DisplayNames([normLang], { type: "language" }).of(normSeg);
+    if (display && display.toLowerCase() !== normSeg) return display;
+  } catch {}
+  return null;
+}
+
+export function breadcrumbsFromPath(path: string, origin: string, options?: BreadcrumbsFromPathOptions): JsonLdNode {
+  const trailingSlash = options?.trailingSlash ?? true;
+  const basePath = (options?.basePath ?? "").replace(/\/+$/, "");
   const cleanOrigin = origin.replace(/\/+$/, "");
-  const homePath = basePath ? (trailing ? basePath + "/" : basePath) : "/";
-  const segs = path.split(/[?#]/, 1)[0].split("/").filter(Boolean);
+  const homePath = basePath ? (trailingSlash ? basePath + "/" : basePath) : "/";
+  const segments = path.split(/[?#]/, 1)[0].split("/").filter(Boolean);
+  const homeName = options?.homeLabel ?? options?.labels?.["/"] ?? localizedHomeLabel(options?.lang, options?.siteName);
   const items: BreadcrumbItem[] = [
     {
-      name: opts?.homeLabel ?? opts?.labels?.["/"] ?? "Home",
-      url: segs.length || opts?.includeLastUrl ? new URL(homePath, cleanOrigin).href : undefined,
+      name: homeName,
+      url: segments.length || options?.includeLastUrl ? new URL(homePath, cleanOrigin).href : undefined,
     },
   ];
-  for (let i = 0, acc = ""; i < segs.length; i++) {
-    const seg = segs[i];
+  for (let i = 0, acc = ""; i < segments.length; i++) {
+    const seg = segments[i];
     acc += "/" + seg;
     const keySlash = acc + "/";
     let decoded = seg;
     try {
       decoded = decodeURIComponent(seg);
     } catch {}
-    const label = decoded
-      .replace(/[-_]+/g, " ")
-      .replace(/(^|\s)(\p{L})/gu, (_, sp: string, ch: string) => sp + ch.toUpperCase());
+    const localeLabel = i === 0 ? localizedLocaleSegment(decoded, options?.lang) : null;
+    const fallbackLabel =
+      localeLabel ??
+      decoded
+        .replace(/[-_]+/g, " ")
+        .replace(/(^|\s)(\p{L})/gu, (_: string, sp: string, ch: string) => sp + ch.toUpperCase());
     items.push({
-      name: opts?.labels?.[keySlash] ?? opts?.labels?.[acc] ?? opts?.labels?.[seg] ?? label,
+      name: options?.labels?.[keySlash] ?? options?.labels?.[acc] ?? options?.labels?.[seg] ?? fallbackLabel,
       url:
-        i < segs.length - 1 || opts?.includeLastUrl
-          ? new URL(basePath + (trailing ? keySlash : acc), cleanOrigin).href
+        i < segments.length - 1 || options?.includeLastUrl
+          ? new URL(basePath + (trailingSlash ? keySlash : acc), cleanOrigin).href
           : undefined,
     });
   }
@@ -527,6 +584,8 @@ export function renderSeoHead(opts: {
     if (!hasBc)
       nodes.push(
         breadcrumbsFromPath(pagePath, origin, {
+          lang: r.lang,
+          siteName: r.openGraph !== false ? r.openGraph.siteName : undefined,
           trailingSlash: config.trailingSlash,
           basePath: config.basePath,
           ...(typeof r.breadcrumbs === "object" ? r.breadcrumbs : {}),

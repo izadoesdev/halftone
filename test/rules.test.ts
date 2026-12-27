@@ -645,3 +645,24 @@ test("basePath + trailingSlash: false, optional catch-all API, and Blood guard",
   const { prepareBloodIndex } = await import("../src/blood");
   await expect(prepareBloodIndex(root)).rejects.toThrow("default static sites only");
 });
+
+test("trailingSlash: false prints route paths without trailing slashes in build report", async () => {
+  await write(
+    "site.tsx",
+    `export default {
+      trailingSlash: false,
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
+        { path: "/docs/agents/", meta: { title: "Agents" }, body: <h1>Agents</h1> },
+      ],
+    };`,
+  );
+  const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "build", root], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const out = await new Response(proc.stdout).text();
+  expect(await proc.exited).toBe(0);
+  expect(out).toContain("  /docs/agents   HTML ");
+  expect(out).not.toContain("  /docs/agents/   HTML ");
+});

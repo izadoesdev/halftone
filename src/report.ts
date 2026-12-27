@@ -39,6 +39,8 @@ export async function reportBuild(
   for (let i = 0; i < pageEntries.length; i++) {
     const [file, js] = pageEntries[i];
     const path = file.replace(/index\.html$|\.html$/, "");
+    const displayPath =
+      site.trailingSlash === false && path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
     const html = files.get(file)!;
     const text = texts[i];
     if (htmlTexts) htmlTexts.set(file, text);
@@ -87,10 +89,10 @@ export async function reportBuild(
     }
     let transfer = 0;
     for (const url of initial) transfer += sizes.get(url) ?? 0;
-    if (publicPaths) console.log(buildLine(path, html.size, js, transfer));
+    if (publicPaths) console.log(buildLine(displayPath, html.size, js, transfer));
     if (site.maxTransferBytes !== undefined && transfer > site.maxTransferBytes)
       throw new Error(
-        `${path} needs ${transfer} local transfer bytes, exceeding maxTransferBytes (${site.maxTransferBytes})`,
+        `${displayPath} needs ${transfer} local transfer bytes, exceeding maxTransferBytes (${site.maxTransferBytes})`,
       );
   }
   if (!publicPaths) return;

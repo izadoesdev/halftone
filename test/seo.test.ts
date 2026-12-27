@@ -431,3 +431,19 @@ test("meta.dir sets dir on <html> and bodyAttrs sets escaped attributes on <body
   expect(live).toContain('<html lang="en" dir="ltr">');
   expect(live).toContain('<body class="theme-live" data-site="1">');
 });
+
+test("automatic breadcrumbs localize Home and locale prefix segments per page lang instead of hardcoding English Home", () => {
+  const ja = breadcrumbsFromPath("/ja/getting-started/", "https://acme.example", { lang: "ja" });
+  expect((ja.itemListElement as any[]).map((x) => x.name)).toEqual(["ホーム", "日本語", "Getting Started"]);
+
+  const fa = breadcrumbsFromPath("/fa/guides/", "https://acme.example", { lang: "fa" });
+  expect((fa.itemListElement as any[])[0].name).toBe("خانه");
+  expect((fa.itemListElement as any[])[1].name).toBe("فارسی");
+
+  const tr = breadcrumbsFromPath("/tr/docs/", "https://acme.example", { lang: "tr" });
+  expect((tr.itemListElement as any[])[0].name).toBe("Ana Sayfa");
+  expect((tr.itemListElement as any[])[1].name).toBe("Türkçe");
+
+  const sw = breadcrumbsFromPath("/sw/docs/", "https://acme.example", { lang: "sw", siteName: "Acme" });
+  expect((sw.itemListElement as any[])[0].name).toBe("Acme");
+});

@@ -58,6 +58,7 @@ type PageRef = { kind: "link" | "asset" | "initial"; raw: string; line: number }
 type PageScan = {
   rel: string;
   page: string;
+  lang: string | null;
   bytes: number;
   noindex: boolean;
   title: string | null;
@@ -82,6 +83,26 @@ type IssueAdder = (
   fix: string,
 ) => void;
 
+function safeDecode(value: string): string {
+  if (!value.includes("%")) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function decodeHtmlAttr(value: string): string {
+  if (!value.includes("&")) return value;
+  return value
+    .replaceAll("&amp;", "&")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">");
+}
+
 function pagePathOf(rel: string, trailingSlash = true): string {
   if (ERROR_FILES.has(rel)) return "/" + rel.slice(0, -5);
   if (rel === "index.html") return "/";
@@ -90,22 +111,33 @@ function pagePathOf(rel: string, trailingSlash = true): string {
   return "/" + rel;
 }
 
-function resolveRef(baseUrl: string, raw: string) {
-  const trimmed = raw.trim();
-  if (!trimmed || /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/.test(trimmed)) return { kind: "external" as const };
-  if (/(?:^|\/)\.\.(?:\/|$)|%2e%2e/i.test(trimmed)) return { kind: "traversal" as const };
-  const hashIdx = trimmed.indexOf("#");
-  const hash = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : null;
-  const before = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).split("?", 1)[0];
-  if (!before) return { kind: "internal" as const, path: baseUrl || "/", hash };
+function resolveRef(
+  baseUrl: string,
+  raw: string,
+): { kind: "external" | "traversal" | "internal"; path?: string; hash?: string | null; samePage?: boolean } {
+  const t = decodeHtmlAttr(raw).trim();
+  if (!t || /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/.test(t)) return { kind: "external" };
+  if (/%2e%2e/i.test(t)) return { kind: "traversal" };
+  const hIdx = t.indexOf("#");
+  const hash = hIdx >= 0 ? t.slice(hIdx + 1) : null;
+  let before = hIdx >= 0 ? t.slice(0, hIdx) : t;
+  const qIdx = before.indexOf("?");
+  if (qIdx >= 0) before = before.slice(0, qIdx);
+  if (!before) return { kind: "internal", path: baseUrl || "/", hash, samePage: true };
+
   const baseDir = baseUrl.endsWith("/") ? baseUrl : posix.dirname(baseUrl || "/");
-  const resolved = posix.normalize(before.startsWith("/") ? before : posix.join(baseDir, before));
-  if (resolved.startsWith("..")) return { kind: "traversal" as const };
-  let decoded = resolved;
-  try {
-    decoded = decodeURIComponent(resolved);
-  } catch {}
-  return { kind: "internal" as const, path: decoded, hash };
+  const stack = before.startsWith("/") ? [] : baseDir.split("/").filter(Boolean);
+  for (const seg of before.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) return { kind: "traversal" };
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  const trail = before.endsWith("/") && stack.length > 0 ? "/" : "";
+  return { kind: "internal", path: safeDecode("/" + stack.join("/") + trail), hash };
 }
 
 function parseAttributes(raw: string) {
@@ -115,7 +147,7 @@ function parseAttributes(raw: string) {
   for (let match: RegExpExecArray | null; (match = ATTR_RE.exec(raw)); ) {
     const key = match[1].toLowerCase();
     present.add(key);
-    attrs[key] = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs[key] = decodeHtmlAttr(match[2] ?? match[3] ?? match[4] ?? "");
   }
   return { attrs, present };
 }
@@ -336,6 +368,7 @@ function scanHtml(
   return {
     rel,
     page,
+    lang,
     bytes: buf.byteLength,
     noindex,
     title,
@@ -458,7 +491,13 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   const byUrl = new Map<string, PageScan>();
   const titles = new Map<string, string>();
   const descs = new Map<string, string>();
-  const findPage = (url: string) => byUrl.get(url) ?? (!url.endsWith("/") ? byUrl.get(url + "/") : undefined);
+  const findPage = (url: string) => {
+    const decoded = safeDecode(url);
+    return (
+      byUrl.get(decoded) ??
+      (decoded.endsWith("/") && decoded !== "/" ? byUrl.get(decoded.slice(0, -1)) : byUrl.get(decoded + "/"))
+    );
+  };
   const origin = site?.origin ? new URL(site.origin).origin : undefined;
   let needsOriginHint = false;
   const dynamicRoutes = (site?.pages ?? [])
@@ -470,36 +509,47 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     if (!ERROR_FILES.has(page.rel)) {
       byUrl.set(page.page, page);
       if (page.page !== "/" && page.page.endsWith("/")) byUrl.set(page.page.slice(0, -1), page);
-      if (page.title && !page.noindex && !livePaths.has(page.page)) {
-        const owner = titles.get(page.title);
-        if (owner) {
-          push(
-            "duplicate-title",
-            "error",
-            page.page,
-            page.rel,
-            page.titleLine,
-            `Duplicate title "${page.title}" (also ${owner})`,
-            `Give ${page.page} a unique meta.title.`,
-          );
-        } else titles.set(page.title, page.page);
-      }
-      if (page.description && !page.noindex && !livePaths.has(page.page)) {
-        const owner = descs.get(page.description);
-        if (owner) {
-          push(
-            "duplicate-description",
-            "warning",
-            page.page,
-            page.rel,
-            page.descLine,
-            `Duplicate description (also ${owner})`,
-            `Give ${page.page} its own meta.description.`,
-          );
-        } else descs.set(page.description, page.page);
-      }
     }
     byUrl.set("/" + page.rel, page);
+  }
+  const isAlternateOf = (a: PageScan, bPage: string): boolean =>
+    a.hreflangs.some((hl) => {
+      const u = URL.parse(hl.href);
+      return !!u && (!origin || u.origin === origin) && findPage(u.pathname)?.page === bPage;
+    });
+  for (const page of pages) {
+    if (ERROR_FILES.has(page.rel) || page.noindex || livePaths.has(page.page)) continue;
+    const langKey = (page.lang ?? "").toLowerCase();
+    if (page.title) {
+      const tKey = `${langKey}\0${page.title}`;
+      const owner = titles.get(tKey);
+      if (owner && !isAlternateOf(page, owner)) {
+        push(
+          "duplicate-title",
+          "error",
+          page.page,
+          page.rel,
+          page.titleLine,
+          `Duplicate title "${page.title}" (also ${owner})`,
+          `Give ${page.page} a unique meta.title.`,
+        );
+      } else if (!owner) titles.set(tKey, page.page);
+    }
+    if (page.description) {
+      const dKey = `${langKey}\0${page.description}`;
+      const owner = descs.get(dKey);
+      if (owner && !isAlternateOf(page, owner)) {
+        push(
+          "duplicate-description",
+          "warning",
+          page.page,
+          page.rel,
+          page.descLine,
+          `Duplicate description (also ${owner})`,
+          `Give ${page.page} its own meta.description.`,
+        );
+      } else if (!owner) descs.set(dKey, page.page);
+    }
   }
 
   const incoming = new Map<string, number>();
@@ -557,16 +607,19 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
           seenInitial.add(targetPath);
           if (exactSize !== undefined) transfer += exactSize;
         }
-        if (resolved.hash && target && !target.ids.has(resolved.hash)) {
-          push(
-            "broken-anchor",
-            "error",
-            page.page,
-            page.rel,
-            ref.line,
-            `Broken anchor "#${resolved.hash}"`,
-            `Add id="${resolved.hash}" on ${target.page}.`,
-          );
+        if (resolved.hash && target) {
+          const decodedHash = safeDecode(resolved.hash);
+          if (!target.ids.has(resolved.hash) && !target.ids.has(decodedHash)) {
+            push(
+              "broken-anchor",
+              "error",
+              page.page,
+              page.rel,
+              ref.line,
+              `Broken anchor "#${decodedHash}"`,
+              `Add id="${decodedHash}" on ${target.page}.`,
+            );
+          }
         }
       }
     }
@@ -817,7 +870,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   if (await sitemapFile.exists()) {
     const mw = resolveMiddleware(site?.middleware);
     for (const match of (await sitemapFile.text()).matchAll(/<loc>([^<]+)<\/loc>/g)) {
-      const pathname = URL.parse(match[1])?.pathname ?? "";
+      const pathname = safeDecode(URL.parse(match[1])?.pathname ?? "");
       if (!pathname) continue;
       const stripped =
         site?.basePath && pathname.startsWith(site.basePath) ? pathname.slice(site.basePath.length) || "/" : pathname;
