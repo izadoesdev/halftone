@@ -197,6 +197,7 @@ test("precompileJsx returns null cleanly on fallback/unsupported paths and runti
   expect(attrStyle({ peek: () => ({ width: 20, opacity: 1 }), value: { width: 20, opacity: 1 } })).toBe(
     ' style="width:20px;opacity:1;"',
   );
+  expect(attrStyle({ "--label": '"a&<b>"' })).toBe(' style="--label:&quot;a&amp;&lt;b>&quot;;"');
   expect(expr(null)).toBeNull();
   expect(expr(true)).toBeNull();
   expect(expr(() => {})).toBeNull();

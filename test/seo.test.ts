@@ -331,12 +331,14 @@ test("malicious URLs in metadata (javascript:, protocol-relative, CRLF) are reje
 });
 
 test("sites that do not import bloodjet/seo never load src/jsonld.ts", async () => {
+  await write("site.tsx", `export default { origin: "https://acme.example", pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }] };`);
   const proc = Bun.spawn(
     [
       process.execPath,
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.includes("jsonld"))));`,
+       await compile(${JSON.stringify(root)});
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/jsonld.ts"))));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

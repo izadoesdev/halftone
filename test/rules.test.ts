@@ -53,6 +53,7 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
         }},
         { from: "/go/*rest", to: "/:rest", status: 307 },
         { from: "/raw/:target", to: ":target", status: 307 },
+        { from: "/ext/:sub", to: "https://:sub.trusted.example/", status: 302 },
       ],
       pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
@@ -71,8 +72,11 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
     expect(r308.status).toBe(308);
     expect(r308.headers.get("location")).toBe("/guides/a/b/c");
 
-    // `when` condition requires all predicates to match
+    // `when` condition requires all predicates (including host) to match
     expect((await get("/vip?invite=1", { headers: { "x-tier": "gold", Host: "vip.example.test" } })).status).toBe(
+      308,
+    );
+    expect((await get("/vip?invite=1", { headers: { "x-tier": "gold", Cookie: "member=yes", Host: "wrong.example.test" } })).status).toBe(
       308,
     );
     const matched = await get("/vip?invite=1", {
@@ -97,6 +101,15 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
     const crlf = await get("/legacy/ok%0d%0aSet-Cookie:evil=1");
     expect(crlf.status).toBe(400);
     expect(crlf.headers.get("location")).toBeNull();
+
+    // Encoded slash inside single :param and external fixed-origin escape are both rejected
+    const paramSlash = await get("/legacy/a%2Fb");
+    expect(paramSlash.status).toBe(400);
+    expect(paramSlash.headers.get("location")).toBeNull();
+
+    const originEscape = await get("/ext/user@evil.test");
+    expect(originEscape.status).toBe(400);
+    expect(originEscape.headers.get("location")).toBeNull();
   });
 });
 
@@ -119,6 +132,7 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
         "proxy-authorization": req.headers.get("proxy-authorization"),
         "x-custom": req.headers.get("x-custom"),
         "x-hop-custom": req.headers.get("x-hop-custom"),
+        host: req.headers.get("host"),
       };
       return new Response("proxied:" + receivedPath, {
         status: 201,
@@ -183,6 +197,7 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
         "Keep-Alive": "timeout=10",
         "Proxy-Authorization": "Basic abc",
         "X-Custom": "keep-me",
+        Host: "spoofed.client.test:4381",
       },
     });
     expect(proxied.status).toBe(201);
@@ -192,6 +207,7 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
     expect(receivedHeaders["proxy-authorization"]).toBeNull();
     expect(receivedHeaders["x-hop-custom"]).toBeNull();
     expect(receivedHeaders["x-custom"]).toBe("keep-me");
+    expect(receivedHeaders["host"]).toBe(upstream.url.host);
     expect(proxied.headers.get("x-upstream-ok")).toBe("yes");
     expect(proxied.headers.get("x-upstream-hop")).toBeNull();
     expect(proxied.headers.get("keep-alive")).toBeNull();
@@ -461,6 +477,7 @@ test("distDir supports custom relative paths and rejects traversal / absolute pa
   expect(() => resolveConfig({ distDir: "/tmp/out" }, root)).toThrow(/Invalid distDir/);
   expect(() => resolveConfig({ distDir: "a/../../escape" }, root)).toThrow(/Invalid distDir/);
   expect(() => resolveConfig({ distDir: "." }, root)).toThrow(/Invalid distDir/);
+  expect(() => resolveConfig({ distDir: "a/../b" })).toThrow(/Invalid distDir/);
 
   await write(
     "site.tsx",

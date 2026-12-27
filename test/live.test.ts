@@ -31,7 +31,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
       { path: "/shows/[city]", meta: { title: "Show" }, body: null, render(request, { params }) {
         if (params.city === "nowhere") return notFound;
         return { meta: { title: params.city + " & co", description: "In " + params.city }, status: 203,
-          headers: { "X-City": "yes", Vary: "Cookie" }, body: <h1>{params.city}</h1> };
+          headers: [["X-City", "yes"], ["Vary", "Cookie"], ["Set-Cookie", "a=1"], ["Set-Cookie", "b=2"]], body: <h1>{params.city}</h1> };
       }},
       { path: "/[team]/new/", meta: { title: "Team" }, body: null, render: (request, { params }) => params.team },
       { path: "/404", meta: { title: "Missing" }, body: "Nothing here" },
@@ -41,7 +41,9 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     const oslo = await get("/shows/S%C3%A3o%20Paulo%3Cb%3E/");
     expect(oslo.status).toBe(203);
     expect(oslo.headers.get("x-city")).toBe("yes");
+    expect(oslo.headers.get("x-content-type-options")).toBe("nosniff");
     expect(oslo.headers.get("vary")).toBe("Accept-Encoding, Cookie");
+    expect(oslo.headers.getSetCookie()).toEqual(["a=1", "b=2"]);
     expect((await get("/shows/Oslo", { method: "POST" })).status).toBe(308);
     const html = await oslo.text();
     expect(html).toContain("<title>São Paulo&lt;b&gt; &amp; co</title>");
@@ -117,7 +119,8 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
         if (state.fail) throw Error("Feed is down");
         return { status: state.status, body: "Render " + count + new URL(request.url).search + (context.result ?? "") };
       }, action: async request => (await request.text()) || undefined },
-      { path: "/private/", meta: { title: "" }, body: null, revalidate: 1, render: (request, { cookies }) => cookies.get("a") }]}`,
+      { path: "/private/", meta: { title: "" }, body: null, revalidate: 1, render: (request, { cookies }) => cookies.get("a") },
+      { path: "/cookie-hdr/", meta: { title: "" }, body: null, revalidate: 1, render: () => ({ headers: { "Set-Cookie": "leak=1" }, body: "bad" }) }]}`,
     );
     await publish(root);
     using server = await start(root, 0);
@@ -154,6 +157,7 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     state.status = 200;
     expect((await get()).status).toBe(200);
     expect((await get("/private/")).status).toBe(500);
+    expect((await get("/cookie-hdr/")).status).toBe(500);
   } finally {
     Reflect.deleteProperty(globalThis, root);
   }
@@ -319,6 +323,9 @@ test("a slow part streams after the page, brings its islands and waits its turn 
       expect(html).not.toContain("Down");
       expect(html.endsWith("</body></html>")).toBe(true);
     }
+    const rawGz = await get("/live/?fail", { headers: { "Accept-Encoding": "gzip" }, decompress: false } as RequestInit);
+    expect(rawGz.headers.get("content-encoding")).toBe("gzip");
+    expect(new TextDecoder().decode(Bun.gunzipSync(await rawGz.bytes()))).toContain("</body></html>");
     expect((await get("/live/", { method: "HEAD" })).status).toBe(200);
   });
   expect(log).toHaveBeenCalled();

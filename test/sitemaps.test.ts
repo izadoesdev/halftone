@@ -258,12 +258,14 @@ test("IndexNow validates keys/hosts, supports dry-run and real POST batching, an
 });
 
 test("sites without feeds or indexnow never load src/feeds.ts or src/indexnow.ts", async () => {
+  await write("site.tsx", `export default { origin: "https://acme.example", pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }] };`);
   const proc = Bun.spawn(
     [
       process.execPath,
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.includes("feeds") || k.includes("indexnow"))));`,
+       await compile(${JSON.stringify(root)});
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/feeds.ts") || k.endsWith("src/indexnow.ts"))));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

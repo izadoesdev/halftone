@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { prepareBloodIndex } from "../src/blood";
+import { createMiddlewareMatcher } from "../src/rules";
 import { auditSite } from "../src/check";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
@@ -279,4 +280,29 @@ test("static-host builds (VERCEL=1) fail with one clear line when Site.middlewar
     stderr: "pipe",
   });
   expect(liveOnlyBuild.exitCode).toBe(0);
+});
+
+test("middlewareMatch fails closed on malformed percent-encoding and omits llms-full.txt by default when public pages exist", async () => {
+  const matcher = createMiddlewareMatcher(["/members/*"]);
+  expect(matcher("/%E0%A4%A")).toBe(true);
+  expect(matcher("/about/")).toBe(false);
+
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      middlewareMatch: ["/members/*"],
+      middleware: () => unauthorized,
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        { path: "/about/", meta: { title: "About" }, body: <main><h1>About</h1></main> },
+        { path: "/members/", meta: { title: "Members" }, body: <main><h1>Members</h1></main> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  using server = await start(root, 0);
+  expect((await fetch(new URL("/llms.txt", server.url))).status).toBe(200);
+  expect((await fetch(new URL("/llms-full.txt", server.url))).status).toBe(404);
 });

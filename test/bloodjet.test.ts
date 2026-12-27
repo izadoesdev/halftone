@@ -153,11 +153,13 @@ test("dev reloads imported components and recovers after errors", async () => {
   await write("title.tsx", "export default () => <h1>Before</h1>");
   using server = dev(root, 0);
   expect(await (await fetch(server.url)).text()).toContain("<h1>Before</h1>");
-  await write("title.tsx", "export default () => {throw Error('Bad title')}");
+  await write("title.tsx", "export default () => {throw Error('Bad <script>title</script>')}");
   using log = spyOn(console, "error").mockImplementation(() => {});
   const broken = await fetch(server.url);
   expect(broken.status).toBe(500);
-  expect(await broken.text()).toContain("Bad title");
+  const brokenHtml = await broken.text();
+  expect(brokenHtml).toContain("Bad &lt;script&gt;title&lt;/script&gt;");
+  expect(brokenHtml).not.toContain("<script>title");
   await write("title.tsx", "export default () => <h1>After</h1>");
   expect(await (await fetch(server.url)).text()).toContain("<h1>After</h1>");
   expect(log).toHaveBeenCalledTimes(1);

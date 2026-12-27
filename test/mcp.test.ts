@@ -141,6 +141,15 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   });
   expect(protoAttack.status).toBe(400);
 
+  // Prototype-pollution keys MUST also be rejected when additionalProperties is NOT false (default)
+  const openProto = await fetch(url, {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": "tools/call", "Mcp-Name": "crash" },
+    body: '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"crash","arguments":{"constructor":{"prototype":{"p":1}}}}}',
+  });
+  expect(openProto.status).toBe(400);
+  expect((await openProto.json()).error.code).toBe(-32602);
+
   // 7. Thrown tool error is masked (never leaks secrets/stack traces)
   const crashRes = await mcpPost(url, "tools/call", { name: "crash", arguments: {} }, { headers: auth });
   expect(crashRes.status).toBe(200);

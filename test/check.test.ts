@@ -147,6 +147,20 @@ test("bloodjet check passes cleanly on a well-formed site and stays unloaded dur
   const report = await auditSite(root);
   expect(report.errors).toBe(0);
   expect(report.warnings).toBe(0);
+
+  const proc = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
+       await compile(${JSON.stringify(root)});
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/check.ts"))));`,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const out = await new Response(proc.stdout).text();
+  expect(await proc.exited).toBe(0);
+  expect(JSON.parse(out.trim())).toEqual([]);
 });
 
 test("brand-new bloodjet init starter passes bloodjet check with 0 errors and 0 warnings", async () => {
