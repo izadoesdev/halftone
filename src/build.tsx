@@ -1,7 +1,9 @@
 /** @jsxImportSource preact */
 import { resolve } from "node:path";
 import { statSync } from "node:fs";
-import type { ComponentChildren, VNode } from "preact";
+import { Fragment, type ComponentChildren, type VNode } from "preact";
+import { enableJsxPrecompile } from "./jsx-precompile";
+enableJsxPrecompile();
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
@@ -190,7 +192,8 @@ function renderVNode(vnode: VNode, context?: object): string | Promise<string> {
 function isStaticNode(node: unknown): boolean {
   if (node == null || typeof node !== "object") return true;
   if (Array.isArray(node)) return node.every(isStaticNode);
-  const vnode = node as { type?: unknown; props?: { children?: unknown } };
+  const vnode = node as { type?: unknown; props?: { children?: unknown; tpl?: unknown; exprs?: unknown } };
+  if (vnode.type === Fragment && vnode.props && "tpl" in vnode.props) return isStaticNode(vnode.props.exprs);
   if (typeof vnode.type === "function") return false;
   return isStaticNode(vnode.props?.children);
 }
@@ -235,6 +238,7 @@ export type PreparedLive = {
   defaultPrefix: string | null;
   defaultDeferredPrefix: string | null;
   hasDefer: boolean;
+  counts?: Uint32Array;
 };
 
 /** Precompute constant HTML shell fragments once per live route instead of per request. */
@@ -298,6 +302,7 @@ export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boo
     defaultPrefix,
     defaultDeferredPrefix,
     hasDefer: false,
+    counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
   };
 }
 
@@ -317,33 +322,6 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   if (!prep || prep.hasDefer) return null;
   const view = live.view;
   if (view.head !== undefined || prep.siteHeadHtml === null || prep.pageHeadHtml === null) return null;
-  const ids = (live.ids ??= new Map());
-  const counts = new Map<number, number>();
-  const register = (path: string, mode: Mode): [number, [string, number]] => {
-    const source = mode + ":" + path;
-    let id = ids.get(source);
-    if (id === undefined) {
-      const key =
-        live.keys.get(source) ??
-        hash(mode + ":" + (path.startsWith(root + "/") ? path.slice(root.length) : path));
-      live.keys.set(source, key);
-      id = prep.route.clients.indexOf(key);
-      if (id === -1) throw new Error("Include all interactive components in the static page body");
-      ids.set(source, id);
-    }
-    const index = counts.get(id) ?? 0;
-    counts.set(id, index + 1);
-    return [id, [`I${id}-${index}`, 0]];
-  };
-  let deferred = false;
-  const noopDefer = Object.assign(
-    () => {
-      deferred = true;
-      prep.hasDefer = true;
-      return 0;
-    },
-    { streams: live.stream },
-  );
   const path = live.path;
   let content = view.body;
   for (let i = prep.layouts.length - 1; i >= 0; i--) {
@@ -351,17 +329,44 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     content = <Wrap path={path}>{content}</Wrap>;
   }
   let bodyHtml: string;
+  const counts = prep.counts;
   try {
-    bodyHtml = renderToString(
-      <Islands.Provider value={register}>
-        <Deferred.Provider value={noopDefer}>{content}</Deferred.Provider>
-      </Islands.Provider>,
-    );
+    if (!counts) {
+      // Zero-island route: skip Islands.Provider, Deferred.Provider, Map, and closures completely.
+      bodyHtml = renderToString(content as VNode);
+    } else {
+      const ids = (live.ids ??= new Map());
+      counts.fill(0);
+      const register = (sourcePath: string, mode: Mode): [number, [string, number]] => {
+        const source = mode + ":" + sourcePath;
+        let id = ids.get(source);
+        if (id === undefined) {
+          const key =
+            live.keys.get(source) ??
+            hash(mode + ":" + (sourcePath.startsWith(root + "/") ? sourcePath.slice(root.length) : sourcePath));
+          live.keys.set(source, key);
+          id = prep.route.clients.indexOf(key);
+          if (id === -1) throw new Error("Include all interactive components in the static page body");
+          ids.set(source, id);
+        }
+        const index = counts[id]++;
+        return [id, [`I${id}-${index}`, 0]];
+      };
+      bodyHtml = renderToString(<Islands.Provider value={register}>{content}</Islands.Provider>);
+    }
   } catch (error) {
-    if (error instanceof Error && error.message.includes("renderToStringAsync")) return null;
+    if (error instanceof Error) {
+      const msg = error.message;
+      if (msg.includes("renderToStringAsync")) return null;
+      if (msg === "Use Defer inside a page and outside islands") {
+        prep.hasDefer = true;
+        return null;
+      }
+      if (!counts && msg === "An island must be rendered inside a page, outside other islands") return null;
+    }
     throw error;
   }
-  if (deferred || bodyHtml.includes("./")) return null;
+  if (bodyHtml.includes("./")) return null;
   if (
     view.title === undefined &&
     view.description === undefined &&
@@ -670,11 +675,18 @@ export async function document(
       });
     add(-1);
     while (waiting.size) {
-      const [id, partHtml] = await Promise.race(waiting.values());
+      const [id, partHtml] =
+        waiting.size === 1
+          ? await waiting.values().next().value!
+          : await Promise.race(waiting.values());
       waiting.delete(id);
-      const preloads: string[] = [];
-      const part = await localize(partHtml, preloads);
-      yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+      if (!partHtml.includes("./")) {
+        yield `<template data-defer="${id}">${partHtml}</template><script>$defer(${id})</script>`;
+      } else {
+        const preloads: string[] = [];
+        const part = await localize(partHtml, preloads);
+        yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+      }
       add(id);
     }
     yield end;
@@ -688,7 +700,12 @@ export async function document(
 
 export async function compile(
   directory: string,
-  { cache, changed, report }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean } = {},
+  {
+    cache,
+    changed,
+    report,
+    fast,
+  }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
 ): Promise<Files> {
   const entry = Bun.resolveSync("./site.tsx", directory);
   const root = entry.slice(0, -"/site.tsx".length);
@@ -835,7 +852,7 @@ export async function compile(
     for (const image of next.images.values()) for (const [name, file] of image.files) files.set(name, file);
   }
   if (report || (!cache && site.maxTransferBytes !== undefined))
-    await reportBuild(root, new Map([...files, ...patterns]), paths, site, build.publicPaths);
+    await reportBuild(root, new Map([...files, ...patterns]), paths, site, build.publicPaths, fast ? 9 : 11);
   if (!cache) await images.prune();
   if (cache && next) Object.assign(cache, next);
   return files;

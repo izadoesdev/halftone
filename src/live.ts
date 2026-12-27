@@ -14,7 +14,7 @@ import { tellWorkers } from "./workers";
 import { notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
 type Params = Record<string, string>;
-type RequestContext = ReturnType<typeof context>;
+type RequestContext = { value: Context; send(response: Response): Response };
 type Handler = (
   request: Request,
   params?: Params,
@@ -25,19 +25,29 @@ export type Route = { path: string; methods: Record<string, Handler>; allow?: st
 
 const noStore = { "Cache-Control": "no-store" };
 const emptyLocals: Record<string, unknown> = Object.freeze({});
+const emptyParams: Params = {};
 
-function context(request: Request, params: Params) {
-  let cookies: Bun.CookieMap | undefined;
-  const locals: Record<string, unknown> = {};
-  const value: Context = {
-    params,
-    locals,
-    get cookies() {
-      return (cookies ??= new Bun.CookieMap(request.headers.get("cookie") ?? ""));
-    },
-  };
-  function send(response: Response) {
-    const changes = cookies?.toSetCookieHeaders();
+class ReqContext implements Context, RequestContext {
+  params: Params;
+  result?: unknown;
+  private _req: Request;
+  private _cookies?: Bun.CookieMap;
+  private _locals?: Record<string, unknown>;
+  constructor(request: Request, params: Params) {
+    this._req = request;
+    this.params = params;
+  }
+  get value(): Context {
+    return this;
+  }
+  get locals(): Record<string, unknown> {
+    return (this._locals ??= {});
+  }
+  get cookies(): Bun.CookieMap {
+    return (this._cookies ??= new Bun.CookieMap(this._req.headers.get("cookie") ?? ""));
+  }
+  send(response: Response): Response {
+    const changes = this._cookies?.toSetCookieHeaders();
     if (!changes?.length) return response;
     // Responses such as Response.redirect() can have immutable headers.
     const { status, statusText } = response;
@@ -45,7 +55,10 @@ function context(request: Request, params: Params) {
     for (const cookie of changes) copy.headers.append("Set-Cookie", cookie);
     return copy;
   }
-  return { value, send };
+}
+
+function context(request: Request, params: Params): RequestContext {
+  return new ReqContext(request, params);
 }
 
 // Browsers attach cookies to forms on other sites. Only accept posts that started on this one.
@@ -175,22 +188,33 @@ function pageRoute(
       return (reply as Promise<unknown>).then(normalize);
     return normalize(reply);
   }
+  function sendReply(
+    reply: Response | View,
+    request: Request,
+    current: RequestContext,
+    flush: boolean,
+    visitor: Request,
+  ): Response | Promise<Response> {
+    if (reply instanceof Response) return flush ? current.send(reply) : reply;
+    const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate);
+    if ("then" in rendered) {
+      return rendered.then((doc) => {
+        const res = privatePage(visitor, doc, reply.status, reply.headers);
+        return flush ? current.send(res) : res;
+      });
+    }
+    const res = privatePage(visitor, rendered, reply.status, reply.headers);
+    return flush ? current.send(res) : res;
+  }
   function fresh(
     request: Request,
     current: RequestContext,
     flush: boolean,
     visitor = request,
   ): Response | Promise<Response> {
-    const finish = (response: Response) => (flush ? current.send(response) : response);
-    const sendView = (reply: Response | View): Response | Promise<Response> => {
-      if (reply instanceof Response) return finish(reply);
-      const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate);
-      if ("then" in rendered)
-        return rendered.then((doc) => finish(privatePage(visitor, doc, reply.status, reply.headers)));
-      return finish(privatePage(visitor, rendered, reply.status, reply.headers));
-    };
     const reply = render(request, current.value);
-    return "then" in reply ? reply.then(sendView) : sendView(reply);
+    if ("then" in reply) return reply.then((r) => sendReply(r, request, current, flush, visitor));
+    return sendReply(reply, request, current, flush, visitor);
   }
 
   // A shared page never sees the visitor, including when it shows the result of their form.
@@ -209,7 +233,7 @@ function pageRoute(
         (request, params) => Promise.resolve(render(request, anonymous(params))),
         (view, request) => Promise.resolve(html(view, request)),
       )
-    : (request, params = {}, passed) => fresh(request, passed ?? context(request, params), !passed);
+    : (request, params = emptyParams, passed) => fresh(request, passed ?? new ReqContext(request, params), !passed);
   const methods: Route["methods"] = { GET };
   const { action } = page;
   if (action)
@@ -262,10 +286,13 @@ async function endpoints(root: string) {
     for (const verb of verbs) {
       const handler = endpoint[verb];
       methods[verb] = handler
-        ? async (request, params = {}, passed) => {
-            const current = passed ?? context(request, params);
-            const response = await handler(request, current.value);
-            return passed ? response : current.send(response);
+        ? (request, params = emptyParams, passed) => {
+            const current = passed ?? new ReqContext(request, params);
+            const res = handler(request, current.value);
+            if (res && typeof (res as PromiseLike<Response>).then === "function") {
+              return (res as Promise<Response>).then((r) => (passed ? r : current.send(r)));
+            }
+            return passed ? (res as Response) : current.send(res as Response);
           }
         : () => new Response(null, { status: 405, headers: { Allow: allowHeader } });
     }

@@ -5,11 +5,15 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        bun-version: ["1.4.5", "1.5.0"]
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
+          bun-version: ${{ matrix.bun-version }}
       - run: bun install --frozen-lockfile
       - run: bun check
       - run: bash native/setup.sh "$RUNNER_TEMP/blood"
@@ -17,3 +21,25 @@ jobs:
         env:
           BLOODJET_BLOOD: ${{ runner.temp }}/blood/blood
       - run: bun run build
+      - name: Verify clean production install size budget (< 5 MB)
+        run: |
+          set -euo pipefail
+          DIR="$(mktemp -d)"
+          trap 'rm -rf "$DIR"' EXIT
+          bun pm pack --destination "$DIR" --quiet
+          TGZ="$(ls "$DIR"/*.tgz | head -n 1)"
+          mkdir -p "$DIR/app"
+          cat > "$DIR/app/package.json" <<EOF
+          {
+            "name": "bloodjet-size-check",
+            "private": true,
+            "dependencies": {
+              "preact": "^11.3.0",
+              "bloodjet": "file:$TGZ"
+            }
+          }
+          EOF
+          (cd "$DIR/app" && bun install --production)
+          BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
+          echo "Clean production node_modules size: ${BYTES} bytes ($((BYTES / 1024)) KB)"
+          test "$BYTES" -lt 5242880

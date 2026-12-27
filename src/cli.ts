@@ -14,13 +14,13 @@ import { runWorkers, worker } from "./workers";
 const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 
-async function build(root: string) {
+async function build(root: string, fast = false) {
   using graph = new Bun.ModuleGraph();
   const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
-  return await graph.run(compile, root, { report: true });
+  return await graph.run(compile, root, { report: true, fast });
 }
 
-export async function publish(root: string) {
+export async function publish(root: string, options?: { fast?: boolean }) {
   const start = performance.now();
   const dist = root + "/dist";
   const temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
@@ -34,7 +34,7 @@ export async function publish(root: string) {
   ) {
     throw new Error("Refusing to overwrite a non-Bloodjet dist directory");
   }
-  const files = await build(root);
+  const files = await build(root, options?.fast);
   try {
     await Promise.all([...files].map(([name, data]) => Bun.write(temp + name, data)));
     if (!files.has(manifestPath)) await Bun.write(temp + manifestPath, "");
@@ -262,15 +262,25 @@ export async function start(root: string, port: number, reusePort = false) {
     if (path !== "/" && path.endsWith("/")) routes[path.slice(0, -1)] = { GET: redirect, POST: redirect };
   }
   const cache = httpCache(root);
+  const pending: { name: string; path: string; page: boolean }[] = [];
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
-    const file = Bun.file(dir + "/" + name);
     if (name === "404.html" || name === "500.html") continue;
     const page = name === "index.html" || name.endsWith("/index.html");
     const path = "/" + (page ? name.slice(0, -"index.html".length) : name);
     if (routes[path]) continue;
-    routes[path] = { GET: await asset(cache, file, fileHeaders("/" + name)) };
-    if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
+    pending.push({ name, path, page });
   }
+  let nextIdx = 0;
+  const loadConcurrency = Math.min(32, Math.max(1, pending.length));
+  await Promise.all(
+    Array.from({ length: loadConcurrency }, async () => {
+      while (nextIdx < pending.length) {
+        const { name, path, page } = pending[nextIdx++];
+        routes[path] = { GET: await asset(cache, Bun.file(dir + "/" + name), fileHeaders("/" + name)) };
+        if (page && path !== "/") routes[path.slice(0, -1)] = { GET: redirect };
+      }
+    }),
+  );
   const page404 = Bun.file(dir + "/404.html");
   const fallback = (await page404.exists())
     ? await asset(cache, page404, fileHeaders("/404.html", "no-store"), 404)
@@ -323,6 +333,7 @@ export async function start(root: string, port: number, reusePort = false) {
 
 function parseArgs(argv: string[]) {
   let engine = Bun.env.BLOODJET_ENGINE ?? "bun";
+  let fast = false;
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -330,28 +341,41 @@ function parseArgs(argv: string[]) {
       engine = argv[++i] ?? "";
     } else if (arg.startsWith("--engine=")) {
       engine = arg.slice("--engine=".length);
+    } else if (arg === "--fast") {
+      fast = true;
     } else {
       positional.push(arg);
     }
   }
-  return { command: positional[0], directory: positional[1] ?? ".", engine };
+  return { command: positional[0], directory: positional[1] ?? ".", engine, fast };
 }
 
 if (import.meta.main) {
-  const { command, directory, engine } = parseArgs(Bun.argv.slice(2));
+  const { command, directory, engine, fast } = parseArgs(Bun.argv.slice(2));
   const root = resolve(directory);
   const port = Number(Bun.env.PORT ?? 4381);
   if (command === "--version" || command === "-v") console.log(version);
   else if (command === "init") await init(directory);
   else if (
     !worker &&
-    (command === "build" || command === "dev" || command === "start") &&
+    (command === "build" || command === "dev" || (command === "start" && engine !== "blood")) &&
     root !== process.cwd() &&
     (await Bun.file(root + "/tsconfig.json").exists()) &&
     !(await Bun.file(process.cwd() + "/tsconfig.json").exists())
   ) {
     // Bun reads tsconfig.json from the initial working directory, so re-launch with --cwd.
-    const args = [process.execPath, "--cwd", root, ...process.execArgv, import.meta.path, command, root, "--engine", engine];
+    const args = [
+      process.execPath,
+      "--cwd",
+      root,
+      ...process.execArgv,
+      import.meta.path,
+      command,
+      root,
+      "--engine",
+      engine,
+      ...(fast ? ["--fast"] : []),
+    ];
     const child = Bun.spawn(args, {
       stdio: ["inherit", "inherit", "inherit"],
     });
@@ -359,12 +383,15 @@ if (import.meta.main) {
     process.on("SIGTERM", forward);
     process.on("SIGINT", forward);
     process.exitCode = await child.exited;
-  } else if (command === "build") await publish(root);
+  } else if (command === "build") await publish(root, { fast });
   else if (command === "start" && engine !== "bun" && engine !== "blood") {
     console.error(`Unknown engine: ${engine} (expected "bun" or "blood")`);
     process.exitCode = 1;
   } else if (command === "start" && engine === "blood") {
-    const { startBlood } = await import("./blood");
+    const { execBlood, startBlood } = await import("./blood");
+    if (!Bun.env.WORKERS || Bun.env.WORKERS === "1") {
+      await execBlood(root, port);
+    }
     const server = await startBlood(root, port, Bun.env.WORKERS);
     const suffix = server.workers > 1 ? `  ${server.workers} processes` : "";
     console.log(`Bloodjet start (blood)  ${server.url}${suffix}`);
@@ -381,11 +408,11 @@ if (import.meta.main) {
   } else {
     const help = `Bloodjet ${version}
 
-Usage: bloodjet <command> [site-directory] [--engine bun|blood]
+Usage: bloodjet <command> [site-directory] [--engine bun|blood] [--fast]
 
   init    Create a starter site in an empty directory
   dev     Rebuild when site inputs change
-  build   Write the site to dist/
+  build   Write the site to dist/ (--fast uses Brotli Q9 for faster cold builds)
   start   Serve the built site
 
 The site directory defaults to the current directory. Set PORT to override 4381.

@@ -12,23 +12,28 @@ const brotli = promisify(brotliCompress);
 
 async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string, quality = 11) {
   if (ext === "gz") return Bun.gzipSync(bytes, { level: 9 });
-  return brotli(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: quality } });
+  return brotli(bytes, {
+    params: {
+      [constants.BROTLI_PARAM_QUALITY]: quality,
+      [constants.BROTLI_PARAM_SIZE_HINT]: bytes.length,
+    },
+  });
 }
 
-export async function prepare(root: string, files: Map<string, Blob>) {
+export async function prepare(root: string, files: Map<string, Blob>, quality = 11) {
   const cache = httpCache(root);
   const sizes = new Map<string, number>();
   const seen = new Map<string, Promise<number>>();
   async function encode(hash: string, bytes: Uint8Array<ArrayBuffer>) {
-    let size = bytes.length;
-    for (const ext of ["br", "gz"]) {
+    const run = async (ext: string) => {
       const stored = await cache.read(hash, ext);
-      const encoded = stored?.bytes ?? (await compress(bytes, ext));
-      if (encoded.length >= bytes.length) continue;
+      const encoded = stored?.bytes ?? (await compress(bytes, ext, quality));
+      if (encoded.length >= bytes.length) return bytes.length;
       if (!stored) await cache.write(hash, ext, encoded);
-      if (ext === "br") size = encoded.length;
-    }
-    return size;
+      return encoded.length;
+    };
+    const [brSize] = await Promise.all([run("br"), run("gz")]);
+    return brSize;
   }
 
   const entries = files.entries();
@@ -79,38 +84,137 @@ function unacceptable() {
 
 type Parts = AsyncIterable<string>;
 
-/** Send each part as soon as it exists. Compression would otherwise hold small parts back. */
-async function* stream(html: string, parts: Parts, gzip: boolean) {
-  if (!gzip) {
-    yield Buffer.from(html);
-    for await (const part of parts) yield Buffer.from(part);
-    return;
+type SyncGzip = ReturnType<typeof createGzip> & {
+  _handle?: {
+    writeSync(
+      flush: number,
+      input: Uint8Array,
+      inOff: number,
+      inLen: number,
+      out: Uint8Array,
+      outOff: number,
+      outLen: number,
+    ): void;
+    reset(): void;
+  };
+  _writeState?: Uint32Array;
+  _outBuffer?: Buffer;
+};
+
+const gzipPool: SyncGzip[] = [];
+const emptyBuf = new Uint8Array(0);
+const sliceCopy = Uint8Array.prototype.slice;
+
+function acquireGzip(): SyncGzip {
+  const g = gzipPool.pop();
+  if (g) {
+    g._handle!.reset();
+    return g;
   }
-  const zip = createGzip({ level: 1 });
-  const ready: Buffer[] = [];
-  zip.on("data", (data: Buffer) => ready.push(data));
-  async function* all() {
-    yield html;
-    yield* parts;
-  }
-  for await (const part of all()) {
-    zip.write(part);
-    await new Promise<void>((done) => zip.flush(constants.Z_SYNC_FLUSH, done));
-    yield Buffer.concat(ready.splice(0));
-  }
-  const ended = new Promise((done) => zip.once("end", done));
-  zip.end();
-  await ended;
-  yield Buffer.concat(ready);
+  return createGzip({ level: 1 }) as SyncGzip;
 }
 
-const privatePlainHeaders = {
+function releaseGzip(g: SyncGzip, ok: boolean) {
+  if (ok && gzipPool.length < 32 && g._handle?.reset) gzipPool.push(g);
+  else g.close();
+}
+
+function directStream(pull: (controller: ReadableStreamDirectController) => Promise<void>) {
+  return new ReadableStream({ type: "direct", pull } as unknown as UnderlyingSource);
+}
+
+/** Send each part as soon as it exists. Uses Bun direct streams + pooled synchronous Z_SYNC_FLUSH. */
+function stream(html: string, parts: Parts, gzip: boolean) {
+  if (!gzip) {
+    return directStream(async (controller) => {
+      controller.write(html);
+      await controller.flush();
+      for await (const part of parts) {
+        if (!part) continue;
+        controller.write(part);
+        await controller.flush();
+      }
+      controller.close();
+    });
+  }
+  return directStream(async (controller) => {
+    const g = acquireGzip();
+    const handle = g._handle;
+    const state = g._writeState;
+    const out = g._outBuffer;
+    if (handle?.writeSync && state && out) {
+      let ok = false;
+      const writeChunk = (input: Uint8Array, flag: number) => {
+        let inOff = 0;
+        let availIn = input.byteLength;
+        while (true) {
+          handle.writeSync(flag, input, inOff, availIn, out, 0, out.byteLength);
+          const availOutAfter = state[0];
+          const availInAfter = state[1];
+          const have = out.byteLength - availOutAfter;
+          if (have > 0) controller.write(sliceCopy.call(out, 0, have));
+          inOff += availIn - availInAfter;
+          const prevAvailIn = availIn;
+          availIn = availInAfter;
+          if (availOutAfter > 0 && (availIn === 0 || (have === 0 && availIn === prevAvailIn))) break;
+          if (have === 0 && availIn === prevAvailIn) break;
+        }
+      };
+      try {
+        writeChunk(Buffer.from(html), constants.Z_SYNC_FLUSH);
+        await controller.flush();
+        for await (const part of parts) {
+          if (!part) continue;
+          writeChunk(Buffer.from(part), constants.Z_SYNC_FLUSH);
+          await controller.flush();
+        }
+        writeChunk(emptyBuf, constants.Z_FINISH);
+        ok = true;
+        controller.close();
+      } finally {
+        releaseGzip(g, ok);
+      }
+      return;
+    }
+    // Portable fallback if runtime does not expose NativeZlib.writeSync.
+    g.on("data", (chunk: Uint8Array) => {
+      controller.write(chunk);
+    });
+    const flush = () => new Promise<void>((done) => g.flush(constants.Z_SYNC_FLUSH, done));
+    try {
+      g.write(html);
+      await flush();
+      await controller.flush();
+      for await (const part of parts) {
+        if (!part) continue;
+        g.write(part);
+        await flush();
+        await controller.flush();
+      }
+      const ended = new Promise<void>((done) => g.once("end", done));
+      g.end();
+      await ended;
+      controller.close();
+    } finally {
+      g.close();
+    }
+  });
+}
+
+const privatePlainBase = {
   "Content-Type": "text/html;charset=utf-8",
   "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
   Vary: "Accept-Encoding",
 };
-const privateGzipHeaders = { ...privatePlainHeaders, "Content-Encoding": "gzip" };
+const privatePlainHeaders = new Headers(privatePlainBase);
+const privateGzipHeaders = new Headers({ ...privatePlainBase, "Content-Encoding": "gzip" });
+const privatePlainStreamHeaders = new Headers({ ...privatePlainBase, "X-Accel-Buffering": "no" });
+const privateGzipStreamHeaders = new Headers({
+  ...privatePlainBase,
+  "Content-Encoding": "gzip",
+  "X-Accel-Buffering": "no",
+});
 
 export function privatePage(
   req: Request,
@@ -119,17 +223,20 @@ export function privatePage(
   extra?: HeadersInit,
 ) {
   // Compress live HTML with fast gzip. Streamed pages can grow past the shell size.
-  const format = choose(
-    req.headers.get("accept-encoding"),
-    "identity",
-    undefined,
-    parts || html.length >= 512 ? "gzip" : undefined,
-  );
+  const ae = req.headers.get("accept-encoding");
+  const canGzip = parts !== undefined || html.length >= 512;
+  const format = canGzip
+    ? choose(ae, "identity", undefined, "gzip")
+    : ae && ae.includes(";")
+      ? choose(ae, "identity")
+      : "identity";
   if (!format) return unacceptable();
   const gzip = format === "gzip";
   const body = parts ? stream(html, parts, gzip) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
   const headers = parts
-    ? { ...(gzip ? privateGzipHeaders : privatePlainHeaders), "X-Accel-Buffering": "no" }
+    ? gzip
+      ? privateGzipStreamHeaders
+      : privatePlainStreamHeaders
     : gzip
       ? privateGzipHeaders
       : privatePlainHeaders;

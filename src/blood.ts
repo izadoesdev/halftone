@@ -1,3 +1,4 @@
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import { chmod, copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { crc32 } from "node:zlib";
@@ -58,45 +59,54 @@ export async function prepareBloodIndex(root: string) {
   await prepare(root, distFiles);
 
   const cache = httpCache(root);
-  const rows = [];
-  for (const [key, blob] of distFiles) {
-    const name = key.slice(1);
-    const sourceFile = dir + "/" + name;
-    const raw = await blob.bytes();
-    const digest = hash(raw);
-    const missing = name === "404.html";
-    const path = missing ? "" : key.replace(/\/index\.html$/, "/");
-    const serve = await asset(
-      cache,
-      blob,
-      fileHeaders(key, missing ? "no-store" : "no-cache"),
-      missing ? 404 : 200,
-    );
-    const variants = [];
-    for (const encoding of ["identity", "br", "gzip"]) {
-      const res = serve(new Request("http://localhost/", { headers: { "Accept-Encoding": encoding } }));
-      if ((res.headers.get("content-encoding") ?? "identity") !== encoding) continue;
-      const tag = res.headers.get("etag")!;
-      const source =
-        encoding === "identity"
-          ? sourceFile
-          : `${root}/.bloodjet-cache/http/${digest}-${tag.slice(1, -1)}.${encoding === "br" ? "br" : "gz"}`;
-      const bytes = encoding === "identity" ? raw : await Bun.file(source).bytes();
-      let headers = "";
-      let validators = "";
-      for (const [headerName, value] of res.headers) {
-        if (headerName === "content-length") continue;
-        headers += `${headerName}: ${value}\r\n`;
-        if (headerName !== "content-encoding" && headerName !== "content-type" && headerName !== "accept-ranges") {
-          validators += `${headerName}: ${value}\r\n`;
+  const distEntries = [...distFiles.entries()];
+  const rows = new Array(distEntries.length);
+  let nextRow = 0;
+  const rowConcurrency = Math.min(32, Math.max(1, distEntries.length));
+  await Promise.all(
+    Array.from({ length: rowConcurrency }, async () => {
+      while (nextRow < distEntries.length) {
+        const idx = nextRow++;
+        const [key, blob] = distEntries[idx];
+        const name = key.slice(1);
+        const sourceFile = dir + "/" + name;
+        const raw = await blob.bytes();
+        const digest = hash(raw);
+        const missing = name === "404.html";
+        const path = missing ? "" : key.replace(/\/index\.html$/, "/");
+        const serve = await asset(
+          cache,
+          blob,
+          fileHeaders(key, missing ? "no-store" : "no-cache"),
+          missing ? 404 : 200,
+        );
+        const variants = [];
+        for (const encoding of ["identity", "br", "gzip"]) {
+          const res = serve(new Request("http://localhost/", { headers: { "Accept-Encoding": encoding } }));
+          if ((res.headers.get("content-encoding") ?? "identity") !== encoding) continue;
+          const tag = res.headers.get("etag")!;
+          const source =
+            encoding === "identity"
+              ? sourceFile
+              : `${root}/.bloodjet-cache/http/${digest}-${tag.slice(1, -1)}.${encoding === "br" ? "br" : "gz"}`;
+          const bytes = encoding === "identity" ? raw : await Bun.file(source).bytes();
+          let headers = "";
+          let validators = "";
+          for (const [headerName, value] of res.headers) {
+            if (headerName === "content-length") continue;
+            headers += `${headerName}: ${value}\r\n`;
+            if (headerName !== "content-encoding" && headerName !== "content-type" && headerName !== "accept-ranges") {
+              validators += `${headerName}: ${value}\r\n`;
+            }
+          }
+          variants.push({ encoding, source, crc: crc32(bytes), tag, headers, validators });
         }
+        const mtime = "lastModified" in blob ? Number(blob.lastModified) : NaN;
+        const modified = mtime <= Date.now() ? new Date(Math.floor(mtime / 1000) * 1000).toUTCString() : "";
+        rows[idx] = { path, modified, variants };
       }
-      variants.push({ encoding, source, crc: crc32(bytes), tag, headers, validators });
-    }
-    const mtime = "lastModified" in blob ? Number(blob.lastModified) : NaN;
-    const modified = mtime <= Date.now() ? new Date(Math.floor(mtime / 1000) * 1000).toUTCString() : "";
-    rows.push({ path, modified, variants });
-  }
+    }),
+  );
 
   const bloodDir = root + "/.bloodjet-cache/blood";
   await mkdir(bloodDir, { recursive: true });
@@ -301,4 +311,75 @@ export async function startBlood(root: string, port: number, workersSetting?: st
       void stop(true);
     },
   };
+}
+
+function encodeCStr(value: string) {
+  return new TextEncoder().encode(value + "\0");
+}
+
+function buildPtrArray(buffers: Uint8Array[]) {
+  const arr = new BigUint64Array(buffers.length + 1);
+  for (let i = 0; i < buffers.length; i++) arr[i] = BigInt(ptr(buffers[i]));
+  arr[buffers.length] = 0n;
+  return arr;
+}
+
+/** Replace the current Bun CLI process in-place with the native Blood binary (single worker). */
+export async function execBlood(root: string, port: number): Promise<never | void> {
+  const host = await resolveBloodHost(Bun.env.HOST ?? "127.0.0.1");
+  const indexPath = await prepareBloodIndex(root);
+  const binary = await resolveBloodBinary(root);
+  const listenPort = port || freePort(host);
+  const url = `http://${host}:${listenPort}/`;
+
+  const libName =
+    process.platform === "darwin"
+      ? "libSystem.B.dylib"
+      : process.platform === "linux"
+        ? "libc.so.6"
+        : null;
+  if (!libName) return;
+
+  let libc: ReturnType<
+    typeof dlopen<{
+      chdir: { args: [FFIType.ptr]; returns: FFIType.i32 };
+      execve: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr]; returns: FFIType.i32 };
+    }>
+  >;
+  try {
+    libc = dlopen(libName, {
+      chdir: { args: [FFIType.ptr], returns: FFIType.i32 },
+      execve: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    });
+  } catch {
+    return;
+  }
+
+  const envMap: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) envMap[k] = v;
+  }
+  envMap.HOST = host;
+  envMap.PORT = String(listenPort);
+  envMap.BLOODJET_INDEX = indexPath;
+  envMap.BLOODJET_REUSEPORT = "0";
+
+  const binBuf = encodeCStr(binary);
+  const rootBuf = encodeCStr(root);
+  const argvBufs = [binBuf];
+  const envBufs = Object.entries(envMap).map(([k, v]) => encodeCStr(`${k}=${v}`));
+  const argvPtrs = buildPtrArray(argvBufs);
+  const envPtrs = buildPtrArray(envBufs);
+
+  console.log(`Bloodjet start (blood)  ${url}`);
+  if (libc.symbols.chdir(ptr(rootBuf)) !== 0) return;
+  // On success execve never returns; this process becomes bloodjet-static directly.
+  libc.symbols.execve(ptr(binBuf), ptr(argvPtrs), ptr(envPtrs));
+  // Keep buffers rooted past the call in case execve fails and falls back.
+  void binBuf;
+  void rootBuf;
+  void argvBufs;
+  void envBufs;
+  void argvPtrs;
+  void envPtrs;
 }

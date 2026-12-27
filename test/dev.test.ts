@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
 import { dev, publish, start } from "../src/cli";
-import { inputChanges } from "../src/dev";
+import { inputChanges, liveReload } from "../src/dev";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -194,4 +194,337 @@ test("dev and production reject request-only assets without leaking a private re
     expect(valid.headers.get("cache-control")).toContain("private");
     expect(await valid.text()).toContain("Personal");
   }
+});
+
+test("liveReload patches body/title in-place without reload and falls back when head, islands, or errors change", async () => {
+  const VOID = new Set(["meta", "link", "br", "hr", "img", "input"]);
+
+  class MiniNode {
+    parent: MiniElement | null = null;
+    constructor(public text = "") {}
+    get textContent(): string {
+      return this.text;
+    }
+    set textContent(v: string) {
+      this.text = v;
+    }
+    cloneNode(): MiniNode {
+      return new MiniNode(this.text);
+    }
+    remove() {
+      if (!this.parent) return;
+      const idx = this.parent.childNodes.indexOf(this);
+      if (idx !== -1) this.parent.childNodes.splice(idx, 1);
+      this.parent = null;
+    }
+    get outerHTML(): string {
+      return this.text;
+    }
+  }
+
+  class MiniElement extends MiniNode {
+    tagName: string;
+    attrs = new Map<string, string>();
+    childNodes: MiniNode[] = [];
+    style = { cssText: "" };
+    role = "";
+    onload: (() => void) | null = null;
+
+    constructor(tag: string) {
+      super("");
+      this.tagName = tag.toLowerCase();
+    }
+    get id() {
+      return this.attrs.get("id") ?? "";
+    }
+    set id(v: string) {
+      this.attrs.set("id", v);
+    }
+    get href() {
+      return this.attrs.get("href") ?? "";
+    }
+    set href(v: string) {
+      this.attrs.set("href", v);
+    }
+    get attributes() {
+      return [...this.attrs.entries()].map(([name, value]) => ({ name, value }));
+    }
+    get dataset(): Record<string, string | undefined> {
+      const out: Record<string, string | undefined> = {};
+      for (const [k, v] of this.attrs) {
+        if (!k.startsWith("data-")) continue;
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        out[camel] = v;
+      }
+      return out;
+    }
+    hasAttribute(name: string) {
+      return this.attrs.has(name);
+    }
+    getAttribute(name: string) {
+      return this.attrs.get(name) ?? null;
+    }
+    setAttribute(name: string, value: string) {
+      this.attrs.set(name, value);
+    }
+    removeAttribute(name: string) {
+      this.attrs.delete(name);
+    }
+    append(...nodes: MiniNode[]) {
+      for (const n of nodes) {
+        n.remove();
+        n.parent = this;
+        this.childNodes.push(n);
+      }
+    }
+    prepend(...nodes: MiniNode[]) {
+      for (const n of [...nodes].reverse()) {
+        n.remove();
+        n.parent = this;
+        this.childNodes.unshift(n);
+      }
+    }
+    after(node: MiniNode) {
+      if (!this.parent) return;
+      node.remove();
+      node.parent = this.parent;
+      const idx = this.parent.childNodes.indexOf(this);
+      this.parent.childNodes.splice(idx + 1, 0, node);
+    }
+    replaceChildren(...nodes: MiniNode[]) {
+      for (const old of this.childNodes) old.parent = null;
+      this.childNodes = [];
+      this.append(...nodes);
+    }
+    override get textContent(): string {
+      return this.childNodes.map((n) => n.textContent).join("");
+    }
+    override set textContent(v: string) {
+      this.replaceChildren(...(v ? [new MiniNode(v)] : []));
+    }
+    override cloneNode(deep = false): MiniElement {
+      const copy = new MiniElement(this.tagName);
+      for (const [k, v] of this.attrs) copy.attrs.set(k, v);
+      if (deep) {
+        for (const c of this.childNodes) {
+          const cloned = c instanceof MiniElement ? c.cloneNode(true) : c.cloneNode();
+          cloned.parent = copy;
+          copy.childNodes.push(cloned);
+        }
+      }
+      return copy;
+    }
+    override get outerHTML(): string {
+      const attrs = [...this.attrs.entries()].map(([k, v]) => ` ${k}="${v}"`).join("");
+      if (VOID.has(this.tagName)) return `<${this.tagName}${attrs}>`;
+      return `<${this.tagName}${attrs}>${this.childNodes.map((c) => c.outerHTML).join("")}</${this.tagName}>`;
+    }
+    matches(selector: string): boolean {
+      return selector.split(",").some((part) => {
+        const s = part.trim();
+        if (s === "head" || s === "body" || s === "title" || s === "pre" || s === "script" || s === "noscript")
+          return this.tagName === s;
+        if (s === "[data-island]") return this.hasAttribute("data-island");
+        if (s === 'link[rel="stylesheet"][href^="/_bloodjet/"]')
+          return (
+            this.tagName === "link" &&
+            this.getAttribute("rel") === "stylesheet" &&
+            (this.getAttribute("href") ?? "").startsWith("/_bloodjet/")
+          );
+        if (s === 'link[rel="stylesheet"][href^="/"]:not([href^="/_bloodjet/"])') {
+          const href = this.getAttribute("href") ?? "";
+          return this.tagName === "link" && this.getAttribute("rel") === "stylesheet" && href.startsWith("/") && !href.startsWith("/_bloodjet/");
+        }
+        if (s === 'script[type="module"][src^="/_bloodjet/"]:not([src$="/dev.js"])') {
+          const src = this.getAttribute("src") ?? "";
+          return this.tagName === "script" && this.getAttribute("type") === "module" && src.startsWith("/_bloodjet/") && !src.endsWith("/dev.js");
+        }
+        if (s === '[src^="/_bloodjet/"][type="module"]')
+          return (this.getAttribute("src") ?? "").startsWith("/_bloodjet/") && this.getAttribute("type") === "module";
+        if (s === 'link[rel="modulepreload"]')
+          return this.tagName === "link" && this.getAttribute("rel") === "modulepreload";
+        return false;
+      });
+    }
+    querySelectorAll(selector: string): MiniElement[] {
+      const out: MiniElement[] = [];
+      const walk = (el: MiniElement) => {
+        for (const child of el.childNodes) {
+          if (child instanceof MiniElement) {
+            if (child.matches(selector)) out.push(child);
+            walk(child);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector: string): MiniElement | null {
+      return this.querySelectorAll(selector)[0] ?? null;
+    }
+  }
+
+  function parseHtml(html: string): MiniElement {
+    const cleaned = html.replace(/<!doctype[^>]*>/i, "");
+    const root = new MiniElement("root");
+    const stack: MiniElement[] = [root];
+    const tokenRe = /<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)([^>]*?)(\/?)>|([^<]+)/g;
+    const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(cleaned))) {
+      const top = stack[stack.length - 1];
+      if (m[1]) {
+        const close = m[1].toLowerCase();
+        for (let i = stack.length - 1; i > 0; i--) {
+          if (stack[i].tagName === close) {
+            stack.length = i;
+            break;
+          }
+        }
+      } else if (m[2]) {
+        const el = new MiniElement(m[2]);
+        const attrStr = m[3];
+        attrRe.lastIndex = 0;
+        let a: RegExpExecArray | null;
+        while ((a = attrRe.exec(attrStr))) {
+          el.setAttribute(a[1], a[2] ?? a[3] ?? a[4] ?? "");
+        }
+        top.append(el);
+        if (!m[4] && !VOID.has(el.tagName)) stack.push(el);
+      } else if (m[5]) {
+        top.append(new MiniNode(m[5]));
+      }
+    }
+    return root.querySelector("html") ?? root;
+  }
+
+  function runHarness(initialHtml: string, initialBuild: string, fetchHtml: () => string) {
+    const docEl = parseHtml(initialHtml);
+    let reloads = 0;
+    let onMessage: ((event: { data: string }) => void) | undefined;
+    const doc = {
+      documentElement: docEl,
+      get body() {
+        return docEl.querySelector("body")!;
+      },
+      get title() {
+        return docEl.querySelector("title")?.textContent ?? "";
+      },
+      set title(v: string) {
+        const t = docEl.querySelector("title");
+        if (t) t.textContent = v;
+      },
+      getElementById(id: string) {
+        const walk = (el: MiniElement): MiniElement | null => {
+          for (const c of el.childNodes) {
+            if (c instanceof MiniElement) {
+              if (c.id === id) return c;
+              const found = walk(c);
+              if (found) return found;
+            }
+          }
+          return null;
+        };
+        return walk(docEl);
+      },
+      createElement(tag: string) {
+        return new MiniElement(tag);
+      },
+      querySelector(sel: string) {
+        return docEl.querySelector(sel);
+      },
+      importNode(node: MiniNode, deep: boolean) {
+        return node instanceof MiniElement ? node.cloneNode(deep) : node.cloneNode();
+      },
+    };
+
+    const FakeWebSocket = class {
+      set onmessage(fn: (e: { data: string }) => void) {
+        onMessage = fn;
+      }
+      onclose: (() => void) | null = null;
+      constructor(_url: URL) {}
+    };
+    const FakeDOMParser = class {
+      parseFromString(html: string) {
+        return { documentElement: parseHtml(html) };
+      }
+    };
+    const fakeLocation = {
+      href: "http://127.0.0.1:4381/",
+      reload() {
+        reloads++;
+      },
+    };
+    const fakePerformance = {
+      getEntriesByType: () => [{ serverTiming: [{ name: "bloodjet", description: initialBuild }] }],
+    };
+    const fakeFetch = async () => ({ ok: true, text: async () => fetchHtml() });
+
+    const run = new Function(
+      "document",
+      "location",
+      "performance",
+      "DOMParser",
+      "WebSocket",
+      "fetch",
+      `(${liveReload})();`,
+    );
+    run(doc, fakeLocation, fakePerformance, FakeDOMParser, FakeWebSocket, fakeFetch);
+    return {
+      doc,
+      get reloads() {
+        return reloads;
+      },
+      async notify(payload: { id?: string; pub?: number; error?: string }) {
+        onMessage?.({ data: JSON.stringify(payload) });
+        await Bun.sleep(10);
+      },
+    };
+  }
+
+  // 1. Fast in-place DOM patch across multiple body + title + body-attribute edits (0 full reloads).
+  let currentHtml =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>V1</title><link rel="stylesheet" href="/_bloodjet/a.css"><script type="module" src="/_bloodjet/dev.js"></script></head><body data-theme="light"><main><h1>Before</h1></main></body></html>';
+  const fast = runHarness(currentHtml, "b1", () => currentHtml);
+  await fast.notify({ id: "b1", pub: 0 });
+  currentHtml =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>V2</title><link rel="stylesheet" href="/_bloodjet/a.css"><script type="module" src="/_bloodjet/dev.js"></script></head><body data-theme="dark" class="updated"><main><h1>After</h1><p>Patched</p></main></body></html>';
+  await fast.notify({ id: "b2", pub: 0 });
+  expect(fast.reloads).toBe(0);
+  expect(fast.doc.title).toBe("V2");
+  expect(fast.doc.body.getAttribute("data-theme")).toBe("dark");
+  expect(fast.doc.body.getAttribute("class")).toBe("updated");
+  expect(fast.doc.body.outerHTML).toContain("<h1>After</h1><p>Patched</p>");
+
+  // Second consecutive edit also patches in-place and removes stale body attributes.
+  currentHtml =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>V3</title><link rel="stylesheet" href="/_bloodjet/a.css"><script type="module" src="/_bloodjet/dev.js"></script></head><body><main><h1>Third</h1></main></body></html>';
+  await fast.notify({ id: "b3", pub: 0 });
+  expect(fast.reloads).toBe(0);
+  expect(fast.doc.title).toBe("V3");
+  expect(fast.doc.body.hasAttribute("data-theme")).toBe(false);
+  expect(fast.doc.body.outerHTML).toContain("<h1>Third</h1>");
+
+  // 2. Fallback to full reload when <head> changes (e.g., new <meta> or changed stylesheet with body edit).
+  currentHtml =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="description" content="New"><title>V4</title><link rel="stylesheet" href="/_bloodjet/a.css"><script type="module" src="/_bloodjet/dev.js"></script></head><body><main><h1>Fourth</h1></main></body></html>';
+  await fast.notify({ id: "b4", pub: 0 });
+  expect(fast.reloads).toBe(1);
+
+  // 3. Fallback to full reload when page contains a hydrated island and body HTML changes.
+  let islandHtml =
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Island</title><script type="module" src="/_bloodjet/dev.js"></script></head><body><div data-island="0"><button>1</button></div><p>Old</p></body></html>';
+  const withIsland = runHarness(islandHtml, "i1", () => islandHtml);
+  await withIsland.notify({ id: "i1", pub: 0 });
+  islandHtml = islandHtml.replace("<p>Old</p>", "<p>New</p>");
+  await withIsland.notify({ id: "i2", pub: 0 });
+  expect(withIsland.reloads).toBe(1);
+
+  // 4. Fallback to full reload when recovering from a development error page.
+  const errHtml =
+    '<!doctype html><html data-bloodjet-error="e1"><head><title>Error</title></head><body><pre role="alert">Boom</pre></body></html>';
+  const recovered = runHarness(errHtml, "e1", () => currentHtml);
+  await recovered.notify({ id: "e2", pub: 0 });
+  expect(recovered.reloads).toBe(1);
 });

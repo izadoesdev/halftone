@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { bloodVersion, prepareBloodIndex, resolveBloodBinary, startBlood } from "../src/blood";
+import { bloodVersion, execBlood, prepareBloodIndex, resolveBloodBinary, startBlood } from "../src/blood";
 import { publish, start } from "../src/cli";
 
 let root: string;
@@ -54,6 +54,7 @@ test("CLI rejects unknown engines and --engine blood rejects live sites and miss
     try {
       Bun.env.HOST = "::1";
       await expect(startBlood(root, 0)).rejects.toThrow("IPv4 HOST");
+      await expect(execBlood(root, 0)).rejects.toThrow("IPv4 HOST");
     } finally {
       if (prevHost === undefined) delete Bun.env.HOST;
       else Bun.env.HOST = prevHost;
@@ -151,6 +152,35 @@ test.skipIf(!hasPinnedBlood())(
 
     // Graceful stop returns cleanly.
     await bloodServer.stop();
+
+    // Single-worker CLI start execs directly into the Blood binary.
+    const execPort = 20000 + Math.floor(Math.random() * 20000);
+    const cli = Bun.spawn(
+      [process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--engine", "blood"],
+      {
+        env: { ...process.env, PORT: String(execPort), HOST: "127.0.0.1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    try {
+      let ok = false;
+      for (let i = 0; i < 80; i++) {
+        if (cli.exitCode !== null) break;
+        try {
+          const res = await fetch(`http://127.0.0.1:${execPort}/`);
+          if (res.status === 200 && (await res.text()).includes("Bloodjet static content.")) {
+            ok = true;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(25);
+      }
+      expect(ok).toBe(true);
+    } finally {
+      cli.kill("SIGTERM");
+      await cli.exited;
+    }
   },
   // The first run downloads the locked Blood packages and compiles the server.
   60_000,

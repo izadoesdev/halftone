@@ -37,7 +37,8 @@ export function contentCache(root: string, kind: "images" | "http" | "data", pat
       entries.set(source + "." + ext, { path, digest });
     },
     async prune() {
-      for (const path of unused) await rm(root + "/" + path, { force: true });
+      if (!unused.size) return;
+      await Promise.all([...unused].map((path) => rm(root + "/" + path, { force: true })));
     },
   };
 }

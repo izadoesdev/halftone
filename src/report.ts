@@ -8,31 +8,71 @@ export async function reportBuild(
   pages: Map<string, number>,
   site: Site,
   publicPaths?: Set<string>,
+  quality?: number,
 ) {
-  const sizes = await prepare(root, files);
+  const sizes = await prepare(root, files, quality);
   const external = new Set<string>();
 
   const origin = new URL(site.origin ?? "https://local.invalid").origin;
-  const htmlTexts = publicPaths ? new Map<string, string>() : undefined;
-  for (const [file, js] of pages) {
+  if (publicPaths) {
+    for (const name of ["/favicon.ico", "/robots.txt", "/sitemap.xml"]) publicPaths.delete(name);
+  }
+  const trackPublic = !!(publicPaths && publicPaths.size > 0);
+  const htmlTexts = trackPublic ? new Map<string, string>() : undefined;
+  const pageEntries = [...pages.entries()];
+  const texts = await Promise.all(pageEntries.map(([file]) => files.get(file)!.text()));
+
+  const tagRe = /<!--[^]*?-->|<(script|link)\b([^>]*)>/gi;
+  const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+
+  for (let i = 0; i < pageEntries.length; i++) {
+    const [file, js] = pageEntries[i];
     const path = file.replace(/index\.html$|\.html$/, "");
     const html = files.get(file)!;
-    const text = await html.text();
-    htmlTexts?.set(file, text);
+    const text = texts[i];
+    if (htmlTexts) htmlTexts.set(file, text);
     const initial = new Set([file]);
     if (/<(?:script|link)\b/i.test(text)) {
-      await new HTMLRewriter()
-        .on('script[src],link[rel~="stylesheet"],link[rel="modulepreload"],link[rel="preload"][as="script"]', {
-          element(el) {
-            const src = el.getAttribute("src") ?? el.getAttribute("href");
-            const url = src && URL.parse(src, origin + path);
-            if (!url || !/^https?:$/.test(url.protocol)) return;
-            if (url.origin === origin) initial.add(url.pathname);
-            else if (el.tagName === "script") external.add(url.origin + url.pathname);
-          },
-        })
-        .transform(new Response(text))
-        .arrayBuffer();
+      tagRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = tagRe.exec(text))) {
+        const tag = m[1];
+        if (!tag) continue;
+        const lowerTag = tag.toLowerCase();
+        const attrs = m[2];
+        let src: string | undefined;
+        let href: string | undefined;
+        let rel: string | undefined;
+        let asAttr: string | undefined;
+        attrRe.lastIndex = 0;
+        let a: RegExpExecArray | null;
+        while ((a = attrRe.exec(attrs))) {
+          const name = a[1].toLowerCase();
+          const val = a[2] ?? a[3] ?? a[4] ?? "";
+          if (name === "src") src = val;
+          else if (name === "href") href = val;
+          else if (name === "rel") rel = val;
+          else if (name === "as") asAttr = val;
+        }
+        let target: string | undefined;
+        if (lowerTag === "script") {
+          target = src;
+        } else if (rel !== undefined) {
+          const relLower = rel.toLowerCase();
+          if (
+            relLower === "modulepreload" ||
+            (relLower === "preload" && asAttr?.toLowerCase() === "script") ||
+            relLower.split(/\s+/).includes("stylesheet")
+          ) {
+            target = href;
+          }
+        }
+        if (!target) continue;
+        const url = URL.parse(target, origin + path);
+        if (!url || !/^https?:$/.test(url.protocol)) continue;
+        if (url.origin === origin) initial.add(url.pathname);
+        else if (lowerTag === "script") external.add(url.origin + url.pathname);
+      }
     }
     let transfer = 0;
     for (const url of initial) transfer += sizes.get(url) ?? 0;
@@ -47,13 +87,12 @@ export async function reportBuild(
   for (const src of external) console.log("  External script", src);
   let images = 0,
     bytes = 0;
-  for (const name of ["/favicon.ico", "/robots.txt", "/sitemap.xml"]) publicPaths.delete(name);
   for (const [name, file] of files) {
     if (Bun.file(name).type.startsWith("image/")) {
       images++;
       bytes += file.size;
     }
-    if (!/\.(?:html|css|m?js)$/.test(name)) continue;
+    if (!publicPaths.size || !/\.(?:html|css|m?js)$/.test(name)) continue;
     const text = htmlTexts?.get(name) ?? (await file.text());
     for (const [path] of text.matchAll(/\/(?:[\w-]+\/)*[\w.-]+\.\w+/g))
       publicPaths.delete(path);

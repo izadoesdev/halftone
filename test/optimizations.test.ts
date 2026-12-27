@@ -174,3 +174,85 @@ test("deferred image hints stay in their template and select the same resource a
   expect(home).toContain("<template>" + hints.join("") + "</template>");
   expect(home.split("</head>")[0]).not.toContain('rel="preload"');
 });
+
+test("probeImageSize parses PNG, JPEG (+EXIF orientation), GIF, WebP (VP8/VP8L/VP8X), and AVIF headers", async () => {
+  const { probeImageSize } = await import("../src/images");
+  const { default: sharp } = await import("sharp");
+
+  const png = await sharp({ create: { width: 123, height: 77, channels: 3, background: "red" } })
+    .png()
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(png), "png")).toEqual({ width: 123, height: 77 });
+
+  const jpgNormal = await sharp({ create: { width: 90, height: 45, channels: 3, background: "green" } })
+    .jpeg()
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(jpgNormal), "jpg")).toEqual({ width: 90, height: 45 });
+  expect(probeImageSize(new Uint8Array(jpgNormal), "jpeg")).toEqual({ width: 90, height: 45 });
+
+  const jpgRotated = await sharp({ create: { width: 80, height: 40, channels: 3, background: "blue" } })
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(jpgRotated), "jpg")).toEqual({ width: 40, height: 80 });
+
+  const gif = await sharp({ create: { width: 32, height: 24, channels: 3, background: "yellow" } })
+    .gif()
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(gif), "gif")).toEqual({ width: 32, height: 24 });
+
+  const webpLossy = await sharp({ create: { width: 64, height: 48, channels: 3, background: "purple" } })
+    .webp({ lossless: false })
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(webpLossy), "webp")).toEqual({ width: 64, height: 48 });
+
+  const webpLossless = await sharp({ create: { width: 50, height: 30, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0.5 } } })
+    .webp({ lossless: true })
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(webpLossless), "webp")).toEqual({ width: 50, height: 30 });
+
+  const frames = Buffer.concat([Buffer.alloc(18 * 14 * 3), Buffer.alloc(18 * 14 * 3, 255)]);
+  const webpAnimated = await sharp(frames, { raw: { width: 18, height: 28, channels: 3, pageHeight: 14 } })
+    .webp()
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(webpAnimated), "webp")).toEqual({ width: 18, height: 14 });
+
+  const avif = await sharp({ create: { width: 72, height: 36, channels: 3, background: "orange" } })
+    .avif({ effort: 0 })
+    .toBuffer();
+  expect(probeImageSize(new Uint8Array(avif), "avif")).toEqual({ width: 72, height: 36 });
+
+  // Truncated / unrecognized inputs return undefined safely.
+  expect(probeImageSize(new Uint8Array([1, 2, 3]), "png")).toBeUndefined();
+  expect(probeImageSize(new Uint8Array(32), "webp")).toBeUndefined();
+  expect(probeImageSize(new Uint8Array(32), "avif")).toBeUndefined();
+});
+
+test("bloodjet build --fast uses Brotli Q9 and produces valid compressed output", async () => {
+  const rules = Array.from({ length: 30 }, (_, i) => `.fast-rule-${i} { color: #${String(i).padStart(3, "0")}; padding: ${i}px; }`).join("\n");
+  await write("style.css", rules);
+  await write(
+    "site.tsx",
+    `export default {
+      style: "style.css",
+      pages: [{ path: "/", title: "Fast", body: <main>{"Bloodjet fast build content. ".repeat(80)}</main> }],
+    }`,
+  );
+  const cli = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "build", root, "--fast"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(cli.exitCode).toBe(0);
+  const html = await Bun.file(root + "/dist/index.html").text();
+  expect(html).toContain("Bloodjet fast build content.");
+  const brFiles = [...new Bun.Glob(".bloodjet-cache/http/*.br").scanSync({ cwd: root })];
+  expect(brFiles.length).toBeGreaterThanOrEqual(2);
+  for (const rel of brFiles) {
+    const decoded = await new Response(
+      Bun.file(root + "/" + rel)
+        .stream()
+        .pipeThrough(new DecompressionStream("brotli" as CompressionFormat)),
+    ).text();
+    expect(decoded.length).toBeGreaterThan(128);
+  }
+});

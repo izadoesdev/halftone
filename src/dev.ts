@@ -243,6 +243,54 @@ export function liveReload() {
     return copy.outerHTML;
   }
 
+  function headOutline(root: HTMLElement) {
+    const head = root.querySelector("head");
+    if (!head) return "";
+    const copy = head.cloneNode(true) as HTMLElement;
+    for (const el of copy.querySelectorAll("title")) el.remove();
+    return copy.outerHTML;
+  }
+
+  function attrSignature(el: Element) {
+    return [...el.attributes]
+      .map((a) => `${a.name}=${a.value}`)
+      .sort()
+      .join("\0");
+  }
+
+  /** Fast in-place body DOM patch when head assets/scripts and islands are unaffected. */
+  function patchBody(before: HTMLElement, after: HTMLElement) {
+    const nextBody = after.querySelector("body");
+    if (!nextBody || !document.body) return false;
+    if (attrSignature(before) !== attrSignature(after)) return false;
+    if (headOutline(before) !== headOutline(after)) return false;
+    if (
+      page.querySelector("[data-island]") ||
+      after.querySelector("[data-island]") ||
+      document.body.querySelector("script") ||
+      nextBody.querySelector("script")
+    ) {
+      return false;
+    }
+    const nextTitle = after.querySelector("title")?.textContent;
+    if (nextTitle !== undefined && nextTitle !== null && document.title !== nextTitle) {
+      document.title = nextTitle;
+    }
+    for (const attr of [...document.body.attributes]) {
+      if (!nextBody.hasAttribute(attr.name)) document.body.removeAttribute(attr.name);
+    }
+    for (const attr of [...nextBody.attributes]) {
+      if (document.body.getAttribute(attr.name) !== attr.value) {
+        document.body.setAttribute(attr.name, attr.value);
+      }
+    }
+    const nodes = [...nextBody.childNodes].map((node) =>
+      typeof document.importNode === "function" ? document.importNode(node, true) : node.cloneNode(true),
+    );
+    document.body.replaceChildren(...nodes);
+    return true;
+  }
+
   let running = false;
   let queued = false;
   let publicChanged = false;
@@ -262,11 +310,16 @@ export function liveReload() {
         if (failed !== undefined || (reloadPublic && hasPublicStyle())) return location.reload();
         const before = await source;
         const res = await fetch(location.href);
+        if (!res.ok) return location.reload();
         const after = parse(await res.text());
         const links = styles(page);
         const next = styles(after);
-        if (!res.ok || next.length !== links.length || outline(before) !== outline(after))
-          return location.reload();
+        if (next.length !== links.length) return location.reload();
+        if (outline(before) !== outline(after)) {
+          if (!patchBody(before, after)) return location.reload();
+          source = Promise.resolve(after);
+          continue;
+        }
         const script = entry(after);
         if (script !== entry(before)) {
           const { $bloodjet } = globalThis as { $bloodjet?: { update(url: string): Promise<boolean> } };
