@@ -34,6 +34,9 @@ jobs:
               check: { files: ["src/check.ts"], max: 34816 },
               mcp: { files: ["src/mcp.ts"], max: 20480 },
               "mcp-dev": { files: ["src/mcp-dev.ts"], max: 12288 },
+              "shared-crypto": { files: ["src/shared/crypto.ts"], max: 8192 },
+              "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 4096 },
+              "shared-request-scope": { files: ["src/shared/request-scope.ts"], max: 4096 },
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
