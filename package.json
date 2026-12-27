@@ -15,9 +15,9 @@
   "sideEffects": ["*.css", "./src/refresh.client.ts"],
   "exports": {
     ".": "./src/index.tsx",
-    "./build": "./src/build.tsx",
+    "./build": "./src/public-build.ts",
     "./prefetch": "./src/prefetch.ts",
-    "./server": "./src/live.ts"
+    "./server": "./src/public-server.ts"
   },
   "files": ["src", "native", "tsconfig.json", "example/public/mark.svg"],
   "bin": {

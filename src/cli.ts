@@ -28,11 +28,11 @@ const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HE
 
 async function build(root: string, fast = false) {
   using graph = new Bun.ModuleGraph();
-  const { compile, loadSiteConfig } = await graph.import<typeof import("./build")>(
+  const { compile, loadSite } = await graph.import<typeof import("./build")>(
     import.meta.dir + "/build.tsx",
   );
   const files = await graph.run(compile, root, { report: true, fast });
-  const config = await graph.run(loadSiteConfig, root);
+  const { config } = await graph.run(loadSite, root);
   return { files, config };
 }
 
@@ -436,6 +436,8 @@ async function loadStartConfig(root: string): Promise<{
     }
     throw error;
   }
+  const { enableJsxPrecompile } = await import("./jsx-precompile");
+  enableJsxPrecompile();
   const { default: site }: { default: Site } = await import(entry);
   return {
     config: resolveConfig(site, root),

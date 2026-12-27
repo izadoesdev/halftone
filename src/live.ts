@@ -14,6 +14,7 @@ import {
 } from "./build";
 import { asset, privatePage, setHeaders, uncached } from "./delivery";
 import { resolveConfig, type ResolvedConfig } from "./rules";
+import { enableJsxPrecompile } from "./jsx-precompile";
 import { tellWorkers } from "./workers";
 import {
   forbidden,
@@ -342,6 +343,7 @@ async function endpoints(root: string, srcDir: string) {
 
 /** Everything that runs per request, most specific first. */
 export async function serverRoutes(root: string, files?: Files) {
+  enableJsxPrecompile();
   const { root: projectRoot, entry, srcDir } = resolveSiteEntry(root);
   const { default: site }: { default: Site } = await import(entry);
   const config = resolveConfig(site, projectRoot);

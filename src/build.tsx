@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import { statSync } from "node:fs";
 import { Fragment, type ComponentChildren, type VNode } from "preact";
 import { enableJsxPrecompile } from "./jsx-precompile";
-enableJsxPrecompile();
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
@@ -40,15 +39,12 @@ export function resolveSiteEntry(directory: string): { root: string; entry: stri
 }
 
 export async function loadSite(directory: string) {
+  enableJsxPrecompile();
   const resolved = resolveSiteEntry(directory);
   const { default: site }: { default: Site } = await import(resolved.entry);
   const config = resolveConfig(site, resolved.root);
   const rules = compileRules(site);
   return { ...resolved, site, config, rules };
-}
-
-export async function loadSiteConfig(directory: string) {
-  return (await loadSite(directory)).config;
 }
 
 const route =
@@ -828,6 +824,7 @@ export async function compile(
     fast,
   }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
 ): Promise<Files> {
+  enableJsxPrecompile();
   const { root, entry, srcDir } = resolveSiteEntry(directory);
   const { default: site }: { default: Site } = await import(entry);
   const config = resolveConfig(site, root);
