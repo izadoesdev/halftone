@@ -3,7 +3,7 @@ import { rename, rm } from "node:fs/promises";
 export const hash = (bytes: string | Uint8Array) => Bun.hash(bytes).toString(36);
 
 export function contentCache(root: string, kind: "images" | "http" | "data", pattern: string) {
-  const base = Bun.env.VERCEL === "1" ? ".vercel/cache/halftone" : ".halftone-cache";
+  const base = Bun.env.VERCEL === "1" ? ".vercel/cache/bloodjet" : ".bloodjet-cache";
   const directory = `${base}/${kind}/`;
   const unused = new Set(new Bun.Glob(directory + pattern).scanSync({ cwd: root }));
   const entries = new Map<string, { path: string; digest: string }>();

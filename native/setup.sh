@@ -3,7 +3,7 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 VERSION="$(tr -d '[:space:]' < "$DIR/blood.version")"
-DEST="${1:-.halftone-cache/blood/toolchain}"
+DEST="${1:-.bloodjet-cache/blood/toolchain}"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"

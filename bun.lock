@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "halftonejs",
+      "name": "bloodjet",
       "dependencies": {
         "@prefresh/core": "1.5.11",
         "preact-render-to-string": "^6.8.4",

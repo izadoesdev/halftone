@@ -1,13 +1,12 @@
 import { basename, resolve } from "node:path";
 import { mkdir, readdir } from "node:fs/promises";
-import { version } from "../package.json";
 
 function packageName(directory: string) {
   const clean = basename(directory)
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^[._-]+|[._-]+$/g, "");
-  return clean || "halftone-site";
+  return clean || "bloodjet-site";
 }
 
 const tsconfig = `{
@@ -28,8 +27,8 @@ const tsconfig = `{
 
 const gitignore = `node_modules/
 dist/
-.halftone-cache/
-.halftone-*/
+.bloodjet-cache/
+.bloodjet-*/
 `;
 
 const style = `:root {
@@ -75,7 +74,7 @@ input {
 `;
 
 const counter = `import { useState } from "preact/hooks";
-import { island } from "halftonejs";
+import { island } from "bloodjet";
 
 function Counter({ start = 0 }: { start?: number }) {
   const [count, setCount] = useState(start);
@@ -89,7 +88,7 @@ function Counter({ start = 0 }: { start?: number }) {
 export default island(import.meta, Counter);
 `;
 
-const site = `import { redirect, type Context, type Site } from "halftonejs";
+const site = `import { redirect, type Context, type Site } from "bloodjet";
 import Counter from "./counter";
 
 export default {
@@ -109,10 +108,10 @@ export default {
   pages: [
     {
       path: "/",
-      title: "Halftone Site",
+      title: "Bloodjet Site",
       body: (
         <>
-          <h1>Hello from Halftone</h1>
+          <h1>Hello from Bloodjet</h1>
           <p>Static HTML by default. Only the counter below ships JavaScript.</p>
           <Counter start={0} />
         </>
@@ -166,7 +165,7 @@ export default {
 } satisfies Site;
 `;
 
-/** Scaffold a new Halftone site in an empty or new directory. */
+/** Scaffold a new Bloodjet site in an empty or new directory. */
 export async function init(directory: string) {
   const root = resolve(directory);
   const existing = await readdir(root).catch((error: Bun.SystemError) => {
@@ -182,13 +181,13 @@ export async function init(directory: string) {
     private: true,
     type: "module",
     scripts: {
-      dev: "halftone dev",
-      build: "halftone build",
-      start: "halftone start",
+      dev: "bloodjet dev",
+      build: "bloodjet build",
+      start: "bloodjet start",
       check: "bun check",
     },
     dependencies: {
-      halftonejs: `github:izadoesdev/halftone#v${version}`,
+      bloodjet: "github:izadoesdev/halftone#bloodjet-rebrand",
       preact: "^11.3.0",
     },
     devDependencies: {
@@ -205,5 +204,5 @@ export async function init(directory: string) {
   ]);
   const quoted = /[^\w./@-]/.test(directory) ? `'${directory.replaceAll("'", "'\\''")}'` : directory;
   const target = directory === "." ? "" : `  cd ${quoted}\n`;
-  console.log(`Created Halftone site in ${root}\n\n${target}  bun install\n  bun run dev`);
+  console.log(`Created Bloodjet site in ${root}\n\n${target}  bun install\n  bun run dev`);
 }

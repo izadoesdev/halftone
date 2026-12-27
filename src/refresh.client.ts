@@ -129,7 +129,7 @@ export default function start(modules: Record<string, unknown>) {
       };
     },
     $mount: mountAll,
-    $halftone: {
+    $bloodjet: {
       modules,
       page(next: Client[]) {
         if (updating) pending = replace(next);

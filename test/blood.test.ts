@@ -12,7 +12,7 @@ beforeEach(() => {
 afterEach(() => rm(root, { force: true, recursive: true }));
 
 function hasPinnedBlood() {
-  const bin = Bun.env.HALFTONE_BLOOD ?? Bun.which("blood");
+  const bin = Bun.env.BLOODJET_BLOOD ?? Bun.which("blood");
   if (!bin) return false;
   const out = Bun.spawnSync([bin, "--version"], { stdout: "pipe", stderr: "pipe" });
   return out.exitCode === 0 && out.stdout.toString().includes(`blood ${bloodVersion} `);
@@ -36,21 +36,21 @@ test("CLI rejects unknown engines and --engine blood rejects live sites and miss
   await expect(prepareBloodIndex(root)).rejects.toThrow("static sites only");
 
   await rm(root + "/api", { recursive: true, force: true });
-  const prevBin = Bun.env.HALFTONE_BLOOD_BIN;
-  const prevBlood = Bun.env.HALFTONE_BLOOD;
+  const prevBin = Bun.env.BLOODJET_BLOOD_BIN;
+  const prevBlood = Bun.env.BLOODJET_BLOOD;
   const prevPath = Bun.env.PATH;
   try {
-    Bun.env.HALFTONE_BLOOD_BIN = root + "/does-not-exist";
-    await expect(resolveBloodBinary(root)).rejects.toThrow("HALFTONE_BLOOD_BIN does not exist");
-    delete Bun.env.HALFTONE_BLOOD_BIN;
-    delete Bun.env.HALFTONE_BLOOD;
+    Bun.env.BLOODJET_BLOOD_BIN = root + "/does-not-exist";
+    await expect(resolveBloodBinary(root)).rejects.toThrow("BLOODJET_BLOOD_BIN does not exist");
+    delete Bun.env.BLOODJET_BLOOD_BIN;
+    delete Bun.env.BLOODJET_BLOOD;
     Bun.env.PATH = "";
     await expect(resolveBloodBinary(root)).rejects.toThrow(new RegExp(`Blood ${bloodVersion}`));
   } finally {
-    if (prevBin === undefined) delete Bun.env.HALFTONE_BLOOD_BIN;
-    else Bun.env.HALFTONE_BLOOD_BIN = prevBin;
-    if (prevBlood === undefined) delete Bun.env.HALFTONE_BLOOD;
-    else Bun.env.HALFTONE_BLOOD = prevBlood;
+    if (prevBin === undefined) delete Bun.env.BLOODJET_BLOOD_BIN;
+    else Bun.env.BLOODJET_BLOOD_BIN = prevBin;
+    if (prevBlood === undefined) delete Bun.env.BLOODJET_BLOOD;
+    else Bun.env.BLOODJET_BLOOD = prevBlood;
     Bun.env.PATH = prevPath;
   }
 });
@@ -58,7 +58,7 @@ test("CLI rejects unknown engines and --engine blood rejects live sites and miss
 test.skipIf(!hasPinnedBlood())(
   "Blood static engine matches Bun HTTP semantics, repairs damaged cache and runs multi-worker on Linux",
   async () => {
-    const big = "<p>" + "Halftone static content. ".repeat(40) + "</p>";
+    const big = "<p>" + "Bloodjet static content. ".repeat(40) + "</p>";
     await write("style.css", "body { color: #111; margin: 0; }");
     await write("public/data.txt", "0123456789abcdefghij");
     await write(
@@ -75,7 +75,7 @@ test.skipIf(!hasPinnedBlood())(
     await publish(root);
 
     // Corrupt a cached Brotli file to prove Blood preparation repairs it just like Bun.
-    const brFile = [...new Bun.Glob(".halftone-cache/http/*.br").scanSync({ cwd: root })][0];
+    const brFile = [...new Bun.Glob(".bloodjet-cache/http/*.br").scanSync({ cwd: root })][0];
     expect(brFile).toBeTruthy();
     await write(brFile, "corrupted-brotli-bytes");
 
@@ -97,7 +97,7 @@ test.skipIf(!hasPinnedBlood())(
     };
 
     const html = await Bun.file(root + "/dist/index.html").text();
-    const cssPath = html.match(/href="(\/_halftone\/[^"]+\.css)"/)![1];
+    const cssPath = html.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1];
 
     for (const [path, init] of [
       ["/", { headers: { "Accept-Encoding": "gzip, br" } }],

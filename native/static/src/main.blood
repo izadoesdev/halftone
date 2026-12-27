@@ -1,4 +1,4 @@
-namespace halftone_static
+namespace bloodjet_static
 
 @derive(std.Json)
 pub struct Source {
@@ -216,13 +216,13 @@ impl http.Handler for Site {
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Signals } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
-    let index_path = std.sys.Env.var("HALFTONE_INDEX") ?? ".halftone-cache/blood/index.json"
+    let index_path = std.sys.Env.var("BLOODJET_INDEX") ?? ".bloodjet-cache/blood/index.json"
     let site = load(index_path)?
     let host = std.sys.Env.var("HOST") ?? "127.0.0.1"
     let addr = parse_ipv4(host)?
     let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "4381")?
     if port == 0 || port > 65535 { fail std.sys.io(.Invalid, "port") }
-    let reuse = (std.sys.Env.var("HALFTONE_REUSEPORT") ?? "0") == "1"
+    let reuse = (std.sys.Env.var("BLOODJET_REUSEPORT") ?? "0") == "1"
     let fd = if reuse { http.listen_reuseport_on(addr, port.to_u16())? } else { http.listen_on(addr, port.to_u16())? }
     defer std.sys.Net.close_quiet(move fd)
     let signals = std.sys.Signals.open([.Term, .Int])?

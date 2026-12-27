@@ -80,7 +80,7 @@ export async function prepareBloodIndex(root: string) {
       const source =
         encoding === "identity"
           ? sourceFile
-          : `${root}/.halftone-cache/http/${digest}-${tag.slice(1, -1)}.${encoding === "br" ? "br" : "gz"}`;
+          : `${root}/.bloodjet-cache/http/${digest}-${tag.slice(1, -1)}.${encoding === "br" ? "br" : "gz"}`;
       const bytes = encoding === "identity" ? raw : await Bun.file(source).bytes();
       let headers = "";
       let validators = "";
@@ -98,7 +98,7 @@ export async function prepareBloodIndex(root: string) {
     rows.push({ path, modified, variants });
   }
 
-  const bloodDir = root + "/.halftone-cache/blood";
+  const bloodDir = root + "/.bloodjet-cache/blood";
   await mkdir(bloodDir, { recursive: true });
   const indexPath = bloodDir + "/index.json";
   const temp = indexPath + "." + Bun.randomUUIDv7();
@@ -109,8 +109,8 @@ export async function prepareBloodIndex(root: string) {
 
 function findCompiler(root: string) {
   const candidates = [
-    Bun.env.HALFTONE_BLOOD,
-    root + "/.halftone-cache/blood/toolchain/blood",
+    Bun.env.BLOODJET_BLOOD,
+    root + "/.bloodjet-cache/blood/toolchain/blood",
     Bun.which("blood", { PATH: Bun.env.PATH ?? "" }) ?? undefined,
   ];
   for (const candidate of candidates) {
@@ -135,10 +135,10 @@ async function sourceKey() {
 
 /** Locate a prebuilt Blood static binary, or compile and cache it with pinned Blood 0.0.25. */
 export async function resolveBloodBinary(root: string) {
-  const override = Bun.env.HALFTONE_BLOOD_BIN;
+  const override = Bun.env.BLOODJET_BLOOD_BIN;
   if (override) {
     if (!(await Bun.file(override).exists())) {
-      throw new Error(`HALFTONE_BLOOD_BIN does not exist: ${override}`);
+      throw new Error(`BLOODJET_BLOOD_BIN does not exist: ${override}`);
     }
     return override;
   }
@@ -149,14 +149,14 @@ export async function resolveBloodBinary(root: string) {
     );
   }
 
-  const bloodDir = root + "/.halftone-cache/blood";
-  const cached = `${bloodDir}/halftone-static-${await sourceKey()}`;
+  const bloodDir = root + "/.bloodjet-cache/blood";
+  const cached = `${bloodDir}/bloodjet-static-${await sourceKey()}`;
   if (await Bun.file(cached).exists()) return cached;
 
   const compiler = findCompiler(root);
   if (!compiler) {
     throw new Error(
-      `--engine blood needs a prebuilt binary (HALFTONE_BLOOD_BIN) or Blood ${bloodVersion}. Run ${nativeDir}/setup.sh to install pinned Blood ${bloodVersion}, or omit --engine blood to use the default Bun engine.`,
+      `--engine blood needs a prebuilt binary (BLOODJET_BLOOD_BIN) or Blood ${bloodVersion}. Run ${nativeDir}/setup.sh to install pinned Blood ${bloodVersion}, or omit --engine blood to use the default Bun engine.`,
     );
   }
 
@@ -169,7 +169,7 @@ export async function resolveBloodBinary(root: string) {
       copyFile(staticPkgDir + "/package.lock", buildDir + "/package.lock"),
       copyFile(staticPkgDir + "/src/main.blood", buildDir + "/src/main.blood"),
     ]);
-    const out = buildDir + "/halftone-static";
+    const out = buildDir + "/bloodjet-static";
     // A fresh machine has none of the locked packages yet, and the build does not download them.
     for (const args of [
       ["pkg", "fetch"],
@@ -202,7 +202,7 @@ export type BloodServer = {
   [Symbol.dispose](): void;
 };
 
-/** Serve a static Halftone build with the optional native Blood listener. */
+/** Serve a static Bloodjet build with the optional native Blood listener. */
 export async function startBlood(root: string, port: number, workersSetting?: string): Promise<BloodServer> {
   const host = Bun.env.HOST ?? "127.0.0.1";
   const indexPath = await prepareBloodIndex(root);
@@ -230,8 +230,8 @@ export async function startBlood(root: string, port: number, workersSetting?: st
         ...process.env,
         HOST: host,
         PORT: String(listenPort),
-        HALFTONE_INDEX: indexPath,
-        HALFTONE_REUSEPORT: reuse ? "1" : "0",
+        BLOODJET_INDEX: indexPath,
+        BLOODJET_REUSEPORT: reuse ? "1" : "0",
       },
       stdio: ["ignore", "inherit", "pipe"],
     });

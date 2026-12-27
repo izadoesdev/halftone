@@ -27,7 +27,7 @@ function resolvedShared(root: string) {
 /** One dev file with Preact (and signals if installed) plus the code that swaps components in place. */
 export async function refreshRuntime(root: string) {
   const shared = resolvedShared(root);
-  const entry = root + "/.halftone-refresh.js";
+  const entry = root + "/.bloodjet-refresh.js";
   const imports = shared.map((name, i) => `import * as m${i} from "${name}";`).join("");
   const modules = shared.map((name, i) => `"${name}": m${i}`).join();
   const { outputs } = await Bun.build({
@@ -222,7 +222,7 @@ export async function refreshBundle(
   const eager = clients.map(({ path, mode }, id) =>
     mode === "load" || mode === "enhance" ? `import C${id} from ${JSON.stringify(path)};` : "",
   );
-  const versionsPlaceholder = "__HALFTONE_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
+  const versionsPlaceholder = "__BLOODJET_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
   const list = clients.map(({ path, mode }, id) => {
     const load = eager[id] ? `C${id}` : `import(${JSON.stringify(path)}).then(m => m.default)`;
     const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
@@ -233,7 +233,7 @@ export async function refreshBundle(
     entrypoints: [entry],
     files: {
       ...assets,
-      [entry]: `import "${runtime.url}";${eager.join("")}export default globalThis.$halftone.page([${list}]);`,
+      [entry]: `import "${runtime.url}";${eager.join("")}export default globalThis.$bloodjet.page([${list}]);`,
     },
     metafile: true,
     target: "browser",
@@ -257,7 +257,7 @@ export async function refreshBundle(
             const lines = names.map((name) =>
               path === "@preact/signals" && name === "useSignal"
                 ? // @prefresh/core invalidates useMemo on edit; backing useSignal with useState preserves its value.
-                  `export const useSignal = (v, o) => globalThis.$halftone.modules["preact/hooks"].useState(() => m.signal(v, o))[0];`
+                  `export const useSignal = (v, o) => globalThis.$bloodjet.modules["preact/hooks"].useState(() => m.signal(v, o))[0];`
                 : name === "default"
                   ? "export default m.default;"
                   : `export const ${name} = m.${name};`,
@@ -265,7 +265,7 @@ export async function refreshBundle(
             return {
               loader: "js",
               // Files shared between islands run before the entry, so each one asks for the runtime.
-              contents: `import "${runtime.url}";const m = globalThis.$halftone.modules[${JSON.stringify(path)}];${lines.join("")}`,
+              contents: `import "${runtime.url}";const m = globalThis.$bloodjet.modules[${JSON.stringify(path)}];${lines.join("")}`,
             };
           });
           // Bun 1.4 and 1.5 declare a default-exported function with hooks twice.

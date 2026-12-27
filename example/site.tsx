@@ -1,4 +1,4 @@
-import { redirect, type Site } from "halftonejs";
+import { redirect, type Site } from "bloodjet";
 import Install from "./copy";
 import jet from "./jet.svg" with { type: "text" };
 import copy from "./copy.tsx" with { type: "text" };

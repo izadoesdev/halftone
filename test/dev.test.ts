@@ -26,7 +26,7 @@ test("dev tracks same-tick saves and invalidates import resolution when names ch
   renameSync(file + ".tmp", file);
   expect(changes()).toEqual(["/app/file.ts"]);
   await write("dist/temp.txt", "built");
-  await write(".halftone-cache/images/x.avif", "ignored");
+  await write(".bloodjet-cache/images/x.avif", "ignored");
   await write(".vercel/cache/data.json", "ignored");
   expect(changes()).toEqual([]);
   await write("app.ts", "export {}");
@@ -59,7 +59,7 @@ test("dev shares a build across redirects and concurrent pages, and keeps the pr
   using server = dev(root, 0);
   const get = (path: string) => fetch(new URL(path, server.url));
   const html = async (path = "/") => (await get(path)).text();
-  const css = (body: string) => body.match(/href="(\/_halftone\/[^"]+\.css)"/)![1];
+  const css = (body: string) => body.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1];
   const [home, about] = await Promise.all([html(), html("/about")]);
   expect(about).toBe(home);
   expect(home).toContain("Before");
@@ -76,7 +76,7 @@ test("dev shares a build across redirects and concurrent pages, and keeps the pr
   const style = (headers: HeadersInit) => fetch(new URL(first, server.url), { headers });
   expect((await style({ "If-None-Match": etag })).status).toBe(304);
   expect(await (await style({ Range: "bytes=0-2", "If-Range": etag })).text()).toBe(red.slice(0, 3));
-  await write(".halftone-cache/ignored.txt", "cache");
+  await write(".bloodjet-cache/ignored.txt", "cache");
   await write("dist/index.html", "build output");
   expect(await html()).toBe(home);
 
