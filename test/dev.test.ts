@@ -528,3 +528,21 @@ test("liveReload patches body/title in-place without reload and falls back when 
   await recovered.notify({ id: "e2", pub: 0 });
   expect(recovered.reloads).toBe(1);
 });
+
+test("dev logs a one-line rebuild summary with changed file and duration when logBuilds is enabled", async () => {
+  await write("site.tsx", 'export default { pages: [{ path: "/", title: "One", body: "v1" }] };');
+  const lines: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => lines.push(args.map(String).join(" "));
+  try {
+    using server = dev(root, 0, { logBuilds: true });
+    expect(await (await fetch(server.url)).text()).toContain("v1");
+    expect(lines).toHaveLength(0);
+    await write("site.tsx", 'export default { pages: [{ path: "/", title: "Two", body: "v2" }] };');
+    expect(await (await fetch(server.url)).text()).toContain("v2");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^  rebuilt in \d+ ms  \(site\.tsx\)$/);
+  } finally {
+    console.log = origLog;
+  }
+});

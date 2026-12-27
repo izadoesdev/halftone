@@ -131,9 +131,9 @@ if (import.meta.main) {
     await runWorkers(Bun.env.WORKERS, port);
   } else if (command === "dev" || command === "start") {
     const { dev, start } = await import("./serve");
-    const server = command === "dev" ? dev(root, port) : await start(root, port, isWorker);
+    const server = command === "dev" ? dev(root, port, { logBuilds: true }) : await start(root, port, isWorker);
     if (isWorker) process.send!({ ready: true });
-    else console.log(`Bloodjet ${command}  ${server.url}`);
+    else console.log(`Bloodjet ${command}  ${server.url}  ready in ${Math.round(performance.now() - startedAt)} ms`);
     // Let requests in progress finish when a host replaces this process.
     if (command === "start") process.once("SIGTERM", () => server.stop().then(() => process.exit()));
   } else {
@@ -142,5 +142,4 @@ if (import.meta.main) {
     console.error(`Unknown command: ${command}.${suggestion}\nRun "bloodjet --help" for usage.`);
     process.exitCode = 1;
   }
-  void startedAt;
 }

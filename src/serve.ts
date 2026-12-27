@@ -127,8 +127,12 @@ function describe(error: unknown) {
   return errors.map((item) => Bun.inspect(item)).join("\n\n");
 }
 
-export function dev(root: string, port: number) {
-  const site = devSite(root);
+export function dev(root: string, port: number, options?: { logBuilds?: boolean }) {
+  const site = devSite(root, options?.logBuilds ? ({ ms, changed, initial }) => {
+    if (initial) return;
+    const label = changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site");
+    console.log(`  rebuilt in ${ms} ms  (${label})`);
+  } : undefined);
   const responses = new WeakMap<Blob, Map<string, ReturnType<typeof asset>>>();
   async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig) {
     const prefix = cfg?.localAssetPrefix ?? assetPrefix;

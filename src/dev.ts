@@ -79,7 +79,9 @@ export type Snapshot = {
   rules: CompiledRules;
 };
 
-export function devSite(root: string) {
+export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
+
+export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
   // Stopping the server must also cancel any builds or requests still in progress.
   const session = new Bun.ModuleGraph();
   const cache = createBuildCache();
@@ -100,7 +102,18 @@ export function devSite(root: string) {
     if (failure && !changed.size && !retry) throw failure.error;
     failure = undefined;
     const isPublic = (path: string) => path === root + "/public" || path.startsWith(root + "/public/");
+    const initial = !current;
+    const edited = new Set<string>();
+    const prefix = root.endsWith("/") ? root : root + "/";
+    const recordChanged = (paths: ReadonlySet<string>) => {
+      for (const p of paths) {
+        if (p === root) continue;
+        edited.add(p.startsWith(prefix) ? p.slice(prefix.length) : p);
+      }
+    };
+    const started = performance.now();
     for (let attempt = 0; attempt < 3; attempt++) {
+      recordChanged(changed);
       if (current && [...changed].some(isPublic)) publicTouched = true;
       const graph = session.run(() => new Bun.ModuleGraph());
       try {
@@ -126,7 +139,9 @@ export function devSite(root: string) {
           }
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        return (current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules });
+        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules };
+        onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
+        return current;
       } catch (error) {
         valid = false;
         if (!poll().size) {
