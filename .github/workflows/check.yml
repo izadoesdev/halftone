@@ -41,6 +41,10 @@ jobs:
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
+            const totalBytes = all.reduce((n, f) => n + statSync(f).size, 0);
+            const totalMax = 444318;
+            console.log(`Total source (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
+            if (totalBytes > totalMax) throw new Error(`Total source ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
             const defaultOptMax = 16384;
             for (const file of all) {
