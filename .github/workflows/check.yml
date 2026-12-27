@@ -21,9 +21,13 @@ jobs:
         env:
           BLOODJET_BLOOD: ${{ runner.temp }}/blood/blood
       - run: bun run build
-      - name: Verify clean production install size budget (< 5 MB)
+      - name: Verify source, install, dependency, and client JS budgets
         run: |
           set -euo pipefail
+          SRC_BYTES="$(du -sb src | cut -f1)"
+          echo "Source size (src/): ${SRC_BYTES} B (budget <= 262144 B)"
+          test "$SRC_BYTES" -le 262144
+
           DIR="$(mktemp -d)"
           trap 'rm -rf "$DIR"' EXIT
           bun pm pack --destination "$DIR" --quiet
@@ -40,6 +44,19 @@ jobs:
           }
           EOF
           (cd "$DIR/app" && bun install --production)
-          BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
-          echo "Clean production node_modules size: ${BYTES} bytes ($((BYTES / 1024)) KB)"
-          test "$BYTES" -lt 5242880
+          NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
+          PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2306867 B), pkgs: ${PKG_COUNT} (budget <= 4)"
+          test "$NM_BYTES" -le 2306867
+          test "$PKG_COUNT" -le 4
+
+          (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
+          bun -e 'const f=process.argv[1],t=process.argv[2],p=JSON.parse(await Bun.file(f).text());p.dependencies.bloodjet="file:"+t;await Bun.write(f,JSON.stringify(p,null,2))' "$DIR/starter/package.json" "$TGZ"
+          (cd "$DIR/starter" && bun install --production >/dev/null && bun run build >/dev/null)
+          ! grep -q "<script type=\"module\"" "$DIR/starter/dist/about/index.html"
+          JS_FILE="$(ls "$DIR/starter/dist/_bloodjet"/*.js | head -n 1)"
+          JS_RAW="$(wc -c < "$JS_FILE")"
+          JS_BR="$(bun -e 'const z=require("node:zlib");console.log(z.brotliCompressSync(await Bun.file(process.argv[1]).bytes(),{params:{[z.constants.BROTLI_PARAM_QUALITY]:11}}).length)' "$JS_FILE")"
+          echo "Counter island JS: ${JS_RAW} B raw (budget <= 13900 B), ${JS_BR} B br (budget <= 5400 B)"
+          test "$JS_RAW" -le 13900
+          test "$JS_BR" -le 5400
