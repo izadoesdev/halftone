@@ -33,7 +33,8 @@
     "./seo": "./src/seo-entry.ts",
     "./mcp": "./src/mcp.ts",
     "./env": "./src/env.ts",
-    "./server-only": "./src/server-only.ts"
+    "./server-only": "./src/server-only.ts",
+    "./ratelimit": "./src/batteries/ratelimit.ts"
   },
   "files": [
     "src",

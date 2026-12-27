@@ -104,6 +104,21 @@ type Entry = { expires: number; respond?: SharedPair; pending?: Promise<SharedPa
 const entries = new Map<string, Entry>();
 const maxEntries = 1000;
 const explicitMdRequests = new WeakSet<Request>();
+let peerOn = false;
+const peers = new WeakMap<Request, [Bun.Server<unknown>, Request]>();
+export const enablePeers = () => {
+  peerOn = true;
+};
+export const setPeer = (req: Request, src: Bun.Server<unknown> | Request) => {
+  if (!peerOn) return req;
+  const p = src instanceof Request ? peers.get(src) : ([src, req] as [Bun.Server<unknown>, Request]);
+  if (p) peers.set(req, p);
+  return req;
+};
+export const requestIp = (req: Request) => {
+  const p = peers.get(req);
+  return p?.[0].requestIP(p[1])?.address;
+};
 
 /** Drop the shared copies of a page, for every query string, so the next visit renders it again. */
 export async function revalidate(path: string) {
@@ -735,6 +750,7 @@ export async function serverRoutes(root: string, files?: Files) {
     u.pathname = config.basePath + mdPagePath(stripBasePath(u.pathname, config.basePath), config.trailingSlash);
     const mapped = new Request(u.href, { method: request.method, headers: request.headers });
     explicitMdRequests.add(mapped);
+    setPeer(mapped, request);
     return mapped;
   };
   for (const alias of mdAliases) {

@@ -3,7 +3,7 @@ import { asset, fileHeaders } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { secretGuard } from "./internal";
 import { notFound } from "./index";
-import { match } from "./live";
+import { match, setPeer } from "./live";
 import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePath } from "./render";
@@ -161,9 +161,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       },
     },
     fetch: async (rawReq) => {
+      setPeer(rawReq, server);
       const checked = normalizeHostRequest(rawReq, site.config()?.basePath ? undefined : undefined);
       if (checked instanceof Response) return checked;
-      const req = checked;
+      const req = checked !== rawReq ? setPeer(checked, rawReq) : checked;
       const reqStart = performance.now();
       const urlPath = new URL(req.url).pathname;
       if (urlPath === "/_bloodjet/mcp" || urlPath.endsWith("/_bloodjet/mcp")) {

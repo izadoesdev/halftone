@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { asset, fileHeaders, httpCache } from "./delivery";
 import { redactError } from "./internal";
 import type { Middleware } from "./index";
-import { match, serverRoutes, type Route } from "./live";
+import { match, serverRoutes, setPeer, type Route } from "./live";
 import { canonicalMarkdownRedirect, htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import {
   assetPrefix,
@@ -108,11 +108,14 @@ export async function prepareRequest(
     const nextUrl = new URL(url.href);
     nextUrl.pathname = config.basePath + rewritten.pathname;
     nextUrl.search = rewritten.search;
-    effectiveReq = new Request(nextUrl.href, {
-      method: req.method,
-      headers: req.headers,
-      body: isReadMethod(req.method) ? undefined : req.body,
-    });
+    effectiveReq = setPeer(
+      new Request(nextUrl.href, {
+        method: req.method,
+        headers: req.headers,
+        body: isReadMethod(req.method) ? undefined : req.body,
+      }),
+      req,
+    );
     effectiveUrl = new URL(effectiveReq.url);
   }
   return {
@@ -148,7 +151,7 @@ function canonicalPageUrlForMiddleware(req: Request, config: ResolvedConfig): Re
     : target;
   if (nextPath === u.pathname) return req;
   u.pathname = nextPath;
-  return new Request(u.href, { method: req.method, headers: req.headers });
+  return setPeer(new Request(u.href, { method: req.method, headers: req.headers }), req);
 }
 
 async function runStaticMiddleware(
@@ -259,16 +262,19 @@ export async function start(root: string, port: number, reusePort = false) {
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
 
   const useNativeRoutes = !rules.hasAny && !config.basePath && config.trailingSlash;
-  const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
+  type RouteFn = (req: Bun.BunRequest, s?: Bun.Server<unknown>) => Response | Promise<Response>;
+  const routes: Record<string, Record<string, RouteFn>> = {};
   const allowedMethods: Record<string, string> = {};
   const fixedMap = new Map<
     string,
     { methods: Record<string, (req: Request) => Response | Promise<Response>>; allow?: string }
   >();
-  const withHostCheck = (fn: (req: Request) => Response | Promise<Response>) => (req: Request) => {
-    const checked = normalizeHostRequest(req, origin);
-    return checked instanceof Response ? checked : fn(checked);
-  };
+  const withHostCheck =
+    (fn: (req: Request) => Response | Promise<Response>) => (req: Request, s?: Bun.Server<unknown>) => {
+      if (s) setPeer(req, s);
+      const checked = normalizeHostRequest(req, origin);
+      return checked instanceof Response ? checked : fn(checked !== req ? setPeer(checked, req) : checked);
+    };
   const setGet = (path: string, GET: (req: Request) => Response | Promise<Response>) => {
     if (useNativeRoutes) routes[path] = { GET: withHostCheck(GET) };
     else fixedMap.set(path, { methods: { GET } });
@@ -287,9 +293,11 @@ export async function start(root: string, port: number, reusePort = false) {
       routes[path] = {};
       if (allow !== undefined) allowedMethods[path] = allow;
       for (const [method, handle] of Object.entries(methods))
-        routes[path][method] = (req) => {
+        routes[path][method] = (req, s) => {
+          if (s) setPeer(req, s);
           const checked = normalizeHostRequest(req, origin);
           if (checked instanceof Response) return checked;
+          if (checked !== req) setPeer(checked, req);
           if (!path.includes(":") || !checked.url.includes("%")) return handle(checked, req.params);
           const found = match([route], new URL(checked.url).pathname);
           return found ? handle(checked, found.params) : fallback(checked);
@@ -449,9 +457,11 @@ export async function start(root: string, port: number, reusePort = false) {
       console.error(redactError(error));
       return serverError.clone();
     },
-    fetch(rawReq) {
+    fetch(rawReq, s) {
+      setPeer(rawReq, s);
       const req = normalizeHostRequest(rawReq, origin);
       if (req instanceof Response) return req;
+      if (req !== rawReq) setPeer(req, rawReq);
       if (!useNativeRoutes) return dispatchUnified(req);
       if (dynamic.length) {
         const pathname = new URL(req.url).pathname;
