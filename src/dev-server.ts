@@ -1,0 +1,304 @@
+import { watch, type FSWatcher } from "node:fs";
+import { asset, fileHeaders } from "./delivery";
+import { devSite, liveReload } from "./dev";
+import { notFound } from "./index";
+import { match } from "./live";
+import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
+import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
+import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePath } from "./render";
+import { waterfall } from "./report";
+import { applyHeaders, isAllowedDevOrigin, type ResolvedConfig } from "./rules";
+import {
+  buildStatusResponder,
+  createStaticGuard,
+  isReadMethod,
+  mdRedirectPath,
+  methodError,
+  missing,
+  prepareRequest,
+  redirectTo,
+  slashRedirectPath,
+} from "./serve";
+
+// Bun prints a failed bundle once and then inspects it as an empty string, but its parts stay readable.
+function describe(error: unknown) {
+  const errors = error instanceof AggregateError && error.errors.length ? error.errors : [error];
+  return errors.map((item) => Bun.inspect(item)).join("\n\n");
+}
+
+export function dev(root: string, port: number, options?: { logBuilds?: boolean }) {
+  const site = devSite(
+    root,
+    options?.logBuilds
+      ? ({ ms, changed, initial }) => {
+          if (initial) return;
+          const label = changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site");
+          console.log(`  rebuilt in ${ms} ms  (${label})`);
+        }
+      : undefined,
+  );
+  const responses = new WeakMap<Blob, Map<string, ReturnType<typeof asset>>>();
+  async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig, isPreview = false, extra?: Record<string, string>) {
+    const prefix = cfg?.localAssetPrefix ?? assetPrefix;
+    const cacheKey = `${prefix}:${isPreview}:${key}:${extra ? JSON.stringify(extra) : ""}`;
+    let byKey = responses.get(file);
+    if (!byKey) responses.set(file, (byKey = new Map()));
+    const respond = await byKey.getOrInsertComputed(cacheKey, () =>
+      asset(undefined, file, { ...fileHeaders(key, prefix, "no-cache", isPreview), ...extra }, 200, { compress: false }),
+    );
+    return respond(req);
+  }
+  // Open tabs learn about each new build, or the error that prevented it.
+  const channel = "bloodjet";
+  let checking = false, recheck = false, status = "", timer: Timer | undefined, watcher: FSWatcher | undefined, logged: unknown;
+  let lastBuildError: DevErrorEntry | null = null;
+  const runtimeErrors: DevErrorEntry[] = [];
+  const recentRequests: DevRequestLog[] = [];
+  let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
+  let boundPort = port;
+  function recordError(kind: "build" | "runtime", error: unknown) {
+    const message = describe(error);
+    const m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+    const entry: DevErrorEntry = {
+      kind, ts: new Date().toISOString(), message,
+      file: m?.[1], line: m ? Number(m[2]) : undefined, column: m?.[3] ? Number(m[3]) : undefined,
+    };
+    if (kind === "build") lastBuildError = entry;
+    else {
+      runtimeErrors.push(entry);
+      if (runtimeErrors.length > 25) runtimeErrors.shift();
+    }
+  }
+  function log(error: unknown, kind: "build" | "runtime" = "build") {
+    recordError(kind, error);
+    if (error !== logged) console.error(error);
+    logged = error;
+  }
+  async function check() {
+    if (checking) { recheck = true; return; }
+    checking = true;
+    try {
+      do {
+        recheck = false;
+        const next = JSON.stringify(
+          await site.check().then(
+            ({ id, pub }) => ((lastBuildError = null), { id, pub }),
+            (error) => (log(error), { error: describe(error) }),
+          ),
+        );
+        if (next !== status) server.publish(channel, (status = next));
+      } while (recheck);
+    } finally {
+      checking = false;
+    }
+  }
+  const ignoredWatch = /^(?:dist|\.bloodjet-|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
+  function isIgnoredWatch(name: string) {
+    if (ignoredWatch.test(name)) return true;
+    const distDir = site.config()?.distDir;
+    if (distDir && distDir !== "dist") {
+      const n = name.replaceAll("\\", "/");
+      if (n === distDir || n.startsWith(distDir + "/")) return true;
+    }
+    return false;
+  }
+  function startWatching() {
+    if (!timer) timer = setInterval(check, 1000);
+    if (watcher) return;
+    try {
+      watcher = watch(root, { recursive: true }, (_, name) => {
+        if (!name || !isIgnoredWatch(name)) void check();
+      });
+      watcher.on("error", () => {});
+    } catch {}
+  }
+  function stopWatching() {
+    clearInterval(timer);
+    timer = undefined;
+    watcher?.close();
+    watcher = undefined;
+  }
+  const server = Bun.serve({
+    port,
+    hostname: "127.0.0.1",
+    idleTimeout: 60,
+    development: false,
+    websocket: {
+      open(ws) {
+        ws.subscribe(channel);
+        if (status) ws.send(status);
+        startWatching();
+        void check();
+      },
+      message() {},
+      close() {
+        if (server.subscriberCount(channel)) return;
+        stopWatching();
+        status = "";
+      },
+    },
+    // Bun answers some failed bundles itself without calling its error handler.
+    fetch: async (req) => {
+      const reqStart = performance.now();
+      const urlPath = new URL(req.url).pathname;
+      if (urlPath === "/_bloodjet/mcp" || urlPath.endsWith("/_bloodjet/mcp")) {
+        const cfg = site.config();
+        if (urlPath === "/_bloodjet/mcp" || (cfg?.basePath && urlPath === cfg.basePath + "/_bloodjet/mcp")) {
+          devMcpPromise ??= import("./mcp-dev").then(({ createDevMcpHandler }) =>
+            createDevMcpHandler({
+              root,
+              port: boundPort,
+              getSnapshot: () => site.load().then((s) => ((lastBuildError = null), s), (err) => (recordError("build", err), null)),
+              getBuildError: () => lastBuildError,
+              getRuntimeErrors: () => [...runtimeErrors],
+              getRecentRequests: () => [...recentRequests],
+            }),
+          );
+          return (await devMcpPromise)(req);
+        }
+      }
+      const response = await respond(req).catch(failed);
+      if (response) {
+        recentRequests.push({
+          ts: new Date().toISOString(), method: req.method, path: urlPath, status: response.status,
+          durationMs: Number((performance.now() - reqStart).toFixed(2)),
+          contentType: response.headers.get("content-type") ?? "",
+        });
+        if (recentRequests.length > 50) recentRequests.shift();
+      }
+      // A tab compares this with the current build, in case an edit lands while it is still loading.
+      if (response?.headers.get("Content-Type")?.startsWith("text/html")) {
+        const headers = new Headers(response.headers);
+        headers.set("Server-Timing", `bloodjet;desc="${builds.get(req) ?? ""}"`);
+        return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+      }
+      return response;
+    },
+  });
+  boundPort = server.port!;
+  const builds = new WeakMap<Request, string>();
+  async function respond(req: Request): Promise<Response | undefined> {
+    const url = new URL(req.url);
+    const { pathname: path, searchParams, host } = url;
+    const knownConfig = site.config();
+    if (path === devScript || path.endsWith(devScript)) {
+      const cfg = path === devScript ? knownConfig : (knownConfig ?? (await site.load().then((s) => s.config, () => undefined)));
+      if (path === devScript || (cfg?.basePath && path === cfg.basePath + devScript)) {
+        if (req.headers.get("upgrade") !== "websocket")
+          return new Response(`(${liveReload})(${JSON.stringify(path)})`, {
+            headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
+          });
+        const wsCfg = cfg ?? (await site.load().then((s) => s.config, () => undefined));
+        // Build errors include source, so other sites cannot listen in.
+        return isAllowedDevOrigin(req.headers.get("origin"), host, wsCfg?.allowedDevOrigins) && server.upgrade(req)
+          ? undefined
+          : new Response(null, { status: 403 });
+      }
+    }
+    const strippedForCache =
+      knownConfig?.basePath && path.startsWith(knownConfig.basePath + "/") ? path.slice(knownConfig.basePath.length) : path;
+    if (strippedForCache === manifestPath) return missing.clone();
+    const cached = site.asset(strippedForCache);
+    const reads = isReadMethod(req.method);
+    if (cached) {
+      const res = reads ? await serve(req, strippedForCache, cached, knownConfig) : methodError.clone();
+      const knownRules = site.rules();
+      return knownRules ? applyHeaders(res, knownRules, req, url, strippedForCache) : res;
+    }
+    const snapshot = await site.load();
+    builds.set(req, snapshot.id);
+    const { config, rules } = snapshot;
+    const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
+    const prepared = await prepareRequest(req, url, config, rules);
+    if (prepared.kind === "miss") return statusRes(notFound)!;
+    if (prepared.kind === "response") return prepared.response;
+    const { originalPath, effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
+    if (originalPath === manifestPath) return missing.clone();
+    if (effectivePath === manifestPath) return finish(missing.clone());
+    const assetAfterLoad = site.asset(effectivePath);
+    if (assetAfterLoad) return finish(reads ? await serve(effectiveReq, effectivePath, assetAfterLoad, config) : methodError.clone());
+
+    const inspect = req.method === "GET" && searchParams.has("__bloodjet");
+    if (inspect) effectiveReq.headers.set("accept-encoding", "identity");
+    const isPagePath = config.trailingSlash ? effectivePath.endsWith("/") : effectivePath === "/" || !effectivePath.endsWith("/");
+    const live = site.render(snapshot, effectivePath, effectiveReq);
+    if (live && !(inspect && isPagePath)) return finish(await live);
+
+    const guard = createStaticGuard(config, statusRes, snapshot.middleware, snapshot.mwMatches);
+    const send = async (fn: () => Response | Promise<Response>) => finish(await guard.run(effectivePath, effectiveReq, fn));
+
+    const slashTarget = slashRedirectPath(
+      effectivePath,
+      config,
+      (t) =>
+        ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
+        (reads && snapshot.files.has(config.trailingSlash ? t + "index.html" : t + "/index.html")),
+    );
+    if (slashTarget) return send(() => redirectTo(config.basePath + slashTarget + effectiveUrl.search));
+    if (!reads) return finish(methodError.clone());
+
+    let staticKey: string | undefined;
+    if (!effectivePath.endsWith("/index.html") && !errorOutputs.has(effectivePath)) {
+      if (effectivePath === "/") staticKey = "/index.html";
+      else if (config.trailingSlash) staticKey = effectivePath.endsWith("/") ? effectivePath + "index.html" : effectivePath;
+      else if (!effectivePath.endsWith("/")) {
+        staticKey = snapshot.files.has(effectivePath + "/index.html")
+          ? effectivePath + "/index.html"
+          : snapshot.files.has(effectivePath) ? effectivePath : undefined;
+      }
+    }
+
+    if (inspect && isPagePath) {
+      const page = live ? await live : staticKey ? snapshot.files.get(staticKey) : undefined;
+      if (page) {
+        return finish(
+          new Response(
+            (await page.text()).replace("</head>", () => "<script>(" + waterfall.toString() + ")()</script></head>"),
+            { headers: fileHeaders(staticKey ?? "/index.html", config.localAssetPrefix, "no-store") },
+          ),
+        );
+      }
+    }
+
+    const canonMd = mdRedirectPath(effectivePath, (t) => snapshot.files.has(t) || !!match(snapshot.routes, t));
+    if (canonMd) return send(() => redirectTo(config.basePath + canonMd + effectiveUrl.search));
+
+    const file = staticKey && !errorOutputs.has(staticKey) ? snapshot.files.get(staticKey) : undefined;
+    if (file) {
+      const vary = snapshot.detector ? "Accept, User-Agent" : "Accept";
+      const llmsPath = snapshot.files.has("/llms.txt") ? "/llms.txt" : undefined;
+      const mdOpts = { config, origin: snapshot.origin, vary, llmsPath, preview: snapshot.preview };
+      if (staticKey!.endsWith(".html")) {
+        const twinPath = toMarkdownPath(effectivePath);
+        const twinFile = snapshot.files.get(twinPath);
+        if (twinFile) {
+          return wantsMarkdown(effectiveReq, snapshot.detector)
+            ? send(async () => serve(effectiveReq, twinPath, twinFile, config, snapshot.preview, await mdHeaders(effectivePath, await twinFile.text(), { ...mdOpts, explicit: false })))
+            : send(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview, { Vary: vary, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) }));
+        }
+      } else if (staticKey!.endsWith(".md")) {
+        const pagePath = mdPagePath(staticKey!, config.trailingSlash);
+        return send(async () => serve(effectiveReq, staticKey!, file, config, snapshot.preview, await mdHeaders(pagePath, await file.text(), { ...mdOpts, explicit: true })));
+      }
+      return send(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview));
+    }
+    return send(() => statusRes(notFound)!);
+  }
+  function failed(error: unknown) {
+    log(error, site.build() ? "runtime" : "build");
+    const devPath = (site.config()?.basePath ?? "") + devScript;
+    // The reload script replaces this page after the next successful build.
+    return new Response(
+      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devPath}"></script>`,
+      { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
+    );
+  }
+  // Bun exposes both stop() and synchronous disposal for a "using" declaration.
+  const stop = server.stop.bind(server);
+  server.stop = (force) => {
+    stopWatching();
+    return stop(force).finally(site.close);
+  };
+  Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
+  return server;
+}

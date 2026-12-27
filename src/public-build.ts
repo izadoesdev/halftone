@@ -1,5 +1,5 @@
 export { cacheJSON } from "./cache";
-export type { Files } from "./build";
+export type { Files } from "./render";
 
 /** Compile a Bloodjet site directory into an in-memory map of output files. */
 export async function compile(

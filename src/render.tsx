@@ -1,0 +1,666 @@
+/** @jsxImportSource preact */
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
+import { Fragment, type ComponentChildren, type VNode } from "preact";
+import { renderToString, renderToStringAsync } from "preact-render-to-string";
+import { hash } from "./cache";
+import type { Media } from "./images";
+import { forbidden, notFound, unauthorized, type Layout, type Middleware, type Page, type Site, type View } from "./index";
+import { Deferred, IdScope, Islands, type Mode } from "./internal";
+import { enableJsxPrecompile } from "./jsx-precompile";
+import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
+import {
+  assetPrefix,
+  compileRules,
+  createMiddlewareMatcher,
+  resolveConfig,
+  type CompiledRules,
+  type MiddlewareMatcher,
+  type ResolvedConfig,
+} from "./rules";
+import { buildCanonicalUrl, isPreviewDeployment, renderSeoHead, resolveMetadata, type Metadata } from "./seo";
+
+export type Files = Map<string, Blob>;
+export { assetPrefix };
+export const manifestPath = "/.bloodjet";
+export const devScript = assetPrefix + "dev.js";
+export const errorPages = new Set(["/401", "/403", "/404", "/500"]);
+export const errorOutputs = new Set(["/401.html", "/403.html", "/404.html", "/500.html"]);
+
+export type SiteRuntime = {
+  config: ResolvedConfig;
+  rules: CompiledRules;
+  preview: boolean;
+  origin?: string;
+  detector: AgentDetector | null;
+  middleware?: Middleware;
+  mwMatches: MiddlewareMatcher | null;
+};
+
+export function resolveSiteRuntime(site: Partial<Site>, root: string): SiteRuntime {
+  return {
+    config: resolveConfig(site, root),
+    rules: compileRules(site),
+    preview: isPreviewDeployment(site),
+    origin: site.origin,
+    detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
+    middleware: site.middleware,
+    mwMatches: site.middleware ? createMiddlewareMatcher(site.middlewareMatch) : null,
+  };
+}
+
+/** Auto-detect site.tsx or src/site.tsx inside directory, rejecting ambiguous or missing entries. */
+export function resolveSiteEntry(directory: string): { root: string; entry: string; srcDir: string } {
+  const root = resolve(directory);
+  const rootEntry = root + "/site.tsx";
+  const srcEntry = root + "/src/site.tsx";
+  const hasRoot = statSync(rootEntry, { throwIfNoEntry: false })?.isFile() ?? false;
+  const hasSrc = statSync(srcEntry, { throwIfNoEntry: false })?.isFile() ?? false;
+  if (hasRoot && hasSrc) throw new Error(`Found both site.tsx and src/site.tsx in ${root}. Keep only one site entry.`);
+  if (!hasRoot && !hasSrc) throw new Error(`Could not find site.tsx or src/site.tsx in ${root}`);
+  return hasSrc ? { root, entry: srcEntry, srcDir: root + "/src" } : { root, entry: rootEntry, srcDir: root };
+}
+
+export async function loadSite(directory: string) {
+  enableJsxPrecompile();
+  const resolved = resolveSiteEntry(directory);
+  const { default: site }: { default: Site } = await import(resolved.entry);
+  return { ...resolved, site, ...resolveSiteRuntime(site, resolved.root) };
+}
+
+const routeRe =
+  /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\/?$/;
+export function filename(path: string) {
+  if (path === "/") return "/index.html";
+  if (errorPages.has(path)) return path + ".html";
+  const names = [...path.matchAll(/\[+(?:\.\.\.)?(\w+)\]+/g)].map((m) => m[1]);
+  if (
+    path.startsWith("/api/") ||
+    !routeRe.test(path) ||
+    (path.endsWith("/") && errorPages.has(path.slice(0, -1))) ||
+    new Set(names).size !== names.length
+  ) {
+    throw new Error(`Invalid route: ${path}`);
+  }
+  return path.replace(/\/?$/, "/index.html");
+}
+
+export const outputToPath = (output: string, trailingSlash: boolean) =>
+  output === "/index.html" ? "/" : output.slice(0, trailingSlash ? -10 : -11);
+
+export async function mapPool<T>(items: T[], limit: number, fn: (item: T, index: number) => Promise<void>) {
+  let idx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, async () => {
+      while (idx < items.length) {
+        const i = idx++;
+        await fn(items[i], i);
+      }
+    }),
+  );
+}
+
+export type Client = { path: string; mode: Mode };
+type Route = { urls: string[]; clients: string[] };
+export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media>; middleware?: boolean };
+export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
+export type CachedPage = { signature: string; blob: Blob; inlineBytes: number; refs: Map<string, OptimizedAsset> };
+export type RenderCache = {
+  images: Map<string, { asset: Media; files: Files }>;
+  pages: Map<string, CachedPage>;
+};
+
+export type StatusResponder = (reply: unknown) => Response | undefined;
+export const STATUS_PAGES: readonly [symbol, string, number, string][] = [
+  [notFound, "/404.html", 404, "Page not found"],
+  [unauthorized, "/401.html", 401, "Unauthorized"],
+  [forbidden, "/403.html", 403, "Forbidden"],
+];
+
+export async function loadStatusResponder(
+  read: (path: string) => Blob | undefined,
+  inMemory = false,
+): Promise<StatusResponder> {
+  const [r404, r401, r403] = await Promise.all(
+    STATUS_PAGES.map(async ([, p, status, fallback]) => {
+      const f = read(p);
+      const exists = f ? (inMemory ? f.size > 0 : await (f as Bun.BunFile).exists()) : false;
+      const body = exists && f ? await f.text() : fallback;
+      const type = exists ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
+      return () => new Response(body, { status, headers: { "Cache-Control": "no-store", "Content-Type": type } });
+    }),
+  );
+  return (reply) => (reply === notFound ? r404() : reply === unauthorized ? r401() : reply === forbidden ? r403() : undefined);
+}
+
+export const mdPagePath = (mdPath: string, trailingSlash: boolean) =>
+  mdPath === "/index.md" ? "/" : trailingSlash ? mdPath.slice(0, -3) + "/" : mdPath.slice(0, -3);
+
+export async function mdHeaders(
+  pagePath: string,
+  text: string,
+  opts: {
+    config: ResolvedConfig;
+    origin?: string;
+    vary: string;
+    llmsPath?: string;
+    preview: boolean;
+    explicit: boolean;
+  },
+): Promise<Record<string, string>> {
+  const { estimateTokens } = await import("./markdown");
+  const canonical = opts.origin ? buildCanonicalUrl(pagePath, opts.origin, opts.config) : opts.config.basePath + pagePath;
+  return {
+    Vary: opts.vary,
+    Link: markdownLinkHeader(canonical, opts.config.basePath, opts.llmsPath),
+    "X-Markdown-Tokens": String(estimateTokens(text)),
+    ...(opts.explicit
+      ? { "X-Robots-Tag": opts.preview ? "noindex, nofollow" : "noindex" }
+      : opts.preview
+        ? { "X-Robots-Tag": "noindex, nofollow" }
+        : {}),
+  };
+}
+
+const transitions =
+  "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
+const prefetchLinks = (basePath: string) =>
+  JSON.stringify([
+    {
+      where: {
+        and: [
+          { href_matches: basePath + "/*" },
+          { not: { href_matches: basePath + "/api/*" } },
+          { not: { selector_matches: "[download],[data-no-prefetch]" } },
+        ],
+      },
+      eagerness: "moderate",
+    },
+  ]);
+
+export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
+const deferredTail = (entry: string | undefined, xo: string) =>
+  (entry ? `<script type="module" async src="${entry}"${xo}></script>` : "") + swap;
+
+export const mdAlternateHref = (site: Site, page: Page, pagePath: string, config: ResolvedConfig) =>
+  site.markdown === false || page.markdown === false ? undefined : config.basePath + toMarkdownPath(pagePath);
+export const manifestHref = (site: Site, config: ResolvedConfig) =>
+  site.manifest ? config.basePath + "/manifest.webmanifest" : undefined;
+
+export function siteFeedAlternates(site: Site, config: ResolvedConfig): Record<string, string> | undefined {
+  if (!site.feeds) return undefined;
+  const out: Record<string, string> = {};
+  if (site.feeds.rss) out["application/rss+xml"] = config.basePath + (site.feeds.rss.path ?? "/rss.xml");
+  if (site.feeds.atom) out["application/atom+xml"] = config.basePath + (site.feeds.atom.path ?? "/atom.xml");
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function pageLayouts(site: Site, page: Page): Layout[] {
+  if (page.layout === false) return [];
+  const extra = page.layout ? (Array.isArray(page.layout) ? page.layout : [page.layout]) : [];
+  return site.layout ? [site.layout, ...extra] : [...extra];
+}
+
+export function pageMetaLayers(site: Site, layouts: Layout[], page: Page, viewMeta?: Metadata): (Metadata | undefined)[] {
+  const layers: (Metadata | undefined)[] = [site.meta];
+  for (const layout of layouts) if (layout.meta) layers.push(layout.meta);
+  layers.push(page.meta);
+  if (viewMeta) layers.push(viewMeta);
+  return layers;
+}
+
+export function resolvePageMeta(
+  site: Site,
+  page: Page,
+  config: ResolvedConfig,
+  layouts = pageLayouts(site, page),
+  viewMeta?: Metadata,
+  siteManifestPath = manifestHref(site, config),
+  feedAlternates = siteFeedAlternates(site, config),
+) {
+  return resolveMetadata({
+    layers: pageMetaLayers(site, layouts, page, viewMeta),
+    siteManifestPath,
+    feedAlternates,
+  });
+}
+
+function renderPageSeo(
+  site: Site,
+  page: Page,
+  pagePath: string,
+  resolved: ReturnType<typeof resolveMetadata>,
+  config: ResolvedConfig,
+  errorPage: boolean,
+  preview: boolean,
+) {
+  return renderSeoHead({
+    resolved,
+    pagePath,
+    origin: site.origin,
+    config,
+    errorPage,
+    preview,
+    markdownAlternate: mdAlternateHref(site, page, pagePath, config),
+  });
+}
+
+export function renderVNode(vnode: VNode, context?: object): string | Promise<string> {
+  try {
+    return renderToString(vnode, context);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("renderToStringAsync")) return renderToStringAsync(vnode, context);
+    throw error;
+  }
+}
+
+export function isStaticNode(node: unknown): boolean {
+  if (node == null || typeof node !== "object") return true;
+  if (Array.isArray(node)) return node.every(isStaticNode);
+  const vnode = node as { type?: unknown; props?: { children?: unknown; tpl?: unknown; exprs?: unknown } };
+  if (vnode.type === Fragment && vnode.props && "tpl" in vnode.props) return isStaticNode(vnode.props.exprs);
+  return typeof vnode.type !== "function" && isStaticNode(vnode.props?.children);
+}
+
+function wrapLayouts(layouts: Layout[], path: string, body: ComponentChildren) {
+  let content = body;
+  for (let i = layouts.length - 1; i >= 0; i--) {
+    const Wrap = layouts[i];
+    content = <Wrap path={path}>{content}</Wrap>;
+  }
+  return content;
+}
+
+function islandKey(root: string, keys: Map<string, string> | undefined, sourcePath: string, mode: Mode) {
+  const source = mode + ":" + sourcePath;
+  const cached = keys?.get(source);
+  if (cached !== undefined) return cached;
+  const key = hash(mode + ":" + (sourcePath.startsWith(root + "/") ? sourcePath.slice(root.length) : sourcePath));
+  keys?.set(source, key);
+  return key;
+}
+
+export function headTags(site: Site, urls: string[], deferred: boolean, dev: boolean, config: ResolvedConfig) {
+  const entry = urls.find((url) => url.endsWith(".js"));
+  const xo = config.crossOrigin ? ` crossorigin="${config.crossOrigin}"` : "";
+  const tags = urls.map((url) =>
+    url.endsWith(".css")
+      ? `<link rel="stylesheet" href="${url}"${xo}>`
+      : url === entry && !deferred
+        ? `<script type="module" src="${url}"${xo}></script>`
+        : `<link rel="modulepreload" href="${url}"${xo}>`,
+  );
+  if (site.viewTransitions) tags.push(transitions);
+  if (site.prefetch) {
+    const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
+    tags.push(`<script type="speculationrules">{"${kind}":${prefetchLinks(config.basePath)}}</script>`);
+  }
+  // Dev compares pages as they arrived, so it runs before anything else.
+  if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
+  return { entry, tags, xo };
+}
+
+export type PreparedLive = {
+  output: string;
+  route: Route;
+  layouts: Layout[];
+  config: ResolvedConfig;
+  crossOriginAttr: string;
+  entry: string | undefined;
+  tagsHtml: string;
+  deferredTagsHtml: string;
+  siteHeadHtml: string | null;
+  pageHeadHtml: string | null;
+  errorPage: boolean;
+  preview: boolean;
+  siteManifestPath: string | undefined;
+  feedAlternates: Record<string, string> | undefined;
+  defaultPrefix: string | null;
+  defaultDeferredPrefix: string | null;
+  hasDefer: boolean;
+  counts?: Uint32Array;
+};
+
+/** Precompute constant HTML shell fragments once per live route instead of per request. */
+export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boolean, config?: ResolvedConfig): PreparedLive {
+  const cfg = config ?? resolveConfig(site);
+  const output = filename(page.path);
+  const route = manifest.routes[output];
+  const layouts = pageLayouts(site, page);
+  const normal = headTags(site, route.urls, false, dev, cfg);
+  const tagsHtml = normal.tags.join("");
+  const deferredTagsHtml = headTags(site, route.urls, true, dev, cfg).tags.join("");
+  const siteHeadHtml = isStaticNode(site.head) ? (site.head == null ? "" : renderToString(<>{site.head}</>)) : null;
+  const pageHeadHtml = isStaticNode(page.head) ? (page.head == null ? "" : renderToString(<>{page.head}</>)) : null;
+  const errorPage = errorOutputs.has(output);
+  const preview = isPreviewDeployment(site);
+  const siteManifestPath = manifestHref(site, cfg);
+  const feedAlternates = siteFeedAlternates(site, cfg);
+  let defaultPrefix: string | null = null;
+  let defaultDeferredPrefix: string | null = null;
+  if (!page.path.includes("[") && siteHeadHtml !== null && pageHeadHtml !== null) {
+    const resolved = resolvePageMeta(site, page, cfg, layouts, undefined, siteManifestPath, feedAlternates);
+    const base = renderPageSeo(site, page, page.path, resolved, cfg, errorPage, preview) + siteHeadHtml + pageHeadHtml;
+    if (!base.includes("./")) {
+      defaultPrefix = base + tagsHtml + "</head><body>";
+      defaultDeferredPrefix = base + deferredTagsHtml + "</head><body>";
+    }
+  }
+  return {
+    output, route, layouts, config: cfg, crossOriginAttr: normal.xo, entry: normal.entry,
+    tagsHtml, deferredTagsHtml, siteHeadHtml, pageHeadHtml, errorPage, preview, siteManifestPath, feedAlternates,
+    defaultPrefix, defaultDeferredPrefix, hasDefer: false,
+    counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
+  };
+}
+
+export type Live = {
+  view: View;
+  path: string;
+  keys: Map<string, string>;
+  ids?: Map<string, number>;
+  dev: boolean;
+  stream: boolean;
+  prepared?: PreparedLive;
+};
+
+/** Synchronous fast path for live pages with no Suspense, Defer jobs, or ./ asset rewrites. */
+export function renderLiveSync(root: string, site: Site, page: Page, live: Live): { html: string } | null {
+  const prep = live.prepared;
+  if (!prep || prep.hasDefer) return null;
+  const view = live.view;
+  if (view.head !== undefined || prep.siteHeadHtml === null || prep.pageHeadHtml === null) return null;
+  const path = live.path;
+  const content = wrapLayouts(prep.layouts, path, view.body);
+  let bodyHtml: string;
+  const counts = prep.counts;
+  try {
+    if (!counts) {
+      // Zero-island route: skip Islands.Provider, Deferred.Provider, Map, and closures completely.
+      bodyHtml = renderToString(content as VNode);
+    } else {
+      const ids = (live.ids ??= new Map());
+      counts.fill(0);
+      const register = (sourcePath: string, mode: Mode): [number, [string, number]] => {
+        const source = mode + ":" + sourcePath;
+        let id = ids.get(source);
+        if (id === undefined) {
+          id = prep.route.clients.indexOf(islandKey(root, live.keys, sourcePath, mode));
+          if (id === -1) throw new Error("Include all interactive components in the static page body");
+          ids.set(source, id);
+        }
+        return [id, [`I${id}-${counts[id]++}`, 0]];
+      };
+      bodyHtml = renderToString(<Islands.Provider value={register}>{content}</Islands.Provider>);
+    }
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.includes("renderToStringAsync")) return null;
+      if (error.message === "Use Defer inside a page and outside islands") {
+        prep.hasDefer = true;
+        return null;
+      }
+      if (!counts && error.message === "An island must be rendered inside a page, outside other islands") return null;
+    }
+    throw error;
+  }
+  if (bodyHtml.includes("./")) return null;
+  if (view.meta === undefined && prep.defaultPrefix !== null) {
+    return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
+  }
+  const resolved = resolvePageMeta(site, page, prep.config, prep.layouts, view.meta, prep.siteManifestPath, prep.feedAlternates);
+  const head = renderPageSeo(site, page, path, resolved, prep.config, prep.errorPage, prep.preview) + prep.siteHeadHtml + prep.pageHeadHtml;
+  return head.includes("./") ? null : { html: head + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>" };
+}
+
+export async function document(
+  root: string,
+  site: Site,
+  page: Page,
+  manifest: Manifest,
+  build?: {
+    links: (clients: Client[], page: Page) => Promise<{ urls: string[]; dev?: string[] }>;
+    optimize: (src: string, width: number | undefined, extra: string, picture: boolean) => Promise<OptimizedAsset>;
+    before?: RenderCache;
+    next?: RenderCache;
+    changed?: ReadonlySet<string>;
+    publicPaths?: Set<string>;
+    config?: ResolvedConfig;
+  },
+  live?: Live,
+) {
+  const prep = live?.prepared;
+  const config = prep?.config ?? build?.config ?? resolveConfig(site);
+  const output = prep ? prep.output : filename(page.path);
+  const route: Route = build ? { urls: [], clients: [] } : (prep?.route ?? manifest.routes[output]);
+  const clients: Client[] = [];
+  function registerId(path: string, mode: Mode) {
+    const key = islandKey(root, live?.keys, path, mode);
+    const id = route.clients.indexOf(key);
+    if (id !== -1) return id;
+    if (!build) throw new Error("Include all interactive components in the static page body");
+    clients.push({ path, mode });
+    return route.clients.push(key) - 1;
+  }
+  function registerScope(scope: string) {
+    const counts = new Map<number, number>();
+    return (path: string, mode: Mode): [number, [string, number]] => {
+      const id = registerId(path, mode);
+      const index = counts.get(id) ?? 0;
+      counts.set(id, index + 1);
+      return [id, [`${scope}I${id}-${index}`, 0]];
+    };
+  }
+  const register = registerScope("");
+
+  const jobs: { owner: number; html: Promise<string> }[] = [];
+  const streams = !!live?.stream;
+  function deferTo(owner: number) {
+    return Object.assign(
+      (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object) => {
+        const id = jobs.length;
+        const part = (body: ComponentChildren) =>
+          renderVNode(
+            <Islands.Provider value={streams ? registerScope("D" + id) : register}>
+              <Deferred.Provider value={deferTo(id)}>
+                <IdScope prefix={"D" + id}>{body}</IdScope>
+              </Deferred.Provider>
+            </Islands.Provider>,
+            context,
+          );
+        const html = (async () => part(await load()))().catch((cause) => {
+          if (!streams) throw cause;
+          console.error(cause);
+          return part(error);
+        });
+        // The page itself can fail first.
+        html.catch(() => {});
+        jobs.push({ owner, html });
+        return id;
+      },
+      { streams },
+    );
+  }
+
+  const view: View = live ? live.view : page;
+  const path = live?.path ?? page.path;
+  const layouts = prep ? prep.layouts : pageLayouts(site, page);
+  let bodyHtml = await renderVNode(
+    <Islands.Provider value={register}>
+      <Deferred.Provider value={deferTo(-1)}>{wrapLayouts(layouts, path, view.body)}</Deferred.Provider>
+    </Islands.Provider>,
+  );
+  if (!streams && jobs.length) {
+    // Finished parts can add more of their own.
+    for (const [id, job] of jobs.entries()) {
+      const part = await job.html;
+      bodyHtml = bodyHtml.replace(
+        `<div data-defer="${id}" style="display:contents"></div>`,
+        () => `<div style="display:contents">${part}</div>`,
+      );
+    }
+  }
+
+  const deferred = streams && jobs.length > 0;
+  // Live fast path: precomputed static shell with no local ./ references to rewrite.
+  if (prep && !bodyHtml.includes("./") && view.meta === undefined && view.head === undefined && prep.defaultPrefix !== null) {
+    return deferred
+      ? { html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
+      : { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
+  }
+  const renderHead = (cached: string | null | undefined, node: ComponentChildren) =>
+    cached != null ? cached : node == null ? "" : renderVNode(<>{node}</>);
+  const [siteHeadHtml, pageHeadHtml] = await Promise.all([
+    renderHead(prep?.siteHeadHtml, site.head),
+    renderHead(view.head === undefined ? prep?.pageHeadHtml : undefined, view.head ?? page.head),
+  ]);
+  const resolvedMeta = resolvePageMeta(
+    site, page, config, layouts, live ? live.view.meta : undefined, prep?.siteManifestPath, prep?.feedAlternates,
+  );
+  const headBase =
+    renderPageSeo(site, page, path, resolvedMeta, config, prep ? prep.errorPage : errorOutputs.has(output), prep ? prep.preview : isPreviewDeployment(site)) +
+    siteHeadHtml +
+    pageHeadHtml;
+
+  // Live fast path for dynamic routes or custom metadata with no local ./ references.
+  if (prep && !headBase.includes("./") && !bodyHtml.includes("./")) {
+    return deferred
+      ? { html: headBase + prep.deferredTagsHtml + "</head><body>" + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
+      : { html: headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>" };
+  }
+
+  let urls = route.urls;
+  if (build) {
+    const built = await build.links(clients, page);
+    urls = built.urls;
+    route.urls = built.dev ?? urls;
+    if (page.render) manifest.routes[output] = route;
+  }
+  const html = headBase + "</head><body>" + bodyHtml + "</body></html>";
+  // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
+  const signature = build?.next
+    ? hash(html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions, config.crossOrigin, config.basePath, config.trailingSlash]))
+    : "";
+  const previous = build?.before?.pages.get(output);
+  if (
+    previous?.signature === signature &&
+    build?.next &&
+    ![...previous.refs.values()].some((ref) => build.changed?.has(ref.path))
+  ) {
+    for (const [key, ref] of previous.refs) {
+      if (page.render) manifest.assets[key] = ref.asset;
+      if (ref.key) build.next.images.set(ref.key, ref);
+    }
+    build.next.pages.set(output, previous);
+    return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls };
+  }
+  const refs = new Map<string, OptimizedAsset>();
+  const { entry, tags, xo } = headTags(site, route.urls, deferred, !!(live?.dev || build?.next), config);
+  const finish = (doc: string) => doc.replace("</head>", () => tags.join("") + "</head>");
+  let inlineBytes = 0;
+  async function localize(snippet: string, extraTags: string[]) {
+    // Skip HTMLRewriter when there are no local ./ references and no inline scripts to measure.
+    if (!snippet.includes("./") && (!build || !/<script/i.test(snippet))) return snippet;
+    const rewriter = new HTMLRewriter().on(
+      'img[src^="./"],link[rel="icon"][href^="./"],link[rel="shortcut icon"][href^="./"],link[rel="apple-touch-icon"][href^="./"],meta[property="og:image"][content^="./"],meta[name="twitter:image"][content^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
+      {
+        async element(el) {
+          const attr = el.tagName === "img" ? "src" : el.tagName === "meta" ? "content" : "href";
+          const src = el.getAttribute(attr)!;
+          if (src.startsWith("./public/")) build?.publicPaths?.delete(src.slice(8));
+          if (el.hasAttribute("srcset"))
+            throw new Error(`Remove srcset from ${src}. Bloodjet generates it from width and sizes.`);
+          const hint = el.tagName === "link" && el.getAttribute("as") === "image";
+          const width = hint || attr === "src" ? Number(el.getAttribute(hint ? "data-width" : "width")) : undefined;
+          const extra = el.getAttribute("data-widths") ?? "";
+          const picture = el.hasAttribute("data-avif");
+          el.removeAttribute("data-widths");
+          el.removeAttribute("data-avif");
+          const key = hash(`${src}:${width}:${extra}:${picture}`);
+          const optimized = build && (await build.optimize(src, width, extra, picture));
+          if (optimized && build?.next) refs.set(key, optimized);
+          const asset = optimized?.asset ?? manifest.assets[key];
+          if (!asset) throw new Error("Include local images and downloads in the static page body");
+          if (page.render && build) manifest.assets[key] = asset;
+          if (!hint) el.setAttribute(attr, el.tagName === "meta" && site.origin ? new URL(asset.src, site.origin).href : asset.src);
+          if (attr !== "src" && !hint) return;
+          const high = el.getAttribute("fetchpriority") === "high";
+          if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
+          const auto = el.getAttribute("loading") === "lazy" ? "auto, " : "";
+          const fallback = width ? `${width}px` : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
+          // HTMLRewriter returns attribute values with their entities still encoded.
+          const sizes = (el.getAttribute(hint ? "data-sizes" : "sizes") ?? auto + fallback).replaceAll('"', "&quot;");
+          const preferred = asset.avif ?? asset;
+          if (high || hint) {
+            const type = asset.avif ? ' type="image/avif"' : "";
+            const responsive = preferred.srcset ? ` imagesrcset="${preferred.srcset}" imagesizes="${sizes}"` : "";
+            const preload = `<link rel="preload" as="image" fetchpriority="high"${type} href="${preferred.src}"${responsive}>`;
+            if (hint) {
+              el.replace(preload, { html: true });
+              return;
+            }
+            if (!extraTags.includes(preload)) extraTags.push(preload);
+          }
+          if (asset.width && !width) el.setAttribute("width", String(asset.width));
+          if (asset.height && !el.hasAttribute("height")) el.setAttribute("height", String(asset.height));
+          if (!el.hasAttribute("decoding")) el.setAttribute("decoding", "async");
+          if (asset.srcset) {
+            el.setAttribute("srcset", asset.srcset);
+            if (!el.hasAttribute("sizes")) el.setAttribute("sizes", sizes);
+          }
+          if (asset.avif) {
+            const attrs = asset.avif.srcset ? ` sizes="${sizes}"` : "";
+            el.before(`<picture><source type="image/avif" srcset="${preferred.srcset ?? preferred.src}"${attrs}>`, { html: true });
+            el.after("</picture>", { html: true });
+          }
+        },
+      },
+    );
+    let executable = false;
+    if (build)
+      rewriter.on("script:not([src])", {
+        element(el) {
+          const type = el.getAttribute("type")?.trim().toLowerCase();
+          executable = !type || type === "module" || /^(?:application|text)\/(?:x-)?(?:java|ecma)script$/.test(type);
+        },
+        text(chunk) {
+          if (executable) inlineBytes += Buffer.byteLength(chunk.text);
+        },
+      });
+    return rewriter.transform(new Response(snippet)).text();
+  }
+
+  const result = await localize(html, tags);
+  if (deferred) {
+    const end = result.lastIndexOf("</body>");
+    return { html: finish(result.slice(0, end)) + deferredTail(entry, xo), parts: parts(result.slice(end)) };
+  }
+  async function* parts(end: string) {
+    const waiting = new Map<number, Promise<[number, string]>>();
+    // A nested part can only be placed after the one that contains it.
+    const add = (owner: number) =>
+      jobs.forEach((job, id) => {
+        if (job.owner === owner) waiting.set(id, job.html.then((partHtml) => [id, partHtml]));
+      });
+    add(-1);
+    while (waiting.size) {
+      const [id, partHtml] =
+        waiting.size === 1 ? await waiting.values().next().value! : await Promise.race(waiting.values());
+      waiting.delete(id);
+      if (!partHtml.includes("./")) {
+        yield `<template data-defer="${id}">${partHtml}</template><script>$defer(${id})</script>`;
+      } else {
+        const preloads: string[] = [];
+        const part = await localize(partHtml, preloads);
+        yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+      }
+      add(id);
+    }
+    yield end;
+  }
+  const htmlText = finish(result);
+  if (live) return { html: htmlText };
+  const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
+  build?.next?.pages.set(output, { signature, blob, inlineBytes, refs });
+  return { blob, urls, inlineBytes };
+}

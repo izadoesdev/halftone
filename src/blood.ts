@@ -2,7 +2,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { chmod, copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { crc32 } from "node:zlib";
-import { errorOutputs, manifestPath, resolveSiteEntry } from "./build";
+import { errorOutputs, manifestPath, mapPool, resolveSiteEntry } from "./render";
 import { hash } from "./cache";
 import { asset, fileHeaders, httpCache, prepare } from "./delivery";
 import { scanEndpoints } from "./live";
@@ -85,52 +85,44 @@ export async function prepareBloodIndex(root: string) {
   const cache = httpCache(root);
   const distEntries = [...distFiles.entries()];
   const rows = new Array(distEntries.length);
-  let nextRow = 0;
-  const rowConcurrency = Math.min(32, Math.max(1, distEntries.length));
-  await Promise.all(
-    Array.from({ length: rowConcurrency }, async () => {
-      while (nextRow < distEntries.length) {
-        const idx = nextRow++;
-        const [key, blob] = distEntries[idx];
-        const name = key.slice(1);
-        const sourceFile = dir + "/" + name;
-        const raw = await blob.bytes();
-        const digest = hash(raw);
-        const missing = name === "404.html";
-        const path = missing ? "" : key.replace(/\/index\.html$/, "/");
-        const serve = await asset(
-          cache,
-          blob,
-          fileHeaders(key, config.localAssetPrefix, missing ? "no-store" : "no-cache"),
-          missing ? 404 : 200,
-        );
-        const variants = [];
-        for (const encoding of ["identity", "br", "gzip"]) {
-          const res = serve(new Request("http://localhost/", { headers: { "Accept-Encoding": encoding } }));
-          if ((res.headers.get("content-encoding") ?? "identity") !== encoding) continue;
-          const tag = res.headers.get("etag")!;
-          const source =
-            encoding === "identity"
-              ? sourceFile
-              : `${root}/.bloodjet-cache/http/${digest}-${tag.slice(1, -1)}.${encoding === "br" ? "br" : "gz"}`;
-          const bytes = encoding === "identity" ? raw : await Bun.file(source).bytes();
-          let headers = "";
-          let validators = "";
-          for (const [headerName, value] of res.headers) {
-            if (headerName === "content-length") continue;
-            headers += `${headerName}: ${value}\r\n`;
-            if (headerName !== "content-encoding" && headerName !== "content-type" && headerName !== "accept-ranges") {
-              validators += `${headerName}: ${value}\r\n`;
-            }
-          }
-          variants.push({ encoding, source, crc: crc32(bytes), tag, headers, validators });
+  await mapPool(distEntries, 32, async ([key, blob], idx) => {
+    const name = key.slice(1);
+    const sourceFile = dir + "/" + name;
+    const raw = await blob.bytes();
+    const digest = hash(raw);
+    const missing = name === "404.html";
+    const path = missing ? "" : key.replace(/\/index\.html$/, "/");
+    const serve = await asset(
+      cache,
+      blob,
+      fileHeaders(key, config.localAssetPrefix, missing ? "no-store" : "no-cache"),
+      missing ? 404 : 200,
+    );
+    const variants = [];
+    for (const encoding of ["identity", "br", "gzip"]) {
+      const res = serve(new Request("http://localhost/", { headers: { "Accept-Encoding": encoding } }));
+      if ((res.headers.get("content-encoding") ?? "identity") !== encoding) continue;
+      const tag = res.headers.get("etag")!;
+      const source =
+        encoding === "identity"
+          ? sourceFile
+          : `${root}/.bloodjet-cache/http/${digest}-${tag.slice(1, -1)}.${encoding === "br" ? "br" : "gz"}`;
+      const bytes = encoding === "identity" ? raw : await Bun.file(source).bytes();
+      let headers = "";
+      let validators = "";
+      for (const [headerName, value] of res.headers) {
+        if (headerName === "content-length") continue;
+        headers += `${headerName}: ${value}\r\n`;
+        if (headerName !== "content-encoding" && headerName !== "content-type" && headerName !== "accept-ranges") {
+          validators += `${headerName}: ${value}\r\n`;
         }
-        const mtime = "lastModified" in blob ? Number(blob.lastModified) : NaN;
-        const modified = mtime <= Date.now() ? new Date(Math.floor(mtime / 1000) * 1000).toUTCString() : "";
-        rows[idx] = { path, modified, variants };
       }
-    }),
-  );
+      variants.push({ encoding, source, crc: crc32(bytes), tag, headers, validators });
+    }
+    const mtime = "lastModified" in blob ? Number(blob.lastModified) : NaN;
+    const modified = mtime <= Date.now() ? new Date(Math.floor(mtime / 1000) * 1000).toUTCString() : "";
+    rows[idx] = { path, modified, variants };
+  });
 
   const bloodDir = root + "/.bloodjet-cache/blood";
   await mkdir(bloodDir, { recursive: true });

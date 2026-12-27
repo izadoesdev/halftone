@@ -74,26 +74,18 @@ Pass --engine blood on static sites to serve dist/ with the experimental native 
 if (import.meta.main) {
   const startedAt = performance.now();
   const rawArgv = Bun.argv.slice(2);
-  if (rawArgv[0] === "check") {
+  if (rawArgv[0] === "check" || rawArgv[0] === "indexnow") {
+    const sub = rawArgv[0];
     try {
-      const { runCheckCli } = await import("./check");
-      await runCheckCli(rawArgv.slice(1));
+      if (sub === "check") await (await import("./check")).runCheckCli(rawArgv.slice(1));
+      else {
+        const [{ runIndexNowCli }, { loadStartConfig }] = await Promise.all([import("./indexnow"), import("./serve")]);
+        await runIndexNowCli(rawArgv.slice(1), loadStartConfig);
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (rawArgv.includes("--json")) console.log(JSON.stringify({ ok: false, error: msg }));
-      else console.error(`bloodjet check: ${msg}`);
-      process.exitCode = 2;
-    }
-    process.exit(process.exitCode ?? 0);
-  }
-  if (rawArgv[0] === "indexnow") {
-    try {
-      const [{ runIndexNowCli }, { loadStartConfig }] = await Promise.all([import("./indexnow"), import("./serve")]);
-      await runIndexNowCli(rawArgv.slice(1), loadStartConfig);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (rawArgv.includes("--json")) console.log(JSON.stringify({ ok: false, error: msg }));
-      else console.error(`bloodjet indexnow: ${msg}`);
+      else console.error(`bloodjet ${sub}: ${msg}`);
       process.exitCode = 2;
     }
     process.exit(process.exitCode ?? 0);
@@ -154,7 +146,7 @@ if (import.meta.main) {
     process.exitCode = await child.exited;
   } else if (command === "build") {
     try {
-      const { publish } = await import("./serve");
+      const { publish } = await import("./build");
       await publish(root, { fast, json });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -189,13 +181,17 @@ if (import.meta.main) {
   } else if (command === "start" && !isWorker && Bun.env.WORKERS) {
     const { runWorkers } = await import("./workers");
     await runWorkers(Bun.env.WORKERS, port);
-  } else if (command === "dev" || command === "start") {
-    const { dev, start } = await import("./serve");
-    const server = command === "dev" ? dev(root, port, { logBuilds: true }) : await start(root, port, isWorker);
+  } else if (command === "dev") {
+    const { dev } = await import("./dev-server");
+    const server = dev(root, port, { logBuilds: true });
+    console.log(`Bloodjet dev  ${server.url}  ready in ${Math.round(performance.now() - startedAt)} ms`);
+  } else if (command === "start") {
+    const { start } = await import("./serve");
+    const server = await start(root, port, isWorker);
     if (isWorker) process.send!({ ready: true });
-    else console.log(`Bloodjet ${command}  ${server.url}  ready in ${Math.round(performance.now() - startedAt)} ms`);
+    else console.log(`Bloodjet start  ${server.url}  ready in ${Math.round(performance.now() - startedAt)} ms`);
     // Let requests in progress finish when a host replaces this process.
-    if (command === "start") process.once("SIGTERM", () => server.stop().then(() => process.exit()));
+    process.once("SIGTERM", () => server.stop().then(() => process.exit()));
   } else {
     const hint = suggestCommand(command);
     const fix = hint ? `Did you mean "${hint}"? Run "bloodjet --help" for usage.` : 'Run "bloodjet --help" for available commands.';

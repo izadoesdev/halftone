@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
-import { dev, publish, start } from "../src/serve";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
+import { start } from "../src/serve";
 import { inputChanges, liveReload } from "../src/dev";
 
 let root: string;

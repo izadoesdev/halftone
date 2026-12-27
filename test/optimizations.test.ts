@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { dev, publish } from "../src/serve";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
 import { devSite } from "../src/dev";
 
 let root: string;

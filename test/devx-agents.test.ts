@@ -2,7 +2,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
 import { init } from "../src/init";
 import { MCP_PROTOCOL_VERSION } from "../src/mcp";
-import { dev, publish, start } from "../src/serve";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
+import { start } from "../src/serve";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);

@@ -1,5 +1,6 @@
 import { dirname, resolve } from "node:path";
-import { assetPrefix, type Bundle, type Client } from "./build";
+import type { Bundle } from "./build";
+import { assetPrefix, type Client } from "./render";
 import { hash } from "./cache";
 
 // Every edit produces a new bundle. State only survives if all of them share one copy of Preact.

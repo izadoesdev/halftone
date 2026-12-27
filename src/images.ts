@@ -1,5 +1,5 @@
 import { contentCache, hash } from "./cache";
-import type { Files } from "./build";
+import type { Files } from "./render";
 
 type Sources = { src: string; srcset?: string };
 export type Media = Sources & { width?: number; height?: number; avif?: Sources };

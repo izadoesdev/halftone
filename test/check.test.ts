@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { auditSite } from "../src/check";
-import { publish } from "../src/serve";
+import { publish } from "../src/build";
 
 let root: string;
 const write = (path: string, body: string | Uint8Array) => Bun.write(root + "/" + path, body);

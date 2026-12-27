@@ -4,25 +4,28 @@ import {
   document,
   errorPages,
   filename,
+  loadSite,
+  loadStatusResponder,
   manifestPath,
+  mdHeaders,
+  mdPagePath,
+  outputToPath,
+  pageMetaLayers,
   prepareLive,
   renderLiveSync,
-  resolveSiteEntry,
   type Files,
   type Live,
   type Manifest,
-} from "./build";
+  type StatusResponder,
+} from "./render";
 import { asset, createPrivateHeaderSet, privateMarkdown, privatePage, setHeaders, uncached } from "./delivery";
 import { createAgentDetector, htmlLinkHeader, markdownLinkHeader, toMarkdownPath, wantsMarkdown, type AgentDetector } from "./negotiate";
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
-import { createMiddlewareMatcher, resolveConfig, type ResolvedConfig } from "./rules";
-import { enableJsxPrecompile } from "./jsx-precompile";
+import type { ResolvedConfig } from "./rules";
 import { tellWorkers } from "./workers";
 import {
-  forbidden,
   notFound,
   redirect,
-  unauthorized,
   type Context,
   type Page,
   type Site,
@@ -71,10 +74,6 @@ class ReqContext implements Context, RequestContext {
     for (const cookie of changes) copy.headers.append("Set-Cookie", cookie);
     return copy;
   }
-}
-
-function context(request: Request, params: Params): RequestContext {
-  return new ReqContext(request, params);
 }
 
 // Browsers attach cookies to forms on other sites. Only accept posts that started on this one.
@@ -198,8 +197,6 @@ function stripBasePath(pathname: string, basePath: string) {
   return pathname;
 }
 
-type StatusResponder = (reply: unknown) => Response | undefined;
-
 function pageRoute(
   root: string,
   site: Site,
@@ -244,7 +241,7 @@ function pageRoute(
 
   async function convertToMarkdown(rawHtml: string, pagePath: string, params: Params, view: View): Promise<string | null> {
     const resolved = resolveMetadata({
-      layers: [site.meta, ...prepared.layouts.map((l) => l.meta), page.meta, view.meta],
+      layers: pageMetaLayers(site, prepared.layouts, page, view.meta),
       siteManifestPath: prepared.siteManifestPath,
       feedAlternates: prepared.feedAlternates,
     });
@@ -284,48 +281,37 @@ function pageRoute(
   }
 
   function sendReply(reply: Response | View, request: Request, current: RequestContext, flush: boolean, visitor: Request): Response | Promise<Response> {
-    if (reply instanceof Response) return flush ? current.send(reply) : reply;
+    const out = (res: Response) => (flush ? current.send(res) : res);
+    if (reply instanceof Response) return out(reply);
     const explicitMd = explicitMdRequests.has(visitor);
     const negotiatedMd = !explicitMd && mdEnabled && wantsMarkdown(visitor, detector);
     const pagePath = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
+    const notFoundRes = () => out(toStatusResponse(notFound) ?? new Response("Page not found", { status: 404, headers: noStore }));
+    const stripAi = async (s: string) => (s.includes("data-ai-only") ? (await import("./markdown")).stripAgentOnlyHtml(s) : s);
 
     if (explicitMd || negotiatedMd) {
       if (!mdEnabled) {
-        if (explicitMd) {
-          const nf = toStatusResponse(notFound) ?? new Response("Page not found", { status: 404, headers: noStore });
-          return flush ? current.send(nf) : nf;
-        }
+        if (explicitMd) return notFoundRes();
       } else {
         return Promise.resolve(html(reply, request, false)).then(async (doc) => {
           try {
             const md = await convertToMarkdown(doc.html, pagePath, current.value.params, reply);
             if (md === null) {
-              if (explicitMd) {
-                const nf = toStatusResponse(notFound) ?? new Response("Page not found", { status: 404, headers: noStore });
-                return flush ? current.send(nf) : nf;
-              }
+              if (explicitMd) return notFoundRes();
             } else {
-              const { estimateTokens } = await import("./markdown");
-              const canonical = site.origin ? buildCanonicalUrl(pagePath, site.origin, config) : config.basePath + pagePath;
-              const mdHeaders = new Headers(reply.headers);
-              mdHeaders.set("Vary", varyHeader);
-              mdHeaders.set("Link", markdownLinkHeader(canonical, config.basePath, llmsPath));
-              mdHeaders.set("X-Markdown-Tokens", String(estimateTokens(md)));
-              if (prepared.preview) mdHeaders.set("X-Robots-Tag", "noindex, nofollow");
-              else if (explicitMd) mdHeaders.set("X-Robots-Tag", "noindex");
-              const res = privateMarkdown(visitor, md, reply.status, mdHeaders, config.compress);
-              return flush ? current.send(res) : res;
+              const hdrs = new Headers(reply.headers);
+              for (const [k, v] of Object.entries(
+                await mdHeaders(pagePath, md, { config, origin: site.origin, vary: varyHeader, llmsPath, preview: prepared.preview, explicit: explicitMd }),
+              )) hdrs.set(k, v);
+              return out(privateMarkdown(visitor, md, reply.status, hdrs, config.compress));
             }
           } catch (err) {
             console.error(err);
             if (explicitMd) {
-              const er = new Response("Markdown conversion failed", { status: 503, headers: { ...noStore, "Retry-After": "30" } });
-              return flush ? current.send(er) : er;
+              return out(new Response("Markdown conversion failed", { status: 503, headers: { ...noStore, "Retry-After": "30" } }));
             }
           }
-          const cleanHtml = doc.html.includes("data-ai-only") ? (await import("./markdown")).stripAgentOnlyHtml(doc.html) : doc.html;
-          const res = privatePage(visitor, { html: cleanHtml }, reply.status, htmlExtras(reply.headers, pagePath, false), config.compress);
-          return flush ? current.send(res) : res;
+          return out(privatePage(visitor, { html: await stripAi(doc.html) }, reply.status, htmlExtras(reply.headers, pagePath, false), config.compress));
         });
       }
     }
@@ -335,17 +321,11 @@ function pageRoute(
     const usePrebaked = includeLink && !reply.headers && !!prebakedHtml;
     const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink);
     const baked = usePrebaked ? prebakedHtml : undefined;
-    const sendHtml = async (doc: { html: string; parts?: AsyncIterable<string> }) => {
-      const cleaned = doc.html.includes("data-ai-only")
-        ? { html: (await import("./markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
-        : doc;
-      const res = privatePage(visitor, cleaned, reply.status, extraHeaders, config.compress, baked);
-      return flush ? current.send(res) : res;
-    };
+    const sendHtml = async (doc: { html: string; parts?: AsyncIterable<string> }) =>
+      out(privatePage(visitor, { html: await stripAi(doc.html), parts: doc.parts }, reply.status, extraHeaders, config.compress, baked));
     if ("then" in rendered) return rendered.then(sendHtml);
     if (rendered.html.includes("data-ai-only")) return sendHtml(rendered);
-    const res = privatePage(visitor, rendered, reply.status, extraHeaders, config.compress, baked);
-    return flush ? current.send(res) : res;
+    return out(privatePage(visitor, rendered, reply.status, extraHeaders, config.compress, baked));
   }
   function fresh(
     request: Request,
@@ -382,7 +362,7 @@ function pageRoute(
   if (action)
     methods.POST = async (request, params = {}, passed) => {
       if (!sameOrigin(request)) return new Response("Cross-site form post", { status: 403, headers: noStore });
-      const current = passed ?? context(request, params);
+      const current = passed ?? new ReqContext(request, params);
       const finish = (response: Response) => (passed ? response : current.send(response));
       const { pathname, search } = new URL(request.url);
       const result = await action.call(page, request, current.value);
@@ -401,13 +381,7 @@ function pageRoute(
       current.value.result = result;
       return fresh(request, current, !passed);
     };
-  const routePath =
-    page.path === "/"
-      ? "/"
-      : config.trailingSlash
-        ? filename(page.path).slice(0, -"index.html".length)
-        : filename(page.path).slice(0, -"/index.html".length);
-  return { path: routePath, methods };
+  return { path: outputToPath(filename(page.path), config.trailingSlash), methods };
 }
 
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
@@ -462,35 +436,15 @@ async function endpoints(root: string, srcDir: string) {
 
 /** Everything that runs per request, most specific first. */
 export async function serverRoutes(root: string, files?: Files) {
-  enableJsxPrecompile();
-  const { root: projectRoot, entry, srcDir } = resolveSiteEntry(root);
-  const { default: site }: { default: Site } = await import(entry);
-  const config = resolveConfig(site, projectRoot);
+  const { root: projectRoot, srcDir, site, config, middleware, mwMatches } = await loadSite(root);
   const distDir = resolve(projectRoot, config.distDir);
   const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
-  const routes = await endpoints(projectRoot, srcDir);
+  const [routes, toStatusResponse] = await Promise.all([
+    endpoints(projectRoot, srcDir),
+    loadStatusResponder(read, !!files),
+  ]);
   const file = read(manifestPath);
 
-  async function makeErrorResponder(path: string, status: number, fallbackText: string) {
-    const pageFile = read(path);
-    const exists = pageFile ? (files ? pageFile.size > 0 : await (pageFile as Bun.BunFile).exists()) : false;
-    const text = exists && pageFile ? await pageFile.text() : fallbackText;
-    const type = exists ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
-    return () => new Response(text, { status, headers: { ...noStore, "Content-Type": type } });
-  }
-
-  const [respond404, respond401, respond403] = await Promise.all([
-    makeErrorResponder("/404.html", 404, "Page not found"),
-    makeErrorResponder("/401.html", 401, "Unauthorized"),
-    makeErrorResponder("/403.html", 403, "Forbidden"),
-  ]);
-  const toStatusResponse: StatusResponder = (reply) => {
-    if (reply === notFound) return respond404();
-    if (reply === unauthorized) return respond401();
-    if (reply === forbidden) return respond403();
-  };
-
-  const middleware = site.middleware;
   const manifestExists = file ? (files ? file.size > 0 : (await (file as Bun.BunFile).exists()) && file.size > 0) : false;
   const mdAliases = new Set<Route>();
   if (manifestExists && file) {
@@ -525,8 +479,7 @@ export async function serverRoutes(root: string, files?: Files) {
   const toCanonicalMdReq = (request: Request): Request => {
     if (explicitMdRequests.has(request)) return request;
     const u = new URL(request.url);
-    const p = stripBasePath(u.pathname, config.basePath);
-    u.pathname = config.basePath + (p === "/index.md" ? "/" : config.trailingSlash ? p.slice(0, -3) + "/" : p.slice(0, -3));
+    u.pathname = config.basePath + mdPagePath(stripBasePath(u.pathname, config.basePath), config.trailingSlash);
     const mapped = new Request(u.href, { method: request.method, headers: request.headers });
     explicitMdRequests.add(mapped);
     return mapped;
@@ -535,8 +488,7 @@ export async function serverRoutes(root: string, files?: Files) {
     const orig = alias.methods.GET;
     alias.methods.GET = (req, params, cur) => orig(toCanonicalMdReq(req), params, cur);
   }
-  if (middleware) {
-    const mwMatches = createMiddlewareMatcher(site.middlewareMatch);
+  if (middleware && mwMatches) {
     for (const route of routes) {
       const isAlias = mdAliases.has(route);
       for (const [method, handle] of Object.entries(route.methods)) {
@@ -544,7 +496,7 @@ export async function serverRoutes(root: string, files?: Files) {
           const req = isAlias ? toCanonicalMdReq(request) : request;
           const relPath = stripBasePath(pathnameOf(req.url), config.basePath);
           if (!mwMatches(relPath)) return handle(req, params);
-          const current = context(req, params);
+          const current = new ReqContext(req, params);
           const reply = await middleware(req, current.value, async () => handle(req, params, current));
           return current.send(toStatusResponse(reply) ?? (reply as Response));
         };

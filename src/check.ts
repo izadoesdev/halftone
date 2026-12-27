@@ -6,7 +6,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { join, posix, relative, resolve } from "node:path";
 import { probeImageSize } from "./images";
 import type { Site } from "./index";
-import { resolveSiteEntry } from "./build";
+import { resolveSiteEntry } from "./render";
 import { createMiddlewareMatcher, resolveConfig } from "./rules";
 
 export type CheckSeverity = "error" | "warning";

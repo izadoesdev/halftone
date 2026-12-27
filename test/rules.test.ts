@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { dev, publish, start } from "../src/serve";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
+import { start } from "../src/serve";
 import { compileRules, resolveConfig } from "../src/rules";
 import { match } from "../src/live";
 

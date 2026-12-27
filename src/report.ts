@@ -1,4 +1,4 @@
-import type { Files } from "./build";
+import type { Files } from "./render";
 import { prepare } from "./delivery";
 import type { Site } from "./index";
 

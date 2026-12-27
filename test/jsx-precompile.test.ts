@@ -2,7 +2,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { Fragment, h } from "preact";
 import { renderToString } from "preact-render-to-string";
-import { dev, publish, start } from "../src/serve";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
+import { start } from "../src/serve";
 import { attr, attrEnum, attrStyle, escapeHtml, expr, precompileJsx, tpl } from "../src/jsx-precompile";
 
 const referenceTSX = new Bun.Transpiler({

@@ -1,11 +1,8 @@
 import { type BigIntStats, readdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { assetPrefix, createBuildCache, type Files } from "./build";
+import { createBuildCache } from "./build";
 import { match, type Route } from "./live";
-import { createMiddlewareMatcher, type CompiledRules, type MiddlewareMatcher, type ResolvedConfig } from "./rules";
-import type { Middleware } from "./index";
-import { createAgentDetector, type AgentDetector } from "./negotiate";
-import { isPreviewDeployment } from "./seo";
+import { assetPrefix, type Files, type SiteRuntime } from "./render";
 
 // Watch events can land after refresh. A directory stamp detects new names but misses in-place
 // writes, so retain its listing and check each known file without rescanning or sorting the tree.
@@ -88,20 +85,13 @@ export function inputChanges(root: string, getDistDir?: () => string) {
   };
 }
 
-export type Snapshot = {
+export type Snapshot = SiteRuntime & {
   id: string;
   pub: number;
   files: Files;
   graph: Bun.ModuleGraph;
   routes: Route[];
   rendering: number;
-  config: ResolvedConfig;
-  rules: CompiledRules;
-  preview: boolean;
-  origin?: string;
-  detector: AgentDetector | null;
-  middleware?: Middleware;
-  mwMatches: MiddlewareMatcher | null;
 };
 
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
@@ -142,15 +132,11 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
       if (current && [...changed].some(isPublic)) publicTouched = true;
       const graph = session.run(() => new Bun.ModuleGraph());
       try {
-        const { compile, loadSite } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
+        const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
+        const { loadSite } = await graph.import<typeof import("./render")>(import.meta.dir + "/render.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
-        const { site, config, rules } = await graph.run(loadSite, root);
-        const preview = isPreviewDeployment(site);
-        const origin = site.origin;
-        const detector = typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null;
-        const middleware = site.middleware;
-        const mwMatches = middleware ? createMiddlewareMatcher(site.middlewareMatch) : null;
+        const { config, rules, preview, origin, detector, middleware, mwMatches } = await graph.run(loadSite, root);
         distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();

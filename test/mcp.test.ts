@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { createMcpHandler, defineTool, MCP_PROTOCOL_VERSION, pageResources } from "../src/mcp";
-import { publish, start } from "../src/serve";
+import { publish } from "../src/build";
+import { start } from "../src/serve";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
