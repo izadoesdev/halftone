@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import { version } from "../package.json";
 
-const COMMANDS = ["init", "dev", "build", "start"] as const;
+const COMMANDS = ["init", "dev", "build", "start", "indexnow"] as const;
 
 function editDistance(a: string, b: string): number {
   const dp = Array.from({ length: b.length + 1 }, (_, j) => j);
@@ -59,7 +59,8 @@ Usage: bloodjet <command> [site-directory] [--engine bun|blood] [--fast]
   init    Create a starter site in an empty directory
   dev     Rebuild when site inputs change
   build   Write the site to dist/ (--fast uses Brotli Q9 for faster cold builds)
-  start   Serve the built site
+  start     Serve the built site
+  indexnow  Submit built sitemap/URLs to IndexNow (opt-in)
 
 The site directory defaults to the current directory. Set PORT to override 4381.
 On Linux, set WORKERS to a number or "max" to start one server process per CPU.
@@ -67,7 +68,20 @@ Pass --engine blood on static sites to serve dist/ with the experimental native 
 
 if (import.meta.main) {
   const startedAt = performance.now();
-  const { command, directory, engine, fast, help, showVersion, unknownFlag } = parseArgs(Bun.argv.slice(2));
+  const rawArgv = Bun.argv.slice(2);
+  if (rawArgv[0] === "indexnow") {
+    try {
+      const [{ runIndexNowCli }, { loadStartConfig }] = await Promise.all([import("./indexnow"), import("./serve")]);
+      await runIndexNowCli(rawArgv.slice(1), loadStartConfig);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (rawArgv.includes("--json")) console.log(JSON.stringify({ ok: false, error: msg }));
+      else console.error(`bloodjet indexnow: ${msg}`);
+      process.exitCode = 2;
+    }
+    process.exit(process.exitCode ?? 0);
+  }
+  const { command, directory, engine, fast, help, showVersion, unknownFlag } = parseArgs(rawArgv);
   const root = resolve(directory);
   const port = Number(Bun.env.PORT ?? 4381);
   const isWorker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;

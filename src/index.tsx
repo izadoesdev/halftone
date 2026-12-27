@@ -15,8 +15,10 @@ import type {
   StaticGenerationConfig,
 } from "./rules";
 
+import type { SiteFeedsConfig } from "./feeds";
 import type { Metadata, WebManifest } from "./seo";
-export type { HeaderRule, Metadata, RedirectRule, RewriteRule, RuleCondition, StaticGenerationConfig, WebManifest };
+import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
+export type { HeaderRule, Metadata, PageSitemapConfig, RedirectRule, RewriteRule, RobotsConfig, RuleCondition, SiteFeedsConfig, SitemapConfig, StaticGenerationConfig, WebManifest };
 export { withMeta } from "./seo";
 
 /** What a live page or endpoint knows about the current request. */
@@ -74,6 +76,7 @@ export interface Page {
   /** Use [name] for a dynamic segment, [...name] for a catch-all, or [[...name]] for an optional catch-all. */
   path: string;
   meta?: Metadata;
+  sitemap?: false | PageSitemapConfig;
   /** Loaded after the site stylesheet, only on this route. */
   style?: string;
   head?: ComponentChildren;
@@ -96,6 +99,9 @@ export interface Site {
   preview?: boolean;
   /** Absolute public origin for canonical links, Open Graph URLs, breadcrumbs, and sitemaps. */
   origin?: string;
+  sitemap?: false | SitemapConfig;
+  robots?: RobotsConfig;
+  feeds?: SiteFeedsConfig;
   style?: string;
   /** Fail the build when a page exceeds this many initial bundled and inline JS bytes before compression. */
   maxClientBytes?: number;

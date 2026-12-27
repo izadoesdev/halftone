@@ -436,7 +436,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   return server;
 }
 
-async function loadStartConfig(root: string): Promise<{
+export async function loadStartConfig(root: string): Promise<{
   config: ResolvedConfig;
   rules: CompiledRules;
   hasSiteEntry: boolean;

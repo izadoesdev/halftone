@@ -255,7 +255,13 @@ export function fileHeaders(key: string, localAssetPrefix = "/_bloodjet/", reval
   return {
     "Content-Type": key.endsWith(".webmanifest")
       ? "application/manifest+json;charset=utf-8"
-      : Bun.file(key).type,
+      : key.endsWith("/rss.xml") || key === "/rss.xml"
+        ? "application/rss+xml;charset=utf-8"
+        : key.endsWith("/atom.xml") || key === "/atom.xml"
+          ? "application/atom+xml;charset=utf-8"
+          : key.endsWith(".xml")
+            ? "application/xml;charset=utf-8"
+            : Bun.file(key).type,
     "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
     "X-Content-Type-Options": "nosniff",
     ...(preview && key.endsWith(".html") ? { "X-Robots-Tag": "noindex, nofollow" } : {}),

@@ -7,7 +7,8 @@ import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
-import { buildCanonicalUrl, isPreviewDeployment, renderSeoHead, resolveMetadata, serializeManifest, type Metadata } from "./seo";
+import { isNoindex, isPreviewDeployment, renderSeoHead, resolveMetadata, serializeManifest, type Metadata } from "./seo";
+import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "./sitemaps";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import { assetPrefix, compileRules, resolveConfig, type ResolvedConfig } from "./rules";
 import { Deferred, IdScope, Islands, type Mode } from "./internal";
@@ -235,6 +236,13 @@ const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document
 function manifestHref(site: Site, config: ResolvedConfig): string | undefined {
   return site.manifest ? config.basePath + "/manifest.webmanifest" : undefined;
 }
+function siteFeedAlternates(site: Site, config: ResolvedConfig): Record<string, string> | undefined {
+  if (!site.feeds) return undefined;
+  const out: Record<string, string> = {};
+  if (site.feeds.rss) out["application/rss+xml"] = config.basePath + (site.feeds.rss.path ?? "/rss.xml");
+  if (site.feeds.atom) out["application/atom+xml"] = config.basePath + (site.feeds.atom.path ?? "/atom.xml");
+  return Object.keys(out).length ? out : undefined;
+}
 
 function pageMetaLayers(site: Site, layouts: Layout[], page: Page, viewMeta?: Metadata): (Metadata | undefined)[] {
   const layers: (Metadata | undefined)[] = [site.meta];
@@ -302,6 +310,7 @@ export type PreparedLive = {
   errorPage: boolean;
   preview: boolean;
   siteManifestPath: string | undefined;
+  feedAlternates: Record<string, string> | undefined;
   defaultPrefix: string | null;
   defaultDeferredPrefix: string | null;
   hasDefer: boolean;
@@ -333,11 +342,12 @@ export function prepareLive(
   const errorPage = errorOutputs.has(output);
   const preview = isPreviewDeployment(site);
   const siteManifestPath = manifestHref(site, cfg);
+  const feedAlternates = siteFeedAlternates(site, cfg);
   const dynamic = page.path.includes("[");
   let defaultPrefix: string | null = null;
   let defaultDeferredPrefix: string | null = null;
   if (!dynamic && siteHeadHtml !== null && pageHeadHtml !== null) {
-    const resolved = resolveMetadata({ layers: pageMetaLayers(site, layouts, page), siteManifestPath });
+    const resolved = resolveMetadata({ layers: pageMetaLayers(site, layouts, page), siteManifestPath, feedAlternates });
     const base =
       renderSeoHead({ resolved, pagePath: page.path, origin: site.origin, config: cfg, errorPage, preview }) +
       siteHeadHtml +
@@ -349,7 +359,7 @@ export function prepareLive(
   }
   return {
     output, route, layouts, config: cfg, crossOriginAttr: normal.xo, entry: normal.entry,
-    tagsHtml, deferredTagsHtml, siteHeadHtml, pageHeadHtml, errorPage, preview, siteManifestPath,
+    tagsHtml, deferredTagsHtml, siteHeadHtml, pageHeadHtml, errorPage, preview, siteManifestPath, feedAlternates,
     defaultPrefix, defaultDeferredPrefix, hasDefer: false,
     counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
   };
@@ -419,7 +429,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   if (view.meta === undefined && prep.defaultPrefix !== null) {
     return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
   }
-  const resolved = resolveMetadata({ layers: pageMetaLayers(site, prep.layouts, page, view.meta), siteManifestPath: prep.siteManifestPath });
+  const resolved = resolveMetadata({ layers: pageMetaLayers(site, prep.layouts, page, view.meta), siteManifestPath: prep.siteManifestPath, feedAlternates: prep.feedAlternates });
   const head =
     renderSeoHead({ resolved, pagePath: path, origin: site.origin, config: prep.config, errorPage: prep.errorPage, preview: prep.preview }) +
     prep.siteHeadHtml +
@@ -533,6 +543,7 @@ export async function document(
   const errorPage = prep ? prep.errorPage : errorOutputs.has(output);
   const preview = prep ? prep.preview : isPreviewDeployment(site);
   const siteManifestPath = prep ? prep.siteManifestPath : manifestHref(site, config);
+  const feedAlternates = prep ? prep.feedAlternates : siteFeedAlternates(site, config);
   const siteHeadHtml =
     prep?.siteHeadHtml !== undefined && prep.siteHeadHtml !== null
       ? prep.siteHeadHtml
@@ -541,7 +552,7 @@ export async function document(
     view.head === undefined && prep?.pageHeadHtml !== undefined && prep.pageHeadHtml !== null
       ? prep.pageHeadHtml
       : (view.head ?? page.head) == null ? "" : await renderVNode(<>{view.head ?? page.head}</>);
-  const resolvedMeta = resolveMetadata({ layers: pageMetaLayers(site, layouts, page, live ? live.view.meta : undefined), siteManifestPath });
+  const resolvedMeta = resolveMetadata({ layers: pageMetaLayers(site, layouts, page, live ? live.view.meta : undefined), siteManifestPath, feedAlternates });
   const headBase =
     renderSeoHead({ resolved: resolvedMeta, pagePath: path, origin: site.origin, config, errorPage, preview }) +
     siteHeadHtml +
@@ -919,20 +930,79 @@ export async function compile(
     files.set("/manifest.webmanifest", new Blob([serializeManifest(site.manifest, config)], { type: "application/manifest+json;charset=utf-8" }));
   }
   const preview = isPreviewDeployment(site);
+  let originUrl: URL | undefined;
   if (site.origin) {
-    const url = new URL(site.origin);
-    if (!/^https?:$/.test(url.protocol) || url.origin + "/" !== url.href)
+    originUrl = new URL(site.origin);
+    if (!/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href)
       throw new Error("Expected an HTTP(S) origin");
-    if (!files.has("/sitemap.xml")) {
-      const entries = site.pages
-        .filter((page) => !errorOutputs.has(filename(page.path)) && !page.path.includes("["))
-        .map((page) => `<url><loc>${buildCanonicalUrl(page.path, url.origin, config)}</loc></url>`);
-      files.set("/sitemap.xml", new Blob(['<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">', ...entries, "</urlset>"]));
+  }
+  if (originUrl) {
+    const origin = originUrl.origin;
+    let hasSitemap = files.has("/sitemap.xml");
+    if (!hasSitemap && site.sitemap !== false) {
+      const entries: SitemapEntry[] = [];
+      for (const page of site.pages) {
+        const out = filename(page.path);
+        if (errorOutputs.has(out) || page.sitemap === false) continue;
+        const resolved = resolveMetadata({
+          layers: pageMetaLayers(site, pageLayouts(site, page), page),
+          siteManifestPath: manifestHref(site, config),
+          feedAlternates: siteFeedAlternates(site, config),
+        });
+        if (isNoindex(resolved, false, false)) continue;
+        const imgs: string[] = [...(page.sitemap?.images ?? [])];
+        const built = files.get(out);
+        if (built) {
+          for (const m of (await built.text()).matchAll(/<meta\s+property="og:image"\s+content="([^"]+)"/g)) {
+            if (/^https?:\/\//i.test(m[1])) imgs.push(m[1]);
+          }
+        }
+        const languages = resolved.alternates?.languages;
+        if (page.path.includes("[")) {
+          if (page.sitemap?.params) {
+            for (const row of await page.sitemap.params()) {
+              entries.push({
+                path: expandRoutePattern(page.path, row),
+                lastmod: row.lastmod ?? page.sitemap.lastmod,
+                images: row.images ? [...imgs, ...row.images] : imgs.length ? imgs : undefined,
+                languages,
+              });
+            }
+          }
+          continue;
+        }
+        entries.push({ path: page.path, lastmod: page.sitemap?.lastmod, images: imgs.length ? imgs : undefined, languages });
+      }
+      if (site.sitemap && site.sitemap.extra) {
+        entries.push(...(typeof site.sitemap.extra === "function" ? await site.sitemap.extra() : site.sitemap.extra));
+      }
+      for (const [p, xml] of generateSitemaps(entries, origin, config, site.sitemap || undefined)) {
+        if (!files.has(p)) files.set(p, new Blob([xml], { type: "application/xml;charset=utf-8" }));
+      }
+      hasSitemap = true;
     }
-    if (!files.has("/robots.txt"))
-      files.set("/robots.txt", new Blob([preview ? "User-agent: *\nDisallow: /\n" : `User-agent: *\nAllow: /\nSitemap: ${url.origin}${config.basePath}/sitemap.xml\n`]));
-  } else if (preview && !files.has("/robots.txt")) {
-    files.set("/robots.txt", new Blob(["User-agent: *\nDisallow: /\n"]));
+    if (!files.has("/robots.txt")) {
+      files.set("/robots.txt", new Blob([generateRobotsTxt({ origin, config, robots: site.robots, preview, hasSitemap })]));
+    }
+    if (site.feeds?.rss || site.feeds?.atom) {
+      const { renderRssFeed, renderAtomFeed } = await import("./feeds");
+      if (site.feeds.rss) {
+        const fp = site.feeds.rss.path ?? "/rss.xml";
+        if (!files.has(fp)) {
+          const items = typeof site.feeds.rss.items === "function" ? await site.feeds.rss.items() : site.feeds.rss.items;
+          files.set(fp, new Blob([renderRssFeed({ ...site.feeds.rss, items }, origin, config.basePath + fp)], { type: "application/rss+xml;charset=utf-8" }));
+        }
+      }
+      if (site.feeds.atom) {
+        const fp = site.feeds.atom.path ?? "/atom.xml";
+        if (!files.has(fp)) {
+          const items = typeof site.feeds.atom.items === "function" ? await site.feeds.atom.items() : site.feeds.atom.items;
+          files.set(fp, new Blob([renderAtomFeed({ ...site.feeds.atom, items }, origin, config.basePath + fp)], { type: "application/atom+xml;charset=utf-8" }));
+        }
+      }
+    }
+  } else if ((preview || site.robots) && !files.has("/robots.txt")) {
+    files.set("/robots.txt", new Blob([generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })]));
   }
   if (Object.keys(manifest.routes).length) files.set(manifestPath, new Blob([JSON.stringify(manifest)]));
   if (next) {

@@ -15,7 +15,7 @@ export async function reportBuild(
 
   const origin = new URL(site.origin ?? "https://local.invalid").origin;
   if (publicPaths) {
-    for (const name of ["/favicon.ico", "/robots.txt", "/sitemap.xml", "/manifest.webmanifest"]) publicPaths.delete(name);
+    for (const name of ["/favicon.ico", "/robots.txt", "/sitemap.xml", "/manifest.webmanifest", "/rss.xml", "/atom.xml"]) publicPaths.delete(name);
   }
   const trackPublic = !!(publicPaths && publicPaths.size > 0);
   const htmlTexts = trackPublic ? new Map<string, string>() : undefined;
