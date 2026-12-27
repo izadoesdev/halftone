@@ -25,7 +25,10 @@ import {
   type Files,
   type Manifest,
 } from "./render";
+import { registeredClients } from "./internal";
+import { scanEndpoints } from "./live";
 import { reportBuild } from "./report";
+import { buildSummary } from "./terminal";
 import { buildCanonicalUrl, isNoindex, resolveMetadata, serializeManifest } from "./seo";
 import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "./sitemaps";
 
@@ -34,7 +37,7 @@ export { cacheJSON } from "./cache";
 const PREACT_IMPORTS = 'import { Component, hydrate } from "preact";import { jsx } from "preact/jsx-runtime";';
 const SCOPE_CLASS = "class $s extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}";
 
-function bootstrap(entry: string, clients: Client[], live = false) {
+function bootstrap(entry: string, clients: Client[], live = false, ids?: (number | string)[]) {
   const modules: Record<string, string> = {};
   const eagerDecode = clients.some((c) => c.typed),
     lazyDecode = live && !eagerDecode;
@@ -61,9 +64,11 @@ function bootstrap(entry: string, clients: Client[], live = false) {
   let body = "";
   const importSpec = (exp: string | undefined, alias: string, spec: string) =>
     exp && exp !== "default" ? `import {${exp} as ${alias}} from ${spec};` : `import ${alias} from ${spec};`;
-  for (const [id, { path, mode, exportName }] of clients.entries()) {
+  for (const [idx, { path, mode, exportName }] of clients.entries()) {
+    const domId = ids ? ids[idx] : idx;
+    const id = idx;
     const spec = JSON.stringify(path);
-    const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${id}"]')`;
+    const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${domId}"]')`;
     if (mode === "enhance" || mode === "load" || mode === "only") {
       imports += importSpec(exportName, `C${id}`, spec);
       const mount =
@@ -171,7 +176,7 @@ async function bundle(
       plugins: code
         ? [serverOnlyPlugin(options?.root || root), reactCompatPlugin(root || process.cwd(), "browser")]
         : [serverOnlyPlugin(options?.root || root)],
-      jsx: { development: false },
+      jsx: { development: false, importSource: "preact" },
       minify: true,
       sourcemap: "none",
       splitting: !!code,
@@ -237,12 +242,16 @@ export async function compile(
   }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
 ): Promise<Files> {
   const { root, srcDir, site, config, preview, mwMatches } = await loadSite(directory);
-  const toLocalKey = (u: string) =>
-    u.startsWith(config.publicAssetPrefix) ? config.localAssetPrefix + u.slice(config.publicAssetPrefix.length) : u;
-  const next = cache && createBuildCache(),
-    updates = changed ? [...changed] : [],
-    before = changed && cache;
-  const reusePublic = before && !updates.some((p) => p === root + "/public" || p.startsWith(root + "/public/"));
+  scanEndpoints(root, srcDir);
+  const toLocalKey = (url: string) =>
+    url.startsWith(config.publicAssetPrefix)
+      ? config.localAssetPrefix + url.slice(config.publicAssetPrefix.length)
+      : url;
+  const next = cache && createBuildCache();
+  const updates = changed ? [...changed] : [];
+  const before = changed && cache;
+  const reusePublic =
+    before && !updates.some((path) => path === root + "/public" || path.startsWith(root + "/public/"));
   const files: Files = new Map(reusePublic ? before.publicFiles : undefined);
   if (!reusePublic) {
     const locLow = config.localAssetPrefix.toLowerCase();
@@ -451,8 +460,8 @@ export async function compile(
 
   let originUrl: URL | undefined;
   if (site.origin) {
-    originUrl = new URL(site.origin);
-    if (!/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href)
+    originUrl = URL.parse(site.origin) ?? undefined;
+    if (!originUrl || !/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href)
       throw new Error("Expected an HTTP(S) origin");
   }
   if (originUrl) {
@@ -517,7 +526,75 @@ export async function compile(
   } else if ((preview || site.robots) && !files.has("/robots.txt")) {
     files.set("/robots.txt", textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })));
   }
-
+  // Auto-discover all imported islands for live pages so live routes do not need to repeat islands in static body.
+  const autoClients = [...registeredClients.values()].filter((c) => c.path.startsWith(root + "/"));
+  if (site.pages.some((p) => p.render) && autoClients.length > 0) {
+    await resolveClientExports(root, autoClients);
+    const islandEntries: string[] = [];
+    const islandCode: Record<string, string> = {};
+    const keyByEntry = new Map<string, string>();
+    for (const { path, mode, exportName, suffix } of autoClients) {
+      const relPath = path.slice(root.length);
+      const key = hash(mode + ":" + relPath + (suffix ?? ""));
+      const entryFile = `${root}/.bloodjet-island-${key}.js`;
+      islandEntries.push(entryFile);
+      keyByEntry.set(entryFile, key);
+      Object.assign(islandCode, bootstrap(entryFile, [{ path, mode, exportName }], true, [key]));
+    }
+    const cacheKey = "islands:" + JSON.stringify([...keyByEntry.values()].sort());
+    const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;
+    const islandsUnchanged = cachedIslands && !updates.some((u) => cachedIslands.inputs.has(u));
+    if (islandsUnchanged && cachedIslands) {
+      for (const [url, file] of cachedIslands.files) files.set(url, file);
+      manifest.islands = JSON.parse(cachedIslands.urls[0]);
+      next?.bundles.set(cacheKey, cachedIslands);
+    } else {
+      const { outputs, metafile } = await Bun.build({
+        metafile: true,
+        entrypoints: islandEntries,
+        files: { ...assets, ...islandCode },
+        target: "browser",
+        env: "disable",
+        define: bundleOptions.define,
+        plugins: [serverOnlyPlugin(root), reactCompatPlugin(root || process.cwd(), "browser")],
+        jsx: { development: false, importSource: "preact" },
+        minify: true,
+        sourcemap: "none",
+        splitting: true,
+        publicPath: config.publicAssetPrefix,
+        naming: { entry: "[hash].[ext]", asset: "[hash].[ext]", chunk: "[hash].[ext]" },
+      });
+      if (metafile) {
+        const islandFiles: Files = new Map();
+        const islandMap: Record<string, string[]> = {};
+        for (const output of outputs) {
+          const localUrl = config.localAssetPrefix + output.path.slice(2);
+          islandFiles.set(localUrl, output);
+          files.set(localUrl, output);
+        }
+        for (const [outPath, meta] of Object.entries(metafile.outputs)) {
+          if (!meta.entryPoint) continue;
+          const key = keyByEntry.get(resolve(meta.entryPoint));
+          if (!key) continue;
+          const eager = new Set([outPath]);
+          for (const current of eager) {
+            for (const dep of metafile.outputs[current]?.imports ?? []) {
+              if (dep.kind === "import-statement" && metafile.outputs[dep.path]) eager.add(dep.path);
+            }
+          }
+          const urls = [...eager].map((p) => config.publicAssetPrefix + p.slice(2));
+          if (meta.cssBundle) urls.unshift(config.publicAssetPrefix + meta.cssBundle.slice(2));
+          islandMap[key] = urls;
+        }
+        manifest.islands = islandMap;
+        next?.bundles.set(cacheKey, {
+          urls: [JSON.stringify(islandMap)],
+          files: islandFiles,
+          inputs: new Set(Object.keys(metafile.inputs).map((name) => resolve(name))),
+        });
+      }
+    }
+  }
   if (site.middleware) manifest.middleware = true;
   if (Object.keys(manifest.routes).length || manifest.middleware)
     files.set(manifestPath, textBlob(JSON.stringify(manifest)));

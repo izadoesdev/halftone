@@ -1,3 +1,4 @@
+import { serverLine } from "./terminal";
 type Message = { ready?: true; clear?: string; id?: number; cleared?: number };
 
 /** Whether this process is one of several behind the same port. */
@@ -104,7 +105,7 @@ export async function runWorkers(setting: string, port: number) {
   process.on("SIGINT", stop);
   try {
     await Promise.all(Array.from({ length: total }, launch));
-    console.log(`Bloodjet start  http://${Bun.env.HOST ?? "127.0.0.1"}:${port}/  ${total} processes`);
+    console.log(serverLine("start", `http://${Bun.env.HOST ?? "127.0.0.1"}:${port}/`, total));
   } catch (error) {
     stop();
     throw error;

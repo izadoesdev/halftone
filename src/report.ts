@@ -1,3 +1,4 @@
+import { buildLine } from "./terminal";
 import type { Files } from "./render";
 import { prepare } from "./delivery";
 import type { Site } from "./index";
@@ -86,7 +87,7 @@ export async function reportBuild(
     }
     let transfer = 0;
     for (const url of initial) transfer += sizes.get(url) ?? 0;
-    if (publicPaths) console.log(`  ${path}   HTML ${html.size} B   initial JS ${js} B   local transfer ${transfer} B`);
+    if (publicPaths) console.log(buildLine(path, html.size, js, transfer));
     if (site.maxTransferBytes !== undefined && transfer > site.maxTransferBytes)
       throw new Error(
         `${path} needs ${transfer} local transfer bytes, exceeding maxTransferBytes (${site.maxTransferBytes})`,

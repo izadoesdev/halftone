@@ -165,7 +165,7 @@ export async function refreshBundle(
     metafile: true,
     target: "browser",
     reactFastRefresh: true,
-    jsx: { development: true },
+    jsx: { development: true, importSource: "preact" },
     // Bun 1.5 requires this for reactFastRefresh.
     env: "disable",
     define: { ...define, "process.env.NODE_ENV": '"development"' },

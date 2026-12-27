@@ -1,7 +1,7 @@
 {
   "name": "bloodjet",
   "version": "0.0.1",
-  "description": "Bloodjet is a web framework for Bun and Preact that ships static pages without JavaScript by default.",
+  "description": "Bloodjet is a web framework for Bun that ships static HTML with zero JavaScript by default.",
   "license": "MIT",
   "author": "Issa Nassar",
   "repository": {
@@ -39,7 +39,8 @@
   "files": [
     "src",
     "native",
-    "docs"
+    "docs",
+    "templates"
   ],
   "bin": {
     "bloodjet": "./src/cli.ts"

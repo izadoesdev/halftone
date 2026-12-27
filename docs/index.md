@@ -4,37 +4,28 @@ Bloodjet is a fast Bun web framework that renders static HTML at build time, dyn
 
 ## Package Entry Points
 
-- `bloodjet` — `Site`, `Page`, `View`, `Context`, `Layout`, `Metadata`, `withMeta`, `Image`, `ImagePreload`, `Defer`, `island`, `enhance`, `redirect`, `notFound`, `unauthorized`, `forbidden`
+- `bloodjet` — `Site`, `Page`, `View`, `Context`, `RouteParams`, `Handler`, `Layout`, `Metadata`, `withMeta`, `Image`, `ImagePreload`, `Defer`, `ErrorBoundary`, `island`, `enhance`, `redirect`, `notFound`, `unauthorized`, `forbidden`
 - `bloodjet/seo` — JSON-LD helpers (`article`, `blogPosting`, `webSite`, `organization`, `person`, `product`, `breadcrumbs`, `breadcrumbsFromPath`, `graph`, `serializeJsonLd`, ...), `htmlToMarkdown`, `AI_SEARCH_BOTS`, `AI_TRAINING_BOTS`, `submitIndexNow`
-- `bloodjet/mcp` — opt-in Streamable HTTP (2026-07-28) MCP server (`createMcpHandler`, `defineTool`, `defineResource`, `pageResources`)
-- `bloodjet/build` — `cacheJSON`
+- `bloodjet/mcp` — opt-in Streamable HTTP (`2026-07-28`, `2025-11-25`, `2025-06-18`) MCP server (`createMcpHandler`, `defineTool`, `defineResource`, `pageResources`)
+- `bloodjet/build` — `cacheJSON`, `compile`
 - `bloodjet/server` — `revalidate`
 - `bloodjet/prefetch` — `onIntent`
 
-## Minimal `site.tsx`
+## New Project Setup
 
-```tsx
-import type { Site } from "bloodjet";
-
-export default {
-  origin: "https://example.com",
-  style: "style.css",
-  meta: {
-    title: { default: "Acme", template: "%s · Acme" },
-    description: "Fast web apps on Bun.",
-  },
-  layout: ({ children }) => <main>{children}</main>,
-  pages: [
-    { path: "/", body: <h1>Hello</h1> },
-    { path: "/about/", meta: { title: "About" }, body: <h1>About</h1> },
-    { path: "/404", meta: { title: "Not found" }, body: <h1>Not found</h1> },
-  ],
-} satisfies Site;
+```sh
+bunx github:izadoesdev/halftone#parity init my-app
+cd my-app
+bun install
+bun run dev
 ```
 
-## Interactivity: `island()` and `enhance()`
+Entry file is `site.tsx` (or `src/site.tsx`, never both) default-exporting `{ pages, ... } satisfies Site`.
+Set `"jsx": "react-jsx"` and `"jsxImportSource": "preact"` in `tsconfig.json`.
 
-Put interactive components in their own `.tsx` file and wrap the default export with `island(import.meta, Component, "load" | "visible" | "idle")`:
+## Complete Example: Data, Form & Island
+
+1. Create an interactive island in its own file `counter.tsx`:
 
 ```tsx
 import { useState } from "preact/hooks";
@@ -42,15 +33,64 @@ import { island } from "bloodjet";
 
 function Counter({ start = 0 }: { start?: number }) {
   const [n, setN] = useState(start);
-  return <button type="button" onClick={() => setN(n + 1)}>{n}</button>;
+  return <button type="button" onClick={() => setN(n + 1)}>Count: {n}</button>;
 }
 
-export default island(import.meta, Counter);
+export default island(import.meta, Counter, "idle");
 ```
 
-- Island props must be plain JSON values (no functions, class instances, or JSX elements).
-- On a live page (`render`), also render any island used at request time in the static `body` fallback so the bundler discovers it at build time.
-- Use `enhance(import.meta, Component, "./control.client.ts")` when a control only needs a small DOM listener without hydrating a component runtime.
+2. Create `site.tsx` with data loading, a server form, and the island:
+
+```tsx
+import { redirect, type Context, type Site } from "bloodjet";
+import Counter from "./counter";
+
+const items = ["Apples", "Bananas"];
+
+export default {
+  style: "style.css",
+  meta: {
+    title: { default: "Groceries", template: "%s · Groceries" },
+    description: "Server-rendered list with a form and an island.",
+  },
+  layout: ({ children }) => <main>{children}</main>,
+  pages: [
+    {
+      path: "/",
+      meta: { title: { absolute: "Groceries" }, description: "Manage items." },
+      render: (_, { result }: Context<string, string>) => ({
+        status: result ? 422 : 200,
+        body: (
+          <>
+            <h1>Groceries ({items.length})</h1>
+            <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul>
+            <form method="post">
+              <label htmlFor="item">Add item</label>
+              <input id="item" name="item" />
+              <button type="submit">Add</button>
+            </form>
+            {result && <p role="alert">{result}</p>}
+            <Counter start={items.length} />
+          </>
+        ),
+      }),
+      async action(request) {
+        const value = String((await request.formData()).get("item") ?? "").trim();
+        if (!value) return "Enter an item first.";
+        items.push(value);
+        return redirect("/");
+      },
+    },
+  ],
+} satisfies Site;
+```
+
+## Rules for `island()` and `enhance()`
+
+- Never call stateful/effect hooks (`useState`, `useEffect`, `useReducer`, `useLayoutEffect`) in server components or directly in `render()`; put interactive components in their own `.tsx` file and default-export `island(import.meta, Component, "load" | "visible" | "idle" | "only" | "media:...")`.
+- Islands imported statically anywhere in the site are discovered and bundled automatically for live pages — you do not need to repeat them in `Page.body`.
+- Use `enhance(import.meta, Component, "./control.client.ts")` for lightweight DOM listeners with zero component runtime.
+- Local `./` images (`<Image src="./photo.jpg" alt="..." width={400} priority />`) and `style: "style.css"` are fingerprinted automatically; files in `public/` keep their root-relative URLs.
 
 ## Further Reading
 

@@ -5,6 +5,7 @@ import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
+import { errorPage } from "./error-page";
 import type { Media } from "./images";
 import {
   forbidden,
@@ -85,11 +86,60 @@ export function resolveSiteEntry(directory: string): { root: string; entry: stri
   return hasSrc ? { root, entry: srcEntry, srcDir: root + "/src" } : { root, entry: rootEntry, srcDir: root };
 }
 
+const CLIENT_HOOKS: Record<number, string> = {
+  1: "useState",
+  2: "useReducer",
+  3: "useEffect",
+  4: "useLayoutEffect",
+  6: "useImperativeHandle",
+};
+const islandsCtxKey = (Islands as unknown as { __c?: string }).__c;
+const hooksOpt = options as { __h?: (comp: any, idx: number, type: number) => void; __bjHookGuard?: boolean };
+let activeSyncGuard: { violation: Error | null } | null = null;
+
+function ensureHookGuard() {
+  if (hooksOpt.__bjHookGuard) return;
+  hooksOpt.__bjHookGuard = true;
+  const prev = hooksOpt.__h;
+  hooksOpt.__h = (comp: any, idx: number, type: number) => {
+    prev?.(comp, idx, type);
+    const hookName = CLIENT_HOOKS[type];
+    if (!hookName) return;
+    const provider = islandsCtxKey ? comp?.context?.[islandsCtxKey] : undefined;
+    const reg = provider?.props?.value;
+    // Never throw inside options.__h: preact/hooks resets currentHook AFTER __h returns.
+    const guardBox =
+      typeof reg === "function" ? (reg as { __bjGuard?: { violation: Error | null } }).__bjGuard : undefined;
+    if (guardBox) {
+      if (!guardBox.violation) {
+        const name = comp?.__v?.type?.displayName || comp?.__v?.type?.name || "Component";
+        guardBox.violation = new Error(`Cannot use ${hookName} in server component <${name}>`);
+      }
+      return;
+    }
+    if (!provider && activeSyncGuard && !activeSyncGuard.violation) {
+      const name = comp?.__v?.type?.displayName || comp?.__v?.type?.name || "Component";
+      activeSyncGuard.violation = new Error(`Cannot use ${hookName} in server component <${name}>`);
+    }
+  };
+}
+
+export function assertValidSite(site: unknown, entry: string): asserts site is Site {
+  if (!site || typeof site !== "object") {
+    throw new Error(`${entry} must have a default export (a Site object with a pages array)`);
+  }
+  if (!Array.isArray((site as Site).pages)) {
+    throw new Error(`Site.pages must be an array in ${entry}`);
+  }
+}
+
 export async function loadSite(directory: string) {
   enableJsxPrecompile();
   const resolved = resolveSiteEntry(directory);
   enableReactCompat(resolved.root);
-  const { default: site }: { default: Site } = await import(resolved.entry);
+  const raw: unknown = (await import(resolved.entry)).default;
+  assertValidSite(raw, resolved.entry);
+  const site: Site = raw;
   return { ...resolved, site, ...resolveSiteRuntime(site, resolved.root) };
 }
 
@@ -127,7 +177,12 @@ export async function mapPool<T>(items: T[], limit: number, fn: (item: T, index:
 
 export type Client = { path: string; mode: Mode; typed?: boolean; exportName?: string; ref?: unknown; name?: string };
 type Route = { urls: string[]; clients: string[]; personal?: boolean };
-export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media>; middleware?: boolean };
+export type Manifest = {
+  routes: Record<string, Route>;
+  assets: Record<string, Media>;
+  islands?: Record<string, string[]>;
+  middleware?: boolean;
+};
 export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
 export type CachedPage = { signature: string; blob: Blob; inlineBytes: number; refs: Map<string, OptimizedAsset> };
 export type RenderCache = {
@@ -150,8 +205,9 @@ export async function loadStatusResponder(
     STATUS_PAGES.map(async ([, p, status, fallback]) => {
       const f = read(p);
       const exists = f ? (inMemory ? f.size > 0 : await (f as Bun.BunFile).exists()) : false;
-      const body = exists && f ? await f.text() : fallback;
-      const type = exists ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
+      const htmlFallback = !exists && status === 404;
+      const body = exists && f ? await f.text() : htmlFallback ? errorPage(404) : fallback;
+      const type = exists || htmlFallback ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
       return () => new Response(body, { status, headers: { "Cache-Control": "no-store", "Content-Type": type } });
     }),
   );
@@ -315,12 +371,21 @@ function islandKey(root: string, keys: Map<string, string> | undefined, sourcePa
   return key;
 }
 
-export function headTags(site: Site, urls: string[], deferred: boolean, dev: boolean, config: ResolvedConfig) {
-  const entry = urls.find((url) => url.endsWith(".js"));
+export function headTags(
+  site: Site,
+  urls: string[],
+  deferred: boolean,
+  dev: boolean,
+  config: ResolvedConfig,
+  extraEntries?: Set<string>,
+) {
+  const firstJs = urls.find((url) => url.endsWith(".js"));
+  const entries = new Set<string>(extraEntries);
+  if (firstJs) entries.add(firstJs);
   const tags = urls.map((url) =>
     url.endsWith(".css")
       ? `<link rel="stylesheet" href="${url}">`
-      : url === entry && !deferred
+      : entries.has(url) && !deferred
         ? `<script type="module" src="${url}"></script>`
         : `<link rel="modulepreload" href="${url}">`,
   );
@@ -331,7 +396,7 @@ export function headTags(site: Site, urls: string[], deferred: boolean, dev: boo
   }
   // Dev compares pages as they arrived, so it runs before anything else.
   if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
-  return { entry, tags };
+  return { entry: firstJs, entries, tags };
 }
 
 export type PreparedLive = {
@@ -439,6 +504,8 @@ export type Live = {
 };
 
 /** Synchronous fast path for live pages with no Suspense, Defer jobs, or ./ asset rewrites. */
+const DYNAMIC_ISLAND = Symbol("dynamicIsland");
+
 export function renderLiveSync(root: string, site: Site, page: Page, live: Live): { html: string } | null {
   const prep = live.prepared;
   if (!prep || prep.hasDefer) return null;
@@ -449,32 +516,46 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   let bodyHtml: string;
   const counts = prep.counts;
   try {
+    if (live.dev) ensureHookGuard();
     if (!counts) {
       // Zero-island route: skip Islands.Provider, Deferred.Provider, Map, and closures completely.
-      bodyHtml = renderToString(content as VNode);
+      const guard = live.dev ? { violation: null as Error | null } : null;
+      if (guard) activeSyncGuard = guard;
+      try {
+        bodyHtml = renderToString(content as VNode);
+      } finally {
+        if (guard) activeSyncGuard = null;
+      }
+      if (guard?.violation) throw guard.violation;
     } else {
       const ids = (live.ids ??= new Map());
       counts.fill(0);
-      const register = (
-        sourcePath: string,
-        mode: Mode,
-        _typed?: boolean,
-        _ref?: unknown,
-        _name?: string,
-        suffix = "",
-      ): [number, [string, number]] => {
-        const source = mode + ":" + sourcePath + suffix;
-        let id = ids.get(source);
-        if (id === undefined) {
-          id = prep.route.clients.indexOf(islandKey(root, live.keys, sourcePath, mode, suffix));
-          if (id === -1) throw new Error("Include all interactive components in the static page body");
-          ids.set(source, id);
-        }
-        return [id, [`I${id}-${counts[id]++}`, 0]];
-      };
+      const guardBox = live.dev ? { violation: null as Error | null } : undefined;
+      const register = Object.assign(
+        (
+          sourcePath: string,
+          mode: Mode,
+          _typed?: boolean,
+          _ref?: unknown,
+          _name?: string,
+          suffix = "",
+        ): [number, [string, number]] => {
+          const source = mode + ":" + sourcePath + suffix;
+          let id = ids.get(source);
+          if (id === undefined) {
+            id = prep.route.clients.indexOf(islandKey(root, live.keys, sourcePath, mode, suffix));
+            if (id === -1) throw DYNAMIC_ISLAND;
+            ids.set(source, id);
+          }
+          return [id, [`I${id}-${counts[id]++}`, 0]];
+        },
+        guardBox ? { __bjGuard: guardBox } : {},
+      );
       bodyHtml = renderToString(<Islands.Provider value={register}>{content}</Islands.Provider>);
+      if (guardBox?.violation) throw guardBox.violation;
     }
   } catch (error) {
+    if (error === DYNAMIC_ISLAND) return null;
     if (error instanceof Error) {
       if (error.message.includes("renderToStringAsync")) return null;
       if (
@@ -539,32 +620,63 @@ export async function document(
   const output = prep ? prep.output : filename(page.path);
   const route: Route = build ? { urls: [], clients: [] } : (prep?.route ?? manifest.routes[output]);
   const clients: Client[] = [];
-  function registerId(path: string, mode: Mode, typed?: boolean, ref?: unknown, name?: string, suffix = "") {
+  const extraUrls: string[] = [];
+  const extraEntries = new Set<string>();
+  const seenExtra = new Set<string>();
+  const deferUrls: string[] = [];
+  let inDeferChunk = false;
+  function registerId(
+    path: string,
+    mode: Mode,
+    typed?: boolean,
+    ref?: unknown,
+    name?: string,
+    suffix = "",
+  ): number | string {
     const key = islandKey(root, live?.keys, path, mode, suffix);
     const id = route.clients.indexOf(key);
     if (id !== -1) {
       if (typed && clients[id]) clients[id].typed = true;
       return id;
     }
-    if (!build) throw new Error("Include all interactive components in the static page body");
+    if (!build) {
+      const autoUrls = manifest.islands?.[key];
+      if (autoUrls) {
+        if (!seenExtra.has(key)) {
+          seenExtra.add(key);
+          const entryUrl = autoUrls.find((u) => u.endsWith(".js"));
+          if (entryUrl) extraEntries.add(entryUrl);
+          const target = inDeferChunk ? deferUrls : extraUrls;
+          for (const url of autoUrls) {
+            if (!route.urls.includes(url) && !extraUrls.includes(url) && !target.includes(url)) target.push(url);
+          }
+        }
+        return key;
+      }
+      throw new Error(`Island ${path} was not imported at build time; import it statically so Bloodjet bundles it.`);
+    }
     clients.push({ path, mode, typed, ref, name });
     return route.clients.push(key) - 1;
   }
+  const checkHooks = Boolean(build || live?.dev);
+  if (checkHooks) ensureHookGuard();
+  const hookState = checkHooks ? { violation: null as Error | null } : null;
   function registerScope(scope: string) {
-    const counts = new Map<number, number>();
-    return (
+    const counts = new Map<number | string, number>();
+    const fn = (
       path: string,
       mode: Mode,
       typed?: boolean,
       ref?: unknown,
       name?: string,
       suffix = "",
-    ): [number, [string, number]] => {
+    ): [number | string, [string, number]] => {
       const id = registerId(path, mode, typed, ref, name, suffix);
       const index = counts.get(id) ?? 0;
       counts.set(id, index + 1);
       return [id, [`${scope}I${id}-${index}`, 0]];
     };
+    return hookState ? Object.assign(fn, { __bjGuard: hookState }) : fn;
   }
   const register = registerScope("");
   const personalSlots: PersonalSlot[] = [];
@@ -596,15 +708,24 @@ export async function document(
         context: object,
       ) => {
         const id = jobs.length;
-        const part = (body: ComponentChildren) =>
-          renderVNode(
-            <Islands.Provider value={streams ? registerScope("D" + id) : register}>
-              <Deferred.Provider value={deferTo(id)}>
-                <IdScope prefix={"D" + id}>{body}</IdScope>
-              </Deferred.Provider>
-            </Islands.Provider>,
-            context,
-          );
+        const part = async (body: ComponentChildren) => {
+          const prevDefer = inDeferChunk;
+          if (streams) inDeferChunk = true;
+          try {
+            const out = await renderVNode(
+              <Islands.Provider value={streams ? registerScope("D" + id) : register}>
+                <Deferred.Provider value={deferTo(id)}>
+                  <IdScope prefix={"D" + id}>{body}</IdScope>
+                </Deferred.Provider>
+              </Islands.Provider>,
+              context,
+            );
+            if (hookState?.violation) throw hookState.violation;
+            return out;
+          } finally {
+            inDeferChunk = prevDefer;
+          }
+        };
         const html = (async () => part(await load(ac.signal)))().catch(async (cause) => {
           if (!streams && error === undefined) throw cause;
           console.error(redactError(cause));
@@ -626,7 +747,7 @@ export async function document(
     );
   }
 
-  const view: View = live ? live.view : page;
+  const view: View = live ? live.view : { ...page, body: page.body ?? null };
   const path = live?.path ?? page.path;
   const layouts = prep ? prep.layouts : pageLayouts(site, page);
   let bodyHtml = await renderVNode(
@@ -636,6 +757,7 @@ export async function document(
       </Deferred.Provider>
     </Islands.Provider>,
   );
+  if (hookState?.violation) throw hookState.violation;
   if (!streams && jobs.length) {
     // Finished parts can add more of their own.
     for (const [id, job] of jobs.entries()) {
@@ -793,6 +915,7 @@ export async function document(
   // Live fast path: precomputed static shell with no local ./ references to rewrite.
   if (
     prep &&
+    !extraUrls.length &&
     !bodyHtml.includes("./") &&
     view.meta === undefined &&
     view.head === undefined &&
@@ -840,7 +963,7 @@ export async function document(
 
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, live ? view.bodyAttrs : undefined);
   // Live fast path for dynamic routes or custom metadata with no local ./ references.
-  if (prep && !headBase.includes("./") && !bodyHtml.includes("./")) {
+  if (prep && !extraUrls.length && !headBase.includes("./") && !bodyHtml.includes("./")) {
     if (hasPersonal && (!streams || !jobs.length)) {
       const tagsStr = hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml;
       const shell = headBase + tagsStr + "</head>" + bodyTag + bodyHtml + "</body></html>";
@@ -888,7 +1011,15 @@ export async function document(
     return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls };
   }
   const refs = new Map<string, OptimizedAsset>();
-  const { entry, tags } = headTags(site, route.urls, deferred, !!(live?.dev || build?.next), config);
+  const allUrls = extraUrls.length ? [...new Set([...route.urls, ...extraUrls])] : route.urls;
+  const { entry, entries, tags } = headTags(
+    site,
+    allUrls,
+    deferred,
+    !!(live?.dev || build?.next),
+    config,
+    extraEntries,
+  );
   const finish = (doc: string) => doc.replace("</head>", () => tags.join("") + "</head>");
   let inlineBytes = 0;
   async function localize(snippet: string, extraTags: string[]) {
@@ -977,7 +1108,11 @@ export async function document(
   }
   if (deferred) {
     const end = result.lastIndexOf("</body>");
-    return { html: finish(result.slice(0, end)) + deferredTail(entry), parts: parts(result.slice(end)) };
+    const tailEntries = [...entries].map((u) => `<script type="module" async src="${u}"></script>`).join("");
+    return {
+      html: finish(result.slice(0, end)) + (entries.size > 1 ? tailEntries + swap : deferredTail(entry)),
+      parts: parts(result.slice(end)),
+    };
   }
   function parts(end: string) {
     const aborted = new Promise<null>((resolve) => {
@@ -1001,12 +1136,20 @@ export async function document(
         if (!next) return;
         const [id, partHtml] = next;
         waiting.delete(id);
+        const chunkAssets = deferUrls
+          .splice(0)
+          .map((url) => {
+            if (url.endsWith(".css")) return `<link rel="stylesheet" href="${url}">`;
+            if (extraEntries.has(url)) return `<script type="module" src="${url}"></script>`;
+            return `<link rel="modulepreload" href="${url}">`;
+          })
+          .join("");
         if (!partHtml.includes("./")) {
-          yield `<template data-defer="${id}">${partHtml}</template><script>$defer(${id})</script>`;
+          yield `${chunkAssets}<template data-defer="${id}">${partHtml}</template><script>$defer(${id})</script>`;
         } else {
           const preloads: string[] = [];
           const part = await localize(partHtml, preloads);
-          yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+          yield `${chunkAssets}${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
         }
         add(id);
       }

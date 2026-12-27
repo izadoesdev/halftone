@@ -25,7 +25,11 @@ export type IslandRegister = (
   ref?: unknown,
   name?: string,
   suffix?: string,
-) => [number, [string, number]];
+) => [number | string, [string, number]];
+export const registeredClients = new Map<
+  string,
+  { path: string; mode: Mode; suffix?: string; exportName?: string; ref?: unknown; name?: string }
+>();
 
 /** @internal One registry per document, including concurrent server renders. */
 export const Islands = /* @__PURE__ */ createContext<IslandRegister | "nested" | null>(null);

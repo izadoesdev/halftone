@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { asset, fileHeaders, httpCache } from "./delivery";
+import { errorPage } from "./error-page";
 import { redactError } from "./internal";
 import type { Middleware } from "./index";
 import { match, serverRoutes, setPeer, type Route } from "./live";
@@ -29,7 +30,10 @@ import {
   type ResolvedConfig,
 } from "./rules";
 
-export const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+export const missing = new Response(errorPage(404), {
+  status: 404,
+  headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" },
+});
 export const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 export const isReadMethod = (method: string) => method === "GET" || method === "HEAD";
 export const redirectTo = (location: string) => new Response(null, { status: 308, headers: { Location: location } });
@@ -215,12 +219,12 @@ export function buildStatusResponder(
     for (const [sym, p, st, txt] of STATUS_PAGES) {
       if (reply !== sym) continue;
       const f = read(p);
-      return f
-        ? new Response(f, { status: st, headers: fileHeaders(p, localAssetPrefix, "no-store") })
-        : new Response(txt, {
-            status: st,
-            headers: { "Cache-Control": "no-store", "Content-Type": "text/plain;charset=utf-8" },
-          });
+      if (f) return new Response(f, { status: st, headers: fileHeaders(p, localAssetPrefix, "no-store") });
+      if (st === 404) return missing.clone();
+      return new Response(txt, {
+        status: st,
+        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain;charset=utf-8" },
+      });
     }
   };
 }
@@ -397,7 +401,10 @@ export async function start(root: string, port: number, reusePort = false) {
         status: 500,
         headers: fileHeaders("/500.html", config.localAssetPrefix, "no-store"),
       })
-    : new Response("Internal Server Error", { status: 500, headers: { "Cache-Control": "no-store" } });
+    : new Response(errorPage(500), {
+        status: 500,
+        headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" },
+      });
 
   function dispatchDynamic(req: Request, pathname: string) {
     const found = match(dynamic, pathname);

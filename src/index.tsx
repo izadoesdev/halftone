@@ -2,7 +2,16 @@
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
 import type { DefinedEnv } from "./env";
-import { Deferred, IdScope, Islands, PersonalCtx, type DeferError, type Mode, type PersonalLoad } from "./internal";
+import {
+  Deferred,
+  IdScope,
+  Islands,
+  PersonalCtx,
+  registeredClients,
+  type DeferError,
+  type Mode,
+  type PersonalLoad,
+} from "./internal";
 import { encodeProps } from "./props";
 import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition } from "./rules";
 
@@ -27,6 +36,19 @@ export type {
 };
 export { withMeta } from "./seo";
 
+type SegmentParam<S extends string> = S extends `[[...${infer K}]]`
+  ? { [P in K]?: string }
+  : S extends `[...${infer K}]`
+    ? { [P in K]: string }
+    : S extends `[${infer K}]`
+      ? { [P in K]: string }
+      : {};
+type ExtractRouteParams<P extends string> = P extends `${infer Head}/${infer Tail}`
+  ? SegmentParam<Head> & ExtractRouteParams<Tail>
+  : SegmentParam<P>;
+/** Infer typed route parameters from a Bloodjet path pattern (e.g. "/posts/[slug]/"). */
+export type RouteParams<Path extends string> = { [K in keyof ExtractRouteParams<Path>]: ExtractRouteParams<Path>[K] };
+
 /** What a live page or endpoint knows about the current request. */
 export interface Context<
   Params extends string = string,
@@ -34,7 +56,7 @@ export interface Context<
   Locals extends Record<string, unknown> = Record<string, unknown>,
 > {
   /** Decoded values for the [name], [...name], and [[...name]] segments of the path. */
-  params: Record<Params, string>;
+  params: Params extends `/${string}` ? RouteParams<Params> : Record<Params, string>;
   /** Changes are sent with the response. */
   cookies: Bun.CookieMap;
   /** Per-request values set by site middleware. */
@@ -54,6 +76,12 @@ export const unauthorized: unique symbol = Symbol.for("bloodjet.unauthorized") a
 export const forbidden: unique symbol = Symbol.for("bloodjet.forbidden") as never;
 
 export type StatusSymbol = typeof notFound | typeof unauthorized | typeof forbidden;
+
+/** HTTP endpoint handler exported as GET, POST, PUT, PATCH, DELETE, or OPTIONS from api/*.ts. */
+export type Handler<
+  Params extends string = string,
+  Locals extends Record<string, unknown> = Record<string, unknown>,
+> = (request: Request, context: Context<Params, unknown, Locals>) => Response | Promise<Response>;
 
 /** Runs around live pages and API endpoints. */
 export type Middleware = (
@@ -94,8 +122,8 @@ export interface Page {
   bodyAttrs?: BodyAttrs;
   /** Nested inside the site layout, or false to omit the site layout. */
   layout?: Layout | readonly Layout[] | false;
-  /** Static HTML, also the fallback for a route with live content. */
-  body: ComponentChildren;
+  /** Static HTML, also the fallback for a live route (optional on live pages). */
+  body?: ComponentChildren;
   /** Server rendering on Bun, private to each request unless revalidate is set. */
   render?(request: Request, context: Context): Reply | Promise<Reply>;
   /** Handle a form posted to this page. Return data to render it, or nothing to reload the page. */
@@ -303,7 +331,7 @@ function interactive<P extends object>(
   const slot = mode === "enhance" ? 0 : (ordinals.get(path) ?? 0);
   if (mode !== "enhance") ordinals.set(path, slot + 1);
   const suffix = slot ? "#" + slot : "";
-  return function Island(props: P) {
+  function Island(props: P) {
     const register = useContext(Islands);
     if (register === "nested" && mode !== "enhance") return <Component {...props} />;
     if (!register || register === "nested") throw new Error("An island must be rendered inside a page");
@@ -319,7 +347,16 @@ function interactive<P extends object>(
         </Islands.Provider>
       </div>
     );
-  };
+  }
+  if (!process.browser)
+    registeredClients.set(mode + ":" + path + suffix, {
+      path,
+      mode,
+      suffix,
+      ref: Island,
+      name: Component.name || undefined,
+    });
+  return Island;
 }
 
 /** Wrap an exported component (default or named) to hydrate just this component in the browser. */

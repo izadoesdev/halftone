@@ -8,6 +8,7 @@ import type { Site } from "./index";
 import { scanEndpoints } from "./live";
 import { errorOutputs, manifestPath, mapPool, resolveSiteEntry } from "./render";
 import { compileRules, resolveConfig } from "./rules";
+import { serverLine } from "./terminal";
 import { parseWorkerCount } from "./workers";
 
 const nativeDir = resolve(import.meta.dir, "../native");
@@ -317,7 +318,7 @@ export async function execBlood(root: string, port: number): Promise<never | voi
     envPtrs = ptrArr(envBufs);
   _execPins = [binBuf, rootBuf, argvBufs, envBufs, argvPtrs, envPtrs];
   try {
-    console.log(`Bloodjet start (blood)  ${url}`);
+    console.log(serverLine("start (blood)", url));
     if (libc.symbols.chdir(ptr(rootBuf)) !== 0) return;
     libc.symbols.execve(ptr(binBuf), ptr(argvPtrs), ptr(envPtrs));
     try {

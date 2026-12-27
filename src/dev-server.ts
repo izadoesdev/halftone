@@ -1,6 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { asset, fileHeaders } from "./delivery";
 import { devSite, liveReload } from "./dev";
+import { formatDevError } from "./dev-errors";
 import { secretGuard } from "./internal";
 import { notFound } from "./index";
 import { match, setPeer } from "./live";
@@ -20,13 +21,6 @@ import {
   redirectTo,
   slashRedirectPath,
 } from "./serve";
-
-// Bun prints a failed bundle once and then inspects it as an empty string, but its parts stay readable.
-function describe(error: unknown) {
-  const errors = error instanceof AggregateError && error.errors.length ? error.errors : [error];
-  const text = errors.map((item) => Bun.inspect(item)).join("\n\n");
-  return secretGuard()?.redact(text) ?? text;
-}
 
 export function dev(root: string, port: number, options?: { logBuilds?: boolean }) {
   const site = devSite(
@@ -65,16 +59,18 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     status = "",
     timer: Timer | undefined,
     watcher: FSWatcher | undefined,
-    logged: unknown;
-  let lastBuildError: DevErrorEntry | null = null,
-    boundPort = port;
-  const runtimeErrors: DevErrorEntry[] = [],
-    recentRequests: DevRequestLog[] = [];
+    logged = "",
+    loggedBuild = "";
+  let lastBuildError: DevErrorEntry | null = null;
+  let boundPort = port;
+  const runtimeErrors: DevErrorEntry[] = [];
+  const recentRequests: DevRequestLog[] = [];
   let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
 
   function recordError(kind: "build" | "runtime", error: unknown) {
-    const message = describe(error),
-      m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+    const rawMsg = formatDevError(error, root);
+    const message = secretGuard()?.redact(rawMsg) ?? rawMsg;
+    const m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
     const entry: DevErrorEntry = {
       kind,
       ts: new Date().toISOString(),
@@ -88,12 +84,14 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       runtimeErrors.push(entry);
       if (runtimeErrors.length > 25) runtimeErrors.shift();
     }
+    return message;
   }
-  const log = (error: unknown, kind: "build" | "runtime" = "build") => {
-    recordError(kind, error);
-    if (error !== logged) console.error(describe(error));
-    logged = error;
-  };
+  function log(error: unknown, kind: "build" | "runtime" = "build") {
+    const message = recordError(kind, error);
+    if (message !== logged) console.error(message);
+    logged = message;
+    return message;
+  }
   async function check() {
     if (checking) {
       recheck = true;
@@ -105,8 +103,15 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
         recheck = false;
         const next = JSON.stringify(
           await site.check().then(
-            ({ id, pub }) => ((lastBuildError = null), { id, pub }),
-            (e) => (log(e), { error: describe(e) }),
+            ({ id, pub }) => {
+              lastBuildError = null;
+              if (id !== loggedBuild) {
+                logged = "";
+                loggedBuild = id;
+              }
+              return { id, pub };
+            },
+            (error) => ({ error: log(error) }),
           ),
         );
         if (next !== status) server.publish(channel, (status = next));
@@ -152,7 +157,19 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
         startWatching();
         void check();
       },
-      message() {},
+      message(_, raw) {
+        try {
+          const msg = JSON.parse(String(raw))?.clientError;
+          if (typeof msg !== "string" || !msg.trim()) return;
+          const text = "[browser] " + msg.slice(0, 800);
+          runtimeErrors.push({ kind: "runtime", ts: new Date().toISOString(), message: text });
+          if (runtimeErrors.length > 25) runtimeErrors.shift();
+          if (text !== logged) {
+            console.error(text);
+            logged = text;
+          }
+        } catch {}
+      },
       close() {
         if (!server.subscriberCount(channel)) {
           stopWatching();
@@ -253,6 +270,11 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     }
 
     const snapshot = await site.load();
+    lastBuildError = null;
+    if (snapshot.id !== loggedBuild) {
+      logged = "";
+      loggedBuild = snapshot.id;
+    }
     builds.set(req, snapshot.id);
     const { config, rules } = snapshot;
     const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
@@ -360,10 +382,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   }
 
   function failed(error: unknown) {
-    log(error, site.build() ? "runtime" : "build");
+    const formatted = log(error, site.build() ? "runtime" : "build");
     const devPath = (site.config()?.basePath ?? "") + devScript;
     return new Response(
-      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devPath}"></script>`,
+      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML(formatted)}</pre><script type="module" src="${devPath}"></script>`,
       { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
     );
   }
