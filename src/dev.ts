@@ -212,12 +212,18 @@ export function liveReload() {
     box.id = "bloodjet-error";
     box.role = "alert";
     box.textContent = error;
-    box.style.cssText = look;
+    styleError(box);
     document.body.append(box);
   }
-  const look =
-    "position:fixed;inset:0;z-index:2147483647;margin:0;padding:24px;overflow:auto;background:#161616;color:#fff;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
-  if (failed !== undefined) document.querySelector("pre")!.style.cssText = look;
+  function styleError(box: HTMLElement) {
+    box.style.cssText =
+      "all:initial;position:fixed;inset:0;z-index:2147483647;margin:0;padding:clamp(18px,5vw,72px);overflow:auto;background:#10090c;color:#fff4e7;border-top:5px solid #ff394b;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
+    const heading = document.createElement("strong");
+    heading.style.cssText = "display:block;margin-bottom:24px;color:#ff394b;font:700 22px/1.2 system-ui";
+    heading.textContent = "Bloodjet · Development error";
+    box.prepend(heading);
+  }
+  if (failed !== undefined) styleError(document.querySelector("pre")!);
 
   const styles = (root: Element) => [
     ...root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_bloodjet/"]'),

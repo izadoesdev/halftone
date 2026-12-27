@@ -33,6 +33,9 @@ dist/
 
 const style = `:root {
   color-scheme: light dark;
+  color: light-dark(#10090c, #fff4e7);
+  background: light-dark(#fff4e7, #10090c);
+  --accent: light-dark(#ad0020, #ff394b);
   font-family: system-ui, -apple-system, sans-serif;
   line-height: 1.6;
 }
@@ -49,12 +52,22 @@ main {
 
 nav {
   display: flex;
+  align-items: center;
   gap: 1rem;
   margin-bottom: 2rem;
 }
 
+a { color: inherit; text-underline-offset: .25em; }
+a[aria-current], a:hover, [role="alert"] { color: var(--accent); }
+h1 { line-height: 1.1; letter-spacing: -.04em; }
+
 button {
   font: inherit;
+  font-weight: 600;
+  border: 0;
+  border-radius: 6px;
+  color: light-dark(#fff4e7, #10090c);
+  background: var(--accent);
   padding: 0.45rem 0.9rem;
   cursor: pointer;
 }
@@ -93,11 +106,13 @@ import Counter from "./counter";
 
 export default {
   style: "style.css",
+  head: <link rel="icon" href="./mark.svg" type="image/svg+xml" />,
   prefetch: true,
   viewTransitions: true,
   layout: ({ path, children }) => (
     <main>
       <nav>
+        <img src="./mark.svg" width="32" height="32" alt="Bloodjet" />
         <a href="/" aria-current={path === "/" ? "page" : undefined}>Home</a>
         <a href="/about/" aria-current={path === "/about/" ? "page" : undefined}>About</a>
         <a href="/hello/world/" aria-current={path.startsWith("/hello/") ? "page" : undefined}>Live</a>
@@ -152,6 +167,11 @@ export default {
       },
     },
     {
+      path: "/500",
+      title: "Server error · Bloodjet",
+      body: <><h1>Server error</h1><a href="/">Back home</a></>,
+    },
+    {
       path: "/404",
       title: "Page not found",
       body: (
@@ -199,6 +219,7 @@ export async function init(directory: string) {
     Bun.write(root + "/tsconfig.json", tsconfig),
     Bun.write(root + "/.gitignore", gitignore),
     Bun.write(root + "/style.css", style),
+    Bun.write(root + "/mark.svg", Bun.file(import.meta.dir + "/../example/public/mark.svg")),
     Bun.write(root + "/counter.tsx", counter),
     Bun.write(root + "/site.tsx", site),
   ]);

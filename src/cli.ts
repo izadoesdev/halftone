@@ -51,7 +51,7 @@ export async function publish(root: string) {
   }
   const pages = [...files.keys()].filter((path) => path.endsWith(".html")).length;
   console.log(
-    `Built ${pages} pages and ${files.size - pages - Number(files.has(manifestPath))} assets in ${Math.round(performance.now() - start)} ms`,
+    `Bloodjet built ${pages} pages and ${files.size - pages - Number(files.has(manifestPath))} assets in ${Math.round(performance.now() - start)} ms`,
   );
 }
 
@@ -222,7 +222,7 @@ export function dev(root: string, port: number) {
     log(error);
     // The reload script replaces this page after the next successful build.
     return new Response(
-      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Error</title><pre>${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devScript}"></script>`,
+      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devScript}"></script>`,
       { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
     );
   }
@@ -391,7 +391,7 @@ Usage: bloodjet <command> [site-directory] [--engine bun|blood]
 
 The site directory defaults to the current directory. Set PORT to override 4381.
 On Linux, set WORKERS to a number or "max" to start one server process per CPU.
-Pass --engine blood on static sites to serve dist/ with the optional native Blood listener.`;
+Pass --engine blood on static sites to serve dist/ with the experimental native Blood listener.`;
     if (!command || command === "--help" || command === "-h") console.log(help);
     else {
       console.error(`Unknown command: ${command}\n\n${help}`);
