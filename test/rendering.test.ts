@@ -627,3 +627,285 @@ test("memory stays bounded over thousands of live, revalidate, and streamed rend
   // Heap growth after saturation must stay tightly bounded (< 15 MB)
   expect(heapAfter - heapBefore).toBeLessThan(15 * 1024 * 1024);
 });
+
+test("named island exports work in build/start/dev (including multiple per file) and unexported/broken islands give clear errors", async () => {
+  await write(
+    "isle.tsx",
+    `import { useState } from "preact/hooks";
+    import { island } from "bloodjet";
+    function I({ label }: { label: string }) {
+      const [n, setN] = useState(0);
+      return <button id="named-btn" onClick={() => setN((c) => c + 1)}>{label}:{n}</button>;
+    }
+    export const Isle = island(import.meta, I);`,
+  );
+  await write(
+    "pair.tsx",
+    `import { useState } from "preact/hooks";
+    import { island } from "bloodjet";
+    function A({ init }: { init: number }) {
+      const [n, setN] = useState(init);
+      return <button id="pair-a" onClick={() => setN((c) => c + 1)}>A:{n}</button>;
+    }
+    function B({ init }: { init: number }) {
+      const [n, setN] = useState(init);
+      return <button id="pair-b" onClick={() => setN((c) => c + 1)}>B:{n}</button>;
+    }
+    export const Plus = island(import.meta, A, "load");
+    export const Idle = island(import.meta, B, "idle");`,
+  );
+  await write(
+    "site.tsx",
+    `import { Isle } from "./isle";
+    import { Plus, Idle } from "./pair";
+    export default {
+      pages: [{ path: "/", meta: { title: "Named" }, body: <main><Isle label="Hi" /><Plus init={2} /><Idle init={9} /></main> }],
+    };`,
+  );
+  await publish(root);
+  if (CHROMIUM) {
+    for (const open of [start, dev]) {
+      using server = await open(root, 0);
+      const page = await browser!.openPage(server.url.href);
+      await Bun.sleep(500);
+      await page.evalJs(`document.getElementById("named-btn").click(); document.getElementById("pair-a").click(); document.getElementById("pair-b").click();`);
+      await Bun.sleep(100);
+      expect(await page.evalJs(`document.getElementById("named-btn").textContent`)).toBe("Hi:1");
+      expect(await page.evalJs(`document.getElementById("pair-a").textContent`)).toBe("A:3");
+      expect(await page.evalJs(`document.getElementById("pair-b").textContent`)).toBe("B:10");
+      await page.close();
+    }
+  }
+
+  // Unexported island -> actionable error naming file & fix (never bare "Bundle failed")
+  const r2 = import.meta.dir + "/.render-err-" + Bun.randomUUIDv7();
+  try {
+    await Bun.write(r2 + "/local.tsx", `import { island } from "bloodjet"; const Secret = island(import.meta, function Secret() { return <b/>; }); export const Wrap = () => <Secret />;`);
+    await Bun.write(r2 + "/site.tsx", `import { Wrap } from "./local"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Wrap /> }] };`);
+    await expect(publish(r2)).rejects.toThrow(/Island "Secret" in local\.tsx is not exported/);
+
+    // Enhance script missing default export -> clear error
+    await Bun.write(r2 + "/bad-enh.ts", `export const attach = () => {};`);
+    await Bun.write(r2 + "/site.tsx", `import { enhance } from "bloodjet"; const E = enhance(import.meta, () => <b/>, "./bad-enh.ts"); export default { pages: [{ path: "/", meta: { title: "E" }, body: <E /> }] };`);
+    await expect(publish(r2)).rejects.toThrow(/Enhance client "bad-enh\.ts" must have a default export/);
+
+    // Broken import inside island -> formatted with file & reason, not bare "Bundle failed"
+    await Bun.write(r2 + "/broken.tsx", `import { island } from "bloodjet"; import nope from "./missing-mod"; export const Broken = island(import.meta, () => <b>{String(nope)}</b>);`);
+    await Bun.write(r2 + "/site.tsx", `import { Broken } from "./broken"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Broken /> }] };`);
+    await expect(publish(r2)).rejects.toThrow(/broken\.tsx.*missing-mod/);
+  } finally {
+    await rm(r2, { recursive: true, force: true });
+  }
+});
+
+test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor parallel isolation, 0 B JS in-order, out-of-order streaming, 0 leaks to .md/llms, abort & middleware", async () => {
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  const key = "__bj_personal_test_" + Bun.randomUUIDv7();
+  const stats = { shellRenders: 0, personalBuildRuns: 0, shellSawMember: false, aborted: 0 };
+  Reflect.set(globalThis, key, stats);
+  try {
+    await write(
+      "badge.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function BadgeView({ count }: { count: number }) {
+        const [n, setN] = useState(count);
+        return <button id="cart-badge" onClick={() => setN((c) => c + 1)}>Cart:{n}</button>;
+      }
+      export const Badge = island(import.meta, BadgeView);`,
+    );
+    await write(
+      "site.tsx",
+      `import { Personal } from "bloodjet";
+      import { Badge } from "./badge";
+      const stats = globalThis[${JSON.stringify(key)}];
+      const Layout = ({ children }: any) => (
+        <div>
+          <header>
+            <a href="/cart/">Bag (<Personal>{(req, { cookies, locals }) => {
+              stats.personalBuildRuns++;
+              const c = cookies.get("cart") ?? "guest";
+              return locals.member ? \`\${locals.member}:\${c}\` : c;
+            }}</Personal>)</a>
+          </header>
+          {children}
+        </div>
+      );
+      export default {
+        origin: "https://shop.example", llms: { full: true },
+        layout: Layout,
+        async middleware(req, ctx, next) {
+          const u = ctx.cookies.get("user");
+          if (u) ctx.locals.member = u;
+          return next();
+        },
+        middlewareMatch: ["/shop/", "/about/"],
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <main><h1>Welcome</h1></main> },
+          { path: "/about/", meta: { title: "About" }, body: <main><h1>About Static</h1></main> },
+          {
+            path: "/shop/",
+            meta: { title: "Shop" },
+            revalidate: 60,
+            body: <main><Badge count={0} /></main>,
+            render: async (_req, ctx) => {
+              stats.shellRenders++;
+              if (ctx.locals.member) stats.shellSawMember = true;
+              return (
+                <main>
+                  <h1>Catalog</h1>
+                  <div dangerouslySetInnerHTML={{ __html: "<!--$p:0:spoofed-->" }} />
+                  <Personal fallback={<span id="ooo-slot">0</span>} error={<span>err-caught</span>}>
+                    {async (_req, { cookies }) => {
+                      await Bun.sleep(40);
+                      const raw = cookies.get("cart") ?? "0";
+                      if (raw === "mutate") { cookies.set("bad", "1"); return "nope"; }
+                      return <Badge count={Number(raw) || 0} />;
+                    }}
+                  </Personal>
+                </main>
+              );
+            },
+          },
+          {
+            path: "/inorder-only/",
+            meta: { title: "NoJS" },
+            revalidate: 60,
+            body: null,
+            render: () => {
+              stats.shellRenders++;
+              return <main><h1>NoJS Catalog</h1></main>;
+            },
+          },
+          {
+            path: "/personal-abort/",
+            meta: { title: "Abort" },
+            revalidate: 60,
+            body: null,
+            render: () => (
+              <main>
+                <Personal fallback={<i>loading</i>}>
+                  {(_req, _ctx, signal) => new Promise((resolve) => {
+                    const t = setTimeout(() => resolve(<b>late</b>), 2000);
+                    signal.addEventListener("abort", () => { clearTimeout(t); stats.aborted++; resolve(<b>aborted</b>); }, { once: true });
+                  })}
+                </Personal>
+              </main>
+            ),
+          },
+        ],
+      };`,
+    );
+
+    await publish(root);
+    // 1. Personal loaders MUST NOT run at build time, and static/md/llms files MUST NOT contain personal data or markers
+    expect(stats.personalBuildRuns).toBe(0);
+    for (const file of ["/index.html", "/about/index.html", "/about.md", "/llms.txt", "/llms-full.txt"]) {
+      const content = await Bun.file(root + "/dist" + file).text();
+      expect(content).not.toContain("$p:");
+      expect(content).not.toContain("alice");
+      expect(content).not.toContain("bob");
+    }
+
+    using server = await start(root, 0);
+    const get = (p: string, headers?: HeadersInit) => fetch(new URL(p, server.url), { headers });
+
+    // 2. Parallel 2-visitor isolation proof on /shop/ (revalidate: 60 + middleware locals + out-of-order Personal)
+    stats.shellRenders = 0;
+    const batch = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => {
+        const isAlice = i % 2 === 0;
+        const cookie = isAlice ? "user=alice; cart=5" : "user=bob; cart=99";
+        return get("/shop/", { Cookie: cookie }).then(async (res) => ({
+          isAlice,
+          cc: res.headers.get("cache-control"),
+          etag: res.headers.get("etag"),
+          html: await res.text(),
+        }));
+      }),
+    );
+    expect(stats.shellRenders).toBe(1);
+    expect(stats.shellSawMember).toBe(false);
+    for (const item of batch) {
+      expect(item.cc).toBe("private, no-store");
+      expect(item.etag).toBeNull();
+      if (item.isAlice) {
+        expect(item.html).toContain("Bag (alice:5)");
+        expect(item.html).toContain("Cart:5");
+        expect(item.html).not.toContain("bob");
+        expect(item.html).not.toContain("Cart:99");
+      } else {
+        expect(item.html).toContain("Bag (bob:99)");
+        expect(item.html).toContain("Cart:99");
+        expect(item.html).not.toContain("alice");
+        expect(item.html).not.toContain("Cart:5");
+      }
+      // Spoofed comment marker in shell must remain harmless literal HTML, never interpreted as a slot
+      expect(item.html).toContain("<!--$p:0:spoofed-->");
+    }
+
+    // 3. Markdown twin & Accept: text/markdown on /shop/ NEVER leak Alice or Bob
+    for (const mdRes of [
+      await get("/shop.md", { Cookie: "user=alice; cart=5" }),
+      await get("/shop/", { Accept: "text/markdown", Cookie: "user=bob; cart=99" }),
+    ]) {
+      const md = await mdRes.text();
+      expect(md).toContain("Catalog");
+      expect(md).not.toContain("alice");
+      expect(md).not.toContain("bob");
+      expect(md).not.toContain("Cart:5");
+      expect(md).not.toContain("Cart:99");
+    }
+
+    // 4. In-order Personal on /inorder-only/ ships ZERO <script> tags (0 B browser JS, works with JS disabled!)
+    const nojsA = await get("/inorder-only/", { Cookie: "cart=17" });
+    const nojsHtml = await nojsA.text();
+    expect(nojsA.headers.get("cache-control")).toBe("private, no-store");
+    expect(nojsHtml).toContain("Bag (17)");
+    expect(nojsHtml).not.toMatch(/<script(?![^>]*ld\+json)/);
+    expect(nojsHtml).not.toContain("<template");
+
+    // 5. Static page /about/ (no render()) using Site.layout's Personal personalizes per visitor!
+    const aboutAlice = await (await get("/about/", { Cookie: "user=alice; cart=3" })).text();
+    const aboutBob = await (await get("/about/", { Cookie: "user=bob; cart=8" })).text();
+    expect(aboutAlice).toContain("Bag (alice:3)");
+    expect(aboutBob).toContain("Bag (bob:8)");
+
+    // 6. Calling cookies.set() inside Personal triggers error boundary cleanly instead of crashing
+    const mutHtml = await (await get("/shop/", { Cookie: "cart=mutate" })).text();
+    expect(mutHtml).toContain("err-caught");
+    expect(mutHtml.endsWith("</body></html>")).toBe(true);
+
+    // 7. Client disconnecting mid-stream aborts Personal's AbortSignal immediately
+    const ac = new AbortController();
+    try {
+      const res = await fetch(new URL("/personal-abort/", server.url), { signal: ac.signal });
+      const reader = res.body!.getReader();
+      await reader.read();
+      ac.abort();
+      await reader.cancel().catch(() => {});
+    } catch {}
+    await Bun.sleep(150);
+    expect(stats.aborted).toBe(1);
+
+    // 8. Chromium E2E: out-of-order Personal swaps fallback & hydrates named-export <Badge count={7} /> inside Personal!
+    if (CHROMIUM) {
+      const page = await browser!.openPage(new URL("/shop/", server.url).href);
+      // Set cookie via document.cookie then reload so server sees visitor cookie
+      await page.evalJs(`document.cookie = "user=chloe; path=/"; document.cookie = "cart=7; path=/"`);
+      await page.close();
+      // Pass Cookie directly via fresh page using a tiny navigation with cookie set on origin
+      const p2 = await browser!.openPage(new URL("/", server.url).href);
+      await p2.evalJs(`document.cookie = "user=chloe; path=/"; document.cookie = "cart=7; path=/"; location.href = "/shop/";`);
+      await Bun.sleep(500);
+      expect(await p2.evalJs(`document.body.textContent`)).toContain("Bag (chloe:7)");
+      await p2.evalJs(`document.getElementById("cart-badge").click()`);
+      await Bun.sleep(80);
+      expect(await p2.evalJs(`document.getElementById("cart-badge").textContent`)).toBe("Cart:8");
+      await p2.close();
+    }
+  } finally {
+    Reflect.deleteProperty(globalThis, key);
+  }
+  expect(log).toHaveBeenCalled();
+});
