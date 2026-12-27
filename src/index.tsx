@@ -16,7 +16,7 @@ import {
 import { encodeProps } from "./props";
 import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition } from "./rules";
 
-import type { SiteFeedsConfig } from "./feeds";
+import type { FeedItem, SiteFeedsConfig } from "./feeds";
 import type { LlmsConfig } from "./llms";
 import type { UserAgentDetectionConfig } from "./negotiate";
 import type { Metadata, WebManifest } from "./seo";
@@ -173,6 +173,8 @@ export interface Page {
     | ((ctx: { path: string; html: string; params: Record<string, string> }) => string | Promise<string>);
   /** Per-page llms.txt options, or `false` to exclude from llms.txt & llms-full.txt. */
   llms?: false | { section?: string; description?: string };
+  /** Optional RSS/Atom/JSON feed metadata auto-collected when Site.feeds omits items. */
+  feed?: false | Omit<FeedItem, "url">;
 }
 
 export interface Site {

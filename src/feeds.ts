@@ -17,9 +17,17 @@ export type FeedConfig = {
   path?: string;
   language?: string;
   author?: string;
-  items: readonly FeedItem[] | (() => readonly FeedItem[] | Promise<readonly FeedItem[]>);
+  /** Filter auto-collected Page.feed items to a segment-bounded path prefix (e.g. "/inside-rust"). */
+  prefix?: string;
+  /** Filter auto-collected Page.feed items to a tag/category (case-insensitive). */
+  category?: string;
+  items?: readonly FeedItem[] | (() => readonly FeedItem[] | Promise<readonly FeedItem[]>);
 };
-export type SiteFeedsConfig = { rss?: FeedConfig; atom?: FeedConfig };
+export type SiteFeedsConfig = {
+  rss?: FeedConfig | readonly FeedConfig[];
+  atom?: FeedConfig | readonly FeedConfig[];
+  json?: FeedConfig | readonly FeedConfig[];
+};
 
 const cdata = (v: string) => v.replaceAll("]]>", "]]]]><![CDATA[>");
 const feedUrl = (raw: string, origin: string) => {
@@ -95,4 +103,34 @@ export function renderAtomFeed(
   });
   const siteUrl = feedUrl("/", origin);
   return `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>${escapeXml(feed.title)}</title><subtitle>${escapeXml(feed.description)}</subtitle><id>${escapeXml(siteUrl)}</id><link href="${escapeXml(siteUrl)}"/><link href="${escapeXml(feedUrl(path, origin))}" rel="self" type="application/atom+xml"/><updated>${(latest ?? new Date(0)).toISOString()}</updated>${feed.author ? `<author><name>${escapeXml(feed.author)}</name></author>` : ""}${entries.join("")}</feed>`;
+}
+
+export function renderJsonFeed(
+  feed: Omit<FeedConfig, "items"> & { items: readonly FeedItem[] },
+  origin: string,
+  path = "/feed.json",
+): string {
+  return JSON.stringify({
+    version: "https://jsonfeed.org/version/1.1",
+    title: feed.title,
+    home_page_url: feedUrl("/", origin),
+    feed_url: feedUrl(path, origin),
+    description: feed.description,
+    ...(feed.language ? { language: feed.language } : {}),
+    ...(feed.author ? { authors: [{ name: feed.author }] } : {}),
+    items: feed.items.map((it) => {
+      const url = feedUrl(it.url, origin);
+      return {
+        id: it.id ?? url,
+        url,
+        title: it.title,
+        date_published: toDate(it.date, "date").toISOString(),
+        ...(it.updated ? { date_modified: toDate(it.updated, "updated").toISOString() } : {}),
+        ...(it.description ? { summary: it.description } : {}),
+        ...(it.content ? { content_html: it.content } : {}),
+        ...(it.author ? { authors: [{ name: it.author }] } : {}),
+        ...(it.categories?.length ? { tags: [...it.categories] } : {}),
+      };
+    }),
+  });
 }

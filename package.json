@@ -35,7 +35,11 @@
     "./env": "./src/env.ts",
     "./server-only": "./src/server-only.ts",
     "./ratelimit": "./src/batteries/ratelimit.ts",
-    "./test": "./src/test-helpers.ts"
+    "./test": "./src/test-helpers.ts",
+    "./content": "./src/content/index.ts",
+    "./content/mdx": "./src/content/mdx.ts",
+    "./content/search": "./src/content/search.ts",
+    "./content/links": "./src/content/links.ts"
   },
   "files": [
     "src",

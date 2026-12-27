@@ -242,7 +242,7 @@ export async function compile(
     fast,
   }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
 ): Promise<Files> {
-  const { root, srcDir, routesDir, site, config, preview, mwMatches, fileRoutes } = await loadSite(directory);
+  const { root, srcDir, routesDir, site, config, preview, mwMatches, fileRoutes } = await loadSite(directory, !!cache);
   scanEndpoints(root, srcDir);
   const toLocalKey = (url: string) =>
     url.startsWith(config.publicAssetPrefix)
@@ -462,8 +462,19 @@ export async function compile(
           ),
         );
       }
-      if (includeFull && !files.has("/llms-full.txt"))
-        files.set("/llms-full.txt", textBlob(generateLlmsFullTxt(llmsPages), "text/plain; charset=utf-8"));
+      if (includeFull && !files.has("/llms-full.txt")) {
+        const fullTxt = generateLlmsFullTxt(llmsPages);
+        const maxFull = llmsCfg?.maxFullBytes ?? 1_048_576;
+        const fullBytes = Buffer.byteLength(fullTxt);
+        if (maxFull > 0 && fullBytes > maxFull) {
+          const mb = (fullBytes / 1_048_576).toFixed(2);
+          console.warn(
+            `[bloodjet] /llms-full.txt is ${mb} MiB (${fullBytes} B > ${maxFull} B). ` +
+              `Set llms: { full: false } or exclude large sections with page.llms: false.`,
+          );
+        }
+        files.set("/llms-full.txt", textBlob(fullTxt, "text/plain; charset=utf-8"));
+      }
     }
   }
   if (site.manifest && !files.has("/manifest.webmanifest"))
@@ -524,17 +535,44 @@ export async function compile(
         "/robots.txt",
         textBlob(generateRobotsTxt({ origin, config, robots: site.robots, preview, hasSitemap })),
       );
-    if (site.feeds?.rss || site.feeds?.atom) {
-      const { renderRssFeed, renderAtomFeed } = await import("./feeds");
-      for (const [feed, defPath, mime, renderFeed] of [
-        [site.feeds.rss, "/rss.xml", "application/rss+xml;charset=utf-8", renderRssFeed],
-        [site.feeds.atom, "/atom.xml", "application/atom+xml;charset=utf-8", renderAtomFeed],
+    if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
+      const { renderRssFeed, renderAtomFeed, renderJsonFeed } = await import("./feeds");
+      const asList = <T,>(v?: T | readonly T[]) => (!v ? [] : Array.isArray(v) ? v : [v]);
+      const matchPrefix = (pagePath: string, prefix: string) => {
+        const norm = prefix === "/" ? "/" : prefix.replace(/\/+$/, "");
+        return norm === "/" || pagePath === norm || pagePath.startsWith(norm + "/");
+      };
+      const autoFeedItems = (prefix?: string, category?: string) => {
+        const wantCat = category?.toLowerCase();
+        const out: import("./feeds").FeedItem[] = [];
+        for (const page of site.pages) {
+          if (!page.feed || errorOutputs.has(filename(page.path)) || page.path.includes("[")) continue;
+          if (prefix && !matchPrefix(page.path, prefix)) continue;
+          if (wantCat && !(page.feed.categories ?? []).some((c) => c.toLowerCase() === wantCat)) continue;
+          if (isNoindex(resolvePageMeta(site, page, config), false, false)) continue;
+          out.push({ ...page.feed, url: config.basePath + page.path });
+        }
+        return out.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      };
+      const seenFeedPaths = new Set<string>();
+      for (const [list, defPath, mime, renderFeed] of [
+        [asList(site.feeds.rss), "/rss.xml", "application/rss+xml;charset=utf-8", renderRssFeed],
+        [asList(site.feeds.atom), "/atom.xml", "application/atom+xml;charset=utf-8", renderAtomFeed],
+        [asList(site.feeds.json), "/feed.json", "application/feed+json;charset=utf-8", renderJsonFeed],
       ] as const) {
-        if (!feed) continue;
-        const fp = feed.path ?? defPath;
-        if (files.has(fp)) continue;
-        const items = typeof feed.items === "function" ? await feed.items() : feed.items;
-        files.set(fp, textBlob(renderFeed({ ...feed, items }, origin, config.basePath + fp), mime));
+        for (const feed of list) {
+          const fp = feed.path ?? defPath;
+          if (seenFeedPaths.has(fp)) throw new Error(`Duplicate feed path: "${fp}"`);
+          seenFeedPaths.add(fp);
+          if (files.has(fp)) continue;
+          const items =
+            feed.items === undefined
+              ? autoFeedItems(feed.prefix, feed.category)
+              : typeof feed.items === "function"
+                ? await feed.items()
+                : feed.items;
+          files.set(fp, textBlob(renderFeed({ ...feed, items }, origin, config.basePath + fp), mime));
+        }
       }
     }
   } else if ((preview || site.robots) && !files.has("/robots.txt")) {

@@ -7,6 +7,7 @@ export type LlmsConfig = {
   title?: string;
   description?: string;
   full?: boolean;
+  maxFullBytes?: number;
   sections?: Record<string, string>;
   order?: readonly string[];
   links?: Record<string, readonly LlmsLink[]>;

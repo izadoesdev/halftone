@@ -160,30 +160,37 @@ export function assertValidSite(site: unknown, entry: string, allowOmittedPages 
   }
 }
 
-export async function loadSite(directory: string) {
+export async function loadSite(directory: string, dev = false) {
   enableJsxPrecompile();
   const resolved = resolveSiteEntry(directory);
   enableReactCompat(resolved.root);
-  let rawSite: Site = {};
-  if (resolved.entry) {
-    const raw: unknown = (await import(resolved.entry)).default;
-    assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
-    rawSite = raw;
+  const key = Symbol.for("bloodjet.build");
+  const prev = (globalThis as Record<symbol, unknown>)[key];
+  (globalThis as Record<symbol, unknown>)[key] = { root: resolved.root, dev };
+  try {
+    let rawSite: Site = {};
+    if (resolved.entry) {
+      const raw: unknown = (await import(resolved.entry)).default;
+      assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
+      rawSite = raw;
+    }
+    const runtime = resolveSiteRuntime(rawSite, resolved.root);
+    let fileRoutes: CompiledFileRoutes | undefined;
+    let pages = rawSite.pages ?? [];
+    if (resolved.routesDir) {
+      const { compileFileRoutes } = await import("./routes");
+      fileRoutes = await compileFileRoutes(resolved.root, {
+        trailingSlash: runtime.config.trailingSlash,
+        basePath: runtime.config.basePath,
+      });
+      pages = [...fileRoutes.pages, ...pages];
+    }
+    const site: Site & { pages: Page[] } = { ...rawSite, pages };
+    const routeManifest: RouteManifest | undefined = fileRoutes?.manifest;
+    return { ...resolved, site, ...runtime, fileRoutes, routeManifest };
+  } finally {
+    (globalThis as Record<symbol, unknown>)[key] = prev;
   }
-  const runtime = resolveSiteRuntime(rawSite, resolved.root);
-  let fileRoutes: CompiledFileRoutes | undefined;
-  let pages = rawSite.pages ?? [];
-  if (resolved.routesDir) {
-    const { compileFileRoutes } = await import("./routes");
-    fileRoutes = await compileFileRoutes(resolved.root, {
-      trailingSlash: runtime.config.trailingSlash,
-      basePath: runtime.config.basePath,
-    });
-    pages = [...fileRoutes.pages, ...pages];
-  }
-  const site: Site & { pages: Page[] } = { ...rawSite, pages };
-  const routeManifest: RouteManifest | undefined = fileRoutes?.manifest;
-  return { ...resolved, site, ...runtime, fileRoutes, routeManifest };
 }
 
 export function filename(path: string) {
@@ -306,8 +313,13 @@ export const manifestHref = (site: Site, config: ResolvedConfig) =>
 export function siteFeedAlternates(site: Site, config: ResolvedConfig): Record<string, string> | undefined {
   if (!site.feeds) return undefined;
   const out: Record<string, string> = {};
-  if (site.feeds.rss) out["application/rss+xml"] = config.basePath + (site.feeds.rss.path ?? "/rss.xml");
-  if (site.feeds.atom) out["application/atom+xml"] = config.basePath + (site.feeds.atom.path ?? "/atom.xml");
+  const first = <T,>(v?: T | readonly T[]) => (Array.isArray(v) ? v[0] : v);
+  const rss = first(site.feeds.rss),
+    atom = first(site.feeds.atom),
+    json = first(site.feeds.json);
+  if (rss) out["application/rss+xml"] = config.basePath + (rss.path ?? "/rss.xml");
+  if (atom) out["application/atom+xml"] = config.basePath + (atom.path ?? "/atom.xml");
+  if (json) out["application/feed+json"] = config.basePath + (json.path ?? "/feed.json");
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -1084,7 +1096,13 @@ export async function document(
           el.removeAttribute("data-widths");
           el.removeAttribute("data-avif");
           const key = hash(`${src}:${width}:${extra}:${picture}`);
-          const optimized = build && (await build.optimize(src, width, extra, picture));
+          let optimized;
+          try {
+            optimized = build && (await build.optimize(src, width, extra, picture));
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            throw new Error(`Page ${page.path}: failed to load local asset "${src}" (${msg})`);
+          }
           if (optimized && build?.next) refs.set(key, optimized);
           const asset = optimized?.asset ?? manifest.assets[key];
           if (!asset) throw new Error("Include local images and downloads in the static page body");
