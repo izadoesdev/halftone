@@ -9,7 +9,11 @@ const nativeDir = resolve(import.meta.dir, "../native");
 const staticPkgDir = resolve(nativeDir, "static");
 
 /** Pinned Blood compiler version required for --engine blood. */
-export const bloodVersion = (await Bun.file(nativeDir + "/blood.version").text()).trim();
+export const bloodVersion = (
+  await Bun.file(nativeDir + "/blood.version")
+    .text()
+    .catch(() => "0.0.25")
+).trim();
 
 const supportedTarget =
   (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||

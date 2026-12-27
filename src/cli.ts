@@ -4,7 +4,6 @@ import { rename, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { version } from "../package.json";
 import { assetPrefix, devScript, manifestPath } from "./build";
-import { startBlood } from "./blood";
 import { asset, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { init } from "./init";
@@ -363,6 +362,7 @@ if (import.meta.main) {
     console.error(`Unknown engine: ${engine} (expected "bun" or "blood")`);
     process.exitCode = 1;
   } else if (command === "start" && engine === "blood") {
+    const { startBlood } = await import("./blood");
     const server = await startBlood(root, port, Bun.env.WORKERS);
     const suffix = server.workers > 1 ? `  ${server.workers} processes` : "";
     console.log(`Halftone start (blood)  ${server.url}${suffix}`);
