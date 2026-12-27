@@ -949,3 +949,139 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
   }
   expect(log).toHaveBeenCalled();
 });
+
+test("rendering guards: class props, Defer inside island, request abort & stream cancel, swap null-safety, loading redirect/markdown, and double-hydrate", async () => {
+  // 1. encodeProps rejects arbitrary class instances (kills props-proto-check)
+  class CustomBox {
+    x = 1;
+  }
+  expect(() => encodeProps({ box: new CustomBox() }, "box.tsx")).toThrow("JSON data");
+
+  // 2. $defer swap script is null-safe when target template/div is absent (kills render-swap-null-guard)
+  const { swap } = await import("../src/render");
+  const swapCode = swap.replace(/^<script>|<\/script>$/g, "");
+  const fakeDoc = { querySelector: () => null, currentScript: null };
+  const runSwap = new Function("document", "window", `${swapCode}; $defer(999);`);
+  expect(() => runSwap(fakeDoc, {})).not.toThrow();
+
+  // 3. Defer inside an island throws (kills idx-defer-inside-island)
+  await write(
+    "bad-island.tsx",
+    `import { Defer, island } from "bloodjet";
+    export default island(import.meta, () => <Defer>{async () => "x"}</Defer>);`,
+  );
+  await write(
+    "site.tsx",
+    `import Bad from "./bad-island"; export default { pages: [{ path: "/", meta: { title: "H" }, body: <Bad /> }] };`,
+  );
+  await expect(publish(root)).rejects.toThrow("Use Defer inside a page and outside islands");
+
+  // 4. Request abort, stream cancel, loading open-redirect block, loading Markdown await, and $mount double-hydrate guard
+  const signals: AbortSignal[] = [];
+  Reflect.set(globalThis, root + ":sig", signals);
+  try {
+    await write(
+      "btn.tsx",
+      `import { island } from "bloodjet";
+      export default island(import.meta, ({ n }: { n: number }) => <button>{n}</button>);`,
+    );
+    await write(
+      "site.tsx",
+      `import { Defer, redirect, type Site } from "bloodjet";
+      import Btn from "./btn";
+      const sigs = globalThis[import.meta.dir + ":sig"] as AbortSignal[];
+      export default {
+        pages: [
+          { path: "/", meta: { title: "H" }, body: <main><Btn n={0} /></main>, render: () => <main><Btn n={1} /></main> },
+          {
+            path: "/abort/",
+            meta: { title: "Abort" },
+            body: null,
+            render: () => (
+              <main>
+                <Defer fallback="wait">
+                  {(signal) => {
+                    sigs.push(signal);
+                    return new Promise<string>((resolve) => {
+                      signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+                      setTimeout(() => resolve("done"), 5000);
+                    });
+                  }}
+                </Defer>
+              </main>
+            ),
+          },
+          {
+            path: "/load-redir/",
+            meta: { title: "LR" },
+            loading: <p>LOADING_SHELL</p>,
+            body: null,
+            async render(req) {
+              await Bun.sleep(5);
+              const q = new URL(req.url).searchParams.get("to");
+              if (q === "js") return redirect("javascript:alert(1)");
+              if (q === "proto") return redirect("//evil.test/x");
+              if (q === "priv") return { meta: { robots: { index: false } }, body: <main><h1>SECRET</h1></main> };
+              return <main><h1>LOADED_CONTENT</h1></main>;
+            },
+          },
+        ],
+      } satisfies Site;`,
+    );
+    const { createTestApp } = await import("../src/test-helpers");
+    using app = await createTestApp(root);
+
+    // 4a. Aborting req.signal forwards to Defer AbortSignal (kills render-defer-abort-link)
+    const ac = new AbortController();
+    const res1 = await app.get("/abort/", { signal: ac.signal });
+    const r1 = res1.body!.getReader();
+    await r1.read();
+    expect(signals[0]?.aborted).toBe(false);
+    ac.abort();
+    await Bun.sleep(5);
+    expect(signals[0]?.aborted).toBe(true);
+    await r1.cancel().catch(() => {});
+
+    // 4b. Cancelling response stream invokes parts.cancel() -> aborts Defer AbortSignal (kills delivery-stream-cancel)
+    const res2 = await app.get("/abort/");
+    const r2 = res2.body!.getReader();
+    await r2.read();
+    expect(signals[1]?.aborted).toBe(false);
+    await r2.cancel();
+    await Bun.sleep(5);
+    expect(signals[1]?.aborted).toBe(true);
+
+    const acMd = new AbortController();
+    const mdP = app.get("/abort/", { signal: acMd.signal, headers: { Accept: "text/markdown" } });
+    await Bun.sleep(10);
+    expect(signals[2]?.aborted).toBe(false);
+    acMd.abort();
+    await mdP;
+    expect(signals[2]?.aborted).toBe(true);
+
+    // 4c. page.loading rejects javascript: and //evil.test redirects (kills live-loading-open-redir)
+    for (const q of ["js", "proto"]) {
+      const html = await (await app.get(`/load-redir/?to=${q}`)).text();
+      expect(html).not.toContain("location.replace");
+      expect(html).not.toContain('http-equiv="refresh"');
+    }
+
+    // 4d. page.loading on Markdown requests awaits full content instead of streaming loading shell (kills live-loading-md-stream)
+    const mdNeg = await (await app.get("/load-redir/", { headers: { Accept: "text/markdown" } })).text();
+    expect(mdNeg).toContain("# LOADED_CONTENT");
+    expect(mdNeg).not.toContain("LOADING_SHELL");
+    const mdExp = await (await app.get("/load-redir.md")).text();
+    expect(mdExp).toContain("# LOADED_CONTENT");
+    expect(mdExp).not.toContain("LOADING_SHELL");
+    expect((await app.get("/load-redir.md?to=priv")).status).toBe(404);
+
+    // 4e. Built live island bootstrap includes WeakSet $h double-hydration guard (kills build-island-double-hydrate)
+    const homeHtml = await (await app.get("/")).text();
+    const jsPath = homeHtml.match(/src="(\/_bloodjet\/[^"]+\.js)"/)![1];
+    const bundleCode = await (await app.get(jsPath)).text();
+    expect(bundleCode).toContain("new WeakSet");
+    expect(bundleCode).toMatch(/\.has\([^)]+\)\)return;/);
+  } finally {
+    Reflect.deleteProperty(globalThis, root + ":sig");
+  }
+});

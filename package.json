@@ -34,7 +34,8 @@
     "./mcp": "./src/mcp.ts",
     "./env": "./src/env.ts",
     "./server-only": "./src/server-only.ts",
-    "./ratelimit": "./src/batteries/ratelimit.ts"
+    "./ratelimit": "./src/batteries/ratelimit.ts",
+    "./test": "./src/test-helpers.ts"
   },
   "files": [
     "src",

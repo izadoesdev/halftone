@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { asset, fileHeaders, httpCache } from "./delivery";
+import { asset, fileHeaders, httpCache, uncached } from "./delivery";
 import { errorPage } from "./error-page";
 import { redactError } from "./internal";
 import type { Middleware } from "./index";
@@ -16,6 +16,8 @@ import {
   outputToPath,
   resolveSiteRuntime,
   STATUS_PAGES,
+  manifestPath,
+  type Files,
   type SiteRuntime,
   type StatusResponder,
 } from "./render";
@@ -260,12 +262,23 @@ export async function loadStartConfig(root: string): Promise<SiteRuntime & { has
   }
 }
 
-export async function start(root: string, port: number, reusePort = false) {
+export const createFetch = (root: string, files?: Files) =>
+  init(root, 0, false, true, files) as Promise<(req: Request) => Promise<Response>>;
+export const start = (root: string, port: number, reusePort = false) =>
+  init(root, port, reusePort, false) as Promise<Bun.Server<undefined>>;
+async function init(root: string, port: number, reusePort: boolean, inMem: boolean, files?: Files) {
   const { config, rules, hasSiteEntry, preview, origin, detector, middleware, mwMatches } = await loadStartConfig(root);
   const dir = resolve(root, config.distDir);
-  if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
-
-  const useNativeRoutes = !rules.hasAny && !config.basePath && config.trailingSlash;
+  const blob = (p: string) => (files ? files.get(p) : Bun.file(dir + p));
+  const has = async (b?: Blob) => (b ? (files ? true : await (b as Bun.BunFile).exists()) : false);
+  if (!(await has(blob("/index.html")))) throw new Error("Build the site first");
+  const guard = createStaticGuard(
+    config,
+    middleware ? await loadStatusResponder(blob, !!files) : () => undefined,
+    middleware,
+    mwMatches,
+  );
+  const useNativeRoutes = !inMem && !rules.hasAny && !config.basePath && config.trailingSlash;
   type RouteFn = (req: Bun.BunRequest, s?: Bun.Server<unknown>) => Response | Promise<Response>;
   const routes: Record<string, Record<string, RouteFn>> = {};
   const allowedMethods: Record<string, string> = {};
@@ -283,7 +296,7 @@ export async function start(root: string, port: number, reusePort = false) {
     if (useNativeRoutes) routes[path] = { GET: withHostCheck(GET) };
     else fixedMap.set(path, { methods: { GET } });
   };
-  const allRoutes = hasSiteEntry ? await serverRoutes(root) : [];
+  const allRoutes = hasSiteEntry ? await serverRoutes(root, files, false) : [];
   const hasCatchAll = allRoutes.some((r) => r.path.includes("*"));
   const dynamic: Route[] = [];
 
@@ -303,8 +316,9 @@ export async function start(root: string, port: number, reusePort = false) {
           if (checked instanceof Response) return checked;
           if (checked !== req) setPeer(checked, req);
           if (!path.includes(":") || !checked.url.includes("%")) return handle(checked, req.params);
-          const found = match([route], new URL(checked.url).pathname);
-          return found ? handle(checked, found.params) : fallback(checked);
+          const pathname = new URL(checked.url).pathname;
+          const found = match([route], pathname);
+          return found ? handle(checked, found.params) : guard.run(pathname, checked, () => fallback(checked));
         };
       if (path !== "/" && path.endsWith("/")) {
         const checkedRedirect = withHostCheck(redirect);
@@ -317,7 +331,9 @@ export async function start(root: string, port: number, reusePort = false) {
               }),
               POST: checkedRedirect,
             }
-          : { GET: checkedRedirect, POST: checkedRedirect };
+          : methods.POST
+            ? { GET: checkedRedirect, POST: checkedRedirect }
+            : { GET: checkedRedirect };
       }
     } else {
       const wrapped: Record<string, (req: Request) => Response | Promise<Response>> = {};
@@ -326,11 +342,12 @@ export async function start(root: string, port: number, reusePort = false) {
     }
   }
 
-  const cache = httpCache(root);
+  const cache = files ? uncached : httpCache(root);
   const allDisk = new Set<string>();
   const pending: { name: string; path: string; page: boolean }[] = [];
-  for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
+  for (const name of files ? [...files.keys()].map((k) => k.slice(1)) : new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const key = "/" + name;
+    if (key === manifestPath) continue;
     allDisk.add(key);
     if (errorOutputs.has(key)) continue;
     const page = name === "index.html" || name.endsWith("/index.html");
@@ -338,19 +355,13 @@ export async function start(root: string, port: number, reusePort = false) {
     if (useNativeRoutes ? routes[path] : fixedMap.has(path)) continue;
     pending.push({ name, path, page });
   }
-  const guard = createStaticGuard(
-    config,
-    middleware ? await loadStatusResponder((p) => Bun.file(dir + p)) : () => undefined,
-    middleware,
-    mwMatches,
-  );
   const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
   const varyToken = detector ? "Accept, User-Agent" : "Accept";
   const negMd = new Map<string, (req: Request) => Response>();
   const mdItems = pending.filter((p) => p.name.endsWith(".md"));
   if (mdItems.length) {
     await mapPool(mdItems, 32, async ({ name, path }) => {
-      const file = Bun.file(dir + "/" + name);
+      const file = blob("/" + name)!;
       const baseMd = {
         ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
         ...(await mdHeaders(mdPagePath(path, config.trailingSlash), await file.text(), {
@@ -380,7 +391,7 @@ export async function start(root: string, port: number, reusePort = false) {
         ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
         ...(pairedMd && twinPath ? { Vary: varyToken, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) } : {}),
       };
-      const htmlH = await asset(cache, Bun.file(dir + "/" + name), hdrs, 200);
+      const htmlH = await asset(cache, blob("/" + name)!, hdrs, 200);
       setGet(
         path,
         guard.wrap(path, pairedMd ? (req) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH),
@@ -391,13 +402,13 @@ export async function start(root: string, port: number, reusePort = false) {
     },
   );
 
-  const page404 = Bun.file(dir + "/404.html"),
-    page500 = Bun.file(dir + "/500.html");
-  const fallback = (await page404.exists())
-    ? await asset(cache, page404, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404)
+  const page404 = blob("/404.html");
+  const fallback = (await has(page404))
+    ? await asset(cache, page404!, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404)
     : () => missing.clone();
-  const serverError = (await page500.exists())
-    ? new Response(await page500.arrayBuffer(), {
+  const page500 = blob("/500.html");
+  const serverError = (await has(page500))
+    ? new Response(await page500!.arrayBuffer(), {
         status: 500,
         headers: fileHeaders("/500.html", config.localAssetPrefix, "no-store"),
       })
@@ -447,11 +458,24 @@ export async function start(root: string, port: number, reusePort = false) {
           redirectTo(config.basePath + slashTarget + effectiveUrl.search),
         ),
       );
-    return finish(
-      reads ? await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq)) : methodError.clone(),
-    );
+
+    if (!reads) {
+      const alt = slashRedirectPath(effectivePath, config, (t) => fixedMap.has(t));
+      const tf = alt ? fixedMap.get(alt) : undefined;
+      return finish(tf ? methodNotAllowed(tf.methods, tf.allow) : methodError.clone());
+    }
+    return finish(await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq)));
   }
 
+  if (inMem)
+    return async (req: Request) => {
+      try {
+        return await dispatchUnified(req);
+      } catch (e) {
+        console.error(e);
+        return serverError.clone();
+      }
+    };
   return Bun.serve({
     hostname: Bun.env.HOST ?? "127.0.0.1",
     port,

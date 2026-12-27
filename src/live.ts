@@ -698,7 +698,7 @@ async function endpoints(root: string, srcDir: string) {
 }
 
 /** Everything that runs per request, most specific first. */
-export async function serverRoutes(root: string, files?: Files) {
+export async function serverRoutes(root: string, files?: Files, dev = !!files) {
   const { root: projectRoot, srcDir, site, config, middleware, mwMatches } = await loadSite(root);
   const distDir = resolve(projectRoot, config.distDir);
   const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
@@ -719,7 +719,7 @@ export async function serverRoutes(root: string, files?: Files) {
     for (const page of site.pages) {
       const hasPersonal = !!manifest.routes[filename(page.path)]?.personal;
       if ((page.render || hasPersonal) && !errorPages.has(page.path)) {
-        const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, !!files, config);
+        const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, dev, config);
         routes.push(pr);
         if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[...")) {
           const alias: Route = { path: toMarkdownPath(page.path), methods: { GET: pr.methods.GET } };

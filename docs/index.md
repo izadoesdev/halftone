@@ -10,6 +10,7 @@ Bloodjet is a fast Bun web framework that renders static HTML at build time, dyn
 - `bloodjet/build` — `cacheJSON`, `compile`
 - `bloodjet/server` — `revalidate`
 - `bloodjet/prefetch` — `onIntent`
+- `bloodjet/test` — `createTestApp`, `renderIsland`, `TestClient`
 
 ## New Project Setup
 
@@ -98,3 +99,4 @@ export default {
 - [SEO, Sitemaps, Markdown Twins & MCP](./seo-and-agents.md)
 - [Sign-In & Authentication](./sign-in.md)
 - [CLI & Dev MCP](./cli-and-dev.md)
+- [Testing](./testing.md)
