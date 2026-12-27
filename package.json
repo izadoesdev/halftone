@@ -18,7 +18,7 @@
     "./prefetch": "./src/prefetch.ts",
     "./server": "./src/live.ts"
   },
-  "files": ["src", "tsconfig.json"],
+  "files": ["src", "native", "tsconfig.json"],
   "bin": {
     "halftone": "./src/cli.ts"
   },

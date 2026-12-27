@@ -4,6 +4,7 @@ import { rename, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { version } from "../package.json";
 import { assetPrefix, devScript, manifestPath } from "./build";
+import { startBlood } from "./blood";
 import { asset, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { init } from "./init";
@@ -318,8 +319,24 @@ export async function start(root: string, port: number, reusePort = false) {
   });
 }
 
+function parseArgs(argv: string[]) {
+  let engine = Bun.env.HALFTONE_ENGINE ?? "bun";
+  const positional: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--engine") {
+      engine = argv[++i] ?? "";
+    } else if (arg.startsWith("--engine=")) {
+      engine = arg.slice("--engine=".length);
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { command: positional[0], directory: positional[1] ?? ".", engine };
+}
+
 if (import.meta.main) {
-  const [, , command, directory = "."] = Bun.argv;
+  const { command, directory, engine } = parseArgs(Bun.argv.slice(2));
   const root = resolve(directory);
   const port = Number(Bun.env.PORT ?? 4381);
   if (command === "--version" || command === "-v") console.log(version);
@@ -332,7 +349,9 @@ if (import.meta.main) {
     !(await Bun.file(process.cwd() + "/tsconfig.json").exists())
   ) {
     // Bun reads tsconfig.json from the initial working directory, so re-launch with --cwd.
-    const child = Bun.spawn([process.execPath, "--cwd", root, ...process.execArgv, import.meta.path, command, root], {
+    const args = [process.execPath, "--cwd", root, ...process.execArgv, import.meta.path, command, root];
+    if (engine !== "bun") args.push("--engine", engine);
+    const child = Bun.spawn(args, {
       stdio: ["inherit", "inherit", "inherit"],
     });
     const forward = (signal: NodeJS.Signals) => child.kill(signal);
@@ -340,7 +359,17 @@ if (import.meta.main) {
     process.on("SIGINT", forward);
     process.exitCode = await child.exited;
   } else if (command === "build") await publish(root);
-  else if (command === "start" && !worker && Bun.env.WORKERS) await runWorkers(Bun.env.WORKERS, port);
+  else if (command === "start" && engine !== "bun" && engine !== "blood") {
+    console.error(`Unknown engine: ${engine} (expected "bun" or "blood")`);
+    process.exitCode = 1;
+  } else if (command === "start" && engine === "blood") {
+    const server = await startBlood(root, port, Bun.env.WORKERS);
+    const suffix = server.workers > 1 ? `  ${server.workers} processes` : "";
+    console.log(`Halftone start (blood)  ${server.url}${suffix}`);
+    const shutdown = () => void server.stop().then(() => process.exit());
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
+  } else if (command === "start" && !worker && Bun.env.WORKERS) await runWorkers(Bun.env.WORKERS, port);
   else if (command === "dev" || command === "start") {
     const server = command === "dev" ? dev(root, port) : await start(root, port, worker);
     if (worker) process.send!({ ready: true });
@@ -350,7 +379,7 @@ if (import.meta.main) {
   } else {
     const help = `Halftone ${version}
 
-Usage: halftone <command> [site-directory]
+Usage: halftone <command> [site-directory] [--engine bun|blood]
 
   init    Create a starter site in an empty directory
   dev     Rebuild when site inputs change
@@ -358,7 +387,8 @@ Usage: halftone <command> [site-directory]
   start   Serve the built site
 
 The site directory defaults to the current directory. Set PORT to override 4381.
-On Linux, set WORKERS to a number or "max" to start one server process per CPU.`;
+On Linux, set WORKERS to a number or "max" to start one server process per CPU.
+Pass --engine blood on static sites to serve dist/ with the optional native Blood listener.`;
     if (!command || command === "--help" || command === "-h") console.log(help);
     else {
       console.error(`Unknown command: ${command}\n\n${help}`);

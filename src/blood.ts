@@ -1,0 +1,272 @@
+import { chmod, copyFile, mkdir, rename, rm } from "node:fs/promises";
+import { resolve } from "node:path";
+import { crc32 } from "node:zlib";
+import { assetPrefix, manifestPath } from "./build";
+import { hash } from "./cache";
+import { asset, httpCache, prepare } from "./delivery";
+
+const nativeDir = resolve(import.meta.dir, "../native");
+const staticPkgDir = resolve(nativeDir, "static");
+
+/** Pinned Blood compiler version required for --engine blood. */
+export const bloodVersion = (await Bun.file(nativeDir + "/blood.version").text()).trim();
+
+const supportedTarget =
+  (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||
+  (process.platform === "darwin" && process.arch === "arm64");
+
+function fileHeaders(key: string, revalidate = "no-cache") {
+  return {
+    "Content-Type": Bun.file(key).type,
+    "Cache-Control": key.startsWith(assetPrefix) ? "public,max-age=31536000,immutable" : revalidate,
+    "X-Content-Type-Options": "nosniff",
+  };
+}
+
+const endpointFile =
+  /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]))\.ts$/;
+
+/** Ensure the site is static-only, repair any missing/corrupt HTTP cache sidecars, and write the Blood index. */
+export async function prepareBloodIndex(root: string) {
+  const dir = root + "/dist";
+  if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
+  const manifest = Bun.file(dir + manifestPath);
+  const hasLivePages = (await manifest.exists()) && manifest.size > 0;
+  let hasEndpoints = false;
+  for (const name of new Bun.Glob("api/**/*.ts").scanSync({ cwd: root })) {
+    if (endpointFile.test(name)) {
+      hasEndpoints = true;
+      break;
+    }
+  }
+  if (hasLivePages || hasEndpoints) {
+    throw new Error(
+      "--engine blood serves static sites only. Use the default Bun engine for live pages and API endpoints.",
+    );
+  }
+
+  const distFiles = new Map<string, Blob>();
+  for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
+    if (name === "500.html") continue;
+    distFiles.set("/" + name, Bun.file(dir + "/" + name));
+  }
+  // Verify and repair any missing or damaged .br/.gz sidecars before Blood loads them.
+  await prepare(root, distFiles);
+
+  const cache = httpCache(root);
+  const rows = [];
+  for (const [key, blob] of distFiles) {
+    const name = key.slice(1);
+    const sourceFile = dir + "/" + name;
+    const raw = await blob.bytes();
+    const digest = hash(raw);
+    const missing = name === "404.html";
+    const path = missing ? "" : key.replace(/\/index\.html$/, "/");
+    const serve = await asset(
+      cache,
+      blob,
+      fileHeaders(key, missing ? "no-store" : "no-cache"),
+      missing ? 404 : 200,
+    );
+    const variants = [];
+    for (const encoding of ["identity", "br", "gzip"]) {
+      const res = serve(new Request("http://localhost/", { headers: { "Accept-Encoding": encoding } }));
+      if ((res.headers.get("content-encoding") ?? "identity") !== encoding) continue;
+      const tag = res.headers.get("etag")!;
+      const source =
+        encoding === "identity"
+          ? sourceFile
+          : `${root}/.halftone-cache/http/${digest}-${tag.slice(1, -1)}.${encoding === "br" ? "br" : "gz"}`;
+      const bytes = encoding === "identity" ? raw : await Bun.file(source).bytes();
+      let headers = "";
+      let validators = "";
+      for (const [headerName, value] of res.headers) {
+        if (headerName === "content-length") continue;
+        headers += `${headerName}: ${value}\r\n`;
+        if (headerName !== "content-encoding" && headerName !== "content-type" && headerName !== "accept-ranges") {
+          validators += `${headerName}: ${value}\r\n`;
+        }
+      }
+      variants.push({ encoding, source, crc: crc32(bytes), tag, headers, validators });
+    }
+    const mtime = "lastModified" in blob ? Number(blob.lastModified) : NaN;
+    const modified = mtime <= Date.now() ? new Date(Math.floor(mtime / 1000) * 1000).toUTCString() : "";
+    rows.push({ path, modified, variants });
+  }
+
+  const bloodDir = root + "/.halftone-cache/blood";
+  await mkdir(bloodDir, { recursive: true });
+  const indexPath = bloodDir + "/index.json";
+  const temp = indexPath + "." + Bun.randomUUIDv7();
+  await Bun.write(temp, JSON.stringify(rows));
+  await rename(temp, indexPath);
+  return indexPath;
+}
+
+function findCompiler(root: string) {
+  const candidates = [
+    Bun.env.HALFTONE_BLOOD,
+    root + "/.halftone-cache/blood/toolchain/blood",
+    Bun.which("blood", { PATH: Bun.env.PATH ?? "" }) ?? undefined,
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const check = Bun.spawnSync([candidate, "--version"], { stdout: "pipe", stderr: "pipe" });
+      if (check.exitCode === 0 && check.stdout.toString().includes(`blood ${bloodVersion} `)) {
+        return candidate;
+      }
+    } catch {}
+  }
+}
+
+async function sourceKey() {
+  const [pkg, lock, src] = await Promise.all([
+    Bun.file(staticPkgDir + "/package.blood").text(),
+    Bun.file(staticPkgDir + "/package.lock").text(),
+    Bun.file(staticPkgDir + "/src/main.blood").text(),
+  ]);
+  return hash(`${bloodVersion}:${process.platform}:${process.arch}:${pkg}:${lock}:${src}`);
+}
+
+/** Locate a prebuilt Blood static binary, or compile and cache it with pinned Blood 0.0.25. */
+export async function resolveBloodBinary(root: string) {
+  const override = Bun.env.HALFTONE_BLOOD_BIN;
+  if (override) {
+    if (!(await Bun.file(override).exists())) {
+      throw new Error(`HALFTONE_BLOOD_BIN does not exist: ${override}`);
+    }
+    return override;
+  }
+
+  if (!supportedTarget) {
+    throw new Error(
+      `--engine blood has no pinned Blood ${bloodVersion} target for ${process.platform}/${process.arch}. Omit --engine blood to use the default Bun engine.`,
+    );
+  }
+
+  const bloodDir = root + "/.halftone-cache/blood";
+  const cached = `${bloodDir}/halftone-static-${await sourceKey()}`;
+  if (await Bun.file(cached).exists()) return cached;
+
+  const compiler = findCompiler(root);
+  if (!compiler) {
+    throw new Error(
+      `--engine blood needs a prebuilt binary (HALFTONE_BLOOD_BIN) or Blood ${bloodVersion}. Run ${nativeDir}/setup.sh to install pinned Blood ${bloodVersion}, or omit --engine blood to use the default Bun engine.`,
+    );
+  }
+
+  await mkdir(bloodDir, { recursive: true });
+  const buildDir = `${bloodDir}/build-${Bun.randomUUIDv7()}`;
+  try {
+    await mkdir(buildDir + "/src", { recursive: true });
+    await Promise.all([
+      copyFile(staticPkgDir + "/package.blood", buildDir + "/package.blood"),
+      copyFile(staticPkgDir + "/package.lock", buildDir + "/package.lock"),
+      copyFile(staticPkgDir + "/src/main.blood", buildDir + "/src/main.blood"),
+    ]);
+    const out = buildDir + "/halftone-static";
+    const built = Bun.spawnSync([compiler, "build", "--release", "--opt", "3", "-o", out], {
+      cwd: buildDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (built.exitCode !== 0) {
+      throw new Error(`Blood build failed:\n${built.stderr.toString() || built.stdout.toString()}`);
+    }
+    await chmod(out, 0o755);
+    await rename(out, cached);
+    return cached;
+  } finally {
+    await rm(buildDir, { recursive: true, force: true });
+  }
+}
+
+function freePort(hostname: string) {
+  const probe = Bun.serve({ hostname, port: 0, fetch: () => new Response() });
+  const port = probe.port!;
+  void probe.stop(true);
+  return port;
+}
+
+export type BloodServer = {
+  url: URL;
+  workers: number;
+  stop(force?: boolean): Promise<void>;
+  [Symbol.dispose](): void;
+};
+
+/** Serve a static Halftone build with the optional native Blood listener. */
+export async function startBlood(root: string, port: number, workersSetting?: string): Promise<BloodServer> {
+  const host = Bun.env.HOST ?? "127.0.0.1";
+  const indexPath = await prepareBloodIndex(root);
+  const binary = await resolveBloodBinary(root);
+
+  let count = 1;
+  if (workersSetting) {
+    count = workersSetting === "max" ? navigator.hardwareConcurrency : Number(workersSetting);
+    if (!Number.isSafeInteger(count) || count < 1) throw new Error('WORKERS must be a positive number or "max"');
+    if (process.platform !== "linux" && count > 1) {
+      console.warn("WORKERS needs Linux. Starting one process.");
+      count = 1;
+    }
+  }
+
+  const listenPort = port || freePort(host);
+  const reuse = count > 1;
+  const children: Bun.Subprocess<"ignore", "inherit", "pipe">[] = [];
+  const errors: string[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const child = Bun.spawn([binary], {
+      cwd: root,
+      env: {
+        ...process.env,
+        HOST: host,
+        PORT: String(listenPort),
+        HALFTONE_INDEX: indexPath,
+        HALFTONE_REUSEPORT: reuse ? "1" : "0",
+      },
+      stdio: ["ignore", "inherit", "pipe"],
+    });
+    void new Response(child.stderr).text().then((text) => {
+      if (text.trim()) errors.push(text.trim());
+    });
+    children.push(child);
+  }
+
+  const url = new URL(`http://${host}:${listenPort}/`);
+  let ready = false;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (children.some((child) => child.exitCode !== null)) break;
+    try {
+      const res = await fetch(url, { method: "HEAD" });
+      if (res.status < 500) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await Bun.sleep(25);
+  }
+
+  const stop = async (force = false) => {
+    for (const child of children) {
+      if (child.exitCode === null) child.kill(force ? "SIGKILL" : "SIGTERM");
+    }
+    await Promise.all(children.map((child) => child.exited));
+  };
+
+  if (!ready) {
+    await stop(true);
+    throw new Error(`Blood server failed to start${errors.length ? `:\n${errors.join("\n")}` : ""}`);
+  }
+
+  return {
+    url,
+    workers: count,
+    stop,
+    [Symbol.dispose]() {
+      void stop(true);
+    },
+  };
+}
