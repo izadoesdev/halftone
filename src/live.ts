@@ -1,5 +1,14 @@
 import { isValidElement } from "preact";
-import { document, filename, manifestPath, type Files, type Live, type Manifest } from "./build";
+import {
+  document,
+  filename,
+  manifestPath,
+  prepareLive,
+  renderLiveSync,
+  type Files,
+  type Live,
+  type Manifest,
+} from "./build";
 import { asset, privatePage, setHeaders, uncached } from "./delivery";
 import { tellWorkers } from "./workers";
 import { notFound, redirect, type Context, type Page, type Site, type View } from "./index";
@@ -123,6 +132,13 @@ function shared(
   };
 }
 
+function pathnameOf(url: string) {
+  const start = url.indexOf("/", url.indexOf("://") + 3);
+  if (start === -1) return "/";
+  const end = url.indexOf("?", start);
+  return end === -1 ? url.slice(start) : url.slice(start, end);
+}
+
 function pageRoute(
   root: string,
   site: Site,
@@ -132,36 +148,47 @@ function pageRoute(
   dev: boolean,
 ): Route {
   const keys: Live["keys"] = new Map();
+  const ids = new Map<string, number>();
   const dynamic = page.path.includes("[");
+  const prepared = prepareLive(site, page, manifest, dev);
 
-  async function html(view: View, request: Request, stream = false) {
-    const path = dynamic ? new URL(request.url).pathname : page.path;
-    const { html, parts } = await document(root, site, page, manifest, undefined, {
-      view,
-      path,
-      keys,
-      dev,
-      stream,
-    });
-    return { html: html!, parts };
+  function html(view: View, request: Request, stream = false) {
+    const path = dynamic ? pathnameOf(request.url) : page.path;
+    const live: Live = { view, path, keys, ids, dev, stream, prepared };
+    const fast = renderLiveSync(root, site, page, live);
+    if (fast) return fast;
+    return document(root, site, page, manifest, undefined, live).then(({ html, parts }) => ({
+      html: html!,
+      parts,
+    }));
   }
-  async function render(request: Request, value: Context): Promise<Response | View> {
-    const reply = await page.render!(request, value);
+  function normalize(reply: unknown): Response | View {
     if (reply === notFound) return missing();
     if (reply instanceof Response || isView(reply)) return reply;
     return { body: reply as View["body"] };
   }
-  async function fresh(
+  function render(request: Request, value: Context): Response | View | Promise<Response | View> {
+    const reply = page.render!(request, value);
+    if (reply && typeof (reply as PromiseLike<unknown>).then === "function")
+      return (reply as Promise<unknown>).then(normalize);
+    return normalize(reply);
+  }
+  function fresh(
     request: Request,
     current: RequestContext,
     flush: boolean,
     visitor = request,
-  ) {
+  ): Response | Promise<Response> {
     const finish = (response: Response) => (flush ? current.send(response) : response);
-    const reply = await render(request, current.value);
-    if (reply instanceof Response) return finish(reply);
-    const rendered = await html(reply, request, request.method !== "HEAD");
-    return finish(privatePage(visitor, rendered, reply.status, reply.headers));
+    const sendView = (reply: Response | View): Response | Promise<Response> => {
+      if (reply instanceof Response) return finish(reply);
+      const rendered = html(reply, request, request.method !== "HEAD");
+      if ("then" in rendered)
+        return rendered.then((doc) => finish(privatePage(visitor, doc, reply.status, reply.headers)));
+      return finish(privatePage(visitor, rendered, reply.status, reply.headers));
+    };
+    const reply = render(request, current.value);
+    return "then" in reply ? reply.then(sendView) : sendView(reply);
   }
 
   // A shared page never sees the visitor, including when it shows the result of their form.
@@ -175,7 +202,11 @@ function pageRoute(
   });
 
   const GET: Handler = page.revalidate
-    ? shared(page.revalidate, (request, params) => render(request, anonymous(params)), html)
+    ? shared(
+        page.revalidate,
+        (request, params) => Promise.resolve(render(request, anonymous(params))),
+        (view, request) => Promise.resolve(html(view, request)),
+      )
     : (request, params = {}, passed) => fresh(request, passed ?? context(request, params), !passed);
   const methods: Route["methods"] = { GET };
   const { action } = page;

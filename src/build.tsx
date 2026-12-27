@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { statSync } from "node:fs";
-import type { ComponentChildren } from "preact";
-import { renderToStringAsync } from "preact-render-to-string";
+import type { ComponentChildren, VNode } from "preact";
+import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
@@ -172,7 +172,224 @@ const links = JSON.stringify([
 
 const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d,"D"+i)}</script>`;
 
-export type Live = { view: View; path: string; keys: Map<string, string>; dev: boolean; stream: boolean };
+const entities = /["&<]/;
+function escapeHtml(value: string) {
+  if (!value || !entities.test(value)) return value;
+  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
+}
+
+function renderVNode(vnode: VNode, context?: object): string | Promise<string> {
+  try {
+    return renderToString(vnode, context);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("renderToStringAsync")) {
+      return renderToStringAsync(vnode, context);
+    }
+    throw error;
+  }
+}
+
+function isStaticNode(node: unknown): boolean {
+  if (node == null || typeof node !== "object") return true;
+  if (Array.isArray(node)) return node.every(isStaticNode);
+  const vnode = node as { type?: unknown; props?: { children?: unknown } };
+  if (typeof vnode.type === "function") return false;
+  return isStaticNode(vnode.props?.children);
+}
+
+function pageLayouts(site: Site, page: Page): Layout[] {
+  if (page.layout === false) return [];
+  const extra = page.layout ? (Array.isArray(page.layout) ? page.layout : [page.layout]) : [];
+  return site.layout ? [site.layout, ...extra] : [...extra];
+}
+
+function headTags(site: Site, urls: string[], deferred: boolean, dev: boolean) {
+  const entry = urls.find((url) => url.endsWith(".js"));
+  const tags = urls.map((url) => {
+    if (url.endsWith(".css")) return `<link rel="stylesheet" href="${url}">`;
+    if (url === entry && !deferred) return `<script type="module" src="${url}"></script>`;
+    return `<link rel="modulepreload" href="${url}">`;
+  });
+  if (site.viewTransitions) tags.push(transitions);
+  if (site.prefetch) {
+    const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
+    tags.push(`<script type="speculationrules">{"${kind}":${links}}</script>`);
+  }
+  // Dev compares pages as they arrived, so it runs before anything else.
+  if (dev) tags.unshift(`<script type="module" src="${devScript}"></script>`);
+  return { entry, tags };
+}
+
+export type PreparedLive = {
+  output: string;
+  route: Route;
+  layouts: Layout[];
+  entry: string | undefined;
+  tagsHtml: string;
+  deferredTagsHtml: string;
+  langPrefix: string;
+  siteHeadHtml: string | null;
+  pageHeadHtml: string | null;
+  defaultTitle: string;
+  defaultDescription: string | undefined;
+  defaultCanonical: string;
+  errorPage: boolean;
+  defaultPrefix: string | null;
+  defaultDeferredPrefix: string | null;
+  hasDefer: boolean;
+};
+
+/** Precompute constant HTML shell fragments once per live route instead of per request. */
+export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boolean): PreparedLive {
+  const output = filename(page.path);
+  const route = manifest.routes[output];
+  const layouts = pageLayouts(site, page);
+  const normal = headTags(site, route.urls, false, dev);
+  const deferred = headTags(site, route.urls, true, dev);
+  const tagsHtml = normal.tags.join("");
+  const deferredTagsHtml = deferred.tags.join("");
+  const langPrefix = `<!doctype html><html lang="${escapeHtml(site.lang ?? "en")}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>`;
+  const siteHeadHtml = isStaticNode(site.head)
+    ? site.head == null
+      ? ""
+      : renderToString(<>{site.head}</>)
+    : null;
+  const pageHeadHtml = isStaticNode(page.head)
+    ? page.head == null
+      ? ""
+      : renderToString(<>{page.head}</>)
+    : null;
+  const errorPage = output === "/404.html" || output === "/500.html";
+  const dynamic = page.path.includes("[");
+  const defaultTitle = escapeHtml(page.title);
+  const defaultDescription = page.description ?? site.description;
+  const defaultCanonical = errorPage
+    ? '<meta name="robots" content="noindex"/>'
+    : !dynamic && site.origin
+      ? `<link rel="canonical" href="${escapeHtml(new URL(page.path, site.origin).href)}"/>`
+      : "";
+  let defaultPrefix: string | null = null;
+  let defaultDeferredPrefix: string | null = null;
+  if (!dynamic && siteHeadHtml !== null && pageHeadHtml !== null) {
+    const base =
+      langPrefix +
+      `<title>${defaultTitle}</title>` +
+      (defaultDescription ? `<meta name="description" content="${escapeHtml(defaultDescription)}"/>` : "") +
+      defaultCanonical +
+      siteHeadHtml +
+      pageHeadHtml;
+    if (!base.includes("./")) {
+      defaultPrefix = base + tagsHtml + "</head><body>";
+      defaultDeferredPrefix = base + deferredTagsHtml + "</head><body>";
+    }
+  }
+  return {
+    output,
+    route,
+    layouts,
+    entry: normal.entry,
+    tagsHtml,
+    deferredTagsHtml,
+    langPrefix,
+    siteHeadHtml,
+    pageHeadHtml,
+    defaultTitle,
+    defaultDescription,
+    defaultCanonical,
+    errorPage,
+    defaultPrefix,
+    defaultDeferredPrefix,
+    hasDefer: false,
+  };
+}
+
+export type Live = {
+  view: View;
+  path: string;
+  keys: Map<string, string>;
+  ids?: Map<string, number>;
+  dev: boolean;
+  stream: boolean;
+  prepared?: PreparedLive;
+};
+
+/** Synchronous fast path for live pages with no Suspense, Defer jobs, or ./ asset rewrites. */
+export function renderLiveSync(root: string, site: Site, page: Page, live: Live): { html: string } | null {
+  const prep = live.prepared;
+  if (!prep || prep.hasDefer) return null;
+  const view = live.view;
+  if (view.head !== undefined || prep.siteHeadHtml === null || prep.pageHeadHtml === null) return null;
+  const ids = (live.ids ??= new Map());
+  const counts = new Map<number, number>();
+  const register = (path: string, mode: Mode): [number, string] => {
+    const source = mode + ":" + path;
+    let id = ids.get(source);
+    if (id === undefined) {
+      const key =
+        live.keys.get(source) ??
+        hash(mode + ":" + (path.startsWith(root + "/") ? path.slice(root.length) : path));
+      live.keys.set(source, key);
+      id = prep.route.clients.indexOf(key);
+      if (id === -1) throw new Error("Include all interactive components in the static page body");
+      ids.set(source, id);
+    }
+    const index = counts.get(id) ?? 0;
+    counts.set(id, index + 1);
+    return [id, `I${id}-${index}`];
+  };
+  let deferred = false;
+  const noopDefer = Object.assign(
+    () => {
+      deferred = true;
+      prep.hasDefer = true;
+      return 0;
+    },
+    { streams: live.stream },
+  );
+  const path = live.path;
+  let content = view.body;
+  for (let i = prep.layouts.length - 1; i >= 0; i--) {
+    const Wrap = prep.layouts[i];
+    content = <Wrap path={path}>{content}</Wrap>;
+  }
+  let bodyHtml: string;
+  try {
+    bodyHtml = renderToString(
+      <Islands.Provider value={register}>
+        <Deferred.Provider value={noopDefer}>{content}</Deferred.Provider>
+      </Islands.Provider>,
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("renderToStringAsync")) return null;
+    throw error;
+  }
+  if (deferred || bodyHtml.includes("./")) return null;
+  if (
+    view.title === undefined &&
+    view.description === undefined &&
+    prep.defaultPrefix !== null
+  ) {
+    return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
+  }
+  const titleHtml = view.title === undefined ? prep.defaultTitle : escapeHtml(String(view.title));
+  const description = view.description ?? prep.defaultDescription;
+  const canonicalHtml = prep.errorPage
+    ? '<meta name="robots" content="noindex"/>'
+    : prep.defaultCanonical && path === page.path
+      ? prep.defaultCanonical
+      : site.origin
+        ? `<link rel="canonical" href="${escapeHtml(new URL(path, site.origin).href)}"/>`
+        : "";
+  const head =
+    prep.langPrefix +
+    `<title>${titleHtml}</title>` +
+    (description ? `<meta name="description" content="${escapeHtml(description)}"/>` : "") +
+    canonicalHtml +
+    prep.siteHeadHtml +
+    prep.pageHeadHtml;
+  if (head.includes("./")) return null;
+  return { html: head + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>" };
+}
 
 export async function document(
   root: string,
@@ -189,8 +406,9 @@ export async function document(
   },
   live?: Live,
 ) {
-  const output = filename(page.path);
-  const route: Route = build ? { urls: [], clients: [] } : manifest.routes[output];
+  const prep = live?.prepared;
+  const output = prep ? prep.output : filename(page.path);
+  const route: Route = build ? { urls: [], clients: [] } : (prep?.route ?? manifest.routes[output]);
   const clients: Client[] = [];
   function registerId(path: string, mode: Mode) {
     const source = mode + ":" + path;
@@ -221,8 +439,8 @@ export async function document(
     return Object.assign(
       (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object) => {
         const id = jobs.length;
-        const part = async (body: ComponentChildren) =>
-          renderToStringAsync(
+        const part = (body: ComponentChildren) =>
+          renderVNode(
             <Islands.Provider value={streams ? registerScope("D" + id) : register}>
               <Deferred.Provider value={deferTo(id)}>
                 <IdScope prefix={"D" + id}>{body}</IdScope>
@@ -246,50 +464,87 @@ export async function document(
 
   const view: View = live ? live.view : page;
   const path = live?.path ?? page.path;
-  const layouts: Layout[] =
-    page.layout === false
-      ? []
-      : [
-          ...(site.layout ? [site.layout] : []),
-          ...(page.layout ? (Array.isArray(page.layout) ? page.layout : [page.layout]) : []),
-        ];
+  const layouts = prep ? prep.layouts : pageLayouts(site, page);
   let content = view.body;
   for (let i = layouts.length - 1; i >= 0; i--) {
     const Wrap = layouts[i];
     content = <Wrap path={path}>{content}</Wrap>;
   }
-  const description = view.description ?? page.description ?? site.description;
-  const errorPage = output === "/404.html" || output === "/500.html";
-  let html = await renderToStringAsync(
-    <html lang={site.lang ?? "en"}>
-      <head>
-        <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>{view.title ?? page.title}</title>
-        {description && <meta name="description" content={description} />}
-        {errorPage ? (
-          <meta name="robots" content="noindex" />
-        ) : (
-          site.origin && <link rel="canonical" href={new URL(path, site.origin).href} />
-        )}
-        {site.head}
-        {view.head ?? page.head}
-      </head>
-      <body>
-        <Islands.Provider value={register}>
-          <Deferred.Provider value={deferTo(-1)}>{content}</Deferred.Provider>
-        </Islands.Provider>
-      </body>
-    </html>,
+  let bodyHtml = await renderVNode(
+    <Islands.Provider value={register}>
+      <Deferred.Provider value={deferTo(-1)}>{content}</Deferred.Provider>
+    </Islands.Provider>,
   );
-  if (!streams) {
+  if (!streams && jobs.length) {
     // Finished parts can add more of their own.
     for (const [id, job] of jobs.entries()) {
       const part = await job.html;
       const [open, close] = ['<div data-defer="' + id + '" style="display:contents">', "</div>"];
-      html = html.replace(open + close, () => '<div style="display:contents">' + part + close);
+      bodyHtml = bodyHtml.replace(open + close, () => '<div style="display:contents">' + part + close);
     }
   }
+
+  const deferred = streams && jobs.length > 0;
+  // Live fast path: precomputed static shell with no local ./ references to rewrite.
+  if (
+    prep &&
+    !bodyHtml.includes("./") &&
+    view.title === undefined &&
+    view.description === undefined &&
+    view.head === undefined &&
+    prep.defaultPrefix !== null
+  ) {
+    if (!deferred) return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
+    const start = prep.entry ? `<script type="module" async src="${prep.entry}"></script>` : "";
+    return {
+      html: prep.defaultDeferredPrefix! + bodyHtml + start + swap,
+      parts: parts("</body></html>"),
+    };
+  }
+
+  const description = view.description ?? (prep ? prep.defaultDescription : (page.description ?? site.description));
+  const errorPage = prep ? prep.errorPage : output === "/404.html" || output === "/500.html";
+  const siteHeadHtml =
+    prep?.siteHeadHtml !== undefined && prep.siteHeadHtml !== null
+      ? prep.siteHeadHtml
+      : site.head == null
+        ? ""
+        : await renderVNode(<>{site.head}</>);
+  const pageHeadHtml =
+    view.head === undefined && prep?.pageHeadHtml !== undefined && prep.pageHeadHtml !== null
+      ? prep.pageHeadHtml
+      : (view.head ?? page.head) == null
+        ? ""
+        : await renderVNode(<>{view.head ?? page.head}</>);
+  const canonicalHtml = errorPage
+    ? '<meta name="robots" content="noindex"/>'
+    : prep && prep.defaultCanonical && path === page.path
+      ? prep.defaultCanonical
+      : site.origin
+        ? `<link rel="canonical" href="${escapeHtml(new URL(path, site.origin).href)}"/>`
+        : "";
+  const titleHtml =
+    view.title === undefined && prep ? prep.defaultTitle : escapeHtml(String(view.title ?? page.title));
+  const headBase =
+    (prep
+      ? prep.langPrefix
+      : `<!doctype html><html lang="${escapeHtml(site.lang ?? "en")}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>`) +
+    `<title>${titleHtml}</title>` +
+    (description ? `<meta name="description" content="${escapeHtml(description)}"/>` : "") +
+    canonicalHtml +
+    siteHeadHtml +
+    pageHeadHtml;
+
+  // Live fast path for dynamic routes or custom metadata with no local ./ references.
+  if (prep && !headBase.includes("./") && !bodyHtml.includes("./")) {
+    if (!deferred) return { html: headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>" };
+    const start = prep.entry ? `<script type="module" async src="${prep.entry}"></script>` : "";
+    return {
+      html: headBase + prep.deferredTagsHtml + "</head><body>" + bodyHtml + start + swap,
+      parts: parts("</body></html>"),
+    };
+  }
+
   let urls = route.urls;
   if (build) {
     const built = await build.links(clients, page);
@@ -297,6 +552,7 @@ export async function document(
     route.urls = built.dev ?? urls;
     if (page.render) manifest.routes[output] = route;
   }
+  const html = headBase + "</head><body>" + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
   const signature = build?.next ? hash(html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions])) : "";
   const previous = build?.before?.pages.get(output);
@@ -313,27 +569,12 @@ export async function document(
     return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls };
   }
   const refs = new Map<string, Optimized>();
-  const entry = route.urls.find((url) => url.endsWith(".js"));
-  // Module scripts wait for the whole document. A streamed page starts its script after the first part instead.
-  const deferred = streams && jobs.length > 0;
-  const tags = route.urls.map((url) => {
-    if (url.endsWith(".css")) return `<link rel="stylesheet" href="${url}">`;
-    if (url === entry && !deferred) return `<script type="module" src="${url}"></script>`;
-    return `<link rel="modulepreload" href="${url}">`;
-  });
-  if (site.viewTransitions) tags.push(transitions);
-  if (site.prefetch) {
-    const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
-    tags.push(`<script type="speculationrules">{"${kind}":${links}}</script>`);
-  }
-  // Dev compares pages as they arrived, so it runs before anything else.
-  if (live?.dev || build?.next) tags.unshift(`<script type="module" src="${devScript}"></script>`);
-  const finish = (html: string) =>
-    "<!doctype html>" + html.replace("</head>", () => tags.join("") + "</head>");
+  const { entry, tags } = headTags(site, route.urls, deferred, !!(live?.dev || build?.next));
+  const finish = (doc: string) => doc.replace("</head>", () => tags.join("") + "</head>");
   let inlineBytes = 0;
-  async function localize(html: string, tags: string[]) {
-    // Every rewritten reference starts with ./ and most live pages have none.
-    if (live && !html.includes("./")) return html;
+  async function localize(snippet: string, extraTags: string[]) {
+    // Skip HTMLRewriter when there are no local ./ references and no inline scripts to measure.
+    if (!snippet.includes("./") && (!build || !/<script/i.test(snippet))) return snippet;
     const rewriter = new HTMLRewriter().on(
       'img[src^="./"],link[rel="icon"][href^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
       {
@@ -378,7 +619,7 @@ export async function document(
               el.replace(preload, { html: true });
               return;
             }
-            if (!tags.includes(preload)) tags.push(preload);
+            if (!extraTags.includes(preload)) extraTags.push(preload);
           }
           if (asset.width && !width) el.setAttribute("width", String(asset.width));
           if (asset.height && !el.hasAttribute("height")) el.setAttribute("height", String(asset.height));
@@ -410,7 +651,7 @@ export async function document(
           if (executable) inlineBytes += Buffer.byteLength(chunk.text);
         },
       });
-    return rewriter.transform(new Response(html)).text();
+    return rewriter.transform(new Response(snippet)).text();
   }
 
   const result = await localize(html, tags);
@@ -427,14 +668,14 @@ export async function document(
     // A nested part can only be placed after the one that contains it.
     const add = (owner: number) =>
       jobs.forEach((job, id) => {
-        if (job.owner === owner) waiting.set(id, job.html.then((html) => [id, html]));
+        if (job.owner === owner) waiting.set(id, job.html.then((partHtml) => [id, partHtml]));
       });
     add(-1);
     while (waiting.size) {
-      const [id, html] = await Promise.race(waiting.values());
+      const [id, partHtml] = await Promise.race(waiting.values());
       waiting.delete(id);
       const preloads: string[] = [];
-      const part = await localize(html, preloads);
+      const part = await localize(partHtml, preloads);
       yield `${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
       add(id);
     }

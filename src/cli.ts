@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { watch, type FSWatcher } from "node:fs";
+import { rename, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { version } from "../package.json";
 import { assetPrefix, devScript, manifestPath } from "./build";
@@ -24,23 +25,29 @@ export async function publish(root: string) {
   const dist = root + "/dist";
   const temp = root + "/.halftone-" + Bun.randomUUIDv7();
   const replace = await Bun.file(dist + manifestPath).exists();
-  if (!replace && (await Bun.$`test -e ${dist}`.nothrow()).exitCode === 0) {
+  if (
+    !replace &&
+    (await stat(dist).then(
+      () => true,
+      () => false,
+    ))
+  ) {
     throw new Error("Refusing to overwrite a non-Halftone dist directory");
   }
   const files = await build(root);
   try {
     await Promise.all([...files].map(([name, data]) => Bun.write(temp + name, data)));
     if (!files.has(manifestPath)) await Bun.write(temp + manifestPath, "");
-    if (replace) await Bun.$`mv ${dist} ${temp + "-previous"}`;
+    if (replace) await rename(dist, temp + "-previous");
     try {
-      await Bun.$`mv ${temp} ${dist}`;
+      await rename(temp, dist);
     } catch (error) {
-      if (replace) await Bun.$`mv ${temp + "-previous"} ${dist}`;
+      if (replace) await rename(temp + "-previous", dist);
       throw error;
     }
-    if (replace) await Bun.$`rm -rf ${temp + "-previous"}`;
+    if (replace) await rm(temp + "-previous", { recursive: true, force: true });
   } finally {
-    await Bun.$`rm -rf ${temp}`;
+    await rm(temp, { recursive: true, force: true });
   }
   const pages = [...files.keys()].filter((path) => path.endsWith(".html")).length;
   console.log(

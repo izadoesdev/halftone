@@ -44,7 +44,8 @@ export async function prepare(root: string, files: Map<string, Blob>) {
     }
   }
   // Finish outstanding cache writes before a failed build can be retried.
-  const jobs = await Promise.allSettled(Array.from({ length: 4 }, worker));
+  const concurrency = Math.max(4, Math.min(navigator.hardwareConcurrency || 4, 8));
+  const jobs = await Promise.allSettled(Array.from({ length: concurrency }, worker));
   for (const job of jobs) if (job.status === "rejected") throw job.reason;
   await cache.prune();
   return sizes;
@@ -103,6 +104,14 @@ async function* stream(html: string, parts: Parts, gzip: boolean) {
   yield Buffer.concat(ready);
 }
 
+const privatePlainHeaders = {
+  "Content-Type": "text/html;charset=utf-8",
+  "Cache-Control": "private, no-store",
+  "X-Content-Type-Options": "nosniff",
+  Vary: "Accept-Encoding",
+};
+const privateGzipHeaders = { ...privatePlainHeaders, "Content-Encoding": "gzip" };
+
 export function privatePage(
   req: Request,
   { html, parts }: { html: string; parts?: Parts },
@@ -119,18 +128,12 @@ export function privatePage(
   if (!format) return unacceptable();
   const gzip = format === "gzip";
   const body = parts ? stream(html, parts, gzip) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
-  const response = new Response(body as BodyInit, {
-    status,
-    headers: {
-      "Content-Type": "text/html;charset=utf-8",
-      "Cache-Control": "private, no-store",
-      "X-Content-Type-Options": "nosniff",
-      Vary: "Accept-Encoding",
-      ...(gzip && { "Content-Encoding": "gzip" }),
-      // Proxies such as nginx collect the whole response unless told otherwise.
-      ...(parts && { "X-Accel-Buffering": "no" }),
-    },
-  });
+  const headers = parts
+    ? { ...(gzip ? privateGzipHeaders : privatePlainHeaders), "X-Accel-Buffering": "no" }
+    : gzip
+      ? privateGzipHeaders
+      : privatePlainHeaders;
+  const response = new Response(body as BodyInit, { status, headers });
   if (extra) setHeaders(response.headers, extra);
   return response;
 }

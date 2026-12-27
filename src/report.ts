@@ -13,22 +13,27 @@ export async function reportBuild(
   const external = new Set<string>();
 
   const origin = new URL(site.origin ?? "https://local.invalid").origin;
+  const htmlTexts = new Map<string, string>();
   for (const [file, js] of pages) {
     const path = file.replace(/index\.html$|\.html$/, "");
     const html = files.get(file)!;
+    const text = await html.text();
+    htmlTexts.set(file, text);
     const initial = new Set([file]);
-    await new HTMLRewriter()
-      .on('script[src],link[rel~="stylesheet"],link[rel="modulepreload"],link[rel="preload"][as="script"]', {
-        element(el) {
-          const src = el.getAttribute("src") ?? el.getAttribute("href");
-          const url = src && URL.parse(src, origin + path);
-          if (!url || !/^https?:$/.test(url.protocol)) return;
-          if (url.origin === origin) initial.add(url.pathname);
-          else if (el.tagName === "script") external.add(url.origin + url.pathname);
-        },
-      })
-      .transform(new Response(html))
-      .arrayBuffer();
+    if (text.includes("<script") || text.includes("<link")) {
+      await new HTMLRewriter()
+        .on('script[src],link[rel~="stylesheet"],link[rel="modulepreload"],link[rel="preload"][as="script"]', {
+          element(el) {
+            const src = el.getAttribute("src") ?? el.getAttribute("href");
+            const url = src && URL.parse(src, origin + path);
+            if (!url || !/^https?:$/.test(url.protocol)) return;
+            if (url.origin === origin) initial.add(url.pathname);
+            else if (el.tagName === "script") external.add(url.origin + url.pathname);
+          },
+        })
+        .transform(new Response(text))
+        .arrayBuffer();
+    }
     let transfer = 0;
     for (const url of initial) transfer += sizes.get(url) ?? 0;
     if (publicPaths)
@@ -49,7 +54,8 @@ export async function reportBuild(
       bytes += file.size;
     }
     if (!/\.(?:html|css|m?js)$/.test(name)) continue;
-    for (const [path] of (await file.text()).matchAll(/\/(?:[\w-]+\/)*[\w.-]+\.\w+/g))
+    const text = htmlTexts.get(name) ?? (await file.text());
+    for (const [path] of text.matchAll(/\/(?:[\w-]+\/)*[\w.-]+\.\w+/g))
       publicPaths.delete(path);
   }
   if (images) console.log("  Image files across all widths and formats", images, bytes, "B");
