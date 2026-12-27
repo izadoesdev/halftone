@@ -510,7 +510,42 @@ test("sites with markdown: false never load src/markdown.ts or src/llms.ts durin
 test("htmlToMarkdown preserves image inside link without double-escaping and never hangs on malformed slash attributes", () => {
   const md = htmlToMarkdown('<main><a href="/product/x"><img src="https://x.test/a.png" alt="Tee" />Tee [XL]</a></main>');
   expect(md).toBe("[![Tee](https://x.test/a.png)Tee \\[XL\\]](/product/x)\n");
+});
 
-  // Malformed `<div /a>` previously hung parseHtml forever (100% CPU DoS)
-  expect(htmlToMarkdown("<main><div /a><p>Safe</p></div></main>")).toContain("Safe");
+test("htmlToMarkdown handles malformed tags like <div /a>, stray slashes, prototype attrs, and adversarial scaling in linear time", () => {
+  const tricky = [
+    "<div /a>hello</div>",
+    "<div /a/b/c=1>text</div>",
+    "<div ///>x</div>",
+    "<div /",
+    "<div =foo>bar</div>",
+    "<div ===>",
+    "<div constructor='x' toString='y' __proto__='z'>safe</div>",
+    "<a href='https://acme.example'>" + "![" + "](a".repeat(2000) + "</a>",
+    "<YouTubeGrid href='https://example.com/'/>after",
+    "<!-- unclosed comment",
+    "<script>unclosed script",
+    "<><<>></><<div / / />>ok",
+  ];
+  for (const input of tricky) {
+    const out = htmlToMarkdown(input);
+    expect(typeof out).toBe("string");
+  }
+  expect(htmlToMarkdown("<div /a>hello</div>")).toContain("hello");
+  expect(htmlToMarkdown("<div constructor='x' toString='y'>safe</div>")).toContain("safe");
+
+  // Linear-time scaling check on adversarial repeated raw tags, stray slashes, and nested ARIA tables
+  const measureMs = (html: string) => {
+    const t0 = performance.now();
+    htmlToMarkdown(html);
+    return performance.now() - t0;
+  };
+  const smallScripts = "<script>var x=1;</script>".repeat(500);
+  const largeScripts = "<script>var x=1;</script>".repeat(5000);
+  const tSmall = Math.max(0.5, measureMs(smallScripts));
+  const tLarge = measureMs(largeScripts);
+  expect(tLarge).toBeLessThan(Math.max(250, tSmall * 40));
+
+  const deepAria = '<div role="table"><div role="row"><div role="cell">x</div>'.repeat(200) + "</div>".repeat(600);
+  expect(measureMs(deepAria)).toBeLessThan(200);
 });
