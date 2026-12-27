@@ -34,6 +34,8 @@ function suggestCommand(input: string): string | undefined {
 function parseArgs(argv: string[]) {
   let engine = Bun.env.BLOODJET_ENGINE ?? "bun";
   let fast = false;
+  let json = false;
+  let agents = false;
   let help = false;
   let showVersion = false;
   let unknownFlag: string | undefined;
@@ -45,11 +47,13 @@ function parseArgs(argv: string[]) {
     else if (arg === "--engine") engine = argv[++i] ?? "";
     else if (arg.startsWith("--engine=")) engine = arg.slice("--engine=".length);
     else if (arg === "--fast") fast = true;
+    else if (arg === "--json") json = true;
+    else if (arg === "--agents") agents = true;
     else if (arg.startsWith("-")) {
       unknownFlag ??= arg;
     } else positional.push(arg);
   }
-  return { command: positional[0], directory: positional[1] ?? ".", engine, fast, help, showVersion, unknownFlag };
+  return { command: positional[0], directory: positional[1] ?? ".", engine, fast, json, agents, help, showVersion, unknownFlag };
 }
 
 const HELP = `Bloodjet ${version}
@@ -94,21 +98,32 @@ if (import.meta.main) {
     }
     process.exit(process.exitCode ?? 0);
   }
-  const { command, directory, engine, fast, help, showVersion, unknownFlag } = parseArgs(rawArgv);
+  const { command, directory, engine, fast, json, agents, help, showVersion, unknownFlag } = parseArgs(rawArgv);
   const root = resolve(directory);
   const port = Number(Bun.env.PORT ?? 4381);
   const isWorker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;
 
+  const failCli = (error: unknown, fix: string, code = 1) => {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (json) console.log(JSON.stringify({ ok: false, error: msg, where: root, fix }));
+    else console.error(`bloodjet ${command ?? ""}: ${msg}\n  Where: ${root}\n  Fix: ${fix}`);
+    process.exitCode = code;
+  };
   if (unknownFlag) {
-    console.error(`Unknown option: ${unknownFlag}\nRun "bloodjet --help" for usage.`);
-    process.exitCode = 1;
+    failCli(`Unknown option: ${unknownFlag}`, 'Run "bloodjet --help" to see supported flags.', 1);
   } else if (showVersion && !command) {
-    console.log(version);
+    if (json) console.log(JSON.stringify({ ok: true, name: "bloodjet", version }));
+    else console.log(version);
   } else if (help || !command) {
-    console.log(HELP);
+    if (json) console.log(JSON.stringify({ ok: true, version, commands: COMMANDS }));
+    else console.log(HELP);
   } else if (command === "init") {
-    const { init } = await import("./init");
-    await init(directory);
+    try {
+      const { init } = await import("./init");
+      await init(directory, { agentsOnly: agents, json });
+    } catch (err) {
+      failCli(err, 'Pass an empty directory, or run "bloodjet init --agents" to add AGENTS.md safely.', 1);
+    }
   } else if (
     !isWorker &&
     (command === "build" || command === "dev" || (command === "start" && engine !== "blood")) &&
@@ -128,6 +143,7 @@ if (import.meta.main) {
       "--engine",
       engine,
       ...(fast ? ["--fast"] : []),
+      ...(json ? ["--json"] : []),
     ];
     const child = Bun.spawn(args, {
       stdio: ["inherit", "inherit", "inherit"],
@@ -137,8 +153,12 @@ if (import.meta.main) {
     process.on("SIGINT", forward);
     process.exitCode = await child.exited;
   } else if (command === "build") {
-    const { publish } = await import("./serve");
-    await publish(root, { fast });
+    try {
+      const { publish } = await import("./serve");
+      await publish(root, { fast, json });
+    } catch (err) {
+      failCli(err, "Check site.tsx for syntax, route, or asset errors, then re-run bloodjet build.", 1);
+    }
   } else if (command === "start" && engine !== "bun" && engine !== "blood") {
     console.error(`Unknown engine: ${engine} (expected "bun" or "blood")`);
     process.exitCode = 1;
@@ -165,8 +185,7 @@ if (import.meta.main) {
     if (command === "start") process.once("SIGTERM", () => server.stop().then(() => process.exit()));
   } else {
     const hint = suggestCommand(command);
-    const suggestion = hint ? ` Did you mean "${hint}"?` : "";
-    console.error(`Unknown command: ${command}.${suggestion}\nRun "bloodjet --help" for usage.`);
-    process.exitCode = 1;
+    const fix = hint ? `Did you mean "${hint}"? Run "bloodjet --help" for usage.` : 'Run "bloodjet --help" for available commands.';
+    failCli(`Unknown command: ${command}`, fix, 1);
   }
 }

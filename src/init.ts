@@ -1,5 +1,6 @@
 import { basename, resolve } from "node:path";
 import { mkdir, readdir } from "node:fs/promises";
+import { version } from "../package.json";
 import { resolveInstallSpec } from "./source";
 
 function packageName(directory: string) {
@@ -192,15 +193,62 @@ export default {
 } satisfies Site;
 `;
 
-/** Scaffold a new Bloodjet site in an empty or new directory. */
-export async function init(directory: string) {
+
+const agentsMd = `# Bloodjet Project Instructions (bloodjet v${version})
+
+Read the installed framework docs before guessing APIs: \`node_modules/bloodjet/docs/index.md\` (also \`routing-and-forms.md\`, \`seo-and-agents.md\`, \`cli-and-dev.md\`).
+
+## Commands
+
+- \`bun run dev\` — live-reload dev server at \`http://127.0.0.1:4381\` (dev MCP at \`POST /_bloodjet/mcp\`, protocol \`2026-07-28\`)
+- \`bun run build\` — build \`dist/\` (HTML, Markdown twins, \`llms.txt\`, sitemaps, precompressed assets); pass \`--json\` for machine output
+- \`bun run check\` — typecheck (\`bun check\`)
+- \`bunx bloodjet check --json\` — audit built \`dist/\` for SEO, links, anchors, canonicals, JSON-LD, social images, and hreflang
+
+## Conventions & Gotchas
+
+- Entry file: \`site.tsx\` (or \`src/site.tsx\`), default-exporting \`{ pages, ... } satisfies Site\`.
+- Metadata: use ONE \`meta: Metadata\` object on \`Site\`, \`Layout\` (via \`withMeta(Layout, meta)\`), \`Page\`, and \`View\`. Do NOT use top-level \`title\` or \`description\` on \`Page\`/\`Site\`.
+- Routes: lowercase letters, digits, hyphens (\`/about/\`); dynamic segments \`[id]\`, \`[...slug]\`, \`[[...slug]]\` require \`render\`.
+- Control flow: return \`redirect("/...")\`, \`notFound\`, \`unauthorized\`, or \`forbidden\` as values — never throw them.
+- Forms: add \`action(request, ctx)\` on a live page; \`<form method="post">\` works without JS. Return validation errors to re-render with \`ctx.result\`, or return \`redirect(...)\` / \`undefined\`.
+- Islands: put interactive components in their own file and export \`island(import.meta, Component)\`. Props must be plain JSON. On live pages, include any island in the static \`body\` fallback too.
+- Structured data: import typed helpers (\`article\`, \`product\`, \`organization\`, \`webSite\`, \`breadcrumbsFromPath\`, etc.) from \`bloodjet/seo\` and pass them to \`meta.jsonLd\`.
+- Auth & privacy: \`Site.middleware\` wraps live pages (\`render\`) and \`api/*.ts\` endpoints (NOT static \`body\`-only pages). Mark auth-protected live routes \`meta: { robots: { index: false } }\` so they stay out of \`sitemap.xml\`.
+- Markdown twins & \`llms.txt\` are enabled by default. Use \`data-ai-ignore\`, \`data-ai-content="..."\`, or \`data-ai-only\` in JSX when needed.
+- Opt-in app MCP: import \`createMcpHandler\`, \`defineTool\`, \`pageResources\` from \`bloodjet/mcp\` in \`api/mcp.ts\`.
+`;
+
+const claudeMd = "@AGENTS.md\n";
+
+async function writeIfMissing(path: string, content: string): Promise<boolean> {
+  if (await Bun.file(path).exists()) return false;
+  await Bun.write(path, content);
+  return true;
+}
+
+/** Scaffold a new Bloodjet site in an empty or new directory, or add AGENTS.md/CLAUDE.md safely with `agentsOnly`. */
+export async function init(directory: string, options?: { agentsOnly?: boolean; json?: boolean }) {
   const root = resolve(directory);
+  if (options?.agentsOnly) {
+    await mkdir(root, { recursive: true });
+    const created: string[] = [];
+    const skipped: string[] = [];
+    for (const [name, content] of [["AGENTS.md", agentsMd], ["CLAUDE.md", claudeMd]] as const) {
+      if (await writeIfMissing(root + "/" + name, content)) created.push(name);
+      else skipped.push(name);
+    }
+    if (options.json) console.log(JSON.stringify({ ok: true, root, created, skipped }));
+    else console.log(`Bloodjet agent files in ${root}: created [${created.join(", ") || "none"}], kept existing [${skipped.join(", ") || "none"}]`);
+    return;
+  }
   const existing = await readdir(root).catch((error: Bun.SystemError) => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
-  if (existing && existing.some((name) => name !== ".git")) {
-    throw new Error(`Refusing to initialize non-empty directory: ${root}`);
+  const allowedExisting = new Set([".git", "AGENTS.md", "CLAUDE.md"]);
+  if (existing && existing.some((name) => !allowedExisting.has(name))) {
+    throw new Error(`Refusing to initialize non-empty directory: ${root}. Pass an empty directory, or use "bloodjet init --agents" to add AGENTS.md safely.`);
   }
   await mkdir(root, { recursive: true });
   const pkg = {
@@ -230,6 +278,16 @@ export async function init(directory: string) {
     Bun.write(root + "/counter.tsx", counter),
     Bun.write(root + "/site.tsx", site),
   ]);
+  const agentCreated: string[] = [];
+  const agentSkipped: string[] = [];
+  for (const [name, content] of [["AGENTS.md", agentsMd], ["CLAUDE.md", claudeMd]] as const) {
+    if (await writeIfMissing(root + "/" + name, content)) agentCreated.push(name);
+    else agentSkipped.push(name);
+  }
+  if (options?.json) {
+    console.log(JSON.stringify({ ok: true, root, version, agentFiles: { created: agentCreated, skipped: agentSkipped } }));
+    return;
+  }
   const quoted = /[^\w./@-]/.test(directory) ? `'${directory.replaceAll("'", "'\\''")}'` : directory;
   const target = directory === "." ? "" : `  cd ${quoted}\n`;
   console.log(`Created Bloodjet site in ${root}\n\n${target}  bun install\n  bun run dev`);

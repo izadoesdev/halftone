@@ -24,19 +24,19 @@ import type { Site } from "./index";
 const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
 const methodError = new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
 
-async function build(root: string, fast = false) {
+async function build(root: string, fast = false, report = true) {
   using graph = new Bun.ModuleGraph();
   const { compile, loadSite } = await graph.import<typeof import("./build")>(
     import.meta.dir + "/build.tsx",
   );
-  const files = await graph.run(compile, root, { report: true, fast });
+  const files = await graph.run(compile, root, { report, fast });
   const { config } = await graph.run(loadSite, root);
   return { files, config };
 }
 
-export async function publish(root: string, options?: { fast?: boolean }) {
+export async function publish(root: string, options?: { fast?: boolean; json?: boolean }) {
   const start = performance.now();
-  const { files, config } = await build(root, options?.fast);
+  const { files, config } = await build(root, options?.fast, !options?.json);
   const dist = resolve(root, config.distDir);
   const temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
   const replace = await Bun.file(dist + manifestPath).exists();
@@ -65,9 +65,13 @@ export async function publish(root: string, options?: { fast?: boolean }) {
     await rm(temp, { recursive: true, force: true });
   }
   const pages = [...files.keys()].filter((path) => path.endsWith(".html")).length;
-  console.log(
-    `Bloodjet built ${pages} pages and ${files.size - pages - Number(files.has(manifestPath))} assets in ${Math.round(performance.now() - start)} ms`,
-  );
+  const assets = files.size - pages - Number(files.has(manifestPath));
+  const durationMs = Math.round(performance.now() - start);
+  if (options?.json) {
+    console.log(JSON.stringify({ ok: true, root, distDir: dist, pages, assets, durationMs }));
+  } else {
+    console.log(`Bloodjet built ${pages} pages and ${assets} assets in ${durationMs} ms`);
+  }
 }
 
 function redirect(req: Request) {
@@ -197,7 +201,23 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   let timer: Timer | undefined;
   let watcher: FSWatcher | undefined;
   let logged: unknown;
-  function log(error: unknown) {
+  let lastBuildError: import("./mcp-dev").DevErrorEntry | null = null;
+  const runtimeErrors: import("./mcp-dev").DevErrorEntry[] = [];
+  const recentRequests: import("./mcp-dev").DevRequestLog[] = [];
+  let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
+  let boundPort = port;
+  function recordError(kind: "build" | "runtime", error: unknown) {
+    const message = describe(error);
+    const m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+    const entry: import("./mcp-dev").DevErrorEntry = {
+      kind, ts: new Date().toISOString(), message,
+      file: m?.[1], line: m ? Number(m[2]) : undefined, column: m?.[3] ? Number(m[3]) : undefined,
+    };
+    if (kind === "build") lastBuildError = entry;
+    else { runtimeErrors.push(entry); if (runtimeErrors.length > 25) runtimeErrors.shift(); }
+  }
+  function log(error: unknown, kind: "build" | "runtime" = "build") {
+    recordError(kind, error);
     if (error !== logged) console.error(error);
     logged = error;
   }
@@ -212,7 +232,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
         recheck = false;
         const next = JSON.stringify(
           await site.check().then(
-            ({ id, pub }) => ({ id, pub }),
+            ({ id, pub }) => { lastBuildError = null; return { id, pub }; },
             (error) => {
               log(error);
               return { error: describe(error) };
@@ -272,7 +292,36 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     },
     // Bun answers some failed bundles itself without calling its error handler.
     fetch: async (req) => {
+      const reqStart = performance.now();
+      const urlPath = new URL(req.url).pathname;
+      if (urlPath === "/_bloodjet/mcp" || urlPath.endsWith("/_bloodjet/mcp")) {
+        const cfg = site.config();
+        if (urlPath === "/_bloodjet/mcp" || (cfg?.basePath && urlPath === cfg.basePath + "/_bloodjet/mcp")) {
+          devMcpPromise ??= import("./mcp-dev").then(({ createDevMcpHandler }) =>
+            createDevMcpHandler({
+              root,
+              port: boundPort,
+              getSnapshot: () => site.load().then((s) => { lastBuildError = null; return s; }, (err) => { recordError("build", err); return null; }),
+              getBuildError: () => lastBuildError,
+              getRuntimeErrors: () => [...runtimeErrors],
+              getRecentRequests: () => [...recentRequests],
+            }),
+          );
+          return (await devMcpPromise)(req);
+        }
+      }
       const response = await respond(req).catch(failed);
+      if (response) {
+        recentRequests.push({
+          ts: new Date().toISOString(),
+          method: req.method,
+          path: urlPath,
+          status: response.status,
+          durationMs: Number((performance.now() - reqStart).toFixed(2)),
+          contentType: response.headers.get("content-type") ?? "",
+        });
+        if (recentRequests.length > 50) recentRequests.shift();
+      }
       // A tab compares this with the current build, in case an edit lands while it is still loading.
       if (response?.headers.get("Content-Type")?.startsWith("text/html")) {
         const headers = new Headers(response.headers);
@@ -286,6 +335,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       return response;
     },
   });
+  boundPort = server.port!;
   const builds = new WeakMap<Request, string>();
   async function respond(req: Request) {
     const url = new URL(req.url);
@@ -451,7 +501,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     );
   }
   function failed(error: unknown) {
-    log(error);
+    log(error, site.build() ? "runtime" : "build");
     const devPath = (site.config()?.basePath ?? "") + devScript;
     // The reload script replaces this page after the next successful build.
     return new Response(

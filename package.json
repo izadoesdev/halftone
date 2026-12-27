@@ -34,7 +34,8 @@
   },
   "files": [
     "src",
-    "native"
+    "native",
+    "docs"
   ],
   "bin": {
     "bloodjet": "./src/cli.ts"
