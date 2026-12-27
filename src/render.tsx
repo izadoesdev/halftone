@@ -6,7 +6,7 @@ import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import type { Media } from "./images";
-import { forbidden, notFound, unauthorized, type Layout, type Middleware, type Page, type Site, type View } from "./index";
+import { forbidden, notFound, unauthorized, type BodyAttrs, type Layout, type Middleware, type Page, type Site, type View } from "./index";
 import { Deferred, IdScope, Islands, type DeferError, type Mode } from "./internal";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
@@ -322,6 +322,19 @@ export type PreparedLive = {
   counts?: Uint32Array;
 };
 
+const BODY_ATTR_NAME = /^[a-zA-Z][a-zA-Z0-9:_-]*$/;
+function bodyOpenTag(site?: BodyAttrs, page?: BodyAttrs, view?: BodyAttrs): string {
+  if (!site && !page && !view) return "<body>";
+  const merged = { ...site, ...page, ...view };
+  let out = "<body";
+  for (const [k, v] of Object.entries(merged)) {
+    if (v === undefined || v === false) continue;
+    if (!BODY_ATTR_NAME.test(k)) throw new Error(`Invalid body attribute name: "${k}"`);
+    out += v === true ? ` ${k}` : ` ${k}="${Bun.escapeHTML(v)}"`;
+  }
+  return out + ">";
+}
+
 /** Precompute constant HTML shell fragments once per live route instead of per request. */
 export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boolean, config?: ResolvedConfig): PreparedLive {
   const cfg = config ?? resolveConfig(site);
@@ -337,14 +350,15 @@ export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boo
   const preview = isPreviewDeployment(site);
   const siteManifestPath = manifestHref(site, cfg);
   const feedAlternates = siteFeedAlternates(site, cfg);
+  const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
   let defaultPrefix: string | null = null;
   let defaultDeferredPrefix: string | null = null;
   if (!page.path.includes("[") && siteHeadHtml !== null && pageHeadHtml !== null) {
     const resolved = resolvePageMeta(site, page, cfg, layouts, undefined, siteManifestPath, feedAlternates);
     const base = renderPageSeo(site, page, page.path, resolved, cfg, errorPage, preview) + siteHeadHtml + pageHeadHtml;
     if (!base.includes("./")) {
-      defaultPrefix = base + tagsHtml + "</head><body>";
-      defaultDeferredPrefix = base + deferredTagsHtml + "</head><body>";
+      defaultPrefix = base + tagsHtml + "</head>" + bodyTag;
+      defaultDeferredPrefix = base + deferredTagsHtml + "</head>" + bodyTag;
     }
   }
   return {
@@ -407,12 +421,13 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     throw error;
   }
   if (bodyHtml.includes("./")) return null;
-  if (view.meta === undefined && prep.defaultPrefix !== null) {
+  if (view.meta === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
     return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
   }
   const resolved = resolvePageMeta(site, page, prep.config, prep.layouts, view.meta, prep.siteManifestPath, prep.feedAlternates);
   const head = renderPageSeo(site, page, path, resolved, prep.config, prep.errorPage, prep.preview) + prep.siteHeadHtml + prep.pageHeadHtml;
-  return head.includes("./") ? null : { html: head + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>" };
+  const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, view.bodyAttrs);
+  return head.includes("./") ? null : { html: head + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
 }
 
 export async function document(
@@ -524,7 +539,7 @@ export async function document(
 
   const deferred = streams && jobs.length > 0;
   // Live fast path: precomputed static shell with no local ./ references to rewrite.
-  if (prep && !bodyHtml.includes("./") && view.meta === undefined && view.head === undefined && prep.defaultPrefix !== null) {
+  if (prep && !bodyHtml.includes("./") && view.meta === undefined && view.head === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
     return deferred
       ? { html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
       : { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
@@ -543,11 +558,12 @@ export async function document(
     siteHeadHtml +
     pageHeadHtml;
 
+  const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, live ? view.bodyAttrs : undefined);
   // Live fast path for dynamic routes or custom metadata with no local ./ references.
   if (prep && !headBase.includes("./") && !bodyHtml.includes("./")) {
     return deferred
-      ? { html: headBase + prep.deferredTagsHtml + "</head><body>" + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
-      : { html: headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>" };
+      ? { html: headBase + prep.deferredTagsHtml + "</head>" + bodyTag + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
+      : { html: headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
   }
 
   let urls = route.urls;
@@ -557,7 +573,7 @@ export async function document(
     route.urls = built.dev ?? urls;
     if (page.render) manifest.routes[output] = route;
   }
-  const html = headBase + "</head><body>" + bodyHtml + "</body></html>";
+  const html = headBase + "</head>" + bodyTag + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
   const signature = build?.next
     ? hash(html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions, config.crossOrigin, config.basePath, config.trailingSlash]))

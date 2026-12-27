@@ -80,7 +80,7 @@ export type WebManifest = {
 export type ThemeColorEntry = string | { color: string; media?: string };
 
 export interface Metadata {
-  title?: TitleConfig; description?: string; lang?: string; canonical?: string | false;
+  title?: TitleConfig; description?: string; lang?: string; dir?: "ltr" | "rtl" | "auto"; canonical?: string | false;
   robots?: string | RobotsDirectives; alternates?: AlternatesMeta; openGraph?: OpenGraphMeta | false;
   twitter?: TwitterMeta | false; icons?: IconsMeta; manifest?: string; viewport?: string | false;
   themeColor?: ThemeColorEntry | readonly ThemeColorEntry[]; verification?: VerificationMeta;
@@ -88,7 +88,7 @@ export interface Metadata {
 }
 
 export interface ResolvedMetadata {
-  title: string; description?: string; lang: string; canonical?: string | false;
+  title: string; description?: string; lang: string; dir?: "ltr" | "rtl" | "auto"; canonical?: string | false;
   robots?: string; googleBot?: string; alternates?: AlternatesMeta;
   openGraph: OpenGraphMeta | false; twitter: TwitterMeta | false | undefined;
   icons?: IconsMeta; manifest?: string; viewport: string | false;
@@ -151,7 +151,7 @@ export function resolveMetadata(opts: {
   feedAlternates?: Record<string, string>;
 }): ResolvedMetadata {
   let tpl: string | undefined, defTitle: string | undefined, expTitle: string | undefined, absTitle: string | undefined;
-  let description: string | undefined, lang = "en", canonical: string | false | undefined;
+  let description: string | undefined, lang = "en", dir: "ltr" | "rtl" | "auto" | undefined, canonical: string | false | undefined;
   let robotsRaw: string | RobotsDirectives | undefined;
   let alternates: AlternatesMeta | undefined = opts.feedAlternates ? { types: { ...opts.feedAlternates } } : undefined;
   let openGraph: OpenGraphMeta | false = {}, twitter: TwitterMeta | false | undefined;
@@ -172,6 +172,7 @@ export function resolveMetadata(opts: {
     }
     if (l.description !== undefined) description = l.description;
     if (l.lang !== undefined) lang = l.lang;
+    if (l.dir !== undefined) dir = l.dir;
     if (l.canonical !== undefined) canonical = l.canonical;
     if (l.robots !== undefined) robotsRaw = l.robots;
     if (l.alternates) alternates = { languages: mergeRec(alternates?.languages, l.alternates.languages), types: mergeRec(alternates?.types, l.alternates.types) };
@@ -200,7 +201,7 @@ export function resolveMetadata(opts: {
   const robots = normRobots(robotsRaw);
   const googleBot = typeof robotsRaw === "object" ? normRobots(robotsRaw.googleBot) : undefined;
 
-  return { title, description, lang, canonical, robots, googleBot, alternates, openGraph, twitter, icons, manifest, viewport, themeColor, verification, jsonLd, breadcrumbs: breadcrumbsOpt };
+  return { title, description, lang, dir, canonical, robots, googleBot, alternates, openGraph, twitter, icons, manifest, viewport, themeColor, verification, jsonLd, breadcrumbs: breadcrumbsOpt };
 }
 
 export function buildCanonicalUrl(pagePath: string, origin: string, config: ResolvedConfig): string {
@@ -218,7 +219,8 @@ export function renderSeoHead(opts: {
   config: ResolvedConfig; errorPage: boolean; preview: boolean; markdownAlternate?: string;
 }): string {
   const { resolved: r, pagePath, origin, config, errorPage, preview, markdownAlternate } = opts;
-  const out = [`<!doctype html><html lang="${esc(r.lang)}"><head><meta charset="utf-8"/>`];
+  const dirAttr = r.dir === "ltr" || r.dir === "rtl" || r.dir === "auto" ? ` dir="${r.dir}"` : "";
+  const out = [`<!doctype html><html lang="${esc(r.lang)}"${dirAttr}><head><meta charset="utf-8"/>`];
   const pushMeta = (attr: "name" | "property", pairs: readonly [string, string | readonly string[] | undefined][]) => {
     for (const [k, vals] of pairs) for (const v of asList(vals)) if (v) out.push(mTag(attr, k, v));
   };

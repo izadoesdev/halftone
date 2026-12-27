@@ -73,6 +73,7 @@ function parseHtml(html: string): ElemNode {
       const as = j;
       while (j < len && !/[\s=/>]/.test(html[j])) j++;
       const an = html.slice(as, j).toLowerCase();
+      if (!an) { j++; continue; }
       while (j < len && /\s/.test(html[j])) j++;
       let av = "";
       if (html[j] === "=") {
@@ -171,7 +172,10 @@ const visibleText = (n: DomNode): string => {
 /** Escape raw HTML tags (`<`, `>`) and backticks in Markdown prose so `<script>` or `Array<T>` render safely. */
 export const escapeMdText = (s: string) => s.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const escInline = (s: string) => escapeMdText(s).replaceAll("`", "\\`");
-const escLinkText = (s: string) => s.replaceAll("\\", "\\\\").replaceAll("[", "\\[").replaceAll("]", "\\]");
+const escLinkText = (s: string) =>
+  s.split(/(!\[(?:\\.|[^\]])*\]\([^)]*\))/g)
+    .map((part, i) => (i % 2 === 1 ? part : part.replaceAll("\\", "\\\\").replaceAll("[", "\\[").replaceAll("]", "\\]")))
+    .join("");
 const ws = (s: string) => s.replace(/\s+/g, " ");
 const isDropped = (e: ElemNode) =>
   "data-ai-ignore" in e.attrs ||

@@ -59,11 +59,14 @@ export type Middleware = (
   next: () => Promise<Response>,
 ) => Response | StatusSymbol | Promise<Response | StatusSymbol>;
 
+export type BodyAttrs = Record<string, string | boolean | undefined>;
+
 /** A live page that also sets its own metadata, status or headers. */
 export interface View {
   body: ComponentChildren;
   meta?: Metadata;
   head?: ComponentChildren;
+  bodyAttrs?: BodyAttrs;
   status?: number;
   headers?: HeadersInit;
 }
@@ -83,6 +86,8 @@ export interface Page {
   /** Loaded after the site stylesheet, only on this route. */
   style?: string;
   head?: ComponentChildren;
+  /** Attributes rendered on `<body>` (merged over `Site.bodyAttrs`). */
+  bodyAttrs?: BodyAttrs;
   /** Nested inside the site layout, or false to omit the site layout. */
   layout?: Layout | readonly Layout[] | false;
   /** Static HTML, also the fallback for a route with live content. */
@@ -125,6 +130,8 @@ export interface Site {
   /** Generated file contents keyed by site-relative import path. */
   assets?: Record<string, string>;
   head?: ComponentChildren;
+  /** Attributes rendered on `<body>` for all pages (overridable per page or view). */
+  bodyAttrs?: BodyAttrs;
   /** Load a page when a visitor is about to open its link. "prerender" also runs its scripts. */
   prefetch?: boolean | "prerender";
   /** Cross-fade between pages in browsers that support it. */

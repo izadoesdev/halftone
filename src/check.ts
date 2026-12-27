@@ -38,10 +38,10 @@ type PageScan = {
   ids: Set<string>; refs: PageRef[]; issues: CheckFinding[];
 };
 
-const pagePathOf = (rel: string) =>
+const pagePathOf = (rel: string, trailingSlash = true) =>
   ERROR_FILES.has(rel) ? "/" + rel.slice(0, -5)
     : rel === "index.html" ? "/"
-      : rel.endsWith("/index.html") ? "/" + rel.slice(0, -10) : "/" + rel;
+      : rel.endsWith("/index.html") ? "/" + rel.slice(0, trailingSlash ? -10 : -11) : "/" + rel;
 
 function parseAttrs(raw: string): Record<string, string> {
   const attrs: Record<string, string> = Object.create(null);
@@ -68,8 +68,8 @@ function resolveRef(baseUrl: string, raw: string): { kind: "external" | "travers
 const parseSrcsetUrls = (s: string) =>
   s.split(",").map((p) => p.trim()).filter((p) => p && !p.startsWith("data:")).map((p) => p.split(/\s+/, 1)[0]).filter(Boolean);
 
-function scanHtml(rel: string, buf: Uint8Array, sourceFile: string, maxHtml: number): PageScan {
-  const page = pagePathOf(rel), isError = ERROR_FILES.has(rel);
+function scanHtml(rel: string, buf: Uint8Array, sourceFile: string, maxHtml: number, trailingSlash = true, isLive = false): PageScan {
+  const page = pagePathOf(rel, trailingSlash), isError = ERROR_FILES.has(rel);
   const text = new TextDecoder().decode(buf);
   const issues: CheckFinding[] = [];
   const err = (kind: string, line: number, detail: string, fix: string) =>
@@ -158,23 +158,24 @@ function scanHtml(rel: string, buf: Uint8Array, sourceFile: string, maxHtml: num
     } else if (/^h[1-6]$/.test(tag)) {
       const lvl = Number(tag[1]);
       if (lvl === 1) h1Count++;
-      if (lastHeading > 0 && lvl > lastHeading + 1)
+      if (!isLive && !noindex && lastHeading > 0 && lvl > lastHeading + 1)
         warn("skipped-heading", line, `Heading jumped <h${lastHeading}> -> <h${lvl}>`, `Use <h${lastHeading + 1}> instead.`);
       lastHeading = lvl;
     }
   }
 
+  const skipSeoContent = isError || isLive || noindex;
   if (!lang) err("missing-lang", langLine, "Missing <html lang>", "Set meta.lang (defaults to 'en').");
   else if (!BCP47_RE.test(lang)) err("invalid-lang", langLine, `Invalid BCP-47 lang "${lang}"`, 'Use a valid BCP-47 tag like "en" or "en-US".');
   if (!hasCharset) err("missing-meta", 1, "Missing <meta charset>", 'Include <meta charset="utf-8"/>.');
   if (!hasViewport) err("missing-meta", 1, 'Missing <meta name="viewport">', "Keep default viewport or set meta.viewport.");
-  if (!title) err("missing-title", titleLine, "Missing or empty <title>", `Set meta.title on ${page} in ${sourceFile}.`);
-  if (!isError && !description) warn("missing-description", descLine, 'Missing <meta name="description">', `Set meta.description on ${page} in ${sourceFile}.`);
-  if (!isError && h1Count === 0) warn("missing-h1", 1, "Page has no <h1> heading", `Add one <h1> summarizing ${page}.`);
-  if (h1Count > 1) warn("multiple-h1", 1, `Page has ${h1Count} <h1> headings`, "Keep one <h1> per page; use <h2>–<h6> for subsections.");
+  if (!title && !isLive) err("missing-title", titleLine, "Missing or empty <title>", `Set meta.title on ${page} in ${sourceFile}.`);
+  if (!skipSeoContent && !description) warn("missing-description", descLine, 'Missing <meta name="description">', `Set meta.description on ${page} in ${sourceFile}.`);
+  if (!skipSeoContent && h1Count === 0) warn("missing-h1", 1, "Page has no <h1> heading", `Add one <h1> summarizing ${page}.`);
+  if (!skipSeoContent && h1Count > 1) warn("multiple-h1", 1, `Page has ${h1Count} <h1> headings`, "Keep one <h1> per page; use <h2>–<h6> for subsections.");
   if (canonicals.length > 1) err("bad-canonical", canonicals[1].line, `Page has ${canonicals.length} canonical tags`, 'Emit one <link rel="canonical"> via meta.canonical.');
 
-  return { rel, page, bytes: buf.byteLength, noindex, title, titleLine, description, descLine, canonicals, hreflangs, socialImages, ids, refs, issues };
+  return { rel, page, bytes: buf.byteLength, noindex: noindex || isLive, title, titleLine, description, descLine, canonicals, hreflangs, socialImages, ids, refs, issues };
 }
 
 async function walkDist(dir: string, relBase: string, files: Map<string, number>, htmls: string[], push: PushFn, maxAsset: number) {
@@ -217,8 +218,12 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   await walkDist(distDir, "", files, htmls, push, options.maxAssetBytes ?? 0);
   htmls.sort();
 
+  const normPath = (p: string) => (p === "/" ? "/" : trailingSlash ? p.replace(/\/?$/, "/") : p.replace(/\/+$/, ""));
+  const livePaths = new Set((site?.pages ?? []).filter((pg) => !!pg.render).map((pg) => normPath(pg.path)));
   const pages = await Promise.all(
-    htmls.map(async (rel) => scanHtml(rel, await Bun.file(join(distDir, rel)).bytes(), sourceFile, options.maxHtmlBytes ?? 0)),
+    htmls.map(async (rel) =>
+      scanHtml(rel, await Bun.file(join(distDir, rel)).bytes(), sourceFile, options.maxHtmlBytes ?? 0, trailingSlash, livePaths.has(pagePathOf(rel, trailingSlash))),
+    ),
   );
   if (!pages.length) push("empty-build", "error", "/", ".", 1, "No HTML pages found", 'Run "bloodjet build" with at least a "/" page.');
 
@@ -232,7 +237,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   const redirectFroms = new Set((site?.redirects ?? []).map((r) => r.from));
 
   const checkDup = (p: PageScan, map: Map<string, string>, val: string | null, kind: string, sev: CheckSeverity, line: number, label: string, field: string) => {
-    if (!val || ERROR_FILES.has(p.rel)) return;
+    if (!val || ERROR_FILES.has(p.rel) || p.noindex) return;
     const prev = map.get(val);
     if (prev) push(kind, sev, p.page, p.rel, line, `Duplicate ${label} "${val.slice(0, 60)}" (also on ${prev})`, `Give ${p.page} a unique ${field} in ${sourceFile}.`);
     else map.set(val, p.page);
@@ -271,7 +276,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         err("path-traversal", r.line, `Unsafe path traversal "${r.raw}"`, `Use a root-relative path inside the site.`);
         continue;
       }
-      const tp = res.path!, targetPage = findPage(tp), exactSize = files.get(tp);
+      const tp = res.path!, targetPage = tp === p.page ? p : findPage(tp), exactSize = files.get(tp);
       const isDirectIdx = tp === "/index.html" || tp.endsWith("/index.html");
       const exists = !!targetPage || (!isDirectIdx && exactSize !== undefined) || files.has(tp.endsWith("/") ? `${tp}index.html` : `${tp}/index.html`) ||
         (r.kind === "link" && (redirectFroms.has(tp) || dynamicRoutes.some((re) => re.test(tp))));

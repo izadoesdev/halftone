@@ -506,3 +506,11 @@ test("sites with markdown: false never load src/markdown.ts or src/llms.ts durin
   expect(await proc.exited).toBe(0);
   expect(JSON.parse(out.trim())).toEqual([]);
 });
+
+test("htmlToMarkdown preserves image inside link without double-escaping and never hangs on malformed slash attributes", () => {
+  const md = htmlToMarkdown('<main><a href="/product/x"><img src="https://x.test/a.png" alt="Tee" />Tee [XL]</a></main>');
+  expect(md).toBe("[![Tee](https://x.test/a.png)Tee \\[XL\\]](/product/x)\n");
+
+  // Malformed `<div /a>` previously hung parseHtml forever (100% CPU DoS)
+  expect(htmlToMarkdown("<main><div /a><p>Safe</p></div></main>")).toContain("Safe");
+});

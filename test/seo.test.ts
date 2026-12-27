@@ -371,3 +371,35 @@ test("static page meta.jsonLd without @id is emitted once (never duplicated into
   expect(parsed["@type"]).toBe("Article");
   expect(parsed["@graph"]).toBeUndefined();
 });
+
+test("meta.dir sets dir on <html> and bodyAttrs sets escaped attributes on <body> across Site, Page, and View", async () => {
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      meta: { lang: "fa", dir: "rtl", title: "RTL" },
+      bodyAttrs: { class: "theme-ink", "data-site": "1" },
+      pages: [
+        { path: "/", bodyAttrs: { "data-page": 'a"b', hidden: false, inert: true }, body: <main><h1>Home</h1></main> },
+        {
+          path: "/live/",
+          body: null,
+          render: () => ({
+            meta: { lang: "en", dir: "ltr", title: "Live" },
+            bodyAttrs: { class: "theme-live" },
+            body: <main><h1>Live</h1></main>,
+          }),
+        },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const home = await Bun.file(root + "/dist/index.html").text();
+  expect(home).toContain('<html lang="fa" dir="rtl">');
+  expect(home).toContain('<body class="theme-ink" data-site="1" data-page="a&quot;b" inert>');
+
+  using server = await start(root, 0);
+  const live = await (await fetch(new URL("/live/", server.url))).text();
+  expect(live).toContain('<html lang="en" dir="ltr">');
+  expect(live).toContain('<body class="theme-live" data-site="1">');
+});

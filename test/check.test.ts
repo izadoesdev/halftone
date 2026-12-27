@@ -180,3 +180,42 @@ test("missing Site.origin turns relative canonical/social URLs into one hint ins
   expect(report.hints?.length).toBe(1);
   expect(report.hints?.[0]).toContain("Site.origin");
 });
+
+test("check skips placeholder content on live/noindex pages, respects trailingSlash: false, and allows same-page #anchor on /404", async () => {
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      trailingSlash: false,
+      meta: { title: "Shop", description: "Default desc" },
+      pages: [
+        { path: "/", meta: { title: "Home", description: "Home desc" }, body: <main><h1>Home</h1><a href="/search">Search</a><a href="/dash">Dash</a></main> },
+        { path: "/search", body: <p>Loading...</p>, render: () => ({ meta: { title: "Search" }, body: <h1>Search</h1> }) },
+        { path: "/dash", meta: { title: "Dash", robots: { index: false } }, body: <main><p>Private</p></main> },
+        { path: "/404", meta: { title: "Not found" }, body: <><a href="#main-content">Skip</a><main id="main-content"><h1>404</h1></main></> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const report = await auditSite(root);
+  expect(report.errors).toBe(0);
+  expect(report.warnings).toBe(0);
+
+  // Broken same-page anchor on /404 is still caught, and trailingSlash: false paths omit trailing slashes
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      trailingSlash: false,
+      pages: [
+        { path: "/", meta: { title: "Home", description: "Home desc" }, body: <main><h1>Home</h1><a href="/about">About</a></main> },
+        { path: "/about", meta: { title: "About" }, body: <main><h1>About</h1></main> },
+        { path: "/404", meta: { title: "404" }, body: <a href="#missing">Skip</a> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const bad = await auditSite(root);
+  expect(bad.issues.some((i) => i.kind === "broken-anchor" && i.page === "/404")).toBe(true);
+  expect(bad.issues.some((i) => i.kind === "missing-description" && i.page === "/about")).toBe(true);
+});
