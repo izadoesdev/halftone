@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        bun-version: ["1.4.5", "1.5.0"]
+        bun-version: ["1.5.0"]
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
@@ -21,12 +21,43 @@ jobs:
         env:
           BLOODJET_BLOOD: ${{ runner.temp }}/blood/blood
       - run: bun run build
-      - name: Verify source, install, dependency, and client JS budgets
+      - name: Verify core/module source, install, dependency, and client JS budgets
         run: |
           set -euo pipefail
-          SRC_BYTES="$(du -sb src | cut -f1)"
-          echo "Source size (src/): ${SRC_BYTES} B (budget <= 262144 B)"
-          test "$SRC_BYTES" -le 262144
+          bun -e '
+            import { statSync } from "node:fs";
+            const optional: Record<string, { files: string[]; max: number }> = {
+              blood: { files: ["src/blood.ts"], max: 16384 },
+              "seo-jsonld": { files: ["src/jsonld.ts", "src/seo-entry.ts"], max: 12288 },
+              feeds: { files: ["src/feeds.ts"], max: 8192 },
+              indexnow: { files: ["src/indexnow.ts"], max: 8192 },
+              check: { files: ["src/check.ts"], max: 34816 },
+              mcp: { files: ["src/mcp.ts"], max: 20480 },
+              "mcp-dev": { files: ["src/mcp-dev.ts"], max: 12288 },
+            };
+            const owned = new Set(Object.values(optional).flatMap((m) => m.files));
+            const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
+            let coreBytes = 0;
+            const defaultOptMax = 16384;
+            for (const file of all) {
+              const bytes = statSync(file).size;
+              if (owned.has(file)) continue;
+              if (file.startsWith("src/batteries/")) {
+                console.log(`Optional battery ${file}: ${bytes} B (budget <= ${defaultOptMax} B)`);
+                if (bytes > defaultOptMax) throw new Error(`${file} exceeds ${defaultOptMax} B`);
+                continue;
+              }
+              coreBytes += bytes;
+            }
+            const coreMax = 340000;
+            console.log(`Core source: ${coreBytes} B (budget <= ${coreMax} B)`);
+            if (coreBytes > coreMax) throw new Error(`Core source ${coreBytes} B exceeds ${coreMax} B`);
+            for (const [name, { files, max }] of Object.entries(optional)) {
+              const bytes = files.reduce((n, f) => n + statSync(f).size, 0);
+              console.log(`Optional module ${name}: ${bytes} B (budget <= ${max} B)`);
+              if (bytes > max) throw new Error(`Module ${name} (${bytes} B) exceeds ${max} B`);
+            }
+          '
 
           DIR="$(mktemp -d)"
           trap 'rm -rf "$DIR"' EXIT

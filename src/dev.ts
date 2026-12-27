@@ -1,5 +1,5 @@
 import { type BigIntStats, readdirSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { assetPrefix, createBuildCache, type Files } from "./build";
 import { match, type Route } from "./live";
 import type { CompiledRules, ResolvedConfig } from "./rules";
@@ -29,13 +29,30 @@ export function inputChanges(root: string, getDistDir?: () => string) {
       if (
         old?.ino === current?.ino &&
         old?.size === current?.size &&
+        old?.nlink === current?.nlink &&
+        old?.mode === current?.mode &&
         old?.mtimeNs === current?.mtimeNs &&
         old?.ctimeNs === current?.ctimeNs
       )
         continue;
+      const isDir = !!current?.isDirectory();
+      if (!input.children && isDir) {
+        // A tracked file was replaced by a directory within the same timestamp tick.
+        const parent = dirname(path);
+        if (parent !== path && inputs.has(parent)) changed.add(parent);
+        changed.add(path);
+        input.children = new Set();
+      } else if (input.children && current && !isDir) {
+        // A tracked directory was replaced by a regular file within the same timestamp tick.
+        const parent = dirname(path);
+        if (parent !== path && inputs.has(parent)) changed.add(parent);
+        input.children.forEach(remove);
+        delete input.children;
+        changed.add(path);
+      }
       if (input.children) {
         const next = new Set<string>();
-        for (const entry of current?.isDirectory() ? readdirSync(path, { withFileTypes: true }) : []) {
+        for (const entry of isDir ? readdirSync(path, { withFileTypes: true }) : []) {
           const name = entry.name;
           if (name === "node_modules" || name === ".git" || name === ".DS_Store") continue;
           const directory = entry.isDirectory();
