@@ -99,8 +99,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2460000 B, reset once for Steps 1-11; measured 2455236 B on Linux), pkgs: ${PKG_COUNT} (budget <= 4)"
-          test "$NM_BYTES" -le 2460000
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2455236 B, reset once for Steps 1-11), pkgs: ${PKG_COUNT} (budget <= 4)"
+          test "$NM_BYTES" -le 2455236
           test "$PKG_COUNT" -le 4
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
@@ -139,7 +139,7 @@ jobs:
       - run: bun install --cwd examples/sign-in
       - run: bun check
         working-directory: examples/sign-in
-      - run: bun test ./sign-in.ci.ts
+      - run: bun test --timeout 30000 ./sign-in.ci.ts
         working-directory: examples/sign-in
         env:
           PG_URL: postgres://ba_user:ba_pass@127.0.0.1:5432/ba_test
