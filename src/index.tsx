@@ -1,13 +1,12 @@
 /** @jsxImportSource preact */
 import {
-  Component,
-  createContext,
   isValidElement,
   type ComponentChildren,
   type ComponentType,
   type JSX,
 } from "preact";
 import { useContext } from "preact/hooks";
+import { Deferred, IdScope, Islands, type Mode } from "./internal";
 import type {
   HeaderRule,
   RedirectRule,
@@ -190,30 +189,6 @@ export function ImagePreload({
 }
 
 type Hydration = "load" | "visible" | "idle";
-export type Mode = Hydration | "enhance";
-
-/** @internal Give a separately rendered subtree its own useId prefix without adding DOM nodes. */
-export class IdScope extends Component<{
-  prefix?: string;
-  mask?: [string, number];
-  children: ComponentChildren;
-}> {
-  __m?: [string, number];
-  render() {
-    this.__m ??= this.props.mask ?? [this.props.prefix!, 0];
-    return this.props.children;
-  }
-}
-
-/** @internal One registry per document, including concurrent server renders. */
-export const Islands = createContext<((path: string, mode: Mode) => [number, [string, number]]) | null>(null);
-
-type Start = {
-  (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object): number;
-  streams: boolean;
-};
-/** @internal Collects slow parts of the document being rendered. */
-export const Deferred = createContext<Start | null>(null);
 
 /**
  * Send the rest of a live page right away and this part when it is ready.

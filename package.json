@@ -12,6 +12,7 @@
   "bugs": "https://github.com/izadoesdev/halftone/issues",
   "keywords": ["bun", "preact", "static-site-generator", "islands", "ssr", "web-framework", "bloodjet"],
   "type": "module",
+  "sideEffects": ["*.css", "./src/refresh.client.ts"],
   "exports": {
     ".": "./src/index.tsx",
     "./build": "./src/build.tsx",

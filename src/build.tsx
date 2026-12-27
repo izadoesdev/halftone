@@ -10,7 +10,8 @@ import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import { compileRules, resolveConfig, type ResolvedConfig } from "./rules";
-import { Deferred, IdScope, Islands, type Layout, type Mode, type Page, type Site, type View } from "./index";
+import { Deferred, IdScope, Islands, type Mode } from "./internal";
+import type { Layout, Page, Site, View } from "./index";
 
 export { cacheJSON } from "./cache";
 export type Files = Map<string, Blob>;
@@ -77,7 +78,7 @@ export type Manifest = { routes: Record<string, Route>; assets: Record<string, M
 function bootstrap(entry: string, clients: Client[], live = false) {
   const modules: Record<string, string> = {};
   const hasLoad = clients.some((c) => c.mode === "load");
-  let imports = hasLoad ? 'import { Component, h, hydrate } from "preact";' : "";
+  let imports = hasLoad ? 'import { Component, hydrate } from "preact";import { jsx } from "preact/jsx-runtime";' : "";
   let js = hasLoad
     ? "class $s extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}"
     : "";
@@ -90,14 +91,14 @@ function bootstrap(entry: string, clients: Client[], live = false) {
       const mount =
         mode === "enhance"
           ? `C${id}(el, ${props})`
-          : `hydrate(h($s, { p: el.dataset.scope, c: h(C${id}, ${props}) }), el)`;
+          : `hydrate(jsx($s, { p: el.dataset.scope, c: jsx(C${id}, ${props}) }), el)`;
       js += `for(const el of ${elements}) ${mount};`;
       continue;
     }
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] = `import {Component, h, hydrate} from "preact"; import C from ${spec};
+    modules[lazy] = `import {Component, hydrate} from "preact";import {jsx} from "preact/jsx-runtime";import C from ${spec};
       class S extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}
-      export default el => hydrate(h(S, {p: el.dataset.scope, c: h(C, ${props})}), el);`;
+      export default el => hydrate(jsx(S, {p: el.dataset.scope, c: jsx(C, ${props})}), el);`;
     js += `{
       const mount = async el => (await import(${JSON.stringify(lazy)})).default(el);
       const all = () => ${elements}.forEach(mount);`;
