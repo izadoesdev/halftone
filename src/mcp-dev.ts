@@ -6,10 +6,25 @@ import { auditSite } from "./check";
 import type { Snapshot } from "./dev";
 import { createMcpHandler, defineTool } from "./mcp";
 
-export interface DevRequestLog { ts: string; method: string; path: string; status: number; durationMs: number; contentType: string; }
-export interface DevErrorEntry { kind: "build" | "runtime"; ts: string; message: string; file?: string; line?: number; column?: number; }
+export interface DevRequestLog {
+  ts: string;
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  contentType: string;
+}
+export interface DevErrorEntry {
+  kind: "build" | "runtime";
+  ts: string;
+  message: string;
+  file?: string;
+  line?: number;
+  column?: number;
+}
 export interface DevMcpState {
-  root: string; port: number;
+  root: string;
+  port: number;
   getSnapshot: () => Promise<Snapshot | null>;
   getBuildError: () => DevErrorEntry | null;
   getRuntimeErrors: () => DevErrorEntry[];
@@ -48,44 +63,68 @@ async function readBundledDocs(topic?: string, query?: string) {
     return { topic: clean, file: `docs/${clean}.md`, content: await file.text() };
   }
   if (query) {
-    const q = query.toLowerCase(), matches: { file: string; snippet: string }[] = [];
+    const q = query.toLowerCase(),
+      matches: { file: string; snippet: string }[] = [];
     for (const name of names) {
-      const text = await Bun.file(join(DOCS_DIR, name)).text(), idx = text.toLowerCase().indexOf(q);
-      if (idx !== -1) matches.push({ file: `docs/${name}`, snippet: text.slice(Math.max(0, idx - 120), Math.min(text.length, idx + 480)) });
+      const text = await Bun.file(join(DOCS_DIR, name)).text(),
+        idx = text.toLowerCase().indexOf(q);
+      if (idx !== -1)
+        matches.push({
+          file: `docs/${name}`,
+          snippet: text.slice(Math.max(0, idx - 120), Math.min(text.length, idx + 480)),
+        });
     }
     return { query, matches, available: names };
   }
-  return { version, available: names.map((n) => n.replace(/\.md$/, "")), index: await Bun.file(join(DOCS_DIR, "index.md")).text() };
+  return {
+    version,
+    available: names.map((n) => n.replace(/\.md$/, "")),
+    index: await Bun.file(join(DOCS_DIR, "index.md")).text(),
+  };
 }
 
 const EMPTY_OBJ = { type: "object" as const, additionalProperties: false };
 
 export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promise<Response> {
   const mcp = createMcpHandler({
-    name: "bloodjet-dev", version, auth: "public",
+    name: "bloodjet-dev",
+    version,
+    auth: "public",
     allowedOrigins: [`http://127.0.0.1:${state.port}`, `http://localhost:${state.port}`, `http://[::1]:${state.port}`],
     tools: [
       defineTool({
-        name: "list_routes", description: "List all static pages, live routes, API endpoints, and redirects/rewrites in the current dev build.",
+        name: "list_routes",
+        description:
+          "List all static pages, live routes, API endpoints, and redirects/rewrites in the current dev build.",
         inputSchema: EMPTY_OBJ,
         async handler() {
           const snap = await state.getSnapshot();
           if (!snap) return { error: "No successful build yet", buildError: state.getBuildError() };
           return {
-            buildId: snap.id, basePath: snap.config.basePath, trailingSlash: snap.config.trailingSlash,
-            staticPages: [...snap.files.keys()].filter((k) => k.endsWith(".html") && !/^\/(?:401|403|404|500)\.html$/.test(k)).map((k) => (k === "/index.html" ? "/" : k.replace(/index\.html$/, ""))).sort(),
-            liveAndApi: snap.routes.filter((r) => !r.path.endsWith(".md")).map((r) => ({ path: r.path, methods: Object.keys(r.methods) })),
-            redirectsCount: snap.rules.redirects.length, rewritesCount: snap.rules.rewrites.length,
+            buildId: snap.id,
+            basePath: snap.config.basePath,
+            trailingSlash: snap.config.trailingSlash,
+            staticPages: [...snap.files.keys()]
+              .filter((k) => k.endsWith(".html") && !/^\/(?:401|403|404|500)\.html$/.test(k))
+              .map((k) => (k === "/index.html" ? "/" : k.replace(/index\.html$/, "")))
+              .sort(),
+            liveAndApi: snap.routes
+              .filter((r) => !r.path.endsWith(".md"))
+              .map((r) => ({ path: r.path, methods: Object.keys(r.methods) })),
+            redirectsCount: snap.rules.redirects.length,
+            rewritesCount: snap.rules.rewrites.length,
           };
         },
       }),
       defineTool({
-        name: "get_errors", description: "Get the current build error and recent runtime errors with source file/line/column positions.",
+        name: "get_errors",
+        description: "Get the current build error and recent runtime errors with source file/line/column positions.",
         inputSchema: EMPTY_OBJ,
         handler: () => ({ buildError: state.getBuildError(), runtimeErrors: state.getRuntimeErrors() }),
       }),
       defineTool({
-        name: "get_page_weights", description: "Get HTML bytes, Markdown twin bytes, and initial local JS/CSS counts for each built page.",
+        name: "get_page_weights",
+        description: "Get HTML bytes, Markdown twin bytes, and initial local JS/CSS counts for each built page.",
         inputSchema: EMPTY_OBJ,
         async handler() {
           const snap = await state.getSnapshot();
@@ -100,32 +139,57 @@ export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promi
               const local = m[1].replace(snap.config.publicAssetPrefix, snap.config.localAssetPrefix);
               if (!local.endsWith("/dev.js")) jsBytes += snap.files.get(local)?.size ?? 0;
             }
-            pages.push({ path: pagePath, htmlBytes: blob.size, markdownBytes: snap.files.get(mdKey)?.size ?? null, initialJsBytes: jsBytes });
+            pages.push({
+              path: pagePath,
+              htmlBytes: blob.size,
+              markdownBytes: snap.files.get(mdKey)?.size ?? null,
+              initialJsBytes: jsBytes,
+            });
           }
           return { pages: pages.sort((a, b) => a.path.localeCompare(b.path)) };
         },
       }),
       defineTool({
-        name: "get_recent_requests", description: "Get recent dev HTTP requests (method, path, status, durationMs, contentType; credentials never logged).",
-        inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 50 } }, additionalProperties: false },
-        handler: ({ limit }: { limit?: number }) => { const all = state.getRecentRequests(); return { requests: limit ? all.slice(-limit) : all }; },
+        name: "get_recent_requests",
+        description:
+          "Get recent dev HTTP requests (method, path, status, durationMs, contentType; credentials never logged).",
+        inputSchema: {
+          type: "object",
+          properties: { limit: { type: "integer", minimum: 1, maximum: 50 } },
+          additionalProperties: false,
+        },
+        handler: ({ limit }: { limit?: number }) => {
+          const all = state.getRecentRequests();
+          return { requests: limit ? all.slice(-limit) : all };
+        },
       }),
       defineTool({
-        name: "lookup_docs", description: "Read or search the installed Bloodjet package's bundled Markdown documentation.",
-        inputSchema: { type: "object", properties: { topic: { type: "string" }, query: { type: "string" } }, additionalProperties: false },
+        name: "lookup_docs",
+        description: "Read or search the installed Bloodjet package's bundled Markdown documentation.",
+        inputSchema: {
+          type: "object",
+          properties: { topic: { type: "string" }, query: { type: "string" } },
+          additionalProperties: false,
+        },
         handler: ({ topic, query }: { topic?: string; query?: string }) => readBundledDocs(topic, query),
       }),
       defineTool({
-        name: "run_seo_check", description: "Run bloodjet check SEO and link audit against the current dev build snapshot.",
+        name: "run_seo_check",
+        description: "Run bloodjet check SEO and link audit against the current dev build snapshot.",
         inputSchema: EMPTY_OBJ,
         async handler() {
           const snap = await state.getSnapshot();
           if (!snap) return { error: "No successful build yet", buildError: state.getBuildError() };
           const tmp = await mkdtemp(join(tmpdir(), "bloodjet-dev-check-"));
           try {
-            await Promise.all([...[...snap.files].map(([n, b]) => Bun.write(tmp + n, b)), Bun.write(tmp + snap.config.basePath + "/_bloodjet/dev.js", "")]);
+            await Promise.all([
+              ...[...snap.files].map(([n, b]) => Bun.write(tmp + n, b)),
+              Bun.write(tmp + snap.config.basePath + "/_bloodjet/dev.js", ""),
+            ]);
             return await auditSite(tmp);
-          } finally { await rm(tmp, { recursive: true, force: true }); }
+          } finally {
+            await rm(tmp, { recursive: true, force: true });
+          }
         },
       }),
     ],
@@ -134,7 +198,15 @@ export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promi
   return async (req: Request) =>
     isLoopbackDevRequest(req, state.port)
       ? mcp(req)
-      : new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Forbidden: loopback Host and Origin required" } }), {
-          status: 403, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
-        });
+      : new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32000, message: "Forbidden: loopback Host and Origin required" },
+          }),
+          {
+            status: 403,
+            headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+          },
+        );
 }

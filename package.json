@@ -46,7 +46,9 @@
   "scripts": {
     "dev": "bun src/cli.ts dev example",
     "build": "bun src/cli.ts build example",
-    "start": "bun src/cli.ts start example"
+    "start": "bun src/cli.ts start example",
+    "format": "biome format --write src test",
+    "format:check": "biome format src test"
   },
   "peerDependencies": {
     "preact": "^11.3.0",
@@ -58,6 +60,7 @@
     }
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.12",
     "@types/bun": "1.4.5",
     "preact": "^11.3.0",
     "sharp": "0.35.6"

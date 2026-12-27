@@ -8,8 +8,19 @@ import { toMarkdownPath } from "./negotiate";
 import { clientPropsDecoder } from "./props";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import {
-  assetPrefix, document, errorOutputs, errorPages, filename, loadSite, manifestPath, mapPool, resolvePageMeta,
-  type CachedPage, type Client, type Files, type Manifest,
+  assetPrefix,
+  document,
+  errorOutputs,
+  errorPages,
+  filename,
+  loadSite,
+  manifestPath,
+  mapPool,
+  resolvePageMeta,
+  type CachedPage,
+  type Client,
+  type Files,
+  type Manifest,
 } from "./render";
 import { reportBuild } from "./report";
 import { buildCanonicalUrl, isNoindex, resolveMetadata, serializeManifest } from "./seo";
@@ -22,9 +33,15 @@ const SCOPE_CLASS = "class $s extends Component{render(){return(this.__m??=[this
 
 function bootstrap(entry: string, clients: Client[], live = false) {
   const modules: Record<string, string> = {};
-  const eagerDecode = clients.some((c) => c.typed), lazyDecode = live && !eagerDecode;
-  const fns = [...(clients.some((c) => c.mode === "load") ? ["hydrate"] : []), ...(clients.some((c) => c.mode === "only") ? ["render"] : [])];
-  let imports = fns.length ? `import { Component, ${fns.join(", ")} } from "preact";import { jsx } from "preact/jsx-runtime";` : "";
+  const eagerDecode = clients.some((c) => c.typed),
+    lazyDecode = live && !eagerDecode;
+  const fns = [
+    ...(clients.some((c) => c.mode === "load") ? ["hydrate"] : []),
+    ...(clients.some((c) => c.mode === "only") ? ["render"] : []),
+  ];
+  let imports = fns.length
+    ? `import { Component, ${fns.join(", ")} } from "preact";import { jsx } from "preact/jsx-runtime";`
+    : "";
   let decodeDecl = "";
   if (eagerDecode) decodeDecl = clientPropsDecoder;
   else if (lazyDecode) {
@@ -32,9 +49,12 @@ function bootstrap(entry: string, clients: Client[], live = false) {
     modules[decFile] = `${clientPropsDecoder}export default $d;`;
     decodeDecl = `const $d=s=>s.includes('"$t"')?import(${JSON.stringify(decFile)}).then(m=>m.default(s)):JSON.parse(s);`;
   }
-  const preamble = (fns.length ? SCOPE_CLASS : "") + decodeDecl + (lazyDecode
-    ? "const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{const p=$d(e.dataset.props);p&&p.then?p.then(v=>{try{f(e,v)}catch(x){console.error(x)}},console.error):f(e,p)}catch(x){console.error(x)}};"
-    : `const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{f(e,${eagerDecode ? "$d" : "JSON.parse"}(e.dataset.props))}catch(x){console.error(x)}};`);
+  const preamble =
+    (fns.length ? SCOPE_CLASS : "") +
+    decodeDecl +
+    (lazyDecode
+      ? "const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{const p=$d(e.dataset.props);p&&p.then?p.then(v=>{try{f(e,v)}catch(x){console.error(x)}},console.error):f(e,p)}catch(x){console.error(x)}};"
+      : `const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{f(e,${eagerDecode ? "$d" : "JSON.parse"}(e.dataset.props))}catch(x){console.error(x)}};`);
   let body = "";
   const importSpec = (exp: string | undefined, alias: string, spec: string) =>
     exp && exp !== "default" ? `import {${exp} as ${alias}} from ${spec};` : `import ${alias} from ${spec};`;
@@ -53,14 +73,16 @@ function bootstrap(entry: string, clients: Client[], live = false) {
       continue;
     }
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] = `${PREACT_IMPORTS}${importSpec(exportName, "C", spec)}${SCOPE_CLASS}export default (el,p)=>hydrate(jsx($s,{p:el.dataset.scope,c:jsx(C,p)}),el);`;
+    modules[lazy] =
+      `${PREACT_IMPORTS}${importSpec(exportName, "C", spec)}${SCOPE_CLASS}export default (el,p)=>hydrate(jsx($s,{p:el.dataset.scope,c:jsx(C,p)}),el);`;
     body += `{const els=[...${elements}];if(els.length){const mount=el=>$r(el,async(e,p)=>{try{(await import(${JSON.stringify(lazy)})).default(e,p)}catch(x){console.error(x)}});const all=()=>els.forEach(mount);`;
     if (mode === "idle") {
       body += 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}}';
     } else if (mode.startsWith("media:")) {
       body += `const mq=matchMedia(${JSON.stringify(mode.slice(6))});if(mq.matches)all();else{const on=e=>{if(e.matches){mq.removeEventListener("change",on);all()}};mq.addEventListener("change",on);}}}`;
     } else {
-      body += 'if("IntersectionObserver"in window){const io=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){io.unobserve(e.target);mount(e.target)}},{rootMargin:"200px"});els.forEach(el=>io.observe(el))}else all();}}';
+      body +=
+        'if("IntersectionObserver"in window){const io=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){io.unobserve(e.target);mount(e.target)}},{rootMargin:"200px"});els.forEach(el=>io.observe(el))}else all();}}';
     }
   }
   modules[entry] = imports + preamble + (live ? `(globalThis.$mount=root=>{${body}})(document);` : body);
@@ -87,7 +109,13 @@ async function resolveClientExports(root: string, clients: Client[]) {
     const rel = client.path.startsWith(root + "/") ? client.path.slice(root.length + 1) : client.path;
     if (client.mode === "enhance") {
       const src = await Bun.file(client.path).text();
-      const loader = client.path.endsWith(".tsx") ? "tsx" : client.path.endsWith(".ts") ? "ts" : client.path.endsWith(".jsx") ? "jsx" : "js";
+      const loader = client.path.endsWith(".tsx")
+        ? "tsx"
+        : client.path.endsWith(".ts")
+          ? "ts"
+          : client.path.endsWith(".jsx")
+            ? "jsx"
+            : "js";
       if (!new Bun.Transpiler({ loader }).scan(src).exports.includes("default")) {
         throw new Error(`Enhance client "${rel}" must have a default export function (element, props) => void.`);
       }
@@ -95,11 +123,19 @@ async function resolveClientExports(root: string, clients: Client[]) {
       continue;
     }
     const mod = (await import(client.path)) as Record<string, unknown>;
-    if (mod.default === client.ref) { client.exportName = "default"; continue; }
+    if (mod.default === client.ref) {
+      client.exportName = "default";
+      continue;
+    }
     const named = Object.entries(mod).find(([k, v]) => k !== "default" && v === client.ref);
-    if (named) { client.exportName = named[0]; continue; }
+    if (named) {
+      client.exportName = named[0];
+      continue;
+    }
     const cname = client.name || "Component";
-    throw new Error(`Island "${cname}" in ${rel} is not exported. Export it as default (export default island(import.meta, ${cname})) or by name (export const ${cname} = island(import.meta, ${cname})).`);
+    throw new Error(
+      `Island "${cname}" in ${rel} is not exported. Export it as default (export default island(import.meta, ${cname})) or by name (export const ${cname} = island(import.meta, ${cname})).`,
+    );
   }
 }
 
@@ -135,7 +171,8 @@ async function bundle(
   }
   if (!metafile) throw new Error("Missing bundle metadata for " + entry);
   const main = outputs.find((o) => (code ? o.kind === "entry-point" : o.path.endsWith(".css")))!;
-  const css = metafile.outputs[main.path].cssBundle, eager = new Set([main.path]);
+  const css = metafile.outputs[main.path].cssBundle,
+    eager = new Set([main.path]);
   if (code) {
     for (const path of eager) {
       for (const dep of metafile.outputs[path].imports) {
@@ -165,9 +202,12 @@ async function bundle(
 }
 
 export const createBuildCache = () => ({
-  images: createImageCache(), bundles: new Map<string, Bundle>(),
+  images: createImageCache(),
+  bundles: new Map<string, Bundle>(),
   refresh: undefined as Awaited<ReturnType<typeof refreshRuntime>> | undefined,
-  pages: new Map<string, CachedPage>(), publicFiles: new Map<string, Blob>(), assets: "",
+  pages: new Map<string, CachedPage>(),
+  publicFiles: new Map<string, Blob>(),
+  assets: "",
 });
 type BuildCache = ReturnType<typeof createBuildCache>;
 
@@ -177,7 +217,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, path: string): P
   return Promise.race([
     promise,
     new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`Static generation timed out for ${path} after ${timeoutMs}ms`)), timeoutMs);
+      timer = setTimeout(
+        () => reject(new Error(`Static generation timed out for ${path} after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -187,18 +230,33 @@ const textBlob = (s: string, type?: string) => (type ? new Blob([s], { type }) :
 
 export async function compile(
   directory: string,
-  { cache, changed, report, fast }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
+  {
+    cache,
+    changed,
+    report,
+    fast,
+  }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
 ): Promise<Files> {
   const { root, srcDir, site, config, preview, mwMatches } = await loadSite(directory);
-  const toLocalKey = (u: string) => (u.startsWith(config.publicAssetPrefix) ? config.localAssetPrefix + u.slice(config.publicAssetPrefix.length) : u);
-  const next = cache && createBuildCache(), updates = changed ? [...changed] : [], before = changed && cache;
+  const toLocalKey = (u: string) =>
+    u.startsWith(config.publicAssetPrefix) ? config.localAssetPrefix + u.slice(config.publicAssetPrefix.length) : u;
+  const next = cache && createBuildCache(),
+    updates = changed ? [...changed] : [],
+    before = changed && cache;
   const reusePublic = before && !updates.some((p) => p === root + "/public" || p.startsWith(root + "/public/"));
   const files: Files = new Map(reusePublic ? before.publicFiles : undefined);
   if (!reusePublic) {
     const locLow = config.localAssetPrefix.toLowerCase();
     for (const name of new Bun.Glob("public/**/*").scanSync({ cwd: root })) {
-      const p = name.slice(6), low = p.toLowerCase();
-      if (!/^\/(?:[\w-]+\/)*[\w.-]+\.\w+$/.test(p) || low.startsWith(assetPrefix) || low.startsWith(locLow) || /^\/api\/|\.html$/i.test(p) || Bun.resolveSync("./" + name, root) !== root + "/" + name)
+      const p = name.slice(6),
+        low = p.toLowerCase();
+      if (
+        !/^\/(?:[\w-]+\/)*[\w.-]+\.\w+$/.test(p) ||
+        low.startsWith(assetPrefix) ||
+        low.startsWith(locLow) ||
+        /^\/api\/|\.html$/i.test(p) ||
+        Bun.resolveSync("./" + name, root) !== root + "/" + name
+      )
         throw new Error(`Invalid public asset path: ${p}`);
       files.set(p, Bun.file(root + "/" + name));
     }
@@ -207,20 +265,31 @@ export async function compile(
 
   const assets: Record<string, string> = {};
   for (const [name, data] of Object.entries(site.assets ?? {})) {
-    if (!/^(?:[\w-]+\/)*[\w-][\w.-]*\.\w+$/.test(name) || typeof data !== "string") throw new Error("Invalid generated asset: " + name);
+    if (!/^(?:[\w-]+\/)*[\w-][\w.-]*\.\w+$/.test(name) || typeof data !== "string")
+      throw new Error("Invalid generated asset: " + name);
     assets[root + "/" + name] = data;
     if (srcDir !== root) assets[srcDir + "/" + name] = data;
   }
-  for (const [k, v] of [["maxTransferBytes", site.maxTransferBytes], ["maxClientBytes", site.maxClientBytes]] as const)
+  for (const [k, v] of [
+    ["maxTransferBytes", site.maxTransferBytes],
+    ["maxClientBytes", site.maxClientBytes],
+  ] as const)
     if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new Error(`${k} must be a non-negative integer`);
 
   const bundleOptions: BundleOptions = {
-    publicAssetPrefix: config.publicAssetPrefix, localAssetPrefix: config.localAssetPrefix,
+    publicAssetPrefix: config.publicAssetPrefix,
+    localAssetPrefix: config.localAssetPrefix,
     sourcemap: config.productionBrowserSourceMaps && !next,
   };
   if (next) next.assets = hash(JSON.stringify([assets, bundleOptions]));
-  const reusable = before && before.assets === next?.assets &&
-    !updates.some((p) => /\/(?:[jt]sconfig\.json|package\.json|bunfig\.toml)$/.test(p) || statSync(p, { throwIfNoEntry: false })?.isDirectory());
+  const reusable =
+    before &&
+    before.assets === next?.assets &&
+    !updates.some(
+      (p) =>
+        /\/(?:[jt]sconfig\.json|package\.json|bunfig\.toml)$/.test(p) ||
+        statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+    );
   const bundles = new Map<string, Promise<string[]>>();
   const link = (entry: string, clients?: Client[], live?: boolean, runtime?: { url: string; shared: string[] }) => {
     const key = clients ? JSON.stringify([clients, live, runtime?.url]) : entry;
@@ -237,8 +306,10 @@ export async function compile(
       return built.urls;
     });
   };
-  const imageFiles = config.publicAssetPrefix === config.localAssetPrefix
-    ? files : ({ set: (p: string, b: Blob) => files.set(toLocalKey(p), b) } as Files);
+  const imageFiles =
+    config.publicAssetPrefix === config.localAssetPrefix
+      ? files
+      : ({ set: (p: string, b: Blob) => files.set(toLocalKey(p), b) } as Files);
   const images = media(root, config.publicAssetPrefix, imageFiles, cache?.images, next?.images);
   const resolveStyle = (sp: string) => {
     if (srcDir !== root) {
@@ -248,7 +319,11 @@ export async function compile(
     return resolve(root, sp);
   };
   const build = {
-    optimize: images.optimize, before, next, changed, config,
+    optimize: images.optimize,
+    before,
+    next,
+    changed,
+    config,
     publicPaths: report ? new Set(files.keys()) : undefined,
     async links(clients: Client[], page: Page, hasPersonal?: boolean) {
       if (clients.length) await resolveClientExports(root, clients);
@@ -256,7 +331,8 @@ export async function compile(
       const entry = root + "/.bloodjet.js";
       const join = (urls: string[]) => [...new Set([...styles.flat(), ...urls])];
       const urls = join(clients.length ? await link(entry, clients, !!(page.render || hasPersonal)) : []);
-      if (!next || config.publicAssetPrefix !== assetPrefix || !clients.some((c) => c.mode !== "enhance")) return { urls };
+      if (!next || config.publicAssetPrefix !== assetPrefix || !clients.some((c) => c.mode !== "enhance"))
+        return { urls };
       next.refresh ??= await (cache.refresh ?? refreshRuntime(root));
       files.set(next.refresh.url, next.refresh.file);
       const dev = await link(entry, clients, true, next.refresh);
@@ -264,10 +340,16 @@ export async function compile(
     },
   };
 
-  const manifest: Manifest = { routes: {}, assets: {} }, paths = new Map<string, number>(), shapes = new Map<string, string>(), patterns: Files = new Map();
+  const manifest: Manifest = { routes: {}, assets: {} },
+    paths = new Map<string, number>(),
+    shapes = new Map<string, string>(),
+    patterns: Files = new Map();
   const validatedPages = site.pages.map((page) => {
     const output = filename(page.path);
-    const shape = output.replace(/\[\[\.\.\.\w+\]\]/g, "[[...]]").replace(/\[\.\.\.\w+\]/g, "[...]").replace(/\[\w+\]/g, "[]");
+    const shape = output
+      .replace(/\[\[\.\.\.\w+\]\]/g, "[[...]]")
+      .replace(/\[\.\.\.\w+\]/g, "[...]")
+      .replace(/\[\w+\]/g, "[]");
     const twin = shapes.get(shape);
     if (twin === page.path) throw new Error(`Duplicate route: ${page.path}`);
     if (twin) throw new Error(`${twin} and ${page.path} match the same addresses`);
@@ -303,27 +385,39 @@ export async function compile(
       if (errorOutputs.has(output) || output.includes("[")) continue;
       const htmlBlob = files.get(output);
       if (!htmlBlob) continue;
-      const rawHtml = await htmlBlob.text(), resolved = resolvePageMeta(site, page, config);
+      const rawHtml = await htmlBlob.text(),
+        resolved = resolvePageMeta(site, page, config);
       if (page.markdown !== false && !isNoindex(resolved, false, false) && !page.render) {
         const twinPath = toMarkdownPath(page.path);
         const canonical = site.origin ? buildCanonicalUrl(page.path, site.origin, config) : config.basePath + page.path;
-        const mdText = typeof page.markdown === "string" ? withNewline(page.markdown)
-          : typeof page.markdown === "function" ? withNewline(await page.markdown({ path: page.path, html: rawHtml, params: {} }))
-            : htmlToMarkdown(rawHtml, {
-                origin: site.origin, pagePath: config.basePath + page.path,
-                title: resolved.title, description: resolved.description, canonicalUrl: canonical, frontmatter: mdFrontmatter,
-              });
+        const mdText =
+          typeof page.markdown === "string"
+            ? withNewline(page.markdown)
+            : typeof page.markdown === "function"
+              ? withNewline(await page.markdown({ path: page.path, html: rawHtml, params: {} }))
+              : htmlToMarkdown(rawHtml, {
+                  origin: site.origin,
+                  pagePath: config.basePath + page.path,
+                  title: resolved.title,
+                  description: resolved.description,
+                  canonicalUrl: canonical,
+                  frontmatter: mdFrontmatter,
+                });
         if (!files.has(twinPath)) files.set(twinPath, textBlob(mdText, "text/markdown; charset=utf-8"));
         if (site.llms !== false && page.llms !== false && !preview && (!mwMatches || !mwMatches(page.path))) {
           const pLlms = typeof page.llms === "object" ? page.llms : undefined;
           llmsPages.push({
-            path: page.path, title: resolved.title || page.path,
+            path: page.path,
+            title: resolved.title || page.path,
             description: site.middleware ? undefined : (pLlms?.description ?? resolved.description),
-            section: pLlms?.section, markdown: mdText, canonicalUrl: canonical,
+            section: pLlms?.section,
+            markdown: mdText,
+            canonicalUrl: canonical,
           });
         }
       }
-      if (rawHtml.includes("data-ai-only")) files.set(output, textBlob(stripAgentOnlyHtml(rawHtml), "text/html;charset=utf-8"));
+      if (rawHtml.includes("data-ai-only"))
+        files.set(output, textBlob(stripAgentOnlyHtml(rawHtml), "text/html;charset=utf-8"));
     }
     if (site.llms !== false && llmsPages.length > 0 && !preview) {
       const { generateLlmsFullTxt, generateLlmsTxt } = await import("./llms");
@@ -331,23 +425,36 @@ export async function compile(
       const includeFull = site.middleware ? llmsCfg?.full === true : llmsCfg?.full !== false;
       const siteMeta = resolveMetadata({ layers: [site.meta] });
       if (!files.has("/llms.txt")) {
-        files.set("/llms.txt", textBlob(generateLlmsTxt({
-          title: llmsCfg?.title ?? (siteMeta.title || "Site"),
-          description: site.middleware ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
-          origin: site.origin, basePath: config.basePath, pages: llmsPages, config: { ...llmsCfg, full: includeFull },
-        }), "text/plain; charset=utf-8"));
+        files.set(
+          "/llms.txt",
+          textBlob(
+            generateLlmsTxt({
+              title: llmsCfg?.title ?? (siteMeta.title || "Site"),
+              description: site.middleware ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
+              origin: site.origin,
+              basePath: config.basePath,
+              pages: llmsPages,
+              config: { ...llmsCfg, full: includeFull },
+            }),
+            "text/plain; charset=utf-8",
+          ),
+        );
       }
       if (includeFull && !files.has("/llms-full.txt"))
         files.set("/llms-full.txt", textBlob(generateLlmsFullTxt(llmsPages), "text/plain; charset=utf-8"));
     }
   }
   if (site.manifest && !files.has("/manifest.webmanifest"))
-    files.set("/manifest.webmanifest", textBlob(serializeManifest(site.manifest, config), "application/manifest+json;charset=utf-8"));
+    files.set(
+      "/manifest.webmanifest",
+      textBlob(serializeManifest(site.manifest, config), "application/manifest+json;charset=utf-8"),
+    );
 
   let originUrl: URL | undefined;
   if (site.origin) {
     originUrl = new URL(site.origin);
-    if (!/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href) throw new Error("Expected an HTTP(S) origin");
+    if (!/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href)
+      throw new Error("Expected an HTTP(S) origin");
   }
   if (originUrl) {
     const origin = originUrl.origin;
@@ -377,7 +484,12 @@ export async function compile(
           }
           continue;
         }
-        entries.push({ path: page.path, lastmod: page.sitemap?.lastmod, images: imgs.length ? imgs : undefined, languages });
+        entries.push({
+          path: page.path,
+          lastmod: page.sitemap?.lastmod,
+          images: imgs.length ? imgs : undefined,
+          languages,
+        });
       }
       if (site.sitemap && site.sitemap.extra)
         entries.push(...(typeof site.sitemap.extra === "function" ? await site.sitemap.extra() : site.sitemap.extra));
@@ -386,7 +498,10 @@ export async function compile(
       hasSitemap = true;
     }
     if (!files.has("/robots.txt"))
-      files.set("/robots.txt", textBlob(generateRobotsTxt({ origin, config, robots: site.robots, preview, hasSitemap })));
+      files.set(
+        "/robots.txt",
+        textBlob(generateRobotsTxt({ origin, config, robots: site.robots, preview, hasSitemap })),
+      );
     if (site.feeds?.rss || site.feeds?.atom) {
       const { renderRssFeed, renderAtomFeed } = await import("./feeds");
       for (const [feed, defPath, mime, renderFeed] of [
@@ -405,8 +520,10 @@ export async function compile(
   }
 
   if (site.middleware) manifest.middleware = true;
-  if (Object.keys(manifest.routes).length || manifest.middleware) files.set(manifestPath, textBlob(JSON.stringify(manifest)));
-  if (next) for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
+  if (Object.keys(manifest.routes).length || manifest.middleware)
+    files.set(manifestPath, textBlob(JSON.stringify(manifest)));
+  if (next)
+    for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
   if (report || (!cache && site.maxTransferBytes !== undefined))
     await reportBuild(root, new Map([...files, ...patterns]), paths, site, build.publicPaths, fast ? 9 : 11);
   if (!cache) await images.prune();
@@ -414,7 +531,12 @@ export async function compile(
   return files;
 }
 
-const STATIC_HOSTS = [["BLOODJET_STATIC_HOST", "1"], ["VERCEL", "1"], ["CF_PAGES", "1"], ["NETLIFY", "true"]] as const;
+const STATIC_HOSTS = [
+  ["BLOODJET_STATIC_HOST", "1"],
+  ["VERCEL", "1"],
+  ["CF_PAGES", "1"],
+  ["NETLIFY", "true"],
+] as const;
 
 export async function publish(root: string, options?: { fast?: boolean; json?: boolean }) {
   const start = performance.now();
@@ -426,23 +548,39 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
     const loaded = await graph.run(runLoadSite, root);
     config = loaded.config;
     protectedStatic = loaded.mwMatches
-      ? loaded.site.pages.filter((p) => !p.render && !errorPages.has(p.path) && loaded.mwMatches!(p.path)).map((p) => p.path) : [];
+      ? loaded.site.pages
+          .filter((p) => !p.render && !errorPages.has(p.path) && loaded.mwMatches!(p.path))
+          .map((p) => p.path)
+      : [];
     const hit = protectedStatic.length ? STATIC_HOSTS.find(([k, v]) => Bun.env[k] === v) : undefined;
     if (hit)
-      throw new Error(`Site.middleware covers static page(s) (${protectedStatic.join(", ")}), which static hosting (${hit[0]}=${hit[1]}) cannot protect. Serve with "bloodjet start", add render() to those pages, or narrow Site.middlewareMatch.`);
+      throw new Error(
+        `Site.middleware covers static page(s) (${protectedStatic.join(", ")}), which static hosting (${hit[0]}=${hit[1]}) cannot protect. Serve with "bloodjet start", add render() to those pages, or narrow Site.middlewareMatch.`,
+      );
     files = await graph.run(runCompile, root, { report: !options?.json, fast: options?.fast });
   }
-  const dist = resolve(root, config.distDir), temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
+  const dist = resolve(root, config.distDir),
+    temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
   const replace = await Bun.file(dist + manifestPath).exists();
-  if (!replace && (await stat(dist).then(() => true, () => false)))
+  if (
+    !replace &&
+    (await stat(dist).then(
+      () => true,
+      () => false,
+    ))
+  )
     throw new Error("Refusing to overwrite a non-Bloodjet dist directory");
   try {
     await Promise.all([...files].map(([name, data]) => Bun.write(temp + name, data)));
     if (!files.has(manifestPath)) await Bun.write(temp + manifestPath, "");
     await mkdir(dirname(dist), { recursive: true });
     if (replace) await rename(dist, temp + "-previous");
-    try { await rename(temp, dist); }
-    catch (error) { if (replace) await rename(temp + "-previous", dist); throw error; }
+    try {
+      await rename(temp, dist);
+    } catch (error) {
+      if (replace) await rename(temp + "-previous", dist);
+      throw error;
+    }
     if (replace) await rm(temp + "-previous", { recursive: true, force: true });
   } finally {
     await rm(temp, { recursive: true, force: true });
@@ -451,10 +589,22 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
   const assets = files.size - pages - Number(files.has(manifestPath));
   const durationMs = Math.round(performance.now() - start);
   if (options?.json)
-    console.log(JSON.stringify({ ok: true, root, distDir: dist, pages, assets, durationMs, ...(protectedStatic.length ? { protectedStatic } : {}) }));
+    console.log(
+      JSON.stringify({
+        ok: true,
+        root,
+        distDir: dist,
+        pages,
+        assets,
+        durationMs,
+        ...(protectedStatic.length ? { protectedStatic } : {}),
+      }),
+    );
   else {
     console.log(`Bloodjet built ${pages} pages and ${assets} assets in ${durationMs} ms`);
     if (protectedStatic.length)
-      console.log(`Note: Site.middleware protects static page(s) in dist/ (${protectedStatic.join(", ")}); serve with "bloodjet start", not a static host.`);
+      console.log(
+        `Note: Site.middleware protects static page(s) in dist/ (${protectedStatic.join(", ")}); serve with "bloodjet start", not a static host.`,
+      );
   }
 }

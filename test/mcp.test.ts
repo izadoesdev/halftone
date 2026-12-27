@@ -95,7 +95,9 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   expect((await fetch(url)).status).toBe(405);
 
   // 2. Disallowed Origin rejected with 403 BEFORE auth
-  const badOrigin = await mcpPost(url, "tools/list", undefined, { headers: { ...auth, Origin: "https://evil.example" } });
+  const badOrigin = await mcpPost(url, "tools/list", undefined, {
+    headers: { ...auth, Origin: "https://evil.example" },
+  });
   expect(badOrigin.status).toBe(403);
 
   // 3. Missing/wrong auth rejected with 401 + WWW-Authenticate
@@ -112,7 +114,12 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   expect(badMethodHdr.status).toBe(400);
   expect((await badMethodHdr.json()).error.code).toBe(-32020);
 
-  const badNameHdr = await mcpPost(url, "tools/call", { name: "sum", arguments: { a: 1, b: 2 } }, { name: "other", headers: auth });
+  const badNameHdr = await mcpPost(
+    url,
+    "tools/call",
+    { name: "sum", arguments: { a: 1, b: 2 } },
+    { name: "other", headers: auth },
+  );
   expect(badNameHdr.status).toBe(400);
   expect((await badNameHdr.json()).error.code).toBe(-32020);
 
@@ -130,13 +137,24 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   expect(badArgs.status).toBe(400);
   expect((await badArgs.json()).error.code).toBe(-32602);
 
-  const extraKey = await mcpPost(url, "tools/call", { name: "sum", arguments: { a: 1, b: 2, extra: 3 } }, { headers: auth });
+  const extraKey = await mcpPost(
+    url,
+    "tools/call",
+    { name: "sum", arguments: { a: 1, b: 2, extra: 3 } },
+    { headers: auth },
+  );
   expect(extraKey.status).toBe(400);
   expect((await extraKey.json()).error.code).toBe(-32602);
 
   const protoAttack = await fetch(url, {
     method: "POST",
-    headers: { ...auth, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": "tools/call", "Mcp-Name": "sum" },
+    headers: {
+      ...auth,
+      "Content-Type": "application/json",
+      "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "sum",
+    },
     body: '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sum","arguments":{"a":1,"b":2,"__proto__":{"polluted":true}}}}',
   });
   expect(protoAttack.status).toBe(400);
@@ -144,7 +162,13 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   // Prototype-pollution keys MUST also be rejected when additionalProperties is NOT false (default)
   const openProto = await fetch(url, {
     method: "POST",
-    headers: { ...auth, "Content-Type": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": "tools/call", "Mcp-Name": "crash" },
+    headers: {
+      ...auth,
+      "Content-Type": "application/json",
+      "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": "crash",
+    },
     body: '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"crash","arguments":{"constructor":{"prototype":{"p":1}}}}}',
   });
   expect(openProto.status).toBe(400);
@@ -183,11 +207,17 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
 test("bloodjet/mcp requires explicit auth config and rejects oversized bodies", async () => {
   expect(() => createMcpHandler({ name: "x", version: "1", auth: undefined as any })).toThrow(/auth/);
   const h = createMcpHandler({ name: "x", version: "1", auth: "public", maxBodyBytes: 64 });
-  const res = await h(new Request("http://127.0.0.1/mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": "ping" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "x".repeat(200) } }),
-  }));
+  const res = await h(
+    new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "ping",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "x".repeat(200) } }),
+    }),
+  );
   expect(res.status).toBe(413);
 });
 
@@ -207,24 +237,36 @@ test("bloodjet/mcp cancels oversized chunked streams without full buffering and 
       if (chunksPulled > 100) ctrl.close();
     },
   });
-  const over = await h(new Request("http://127.0.0.1/mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": "ping" },
-    body: stream,
-  }));
+  const over = await h(
+    new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "ping",
+      },
+      body: stream,
+    }),
+  );
   expect(over.status).toBe(413);
   expect(chunksPulled).toBeLessThan(10);
 
   // Base64-encoded Mcp-Name per 2026-07-28 spec
   const encoded = `=?base64?${Buffer.from("echo").toString("base64")}?=`;
-  const okRes = await h(new Request("http://127.0.0.1/mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "Mcp-Method": "tools/call", "Mcp-Name": encoded },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: {} } }),
-  }));
+  const okRes = await h(
+    new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "Mcp-Method": "tools/call",
+        "Mcp-Name": encoded,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: {} } }),
+    }),
+  );
   expect(okRes.status).toBe(200);
 });
-
 
 test("bloodjet/mcp supports stateless 2025-11-25 and 2025-06-18 initialize/initialized negotiation without Mcp-Method headers", async () => {
   const h = createMcpHandler({
@@ -243,11 +285,18 @@ test("bloodjet/mcp supports stateless 2025-11-25 and 2025-06-18 initialize/initi
 
   for (const ver of ["2025-11-25", "2025-06-18"]) {
     // 1. initialize without MCP-Protocol-Version header negotiates requested version
-    const initRes = await h(new Request("http://127.0.0.1/mcp", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: ver, capabilities: {}, clientInfo: { name: "sdk", version: "1" } } }),
-    }));
+    const initRes = await h(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: ver, capabilities: {}, clientInfo: { name: "sdk", version: "1" } },
+        }),
+      }),
+    );
     expect(initRes.status).toBe(200);
     expect(initRes.headers.get("mcp-protocol-version")).toBe(ver);
     expect(initRes.headers.get("mcp-session-id")).toBeNull();
@@ -255,36 +304,57 @@ test("bloodjet/mcp supports stateless 2025-11-25 and 2025-06-18 initialize/initi
     expect(initJson.result.protocolVersion).toBe(ver);
 
     // 2. notifications/initialized -> 202 Accepted
-    const notifRes = await h(new Request("http://127.0.0.1/mcp", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "MCP-Protocol-Version": ver },
-      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
-    }));
+    const notifRes = await h(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "MCP-Protocol-Version": ver },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      }),
+    );
     expect(notifRes.status).toBe(202);
 
     // 3. tools/list & tools/call work with MCP-Protocol-Version header and NO Mcp-Method/Mcp-Name
-    const listRes = await h(new Request("http://127.0.0.1/mcp", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": ver },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
-    }));
+    const listRes = await h(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": ver,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      }),
+    );
     expect(listRes.status).toBe(200);
     expect((await listRes.json()).result.tools.map((t: any) => t.name)).toEqual(["double"]);
 
-    const callRes = await h(new Request("http://127.0.0.1/mcp", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": ver },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "double", arguments: { n: 21 } } }),
-    }));
+    const callRes = await h(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": ver,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "double", arguments: { n: 21 } },
+        }),
+      }),
+    );
     expect(callRes.status).toBe(200);
     expect((await callRes.json()).result.content[0].text).toBe("42");
   }
 
   // Unsupported version (2024-11-05) still rejected with 400
-  const oldRes = await h(new Request("http://127.0.0.1/mcp", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "2024-11-05" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
-  }));
+  const oldRes = await h(
+    new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "2024-11-05" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+    }),
+  );
   expect(oldRes.status).toBe(400);
 });

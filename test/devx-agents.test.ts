@@ -82,24 +82,45 @@ test("dev-only /_bloodjet/mcp exposes routes, weights, requests, docs, errors, S
   const listRes = await devMcp(mcpUrl, "tools/list");
   expect(listRes.status).toBe(200);
   const toolNames = (await listRes.json()).result.tools.map((t: any) => t.name);
-  expect(toolNames).toEqual(["list_routes", "get_errors", "get_page_weights", "get_recent_requests", "lookup_docs", "run_seo_check"]);
+  expect(toolNames).toEqual([
+    "list_routes",
+    "get_errors",
+    "get_page_weights",
+    "get_recent_requests",
+    "lookup_docs",
+    "run_seo_check",
+  ]);
 
-  const routesOut = JSON.parse((await (await devMcp(mcpUrl, "tools/call", { name: "list_routes", arguments: {} })).json()).result.content[0].text);
+  const routesOut = JSON.parse(
+    (await (await devMcp(mcpUrl, "tools/call", { name: "list_routes", arguments: {} })).json()).result.content[0].text,
+  );
   expect(routesOut.staticPages).toContain("/");
   expect(routesOut.staticPages).toContain("/about/");
 
-  const weightsOut = JSON.parse((await (await devMcp(mcpUrl, "tools/call", { name: "get_page_weights", arguments: {} })).json()).result.content[0].text);
+  const weightsOut = JSON.parse(
+    (await (await devMcp(mcpUrl, "tools/call", { name: "get_page_weights", arguments: {} })).json()).result.content[0]
+      .text,
+  );
   expect(weightsOut.pages.find((p: any) => p.path === "/").initialJsBytes).toBe(0);
   expect(weightsOut.pages.find((p: any) => p.path === "/").markdownBytes).toBeGreaterThan(5);
 
-  const reqsOut = JSON.parse((await (await devMcp(mcpUrl, "tools/call", { name: "get_recent_requests", arguments: { limit: 10 } })).json()).result.content[0].text);
+  const reqsOut = JSON.parse(
+    (await (await devMcp(mcpUrl, "tools/call", { name: "get_recent_requests", arguments: { limit: 10 } })).json())
+      .result.content[0].text,
+  );
   expect(reqsOut.requests.some((r: any) => r.path === "/" && r.status === 200)).toBe(true);
   expect(JSON.stringify(reqsOut)).not.toContain("top-secret");
 
-  const docsOut = JSON.parse((await (await devMcp(mcpUrl, "tools/call", { name: "lookup_docs", arguments: { topic: "seo-and-agents" } })).json()).result.content[0].text);
+  const docsOut = JSON.parse(
+    (await (await devMcp(mcpUrl, "tools/call", { name: "lookup_docs", arguments: { topic: "seo-and-agents" } })).json())
+      .result.content[0].text,
+  );
   expect(docsOut.content).toContain("bloodjet/mcp");
 
-  const seoOut = JSON.parse((await (await devMcp(mcpUrl, "tools/call", { name: "run_seo_check", arguments: {} })).json()).result.content[0].text);
+  const seoOut = JSON.parse(
+    (await (await devMcp(mcpUrl, "tools/call", { name: "run_seo_check", arguments: {} })).json()).result.content[0]
+      .text,
+  );
   expect(seoOut.schema).toBe(1);
   expect(seoOut.errors).toBe(0);
 
@@ -116,7 +137,11 @@ test("CLI --json works on --version, init, build, and unknown commands with prop
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
     return { stdout, stderr, code };
   };
 

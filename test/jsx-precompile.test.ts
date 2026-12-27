@@ -26,14 +26,10 @@ async function assertParity(snippet: string, expectTemplate = true) {
     expect(precompiled).not.toBeNull();
     expect(precompiled!).toContain("__bj_t(");
   }
-  const refCode =
-    `import { h, Fragment } from "preact";\n` + referenceTSX.transformSync(snippet);
+  const refCode = `import { h, Fragment } from "preact";\n` + referenceTSX.transformSync(snippet);
   const prePath = tmpDir + "/pre-" + Bun.randomUUIDv7() + ".mjs";
   const refPath = tmpDir + "/ref-" + Bun.randomUUIDv7() + ".mjs";
-  await Promise.all([
-    Bun.write(prePath, precompiled ?? refCode),
-    Bun.write(refPath, refCode),
-  ]);
+  await Promise.all([Bun.write(prePath, precompiled ?? refCode), Bun.write(refPath, refCode)]);
   const [preMod, refMod] = await Promise.all([import(prePath), import(refPath)]);
   const preHtml = renderToString(preMod.default());
   const refHtml = renderToString(refMod.default());
@@ -52,9 +48,9 @@ test("HTML text and attribute escaping match preact-render-to-string byte-for-by
       </div>
     );
   `);
-  expect(preHtml).toContain('&lt;script>&quot;a &amp; b&quot;&lt;/script> > ok');
+  expect(preHtml).toContain("&lt;script>&quot;a &amp; b&quot;&lt;/script> > ok");
   expect(preHtml).toContain('title="Say &quot;hi&quot; &amp; &lt;wave>"');
-  expect(preHtml).toContain('&lt;static> &amp; &quot;quoted&quot; > raw');
+  expect(preHtml).toContain("&lt;static> &amp; &quot;quoted&quot; > raw");
 });
 
 test("style objects handle px units, unitless properties, CSS variables, and string styles", async () => {
@@ -69,7 +65,9 @@ test("style objects handle px units, unitless properties, CSS variables, and str
       </section>
     );
   `);
-  expect(preHtml).toContain('style="margin-top:12px;opacity:0.5;z-index:10;line-height:1.4;font-weight:700;--gap:4;color:red;"');
+  expect(preHtml).toContain(
+    'style="margin-top:12px;opacity:0.5;z-index:10;line-height:1.4;font-weight:700;--gap:4;color:red;"',
+  );
   expect(preHtml).toContain('style="padding-left:8px;flex-grow:2;--accent:#fff;"');
   expect(preHtml).toContain("<p></p><em></em>");
 });
@@ -275,13 +273,15 @@ test("differential parity: edge cases (void children, duplicate keys, httpEquiv,
 
   async function checkDiff(snippet: string, asyncMode = false) {
     const precompiled = precompileJsx(snippet, true);
-    let refInput = snippet, shebang = "";
+    let refInput = snippet,
+      shebang = "";
     if (snippet.startsWith("#!")) {
       const nl = snippet.indexOf("\n");
       shebang = snippet.slice(0, nl + 1);
       refInput = snippet.slice(nl + 1);
     }
-    const refCode = `${shebang}import { h as __ref_h, Fragment as __ref_f } from "preact";\n` + refCompiler.transformSync(refInput);
+    const refCode =
+      `${shebang}import { h as __ref_h, Fragment as __ref_f } from "preact";\n` + refCompiler.transformSync(refInput);
     const id = Bun.randomUUIDv7();
     const prePath = `${tmpDir}/diff-pre-${id}.mjs`;
     const refPath = `${tmpDir}/diff-ref-${id}.mjs`;
@@ -296,35 +296,138 @@ test("differential parity: edge cases (void children, duplicate keys, httpEquiv,
   opts.errorBoundaries = true;
   try {
     const cases: [string, boolean?][] = [
-      [`export default () => <div><br>{null}</br><hr>{false}</hr><input>{""}</input><img src="a">{undefined}</img></div>;`],
-      [`const x: any = ""; const y: any = false; export default () => <div><br>{x}</br><hr>{y}</hr><wbr>{null}</wbr></div>;`],
+      [
+        `export default () => <div><br>{null}</br><hr>{false}</hr><input>{""}</input><img src="a">{undefined}</img></div>;`,
+      ],
+      [
+        `const x: any = ""; const y: any = false; export default () => <div><br>{x}</br><hr>{y}</hr><wbr>{null}</wbr></div>;`,
+      ],
       [`export default () => <div id="first" id="second" title="a" title="b" />;`],
-      [`export default () => <><meta httpEquiv={false as any} /><meta httpEquiv={true as any} /><meta http-equiv={false as any} /></>;`],
+      [
+        `export default () => <><meta httpEquiv={false as any} /><meta httpEquiv={true as any} /><meta http-equiv={false as any} /></>;`,
+      ],
       [`const fn = () => "x"; export default () => <div class={fn as any} className={fn as any} />;`],
-      [`const p = <g clipRule="evenodd" fillOpacity={0.5}><path d="M0 0" strokeWidth={2} strokeLinecap="round" /></g>; export default () => <svg viewBox="0 0 10 10">{p}</svg>;`],
-      [`function Path() { return <path d="M0 0" strokeWidth={2} clipRule="evenodd" fillOpacity={0.5} />; } export default () => <svg viewBox="0 0 10 10"><Path /></svg>;`],
-      [`function Link() { return <a xlinkHref="#x" clipRule="evenodd"><title>T</title></a>; } export default () => <svg><Link /></svg>;`],
+      [
+        `const p = <g clipRule="evenodd" fillOpacity={0.5}><path d="M0 0" strokeWidth={2} strokeLinecap="round" /></g>; export default () => <svg viewBox="0 0 10 10">{p}</svg>;`,
+      ],
+      [
+        `function Path() { return <path d="M0 0" strokeWidth={2} clipRule="evenodd" fillOpacity={0.5} />; } export default () => <svg viewBox="0 0 10 10"><Path /></svg>;`,
+      ],
+      [
+        `function Link() { return <a xlinkHref="#x" clipRule="evenodd"><title>T</title></a>; } export default () => <svg><Link /></svg>;`,
+      ],
       [`export default () => <svg><font-face panose1="2 0 5 3" /><use xlinkHref="#a" xmlLang="en" /></svg>;`],
-      [`const sig = { peek: () => "a&<b>", value: "a&<b>" }; export default () => <div title={sig as any} data-s={sig as any}>{sig as any}</div>;`],
-      [`import { Fragment } from "preact"; export default () => <><Fragment><span>a</span></Fragment><Fragment key="k"><span>b</span></Fragment><Fragment UNSTABLE_comment="hi & <x>" /></>;`],
-      [`import { createContext } from "preact"; import { useContext, useState, useMemo, useReducer, useId } from "preact/hooks"; const C = createContext("d"); function I() { const v = useContext(C); const [s] = useState(1); const m = useMemo(() => s + 2, [s]); const [r] = useReducer((a: number) => a, 5); return <p id={useId()}>{v}-{s}-{m}-{r}</p>; } export default () => <C.Provider value="v"><section><I /><I /></section></C.Provider>;`],
-      [`import { Component } from "preact"; class EB extends Component<any, { err?: string }> { static getDerivedStateFromError(e: Error) { return { err: e.message }; } render() { return this.state.err ? <p>Caught: {this.state.err}</p> : this.props.children; } } function Boom(): any { throw new Error("kaboom"); } export default () => <div className="box"><EB><Boom /></EB></div>;`],
+      [
+        `const sig = { peek: () => "a&<b>", value: "a&<b>" }; export default () => <div title={sig as any} data-s={sig as any}>{sig as any}</div>;`,
+      ],
+      [
+        `import { Fragment } from "preact"; export default () => <><Fragment><span>a</span></Fragment><Fragment key="k"><span>b</span></Fragment><Fragment UNSTABLE_comment="hi & <x>" /></>;`,
+      ],
+      [
+        `import { createContext } from "preact"; import { useContext, useState, useMemo, useReducer, useId } from "preact/hooks"; const C = createContext("d"); function I() { const v = useContext(C); const [s] = useState(1); const m = useMemo(() => s + 2, [s]); const [r] = useReducer((a: number) => a, 5); return <p id={useId()}>{v}-{s}-{m}-{r}</p>; } export default () => <C.Provider value="v"><section><I /><I /></section></C.Provider>;`,
+      ],
+      [
+        `import { Component } from "preact"; class EB extends Component<any, { err?: string }> { static getDerivedStateFromError(e: Error) { return { err: e.message }; } render() { return this.state.err ? <p>Caught: {this.state.err}</p> : this.props.children; } } function Boom(): any { throw new Error("kaboom"); } export default () => <div className="box"><EB><Boom /></EB></div>;`,
+      ],
       [`#!/usr/bin/env bun\nexport default () => <div className="cli">ok</div>;`],
-      [`function Opt({ v }: { v: string }) { return <option value={v}>{v}</option>; } export default () => <select value="b"><optgroup label="g"><Opt v="a" /><Opt v="b" /></optgroup></select>;`],
-      [`const s = "<script>\\"&'></script>\\u2028\\u2029🚀"; export default () => <div title={s} data-x={s} aria-label={s}>{s}</div>;`],
+      [
+        `function Opt({ v }: { v: string }) { return <option value={v}>{v}</option>; } export default () => <select value="b"><optgroup label="g"><Opt v="a" /><Opt v="b" /></optgroup></select>;`,
+      ],
+      [
+        `const s = "<script>\\"&'></script>\\u2028\\u2029🚀"; export default () => <div title={s} data-x={s} aria-label={s}>{s}</div>;`,
+      ],
     ];
     for (const [snippet, asyncMode] of cases) await checkDiff(snippet, asyncMode);
 
     // 150 seeded randomized component trees comparing precompiled vs plain renderer
     let seed = 1337;
-    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
-    const pick = <T,>(arr: T[]): T => arr[Math.floor(rand() * arr.length)];
-    const tags = ["div", "span", "p", "section", "a", "button", "label", "ul", "li", "br", "hr", "img", "input", "meta", "svg", "g", "path", "foreignObject", "select", "textarea", "Fragment"];
-    const attrNames = ["id", "class", "className", "for", "htmlFor", "title", "hidden", "disabled", "tabIndex", "readOnly", "data-val", "aria-hidden", "draggable", "spellcheck", "style", "httpEquiv", "acceptCharset", "xlinkHref", "defaultValue", "value", "onClick", "strokeWidth", "clipRule", "fillOpacity"];
-    const valExprs = [`""`, `"hello"`, `'<script>&"\\'>'`, `"a & b"`, `true`, `false`, `null`, `undefined`, `0`, `42`, `-1`, `dynStr`, `dynBool`, `dynNull`, `dynNum`, `{ marginTop: 8, opacity: 0.5, "--x": 2 }`, `(() => {})`];
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const pick = <T>(arr: T[]): T => arr[Math.floor(rand() * arr.length)];
+    const tags = [
+      "div",
+      "span",
+      "p",
+      "section",
+      "a",
+      "button",
+      "label",
+      "ul",
+      "li",
+      "br",
+      "hr",
+      "img",
+      "input",
+      "meta",
+      "svg",
+      "g",
+      "path",
+      "foreignObject",
+      "select",
+      "textarea",
+      "Fragment",
+    ];
+    const attrNames = [
+      "id",
+      "class",
+      "className",
+      "for",
+      "htmlFor",
+      "title",
+      "hidden",
+      "disabled",
+      "tabIndex",
+      "readOnly",
+      "data-val",
+      "aria-hidden",
+      "draggable",
+      "spellcheck",
+      "style",
+      "httpEquiv",
+      "acceptCharset",
+      "xlinkHref",
+      "defaultValue",
+      "value",
+      "onClick",
+      "strokeWidth",
+      "clipRule",
+      "fillOpacity",
+    ];
+    const valExprs = [
+      `""`,
+      `"hello"`,
+      `'<script>&"\\'>'`,
+      `"a & b"`,
+      `true`,
+      `false`,
+      `null`,
+      `undefined`,
+      `0`,
+      `42`,
+      `-1`,
+      `dynStr`,
+      `dynBool`,
+      `dynNull`,
+      `dynNum`,
+      `{ marginTop: 8, opacity: 0.5, "--x": 2 }`,
+      `(() => {})`,
+    ];
 
     function genNode(depth: number): string {
-      if (depth <= 0) return pick([`{"leaf & <1>"}`, `{dynStr}`, `{dynNum}`, `{null}`, `{false}`, `{true}`, `{0}`, `<UseIdLeaf />`, `<CtxLeaf />`]);
+      if (depth <= 0)
+        return pick([
+          `{"leaf & <1>"}`,
+          `{dynStr}`,
+          `{dynNum}`,
+          `{null}`,
+          `{false}`,
+          `{true}`,
+          `{0}`,
+          `<UseIdLeaf />`,
+          `<CtxLeaf />`,
+        ]);
       const tag = pick(tags);
       if (tag === "Fragment") {
         const kids = Array.from({ length: 1 + Math.floor(rand() * 2) }, () => genNode(depth - 1)).join("");
@@ -341,7 +444,8 @@ test("differential parity: edge cases (void children, duplicate keys, httpEquiv,
       }
       if (isVoid) return rand() < 0.2 ? `<${tag}${attrs}>{null}</${tag}>` : `<${tag}${attrs} />`;
       if (tag === "textarea") return rand() < 0.5 ? `<textarea${attrs} />` : `<textarea>{"text <1> & 2"}</textarea>`;
-      if (tag === "select") return `<select value="b"><option value="a">A</option><option value="b">B</option></select>`;
+      if (tag === "select")
+        return `<select value="b"><option value="a">A</option><option value="b">B</option></select>`;
       const kids = Array.from({ length: Math.floor(rand() * 3) }, () => genNode(depth - 1)).join("");
       return `<${tag}${attrs}>${kids}</${tag}>`;
     }
@@ -363,7 +467,8 @@ test("differential parity: edge cases (void children, duplicate keys, httpEquiv,
     }
 
     // Async Suspense parity (tested last so preact/compat hook doesn't affect pure-Preact fuzzing above)
-    await checkDiff(`
+    await checkDiff(
+      `
       import { Suspense } from "preact/compat";
       import { useId } from "preact/hooks";
       let done = false;
@@ -373,7 +478,9 @@ test("differential parity: edge cases (void children, duplicate keys, httpEquiv,
         return <em id={id}>Resolved!</em>;
       }
       export default () => <section className="outer"><div><Suspense fallback={<p>Wait</p>}><AsyncChild /></Suspense></div></section>;
-    `, true);
+    `,
+      true,
+    );
   } finally {
     opts.errorBoundaries = prevEB;
   }

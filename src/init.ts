@@ -103,7 +103,8 @@ function Counter({ start = 0 }: { start?: number }) {
 export default island(import.meta, Counter);
 `;
 
-const markSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\">\n  <style>@media(prefers-color-scheme:dark){path{fill:#ff394b}}</style>\n  <path fill=\"#e01432\" fill-rule=\"evenodd\" d=\"M0 3h22c12 0 11 10 4 13 7 3 4 13-6 13H0l5-10h-5l7-6h2l2-4zm15 7-1.5 3H21c3 0 4-3 1-3zm-4 9-1.5 3H19c3 0 4-3 1-3z\"/>\n</svg>\n";
+const markSvg =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">\n  <style>@media(prefers-color-scheme:dark){path{fill:#ff394b}}</style>\n  <path fill="#e01432" fill-rule="evenodd" d="M0 3h22c12 0 11 10 4 13 7 3 4 13-6 13H0l5-10h-5l7-6h2l2-4zm15 7-1.5 3H21c3 0 4-3 1-3zm-4 9-1.5 3H19c3 0 4-3 1-3z"/>\n</svg>\n';
 
 const site = `import { redirect, type Context, type Site } from "bloodjet";
 import Counter from "./counter";
@@ -199,7 +200,6 @@ export default {
 } satisfies Site;
 `;
 
-
 const agentsMd = `# Bloodjet Project Instructions (bloodjet v${version})
 
 Read the installed framework docs before guessing APIs: \`node_modules/bloodjet/docs/index.md\` (also \`routing-and-forms.md\`, \`seo-and-agents.md\`, \`cli-and-dev.md\`).
@@ -240,12 +240,18 @@ export async function init(directory: string, options?: { agentsOnly?: boolean; 
     await mkdir(root, { recursive: true });
     const created: string[] = [];
     const skipped: string[] = [];
-    for (const [name, content] of [["AGENTS.md", agentsMd], ["CLAUDE.md", claudeMd]] as const) {
+    for (const [name, content] of [
+      ["AGENTS.md", agentsMd],
+      ["CLAUDE.md", claudeMd],
+    ] as const) {
       if (await writeIfMissing(root + "/" + name, content)) created.push(name);
       else skipped.push(name);
     }
     if (options.json) console.log(JSON.stringify({ ok: true, root, created, skipped }));
-    else console.log(`Bloodjet agent files in ${root}: created [${created.join(", ") || "none"}], kept existing [${skipped.join(", ") || "none"}]`);
+    else
+      console.log(
+        `Bloodjet agent files in ${root}: created [${created.join(", ") || "none"}], kept existing [${skipped.join(", ") || "none"}]`,
+      );
     return;
   }
   const existing = await readdir(root).catch((error: Bun.SystemError) => {
@@ -254,7 +260,9 @@ export async function init(directory: string, options?: { agentsOnly?: boolean; 
   });
   const allowedExisting = new Set([".git", "AGENTS.md", "CLAUDE.md"]);
   if (existing && existing.some((name) => !allowedExisting.has(name))) {
-    throw new Error(`Refusing to initialize non-empty directory: ${root}. Pass an empty directory, or use "bloodjet init --agents" to add AGENTS.md safely.`);
+    throw new Error(
+      `Refusing to initialize non-empty directory: ${root}. Pass an empty directory, or use "bloodjet init --agents" to add AGENTS.md safely.`,
+    );
   }
   await mkdir(root, { recursive: true });
   const pkg = {
@@ -286,12 +294,17 @@ export async function init(directory: string, options?: { agentsOnly?: boolean; 
   ]);
   const agentCreated: string[] = [];
   const agentSkipped: string[] = [];
-  for (const [name, content] of [["AGENTS.md", agentsMd], ["CLAUDE.md", claudeMd]] as const) {
+  for (const [name, content] of [
+    ["AGENTS.md", agentsMd],
+    ["CLAUDE.md", claudeMd],
+  ] as const) {
     if (await writeIfMissing(root + "/" + name, content)) agentCreated.push(name);
     else agentSkipped.push(name);
   }
   if (options?.json) {
-    console.log(JSON.stringify({ ok: true, root, version, agentFiles: { created: agentCreated, skipped: agentSkipped } }));
+    console.log(
+      JSON.stringify({ ok: true, root, version, agentFiles: { created: agentCreated, skipped: agentSkipped } }),
+    );
     return;
   }
   const quoted = /[^\w./@-]/.test(directory) ? `'${directory.replaceAll("'", "'\\''")}'` : directory;

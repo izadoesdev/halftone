@@ -6,8 +6,28 @@ import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import type { Media } from "./images";
-import { forbidden, notFound, unauthorized, type BodyAttrs, type Context, type Layout, type Middleware, type Page, type Site, type View } from "./index";
-import { Deferred, IdScope, Islands, PersonalCtx, type DeferError, type Mode, type PersonalLoad, type PersonalSlot } from "./internal";
+import {
+  forbidden,
+  notFound,
+  unauthorized,
+  type BodyAttrs,
+  type Context,
+  type Layout,
+  type Middleware,
+  type Page,
+  type Site,
+  type View,
+} from "./index";
+import {
+  Deferred,
+  IdScope,
+  Islands,
+  PersonalCtx,
+  type DeferError,
+  type Mode,
+  type PersonalLoad,
+  type PersonalSlot,
+} from "./internal";
 import type { Parts } from "./delivery";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
@@ -132,7 +152,8 @@ export async function loadStatusResponder(
       return () => new Response(body, { status, headers: { "Cache-Control": "no-store", "Content-Type": type } });
     }),
   );
-  return (reply) => (reply === notFound ? r404() : reply === unauthorized ? r401() : reply === forbidden ? r403() : undefined);
+  return (reply) =>
+    reply === notFound ? r404() : reply === unauthorized ? r401() : reply === forbidden ? r403() : undefined;
 }
 
 export const mdPagePath = (mdPath: string, trailingSlash: boolean) =>
@@ -151,7 +172,9 @@ export async function mdHeaders(
   },
 ): Promise<Record<string, string>> {
   const { estimateTokens } = await import("./markdown");
-  const canonical = opts.origin ? buildCanonicalUrl(pagePath, opts.origin, opts.config) : opts.config.basePath + pagePath;
+  const canonical = opts.origin
+    ? buildCanonicalUrl(pagePath, opts.origin, opts.config)
+    : opts.config.basePath + pagePath;
   return {
     Vary: opts.vary,
     Link: markdownLinkHeader(canonical, opts.config.basePath, opts.llmsPath),
@@ -164,8 +187,7 @@ export async function mdHeaders(
   };
 }
 
-const transitions =
-  "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
+const transitions = "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
 const prefetchLinks = (basePath: string) =>
   JSON.stringify([
     {
@@ -203,7 +225,12 @@ export function pageLayouts(site: Site, page: Page): Layout[] {
   return site.layout ? [site.layout, ...extra] : [...extra];
 }
 
-export function pageMetaLayers(site: Site, layouts: Layout[], page: Page, viewMeta?: Metadata): (Metadata | undefined)[] {
+export function pageMetaLayers(
+  site: Site,
+  layouts: Layout[],
+  page: Page,
+  viewMeta?: Metadata,
+): (Metadata | undefined)[] {
   const layers: (Metadata | undefined)[] = [site.meta];
   for (const layout of layouts) if (layout.meta) layers.push(layout.meta);
   layers.push(page.meta);
@@ -251,7 +278,8 @@ export function renderVNode(vnode: VNode, context?: object): string | Promise<st
   try {
     return renderToString(vnode, context);
   } catch (error) {
-    if (error instanceof Error && error.message.includes("renderToStringAsync")) return renderToStringAsync(vnode, context);
+    if (error instanceof Error && error.message.includes("renderToStringAsync"))
+      return renderToStringAsync(vnode, context);
     throw error;
   }
 }
@@ -277,7 +305,9 @@ function islandKey(root: string, keys: Map<string, string> | undefined, sourcePa
   const source = mode + ":" + sourcePath + suffix;
   const cached = keys?.get(source);
   if (cached !== undefined) return cached;
-  const key = hash(mode + ":" + (sourcePath.startsWith(root + "/") ? sourcePath.slice(root.length) : sourcePath) + suffix);
+  const key = hash(
+    mode + ":" + (sourcePath.startsWith(root + "/") ? sourcePath.slice(root.length) : sourcePath) + suffix,
+  );
   keys?.set(source, key);
   return key;
 }
@@ -337,7 +367,13 @@ function bodyOpenTag(site?: BodyAttrs, page?: BodyAttrs, view?: BodyAttrs): stri
 }
 
 /** Precompute constant HTML shell fragments once per live route instead of per request. */
-export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boolean, config?: ResolvedConfig): PreparedLive {
+export function prepareLive(
+  site: Site,
+  page: Page,
+  manifest: Manifest,
+  dev: boolean,
+  config?: ResolvedConfig,
+): PreparedLive {
   const cfg = config ?? resolveConfig(site);
   const output = filename(page.path);
   const route = manifest.routes[output];
@@ -363,9 +399,23 @@ export function prepareLive(site: Site, page: Page, manifest: Manifest, dev: boo
     }
   }
   return {
-    output, route, layouts, config: cfg, crossOriginAttr: normal.xo, entry: normal.entry,
-    tagsHtml, deferredTagsHtml, siteHeadHtml, pageHeadHtml, errorPage, preview, siteManifestPath, feedAlternates,
-    defaultPrefix, defaultDeferredPrefix, hasDefer: false,
+    output,
+    route,
+    layouts,
+    config: cfg,
+    crossOriginAttr: normal.xo,
+    entry: normal.entry,
+    tagsHtml,
+    deferredTagsHtml,
+    siteHeadHtml,
+    pageHeadHtml,
+    errorPage,
+    preview,
+    siteManifestPath,
+    feedAlternates,
+    defaultPrefix,
+    defaultDeferredPrefix,
+    hasDefer: false,
     counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
   };
 }
@@ -405,7 +455,14 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     } else {
       const ids = (live.ids ??= new Map());
       counts.fill(0);
-      const register = (sourcePath: string, mode: Mode, _typed?: boolean, _ref?: unknown, _name?: string, suffix = ""): [number, [string, number]] => {
+      const register = (
+        sourcePath: string,
+        mode: Mode,
+        _typed?: boolean,
+        _ref?: unknown,
+        _name?: string,
+        suffix = "",
+      ): [number, [string, number]] => {
         const source = mode + ":" + sourcePath + suffix;
         let id = ids.get(source);
         if (id === undefined) {
@@ -435,10 +492,23 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   if (view.meta === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
     return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
   }
-  const resolved = resolvePageMeta(site, page, prep.config, prep.layouts, view.meta, prep.siteManifestPath, prep.feedAlternates);
-  const head = renderPageSeo(site, page, path, resolved, prep.config, prep.errorPage, prep.preview) + prep.siteHeadHtml + prep.pageHeadHtml;
+  const resolved = resolvePageMeta(
+    site,
+    page,
+    prep.config,
+    prep.layouts,
+    view.meta,
+    prep.siteManifestPath,
+    prep.feedAlternates,
+  );
+  const head =
+    renderPageSeo(site, page, path, resolved, prep.config, prep.errorPage, prep.preview) +
+    prep.siteHeadHtml +
+    prep.pageHeadHtml;
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, view.bodyAttrs);
-  return head.includes("./") ? null : { html: head + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
+  return head.includes("./")
+    ? null
+    : { html: head + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
 }
 
 export async function document(
@@ -456,7 +526,14 @@ export async function document(
     config?: ResolvedConfig;
   },
   live?: Live,
-): Promise<{ html?: string; parts?: Parts; personal?: PersonalRenderer; blob?: Blob; inlineBytes?: number; urls?: string[] }> {
+): Promise<{
+  html?: string;
+  parts?: Parts;
+  personal?: PersonalRenderer;
+  blob?: Blob;
+  inlineBytes?: number;
+  urls?: string[];
+}> {
   const prep = live?.prepared;
   const config = prep?.config ?? build?.config ?? resolveConfig(site);
   const output = prep ? prep.output : filename(page.path);
@@ -475,7 +552,14 @@ export async function document(
   }
   function registerScope(scope: string) {
     const counts = new Map<number, number>();
-    return (path: string, mode: Mode, typed?: boolean, ref?: unknown, name?: string, suffix = ""): [number, [string, number]] => {
+    return (
+      path: string,
+      mode: Mode,
+      typed?: boolean,
+      ref?: unknown,
+      name?: string,
+      suffix = "",
+    ): [number, [string, number]] => {
       const id = registerId(path, mode, typed, ref, name, suffix);
       const index = counts.get(id) ?? 0;
       counts.set(id, index + 1);
@@ -485,7 +569,12 @@ export async function document(
   const register = registerScope("");
   const personalSlots: PersonalSlot[] = [];
   const personalToken = Bun.randomUUIDv7().slice(-12);
-  const personalStart = (load: PersonalLoad, error: DeferError | undefined, context: object, hasFallback: boolean): [number, string] => {
+  const personalStart = (
+    load: PersonalLoad,
+    error: DeferError | undefined,
+    context: object,
+    hasFallback: boolean,
+  ): [number, string] => {
     const id = personalSlots.length;
     const marker = hasFallback ? "" : `$p:${id}:${personalToken}`;
     personalSlots.push({ id, load, error, context, hasFallback, marker });
@@ -592,7 +681,9 @@ export async function document(
         get(target, prop, receiver) {
           if (prop === "set" || prop === "delete") {
             return () => {
-              throw new Error("Personal cannot modify cookies while streaming; set cookies in middleware, action, or an API route");
+              throw new Error(
+                "Personal cannot modify cookies while streaming; set cookies in middleware, action, or an API route",
+              );
             };
           }
           const val = Reflect.get(target, prop, target);
@@ -661,9 +752,10 @@ export async function document(
       async function* gen() {
         for (let i = 0; i < inOrderRuns.length; i++) {
           if (vac.signal.aborted) return;
-          const raw = typeof inOrderRuns[i] === "string"
-            ? (inOrderRuns[i] as string)
-            : await Promise.race([aborted, inOrderRuns[i] as Promise<string>]);
+          const raw =
+            typeof inOrderRuns[i] === "string"
+              ? (inOrderRuns[i] as string)
+              : await Promise.race([aborted, inOrderRuns[i] as Promise<string>]);
           if (raw === null) return;
           const partHtml = raw.includes("./") ? await localize(raw, []) : raw;
           yield partHtml + segments[i + 1];
@@ -672,7 +764,10 @@ export async function document(
           if (inOrderRuns.length) yield tailScript;
           const waiting = new Map<number, Promise<[number, string]>>();
           for (const { id, res } of outRuns) {
-            waiting.set(id, Promise.resolve(res).then((h) => [id, h]));
+            waiting.set(
+              id,
+              Promise.resolve(res).then((h) => [id, h]),
+            );
           }
           while (waiting.size && !vac.signal.aborted) {
             const next = await Promise.race([aborted, ...waiting.values()]);
@@ -696,15 +791,26 @@ export async function document(
   }
 
   // Live fast path: precomputed static shell with no local ./ references to rewrite.
-  if (prep && !bodyHtml.includes("./") && view.meta === undefined && view.head === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
+  if (
+    prep &&
+    !bodyHtml.includes("./") &&
+    view.meta === undefined &&
+    view.head === undefined &&
+    view.bodyAttrs === undefined &&
+    prep.defaultPrefix !== null
+  ) {
     if (hasPersonal && (!streams || !jobs.length)) {
-      const shell = (hasOutOfOrderPersonal ? prep.defaultDeferredPrefix! : prep.defaultPrefix) + bodyHtml + "</body></html>";
+      const shell =
+        (hasOutOfOrderPersonal ? prep.defaultDeferredPrefix! : prep.defaultPrefix) + bodyHtml + "</body></html>";
       const personal = makePersonalRenderer(shell, prep.entry, prep.crossOriginAttr);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return { html: stripPersonalMarkers(prep.defaultPrefix + bodyHtml + "</body></html>"), personal };
     }
     return deferred
-      ? { html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
+      ? {
+          html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr),
+          parts: parts("</body></html>"),
+        }
       : { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
   }
   const renderHead = (cached: string | null | undefined, node: ComponentChildren) =>
@@ -714,10 +820,24 @@ export async function document(
     renderHead(view.head === undefined ? prep?.pageHeadHtml : undefined, view.head ?? page.head),
   ]);
   const resolvedMeta = resolvePageMeta(
-    site, page, config, layouts, live ? live.view.meta : undefined, prep?.siteManifestPath, prep?.feedAlternates,
+    site,
+    page,
+    config,
+    layouts,
+    live ? live.view.meta : undefined,
+    prep?.siteManifestPath,
+    prep?.feedAlternates,
   );
   const headBase =
-    renderPageSeo(site, page, path, resolvedMeta, config, prep ? prep.errorPage : errorOutputs.has(output), prep ? prep.preview : isPreviewDeployment(site)) +
+    renderPageSeo(
+      site,
+      page,
+      path,
+      resolvedMeta,
+      config,
+      prep ? prep.errorPage : errorOutputs.has(output),
+      prep ? prep.preview : isPreviewDeployment(site),
+    ) +
     siteHeadHtml +
     pageHeadHtml;
 
@@ -729,10 +849,22 @@ export async function document(
       const shell = headBase + tagsStr + "</head><body>" + bodyHtml + "</body></html>";
       const personal = makePersonalRenderer(shell, prep.entry, prep.crossOriginAttr);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
-      return { html: stripPersonalMarkers(headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>"), personal };
+      return {
+        html: stripPersonalMarkers(headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>"),
+        personal,
+      };
     }
     return deferred
-      ? { html: headBase + prep.deferredTagsHtml + "</head>" + bodyTag + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr), parts: parts("</body></html>") }
+      ? {
+          html:
+            headBase +
+            prep.deferredTagsHtml +
+            "</head>" +
+            bodyTag +
+            bodyHtml +
+            deferredTail(prep.entry, prep.crossOriginAttr),
+          parts: parts("</body></html>"),
+        }
       : { html: headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
   }
 
@@ -747,7 +879,17 @@ export async function document(
   const html = headBase + "</head>" + bodyTag + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
   const signature = build?.next
-    ? hash(html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions, config.crossOrigin, config.basePath, config.trailingSlash]))
+    ? hash(
+        html +
+          JSON.stringify([
+            route.urls,
+            site.prefetch,
+            site.viewTransitions,
+            config.crossOrigin,
+            config.basePath,
+            config.trailingSlash,
+          ]),
+      )
     : "";
   const previous = build?.before?.pages.get(output);
   if (
@@ -790,7 +932,11 @@ export async function document(
           const asset = optimized?.asset ?? manifest.assets[key];
           if (!asset) throw new Error("Include local images and downloads in the static page body");
           if (page.render && build) manifest.assets[key] = asset;
-          if (!hint) el.setAttribute(attr, el.tagName === "meta" && site.origin ? new URL(asset.src, site.origin).href : asset.src);
+          if (!hint)
+            el.setAttribute(
+              attr,
+              el.tagName === "meta" && site.origin ? new URL(asset.src, site.origin).href : asset.src,
+            );
           if (attr !== "src" && !hint) return;
           const high = el.getAttribute("fetchpriority") === "high";
           if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
@@ -818,7 +964,9 @@ export async function document(
           }
           if (asset.avif) {
             const attrs = asset.avif.srcset ? ` sizes="${sizes}"` : "";
-            el.before(`<picture><source type="image/avif" srcset="${preferred.srcset ?? preferred.src}"${attrs}>`, { html: true });
+            el.before(`<picture><source type="image/avif" srcset="${preferred.srcset ?? preferred.src}"${attrs}>`, {
+              html: true,
+            });
             el.after("</picture>", { html: true });
           }
         },
@@ -858,7 +1006,11 @@ export async function document(
       // A nested part can only be placed after the one that contains it.
       const add = (owner: number) =>
         jobs.forEach((job, id) => {
-          if (job.owner === owner) waiting.set(id, job.html.then((partHtml) => [id, partHtml]));
+          if (job.owner === owner)
+            waiting.set(
+              id,
+              job.html.then((partHtml) => [id, partHtml]),
+            );
         });
       add(-1);
       while (waiting.size && !ac.signal.aborted) {

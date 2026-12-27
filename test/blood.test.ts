@@ -25,7 +25,7 @@ function hasPinnedBlood() {
 test("CLI rejects unknown engines and --engine blood rejects live sites and missing binaries", async () => {
   const bad = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--engine", "nope"]);
   expect(bad.exitCode).toBe(1);
-  expect(bad.stderr.toString()).toContain('Unknown engine: nope');
+  expect(bad.stderr.toString()).toContain("Unknown engine: nope");
 
   await write(
     "site.tsx",
@@ -156,14 +156,11 @@ test.skipIf(!hasPinnedBlood())(
 
     // Single-worker CLI start execs directly into the Blood binary.
     const execPort = 20000 + Math.floor(Math.random() * 20000);
-    const cli = Bun.spawn(
-      [process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--engine", "blood"],
-      {
-        env: { ...process.env, PORT: String(execPort), HOST: "127.0.0.1" },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--engine", "blood"], {
+      env: { ...process.env, PORT: String(execPort), HOST: "127.0.0.1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     try {
       let ok = false;
       for (let i = 0; i < 80; i++) {

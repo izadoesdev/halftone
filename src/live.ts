@@ -19,28 +19,31 @@ import {
   type PersonalRenderer,
   type StatusResponder,
 } from "./render";
-import { asset, createPrivateHeaderSet, privateMarkdown, privatePage, setHeaders, uncached, type Parts } from "./delivery";
-import { createAgentDetector, htmlLinkHeader, markdownLinkHeader, toMarkdownPath, wantsMarkdown, type AgentDetector } from "./negotiate";
+import {
+  asset,
+  createPrivateHeaderSet,
+  privateMarkdown,
+  privatePage,
+  setHeaders,
+  uncached,
+  type Parts,
+} from "./delivery";
+import {
+  createAgentDetector,
+  htmlLinkHeader,
+  markdownLinkHeader,
+  toMarkdownPath,
+  wantsMarkdown,
+  type AgentDetector,
+} from "./negotiate";
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
 import type { ResolvedConfig } from "./rules";
 import { tellWorkers } from "./workers";
-import {
-  Defer,
-  notFound,
-  redirect,
-  type Context,
-  type Page,
-  type Site,
-  type View,
-} from "./index";
+import { Defer, notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
 type Params = Record<string, string>;
 type RequestContext = { value: Context; send(response: Response): Response };
-type Handler = (
-  request: Request,
-  params?: Params,
-  current?: RequestContext,
-) => Response | Promise<Response>;
+type Handler = (request: Request, params?: Params, current?: RequestContext) => Response | Promise<Response>;
 /** A pattern with :name single-segment and *name catch-all segments, such as /shows/:city/ or /docs/*slug/. */
 export type Route = { path: string; methods: Record<string, Handler>; allow?: string };
 
@@ -87,9 +90,7 @@ function sameOrigin(request: Request) {
 }
 
 function isView(reply: unknown): reply is View {
-  return (
-    !!reply && typeof reply === "object" && !Array.isArray(reply) && !isValidElement(reply) && "body" in reply
-  );
+  return !!reply && typeof reply === "object" && !Array.isArray(reply) && !isValidElement(reply) && "body" in reply;
 }
 
 type SharedPair = {
@@ -104,7 +105,10 @@ const maxEntries = 1000;
 const explicitMdRequests = new WeakSet<Request>();
 
 /** Drop the shared copies of a page, for every query string, so the next visit renders it again. */
-export async function revalidate(path: string) { clear(path); await tellWorkers(path); }
+export async function revalidate(path: string) {
+  clear(path);
+  await tellWorkers(path);
+}
 export function clear(path: string) {
   const clean = (v: string) => v.replace(/\/?$/, "/");
   for (const url of entries.keys()) if (clean(new URL(url).pathname) === clean(path)) entries.delete(url);
@@ -116,8 +120,12 @@ function shared(
   page: (view: View, request: Request) => Promise<{ html: string; personal?: PersonalRenderer }>,
   config: ResolvedConfig,
   opts: {
-    preview: boolean; mdEnabled: boolean; detector: AgentDetector | null; varyHeader: string;
-    llmsPath?: string; origin?: string;
+    preview: boolean;
+    mdEnabled: boolean;
+    detector: AgentDetector | null;
+    varyHeader: string;
+    llmsPath?: string;
+    origin?: string;
     toMarkdown: (rawHtml: string, pagePath: string, params: Params, view: View) => Promise<string | null>;
   },
 ): Handler {
@@ -133,7 +141,9 @@ function shared(
       const htmlStr = rendered.html.includes("data-ai-only")
         ? (await import("./markdown")).stripAgentOnlyHtml(rendered.html)
         : rendered.html;
-      return { html: (req: Request) => privatePage(req, { html: htmlStr }, reply.status, reply.headers, config.compress) };
+      return {
+        html: (req: Request) => privatePage(req, { html: htmlStr }, reply.status, reply.headers, config.compress),
+      };
     }
     const renderedDoc = await page(reply, request);
     const rawHtml = renderedDoc.html;
@@ -142,11 +152,17 @@ function shared(
     const canonical = opts.origin ? buildCanonicalUrl(pagePath, opts.origin, config) : config.basePath + pagePath;
     let mdText: string | null = null;
     if (opts.mdEnabled) {
-      try { mdText = await opts.toMarkdown(rawHtml, pagePath, params, reply); } catch (err) { console.error(err); }
+      try {
+        mdText = await opts.toMarkdown(rawHtml, pagePath, params, reply);
+      } catch (err) {
+        console.error(err);
+      }
     }
     const extraPersonalHeaders = new Headers({
       ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
-      ...(mdText !== null ? { Vary: opts.varyHeader, Link: htmlLinkHeader(twinPath, config.basePath, opts.llmsPath) } : {}),
+      ...(mdText !== null
+        ? { Vary: opts.varyHeader, Link: htmlLinkHeader(twinPath, config.basePath, opts.llmsPath) }
+        : {}),
     });
     if (reply.headers) setHeaders(extraPersonalHeaders, reply.headers);
     if (extraPersonalHeaders.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
@@ -178,24 +194,49 @@ function shared(
       htmlAsset = () => new Response(null, { status: 500 });
     } else {
       const htmlHeaders = new Headers({
-        "Content-Type": "text/html;charset=utf-8", "Cache-Control": "public, no-cache", "X-Content-Type-Options": "nosniff",
+        "Content-Type": "text/html;charset=utf-8",
+        "Cache-Control": "public, no-cache",
+        "X-Content-Type-Options": "nosniff",
       });
       setHeaders(htmlHeaders, extraPersonalHeaders);
-      const cleanHtml = rawHtml.includes("data-ai-only") ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml) : rawHtml;
-      htmlAsset = await asset(config.compress ? uncached : undefined, new Blob([cleanHtml], { type: "text/html;charset=utf-8" }), Object.fromEntries(htmlHeaders), 200, { compress: config.compress });
+      const cleanHtml = rawHtml.includes("data-ai-only")
+        ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml)
+        : rawHtml;
+      htmlAsset = await asset(
+        config.compress ? uncached : undefined,
+        new Blob([cleanHtml], { type: "text/html;charset=utf-8" }),
+        Object.fromEntries(htmlHeaders),
+        200,
+        { compress: config.compress },
+      );
     }
     let markdown: Handler | undefined, markdownExplicit: Handler | undefined;
     if (mdText !== null) {
       const { estimateTokens } = await import("./markdown");
       const baseMd: Record<string, string> = {
-        "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "public, no-cache", "X-Content-Type-Options": "nosniff",
-        "X-Markdown-Tokens": String(estimateTokens(mdText)), Vary: opts.varyHeader,
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Cache-Control": "public, no-cache",
+        "X-Content-Type-Options": "nosniff",
+        "X-Markdown-Tokens": String(estimateTokens(mdText)),
+        Vary: opts.varyHeader,
         Link: markdownLinkHeader(canonical, config.basePath, opts.llmsPath),
         ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
       };
       [markdown, markdownExplicit] = await Promise.all([
-        asset(config.compress ? uncached : undefined, new Blob([mdText], { type: "text/markdown; charset=utf-8" }), baseMd, 200, { compress: config.compress }),
-        asset(config.compress ? uncached : undefined, new Blob([mdText], { type: "text/markdown; charset=utf-8" }), { ...baseMd, "X-Robots-Tag": opts.preview ? "noindex, nofollow" : "noindex" }, 200, { compress: config.compress }),
+        asset(
+          config.compress ? uncached : undefined,
+          new Blob([mdText], { type: "text/markdown; charset=utf-8" }),
+          baseMd,
+          200,
+          { compress: config.compress },
+        ),
+        asset(
+          config.compress ? uncached : undefined,
+          new Blob([mdText], { type: "text/markdown; charset=utf-8" }),
+          { ...baseMd, "X-Robots-Tag": opts.preview ? "noindex, nofollow" : "noindex" },
+          200,
+          { compress: config.compress },
+        ),
       ]);
     }
     const pair: SharedPair = { html: htmlAsset, personal: personalHandler, markdown, markdownExplicit };
@@ -207,18 +248,30 @@ function shared(
     const explicitMd = explicitMdRequests.has(request);
     const url = request.url;
     const entry = entries.get(url) ?? { expires: 0 };
-    entries.delete(url); entries.set(url, entry);
+    entries.delete(url);
+    entries.set(url, entry);
     if (entries.size > maxEntries) entries.delete(entries.keys().next().value!);
     if (Date.now() >= entry.expires) {
       const stale = !!entry.respond;
       entry.pending ??= refresh(url, entry, params)
-        .catch((err) => { if (!stale) throw err; entry.expires = Date.now() + Math.min(seconds, 5) * 1000; console.error(err); return entry.respond!; })
+        .catch((err) => {
+          if (!stale) throw err;
+          entry.expires = Date.now() + Math.min(seconds, 5) * 1000;
+          console.error(err);
+          return entry.respond!;
+        })
         .finally(() => (entry.pending = undefined));
     }
     const dispatch = (pair: SharedPair) =>
-      explicitMd ? (pair.markdownExplicit ? pair.markdownExplicit(request) : new Response("Page not found", { status: 404, headers: noStore }))
-        : pair.markdown && wantsMarkdown(request, opts.detector) ? pair.markdown(request)
-        : pair.personal ? pair.personal(request, params, passed) : pair.html(request);
+      explicitMd
+        ? pair.markdownExplicit
+          ? pair.markdownExplicit(request)
+          : new Response("Page not found", { status: 404, headers: noStore })
+        : pair.markdown && wantsMarkdown(request, opts.detector)
+          ? pair.markdown(request)
+          : pair.personal
+            ? pair.personal(request, params, passed)
+            : pair.html(request);
     return entry.respond ? dispatch(entry.respond) : entry.pending!.then(dispatch);
   };
 }
@@ -261,7 +314,9 @@ function pageRoute(
     request: Request,
     stream = false,
     visitor?: { request: Request; context: Context },
-  ): { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number } | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }> {
+  ):
+    | { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }
+    | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
     const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, visitor, prepared };
     const renderDoc = () =>
@@ -296,8 +351,12 @@ function pageRoute(
   function render(request: Request, value: Context, canStream = false): Response | View | Promise<Response | View> {
     let reply: unknown;
     if (ErrorComp) {
-      try { reply = page.render!(request, value); }
-      catch (err) { console.error(err); return errorView(err); }
+      try {
+        reply = page.render!(request, value);
+      } catch (err) {
+        console.error(err);
+        return errorView(err);
+      }
     } else {
       reply = page.render!(request, value);
     }
@@ -313,7 +372,9 @@ function pageRoute(
               if (norm instanceof Response) {
                 const loc = norm.headers.get("location");
                 if (loc && norm.status >= 300 && norm.status < 400 && /^(?:\/(?!\/)|https?:\/\/)/i.test(loc)) {
-                  return h(Fragment, null,
+                  return h(
+                    Fragment,
+                    null,
                     h("script", { dangerouslySetInnerHTML: { __html: `location.replace(${JSON.stringify(loc)})` } }),
                     h("noscript", null, h("meta", { httpEquiv: "refresh", content: `0;url=${loc}` })),
                   );
@@ -327,7 +388,12 @@ function pageRoute(
       }
       return (reply as Promise<unknown>).then(
         normalize,
-        ErrorComp ? (err) => { console.error(err); return errorView(err); } : undefined,
+        ErrorComp
+          ? (err) => {
+              console.error(err);
+              return errorView(err);
+            }
+          : undefined,
       );
     }
     return normalize(reply);
@@ -338,7 +404,12 @@ function pageRoute(
   const varyHeader = detector ? "Accept, User-Agent" : "Accept";
   const llmsPath = site.markdown !== false && site.llms !== false && !prepared.preview ? "/llms.txt" : undefined;
 
-  async function convertToMarkdown(rawHtml: string, pagePath: string, params: Params, view: View): Promise<string | null> {
+  async function convertToMarkdown(
+    rawHtml: string,
+    pagePath: string,
+    params: Params,
+    view: View,
+  ): Promise<string | null> {
     const resolved = resolveMetadata({
       layers: pageMetaLayers(site, prepared.layouts, page, view.meta),
       siteManifestPath: prepared.siteManifestPath,
@@ -353,8 +424,12 @@ function pageRoute(
     const { htmlToMarkdown } = await import("./markdown");
     const canonical = site.origin ? buildCanonicalUrl(pagePath, site.origin, config) : config.basePath + pagePath;
     return htmlToMarkdown(rawHtml, {
-      origin: site.origin, pagePath: config.basePath + pagePath,
-      title: resolved.title, description: resolved.description, canonicalUrl: canonical, frontmatter: mdFrontmatter,
+      origin: site.origin,
+      pagePath: config.basePath + pagePath,
+      title: resolved.title,
+      description: resolved.description,
+      canonicalUrl: canonical,
+      frontmatter: mdFrontmatter,
     });
   }
 
@@ -362,7 +437,9 @@ function pageRoute(
     !dynamic && (prepared.preview || mdEnabled)
       ? {
           ...(prepared.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
-          ...(mdEnabled ? { Vary: varyHeader, Link: htmlLinkHeader(toMarkdownPath(page.path), config.basePath, llmsPath) } : {}),
+          ...(mdEnabled
+            ? { Vary: varyHeader, Link: htmlLinkHeader(toMarkdownPath(page.path), config.basePath, llmsPath) }
+            : {}),
         }
       : undefined;
   const prebakedHtml = defaultHtmlExtras ? createPrivateHeaderSet(defaultHtmlExtras) : undefined;
@@ -379,14 +456,22 @@ function pageRoute(
     return h;
   }
 
-  function sendReply(reply: Response | View, request: Request, current: RequestContext, flush: boolean, visitor: Request): Response | Promise<Response> {
+  function sendReply(
+    reply: Response | View,
+    request: Request,
+    current: RequestContext,
+    flush: boolean,
+    visitor: Request,
+  ): Response | Promise<Response> {
     const out = (res: Response) => (flush ? current.send(res) : res);
     if (reply instanceof Response) return out(reply);
     const explicitMd = explicitMdRequests.has(visitor);
     const negotiatedMd = !explicitMd && mdEnabled && wantsMarkdown(visitor, detector);
     const pagePath = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
-    const notFoundRes = () => out(toStatusResponse(notFound) ?? new Response("Page not found", { status: 404, headers: noStore }));
-    const stripAi = async (s: string) => (s.includes("data-ai-only") ? (await import("./markdown")).stripAgentOnlyHtml(s) : s);
+    const notFoundRes = () =>
+      out(toStatusResponse(notFound) ?? new Response("Page not found", { status: 404, headers: noStore }));
+    const stripAi = async (s: string) =>
+      s.includes("data-ai-only") ? (await import("./markdown")).stripAgentOnlyHtml(s) : s;
 
     if (explicitMd || negotiatedMd) {
       if (!mdEnabled) {
@@ -400,28 +485,61 @@ function pageRoute(
             } else {
               const hdrs = new Headers(reply.headers);
               for (const [k, v] of Object.entries(
-                await mdHeaders(pagePath, md, { config, origin: site.origin, vary: varyHeader, llmsPath, preview: prepared.preview, explicit: explicitMd }),
-              )) hdrs.set(k, v);
+                await mdHeaders(pagePath, md, {
+                  config,
+                  origin: site.origin,
+                  vary: varyHeader,
+                  llmsPath,
+                  preview: prepared.preview,
+                  explicit: explicitMd,
+                }),
+              ))
+                hdrs.set(k, v);
               return out(privateMarkdown(visitor, md, reply.status, hdrs, config.compress));
             }
           } catch (err) {
             console.error(err);
             if (explicitMd) {
-              return out(new Response("Markdown conversion failed", { status: 503, headers: { ...noStore, "Retry-After": "30" } }));
+              return out(
+                new Response("Markdown conversion failed", {
+                  status: 503,
+                  headers: { ...noStore, "Retry-After": "30" },
+                }),
+              );
             }
           }
-          return out(privatePage(visitor, { html: await stripAi(doc.html) }, reply.status, htmlExtras(reply.headers, pagePath, false), config.compress));
+          return out(
+            privatePage(
+              visitor,
+              { html: await stripAi(doc.html) },
+              reply.status,
+              htmlExtras(reply.headers, pagePath, false),
+              config.compress,
+            ),
+          );
         });
       }
     }
 
-    const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate, { request: visitor, context: current.value });
+    const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate, {
+      request: visitor,
+      context: current.value,
+    });
     const includeLink = mdEnabled && (reply.status ?? 200) === 200;
     const usePrebaked = includeLink && !reply.headers && !!prebakedHtml;
     const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink);
     const baked = usePrebaked ? prebakedHtml : undefined;
     const sendHtml = async (doc: { html: string; parts?: Parts; status?: number }) =>
-      out(privatePage(visitor, { html: await stripAi(doc.html), parts: doc.parts }, doc.status ?? reply.status, extraHeaders, config.compress, baked));
+      out(
+        privatePage(
+          visitor,
+          { html: await stripAi(doc.html), parts: doc.parts },
+          doc.status ?? reply.status,
+          extraHeaders,
+          config.compress,
+          baked,
+        ),
+      );
     if ("then" in rendered) return rendered.then(sendHtml);
     if (rendered.html.includes("data-ai-only")) return sendHtml(rendered);
     return out(privatePage(visitor, rendered, rendered.status ?? reply.status, extraHeaders, config.compress, baked));
@@ -432,7 +550,11 @@ function pageRoute(
     flush: boolean,
     visitor = request,
   ): Response | Promise<Response> {
-    const canStream = request.method !== "HEAD" && !page.revalidate && !explicitMdRequests.has(visitor) && !(mdEnabled && wantsMarkdown(visitor, detector));
+    const canStream =
+      request.method !== "HEAD" &&
+      !page.revalidate &&
+      !explicitMdRequests.has(visitor) &&
+      !(mdEnabled && wantsMarkdown(visitor, detector));
     const reply = render(request, current.value, canStream);
     if ("then" in reply) return reply.then((r) => sendReply(r, request, current, flush, visitor));
     return sendReply(reply, request, current, flush, visitor);
@@ -449,15 +571,25 @@ function pageRoute(
   });
 
   const staticPersonal = !page.render && !!prepared.route.personal;
-  const GET: Handler = page.revalidate || staticPersonal
-    ? shared(
-        page.revalidate ?? 86400 * 365,
-        (request, params) => Promise.resolve(staticPersonal ? { body: page.body } : render(request, anonymous(params))),
-        (view, request) => Promise.resolve(html(view, request)),
-        config,
-        { preview: prepared.preview, mdEnabled, detector, varyHeader, llmsPath, origin: site.origin, toMarkdown: convertToMarkdown },
-      )
-    : (request, params = emptyParams, passed) => fresh(request, passed ?? new ReqContext(request, params), !passed);
+  const GET: Handler =
+    page.revalidate || staticPersonal
+      ? shared(
+          page.revalidate ?? 86400 * 365,
+          (request, params) =>
+            Promise.resolve(staticPersonal ? { body: page.body } : render(request, anonymous(params))),
+          (view, request) => Promise.resolve(html(view, request)),
+          config,
+          {
+            preview: prepared.preview,
+            mdEnabled,
+            detector,
+            varyHeader,
+            llmsPath,
+            origin: site.origin,
+            toMarkdown: convertToMarkdown,
+          },
+        )
+      : (request, params = emptyParams, passed) => fresh(request, passed ?? new ReqContext(request, params), !passed);
   const methods: Route["methods"] = { GET };
   const { action } = page;
   if (action)
@@ -486,10 +618,7 @@ function pageRoute(
 }
 
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-type Endpoint = Record<
-  string,
-  ((request: Request, context: Context) => Response | Promise<Response>) | undefined
->;
+type Endpoint = Record<string, ((request: Request, context: Context) => Response | Promise<Response>) | undefined>;
 const endpointFile =
   /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
 
@@ -509,9 +638,7 @@ export function scanEndpoints(root: string, srcDir: string) {
 
 async function endpoints(root: string, srcDir: string) {
   const found = scanEndpoints(root, srcDir);
-  const modules = await Promise.all(
-    found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>),
-  );
+  const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
   return found.map(({ name }, index): Route => {
     const endpoint = modules[index];
     const allowed = verbs.filter((verb) => endpoint[verb]);
@@ -546,7 +673,11 @@ export async function serverRoutes(root: string, files?: Files) {
   ]);
   const file = read(manifestPath);
 
-  const manifestExists = file ? (files ? file.size > 0 : (await (file as Bun.BunFile).exists()) && file.size > 0) : false;
+  const manifestExists = file
+    ? files
+      ? file.size > 0
+      : (await (file as Bun.BunFile).exists()) && file.size > 0
+    : false;
   const mdAliases = new Set<Route>();
   if (manifestExists && file) {
     const manifest: Manifest = JSON.parse(await file.text());
@@ -641,13 +772,19 @@ export function match(routes: Route[], pathname: string) {
         if (part !== parts[i]) continue search;
         continue;
       }
-      let seg = parts[i], pName = part.slice(1);
+      let seg = parts[i],
+        pName = part.slice(1);
       if (pName.endsWith(".md")) {
         if (!seg || !seg.endsWith(".md")) continue search;
-        seg = seg.slice(0, -3); pName = pName.slice(0, -3);
+        seg = seg.slice(0, -3);
+        pName = pName.slice(0, -3);
       }
       if (!seg) continue search;
-      try { params[pName] = decodeURIComponent(seg); } catch { continue search; }
+      try {
+        params[pName] = decodeURIComponent(seg);
+      } catch {
+        continue search;
+      }
     }
     if (catchAll) {
       const mdStar = !optional && starSegment.endsWith(".md");
@@ -659,9 +796,16 @@ export function match(routes: Route[], pathname: string) {
         const decoded: string[] = [];
         for (let r = 0; r < rest.length; r++) {
           let seg = rest[r];
-          if (mdStar && r === rest.length - 1) { if (!seg.endsWith(".md")) continue search; seg = seg.slice(0, -3); }
+          if (mdStar && r === rest.length - 1) {
+            if (!seg.endsWith(".md")) continue search;
+            seg = seg.slice(0, -3);
+          }
           if (!seg) continue search;
-          try { decoded.push(decodeURIComponent(seg)); } catch { continue search; }
+          try {
+            decoded.push(decodeURIComponent(seg));
+          } catch {
+            continue search;
+          }
         }
         params[name] = decoded.join("/");
       }

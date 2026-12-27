@@ -18,7 +18,14 @@ export class IdScope extends Component<{
   }
 }
 
-export type IslandRegister = (path: string, mode: Mode, typed?: boolean, ref?: unknown, name?: string, suffix?: string) => [number, [string, number]];
+export type IslandRegister = (
+  path: string,
+  mode: Mode,
+  typed?: boolean,
+  ref?: unknown,
+  name?: string,
+  suffix?: string,
+) => [number, [string, number]];
 
 /** @internal One registry per document, including concurrent server renders. */
 export const Islands = /* @__PURE__ */ createContext<IslandRegister | "nested" | null>(null);

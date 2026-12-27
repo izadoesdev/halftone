@@ -15,7 +15,17 @@ export async function reportBuild(
 
   const origin = new URL(site.origin ?? "https://local.invalid").origin;
   if (publicPaths) {
-    for (const name of ["/favicon.ico", "/robots.txt", "/sitemap.xml", "/manifest.webmanifest", "/rss.xml", "/atom.xml", "/llms.txt", "/llms-full.txt"]) publicPaths.delete(name);
+    for (const name of [
+      "/favicon.ico",
+      "/robots.txt",
+      "/sitemap.xml",
+      "/manifest.webmanifest",
+      "/rss.xml",
+      "/atom.xml",
+      "/llms.txt",
+      "/llms-full.txt",
+    ])
+      publicPaths.delete(name);
   }
   const trackPublic = !!(publicPaths && publicPaths.size > 0);
   const htmlTexts = trackPublic ? new Map<string, string>() : undefined;
@@ -76,8 +86,7 @@ export async function reportBuild(
     }
     let transfer = 0;
     for (const url of initial) transfer += sizes.get(url) ?? 0;
-    if (publicPaths)
-      console.log(`  ${path}   HTML ${html.size} B   initial JS ${js} B   local transfer ${transfer} B`);
+    if (publicPaths) console.log(`  ${path}   HTML ${html.size} B   initial JS ${js} B   local transfer ${transfer} B`);
     if (site.maxTransferBytes !== undefined && transfer > site.maxTransferBytes)
       throw new Error(
         `${path} needs ${transfer} local transfer bytes, exceeding maxTransferBytes (${site.maxTransferBytes})`,
@@ -94,8 +103,7 @@ export async function reportBuild(
     }
     if (!publicPaths.size || !/\.(?:html|css|m?js)$/.test(name)) continue;
     const text = htmlTexts?.get(name) ?? (await file.text());
-    for (const [path] of text.matchAll(/\/(?:[\w-]+\/)*[\w.-]+\.\w+/g))
-      publicPaths.delete(path);
+    for (const [path] of text.matchAll(/\/(?:[\w-]+\/)*[\w.-]+\.\w+/g)) publicPaths.delete(path);
   }
   if (images) console.log("  Image files across all widths and formats", images, bytes, "B");
   for (const path of [...publicPaths].sort())

@@ -19,16 +19,25 @@ function editDistance(a: string, b: string): number {
 }
 
 function suggestCommand(input: string): string | undefined {
-  let best: string | undefined, bestDist = 3;
+  let best: string | undefined,
+    bestDist = 3;
   for (const cmd of COMMANDS) {
     const d = editDistance(input.toLowerCase(), cmd);
-    if (d < bestDist) { bestDist = d; best = cmd; }
+    if (d < bestDist) {
+      bestDist = d;
+      best = cmd;
+    }
   }
   return best;
 }
 
 function parseArgs(argv: string[]) {
-  let engine = Bun.env.BLOODJET_ENGINE ?? "bun", fast = false, json = false, agents = false, help = false, showVersion = false;
+  let engine = Bun.env.BLOODJET_ENGINE ?? "bun",
+    fast = false,
+    json = false,
+    agents = false,
+    help = false,
+    showVersion = false;
   let unknownFlag: string | undefined;
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -43,7 +52,17 @@ function parseArgs(argv: string[]) {
     else if (a.startsWith("-")) unknownFlag ??= a;
     else positional.push(a);
   }
-  return { command: positional[0], directory: positional[1] ?? ".", engine, fast, json, agents, help, showVersion, unknownFlag };
+  return {
+    command: positional[0],
+    directory: positional[1] ?? ".",
+    engine,
+    fast,
+    json,
+    agents,
+    help,
+    showVersion,
+    unknownFlag,
+  };
 }
 
 const HELP = `Bloodjet ${version}
@@ -62,7 +81,8 @@ On Linux, set WORKERS to a number or "max" to start one server process per CPU.
 Pass --engine blood on static sites to serve dist/ with the experimental native Blood listener.`;
 
 if (import.meta.main) {
-  const startedAt = performance.now(), rawArgv = Bun.argv.slice(2);
+  const startedAt = performance.now(),
+    rawArgv = Bun.argv.slice(2);
   if (rawArgv[0] === "check" || rawArgv[0] === "indexnow") {
     const sub = rawArgv[0];
     try {
@@ -81,7 +101,8 @@ if (import.meta.main) {
   }
 
   const { command, directory, engine, fast, json, agents, help, showVersion, unknownFlag } = parseArgs(rawArgv);
-  const root = resolve(directory), port = Number(Bun.env.PORT ?? 4381);
+  const root = resolve(directory),
+    port = Number(Bun.env.PORT ?? 4381);
   const isWorker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;
   const failCli = (error: unknown, fix: string, code = 1) => {
     const msg = error instanceof Error ? error.message : String(error);
@@ -91,17 +112,36 @@ if (import.meta.main) {
   };
 
   if (unknownFlag) failCli(`Unknown option: ${unknownFlag}`, 'Run "bloodjet --help" to see supported flags.');
-  else if (showVersion && !command) console.log(json ? JSON.stringify({ ok: true, name: "bloodjet", version }) : version);
+  else if (showVersion && !command)
+    console.log(json ? JSON.stringify({ ok: true, name: "bloodjet", version }) : version);
   else if (help || !command) console.log(json ? JSON.stringify({ ok: true, version, commands: COMMANDS }) : HELP);
   else if (command === "init") {
-    try { await (await import("./init")).init(directory, { agentsOnly: agents, json }); }
-    catch (err) { failCli(err, 'Pass an empty directory, or run "bloodjet init --agents" to add AGENTS.md safely.'); }
+    try {
+      await (await import("./init")).init(directory, { agentsOnly: agents, json });
+    } catch (err) {
+      failCli(err, 'Pass an empty directory, or run "bloodjet init --agents" to add AGENTS.md safely.');
+    }
   } else if (
-    !isWorker && (command === "build" || command === "dev" || (command === "start" && engine !== "blood")) &&
-    root !== process.cwd() && (await Bun.file(root + "/tsconfig.json").exists()) && !(await Bun.file(process.cwd() + "/tsconfig.json").exists())
+    !isWorker &&
+    (command === "build" || command === "dev" || (command === "start" && engine !== "blood")) &&
+    root !== process.cwd() &&
+    (await Bun.file(root + "/tsconfig.json").exists()) &&
+    !(await Bun.file(process.cwd() + "/tsconfig.json").exists())
   ) {
     const child = Bun.spawn(
-      [process.execPath, "--cwd", root, ...process.execArgv, import.meta.path, command, root, "--engine", engine, ...(fast ? ["--fast"] : []), ...(json ? ["--json"] : [])],
+      [
+        process.execPath,
+        "--cwd",
+        root,
+        ...process.execArgv,
+        import.meta.path,
+        command,
+        root,
+        "--engine",
+        engine,
+        ...(fast ? ["--fast"] : []),
+        ...(json ? ["--json"] : []),
+      ],
       { stdio: ["inherit", "inherit", "inherit"] },
     );
     const forward = (s: NodeJS.Signals) => child.kill(s);
@@ -109,11 +149,14 @@ if (import.meta.main) {
     process.on("SIGINT", forward);
     process.exitCode = await child.exited;
   } else if (command === "build") {
-    try { await (await import("./build")).publish(root, { fast, json }); }
-    catch (err) {
+    try {
+      await (await import("./build")).publish(root, { fast, json });
+    } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!json && msg.startsWith("Site.middleware covers static")) { console.error(msg); process.exitCode = 1; }
-      else failCli(err, "Check site.tsx for syntax, route, or asset errors, then re-run bloodjet build.");
+      if (!json && msg.startsWith("Site.middleware covers static")) {
+        console.error(msg);
+        process.exitCode = 1;
+      } else failCli(err, "Check site.tsx for syntax, route, or asset errors, then re-run bloodjet build.");
     }
   } else if (command === "start" && engine !== "bun" && engine !== "blood") {
     console.error(`Unknown engine: ${engine} (expected "bun" or "blood")`);
@@ -145,6 +188,11 @@ if (import.meta.main) {
     process.once("SIGTERM", () => server.stop().then(() => process.exit()));
   } else {
     const hint = suggestCommand(command);
-    failCli(`Unknown command: ${command}`, hint ? `Did you mean "${hint}"? Run "bloodjet --help" for usage.` : 'Run "bloodjet --help" for available commands.');
+    failCli(
+      `Unknown command: ${command}`,
+      hint
+        ? `Did you mean "${hint}"? Run "bloodjet --help" for usage.`
+        : 'Run "bloodjet --help" for available commands.',
+    );
   }
 }

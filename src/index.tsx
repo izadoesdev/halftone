@@ -1,29 +1,30 @@
 /** @jsxImportSource preact */
-import {
-  Component,
-  Fragment,
-  h,
-  type ComponentChildren,
-  type ComponentType,
-  type JSX,
-} from "preact";
+import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
 import { Deferred, IdScope, Islands, PersonalCtx, type DeferError, type Mode, type PersonalLoad } from "./internal";
 import { encodeProps } from "./props";
-import type {
-  HeaderRule,
-  RedirectRule,
-  RewriteRule,
-  RuleCondition,
-  StaticGenerationConfig,
-} from "./rules";
+import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, StaticGenerationConfig } from "./rules";
 
 import type { SiteFeedsConfig } from "./feeds";
 import type { LlmsConfig } from "./llms";
 import type { UserAgentDetectionConfig } from "./negotiate";
 import type { Metadata, WebManifest } from "./seo";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
-export type { HeaderRule, LlmsConfig, Metadata, PageSitemapConfig, RedirectRule, RewriteRule, RobotsConfig, RuleCondition, SiteFeedsConfig, SitemapConfig, StaticGenerationConfig, UserAgentDetectionConfig, WebManifest };
+export type {
+  HeaderRule,
+  LlmsConfig,
+  Metadata,
+  PageSitemapConfig,
+  RedirectRule,
+  RewriteRule,
+  RobotsConfig,
+  RuleCondition,
+  SiteFeedsConfig,
+  SitemapConfig,
+  StaticGenerationConfig,
+  UserAgentDetectionConfig,
+  WebManifest,
+};
 export { withMeta } from "./seo";
 
 /** What a live page or endpoint knows about the current request. */
@@ -105,7 +106,10 @@ export interface Page {
   /** Route error boundary rendered when render() or SSR throws. */
   error?: ComponentType<{ error: Error }>;
   /** Hand-written Markdown twin string/function, or `false` to opt out. */
-  markdown?: false | string | ((ctx: { path: string; html: string; params: Record<string, string> }) => string | Promise<string>);
+  markdown?:
+    | false
+    | string
+    | ((ctx: { path: string; html: string; params: Record<string, string> }) => string | Promise<string>);
   /** Per-page llms.txt options, or `false` to exclude from llms.txt & llms-full.txt. */
   llms?: false | { section?: string; description?: string };
 }
@@ -196,12 +200,7 @@ export function Image({ src, alt, priority, widths, ...props }: ImageProps) {
 }
 
 /** The same responsive hint as a priority Image, usable inside an inert template. */
-export function ImagePreload({
-  src,
-  width,
-  widths,
-  sizes,
-}: Pick<ImageProps, "src" | "width" | "widths" | "sizes">) {
+export function ImagePreload({ src, width, widths, sizes }: Pick<ImageProps, "src" | "width" | "widths" | "sizes">) {
   return (
     <link
       rel="preload"
@@ -235,9 +234,7 @@ export class ErrorBoundary extends Component<
     const { error } = this.state;
     if (!error) return this.props.children;
     const { fallback } = this.props;
-    return typeof fallback === "function"
-      ? fallback(error, () => this.setState({ error: null }))
-      : fallback;
+    return typeof fallback === "function" ? fallback(error, () => this.setState({ error: null })) : fallback;
   }
 }
 

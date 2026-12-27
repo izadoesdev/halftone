@@ -8,7 +8,10 @@ import { clientPropsDecoder, decodeProps, encodeProps } from "../src/props";
 const CHROMIUM = Bun.which("chromium") ?? Bun.which("chromium-browser") ?? Bun.which("google-chrome");
 
 type BrowserHandle = {
-  openPage(url: string, opts?: { width?: number; height?: number }): Promise<{
+  openPage(
+    url: string,
+    opts?: { width?: number; height?: number },
+  ): Promise<{
     evalJs<T = unknown>(expression: string): Promise<T>;
     resize(width: number, height: number): Promise<void>;
     errors: string[];
@@ -37,7 +40,8 @@ async function launchBrowser(): Promise<BrowserHandle> {
   );
   const reader = proc.stderr.getReader();
   const dec = new TextDecoder();
-  let buf = "", wsUrl = "";
+  let buf = "",
+    wsUrl = "";
   while (!wsUrl) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -69,7 +73,9 @@ async function launchBrowser(): Promise<BrowserHandle> {
         if (msg.error) p.rej(new Error(msg.error.message));
         else p.res(msg.result);
       } else if (msg.method === "Runtime.exceptionThrown") {
-        errors.push(msg.params.exceptionDetails?.exception?.description || msg.params.exceptionDetails?.text || "exception");
+        errors.push(
+          msg.params.exceptionDetails?.exception?.description || msg.params.exceptionDetails?.text || "exception",
+        );
       }
     };
     const send = (method: string, params?: Record<string, unknown>) =>
@@ -123,7 +129,8 @@ async function launchBrowser(): Promise<BrowserHandle> {
 
 let browser: BrowserHandle | undefined;
 let browserPromise: Promise<BrowserHandle | undefined> | undefined;
-const getBrowser = () => (browserPromise ??= CHROMIUM ? launchBrowser().then((b) => (browser = b)) : Promise.resolve(undefined));
+const getBrowser = () =>
+  (browserPromise ??= CHROMIUM ? launchBrowser().then((b) => (browser = b)) : Promise.resolve(undefined));
 afterAll(async () => {
   await browser?.close();
 });
@@ -139,12 +146,15 @@ afterEach(() => rm(root, { force: true, recursive: true }));
 test("typed props codec round-trips Date, Map, Set, URL, RegExp, BigInt, Uint8Array, undefined, special numbers, and $t collisions", () => {
   const clientDecode = new Function("s", clientPropsDecoder + "return $d(s);") as (s: string) => Record<string, any>;
   const input = {
-    text: '</script><script>window.__xss=1</script><!-- -->\u2028\u2029',
+    text: "</script><script>window.__xss=1</script><!-- -->\u2028\u2029",
     undefProp: undefined,
     arr: [1, undefined, null, new Date("2026-06-15T12:00:00Z")],
     date: new Date("2026-01-01T00:00:00Z"),
     badDate: new Date(NaN),
-    map: new Map<unknown, unknown>([["k", new Set([1n, 2n])], [new Date("2026-02-02T00:00:00Z"), undefined]]),
+    map: new Map<unknown, unknown>([
+      ["k", new Set([1n, 2n])],
+      [new Date("2026-02-02T00:00:00Z"), undefined],
+    ]),
     set: new Set(["a", undefined]),
     url: new URL("https://example.org/a?b=1"),
     re: /foo\d+/gi,
@@ -237,9 +247,13 @@ test("ErrorBoundary, Page.error, and Page.loading handle sync/async/SSR failures
     const get = (p: string, init?: RequestInit) => fetch(new URL(p, server.url), { redirect: "manual", ...init });
 
     const home = await (await get("/")).text();
-    expect(home).toContain('<p data-eb>Subtree: widget-failed</p>');
+    expect(home).toContain("<p data-eb>Subtree: widget-failed</p>");
 
-    for (const [path, msg] of [["/sync-err/", "sync-boom"], ["/async-err/", "async-boom"], ["/ssr-err/", "ssr-boom"]] as const) {
+    for (const [path, msg] of [
+      ["/sync-err/", "sync-boom"],
+      ["/async-err/", "async-boom"],
+      ["/ssr-err/", "ssr-boom"],
+    ] as const) {
       const res = await get(path);
       expect(res.status).toBe(500);
       const html = await res.text();
@@ -312,7 +326,10 @@ test("Defer aborts cleanly on client disconnect, survives failing error fallback
     for (const enc of ["identity", "gzip"]) {
       const ac = new AbortController();
       try {
-        const res = await fetch(new URL("/abort/", server.url), { signal: ac.signal, headers: { "Accept-Encoding": enc } });
+        const res = await fetch(new URL("/abort/", server.url), {
+          signal: ac.signal,
+          headers: { "Accept-Encoding": enc },
+        });
         const reader = res.body!.getReader();
         const first = await reader.read();
         expect(first.value?.byteLength).toBeGreaterThan(0);
@@ -557,7 +574,9 @@ test.skipIf(!CHROMIUM)(
 
       // 2. Typed props + large 200KB props + script-closing XSS safety
       expect(await page.evalJs(`document.getElementById("typed-out").dataset.ok`)).toBe("true");
-      expect(await page.evalJs(`document.getElementById("typed-out").textContent`)).toBe('</script><script>window.__xss=1</script><!-- -->');
+      expect(await page.evalJs(`document.getElementById("typed-out").textContent`)).toBe(
+        "</script><script>window.__xss=1</script><!-- -->",
+      );
       expect(await page.evalJs(`Boolean(window.__xss)`)).toBe(false);
 
       // 3. Client-only island replaced fallback cleanly and is interactive
@@ -668,7 +687,9 @@ test("named island exports work in build/start/dev (including multiple per file)
       using server = await open(root, 0);
       const page = await browser!.openPage(server.url.href);
       await Bun.sleep(500);
-      await page.evalJs(`document.getElementById("named-btn").click(); document.getElementById("pair-a").click(); document.getElementById("pair-b").click();`);
+      await page.evalJs(
+        `document.getElementById("named-btn").click(); document.getElementById("pair-a").click(); document.getElementById("pair-b").click();`,
+      );
       await Bun.sleep(100);
       expect(await page.evalJs(`document.getElementById("named-btn").textContent`)).toBe("Hi:1");
       expect(await page.evalJs(`document.getElementById("pair-a").textContent`)).toBe("A:3");
@@ -680,18 +701,33 @@ test("named island exports work in build/start/dev (including multiple per file)
   // Unexported island -> actionable error naming file & fix (never bare "Bundle failed")
   const r2 = import.meta.dir + "/.render-err-" + Bun.randomUUIDv7();
   try {
-    await Bun.write(r2 + "/local.tsx", `import { island } from "bloodjet"; const Secret = island(import.meta, function Secret() { return <b/>; }); export const Wrap = () => <Secret />;`);
-    await Bun.write(r2 + "/site.tsx", `import { Wrap } from "./local"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Wrap /> }] };`);
+    await Bun.write(
+      r2 + "/local.tsx",
+      `import { island } from "bloodjet"; const Secret = island(import.meta, function Secret() { return <b/>; }); export const Wrap = () => <Secret />;`,
+    );
+    await Bun.write(
+      r2 + "/site.tsx",
+      `import { Wrap } from "./local"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Wrap /> }] };`,
+    );
     await expect(publish(r2)).rejects.toThrow(/Island "Secret" in local\.tsx is not exported/);
 
     // Enhance script missing default export -> clear error
     await Bun.write(r2 + "/bad-enh.ts", `export const attach = () => {};`);
-    await Bun.write(r2 + "/site.tsx", `import { enhance } from "bloodjet"; const E = enhance(import.meta, () => <b/>, "./bad-enh.ts"); export default { pages: [{ path: "/", meta: { title: "E" }, body: <E /> }] };`);
+    await Bun.write(
+      r2 + "/site.tsx",
+      `import { enhance } from "bloodjet"; const E = enhance(import.meta, () => <b/>, "./bad-enh.ts"); export default { pages: [{ path: "/", meta: { title: "E" }, body: <E /> }] };`,
+    );
     await expect(publish(r2)).rejects.toThrow(/Enhance client "bad-enh\.ts" must have a default export/);
 
     // Broken import inside island -> formatted with file & reason, not bare "Bundle failed"
-    await Bun.write(r2 + "/broken.tsx", `import { island } from "bloodjet"; import nope from "./missing-mod"; export const Broken = island(import.meta, () => <b>{String(nope)}</b>);`);
-    await Bun.write(r2 + "/site.tsx", `import { Broken } from "./broken"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Broken /> }] };`);
+    await Bun.write(
+      r2 + "/broken.tsx",
+      `import { island } from "bloodjet"; import nope from "./missing-mod"; export const Broken = island(import.meta, () => <b>{String(nope)}</b>);`,
+    );
+    await Bun.write(
+      r2 + "/site.tsx",
+      `import { Broken } from "./broken"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Broken /> }] };`,
+    );
     await expect(publish(r2)).rejects.toThrow(/broken\.tsx.*missing-mod/);
   } finally {
     await rm(r2, { recursive: true, force: true });
@@ -896,7 +932,9 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
       await page.close();
       // Pass Cookie directly via fresh page using a tiny navigation with cookie set on origin
       const p2 = await browser!.openPage(new URL("/", server.url).href);
-      await p2.evalJs(`document.cookie = "user=chloe; path=/"; document.cookie = "cart=7; path=/"; location.href = "/shop/";`);
+      await p2.evalJs(
+        `document.cookie = "user=chloe; path=/"; document.cookie = "cart=7; path=/"; location.href = "/shop/";`,
+      );
       await Bun.sleep(500);
       expect(await p2.evalJs(`document.body.textContent`)).toContain("Bag (chloe:7)");
       await p2.evalJs(`document.getElementById("cart-badge").click()`);

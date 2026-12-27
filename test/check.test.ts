@@ -123,10 +123,13 @@ test("bloodjet check detects all SEO & integrity defects with page, sourceFile, 
   expect(parsed.schema).toBe(1);
   expect(parsed.errors).toBeGreaterThan(0);
 
-  const passProc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "check", root, "--fail-on", "none"], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const passProc = Bun.spawn(
+    [process.execPath, import.meta.dir + "/../src/cli.ts", "check", root, "--fail-on", "none"],
+    {
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
   expect(await passProc.exited).toBe(0);
 });
 

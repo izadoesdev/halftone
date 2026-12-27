@@ -124,7 +124,9 @@ test("sitemaps emit true lastmod, dynamic params, images, hreflang, omit noindex
     expect(allShards).toContain("<loc>https://acme.example/blog/v2-notes/</loc>");
     expect(allShards).toContain("<loc>https://acme.example/changelog/</loc>");
     expect(allShards).toContain("<image:image><image:loc>https://cdn.acme.example/home.png</image:loc></image:image>");
-    expect(allShards).toContain("<image:image><image:loc>https://cdn.acme.example/launch.png</image:loc></image:image>");
+    expect(allShards).toContain(
+      "<image:image><image:loc>https://cdn.acme.example/launch.png</image:loc></image:image>",
+    );
     expect(allShards).toContain('hreflang="fr" href="https://acme.example/fr/"');
     // Excluded: noindex, excluded prefix, sitemap: false, 404
     expect(allShards).not.toContain("/secret/");
@@ -148,8 +150,12 @@ test("sitemaps emit true lastmod, dynamic params, images, hreflang, omit noindex
 
     // RSS & Atom feeds emitted and linked in <head>
     const homeHtml = await (await get("/")).text();
-    expect(homeHtml).toContain('<link rel="alternate" type="application/rss+xml" href="https://acme.example/rss.xml"/>');
-    expect(homeHtml).toContain('<link rel="alternate" type="application/atom+xml" href="https://acme.example/atom.xml"/>');
+    expect(homeHtml).toContain(
+      '<link rel="alternate" type="application/rss+xml" href="https://acme.example/rss.xml"/>',
+    );
+    expect(homeHtml).toContain(
+      '<link rel="alternate" type="application/atom+xml" href="https://acme.example/atom.xml"/>',
+    );
 
     const rssRes = await get("/rss.xml");
     expect(rssRes.status).toBe(200);
@@ -162,7 +168,7 @@ test("sitemaps emit true lastmod, dynamic params, images, hreflang, omit noindex
     expect(atomRes.status).toBe(200);
     expect(atomRes.headers.get("content-type")).toContain("application/atom+xml");
     const atomXml = await atomRes.text();
-    expect(atomXml).toContain("<feed xmlns=\"http://www.w3.org/2005/Atom\">");
+    expect(atomXml).toContain('<feed xmlns="http://www.w3.org/2005/Atom">');
     expect(atomXml).toContain("<author><name>Acme Team</name></author>");
   }
 
@@ -243,7 +249,16 @@ test("IndexNow validates keys/hosts, supports dry-run and real POST batching, an
     );
     await publish(root);
     const proc = Bun.spawn(
-      [process.execPath, import.meta.dir + "/../src/cli.ts", "indexnow", root, "--key", "valid-key-123456", "--dry-run", "--json"],
+      [
+        process.execPath,
+        import.meta.dir + "/../src/cli.ts",
+        "indexnow",
+        root,
+        "--key",
+        "valid-key-123456",
+        "--dry-run",
+        "--json",
+      ],
       { stdout: "pipe", stderr: "pipe" },
     );
     const out = await new Response(proc.stdout).text();
@@ -258,7 +273,10 @@ test("IndexNow validates keys/hosts, supports dry-run and real POST batching, an
 });
 
 test("sites without feeds or indexnow never load src/feeds.ts or src/indexnow.ts", async () => {
-  await write("site.tsx", `export default { origin: "https://acme.example", pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }] };`);
+  await write(
+    "site.tsx",
+    `export default { origin: "https://acme.example", pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }] };`,
+  );
   const proc = Bun.spawn(
     [
       process.execPath,

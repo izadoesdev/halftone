@@ -4,12 +4,7 @@ import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
 import { revalidate } from "../src/live";
-import {
-  createAgentDetector,
-  htmlToMarkdown,
-  negotiateAccept,
-  stripAgentOnlyHtml,
-} from "../src/seo-entry";
+import { createAgentDetector, htmlToMarkdown, negotiateAccept, stripAgentOnlyHtml } from "../src/seo-entry";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -168,8 +163,7 @@ test("static Markdown twins, negotiation, ETags, HEAD, compression, redirects, a
   await publish(root);
   for (const open of [start, dev]) {
     using server = await open(root, 0);
-    const get = (path: string, init?: RequestInit) =>
-      fetch(new URL(path, server.url), { redirect: "manual", ...init });
+    const get = (path: string, init?: RequestInit) => fetch(new URL(path, server.url), { redirect: "manual", ...init });
 
     // Browser gets HTML without data-ai-only, with Link + Vary (no User-Agent since UA detection is off!)
     const htmlRes = await get("/", { headers: { Accept: "text/html,*/*;q=0.8" } });
@@ -308,8 +302,7 @@ test("private live pages never leak via .md or Accept: text/markdown, Defer awai
 
   await publish(root);
   using server = await start(root, 0);
-  const get = (path: string, init?: RequestInit) =>
-    fetch(new URL(path, server.url), { redirect: "manual", ...init });
+  const get = (path: string, init?: RequestInit) => fetch(new URL(path, server.url), { redirect: "manual", ...init });
 
   // Unauthenticated access to /app/, /app.md, and /app/ Accept: text/markdown ALL redirect to /login/!
   expect((await get("/app/")).status).toBe(303);
@@ -479,7 +472,9 @@ test("middleware guards both static and live pages (and their .md twins), and om
   expect((await fetch(new URL("/account.md", server.url))).status).toBe(401);
   expect((await fetch(new URL("/account/", server.url), { headers: { Accept: "text/markdown" } })).status).toBe(401);
   // llms-full.txt is omitted by default when Site.middleware is set
-  expect((await fetch(new URL("/llms-full.txt", server.url), { headers: { Authorization: "Bearer ok" } })).status).toBe(404);
+  expect((await fetch(new URL("/llms-full.txt", server.url), { headers: { Authorization: "Bearer ok" } })).status).toBe(
+    404,
+  );
   const sitemap = await (await fetch(new URL("/sitemap.xml", server.url))).text();
   expect(sitemap).not.toContain("/account/");
 });
@@ -508,7 +503,9 @@ test("sites with markdown: false never load src/markdown.ts or src/llms.ts durin
 });
 
 test("htmlToMarkdown preserves image inside link without double-escaping and never hangs on malformed slash attributes", () => {
-  const md = htmlToMarkdown('<main><a href="/product/x"><img src="https://x.test/a.png" alt="Tee" />Tee [XL]</a></main>');
+  const md = htmlToMarkdown(
+    '<main><a href="/product/x"><img src="https://x.test/a.png" alt="Tee" />Tee [XL]</a></main>',
+  );
   expect(md).toBe("[![Tee](https://x.test/a.png)Tee \\[XL\\]](/product/x)\n");
 });
 

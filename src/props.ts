@@ -6,7 +6,10 @@ const fail = (path: string, key: string, msg = "must be JSON data"): never => {
 };
 
 /** Serialize island props with tagged support for Date, Map, Set, URL, RegExp, BigInt, Uint8Array, undefined, and special numbers. */
-export function encodeProps(props: object, path: string): { data: string; typed: boolean; value: Record<string, unknown> } {
+export function encodeProps(
+  props: object,
+  path: string,
+): { data: string; typed: boolean; value: Record<string, unknown> } {
   let typed = false;
   const seen = new WeakSet<object>();
   const tag = (t: string, v?: unknown) => ((typed = true), v === undefined ? { [TAG]: t } : { [TAG]: t, v });
@@ -28,8 +31,16 @@ export function encodeProps(props: object, path: string): { data: string; typed:
     seen.add(v);
     try {
       if (Array.isArray(v)) return Array.from({ length: v.length }, (_, i) => enc(v[i], `${key}[${i}]`));
-      if (v instanceof Map) return tag("M", [...v].map(([k, a], i) => [enc(k, `${key}.k[${i}]`), enc(a, `${key}.v[${i}]`)]));
-      if (v instanceof Set) return tag("S", [...v].map((a, i) => enc(a, `${key}[${i}]`)));
+      if (v instanceof Map)
+        return tag(
+          "M",
+          [...v].map(([k, a], i) => [enc(k, `${key}.k[${i}]`), enc(a, `${key}.v[${i}]`)]),
+        );
+      if (v instanceof Set)
+        return tag(
+          "S",
+          [...v].map((a, i) => enc(a, `${key}[${i}]`)),
+        );
       const proto = Object.getPrototypeOf(v);
       if (proto !== Object.prototype && proto !== null) fail(path, key);
       const out: Record<string, unknown> = {};
@@ -58,7 +69,8 @@ function revive(v: unknown): unknown {
   if (!v || typeof v !== "object") return v;
   if (Array.isArray(v)) return v.map(revive);
   const obj = v as Record<string, unknown>;
-  const t = obj[TAG], x = obj.v;
+  const t = obj[TAG],
+    x = obj.v;
   if (t) {
     if (t === "u") return undefined;
     if (t === "D") return x === "NaN" ? new Date(NaN) : new Date(x as string);
@@ -80,4 +92,5 @@ export function decodeProps(data: string): Record<string, unknown> {
 }
 
 /** Compact browser-side decoder emitted only when a page has live or typed island props. */
-export const clientPropsDecoder = "const $o=o=>{for(const k in o)o[k]=$w(o[k]);return o},$w=v=>{if(!v||typeof v!=\"object\")return v;if(Array.isArray(v))return v.map($w);const t=v.$t,x=v.v;if(t)return t==\"u\"?void 0:t==\"D\"?new Date(x==\"NaN\"?NaN:x):t==\"M\"?new Map(x.map(([k,a])=>[$w(k),$w(a)])):t==\"S\"?new Set(x.map($w)):t==\"B\"?BigInt(x):t==\"R\"?new RegExp(x[0],x[1]):t==\"L\"?new URL(x):t==\"U\"?Uint8Array.from(atob(x),c=>c.charCodeAt(0)):t==\"N\"?x==\"Inf\"?1/0:x==\"-Inf\"?-1/0:x==\"-0\"?-0:NaN:$o(x);return $o(v)},$d=s=>s.includes('\"$t\"')?$w(JSON.parse(s)):JSON.parse(s);";
+export const clientPropsDecoder =
+  'const $o=o=>{for(const k in o)o[k]=$w(o[k]);return o},$w=v=>{if(!v||typeof v!="object")return v;if(Array.isArray(v))return v.map($w);const t=v.$t,x=v.v;if(t)return t=="u"?void 0:t=="D"?new Date(x=="NaN"?NaN:x):t=="M"?new Map(x.map(([k,a])=>[$w(k),$w(a)])):t=="S"?new Set(x.map($w)):t=="B"?BigInt(x):t=="R"?new RegExp(x[0],x[1]):t=="L"?new URL(x):t=="U"?Uint8Array.from(atob(x),c=>c.charCodeAt(0)):t=="N"?x=="Inf"?1/0:x=="-Inf"?-1/0:x=="-0"?-0:NaN:$o(x);return $o(v)},$d=s=>s.includes(\'"$t"\')?$w(JSON.parse(s)):JSON.parse(s);';

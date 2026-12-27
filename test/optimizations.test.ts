@@ -207,7 +207,9 @@ test("probeImageSize parses PNG, JPEG (+EXIF orientation), GIF, WebP (VP8/VP8L/V
     .toBuffer();
   expect(probeImageSize(new Uint8Array(webpLossy), "webp")).toEqual({ width: 64, height: 48 });
 
-  const webpLossless = await sharp({ create: { width: 50, height: 30, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0.5 } } })
+  const webpLossless = await sharp({
+    create: { width: 50, height: 30, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0.5 } },
+  })
     .webp({ lossless: true })
     .toBuffer();
   expect(probeImageSize(new Uint8Array(webpLossless), "webp")).toEqual({ width: 50, height: 30 });
@@ -230,7 +232,10 @@ test("probeImageSize parses PNG, JPEG (+EXIF orientation), GIF, WebP (VP8/VP8L/V
 });
 
 test("bloodjet build --fast uses Brotli Q9 and produces valid compressed output", async () => {
-  const rules = Array.from({ length: 30 }, (_, i) => `.fast-rule-${i} { color: #${String(i).padStart(3, "0")}; padding: ${i}px; }`).join("\n");
+  const rules = Array.from(
+    { length: 30 },
+    (_, i) => `.fast-rule-${i} { color: #${String(i).padStart(3, "0")}; padding: ${i}px; }`,
+  ).join("\n");
   await write("style.css", rules);
   await write(
     "site.tsx",

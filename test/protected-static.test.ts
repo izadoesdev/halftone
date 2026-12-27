@@ -42,8 +42,7 @@ test("Site.middleware protects static pages, .md twins, Accept: text/markdown, H
   await publish(root);
   for (const open of [start, dev]) {
     using server = await open(root, 0);
-    const get = (path: string, init?: RequestInit) =>
-      fetch(server.url.origin + path, { redirect: "manual", ...init });
+    const get = (path: string, init?: RequestInit) => fetch(server.url.origin + path, { redirect: "manual", ...init });
 
     // Unauthenticated probes across static, live, .md, Accept, HEAD, encoded & doubled-slash paths MUST NEVER leak!
     const probes: [string, RequestInit?][] = [
@@ -132,8 +131,7 @@ test("Site.middlewareMatch keeps unmatched public static pages fast & public, om
   );
   await publish(root);
   using server = await start(root, 0);
-  const get = (path: string, init?: RequestInit) =>
-    fetch(server.url.origin + path, { redirect: "manual", ...init });
+  const get = (path: string, init?: RequestInit) => fetch(server.url.origin + path, { redirect: "manual", ...init });
 
   // Unmatched public static page keeps fast public path + ETag (not private, no-store)
   const about = await get("/about/");
@@ -188,8 +186,7 @@ test("middleware protects static pages with basePath and trailingSlash: false, a
   await publish(root);
   for (const open of [start, dev]) {
     using server = await open(root, 0);
-    const get = (path: string, init?: RequestInit) =>
-      fetch(server.url.origin + path, { redirect: "manual", ...init });
+    const get = (path: string, init?: RequestInit) => fetch(server.url.origin + path, { redirect: "manual", ...init });
 
     expect((await get("/app")).status).toBe(200);
     expect((await get("/app/members")).status).toBe(401);
@@ -336,13 +333,19 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
       hostname: "127.0.0.1",
       port,
       socket: {
-        data(_s, d) { buf += Buffer.from(d).toString("utf8"); },
+        data(_s, d) {
+          buf += Buffer.from(d).toString("utf8");
+        },
         open(s) {
           const h = hostHeader === null ? "" : `Host: ${hostHeader}\r\n`;
           s.write(`GET ${path} HTTP/${version}\r\n${h}Connection: close\r\n\r\n`);
         },
-        close() { closed = true; },
-        error() { closed = true; },
+        close() {
+          closed = true;
+        },
+        error() {
+          closed = true;
+        },
       },
     });
     for (let i = 0; i < 60 && !closed; i++) await Bun.sleep(5);
@@ -374,9 +377,22 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
 
     // 2. Real hosts (underscores for Docker/K8s, empty port x:, trailing dot, uppercase, IPv6) -> 200!
     for (const h of [
-      "example.com", "EXAMPLE.com", "example.com.", "web_app:3000", "my_service",
-      "_x.example.com", "xn--mnchen-3ya.de", `localhost:${port}`, "10.0.0.5",
-      `[::1]:${port}`, "a.b-c.d", "x:80", "x:", "[::1]:", "a-.com", "-a.com",
+      "example.com",
+      "EXAMPLE.com",
+      "example.com.",
+      "web_app:3000",
+      "my_service",
+      "_x.example.com",
+      "xn--mnchen-3ya.de",
+      `localhost:${port}`,
+      "10.0.0.5",
+      `[::1]:${port}`,
+      "a.b-c.d",
+      "x:80",
+      "x:",
+      "[::1]:",
+      "a-.com",
+      "-a.com",
     ]) {
       expect((await rawGet(port, "/", h)).status).toBe(200);
       expect((await rawGet(port, "/live/", h)).status).toBe(200);

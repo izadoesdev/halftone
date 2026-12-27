@@ -32,12 +32,12 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
   expect(() => compileRules({ redirects: [{ from: "/crlf", to: "/ok\r\nX-Injected: 1" }] })).toThrow(
     /Invalid redirect/,
   );
-  expect(() =>
-    compileRules({ headers: [{ match: "/*", set: { "X-Bad": "val\r\nEvil: 1" } }] }),
-  ).toThrow(/Invalid header value/);
-  expect(() =>
-    compileRules({ headers: [{ match: "/*", set: { "Bad Header": "ok" } }] }),
-  ).toThrow(/Invalid header name/);
+  expect(() => compileRules({ headers: [{ match: "/*", set: { "X-Bad": "val\r\nEvil: 1" } }] })).toThrow(
+    /Invalid header value/,
+  );
+  expect(() => compileRules({ headers: [{ match: "/*", set: { "Bad Header": "ok" } }] })).toThrow(
+    /Invalid header name/,
+  );
 
   await write(
     "site.tsx",
@@ -73,12 +73,11 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
     expect(r308.headers.get("location")).toBe("/guides/a/b/c");
 
     // `when` condition requires all predicates (including host) to match
-    expect((await get("/vip?invite=1", { headers: { "x-tier": "gold", Host: "vip.example.test" } })).status).toBe(
-      308,
-    );
-    expect((await get("/vip?invite=1", { headers: { "x-tier": "gold", Cookie: "member=yes", Host: "wrong.example.test" } })).status).toBe(
-      308,
-    );
+    expect((await get("/vip?invite=1", { headers: { "x-tier": "gold", Host: "vip.example.test" } })).status).toBe(308);
+    expect(
+      (await get("/vip?invite=1", { headers: { "x-tier": "gold", Cookie: "member=yes", Host: "wrong.example.test" } }))
+        .status,
+    ).toBe(308);
     const matched = await get("/vip?invite=1", {
       headers: { "x-tier": "gold", Cookie: "member=yes", Host: "vip.example.test:4381" },
     });
@@ -469,7 +468,6 @@ test("trailingSlash: false serves paths without trailing slash", async () => {
     expect(docsSlash.status).toBe(308);
     expect(docsSlash.headers.get("location")).toBe("/docs/a/b");
   });
-
 });
 
 test("distDir supports custom relative paths and rejects traversal / absolute paths", async () => {
@@ -496,7 +494,7 @@ test("src/site.tsx auto-detection works, and rejects ambiguous (both) or missing
 
   // Works with src/site.tsx + src/style.css + src/api/
   await write("src/style.css", "body { color: teal; }");
-  await write("src/api/ping.ts", 'export const GET = () => Response.json({ ok: true });');
+  await write("src/api/ping.ts", "export const GET = () => Response.json({ ok: true });");
   await write(
     "src/site.tsx",
     `export default {
@@ -649,10 +647,7 @@ test("staticGeneration bounds concurrency and fails cleanly on timeout, then rec
     tracker.active = 0;
     tracker.maxActive = 0;
     tracker.delayMs = 15;
-    await write(
-      "site.tsx",
-      (await Bun.file(root + "/site.tsx").text()).replace("timeoutMs: 40", "timeoutMs: 500"),
-    );
+    await write("site.tsx", (await Bun.file(root + "/site.tsx").text()).replace("timeoutMs: 40", "timeoutMs: 500"));
     await publish(root);
     expect(tracker.maxActive).toBeLessThanOrEqual(2);
     expect(await Bun.file(root + "/dist/index.html").text()).toContain("<p>home</p>");
@@ -663,7 +658,10 @@ test("staticGeneration bounds concurrency and fails cleanly on timeout, then rec
 });
 
 test("basePath + trailingSlash: false, use-credentials, optional catch-all API, and Blood guard", async () => {
-  await write("api/files/[[...path]].ts", "export const GET = (_, { params }) => Response.json({ path: params.path });");
+  await write(
+    "api/files/[[...path]].ts",
+    "export const GET = (_, { params }) => Response.json({ path: params.path });",
+  );
   await write("style.css", "body { margin: 0; }");
   await write(
     "site.tsx",
@@ -700,5 +698,4 @@ test("basePath + trailingSlash: false, use-credentials, optional catch-all API, 
   // Blood engine rejects sites using basePath / non-default delivery options
   const { prepareBloodIndex } = await import("../src/blood");
   await expect(prepareBloodIndex(root)).rejects.toThrow("default static sites only");
-
 });

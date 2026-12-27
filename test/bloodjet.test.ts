@@ -82,10 +82,7 @@ test("leaves a pre-existing output directory alone", async () => {
 });
 
 test("does not discard component children or functions sent as island data", async () => {
-  await write(
-    "widget.tsx",
-    'import { island } from "bloodjet"; export default island(import.meta, () => <div/>);',
-  );
+  await write("widget.tsx", 'import { island } from "bloodjet"; export default island(import.meta, () => <div/>);');
   for (const jsx of ["<Widget onClick={()=>0}/>", "<Widget><b>child</b></Widget>"]) {
     await write(
       "site.tsx",
@@ -125,9 +122,7 @@ test("serves the built snapshot, negotiates compression and validates caches", a
     const res = await get("/", { headers: { "Accept-Encoding": accept }, decompress: false });
     expect(res.headers.get("content-encoding")).toBe(expected);
     const body = expected
-      ? res.body?.pipeThrough(
-          new DecompressionStream(expected === "br" ? ("brotli" as CompressionFormat) : "gzip"),
-        )
+      ? res.body?.pipeThrough(new DecompressionStream(expected === "br" ? ("brotli" as CompressionFormat) : "gzip"))
       : res.body;
     expect(await new Response(body).text()).toBe(html);
   }
@@ -292,9 +287,7 @@ test("the CLI reports its version, suggests command typos, and rejects unknown f
   const cli = (...args: string[]) => Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", ...args]);
   const version = cli("--version");
   expect(version.exitCode).toBe(0);
-  expect(version.stdout.toString().trim()).toBe(
-    (await Bun.file(import.meta.dir + "/../package.json").json()).version,
-  );
+  expect(version.stdout.toString().trim()).toBe((await Bun.file(import.meta.dir + "/../package.json").json()).version);
   expect(cli("--help").exitCode).toBe(0);
   const typo = cli("biuld");
   expect(typo.exitCode).toBe(1);
@@ -311,9 +304,7 @@ test("responsive preloads match escaped sizes and reuse unchanged variants acros
   const cache = createBuildCache();
   const build = async () => {
     using graph = new Bun.ModuleGraph();
-    const { compile } = await graph.import<typeof import("../src/build")>(
-      import.meta.dir + "/../src/build.tsx",
-    );
+    const { compile } = await graph.import<typeof import("../src/build")>(import.meta.dir + "/../src/build.tsx");
     return await graph.run(compile, root, { cache });
   };
   const photo = Bun.file(import.meta.dir + "/fixture.png");
@@ -326,9 +317,7 @@ test("responsive preloads match escaped sizes and reuse unchanged variants acros
   expect(html.match(/sizes="\(width &lt; 600px\) 16px, 64px"/g)).toHaveLength(2);
   expect(html).not.toContain("data-widths");
   const variants = html.match(/<img [^>]*srcset="([^"]+)"/)![1].split(",");
-  expect(variants.map((v) => Number(v.split(" ")[1].slice(0, -1))).sort((a, b) => a - b)).toEqual([
-    8, 16, 32, 64, 192,
-  ]);
+  expect(variants.map((v) => Number(v.split(" ")[1].slice(0, -1))).sort((a, b) => a - b)).toEqual([8, 16, 32, 64, 192]);
   await site(`<div>${image}</div>`);
   const changed = await build();
   for (const variant of variants) {
@@ -422,9 +411,7 @@ test("keeps animation intact and uses oriented image dimensions", async () => {
     .jpeg()
     .toBuffer();
   await write("photo.jpg", new Blob([new Uint8Array(jpg)]));
-  await site(
-    '<><img src="./motion.webp" width={8}/><img src="./photo.jpg" width={20}/><img src="./animated.png"/></>',
-  );
+  await site('<><img src="./motion.webp" width={8}/><img src="./photo.jpg" width={20}/><img src="./animated.png"/></>');
   await publish(root);
   const [animated, upright, png] = [...(await home()).matchAll(/<img [^>]+>/g)].map((m) => m[0]);
   expect(animated).not.toContain("srcset");

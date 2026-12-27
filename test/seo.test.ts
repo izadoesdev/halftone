@@ -172,7 +172,9 @@ test("metadata inherits Site -> Layout -> Page -> View with title templates and 
     expect(homeHtml).toContain('<link rel="manifest" href="/manifest.webmanifest"/>');
     expect(homeHtml).toContain('<meta name="google-site-verification" content="g-verify-123"/>');
     expect(homeHtml).toContain('<meta name="msvalidate.01" content="b-verify-456"/>');
-    expect(homeHtml).toMatch(/<meta property="og:image" content="https:\/\/acme\.example\/_bloodjet\/[a-z0-9]+\.png"\s*\/>/);
+    expect(homeHtml).toMatch(
+      /<meta property="og:image" content="https:\/\/acme\.example\/_bloodjet\/[a-z0-9]+\.png"\s*\/>/,
+    );
     expect(homeHtml).toContain('<meta name="twitter:card" content="summary_large_image"/>');
     expect(homeHtml).toContain('<meta name="twitter:site" content="@acme"/>');
     expect(homeHtml).toMatch(/<link rel="apple-touch-icon" href="\/_bloodjet\/[a-z0-9]+\.png"\s*\/>/);
@@ -190,9 +192,15 @@ test("metadata inherits Site -> Layout -> Page -> View with title templates and 
     expect(docsHtml.match(/<title>/g)?.length).toBe(1);
     expect(docsHtml).toContain("<title>Getting Started · Docs · Acme</title>");
     expect(docsHtml).toContain('<meta name="description" content="Install Acme in 60 seconds."/>');
-    expect(docsHtml).toContain('<meta name="robots" content="index, follow, max-snippet:160, max-image-preview:large"/>');
-    expect(docsHtml).toContain('<link rel="alternate" hreflang="es" href="https://acme.example/es/docs/getting-started/"/>');
-    expect(docsHtml).toContain('<link rel="alternate" hreflang="x-default" href="https://acme.example/docs/getting-started/"/>');
+    expect(docsHtml).toContain(
+      '<meta name="robots" content="index, follow, max-snippet:160, max-image-preview:large"/>',
+    );
+    expect(docsHtml).toContain(
+      '<link rel="alternate" hreflang="es" href="https://acme.example/es/docs/getting-started/"/>',
+    );
+    expect(docsHtml).toContain(
+      '<link rel="alternate" hreflang="x-default" href="https://acme.example/docs/getting-started/"/>',
+    );
     expect(docsHtml).toContain('<meta property="og:type" content="article"/>');
     const ldMatch = docsHtml.match(/<script type="application\/ld\+json">([^<]+)<\/script>/);
     expect(ldMatch).toBeTruthy();
@@ -300,10 +308,25 @@ test("JSON-LD helpers cover supported rich-result types and safely escape malici
     product({ name: "Widget", brand: "Acme", offers: { price: 19, priceCurrency: "USD" } }),
     softwareApplication({ name: "Bloodjet", applicationCategory: "DeveloperApplication" }),
     event({ name: "BunConf", startDate: "2026-10-01", location: { name: "Online", url: "https://bun.sh" } }),
-    jobPosting({ title: "Systems Eng", description: "Fast code", datePosted: "2026-06-01", hiringOrganization: "Acme" }),
+    jobPosting({
+      title: "Systems Eng",
+      description: "Fast code",
+      datePosted: "2026-06-01",
+      hiringOrganization: "Acme",
+    }),
     localBusiness({ name: "Cafe", address: { addressLocality: "Austin", addressCountry: "US" } }),
-    videoObject({ name: "Demo", description: "Walkthrough", thumbnailUrl: "https://acme.example/t.png", uploadDate: "2026-06-01" }),
-    recipe({ name: "Tea", image: "https://acme.example/tea.jpg", recipeIngredient: ["Water", "Tea"], recipeInstructions: ["Boil", "Steep"] }),
+    videoObject({
+      name: "Demo",
+      description: "Walkthrough",
+      thumbnailUrl: "https://acme.example/t.png",
+      uploadDate: "2026-06-01",
+    }),
+    recipe({
+      name: "Tea",
+      image: "https://acme.example/tea.jpg",
+      recipeIngredient: ["Water", "Tea"],
+      recipeInstructions: ["Boil", "Steep"],
+    }),
     review({ itemReviewed: product({ name: "Widget" }), author: "Sam", reviewRating: { ratingValue: 5 } }),
     breadcrumbs([{ name: "Home", url: "https://acme.example/" }, { name: "Blog" }]),
   );
@@ -331,7 +354,10 @@ test("malicious URLs in metadata (javascript:, protocol-relative, CRLF) are reje
 });
 
 test("sites that do not import bloodjet/seo never load src/jsonld.ts", async () => {
-  await write("site.tsx", `export default { origin: "https://acme.example", pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }] };`);
+  await write(
+    "site.tsx",
+    `export default { origin: "https://acme.example", pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }] };`,
+  );
   const proc = Bun.spawn(
     [
       process.execPath,

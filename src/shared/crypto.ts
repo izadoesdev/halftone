@@ -21,7 +21,8 @@ export function timingSafeEqual(a: Uint8Array | string, b: Uint8Array | string):
 }
 
 export function validateSecrets(secrets: readonly string[], label = "secrets"): readonly string[] {
-  if (!Array.isArray(secrets) || !secrets.length) throw new Error(`${label} must contain at least one secret (>= ${MIN_SECRET} bytes).`);
+  if (!Array.isArray(secrets) || !secrets.length)
+    throw new Error(`${label} must contain at least one secret (>= ${MIN_SECRET} bytes).`);
   for (const s of secrets) {
     if (typeof s !== "string" || enc.encode(s).byteLength < MIN_SECRET) {
       throw new Error(`Every secret in ${label} must be at least ${MIN_SECRET} bytes.`);
@@ -34,15 +35,17 @@ export function deriveKey(secret: string, purpose: string, usage: "encrypt" | "s
   const id = `${usage}:${purpose}:${Bun.hash(secret).toString(36)}`;
   const hit = keyCache.get(id);
   if (hit) return hit;
-  const p = crypto.subtle.importKey("raw", enc.encode(secret), "HKDF", false, ["deriveKey"]).then((base) =>
-    crypto.subtle.deriveKey(
-      { name: "HKDF", hash: "SHA-256", salt: enc.encode("bloodjet:v1:" + purpose), info: enc.encode(purpose) },
-      base,
-      usage === "encrypt" ? { name: "AES-GCM", length: 256 } : { name: "HMAC", hash: "SHA-256", length: 256 },
-      false,
-      usage === "encrypt" ? ["encrypt", "decrypt"] : ["sign", "verify"],
-    ),
-  );
+  const p = crypto.subtle
+    .importKey("raw", enc.encode(secret), "HKDF", false, ["deriveKey"])
+    .then((base) =>
+      crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt: enc.encode("bloodjet:v1:" + purpose), info: enc.encode(purpose) },
+        base,
+        usage === "encrypt" ? { name: "AES-GCM", length: 256 } : { name: "HMAC", hash: "SHA-256", length: 256 },
+        false,
+        usage === "encrypt" ? ["encrypt", "decrypt"] : ["sign", "verify"],
+      ),
+    );
   if (keyCache.size >= 64) keyCache.delete(keyCache.keys().next().value!);
   keyCache.set(id, p);
   return p;
@@ -65,11 +68,19 @@ export async function verifyValue(
   if (dot <= 0 || token.indexOf(".", dot + 1) !== -1) return null;
   const body = token.slice(0, dot);
   let sig: Uint8Array;
-  try { sig = fromBase64Url(token.slice(dot + 1)); } catch { return null; }
+  try {
+    sig = fromBase64Url(token.slice(dot + 1));
+  } catch {
+    return null;
+  }
   const msg = enc.encode(body);
   for (let i = 0; i < secrets.length; i++) {
     if (await crypto.subtle.verify("HMAC", await deriveKey(secrets[i], purpose, "sign"), sig as BufferSource, msg)) {
-      try { return { value: dec.decode(fromBase64Url(body)), rotated: i > 0 }; } catch { return null; }
+      try {
+        return { value: dec.decode(fromBase64Url(body)), rotated: i > 0 };
+      } catch {
+        return null;
+      }
     }
   }
   return null;
@@ -87,7 +98,9 @@ export async function sealJson<T>(data: T, secrets: readonly string[], opts: Sea
   const exp = opts.maxAgeSeconds ? Math.floor(Date.now() / 1000) + opts.maxAgeSeconds : undefined;
   const plain = enc.encode(JSON.stringify(exp !== undefined ? { d: data, exp } : { d: data }));
   const key = await deriveKey(secrets[0], opts.purpose, "encrypt");
-  const params: AesGcmParams = opts.aad ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: enc.encode(opts.aad) } : { name: "AES-GCM", iv: iv as BufferSource };
+  const params: AesGcmParams = opts.aad
+    ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: enc.encode(opts.aad) }
+    : { name: "AES-GCM", iv: iv as BufferSource };
   return `${toBase64Url(iv)}.${toBase64Url(new Uint8Array(await crypto.subtle.encrypt(params, key, plain)))}`;
 }
 
@@ -100,14 +113,24 @@ export async function openJson<T>(
   const dot = token.indexOf(".");
   if (dot <= 0 || token.indexOf(".", dot + 1) !== -1) return null;
   let iv: Uint8Array, ct: Uint8Array;
-  try { iv = fromBase64Url(token.slice(0, dot)); ct = fromBase64Url(token.slice(dot + 1)); } catch { return null; }
+  try {
+    iv = fromBase64Url(token.slice(0, dot));
+    ct = fromBase64Url(token.slice(dot + 1));
+  } catch {
+    return null;
+  }
   if (iv.byteLength !== 12 || ct.byteLength < 16) return null;
   const aad = opts.aad ? enc.encode(opts.aad) : undefined;
   for (let i = 0; i < secrets.length; i++) {
     try {
       const key = await deriveKey(secrets[i], opts.purpose, "encrypt");
-      const params: AesGcmParams = aad ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad } : { name: "AES-GCM", iv: iv as BufferSource };
-      const parsed = JSON.parse(dec.decode(await crypto.subtle.decrypt(params, key, ct as BufferSource))) as { d: T; exp?: number };
+      const params: AesGcmParams = aad
+        ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad }
+        : { name: "AES-GCM", iv: iv as BufferSource };
+      const parsed = JSON.parse(dec.decode(await crypto.subtle.decrypt(params, key, ct as BufferSource))) as {
+        d: T;
+        exp?: number;
+      };
       if (parsed.exp !== undefined && Math.floor(Date.now() / 1000) >= parsed.exp) return null;
       return { data: parsed.d, exp: parsed.exp, rotated: i > 0 };
     } catch {}
@@ -126,7 +149,11 @@ export interface CookieOptions {
 
 export function isLocalHttp(request?: Request): boolean {
   const u = request ? URL.parse(request.url) : null;
-  return !!u && u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]");
+  return (
+    !!u &&
+    u.protocol === "http:" &&
+    (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]")
+  );
 }
 
 export function secureCookieOptions(name: string, request?: Request, opts: CookieOptions = {}): Bun.CookieInit {
@@ -148,8 +175,13 @@ export function secureCookieOptions(name: string, request?: Request, opts: Cooki
   };
 }
 
-export const setSecureCookie = (cookies: Bun.CookieMap, name: string, value: string, request?: Request, opts?: CookieOptions) =>
-  cookies.set({ ...secureCookieOptions(name, request, opts), value });
+export const setSecureCookie = (
+  cookies: Bun.CookieMap,
+  name: string,
+  value: string,
+  request?: Request,
+  opts?: CookieOptions,
+) => cookies.set({ ...secureCookieOptions(name, request, opts), value });
 
 export const clearSecureCookie = (cookies: Bun.CookieMap, name: string, request?: Request, opts?: CookieOptions) =>
   cookies.set({ ...secureCookieOptions(name, request, { ...opts, maxAge: 0 }), value: "" });

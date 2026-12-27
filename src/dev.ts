@@ -21,19 +21,39 @@ export function inputChanges(root: string, getDistDir?: () => string) {
   return () => {
     const distPath = getDistDir ? resolve(root, getDistDir()) : root + "/dist";
     for (const [path, input] of inputs) {
-      const current = statSync(path, { bigint: true, throwIfNoEntry: false }), old = input.stat;
-      if (old?.ino === current?.ino && old?.size === current?.size && old?.nlink === current?.nlink && old?.mode === current?.mode && old?.mtimeNs === current?.mtimeNs && old?.ctimeNs === current?.ctimeNs)
+      const current = statSync(path, { bigint: true, throwIfNoEntry: false }),
+        old = input.stat;
+      if (
+        old?.ino === current?.ino &&
+        old?.size === current?.size &&
+        old?.nlink === current?.nlink &&
+        old?.mode === current?.mode &&
+        old?.mtimeNs === current?.mtimeNs &&
+        old?.ctimeNs === current?.ctimeNs
+      )
         continue;
       const isDir = !!current?.isDirectory();
-      if (!input.children && isDir) { markParent(path); input.children = new Set(); }
-      else if (input.children && current && !isDir) { markParent(path); input.children.forEach(remove); delete input.children; }
+      if (!input.children && isDir) {
+        markParent(path);
+        input.children = new Set();
+      } else if (input.children && current && !isDir) {
+        markParent(path);
+        input.children.forEach(remove);
+        delete input.children;
+      }
       if (input.children) {
         const next = new Set<string>();
         for (const entry of isDir ? readdirSync(path, { withFileTypes: true }) : []) {
           const name = entry.name;
           if (name === "node_modules" || name === ".git" || name === ".DS_Store") continue;
-          const directory = entry.isDirectory(), child = path + "/" + name;
-          if (directory && (child === distPath || (path === root && (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"))))) continue;
+          const directory = entry.isDirectory(),
+            child = path + "/" + name;
+          if (
+            directory &&
+            (child === distPath ||
+              (path === root && (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"))))
+          )
+            continue;
           next.add(child);
           if (input.children.delete(child)) {
             if (directory === !!inputs.get(child)?.children) continue;
@@ -55,12 +75,24 @@ export function inputChanges(root: string, getDistDir?: () => string) {
   };
 }
 
-export type Snapshot = SiteRuntime & { id: string; pub: number; files: Files; graph: Bun.ModuleGraph; routes: Route[]; rendering: number };
+export type Snapshot = SiteRuntime & {
+  id: string;
+  pub: number;
+  files: Files;
+  graph: Bun.ModuleGraph;
+  routes: Route[];
+  rendering: number;
+};
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
 export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
-  const session = new Bun.ModuleGraph(), cache = createBuildCache(), previous: Files = new Map();
-  let distDir = "dist", valid = false, pub = 0, publicTouched = false;
+  const session = new Bun.ModuleGraph(),
+    cache = createBuildCache(),
+    previous: Files = new Map();
+  let distDir = "dist",
+    valid = false,
+    pub = 0,
+    publicTouched = false;
   const poll = inputChanges(root, () => distDir);
   let current: Snapshot | undefined, pending: Promise<Snapshot> | undefined, failure: { error: unknown } | undefined;
 
@@ -70,7 +102,9 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
     if (failure && !changed.size && !retry) throw failure.error;
     failure = undefined;
     const isPublic = (p: string) => p === root + "/public" || p.startsWith(root + "/public/");
-    const initial = !current, edited = new Set<string>(), prefix = root.endsWith("/") ? root : root + "/";
+    const initial = !current,
+      edited = new Set<string>(),
+      prefix = root.endsWith("/") ? root : root + "/";
     const started = performance.now();
     for (let attempt = 0; attempt < 3; attempt++) {
       for (const p of changed) if (p !== root) edited.add(p.startsWith(prefix) ? p.slice(prefix.length) : p);
@@ -87,19 +121,39 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         changed = poll();
         valid = true;
         if (changed.size) continue;
-        if (publicTouched) { pub++; publicTouched = false; }
+        if (publicTouched) {
+          pub++;
+          publicTouched = false;
+        }
         previous.clear();
         if (current) {
           const prevPrefix = current.config.localAssetPrefix;
           for (const [p, f] of current.files) if (p.startsWith(prevPrefix) && !files.has(p)) previous.set(p, f);
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules, preview, origin, detector, middleware, mwMatches };
+        current = {
+          id: Bun.randomUUIDv7(),
+          pub,
+          files,
+          routes,
+          graph,
+          rendering: 0,
+          config,
+          rules,
+          preview,
+          origin,
+          detector,
+          middleware,
+          mwMatches,
+        };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
       } catch (error) {
         valid = false;
-        if (!poll().size) { failure = { error }; throw error; }
+        if (!poll().size) {
+          failure = { error };
+          throw error;
+        }
       } finally {
         if (current?.graph !== graph || !current.routes.length) graph.dispose();
       }
@@ -112,15 +166,19 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
     config: () => current?.config,
     rules: () => current?.rules,
     asset(path: string) {
-      if (path.startsWith(current?.config.localAssetPrefix ?? assetPrefix)) return current?.files.get(path) ?? previous.get(path);
+      if (path.startsWith(current?.config.localAssetPrefix ?? assetPrefix))
+        return current?.files.get(path) ?? previous.get(path);
     },
     build: () => (failure ? "" : (current?.id ?? "")),
     load: () => (pending ??= refresh(true).finally(() => (pending = undefined))),
     check: () => (pending ??= refresh(false).finally(() => (pending = undefined))),
     render(snapshot: Snapshot, path: string, req: Request) {
       const found = match(snapshot.routes, path);
-      const staticMatch = snapshot.files.has(path) ||
-        snapshot.files.has(snapshot.config.trailingSlash ? path + "index.html" : path === "/" ? "/index.html" : path + "/index.html");
+      const staticMatch =
+        snapshot.files.has(path) ||
+        snapshot.files.has(
+          snapshot.config.trailingSlash ? path + "index.html" : path === "/" ? "/index.html" : path + "/index.html",
+        );
       if ((found?.route.path.includes(":") || found?.route.path.includes("*")) && staticMatch) return;
       const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
       if (!handler) return;
@@ -132,20 +190,37 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         snapshot.rendering--;
         if (!snapshot.rendering && snapshot !== current) snapshot.graph.dispose();
       };
-      return snapshot.graph.run(async () => handler(req, found.params)).then(
-        (response) => {
-          if (!response.headers.has("X-Accel-Buffering") || !response.body) { done(); return response; }
-          return new Response(response.body.pipeThrough(new TransformStream({ flush: done, cancel: done } as Transformer)), response);
-        },
-        (error) => { done(); throw error; },
-      );
+      return snapshot.graph
+        .run(async () => handler(req, found.params))
+        .then(
+          (response) => {
+            if (!response.headers.has("X-Accel-Buffering") || !response.body) {
+              done();
+              return response;
+            }
+            return new Response(
+              response.body.pipeThrough(new TransformStream({ flush: done, cancel: done } as Transformer)),
+              response,
+            );
+          },
+          (error) => {
+            done();
+            throw error;
+          },
+        );
     },
-    close() { session.dispose(); current = undefined; pending = undefined; previous.clear(); },
+    close() {
+      session.dispose();
+      current = undefined;
+      pending = undefined;
+      previous.clear();
+    },
   };
 }
 
 export function liveReload(devUrl = "/_bloodjet/dev.js") {
-  const page = document.documentElement, failed = page.dataset.bloodjetError;
+  const page = document.documentElement,
+    failed = page.dataset.bloodjetError;
   const [visit] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
   let current = failed ?? (visit?.serverTiming?.find(({ name }) => name === "bloodjet")?.description || undefined);
   const parse = (html: string) => new DOMParser().parseFromString(html, "text/html").documentElement;
@@ -155,7 +230,8 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     .catch(() => parsed);
 
   function styleError(box: HTMLElement) {
-    box.style.cssText = "all:initial;position:fixed;inset:0;z-index:2147483647;margin:0;padding:clamp(18px,5vw,72px);overflow:auto;background:#10090c;color:#fff4e7;border-top:5px solid #ff394b;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
+    box.style.cssText =
+      "all:initial;position:fixed;inset:0;z-index:2147483647;margin:0;padding:clamp(18px,5vw,72px);overflow:auto;background:#10090c;color:#fff4e7;border-top:5px solid #ff394b;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
     const h = document.createElement("strong");
     h.style.cssText = "display:block;margin-bottom:24px;color:#ff394b;font:700 22px/1.2 system-ui";
     h.textContent = "Bloodjet · Development error";
@@ -165,15 +241,20 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     document.getElementById("bloodjet-error")?.remove();
     if (!error) return;
     const box = document.createElement("pre");
-    box.id = "bloodjet-error"; box.role = "alert"; box.textContent = error;
+    box.id = "bloodjet-error";
+    box.role = "alert";
+    box.textContent = error;
     styleError(box);
     document.body.append(box);
   }
   if (failed !== undefined) styleError(document.querySelector("pre")!);
 
-  const styles = (r: Element) => [...r.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_bloodjet/"]')];
+  const styles = (r: Element) => [
+    ...r.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_bloodjet/"]'),
+  ];
   const hasPublicStyle = () => !!page.querySelector('link[rel="stylesheet"][href^="/"]:not([href^="/_bloodjet/"])');
-  const entry = (r: Element) => r.querySelector('script[type="module"][src^="/_bloodjet/"]:not([src$="/dev.js"])')?.getAttribute("src");
+  const entry = (r: Element) =>
+    r.querySelector('script[type="module"][src^="/_bloodjet/"]:not([src$="/dev.js"])')?.getAttribute("src");
 
   function outline(r: HTMLElement) {
     const copy = r.cloneNode(true) as HTMLElement;
@@ -190,32 +271,59 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     for (const el of copy.querySelectorAll("title")) el.remove();
     return copy.outerHTML;
   };
-  const attrSig = (el: Element) => [...el.attributes].map((a) => `${a.name}=${a.value}`).sort().join("\0");
+  const attrSig = (el: Element) =>
+    [...el.attributes]
+      .map((a) => `${a.name}=${a.value}`)
+      .sort()
+      .join("\0");
 
   function patchBody(before: HTMLElement, after: HTMLElement) {
     const nextBody = after.querySelector("body");
-    if (!nextBody || !document.body || attrSig(before) !== attrSig(after) || headOutline(before) !== headOutline(after)) return false;
-    if (page.querySelector("[data-island]") || after.querySelector("[data-island]") || document.body.querySelector("script") || nextBody.querySelector("script")) return false;
+    if (!nextBody || !document.body || attrSig(before) !== attrSig(after) || headOutline(before) !== headOutline(after))
+      return false;
+    if (
+      page.querySelector("[data-island]") ||
+      after.querySelector("[data-island]") ||
+      document.body.querySelector("script") ||
+      nextBody.querySelector("script")
+    )
+      return false;
     const nextTitle = after.querySelector("title")?.textContent;
     if (nextTitle != null && document.title !== nextTitle) document.title = nextTitle;
-    for (const a of [...document.body.attributes]) if (!nextBody.hasAttribute(a.name)) document.body.removeAttribute(a.name);
-    for (const a of [...nextBody.attributes]) if (document.body.getAttribute(a.name) !== a.value) document.body.setAttribute(a.name, a.value);
-    document.body.replaceChildren(...[...nextBody.childNodes].map((n) => (typeof document.importNode === "function" ? document.importNode(n, true) : n.cloneNode(true))));
+    for (const a of [...document.body.attributes])
+      if (!nextBody.hasAttribute(a.name)) document.body.removeAttribute(a.name);
+    for (const a of [...nextBody.attributes])
+      if (document.body.getAttribute(a.name) !== a.value) document.body.setAttribute(a.name, a.value);
+    document.body.replaceChildren(
+      ...[...nextBody.childNodes].map((n) =>
+        typeof document.importNode === "function" ? document.importNode(n, true) : n.cloneNode(true),
+      ),
+    );
     return true;
   }
 
-  let running = false, queued = false, publicChanged = false, lastPub: number | undefined;
+  let running = false,
+    queued = false,
+    publicChanged = false,
+    lastPub: number | undefined;
   async function update() {
-    if (running) { queued = true; return; }
+    if (running) {
+      queued = true;
+      return;
+    }
     running = true;
     try {
       do {
         queued = false;
-        const reloadPublic = publicChanged; publicChanged = false;
+        const reloadPublic = publicChanged;
+        publicChanged = false;
         if (failed !== undefined || (reloadPublic && hasPublicStyle())) return location.reload();
-        const before = await source, res = await fetch(location.href);
+        const before = await source,
+          res = await fetch(location.href);
         if (!res.ok) return location.reload();
-        const after = parse(await res.text()), links = styles(page), next = styles(after);
+        const after = parse(await res.text()),
+          links = styles(page),
+          next = styles(after);
         if (next.length !== links.length) return location.reload();
         if (outline(before) !== outline(after)) {
           if (!patchBody(before, after)) return location.reload();
@@ -237,7 +345,9 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
           link.after(fresh);
         }
       } while (queued);
-    } finally { running = false; }
+    } finally {
+      running = false;
+    }
   }
 
   const connect = () => {

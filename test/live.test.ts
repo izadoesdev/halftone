@@ -126,9 +126,7 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     using server = await start(root, 0);
     const get = (path = "/", init?: RequestInit) => fetch(new URL(path, server.url), init);
     const text = async (path?: string) => (await get(path)).text();
-    const all = await Promise.all(
-      Array.from({ length: 5 }, () => get("/", { headers: { Cookie: "session=secret" } })),
-    );
+    const all = await Promise.all(Array.from({ length: 5 }, () => get("/", { headers: { Cookie: "session=secret" } })));
     for (const res of all) expect(await res.text()).toContain("Render 1");
     expect(state.headers).toBe("");
     const etag = all[0].headers.get("etag")!;
@@ -323,7 +321,10 @@ test("a slow part streams after the page, brings its islands and waits its turn 
       expect(html).not.toContain("Down");
       expect(html.endsWith("</body></html>")).toBe(true);
     }
-    const rawGz = await get("/live/?fail", { headers: { "Accept-Encoding": "gzip" }, decompress: false } as RequestInit);
+    const rawGz = await get("/live/?fail", {
+      headers: { "Accept-Encoding": "gzip" },
+      decompress: false,
+    } as RequestInit);
     expect(rawGz.headers.get("content-encoding")).toBe("gzip");
     expect(new TextDecoder().decode(Bun.gunzipSync(await rawGz.bytes()))).toContain("</body></html>");
     expect((await get("/live/", { method: "HEAD" })).status).toBe(200);
@@ -332,7 +333,10 @@ test("a slow part streams after the page, brings its islands and waits its turn 
 });
 
 test("dev islands get a bundle that keeps state, and production does not", async () => {
-  await write("part.tsx", 'import { useState } from "preact/hooks";\nexport default function Part() {\n  const [n] = useState(1);\n  return <b>{n}</b>;\n}');
+  await write(
+    "part.tsx",
+    'import { useState } from "preact/hooks";\nexport default function Part() {\n  const [n] = useState(1);\n  return <b>{n}</b>;\n}',
+  );
   await write(
     "counter.tsx",
     'import { island } from "bloodjet"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter);',

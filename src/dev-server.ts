@@ -9,12 +9,21 @@ import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePa
 import { waterfall } from "./report";
 import { applyHeaders, isAllowedDevOrigin, normalizeHostRequest, type ResolvedConfig } from "./rules";
 import {
-  buildStatusResponder, createStaticGuard, isReadMethod, mdRedirectPath,
-  methodError, missing, prepareRequest, redirectTo, slashRedirectPath,
+  buildStatusResponder,
+  createStaticGuard,
+  isReadMethod,
+  mdRedirectPath,
+  methodError,
+  missing,
+  prepareRequest,
+  redirectTo,
+  slashRedirectPath,
 } from "./serve";
 
 const describe = (error: unknown) =>
-  (error instanceof AggregateError && error.errors.length ? error.errors : [error]).map((i) => Bun.inspect(i)).join("\n\n");
+  (error instanceof AggregateError && error.errors.length ? error.errors : [error])
+    .map((i) => Bun.inspect(i))
+    .join("\n\n");
 
 export function dev(root: string, port: number, options?: { logBuilds?: boolean }) {
   const site = devSite(
@@ -22,33 +31,62 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     options?.logBuilds
       ? ({ ms, changed, initial }) => {
           if (!initial)
-            console.log(`  rebuilt in ${ms} ms  (${changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site")})`);
+            console.log(
+              `  rebuilt in ${ms} ms  (${changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site")})`,
+            );
         }
       : undefined,
   );
   const responses = new WeakMap<Blob, Map<string, ReturnType<typeof asset>>>();
-  async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig, isPreview = false, extra?: Record<string, string>) {
+  async function serve(
+    req: Request,
+    key: string,
+    file: Blob,
+    cfg?: ResolvedConfig,
+    isPreview = false,
+    extra?: Record<string, string>,
+  ) {
     const prefix = cfg?.localAssetPrefix ?? assetPrefix;
     const cacheKey = `${prefix}:${isPreview}:${key}:${extra ? JSON.stringify(extra) : ""}`;
     let byKey = responses.get(file);
     if (!byKey) responses.set(file, (byKey = new Map()));
     const respond = await byKey.getOrInsertComputed(cacheKey, () =>
-      asset(undefined, file, { ...fileHeaders(key, prefix, "no-cache", isPreview), ...extra }, 200, { compress: false }),
+      asset(undefined, file, { ...fileHeaders(key, prefix, "no-cache", isPreview), ...extra }, 200, {
+        compress: false,
+      }),
     );
     return respond(req);
   }
 
   const channel = "bloodjet";
-  let checking = false, recheck = false, status = "", timer: Timer | undefined, watcher: FSWatcher | undefined, logged: unknown;
-  let lastBuildError: DevErrorEntry | null = null, boundPort = port;
-  const runtimeErrors: DevErrorEntry[] = [], recentRequests: DevRequestLog[] = [];
+  let checking = false,
+    recheck = false,
+    status = "",
+    timer: Timer | undefined,
+    watcher: FSWatcher | undefined,
+    logged: unknown;
+  let lastBuildError: DevErrorEntry | null = null,
+    boundPort = port;
+  const runtimeErrors: DevErrorEntry[] = [],
+    recentRequests: DevRequestLog[] = [];
   let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
 
   function recordError(kind: "build" | "runtime", error: unknown) {
-    const message = describe(error), m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
-    const entry: DevErrorEntry = { kind, ts: new Date().toISOString(), message, file: m?.[1], line: m ? Number(m[2]) : undefined, column: m?.[3] ? Number(m[3]) : undefined };
+    const message = describe(error),
+      m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+    const entry: DevErrorEntry = {
+      kind,
+      ts: new Date().toISOString(),
+      message,
+      file: m?.[1],
+      line: m ? Number(m[2]) : undefined,
+      column: m?.[3] ? Number(m[3]) : undefined,
+    };
     if (kind === "build") lastBuildError = entry;
-    else { runtimeErrors.push(entry); if (runtimeErrors.length > 25) runtimeErrors.shift(); }
+    else {
+      runtimeErrors.push(entry);
+      if (runtimeErrors.length > 25) runtimeErrors.shift();
+    }
   }
   const log = (error: unknown, kind: "build" | "runtime" = "build") => {
     recordError(kind, error);
@@ -56,15 +94,25 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     logged = error;
   };
   async function check() {
-    if (checking) { recheck = true; return; }
+    if (checking) {
+      recheck = true;
+      return;
+    }
     checking = true;
     try {
       do {
         recheck = false;
-        const next = JSON.stringify(await site.check().then(({ id, pub }) => ((lastBuildError = null), { id, pub }), (e) => (log(e), { error: describe(e) })));
+        const next = JSON.stringify(
+          await site.check().then(
+            ({ id, pub }) => ((lastBuildError = null), { id, pub }),
+            (e) => (log(e), { error: describe(e) }),
+          ),
+        );
         if (next !== status) server.publish(channel, (status = next));
       } while (recheck);
-    } finally { checking = false; }
+    } finally {
+      checking = false;
+    }
   }
   const ignoredWatch = /^(?:dist|\.bloodjet-|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
   const isIgnoredWatch = (name: string) => {
@@ -76,19 +124,40 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   };
   const startWatching = () => {
     timer ??= setInterval(check, 1000);
-    if (!watcher) try {
-      watcher = watch(root, { recursive: true }, (_, name) => { if (!name || !isIgnoredWatch(name)) void check(); });
-      watcher.on("error", () => {});
-    } catch {}
+    if (!watcher)
+      try {
+        watcher = watch(root, { recursive: true }, (_, name) => {
+          if (!name || !isIgnoredWatch(name)) void check();
+        });
+        watcher.on("error", () => {});
+      } catch {}
   };
-  const stopWatching = () => { clearInterval(timer); timer = undefined; watcher?.close(); watcher = undefined; };
+  const stopWatching = () => {
+    clearInterval(timer);
+    timer = undefined;
+    watcher?.close();
+    watcher = undefined;
+  };
 
   const server = Bun.serve({
-    port, hostname: "127.0.0.1", idleTimeout: 60, development: false,
+    port,
+    hostname: "127.0.0.1",
+    idleTimeout: 60,
+    development: false,
     websocket: {
-      open(ws) { ws.subscribe(channel); if (status) ws.send(status); startWatching(); void check(); },
+      open(ws) {
+        ws.subscribe(channel);
+        if (status) ws.send(status);
+        startWatching();
+        void check();
+      },
       message() {},
-      close() { if (!server.subscriberCount(channel)) { stopWatching(); status = ""; } },
+      close() {
+        if (!server.subscriberCount(channel)) {
+          stopWatching();
+          status = "";
+        }
+      },
     },
     fetch: async (rawReq) => {
       const checked = normalizeHostRequest(rawReq, site.config()?.basePath ? undefined : undefined);
@@ -101,9 +170,16 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
         if (urlPath === "/_bloodjet/mcp" || (cfg?.basePath && urlPath === cfg.basePath + "/_bloodjet/mcp")) {
           devMcpPromise ??= import("./mcp-dev").then(({ createDevMcpHandler }) =>
             createDevMcpHandler({
-              root, port: boundPort,
-              getSnapshot: () => site.load().then((s) => ((lastBuildError = null), s), (e) => (recordError("build", e), null)),
-              getBuildError: () => lastBuildError, getRuntimeErrors: () => [...runtimeErrors], getRecentRequests: () => [...recentRequests],
+              root,
+              port: boundPort,
+              getSnapshot: () =>
+                site.load().then(
+                  (s) => ((lastBuildError = null), s),
+                  (e) => (recordError("build", e), null),
+                ),
+              getBuildError: () => lastBuildError,
+              getRuntimeErrors: () => [...runtimeErrors],
+              getRecentRequests: () => [...recentRequests],
             }),
           );
           return (await devMcpPromise)(req);
@@ -112,8 +188,12 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       const response = await respond(req).catch(failed);
       if (response) {
         recentRequests.push({
-          ts: new Date().toISOString(), method: req.method, path: urlPath, status: response.status,
-          durationMs: Number((performance.now() - reqStart).toFixed(2)), contentType: response.headers.get("content-type") ?? "",
+          ts: new Date().toISOString(),
+          method: req.method,
+          path: urlPath,
+          status: response.status,
+          durationMs: Number((performance.now() - reqStart).toFixed(2)),
+          contentType: response.headers.get("content-type") ?? "",
         });
         if (recentRequests.length > 50) recentRequests.shift();
       }
@@ -129,20 +209,41 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   const builds = new WeakMap<Request, string>();
 
   async function respond(req: Request): Promise<Response | undefined> {
-    const url = new URL(req.url), { pathname: path, searchParams, host } = url, knownConfig = site.config();
+    const url = new URL(req.url),
+      { pathname: path, searchParams, host } = url,
+      knownConfig = site.config();
     if (path === devScript || path.endsWith(devScript)) {
-      const cfg = path === devScript ? knownConfig : (knownConfig ?? (await site.load().then((s) => s.config, () => undefined)));
+      const cfg =
+        path === devScript
+          ? knownConfig
+          : (knownConfig ??
+            (await site.load().then(
+              (s) => s.config,
+              () => undefined,
+            )));
       if (path === devScript || (cfg?.basePath && path === cfg.basePath + devScript)) {
         if (req.headers.get("upgrade") !== "websocket")
-          return new Response(`(${liveReload})(${JSON.stringify(path)})`, { headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" } });
-        const wsCfg = cfg ?? (await site.load().then((s) => s.config, () => undefined));
+          return new Response(`(${liveReload})(${JSON.stringify(path)})`, {
+            headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
+          });
+        const wsCfg =
+          cfg ??
+          (await site.load().then(
+            (s) => s.config,
+            () => undefined,
+          ));
         return isAllowedDevOrigin(req.headers.get("origin"), host, wsCfg?.allowedDevOrigins) && server.upgrade(req)
-          ? undefined : new Response(null, { status: 403 });
+          ? undefined
+          : new Response(null, { status: 403 });
       }
     }
-    const stripped = knownConfig?.basePath && path.startsWith(knownConfig.basePath + "/") ? path.slice(knownConfig.basePath.length) : path;
+    const stripped =
+      knownConfig?.basePath && path.startsWith(knownConfig.basePath + "/")
+        ? path.slice(knownConfig.basePath.length)
+        : path;
     if (stripped === manifestPath) return missing.clone();
-    const cached = site.asset(stripped), reads = isReadMethod(req.method);
+    const cached = site.asset(stripped),
+      reads = isReadMethod(req.method);
     if (cached) {
       const res = reads ? await serve(req, stripped, cached, knownConfig) : methodError.clone();
       const knownRules = site.rules();
@@ -160,39 +261,53 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     if (originalPath === manifestPath) return missing.clone();
     if (effectivePath === manifestPath) return finish(missing.clone());
     const assetAfterLoad = site.asset(effectivePath);
-    if (assetAfterLoad) return finish(reads ? await serve(effectiveReq, effectivePath, assetAfterLoad, config) : methodError.clone());
+    if (assetAfterLoad)
+      return finish(reads ? await serve(effectiveReq, effectivePath, assetAfterLoad, config) : methodError.clone());
 
     const inspect = req.method === "GET" && searchParams.has("__bloodjet");
     if (inspect) effectiveReq.headers.set("accept-encoding", "identity");
-    const isPagePath = config.trailingSlash ? effectivePath.endsWith("/") : effectivePath === "/" || !effectivePath.endsWith("/");
+    const isPagePath = config.trailingSlash
+      ? effectivePath.endsWith("/")
+      : effectivePath === "/" || !effectivePath.endsWith("/");
     const live = site.render(snapshot, effectivePath, effectiveReq);
     if (live && !(inspect && isPagePath)) return finish(await live);
 
     const guard = createStaticGuard(config, statusRes, snapshot.middleware, snapshot.mwMatches);
-    const send = async (fn: () => Response | Promise<Response>) => finish(await guard.run(effectivePath, effectiveReq, fn));
+    const send = async (fn: () => Response | Promise<Response>) =>
+      finish(await guard.run(effectivePath, effectiveReq, fn));
 
-    const slashTarget = slashRedirectPath(effectivePath, config, (t) =>
-      ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
-      (reads && snapshot.files.has(config.trailingSlash ? t + "index.html" : t + "/index.html")));
+    const slashTarget = slashRedirectPath(
+      effectivePath,
+      config,
+      (t) =>
+        ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
+        (reads && snapshot.files.has(config.trailingSlash ? t + "index.html" : t + "/index.html")),
+    );
     if (slashTarget) return send(() => redirectTo(config.basePath + slashTarget + effectiveUrl.search));
     if (!reads) return finish(methodError.clone());
 
     let staticKey: string | undefined;
     if (!effectivePath.endsWith("/index.html") && !errorOutputs.has(effectivePath)) {
       if (effectivePath === "/") staticKey = "/index.html";
-      else if (config.trailingSlash) staticKey = effectivePath.endsWith("/") ? effectivePath + "index.html" : effectivePath;
+      else if (config.trailingSlash)
+        staticKey = effectivePath.endsWith("/") ? effectivePath + "index.html" : effectivePath;
       else if (!effectivePath.endsWith("/"))
-        staticKey = snapshot.files.has(effectivePath + "/index.html") ? effectivePath + "/index.html"
-          : snapshot.files.has(effectivePath) ? effectivePath : undefined;
+        staticKey = snapshot.files.has(effectivePath + "/index.html")
+          ? effectivePath + "/index.html"
+          : snapshot.files.has(effectivePath)
+            ? effectivePath
+            : undefined;
     }
 
     if (inspect && isPagePath) {
       const page = live ? await live : staticKey ? snapshot.files.get(staticKey) : undefined;
       if (page)
-        return finish(new Response(
-          (await page.text()).replace("</head>", () => `<script>(${waterfall.toString()})()</script></head>`),
-          { headers: fileHeaders(staticKey ?? "/index.html", config.localAssetPrefix, "no-store") },
-        ));
+        return finish(
+          new Response(
+            (await page.text()).replace("</head>", () => `<script>(${waterfall.toString()})()</script></head>`),
+            { headers: fileHeaders(staticKey ?? "/index.html", config.localAssetPrefix, "no-store") },
+          ),
+        );
     }
 
     const canonMd = mdRedirectPath(effectivePath, (t) => snapshot.files.has(t) || !!match(snapshot.routes, t));
@@ -204,14 +319,38 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       const llmsPath = snapshot.files.has("/llms.txt") ? "/llms.txt" : undefined;
       const mdOpts = { config, origin: snapshot.origin, vary, llmsPath, preview: snapshot.preview };
       if (staticKey!.endsWith(".html")) {
-        const twinPath = toMarkdownPath(effectivePath), twinFile = snapshot.files.get(twinPath);
+        const twinPath = toMarkdownPath(effectivePath),
+          twinFile = snapshot.files.get(twinPath);
         if (twinFile)
           return wantsMarkdown(effectiveReq, snapshot.detector)
-            ? send(async () => serve(effectiveReq, twinPath, twinFile, config, snapshot.preview, await mdHeaders(effectivePath, await twinFile.text(), { ...mdOpts, explicit: false })))
-            : send(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview, { Vary: vary, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) }));
+            ? send(async () =>
+                serve(
+                  effectiveReq,
+                  twinPath,
+                  twinFile,
+                  config,
+                  snapshot.preview,
+                  await mdHeaders(effectivePath, await twinFile.text(), { ...mdOpts, explicit: false }),
+                ),
+              )
+            : send(() =>
+                serve(effectiveReq, staticKey!, file, config, snapshot.preview, {
+                  Vary: vary,
+                  Link: htmlLinkHeader(twinPath, config.basePath, llmsPath),
+                }),
+              );
       } else if (staticKey!.endsWith(".md")) {
         const pagePath = mdPagePath(staticKey!, config.trailingSlash);
-        return send(async () => serve(effectiveReq, staticKey!, file, config, snapshot.preview, await mdHeaders(pagePath, await file.text(), { ...mdOpts, explicit: true })));
+        return send(async () =>
+          serve(
+            effectiveReq,
+            staticKey!,
+            file,
+            config,
+            snapshot.preview,
+            await mdHeaders(pagePath, await file.text(), { ...mdOpts, explicit: true }),
+          ),
+        );
       }
       return send(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview));
     }
@@ -228,7 +367,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   }
 
   const stop = server.stop.bind(server);
-  server.stop = (force) => { stopWatching(); return stop(force).finally(site.close); };
+  server.stop = (force) => {
+    stopWatching();
+    return stop(force).finally(site.close);
+  };
   Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
   return server;
 }

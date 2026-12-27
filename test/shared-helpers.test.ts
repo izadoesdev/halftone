@@ -113,10 +113,7 @@ test("shared request-scope isolates dedupe per request and drains after() tasks 
       after(() => {
         throw new Error("isolated-after-error");
       });
-      const [x, y] = await Promise.all([
-        dedupe("k", async () => ++calls),
-        dedupe("k", async () => ++calls),
-      ]);
+      const [x, y] = await Promise.all([dedupe("k", async () => ++calls), dedupe("k", async () => ++calls)]);
       return [x, y];
     }),
     runWithRequestScope({ request: new Request("http://a/2"), locals: {} }, async () => {
@@ -227,8 +224,15 @@ test("AtomicStore: 100 parallel increments allow exactly N, 100 parallel takes s
       store.close!();
       console.log(takes.filter((v) => v === "token-mp").length);
     `;
-    const [t1, t2] = [0, 1].map(() => Bun.spawn([process.execPath, "-e", takeScript], { stdout: "pipe", stderr: "pipe" }));
-    const [o1, o2, c1, c2] = await Promise.all([new Response(t1.stdout).text(), new Response(t2.stdout).text(), t1.exited, t2.exited]);
+    const [t1, t2] = [0, 1].map(() =>
+      Bun.spawn([process.execPath, "-e", takeScript], { stdout: "pipe", stderr: "pipe" }),
+    );
+    const [o1, o2, c1, c2] = await Promise.all([
+      new Response(t1.stdout).text(),
+      new Response(t2.stdout).text(),
+      t1.exited,
+      t2.exited,
+    ]);
     expect(c1).toBe(0);
     expect(c2).toBe(0);
     expect(Number(o1.trim()) + Number(o2.trim())).toBe(1);
@@ -246,9 +250,11 @@ test("AtomicStore: 100 parallel increments allow exactly N, 100 parallel takes s
     }
     grow.close!();
     const checkDb = new Database(coldPath);
-    const counts = checkDb.query<{ c: number; o: number }, []>(
-      "SELECT (SELECT count(*) FROM _bj_counters) c, (SELECT count(*) FROM _bj_once) o",
-    ).get()!;
+    const counts = checkDb
+      .query<{ c: number; o: number }, []>(
+        "SELECT (SELECT count(*) FROM _bj_counters) c, (SELECT count(*) FROM _bj_once) o",
+      )
+      .get()!;
     checkDb.close();
     expect(counts.c).toBeLessThan(20);
     expect(counts.o).toBeLessThan(20);
@@ -269,10 +275,13 @@ test.skipIf(!REDIS_BIN && !Bun.env.REDIS_URL)(
       const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
       const port = probe.port!;
       await probe.stop(true);
-      proc = Bun.spawn([REDIS_BIN!, "--port", String(port), "--save", "", "--appendonly", "no", "--loglevel", "warning"], {
-        stdout: "ignore",
-        stderr: "pipe",
-      });
+      proc = Bun.spawn(
+        [REDIS_BIN!, "--port", String(port), "--save", "", "--appendonly", "no", "--loglevel", "warning"],
+        {
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
       url = `redis://127.0.0.1:${port}`;
       for (let i = 0; i < 40; i++) {
         try {
@@ -287,7 +296,9 @@ test.skipIf(!REDIS_BIN && !Bun.env.REDIS_URL)(
     }
     const client = new Bun.RedisClient(url);
     try {
-      const store = redisAtomicStore(client as unknown as { send(cmd: string, args: (string | number)[]): Promise<unknown> });
+      const store = redisAtomicStore(
+        client as unknown as { send(cmd: string, args: (string | number)[]): Promise<unknown> },
+      );
       const key = "test:" + Bun.randomUUIDv7();
       const incs = await Promise.all(Array.from({ length: 100 }, () => store.increment(key, 60_000)));
       expect(incs.filter((r) => r.count <= 10)).toHaveLength(10);

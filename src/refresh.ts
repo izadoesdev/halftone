@@ -55,11 +55,7 @@ export async function refreshRuntime(root: string) {
 }
 
 /** Hash an enhance client's reachable source files so unchanged enhance modules stay mounted. */
-async function enhanceVersions(
-  clients: Client[],
-  metafile: Bun.BuildMetafile,
-  assets: Record<string, string>,
-) {
+async function enhanceVersions(clients: Client[], metafile: Bun.BuildMetafile, assets: Record<string, string>) {
   const byResolved = new Map<string, string[]>();
   for (const [key, info] of Object.entries(metafile.inputs)) {
     const resolvedKey = resolve(key);
@@ -73,7 +69,11 @@ async function enhanceVersions(
   async function read(path: string) {
     let text = cache.get(path);
     if (text === undefined) {
-      text = assets[path] ?? (await Bun.file(path).text().catch(() => ""));
+      text =
+        assets[path] ??
+        (await Bun.file(path)
+          .text()
+          .catch(() => ""));
       cache.set(path, text);
     }
     return text;
@@ -89,9 +89,7 @@ async function enhanceVersions(
         seen.add(next);
         for (const dep of byResolved.get(next) ?? []) queue.push(dep);
       }
-      const parts = await Promise.all(
-        [...seen].sort().map(async (file) => `${file}:${hash(await read(file))}`),
-      );
+      const parts = await Promise.all([...seen].sort().map(async (file) => `${file}:${hash(await read(file))}`));
       return hash(parts.join("\n"));
     }),
   );
@@ -100,7 +98,10 @@ async function enhanceVersions(
 /** Rewrite a real module-top-level `export default function Name` without matching strings, regexes, comments, or JSX text. */
 function rewriteDefaultFunction(source: string, loader: "tsx" | "jsx") {
   if (!new Bun.Transpiler({ loader }).scan(source).exports.includes("default")) return source;
-  let lineStart = true, brace = 0, paren = 0, prevTok = "";
+  let lineStart = true,
+    brace = 0,
+    paren = 0,
+    prevTok = "";
   for (let i = 0; i < source.length; ) {
     const ch = source[i];
     if (lineStart && brace === 0 && paren === 0 && ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
@@ -110,7 +111,10 @@ function rewriteDefaultFunction(source: string, loader: "tsx" | "jsx") {
     const step = scanNonPunct(source, i, source.length, prevTok);
     if (step) {
       const [nextI, nextTok] = step;
-      lineStart = ch === "\n" || ((ch === "/" && source[i + 1] === "*") && source.slice(i, nextI).includes("\n")) || (lineStart && (ch === " " || ch === "\t" || ch === "\r"));
+      lineStart =
+        ch === "\n" ||
+        (ch === "/" && source[i + 1] === "*" && source.slice(i, nextI).includes("\n")) ||
+        (lineStart && (ch === " " || ch === "\t" || ch === "\r"));
       i = nextI;
       prevTok = nextTok;
       continue;
@@ -142,7 +146,9 @@ export async function refreshBundle(
   });
   const versionsPlaceholder = "__BLOODJET_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
   const list = clients.map(({ path, mode, exportName }, id) => {
-    const load = eager[id] ? `C${id}` : `import(${JSON.stringify(path)}).then(m => m[${JSON.stringify(exportName ?? "default")}])`;
+    const load = eager[id]
+      ? `C${id}`
+      : `import(${JSON.stringify(path)}).then(m => m[${JSON.stringify(exportName ?? "default")}])`;
     const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
     return `{ mode: "${mode}"${ver}, load: async () => ${load} }`;
   });

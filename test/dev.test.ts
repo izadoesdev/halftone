@@ -335,11 +335,21 @@ test("liveReload patches body/title in-place without reload and falls back when 
           );
         if (s === 'link[rel="stylesheet"][href^="/"]:not([href^="/_bloodjet/"])') {
           const href = this.getAttribute("href") ?? "";
-          return this.tagName === "link" && this.getAttribute("rel") === "stylesheet" && href.startsWith("/") && !href.startsWith("/_bloodjet/");
+          return (
+            this.tagName === "link" &&
+            this.getAttribute("rel") === "stylesheet" &&
+            href.startsWith("/") &&
+            !href.startsWith("/_bloodjet/")
+          );
         }
         if (s === 'script[type="module"][src^="/_bloodjet/"]:not([src$="/dev.js"])') {
           const src = this.getAttribute("src") ?? "";
-          return this.tagName === "script" && this.getAttribute("type") === "module" && src.startsWith("/_bloodjet/") && !src.endsWith("/dev.js");
+          return (
+            this.tagName === "script" &&
+            this.getAttribute("type") === "module" &&
+            src.startsWith("/_bloodjet/") &&
+            !src.endsWith("/dev.js")
+          );
         }
         if (s === '[src^="/_bloodjet/"][type="module"]')
           return (this.getAttribute("src") ?? "").startsWith("/_bloodjet/") && this.getAttribute("type") === "module";

@@ -22,7 +22,11 @@ function drainScope(scope: RequestScope): Promise<void> {
     while (scope.after.length) {
       await Promise.all(
         scope.after.splice(0).map(async (task) => {
-          try { await task(); } catch (err) { console.error("[bloodjet] after() failed:", err); }
+          try {
+            await task();
+          } catch (err) {
+            console.error("[bloodjet] after() failed:", err);
+          }
         }),
       );
     }
@@ -38,8 +42,12 @@ export async function runWithRequestScope<T>(
 ): Promise<{ result: T; drained: Promise<void> }> {
   const scope: RequestScope = { ...input, dedupe: new Map(), after: [] };
   return als.run(scope, async () => {
-    try { return { result: await fn(), drained: drainScope(scope) }; }
-    catch (err) { void drainScope(scope); throw err; }
+    try {
+      return { result: await fn(), drained: drainScope(scope) };
+    } catch (err) {
+      void drainScope(scope);
+      throw err;
+    }
   });
 }
 
@@ -64,7 +72,12 @@ export async function drainPendingAfter(timeoutMs = 5000): Promise<void> {
   const all = Promise.allSettled([...inFlight]).then(() => {});
   if (timeoutMs <= 0) return all;
   let timer: Timer | undefined;
-  await Promise.race([all, new Promise<void>((r) => { timer = setTimeout(r, timeoutMs); })]);
+  await Promise.race([
+    all,
+    new Promise<void>((r) => {
+      timer = setTimeout(r, timeoutMs);
+    }),
+  ]);
   if (timer) clearTimeout(timer);
 }
 

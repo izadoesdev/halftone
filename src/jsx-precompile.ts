@@ -3,7 +3,9 @@ import { Fragment, h, isValidElement, options, type VNode } from "preact";
 const ESC_RE = /["&<]/;
 export function escapeHtml(s: string): string {
   if (!s.length || !ESC_RE.test(s)) return s;
-  let out = "", last = 0, i = 0;
+  let out = "",
+    last = 0,
+    i = 0;
   for (; i < s.length; i++) {
     const c = s.charCodeAt(i);
     const rep = c === 34 ? "&quot;" : c === 38 ? "&amp;" : c === 60 ? "&lt;" : "";
@@ -17,7 +19,11 @@ export function escapeHtml(s: string): string {
 
 const STYLE_CACHE = new Map<string, string>();
 const UPPER_RE = /[A-Z]/g;
-const UNITLESS = new Set("animation-iteration-count border-image-outset border-image-slice border-image-width box-flex box-flex-group box-ordinal-group column-count fill-opacity flex flex-grow flex-negative flex-order flex-positive flex-shrink flood-opacity font-weight grid-column grid-row line-clamp line-height opacity order orphans stop-opacity stroke-dasharray stroke-dashoffset stroke-miterlimit stroke-opacity stroke-width tab-size widows z-index zoom".split(" "));
+const UNITLESS = new Set(
+  "animation-iteration-count border-image-outset border-image-slice border-image-width box-flex box-flex-group box-ordinal-group column-count fill-opacity flex flex-grow flex-negative flex-order flex-positive flex-shrink flood-opacity font-weight grid-column grid-row line-clamp line-height opacity order orphans stop-opacity stroke-dasharray stroke-dashoffset stroke-miterlimit stroke-opacity stroke-width tab-size widows z-index zoom".split(
+    " ",
+  ),
+);
 
 function styleObjToCss(obj: Record<string, unknown>): string | undefined {
   let css = "";
@@ -29,7 +35,8 @@ function styleObjToCss(obj: Record<string, unknown>): string | undefined {
         name = prop.replace(UPPER_RE, "-$&").toLowerCase();
         if (STYLE_CACHE.size < 512) STYLE_CACHE.set(prop, name);
       }
-      css += name + ":" + val + (typeof val === "number" && !name.startsWith("--") && !UNITLESS.has(name) ? "px;" : ";");
+      css +=
+        name + ":" + val + (typeof val === "number" && !name.startsWith("--") && !UNITLESS.has(name) ? "px;" : ";");
     }
   }
   return css || undefined;
@@ -75,8 +82,19 @@ let vnodeCounter = 0;
 export function tpl(strings: readonly string[], exprs?: unknown[]): VNode {
   const id = --vnodeCounter;
   const vnode = {
-    type: Fragment, props: exprs ? { tpl: strings, exprs } : { tpl: strings }, key: id, ref: undefined,
-    __k: null, __: null, __b: 0, __e: null, __c: null, constructor: VNODE_SYMBOL, __v: id, __i: -1, __u: 0,
+    type: Fragment,
+    props: exprs ? { tpl: strings, exprs } : { tpl: strings },
+    key: id,
+    ref: undefined,
+    __k: null,
+    __: null,
+    __b: 0,
+    __e: null,
+    __c: null,
+    constructor: VNODE_SYMBOL,
+    __v: id,
+    __i: -1,
+    __u: 0,
   } as unknown as VNode;
   if (options.vnode) options.vnode(vnode);
   return vnode;
@@ -86,19 +104,30 @@ export { Fragment, h };
 
 const INVALID_NAME = /[\s\n\\/='"\0<>]/;
 const XML_NS = /^(xlink|xmlns|xml)([A-Z])/;
-const HTML_LOWER = /^(?:accessK|auto[A-Z]|cell|ch|col|cont|cross|dateT|encT|form[A-Z]|frame|hrefL|inputM|maxL|minL|noV|playsI|popoverT|readO|rowS|src[A-Z]|tabI|useM|item[A-Z])/;
-const SVG_CAMEL = /^ac|^ali|arabic|basel|cap|clipPath$|clipRule$|color|dominant|enable|fill|flood|font|glyph[^R]|horiz|image|letter|lighting|marker[^WUH]|overline|panose|pointe|paint|rendering|shape|stop|strikethrough|stroke|text[^L]|transform|underline|unicode|units|^v[^i]|^w|^xH/;
+const HTML_LOWER =
+  /^(?:accessK|auto[A-Z]|cell|ch|col|cont|cross|dateT|encT|form[A-Z]|frame|hrefL|inputM|maxL|minL|noV|playsI|popoverT|readO|rowS|src[A-Z]|tabI|useM|item[A-Z])/;
+const SVG_CAMEL =
+  /^ac|^ali|arabic|basel|cap|clipPath$|clipRule$|color|dominant|enable|fill|flood|font|glyph[^R]|horiz|image|letter|lighting|marker[^WUH]|overline|panose|pointe|paint|rendering|shape|stop|strikethrough|stroke|text[^L]|transform|underline|unicode|units|^v[^i]|^w|^xH/;
 const ENUM_ATTRS = new Set(["draggable", "spellcheck"]);
-const VOID_TAGS = new Set("area base br col command embed hr img input keygen link meta param source track wbr".split(" "));
-const BAIL_TAGS = new Set("svg foreignObject select option textarea g path circle rect line polygon polyline ellipse defs clipPath linearGradient radialGradient stop use symbol mask pattern marker filter text tspan textPath switch desc animate animateTransform animateMotion set mpath view font-face".split(" "));
+const VOID_TAGS = new Set(
+  "area base br col command embed hr img input keygen link meta param source track wbr".split(" "),
+);
+const BAIL_TAGS = new Set(
+  "svg foreignObject select option textarea g path circle rect line polygon polyline ellipse defs clipPath linearGradient radialGradient stop use symbol mask pattern marker filter text tspan textPath switch desc animate animateTransform animateMotion set mpath view font-face".split(
+    " ",
+  ),
+);
 const REGEX_PREV = new Set("return case throw in of typeof void delete new else do yield await".split(" "));
 
 let transpilerTSX: Bun.Transpiler | undefined;
 let transpilerJSX: Bun.Transpiler | undefined;
 const getTranspiler = (isTsx: boolean) => {
-  const mk = (loader: "tsx" | "jsx") => new Bun.Transpiler({
-    loader, target: "bun", tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
-  });
+  const mk = (loader: "tsx" | "jsx") =>
+    new Bun.Transpiler({
+      loader,
+      target: "bun",
+      tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
+    });
   return isTsx ? (transpilerTSX ??= mk("tsx")) : (transpilerJSX ??= mk("jsx"));
 };
 
@@ -156,21 +185,40 @@ export function scanNonPunct(src: string, i: number, limit: number, prev: string
   if (c === 96) return [Math.min(limit, skipTemplate(src, i)), "`"];
   if (c === 47) {
     const n = src.charCodeAt(i + 1);
-    if (n === 47) { for (i += 2; i < limit && src.charCodeAt(i) !== 10; i++); return [i, prev]; }
-    if (n === 42) { const e = src.indexOf("*/", i + 2); return [e === -1 || e + 2 > limit ? limit : e + 2, prev]; }
+    if (n === 47) {
+      for (i += 2; i < limit && src.charCodeAt(i) !== 10; i++);
+      return [i, prev];
+    }
+    if (n === 42) {
+      const e = src.indexOf("*/", i + 2);
+      return [e === -1 || e + 2 > limit ? limit : e + 2, prev];
+    }
     if (canStartRegex(prev)) return [Math.min(limit, skipRegex(src, i)), ")"];
   }
-  if (isIdentStart(c)) { const s = i++; while (i < limit && isIdentPart(src.charCodeAt(i))) i++; return [i, src.slice(s, i)]; }
-  if (c >= 48 && c <= 57) { const s = i++; while (i < limit && (isIdentPart(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++; return [i, src.slice(s, i)]; }
-  if ((c === 43 && src.charCodeAt(i + 1) === 43) || (c === 45 && src.charCodeAt(i + 1) === 45)) return [i + 2, src.slice(i, i + 2)];
+  if (isIdentStart(c)) {
+    const s = i++;
+    while (i < limit && isIdentPart(src.charCodeAt(i))) i++;
+    return [i, src.slice(s, i)];
+  }
+  if (c >= 48 && c <= 57) {
+    const s = i++;
+    while (i < limit && (isIdentPart(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++;
+    return [i, src.slice(s, i)];
+  }
+  if ((c === 43 && src.charCodeAt(i + 1) === 43) || (c === 45 && src.charCodeAt(i + 1) === 45))
+    return [i + 2, src.slice(i, i + 2)];
   return null;
 }
 
 function skipBalanced(src: string, i: number, open: number, close: number): number {
-  let depth = 0, prev = "";
+  let depth = 0,
+    prev = "";
   while (i < src.length) {
     const step = scanNonPunct(src, i, src.length, prev);
-    if (step) { [i, prev] = step; continue; }
+    if (step) {
+      [i, prev] = step;
+      continue;
+    }
     const c = src.charCodeAt(i);
     if (c === open) depth++;
     else if (c === close && --depth === 0) return i + 1;
@@ -182,14 +230,25 @@ function skipBalanced(src: string, i: number, open: number, close: number): numb
 function splitTopLevel(src: string, start: number, end: number): string[] {
   const out: string[] = [];
   const limit = end - 1;
-  let i = start + 1, itemStart = i, p = 0, b = 0, r = 0, prev = "";
+  let i = start + 1,
+    itemStart = i,
+    p = 0,
+    b = 0,
+    r = 0,
+    prev = "";
   while (i < limit) {
     const step = scanNonPunct(src, i, limit, prev);
-    if (step) { [i, prev] = step; continue; }
+    if (step) {
+      [i, prev] = step;
+      continue;
+    }
     const c = src.charCodeAt(i);
-    if (c === 40) p++; else if (c === 41) p--;
-    else if (c === 91) b++; else if (c === 93) b--;
-    else if (c === 123) r++; else if (c === 125) r--;
+    if (c === 40) p++;
+    else if (c === 41) p--;
+    else if (c === 91) b++;
+    else if (c === 93) b--;
+    else if (c === 123) r++;
+    else if (c === 125) r--;
     else if (c === 44 && !p && !b && !r) {
       const piece = src.slice(itemStart, i).trim();
       if (piece) out.push(piece);
@@ -218,7 +277,11 @@ function parseStringLiteral(exprSrc: string): string | null {
     }
     raw = '"' + inner + '"';
   }
-  try { return JSON.parse(raw); } catch { return null; }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 type StaticLit = { ok: true; value: string | number | boolean | null | undefined } | { ok: false };
@@ -238,15 +301,21 @@ function parseStaticLiteral(s: string): StaticLit {
 
 function parsePropsObject(propsSrc: string): { key: string; valSrc: string }[] | null {
   if (propsSrc === "null" || propsSrc === "undefined" || propsSrc === "void 0") return [];
-  if (!propsSrc.startsWith("{") || !propsSrc.endsWith("}") || skipBalanced(propsSrc, 0, 123, 125) !== propsSrc.length) return null;
+  if (!propsSrc.startsWith("{") || !propsSrc.endsWith("}") || skipBalanced(propsSrc, 0, 123, 125) !== propsSrc.length)
+    return null;
   const byKey = new Map<string, string>();
   for (const item of splitTopLevel(propsSrc, 0, propsSrc.length)) {
     if (item.startsWith("...") || item.startsWith("[")) return null;
-    let i = 0, key: string | null = null;
+    let i = 0,
+      key: string | null = null;
     const c = item.charCodeAt(0);
-    if (c === 34 || c === 39) { i = skipString(item, 0, c); key = parseStringLiteral(item.slice(0, i)); }
-    else if (isIdentStart(c)) { while (i < item.length && isIdentPart(item.charCodeAt(i))) i++; key = item.slice(0, i); }
-    else return null;
+    if (c === 34 || c === 39) {
+      i = skipString(item, 0, c);
+      key = parseStringLiteral(item.slice(0, i));
+    } else if (isIdentStart(c)) {
+      while (i < item.length && isIdentPart(item.charCodeAt(i))) i++;
+      key = item.slice(0, i);
+    } else return null;
     if (key === null) return null;
     while (i < item.length && isSpace(item.charCodeAt(i))) i++;
     const valSrc = i === item.length ? key : item.charCodeAt(i) === 58 ? item.slice(i + 1).trim() : "";
@@ -257,19 +326,35 @@ function parsePropsObject(propsSrc: string): { key: string; valSrc: string }[] |
 }
 
 type TemplateBuf = { strings: string[]; exprs: string[] };
-const appendStatic = (buf: TemplateBuf, text: string) => { buf.strings[buf.strings.length - 1] += text; };
-const appendExpr = (buf: TemplateBuf, code: string) => { buf.exprs.push(code); buf.strings.push(""); };
+const appendStatic = (buf: TemplateBuf, text: string) => {
+  buf.strings[buf.strings.length - 1] += text;
+};
+const appendExpr = (buf: TemplateBuf, code: string) => {
+  buf.exprs.push(code);
+  buf.strings.push("");
+};
 
 function mapHtmlAttrName(raw: string, hasFor: boolean, hasClass: boolean): string | null {
   switch (raw) {
-    case "key": case "ref": case "__self": case "__source": return null;
-    case "htmlFor": return hasFor ? null : "for";
-    case "className": return hasClass ? null : "class";
-    case "defaultChecked": return "checked";
-    case "defaultSelected": return "selected";
-    case "defaultValue": return "value";
-    case "acceptCharset": return "accept-charset";
-    case "httpEquiv": return "http-equiv";
+    case "key":
+    case "ref":
+    case "__self":
+    case "__source":
+      return null;
+    case "htmlFor":
+      return hasFor ? null : "for";
+    case "className":
+      return hasClass ? null : "class";
+    case "defaultChecked":
+      return "checked";
+    case "defaultSelected":
+      return "selected";
+    case "defaultValue":
+      return "value";
+    case "acceptCharset":
+      return "accept-charset";
+    case "httpEquiv":
+      return "http-equiv";
     default:
       if (INVALID_NAME.test(raw) || (raw[0] === "o" && raw[1] === "n")) return null;
       if (XML_NS.test(raw)) return raw.replace(XML_NS, "$1:$2").toLowerCase();
@@ -280,12 +365,20 @@ function mapHtmlAttrName(raw: string, hasFor: boolean, hasClass: boolean): strin
 class Compiler {
   templates: string[][] = [];
   templateMap = new Map<string, string>();
-  used = false; usedAttr = false; usedAttrEnum = false; usedAttrStyle = false; usedExpr = false;
+  used = false;
+  usedAttr = false;
+  usedAttrEnum = false;
+  usedAttrStyle = false;
+  usedExpr = false;
 
   internTemplate(strings: string[]): string {
     const key = JSON.stringify(strings);
     let name = this.templateMap.get(key);
-    if (!name) { name = "__bj_t" + this.templates.length; this.templates.push(strings); this.templateMap.set(key, name); }
+    if (!name) {
+      name = "__bj_t" + this.templates.length;
+      this.templates.push(strings);
+      this.templateMap.set(key, name);
+    }
     return name;
   }
 
@@ -303,10 +396,12 @@ class Compiler {
     const entries = parsePropsObject(propsRaw);
     if (!entries) return false;
 
-    let hasFor = false, hasClass = false;
+    let hasFor = false,
+      hasClass = false;
     for (const { key } of entries) {
       if (key === "dangerouslySetInnerHTML" || key === "children") return false;
-      if (key === "panose1" || (/[A-Z]/.test(key) && SVG_CAMEL.test(key) && !HTML_LOWER.test(key) && !XML_NS.test(key))) return false;
+      if (key === "panose1" || (/[A-Z]/.test(key) && SVG_CAMEL.test(key) && !HTML_LOWER.test(key) && !XML_NS.test(key)))
+        return false;
       if (key === "for") hasFor = true;
       else if (key === "class") hasClass = true;
     }
@@ -326,16 +421,29 @@ class Compiler {
       if (lit.ok) {
         const v = lit.value;
         if (v == null) continue;
-        if (isEnum) { const s = "" + v; appendStatic(buf, s === "" ? " " + mapped : " " + mapped + '="' + escapeHtml(s) + '"'); }
-        else if (v !== false) appendStatic(buf, v === true || v === "" ? " " + mapped : " " + mapped + '="' + escapeHtml("" + v) + '"');
+        if (isEnum) {
+          const s = "" + v;
+          appendStatic(buf, s === "" ? " " + mapped : " " + mapped + '="' + escapeHtml(s) + '"');
+        } else if (v !== false)
+          appendStatic(buf, v === true || v === "" ? " " + mapped : " " + mapped + '="' + escapeHtml("" + v) + '"');
       } else {
         const tv = this.transformCode(valSrc, false);
-        if (mapped === "style") { this.usedAttrStyle = true; appendExpr(buf, `__bj_s(${tv})`); }
-        else if (isEnum) { this.usedAttrEnum = true; appendExpr(buf, `__bj_ae(${JSON.stringify(mapped)},${tv})`); }
-        else { this.usedAttr = true; appendExpr(buf, `__bj_a(${JSON.stringify(mapped)},${tv})`); }
+        if (mapped === "style") {
+          this.usedAttrStyle = true;
+          appendExpr(buf, `__bj_s(${tv})`);
+        } else if (isEnum) {
+          this.usedAttrEnum = true;
+          appendExpr(buf, `__bj_ae(${JSON.stringify(mapped)},${tv})`);
+        } else {
+          this.usedAttr = true;
+          appendExpr(buf, `__bj_a(${JSON.stringify(mapped)},${tv})`);
+        }
       }
     }
-    if (isVoid) { appendStatic(buf, "/>"); return true; }
+    if (isVoid) {
+      appendStatic(buf, "/>");
+      return true;
+    }
     appendStatic(buf, ">");
     for (const child of childArgs) this.emitChild(child, buf);
     appendStatic(buf, "</" + tag + ">");
@@ -350,9 +458,13 @@ class Compiler {
       return;
     }
     if (childSrc.startsWith("__bj_h(") && skipBalanced(childSrc, 6, 40, 41) === childSrc.length) {
-      const savedLen = buf.strings.length, savedTail = buf.strings[savedLen - 1], savedExpr = buf.exprs.length;
+      const savedLen = buf.strings.length,
+        savedTail = buf.strings[savedLen - 1],
+        savedExpr = buf.exprs.length;
       if (this.tryInlineCall(splitTopLevel(childSrc, 6, childSrc.length), buf)) return;
-      buf.strings.length = savedLen; buf.strings[savedLen - 1] = savedTail; buf.exprs.length = savedExpr;
+      buf.strings.length = savedLen;
+      buf.strings[savedLen - 1] = savedTail;
+      buf.exprs.length = savedExpr;
     }
     this.usedExpr = true;
     appendExpr(buf, `__bj_e(${this.transformCode(childSrc, false)})`);
@@ -360,11 +472,17 @@ class Compiler {
 
   transformCode(src: string, inSvg: boolean): string {
     if (!src.includes("__bj_h(")) return src;
-    let out = "", last = 0, i = 0, prev = "";
+    let out = "",
+      last = 0,
+      i = 0,
+      prev = "";
     while (i < src.length) {
       const start = i;
       const step = scanNonPunct(src, i, src.length, prev);
-      if (!step) { prev = src[i++]; continue; }
+      if (!step) {
+        prev = src[i++];
+        continue;
+      }
       const [nextI, tok] = step;
       if (tok === "__bj_h" && prev !== "." && prev !== "function") {
         let j = nextI;
@@ -379,15 +497,24 @@ class Compiler {
             if (this.tryInlineCall(args, buf)) {
               this.used = true;
               const name = this.internTemplate(buf.strings);
-              out += src.slice(last, start) + (buf.exprs.length ? `__bj_t(${name},[${buf.exprs.join(",")}])` : `__bj_t(${name})`);
-              last = i = callEnd; prev = ")"; continue;
+              out +=
+                src.slice(last, start) +
+                (buf.exprs.length ? `__bj_t(${name},[${buf.exprs.join(",")}])` : `__bj_t(${name})`);
+              last = i = callEnd;
+              prev = ")";
+              continue;
             }
           }
-          out += src.slice(last, start) + `__bj_h(${args.map((a, idx) => (idx ? this.transformCode(a, childSvg) : a)).join(",")})`;
-          last = i = callEnd; prev = ")"; continue;
+          out +=
+            src.slice(last, start) +
+            `__bj_h(${args.map((a, idx) => (idx ? this.transformCode(a, childSvg) : a)).join(",")})`;
+          last = i = callEnd;
+          prev = ")";
+          continue;
         }
       }
-      i = nextI; prev = tok;
+      i = nextI;
+      prev = tok;
     }
     return last === 0 ? src : out + src.slice(last);
   }
@@ -397,7 +524,8 @@ const CUSTOM_JSX_PRAGMA = /@jsxImportSource\s+(?!preact\b)|@jsx\s+/;
 
 export function precompileJsx(source: string, isTsx: boolean): string | null {
   if (CUSTOM_JSX_PRAGMA.test(source)) return null;
-  let shebang = "", input = source;
+  let shebang = "",
+    input = source;
   if (source.startsWith("#!")) {
     const nl = source.indexOf("\n");
     if (nl === -1) return null;
@@ -405,7 +533,11 @@ export function precompileJsx(source: string, isTsx: boolean): string | null {
     input = source.slice(nl + 1);
   }
   let lowered: string;
-  try { lowered = getTranspiler(isTsx).transformSync(input); } catch { return null; }
+  try {
+    lowered = getTranspiler(isTsx).transformSync(input);
+  } catch {
+    return null;
+  }
   if (!lowered.includes("__bj_h(")) return null;
   const c = new Compiler();
   const body = c.transformCode(lowered, false);

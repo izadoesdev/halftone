@@ -1,9 +1,15 @@
 /** Shared atomic counter & single-use token store (rate limits, WebAuthn, OAuth). Never LRU-evicts live entries. */
 import { Database } from "bun:sqlite";
 
-export interface IncrementResult { count: number; resetAt: number }
+export interface IncrementResult {
+  count: number;
+  resetAt: number;
+}
 export class AtomicStoreFullError extends Error {
-  constructor(msg = "AtomicStore capacity reached with live entries.") { super(msg); this.name = "AtomicStoreFullError"; }
+  constructor(msg = "AtomicStore capacity reached with live entries.") {
+    super(msg);
+    this.name = "AtomicStoreFullError";
+  }
 }
 export interface AtomicStore {
   increment(key: string, windowMs: number, now?: number): IncrementResult | Promise<IncrementResult>;
@@ -18,19 +24,26 @@ export interface MemoryAtomicStoreOptions {
 }
 
 function sweepMap<V>(map: Map<string, V>, exp: (v: V) => number, now: number): [boolean, number] {
-  let earliest = Infinity, freed = 0;
+  let earliest = Infinity,
+    freed = 0;
   for (const [k, v] of map) {
     const e = exp(v);
-    if (e <= now) { map.delete(k); freed++; }
-    else if (e < earliest) earliest = e;
+    if (e <= now) {
+      map.delete(k);
+      freed++;
+    } else if (e < earliest) earliest = e;
   }
   return [freed > 0, freed || earliest === Infinity ? 0 : earliest];
 }
 
 export function memoryAtomicStore(options: MemoryAtomicStoreOptions = {}): AtomicStore {
-  const maxC = options.maxCounters ?? 50_000, maxO = options.maxOnce ?? 10_000, onFull = options.onFull ?? "reject";
-  const counters = new Map<string, IncrementResult>(), once = new Map<string, { value: string; expiresAt: number }>();
-  let nextCSweep = 0, nextOSweep = 0;
+  const maxC = options.maxCounters ?? 50_000,
+    maxO = options.maxOnce ?? 10_000,
+    onFull = options.onFull ?? "reject";
+  const counters = new Map<string, IncrementResult>(),
+    once = new Map<string, { value: string; expiresAt: number }>();
+  let nextCSweep = 0,
+    nextOSweep = 0;
   return {
     increment(key, windowMs, now = Date.now()) {
       const cur = counters.get(key);
@@ -69,8 +82,10 @@ export function memoryAtomicStore(options: MemoryAtomicStoreOptions = {}): Atomi
 
 function execRetry(db: Database, sql: string) {
   for (let i = 0; ; i++) {
-    try { db.exec(sql); return; }
-    catch (err) {
+    try {
+      db.exec(sql);
+      return;
+    } catch (err) {
       if (i >= 20 || !/SQLITE_BUSY|database is locked/i.test(String(err))) throw err;
       Bun.sleepSync(5 + i * 5);
     }
@@ -92,23 +107,38 @@ export function sqliteAtomicStore(path = ":memory:"): AtomicStore {
     "INSERT INTO _bj_counters VALUES(?1,1,?2) ON CONFLICT(key) DO UPDATE SET " +
       "count=CASE WHEN reset_at<=?3 THEN 1 ELSE count+1 END,reset_at=CASE WHEN reset_at<=?3 THEN ?4 ELSE reset_at END RETURNING count,reset_at",
   );
-  const pruneC = db.query<unknown, [number]>("DELETE FROM _bj_counters WHERE rowid IN(SELECT rowid FROM _bj_counters WHERE reset_at<=?1 LIMIT 64)");
+  const pruneC = db.query<unknown, [number]>(
+    "DELETE FROM _bj_counters WHERE rowid IN(SELECT rowid FROM _bj_counters WHERE reset_at<=?1 LIMIT 64)",
+  );
   const putStmt = db.query<unknown, [string, string, number]>("INSERT OR REPLACE INTO _bj_once VALUES(?1,?2,?3)");
-  const pruneO = db.query<unknown, [number]>("DELETE FROM _bj_once WHERE rowid IN(SELECT rowid FROM _bj_once WHERE expires_at<=?1 LIMIT 64)");
-  const takeStmt = db.query<{ value: string }, [string, number]>("DELETE FROM _bj_once WHERE key=?1 AND expires_at>?2 RETURNING value");
+  const pruneO = db.query<unknown, [number]>(
+    "DELETE FROM _bj_once WHERE rowid IN(SELECT rowid FROM _bj_once WHERE expires_at<=?1 LIMIT 64)",
+  );
+  const takeStmt = db.query<{ value: string }, [string, number]>(
+    "DELETE FROM _bj_once WHERE key=?1 AND expires_at>?2 RETURNING value",
+  );
   return {
     increment(key, windowMs, now = Date.now()) {
       pruneC.run(now);
       const r = incStmt.get(key, now + windowMs, now, now + windowMs)!;
       return { count: r.count, resetAt: r.reset_at };
     },
-    put(key, value, ttlMs, now = Date.now()) { pruneO.run(now); putStmt.run(key, value, now + ttlMs); },
-    take(key, now = Date.now()) { return takeStmt.get(key, now)?.value ?? null; },
-    close() { db.close(); },
+    put(key, value, ttlMs, now = Date.now()) {
+      pruneO.run(now);
+      putStmt.run(key, value, now + ttlMs);
+    },
+    take(key, now = Date.now()) {
+      return takeStmt.get(key, now)?.value ?? null;
+    },
+    close() {
+      db.close();
+    },
   };
 }
 
-export interface AtomicRedisLike { send(command: string, args: (string | number)[]): Promise<unknown> }
+export interface AtomicRedisLike {
+  send(command: string, args: (string | number)[]): Promise<unknown>;
+}
 
 const INC_LUA =
   "local c=redis.call('INCR',KEYS[1]);if c==1 then redis.call('PEXPIRE',KEYS[1],ARGV[1]);return {c,tonumber(ARGV[1])} end;" +
@@ -121,7 +151,12 @@ export function redisAtomicStore(client: AtomicRedisLike, options: { prefix?: st
       const [c, t] = (await client.send("EVAL", [INC_LUA, 1, p + "c:" + key, windowMs])) as [number, number];
       return { count: Number(c), resetAt: now + Math.max(0, Number(t)) };
     },
-    async put(key, value, ttlMs) { await client.send("SET", [p + "o:" + key, value, "PX", Math.max(1, Math.ceil(ttlMs))]); },
-    async take(key) { const v = await client.send("GETDEL", [p + "o:" + key]); return typeof v === "string" ? v : null; },
+    async put(key, value, ttlMs) {
+      await client.send("SET", [p + "o:" + key, value, "PX", Math.max(1, Math.ceil(ttlMs))]);
+    },
+    async take(key) {
+      const v = await client.send("GETDEL", [p + "o:" + key]);
+      return typeof v === "string" ? v : null;
+    },
   };
 }

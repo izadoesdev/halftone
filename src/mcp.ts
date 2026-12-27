@@ -8,30 +8,48 @@ const SUPPORTED_SET = new Set<string>(MCP_SUPPORTED_VERSIONS);
 
 export type JsonSchema = {
   type?: "object" | "string" | "number" | "integer" | "boolean" | "array";
-  description?: string; properties?: Record<string, JsonSchema>; required?: readonly string[];
-  additionalProperties?: boolean; enum?: readonly (string | number | boolean)[];
-  minLength?: number; maxLength?: number; minimum?: number; maximum?: number; items?: JsonSchema;
+  description?: string;
+  properties?: Record<string, JsonSchema>;
+  required?: readonly string[];
+  additionalProperties?: boolean;
+  enum?: readonly (string | number | boolean)[];
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
+  items?: JsonSchema;
 };
 export interface McpTool<Input = Record<string, unknown>, Auth = unknown> {
-  name: string; description: string; inputSchema: JsonSchema;
+  name: string;
+  description: string;
+  inputSchema: JsonSchema;
   validate?: (input: unknown) => { ok: true; value: Input } | { ok: false; error: string };
   handler: (input: Input, context: { request: Request; auth: Auth }) => unknown | Promise<unknown>;
 }
 export interface McpResource<Auth = unknown> {
-  uri: string; name: string; description?: string; mimeType?: string;
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
   read: (context: { request: Request; auth: Auth }) => string | Promise<string>;
 }
 export interface McpServerConfig<Auth = unknown> {
-  name: string; version: string;
+  name: string;
+  version: string;
   auth: "public" | ((request: Request) => Auth | false | null | undefined | Promise<Auth | false | null | undefined>);
-  allowedOrigins?: readonly string[]; maxBodyBytes?: number;
-  tools?: readonly McpTool<any, Auth>[]; resources?: readonly McpResource<Auth>[]; exposeErrors?: boolean;
+  allowedOrigins?: readonly string[];
+  maxBodyBytes?: number;
+  tools?: readonly McpTool<any, Auth>[];
+  resources?: readonly McpResource<Auth>[];
+  exposeErrors?: boolean;
 }
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 
-export function defineTool<Input = Record<string, unknown>, Auth = unknown>(tool: McpTool<Input, Auth>): McpTool<Input, Auth> {
+export function defineTool<Input = Record<string, unknown>, Auth = unknown>(
+  tool: McpTool<Input, Auth>,
+): McpTool<Input, Auth> {
   if (!TOOL_NAME_RE.test(tool.name)) throw new Error(`Invalid MCP tool name: "${tool.name}"`);
   return tool;
 }
@@ -42,7 +60,11 @@ export function defineResource<Auth = unknown>(resource: McpResource<Auth>): Mcp
   return resource;
 }
 
-export function pageResources(options: { distDir: string; origin?: string; pages: readonly { path: string; name?: string; description?: string }[] }): McpResource[] {
+export function pageResources(options: {
+  distDir: string;
+  origin?: string;
+  pages: readonly { path: string; name?: string; description?: string }[];
+}): McpResource[] {
   const dir = resolve(options.distDir);
   return options.pages.map((p) => {
     const cleanPath = p.path === "/" ? "/" : p.path.startsWith("/") ? p.path : "/" + p.path;
@@ -52,7 +74,9 @@ export function pageResources(options: { distDir: string; origin?: string; pages
     if (!filePath.startsWith(dir + "/")) throw new Error(`Unsafe page path: "${p.path}"`);
     return defineResource({
       uri: options.origin ? new URL(cleanPath, options.origin).href : `bloodjet://page${cleanPath}`,
-      name: p.name ?? cleanPath, description: p.description, mimeType: "text/markdown",
+      name: p.name ?? cleanPath,
+      description: p.description,
+      mimeType: "text/markdown",
       async read() {
         const f = Bun.file(filePath);
         if (!(await f.exists())) throw new Error(`Markdown twin not found for ${cleanPath}`);
@@ -68,8 +92,10 @@ export function validateJsonSchema(schema: JsonSchema, value: unknown, path = "$
   if (!schema.type) return null;
   if (schema.type === "string") {
     if (typeof value !== "string") return `${path} must be a string`;
-    if (schema.minLength !== undefined && value.length < schema.minLength) return `${path} length must be >= ${schema.minLength}`;
-    if (schema.maxLength !== undefined && value.length > schema.maxLength) return `${path} length must be <= ${schema.maxLength}`;
+    if (schema.minLength !== undefined && value.length < schema.minLength)
+      return `${path} length must be >= ${schema.minLength}`;
+    if (schema.maxLength !== undefined && value.length > schema.maxLength)
+      return `${path} length must be <= ${schema.maxLength}`;
     return null;
   }
   if (schema.type === "number" || schema.type === "integer") {
@@ -82,10 +108,11 @@ export function validateJsonSchema(schema: JsonSchema, value: unknown, path = "$
   if (schema.type === "boolean") return typeof value === "boolean" ? null : `${path} must be a boolean`;
   if (schema.type === "array") {
     if (!Array.isArray(value)) return `${path} must be an array`;
-    if (schema.items) for (let i = 0; i < value.length; i++) {
-      const err = validateJsonSchema(schema.items, value[i], `${path}[${i}]`);
-      if (err) return err;
-    }
+    if (schema.items)
+      for (let i = 0; i < value.length; i++) {
+        const err = validateJsonSchema(schema.items, value[i], `${path}[${i}]`);
+        if (err) return err;
+      }
     return null;
   }
   if (schema.type === "object") {
@@ -108,36 +135,61 @@ export function validateJsonSchema(schema: JsonSchema, value: unknown, path = "$
 }
 
 const rpcRes = (status: number, body: Record<string, unknown>, version: string = MCP_PROTOCOL_VERSION) =>
-  new Response(JSON.stringify(body), { status, headers: { ...NO_STORE, "Content-Type": "application/json; charset=utf-8", "MCP-Protocol-Version": version } });
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...NO_STORE, "Content-Type": "application/json; charset=utf-8", "MCP-Protocol-Version": version },
+  });
 const rpcOk = (id: unknown, result: unknown, version: string) => rpcRes(200, { jsonrpc: "2.0", id, result }, version);
-const rpcErr = (status: number, id: unknown, code: number, message: string, version: string = MCP_PROTOCOL_VERSION, data?: unknown) =>
-  rpcRes(status, { jsonrpc: "2.0", id: id ?? null, error: data !== undefined ? { code, message, data } : { code, message } }, version);
+const rpcErr = (
+  status: number,
+  id: unknown,
+  code: number,
+  message: string,
+  version: string = MCP_PROTOCOL_VERSION,
+  data?: unknown,
+) =>
+  rpcRes(
+    status,
+    { jsonrpc: "2.0", id: id ?? null, error: data !== undefined ? { code, message, data } : { code, message } },
+    version,
+  );
 
 function isOriginAllowed(req: Request, allowed?: readonly string[]): boolean {
   const origin = req.headers.get("origin");
   if (!origin) return true;
   const parsed = URL.parse(origin);
   if (!parsed || !/^https?:$/.test(parsed.protocol)) return false;
-  return allowed?.length ? allowed.some((a) => URL.parse(a)?.origin === parsed.origin) : parsed.origin === new URL(req.url).origin;
+  return allowed?.length
+    ? allowed.some((a) => URL.parse(a)?.origin === parsed.origin)
+    : parsed.origin === new URL(req.url).origin;
 }
 
 async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array | null> {
   const cl = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(cl) && cl > maxBytes) return null;
   if (!request.body) return new Uint8Array(0);
-  const reader = request.body.getReader(), chunks: Uint8Array[] = [];
+  const reader = request.body.getReader(),
+    chunks: Uint8Array[] = [];
   let total = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > maxBytes) { await reader.cancel().catch(() => {}); return null; }
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
       chunks.push(value);
     }
-  } finally { reader.releaseLock(); }
+  } finally {
+    reader.releaseLock();
+  }
   const out = new Uint8Array(total);
-  for (let i = 0, off = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].byteLength; }
+  for (let i = 0, off = 0; i < chunks.length; i++) {
+    out.set(chunks[i], off);
+    off += chunks[i].byteLength;
+  }
   return out;
 }
 
@@ -145,14 +197,23 @@ const decodeMcpHeader = (raw: string | null): string | null => {
   if (raw === null) return null;
   const m = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/.exec(raw);
   if (!m) return raw;
-  try { return Buffer.from(m[1], "base64").toString("utf8"); } catch { return null; }
+  try {
+    return Buffer.from(m[1], "base64").toString("utf8");
+  } catch {
+    return null;
+  }
 };
 
-export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>): (request: Request) => Promise<Response> {
+export function createMcpHandler<Auth = unknown>(
+  config: McpServerConfig<Auth>,
+): (request: Request) => Promise<Response> {
   if (config.auth !== "public" && typeof config.auth !== "function")
-    throw new Error('bloodjet/mcp requires an explicit auth function or auth: "public". Nothing is exposed by default.');
+    throw new Error(
+      'bloodjet/mcp requires an explicit auth function or auth: "public". Nothing is exposed by default.',
+    );
   const maxBodyBytes = config.maxBodyBytes ?? 1_048_576;
-  const toolMap = new Map<string, McpTool<any, Auth>>(), resourceMap = new Map<string, McpResource<Auth>>();
+  const toolMap = new Map<string, McpTool<any, Auth>>(),
+    resourceMap = new Map<string, McpResource<Auth>>();
   for (const t of config.tools ?? []) {
     defineTool(t);
     if (toolMap.has(t.name)) throw new Error(`Duplicate MCP tool: "${t.name}"`);
@@ -171,9 +232,13 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
     if (typeof config.auth === "function") {
       const checked = await config.auth(request);
       if (!checked)
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }), {
-          status: 401, headers: { ...NO_STORE, "Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer" },
-        });
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }),
+          {
+            status: 401,
+            headers: { ...NO_STORE, "Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer" },
+          },
+        );
       authVal = checked;
     }
     if (!(request.headers.get("content-type") ?? "").toLowerCase().includes("application/json"))
@@ -183,24 +248,48 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
     if (!rawBytes) return rpcErr(413, null, -32600, `Request body exceeds ${maxBodyBytes} bytes`);
 
     let msg: any;
-    try { msg = JSON.parse(new TextDecoder().decode(rawBytes)); }
-    catch { return rpcErr(400, null, -32700, "Parse error"); }
-    if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string")
+    try {
+      msg = JSON.parse(new TextDecoder().decode(rawBytes));
+    } catch {
+      return rpcErr(400, null, -32700, "Parse error");
+    }
+    if (
+      !msg ||
+      typeof msg !== "object" ||
+      Array.isArray(msg) ||
+      msg.jsonrpc !== "2.0" ||
+      typeof msg.method !== "string"
+    )
       return rpcErr(400, msg?.id ?? null, -32600, "Invalid JSON-RPC 2.0 request");
 
     const { id, method } = msg as { id: unknown; method: string };
-    const params: Record<string, unknown> = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
+    const params: Record<string, unknown> =
+      msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
     const hdrVer = request.headers.get("mcp-protocol-version");
     if (hdrVer !== null && !SUPPORTED_SET.has(hdrVer))
-      return rpcErr(400, id, -32020, `Unsupported MCP-Protocol-Version "${hdrVer}" (supported: ${MCP_SUPPORTED_VERSIONS.join(", ")})`);
+      return rpcErr(
+        400,
+        id,
+        -32020,
+        `Unsupported MCP-Protocol-Version "${hdrVer}" (supported: ${MCP_SUPPORTED_VERSIONS.join(", ")})`,
+      );
     const reqParamVer = typeof params.protocolVersion === "string" ? params.protocolVersion : undefined;
-    const ver: string = hdrVer ?? (method === "initialize" && reqParamVer && SUPPORTED_SET.has(reqParamVer) ? reqParamVer : "2025-11-25");
+    const ver: string =
+      hdrVer ?? (method === "initialize" && reqParamVer && SUPPORTED_SET.has(reqParamVer) ? reqParamVer : "2025-11-25");
     const isModern = ver === "2026-07-28";
 
     if (isModern) {
-      const metaVer = (params._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"];
+      const metaVer = (params._meta as Record<string, unknown> | undefined)?.[
+        "io.modelcontextprotocol/protocolVersion"
+      ];
       if (metaVer !== undefined && metaVer !== ver)
-        return rpcErr(400, id, -32020, "HeaderMismatch: _meta protocolVersion disagrees with MCP-Protocol-Version", ver);
+        return rpcErr(
+          400,
+          id,
+          -32020,
+          "HeaderMismatch: _meta protocolVersion disagrees with MCP-Protocol-Version",
+          ver,
+        );
       if (request.headers.get("mcp-method") !== method)
         return rpcErr(400, id, -32020, "HeaderMismatch: Mcp-Method must match JSON-RPC method", ver);
       if (method === "tools/call" || method === "resources/read") {
@@ -210,12 +299,31 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
       }
     }
 
-    if (id === undefined) return new Response(null, { status: 202, headers: { ...NO_STORE, "MCP-Protocol-Version": ver } });
+    if (id === undefined)
+      return new Response(null, { status: 202, headers: { ...NO_STORE, "MCP-Protocol-Version": ver } });
     if (method === "ping") return rpcOk(id, {}, ver);
     if (method === "server/info" || method === "initialize")
-      return rpcOk(id, { protocolVersion: ver, serverInfo: { name: config.name, version: config.version }, capabilities: { ...(toolMap.size ? { tools: {} } : {}), ...(resourceMap.size ? { resources: {} } : {}) } }, ver);
+      return rpcOk(
+        id,
+        {
+          protocolVersion: ver,
+          serverInfo: { name: config.name, version: config.version },
+          capabilities: { ...(toolMap.size ? { tools: {} } : {}), ...(resourceMap.size ? { resources: {} } : {}) },
+        },
+        ver,
+      );
     if (method === "tools/list")
-      return rpcOk(id, { tools: [...toolMap.values()].map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) }, ver);
+      return rpcOk(
+        id,
+        {
+          tools: [...toolMap.values()].map((t) => ({
+            name: t.name,
+            description: t.description,
+            inputSchema: t.inputSchema,
+          })),
+        },
+        ver,
+      );
     if (method === "tools/call") {
       const tool = toolMap.get(String(params.name));
       if (!tool) return rpcErr(isModern ? 404 : 200, id, -32602, `Unknown tool: ${String(params.name)}`, ver);
@@ -230,19 +338,63 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
       }
       try {
         const out = await tool.handler(parsedArgs, { request, auth: authVal });
-        return rpcOk(id, { content: [{ type: "text", text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }], isError: false }, ver);
+        return rpcOk(
+          id,
+          {
+            content: [{ type: "text", text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }],
+            isError: false,
+          },
+          ver,
+        );
       } catch (err) {
-        return rpcOk(id, { content: [{ type: "text", text: config.exposeErrors && err instanceof Error ? err.message : "Tool execution failed" }], isError: true }, ver);
+        return rpcOk(
+          id,
+          {
+            content: [
+              {
+                type: "text",
+                text: config.exposeErrors && err instanceof Error ? err.message : "Tool execution failed",
+              },
+            ],
+            isError: true,
+          },
+          ver,
+        );
       }
     }
     if (method === "resources/list")
-      return rpcOk(id, { resources: [...resourceMap.values()].map((r) => ({ uri: r.uri, name: r.name, description: r.description, mimeType: r.mimeType ?? "text/markdown" })) }, ver);
+      return rpcOk(
+        id,
+        {
+          resources: [...resourceMap.values()].map((r) => ({
+            uri: r.uri,
+            name: r.name,
+            description: r.description,
+            mimeType: r.mimeType ?? "text/markdown",
+          })),
+        },
+        ver,
+      );
     if (method === "resources/read") {
       const resDef = resourceMap.get(String(params.uri));
       if (!resDef) return rpcErr(isModern ? 404 : 200, id, -32002, `Resource not found: ${String(params.uri)}`, ver);
       try {
-        return rpcOk(id, { contents: [{ uri: resDef.uri, mimeType: resDef.mimeType ?? "text/markdown", text: await resDef.read({ request, auth: authVal }) }] }, ver);
-      } catch { return rpcErr(500, id, -32603, "Failed to read resource", ver); }
+        return rpcOk(
+          id,
+          {
+            contents: [
+              {
+                uri: resDef.uri,
+                mimeType: resDef.mimeType ?? "text/markdown",
+                text: await resDef.read({ request, auth: authVal }),
+              },
+            ],
+          },
+          ver,
+        );
+      } catch {
+        return rpcErr(500, id, -32603, "Failed to read resource", ver);
+      }
     }
     return rpcErr(isModern ? 404 : 200, id, -32601, `Method not found: ${method}`, ver);
   };
