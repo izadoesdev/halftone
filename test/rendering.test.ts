@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
@@ -18,6 +18,7 @@ type BrowserHandle = {
 };
 
 async function launchBrowser(): Promise<BrowserHandle> {
+  const userDataDir = `/tmp/bj-chrome-${Bun.randomUUIDv7()}`;
   const proc = Bun.spawn(
     [
       CHROMIUM!,
@@ -25,6 +26,10 @@ async function launchBrowser(): Promise<BrowserHandle> {
       "--no-sandbox",
       "--disable-gpu",
       "--disable-dev-shm-usage",
+      "--disable-extensions",
+      "--no-first-run",
+      "--disable-background-networking",
+      `--user-data-dir=${userDataDir}`,
       "--remote-debugging-port=0",
       "about:blank",
     ],
@@ -111,14 +116,14 @@ async function launchBrowser(): Promise<BrowserHandle> {
     async close() {
       proc.kill();
       await proc.exited;
+      await rm(userDataDir, { recursive: true, force: true });
     },
   };
 }
 
 let browser: BrowserHandle | undefined;
-beforeAll(async () => {
-  if (CHROMIUM) browser = await launchBrowser();
-});
+let browserPromise: Promise<BrowserHandle | undefined> | undefined;
+const getBrowser = () => (browserPromise ??= CHROMIUM ? launchBrowser().then((b) => (browser = b)) : Promise.resolve(undefined));
 afterAll(async () => {
   await browser?.close();
 });
