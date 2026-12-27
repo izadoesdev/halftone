@@ -145,16 +145,20 @@ type Hydration = "load" | "visible" | "idle";
 export type Mode = Hydration | "enhance";
 
 /** @internal Give a separately rendered subtree its own useId prefix without adding DOM nodes. */
-export class IdScope extends Component<{ prefix: string; children: ComponentChildren }> {
+export class IdScope extends Component<{
+  prefix?: string;
+  mask?: [string, number];
+  children: ComponentChildren;
+}> {
   __m?: [string, number];
   render() {
-    this.__m ??= [this.props.prefix, 0];
+    this.__m ??= this.props.mask ?? [this.props.prefix!, 0];
     return this.props.children;
   }
 }
 
 /** @internal One registry per document, including concurrent server renders. */
-export const Islands = createContext<((path: string, mode: Mode) => [number, string]) | null>(null);
+export const Islands = createContext<((path: string, mode: Mode) => [number, [string, number]]) | null>(null);
 
 type Start = {
   (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object): number;
@@ -196,7 +200,7 @@ function interactive<P extends object>(
   return function Island(props: P) {
     const register = useContext(Islands);
     if (!register) throw new Error("An island must be rendered inside a page, outside other islands");
-    const [id, prefix] = register(path, mode);
+    const [id, mask] = register(path, mode);
     const data = JSON.stringify(props, (key, value) => {
       if (
         value === null ||
@@ -216,7 +220,7 @@ function interactive<P extends object>(
     return (
       <div data-island={id} data-props={data}>
         <Islands.Provider value={null}>
-          {mode === "enhance" ? rendered : <IdScope prefix={prefix}>{rendered}</IdScope>}
+          {mode === "enhance" ? rendered : <IdScope mask={mask}>{rendered}</IdScope>}
         </Islands.Provider>
       </div>
     );

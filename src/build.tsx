@@ -32,52 +32,78 @@ export function filename(path: string) {
   return path.replace(/\/?$/, "/index.html");
 }
 
-export type Client = { path: string; mode: Mode };
+export type Client = { path: string; mode: Mode; scoped?: boolean };
 type Route = { urls: string[]; clients: string[] };
 export type Manifest = { routes: Record<string, Route>; assets: Record<string, Media> };
 
 function bootstrap(entry: string, clients: Client[], live = false) {
   const modules: Record<string, string> = {};
   const hasLoad = clients.some((c) => c.mode === "load");
-  let imports = hasLoad ? 'import { Component, h, hydrate } from "preact";' : "";
-  let js = hasLoad
+  const hasScopedLoad = clients.some((c) => c.mode === "load" && c.scoped);
+  let imports = hasLoad
+    ? hasScopedLoad
+      ? 'import { Component, h, hydrate } from "preact";'
+      : 'import { h, hydrate } from "preact";'
+    : "";
+  let js = hasScopedLoad
     ? "class $s extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}"
     : "";
-  for (const [id, { path, mode }] of clients.entries()) {
+  for (const [id, { path, mode, scoped }] of clients.entries()) {
     const spec = JSON.stringify(path);
     const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${id}"]')`;
     const props = "JSON.parse(el.dataset.props)";
     const prefix = live ? `scope+"I${id}-"+idx` : `"I${id}-"+idx`;
     if (mode === "enhance" || mode === "load") {
-      const mount =
-        mode === "enhance"
-          ? `C${id}(el, ${props})`
-          : `hydrate(h($s, { p: ${prefix}, c: h(C${id}, ${props}) }), el)`;
       imports += `import C${id} from ${spec};`;
-      js += `${elements}.forEach((el, idx) => ${mount});`;
+      if (mode === "load" && scoped) {
+        js += `${elements}.forEach((el, idx) => hydrate(h($s, { p: ${prefix}, c: h(C${id}, ${props}) }), el));`;
+      } else {
+        const mount = mode === "enhance" ? `C${id}(el, ${props})` : `hydrate(h(C${id}, ${props}), el)`;
+        js += `for(const el of ${elements}) ${mount};`;
+      }
       continue;
     }
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] = `import {Component, h, hydrate} from "preact"; import C from ${spec};
-      class S extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}
-      export default (el, p) => hydrate(h(S, {p, c: h(C, ${props})}), el);`;
-    js += `{
-      const mount = async (el, p) => (await import(${JSON.stringify(lazy)})).default(el, p);
-      const list = [...${elements}];
-      const all = () => list.forEach((el, idx) => mount(el, ${prefix}));`;
-    js +=
-      mode === "idle"
-        ? 'if ("requestIdleCallback" in window) requestIdleCallback(all, {timeout:1500}); else setTimeout(all);}'
-        : `if ("IntersectionObserver" in window) {
-           const ids = new WeakMap();
-           const io = new IntersectionObserver(entries => {
-             for (const e of entries) if (e.isIntersecting) {io.unobserve(e.target); mount(e.target, ids.get(e.target));}
-           }, {rootMargin:"200px"});
-           list.forEach((el, idx) => {ids.set(el, ${prefix}); io.observe(el);});
-         } else all();}`;
+    if (scoped) {
+      modules[lazy] = `import {Component, h, hydrate} from "preact"; import C from ${spec};
+        class S extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}
+        export default (el, p) => hydrate(h(S, {p, c: h(C, ${props})}), el);`;
+      js += `{
+        const mount = async (el, p) => (await import(${JSON.stringify(lazy)})).default(el, p);
+        const list = [...${elements}];
+        const all = () => list.forEach((el, idx) => mount(el, ${prefix}));`;
+      js +=
+        mode === "idle"
+          ? 'if ("requestIdleCallback" in window) requestIdleCallback(all, {timeout:1500}); else setTimeout(all);}'
+          : `if ("IntersectionObserver" in window) {
+             const ids = new WeakMap();
+             const io = new IntersectionObserver(entries => {
+               for (const e of entries) if (e.isIntersecting) {io.unobserve(e.target); mount(e.target, ids.get(e.target));}
+             }, {rootMargin:"200px"});
+             list.forEach((el, idx) => {ids.set(el, ${prefix}); io.observe(el);});
+           } else all();}`;
+    } else {
+      modules[lazy] = `import {h, hydrate} from "preact"; import C from ${spec};
+        export default el => hydrate(h(C, ${props}), el);`;
+      js += `{
+        const mount = async el => (await import(${JSON.stringify(lazy)})).default(el);
+        const all = () => ${elements}.forEach(mount);`;
+      js +=
+        mode === "idle"
+          ? 'if ("requestIdleCallback" in window) requestIdleCallback(all, {timeout:1500}); else setTimeout(all);}'
+          : `if ("IntersectionObserver" in window) {
+             const io = new IntersectionObserver(entries => {
+               for (const e of entries) if (e.isIntersecting) {io.unobserve(e.target); mount(e.target);}
+             }, {rootMargin:"200px"});
+             ${elements}.forEach(el => io.observe(el));
+           } else all();}`;
+    }
   }
+  const hasScoped = clients.some((c) => c.scoped);
   // A streamed part calls $mount once its islands are in the document.
-  modules[entry] = imports + (live ? `(globalThis.$mount = (root, scope = "") => {${js}})(document);` : js);
+  modules[entry] =
+    imports +
+    (live ? `(globalThis.$mount = ${hasScoped ? '(root, scope = "")' : "root"} => {${js}})(document);` : js);
   return modules;
 }
 
@@ -321,7 +347,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   if (view.head !== undefined || prep.siteHeadHtml === null || prep.pageHeadHtml === null) return null;
   const ids = (live.ids ??= new Map());
   const counts = new Map<number, number>();
-  const register = (path: string, mode: Mode): [number, string] => {
+  const register = (path: string, mode: Mode): [number, [string, number]] => {
     const source = mode + ":" + path;
     let id = ids.get(source);
     if (id === undefined) {
@@ -335,7 +361,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     }
     const index = counts.get(id) ?? 0;
     counts.set(id, index + 1);
-    return [id, `I${id}-${index}`];
+    return [id, [`I${id}-${index}`, 0]];
   };
   let deferred = false;
   const noopDefer = Object.assign(
@@ -422,13 +448,20 @@ export async function document(
     clients.push({ path, mode });
     return route.clients.push(key) - 1;
   }
+  const masks = new Map<number, [string, number][]>();
   function registerScope(scope: string) {
     const counts = new Map<number, number>();
-    return (path: string, mode: Mode): [number, string] => {
+    return (path: string, mode: Mode): [number, [string, number]] => {
       const id = registerId(path, mode);
       const index = counts.get(id) ?? 0;
       counts.set(id, index + 1);
-      return [id, `${scope}I${id}-${index}`];
+      const mask: [string, number] = [`${scope}I${id}-${index}`, 0];
+      if (build && mode !== "enhance") {
+        let list = masks.get(id);
+        if (!list) masks.set(id, (list = []));
+        list.push(mask);
+      }
+      return [id, mask];
     };
   }
   const register = registerScope("");
@@ -547,6 +580,9 @@ export async function document(
 
   let urls = route.urls;
   if (build) {
+    for (const [id, client] of clients.entries()) {
+      if (masks.get(id)?.some((mask) => mask[1] > 0)) client.scoped = true;
+    }
     const built = await build.links(clients, page);
     urls = built.urls;
     route.urls = built.dev ?? urls;
