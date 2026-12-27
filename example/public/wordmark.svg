@@ -1,0 +1,14 @@
+<svg id="cream" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 802 180" fill="#fff4e7" fill-rule="evenodd">
+  <title>Bloodjet</title>
+  <style>@media(prefers-color-scheme:light){:root:not(:target){fill:#17080c}}</style>
+  <g id="type">
+    <path d="M0 0h76q51 0 51 35 0 24-25 31 30 4 30 34 0 40-54 40H0V82l22-16L0 51zm44 32v21h23q15 0 15-11 0-10-15-10zm0 51v24h26q16 0 16-12 0-12-16-12z"/>
+    <path d="M138 0h42v140h-42z"/>
+    <path id="o" d="M245 32c35 0 60 20 60 55s-25 56-60 56-60-21-60-56 25-55 60-55zm0 33q-17 0-17 22 0 23 17 23t17-23q0-22-17-22z"/>
+    <use href="#o" x="123"/>
+    <path d="M504 0h42v140h-41v-13q-10 16-32 16-42 0-42-56t43-55q19 0 30 14zm-15 65q-16 0-16 22t16 22q17 0 17-22t-17-22z"/>
+    <path d="M556 35h42v100q0 45-49 45h-44l37-31q14 0 14-14zM556 0h42v9l-23 19h-19z"/>
+    <path d="M718 96h-73q2 17 19 17 11 0 15-8h39c-5 25-25 38-56 38-36 0-59-21-59-56 0-34 24-55 58-55 39 0 60 24 57 64zm-73-21h33q-1-15-16-15-14 0-17 15z"/>
+    <path d="M730 13l41-13v35h31v30h-31v36q0 9 12 9h19v30h-36q-36 0-36-35V65h-13V35h13z"/>
+  </g>
+</svg>
