@@ -152,13 +152,17 @@ export class TestClient implements Disposable, AsyncDisposable {
     const h = new Headers(i?.headers);
     const json = Array.isArray(b) || (!!b && Object.getPrototypeOf(b) === Object.prototype);
     if (json && !h.has("content-type")) h.set("content-type", "application/json");
+    if (!h.has("origin") && !h.has("sec-fetch-site")) {
+      h.set("origin", this.origin);
+      h.set("sec-fetch-site", "same-origin");
+    }
     return this.fetch(p, { ...i, method: m, headers: h, body: json ? JSON.stringify(b) : (b as BodyInit | undefined) });
   }
   get = (p: string, i?: TestInit) => this.fetch(p, i);
   post = (p: string, b?: unknown, i?: TestInit) => this.#send("POST", p, b, i);
   put = (p: string, b?: unknown, i?: TestInit) => this.#send("PUT", p, b, i);
   patch = (p: string, b?: unknown, i?: TestInit) => this.#send("PATCH", p, b, i);
-  delete = (p: string, i?: TestInit) => this.fetch(p, { ...i, method: "DELETE" });
+  delete = (p: string, i?: TestInit) => this.#send("DELETE", p, undefined, i);
 
   submit(path: string, data: FormInput, init?: TestInit) {
     const h = new Headers(init?.headers);

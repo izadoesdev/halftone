@@ -44,11 +44,11 @@ export function negotiateAccept(accept: string | null): "markdown" | "html" {
       break;
     }
     if (!valid) continue;
-    if (mt === "text/markdown" || mt === "text/x-markdown")
-      mdQ = mdQ === undefined ? q : q === 0 ? 0 : Math.max(mdQ, q);
-    else if (mt === "text/html" || mt === "application/xhtml+xml") htmlQ = htmlQ === undefined ? q : Math.max(htmlQ, q);
-    else if (mt === "text/*") textQ = textQ === undefined ? q : Math.max(textQ, q);
-    else if (mt === "*/*") anyQ = anyQ === undefined ? q : Math.max(anyQ, q);
+    const merge = (cur: number | undefined) => (cur === 0 || q === 0 ? 0 : cur === undefined ? q : Math.max(cur, q));
+    if (mt === "text/markdown" || mt === "text/x-markdown") mdQ = merge(mdQ);
+    else if (mt === "text/html" || mt === "application/xhtml+xml") htmlQ = merge(htmlQ);
+    else if (mt === "text/*") textQ = merge(textQ);
+    else if (mt === "*/*") anyQ = merge(anyQ);
   }
   if (mdQ === undefined || mdQ <= 0) return "html";
   return mdQ >= (htmlQ ?? textQ ?? anyQ ?? 0) ? "markdown" : "html";

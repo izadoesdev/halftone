@@ -14,7 +14,8 @@ import {
   type PersonalLoad,
 } from "./internal";
 import { encodeProps } from "./props";
-import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition } from "./rules";
+import type { ClientInfo } from "./shared/request-scope";
+import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, TrustProxyConfig } from "./rules";
 
 import type { FeedItem, SiteFeedsConfig } from "./feeds";
 import type { LlmsConfig } from "./llms";
@@ -22,17 +23,26 @@ import type { UserAgentDetectionConfig } from "./negotiate";
 import type { Metadata, WebManifest } from "./seo";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
 import type { CacheStore } from "./shared/cache-store";
+import type { ImageLayout } from "./images";
+import type { ImageLoader, ImageRouteOptions } from "./image-route";
+import type { RemotePattern } from "./shared/ssrf";
 export type {
+  ClientInfo,
   HeaderRule,
+  ImageLayout,
+  ImageLoader,
+  ImageRouteOptions,
   LlmsConfig,
   Metadata,
   PageSitemapConfig,
   RedirectRule,
+  RemotePattern,
   RewriteRule,
   RobotsConfig,
   RuleCondition,
   SiteFeedsConfig,
   SitemapConfig,
+  TrustProxyConfig,
   UserAgentDetectionConfig,
   WebManifest,
 };
@@ -89,6 +99,7 @@ export interface Context<
   locals: Locals;
   /** What the page's action returned, when this render follows a form post. */
   result?: Result;
+  client?: ClientInfo;
 }
 
 /** Shared wrapper around a page's body. */
@@ -112,7 +123,7 @@ export type Handler<
 /** Runs around live pages and API endpoints. */
 export type Middleware = (
   request: Request,
-  context: { cookies: Bun.CookieMap; locals: Record<string, unknown> },
+  context: { cookies: Bun.CookieMap; locals: Record<string, unknown>; client?: ClientInfo },
   next: () => Promise<Response>,
 ) => Response | StatusSymbol | Promise<Response | StatusSymbol>;
 
@@ -130,14 +141,43 @@ export interface View {
 }
 
 /** Send the browser elsewhere. The default turns a form post into a GET. */
+function isSafeRedirect(loc: string): boolean {
+  if (typeof loc !== "string" || !loc || /[\x00-\x1f\x7f]|%0[0ad]/i.test(loc)) return false;
+  if (/^(?:\/\/|\/?\\)/.test(loc)) return false;
+  if (/^https?:\/\//i.test(loc)) {
+    const u = URL.parse(loc);
+    return !!u && /^https?:$/.test(u.protocol) && !u.username && !u.password;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(loc) || !loc.startsWith("/")) return false;
+  const path = loc.split(/[?#]/, 1)[0];
+  if (path.includes("\\")) return false;
+  try {
+    const dec = decodeURIComponent(path);
+    return !/[\x00-\x1f\x7f]|\\/.test(dec) && !dec.startsWith("//");
+  } catch {
+    return false;
+  }
+}
+
 export function redirect(
   location: RegHref | `http://${string}` | `https://${string}`,
   status: 301 | 302 | 303 | 307 | 308 = 303,
   headers?: HeadersInit,
 ) {
+  if (!isSafeRedirect(location)) throw new Error(`Unsafe redirect location: "${location}"`);
+  let loc: string = location;
+  if (/[^\x21-\x7e]/.test(loc)) {
+    if (/^https?:\/\//i.test(loc)) loc = new URL(loc).href;
+    else {
+      const u = new URL(loc, "http://bloodjet.invalid");
+      loc = u.pathname + u.search + u.hash;
+    }
+  }
   const out = new Headers(headers);
-  out.set("Location", location);
+  out.set("Location", loc);
   if (!out.has("Cache-Control")) out.set("Cache-Control", "no-store");
+  if (!out.has("X-Content-Type-Options")) out.set("X-Content-Type-Options", "nosniff");
+  if (!out.has("Referrer-Policy")) out.set("Referrer-Policy", "strict-origin-when-cross-origin");
   return new Response(null, { status, headers: out });
 }
 
@@ -250,19 +290,35 @@ export interface Site {
   cache?: CacheStore;
   /** Opt-in realtime hub created with createRealtime() from "bloodjet/realtime". */
   realtime?: RealtimeServer;
+  /** Additional origins allowed for cross-origin form and API mutations. */
+  allowedOrigins?: readonly string[];
+  /** Reverse proxy trust policy (off by default): hop count, header name, CIDRs, or { cidrs, header }. */
+  trustProxy?: TrustProxyConfig;
+  /** On-demand remote image optimization (/_bloodjet/image) or external CDN loader. */
+  images?: ImageRouteOptions;
 }
 
-type ImageProps = JSX.IntrinsicElements["img"] & {
+type BaseImageProps = JSX.IntrinsicElements["img"] & {
   srcset?: never;
   srcSet?: never;
-  src: `./${string}`;
   alt: string;
   widths?: readonly number[];
   priority?: boolean;
+  layout?: ImageLayout;
+  placeholder?: "blur";
+  quality?: number;
 };
+type ImageProps =
+  | (BaseImageProps & { src: `./${string}` })
+  | (BaseImageProps & {
+      src: `http://${string}` | `https://${string}`;
+      width: number | string;
+      height: number | string;
+    });
 
-/** Local, responsive image. Use priority for the image visible on first paint. */
-export function Image({ src, alt, priority, widths, ...props }: ImageProps) {
+/** Responsive image (local build-time or remote on-demand/CDN). Use priority for the LCP image. */
+export function Image({ src, alt, priority, widths, layout, placeholder, quality, ...props }: ImageProps) {
+  const remote = !src.startsWith("./");
   return (
     <img
       {...props}
@@ -270,14 +326,23 @@ export function Image({ src, alt, priority, widths, ...props }: ImageProps) {
       alt={alt}
       loading={priority ? "eager" : (props.loading ?? "lazy")}
       fetchpriority={priority ? "high" : props.fetchpriority}
-      data-avif=""
+      data-avif={remote ? undefined : ""}
+      data-remote={remote ? "" : undefined}
       data-widths={widths?.join(" ")}
+      data-layout={layout}
+      data-placeholder={placeholder}
+      data-quality={quality}
     />
   );
 }
 
 /** The same responsive hint as a priority Image, usable inside an inert template. */
-export function ImagePreload({ src, width, widths, sizes }: Pick<ImageProps, "src" | "width" | "widths" | "sizes">) {
+export function ImagePreload({
+  src,
+  width,
+  widths,
+  sizes,
+}: Pick<BaseImageProps & { src: `./${string}` }, "src" | "width" | "widths" | "sizes">) {
   return (
     <link
       rel="preload"

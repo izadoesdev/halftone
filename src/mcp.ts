@@ -1,5 +1,8 @@
 import { resolve } from "node:path";
 import { toMarkdownPath } from "./negotiate";
+import { checkOrigin } from "./origin";
+import { OWN_ORIGIN_CHECK } from "./rules";
+import { getRequestScope } from "./shared/request-scope";
 
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
 export const MCP_SUPPORTED_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"] as const;
@@ -154,16 +157,6 @@ const rpcErr = (
     version,
   );
 
-function isOriginAllowed(req: Request, allowed?: readonly string[]): boolean {
-  const origin = req.headers.get("origin");
-  if (!origin) return true;
-  const parsed = URL.parse(origin);
-  if (!parsed || !/^https?:$/.test(parsed.protocol)) return false;
-  return allowed?.length
-    ? allowed.some((a) => URL.parse(a)?.origin === parsed.origin)
-    : parsed.origin === new URL(req.url).origin;
-}
-
 async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array | null> {
   const cl = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(cl) && cl > maxBytes) return null;
@@ -225,9 +218,13 @@ export function createMcpHandler<Auth = unknown>(
     resourceMap.set(r.uri, r);
   }
 
-  return async (request: Request): Promise<Response> => {
-    if (request.method !== "POST") return new Response(null, { status: 405, headers: { ...NO_STORE, Allow: "POST" } });
-    if (!isOriginAllowed(request, config.allowedOrigins)) return rpcErr(403, null, -32000, "Forbidden origin");
+  const handler = async (request: Request): Promise<Response> => {
+    if (request.method !== "POST") {
+      return new Response(null, { status: 405, headers: { ...NO_STORE, Allow: "POST" } });
+    }
+    if (!checkOrigin(request, { allowedOrigins: config.allowedOrigins, client: getRequestScope()?.client })) {
+      return rpcErr(403, null, -32000, "Forbidden origin");
+    }
     let authVal: Auth = undefined as Auth;
     if (typeof config.auth === "function") {
       const checked = await config.auth(request);
@@ -398,4 +395,5 @@ export function createMcpHandler<Auth = unknown>(
     }
     return rpcErr(isModern ? 404 : 200, id, -32601, `Method not found: ${method}`, ver);
   };
+  return Object.assign(handler, { [OWN_ORIGIN_CHECK]: true });
 }

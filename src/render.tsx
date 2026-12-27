@@ -6,7 +6,7 @@ import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { errorPage } from "./error-page";
-import type { Media } from "./images";
+import type { ImageLayout, Media } from "./images";
 import {
   forbidden,
   notFound,
@@ -42,8 +42,8 @@ import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDete
 import {
   assetPrefix,
   compileRules,
-  resolveMiddleware,
   resolveConfig,
+  resolveMiddleware,
   type CompiledRules,
   type MiddlewareMatcher,
   type ResolvedConfig,
@@ -66,18 +66,21 @@ export type SiteRuntime = {
   middleware?: Middleware;
   mwMatches: MiddlewareMatcher | null;
   realtime?: RealtimeServer;
+  images?: Site["images"];
 };
 
 export function resolveSiteRuntime(site: Partial<Site>, root: string): SiteRuntime {
+  const mw = resolveMiddleware(site.middleware);
   return {
     config: resolveConfig(site, root),
     rules: compileRules(site),
     preview: isPreviewDeployment(site),
     origin: site.origin,
     detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
-    middleware: resolveMiddleware(site.middleware)?.handle,
-    mwMatches: resolveMiddleware(site.middleware)?.matches ?? null,
+    middleware: mw?.handle,
+    mwMatches: mw?.matches ?? null,
     realtime: site.realtime,
+    images: site.images,
   };
 }
 
@@ -305,8 +308,14 @@ const prefetchLinks = (basePath: string) =>
   ]);
 
 export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);if(t&&d){d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();window.$mount&&$mount(d)}document.currentScript&&document.currentScript.remove()}</script>`;
-const deferredTail = (entry: string | undefined) =>
-  (entry ? `<script type="module" async src="${entry}"></script>` : "") + swap;
+const stampTags = (html: string, nonce?: string) =>
+  nonce ? html.replace(/<(script|style)(?=[\s>])/g, `<$1 nonce="${nonce}"`) : html;
+
+const deferredTail = (entry: string | undefined, nonce?: string) => {
+  const na = nonce ? ` nonce="${nonce}"` : "";
+  const start = entry ? `<script${na} type="module" async src="${entry}"></script>` : "";
+  return start + (na ? swap.replace("<script>", `<script${na}>`) : swap);
+};
 
 export const mdAlternateHref = (site: Site, page: Page, pagePath: string, config: ResolvedConfig) =>
   site.markdown === false || page.markdown === false ? undefined : config.basePath + toMarkdownPath(pagePath);
@@ -461,6 +470,7 @@ export type PreparedLive = {
   preview: boolean;
   siteManifestPath: string | undefined;
   feedAlternates: Record<string, string> | undefined;
+  defaultHeadBase: string | null;
   defaultPrefix: string | null;
   defaultDeferredPrefix: string | null;
   hasDefer: boolean;
@@ -502,12 +512,14 @@ export function prepareLive(
   const siteManifestPath = manifestHref(site, cfg);
   const feedAlternates = siteFeedAlternates(site, cfg);
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
+  let defaultHeadBase: string | null = null;
   let defaultPrefix: string | null = null;
   let defaultDeferredPrefix: string | null = null;
   if (!page.path.includes("[") && siteHeadHtml !== null && pageHeadHtml !== null) {
     const resolved = resolvePageMeta(site, page, cfg, layouts, undefined, siteManifestPath, feedAlternates);
     const base = renderPageSeo(site, page, page.path, resolved, cfg, errorPage, preview) + siteHeadHtml + pageHeadHtml;
     if (!base.includes("./")) {
+      defaultHeadBase = base;
       defaultPrefix = base + tagsHtml + "</head>" + bodyTag;
       defaultDeferredPrefix = base + deferredTagsHtml + "</head>" + bodyTag;
     }
@@ -526,6 +538,7 @@ export function prepareLive(
     preview,
     siteManifestPath,
     feedAlternates,
+    defaultHeadBase,
     defaultPrefix,
     defaultDeferredPrefix,
     hasDefer: false,
@@ -549,6 +562,7 @@ export type Live = {
   /** Visitor request + context when rendering a live page (omitted during anonymous shared shell capture). */
   visitor?: { request: Request; context: Context };
   prepared?: PreparedLive;
+  nonce?: string;
 };
 
 /** Synchronous fast path for live pages with no Suspense, Defer jobs, or ./ asset rewrites. */
@@ -617,9 +631,13 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     }
     throw error;
   }
-  if (bodyHtml.includes("./")) return null;
+  if (bodyHtml.includes("./") || bodyHtml.includes("data-remote")) return null;
   if (view.meta === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
-    return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
+    const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
+    const prefix = live.nonce
+      ? prep.defaultHeadBase! + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag
+      : prep.defaultPrefix;
+    return { html: prefix + bodyHtml + "</body></html>" };
   }
   const resolved = resolvePageMeta(
     site,
@@ -637,7 +655,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, view.bodyAttrs);
   return head.includes("./")
     ? null
-    : { html: head + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
+    : { html: head + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>" };
 }
 
 export async function document(
@@ -647,7 +665,14 @@ export async function document(
   manifest: Manifest,
   build?: {
     links: (clients: Client[], page: Page, hasPersonal?: boolean) => Promise<{ urls: string[]; dev?: string[] }>;
-    optimize: (src: string, width: number | undefined, extra: string, picture: boolean) => Promise<OptimizedAsset>;
+    optimize: (
+      src: string,
+      width: number | undefined,
+      extra: string,
+      picture: boolean,
+      layout?: ImageLayout,
+      blur?: boolean,
+    ) => Promise<OptimizedAsset>;
     before?: RenderCache;
     next?: RenderCache;
     changed?: ReadonlySet<string>;
@@ -818,6 +843,8 @@ export async function document(
     }
   }
 
+  const nonce = live?.nonce;
+  const na = nonce ? ` nonce="${nonce}"` : "";
   const hasPersonal = personalSlots.length > 0;
   const hasOutOfOrderPersonal = personalSlots.some((s) => s.hasFallback);
   const deferred = streams && (jobs.length > 0 || (hasOutOfOrderPersonal && !!live?.visitor));
@@ -846,7 +873,7 @@ export async function document(
       }
     }
     segments.push(rest);
-    const tailScript = outOfOrder.length ? deferredTail(entryUrl) : "";
+    const tailScript = outOfOrder.length ? deferredTail(entryUrl, nonce) : "";
     const readOnlyCookies = (cookies: Bun.CookieMap) =>
       new Proxy(cookies, {
         get(target, prop, receiver) {
@@ -946,11 +973,11 @@ export async function document(
             const [id, raw] = next;
             waiting.delete(id);
             if (!raw.includes("./")) {
-              yield `<template data-defer="p${id}">${raw}</template><script>$defer("p${id}")</script>`;
+              yield `<template data-defer="p${id}">${raw}</template><script${na}>$defer("p${id}")</script>`;
             } else {
               const preloads: string[] = [];
               const part = await localize(raw, preloads);
-              yield `${preloads.join("")}<template data-defer="p${id}">${part}</template><script>$defer("p${id}")</script>`;
+              yield `${preloads.join("")}<template data-defer="p${id}">${part}</template><script${na}>$defer("p${id}")</script>`;
             }
           }
           if (!vac.signal.aborted) yield endTag;
@@ -966,21 +993,37 @@ export async function document(
     prep &&
     !extraUrls.length &&
     !bodyHtml.includes("./") &&
+    !bodyHtml.includes("data-remote") &&
     view.meta === undefined &&
     view.head === undefined &&
     view.bodyAttrs === undefined &&
     prep.defaultPrefix !== null
   ) {
+    const defaultBodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
     if (hasPersonal && (!streams || !jobs.length)) {
-      const shell =
-        (hasOutOfOrderPersonal ? prep.defaultDeferredPrefix! : prep.defaultPrefix) + bodyHtml + "</body></html>";
+      const defPrefix = nonce
+        ? prep.defaultHeadBase! +
+          stampTags(hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml, nonce) +
+          "</head>" +
+          defaultBodyTag
+        : hasOutOfOrderPersonal
+          ? prep.defaultDeferredPrefix!
+          : prep.defaultPrefix;
+      const shell = defPrefix + bodyHtml + "</body></html>";
       const personal = makePersonalRenderer(shell, prep.entry);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return { html: stripPersonalMarkers(prep.defaultPrefix + bodyHtml + "</body></html>"), personal };
     }
-    return deferred
-      ? { html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry), parts: parts("</body></html>") }
-      : { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
+    if (deferred) {
+      const prefix = nonce
+        ? prep.defaultHeadBase! + stampTags(prep.deferredTagsHtml, nonce) + "</head>" + defaultBodyTag
+        : prep.defaultDeferredPrefix!;
+      return { html: prefix + bodyHtml + deferredTail(prep.entry, nonce), parts: parts("</body></html>") };
+    }
+    const prefix = nonce
+      ? prep.defaultHeadBase! + stampTags(prep.tagsHtml, nonce) + "</head>" + defaultBodyTag
+      : prep.defaultPrefix;
+    return { html: prefix + bodyHtml + "</body></html>" };
   }
   const renderHead = (cached: string | null | undefined, node: ComponentChildren) =>
     cached != null ? cached : node == null ? "" : renderVNode(<>{node}</>);
@@ -1012,9 +1055,15 @@ export async function document(
 
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, live ? view.bodyAttrs : undefined);
   // Live fast path for dynamic routes or custom metadata with no local ./ references.
-  if (prep && !extraUrls.length && !headBase.includes("./") && !bodyHtml.includes("./")) {
+  if (
+    prep &&
+    !extraUrls.length &&
+    !headBase.includes("./") &&
+    !bodyHtml.includes("./") &&
+    !bodyHtml.includes("data-remote")
+  ) {
     if (hasPersonal && (!streams || !jobs.length)) {
-      const tagsStr = hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml;
+      const tagsStr = stampTags(hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml, nonce);
       const shell = headBase + tagsStr + "</head>" + bodyTag + bodyHtml + "</body></html>";
       const personal = makePersonalRenderer(shell, prep.entry);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
@@ -1023,12 +1072,19 @@ export async function document(
         personal,
       };
     }
-    return deferred
-      ? {
-          html: headBase + prep.deferredTagsHtml + "</head>" + bodyTag + bodyHtml + deferredTail(prep.entry),
-          parts: parts("</body></html>"),
-        }
-      : { html: headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
+    if (deferred) {
+      return {
+        html:
+          headBase +
+          stampTags(prep.deferredTagsHtml, nonce) +
+          "</head>" +
+          bodyTag +
+          bodyHtml +
+          deferredTail(prep.entry, nonce),
+        parts: parts("</body></html>"),
+      };
+    }
+    return { html: headBase + stampTags(prep.tagsHtml, nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>" };
   }
 
   if (build && page.render && islandRegistry.size > 0) {
@@ -1078,11 +1134,12 @@ export async function document(
     config,
     extraEntries,
   );
-  const finish = (doc: string) => doc.replace("</head>", () => tags.join("") + "</head>");
+  const finish = (doc: string) => doc.replace("</head>", () => stampTags(tags.join(""), nonce) + "</head>");
   let inlineBytes = 0;
   async function localize(snippet: string, extraTags: string[]) {
     // Skip HTMLRewriter when there are no local ./ references and no inline scripts to measure.
-    if (!snippet.includes("./") && (!build || !/<script/i.test(snippet))) return snippet;
+    if (!snippet.includes("./") && !snippet.includes("data-remote") && (!build || !/<script/i.test(snippet)))
+      return snippet;
     const rewriter = new HTMLRewriter().on(
       'img[src^="./"],link[rel="icon"][href^="./"],link[rel="shortcut icon"][href^="./"],link[rel="apple-touch-icon"][href^="./"],meta[property="og:image"][content^="./"],meta[name="twitter:image"][content^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
       {
@@ -1096,12 +1153,15 @@ export async function document(
           const width = hint || attr === "src" ? Number(el.getAttribute(hint ? "data-width" : "width")) : undefined;
           const extra = el.getAttribute("data-widths") ?? "";
           const picture = el.hasAttribute("data-avif");
-          el.removeAttribute("data-widths");
-          el.removeAttribute("data-avif");
-          const key = hash(`${src}:${width}:${extra}:${picture}`);
+          const layout = (el.getAttribute("data-layout") ?? undefined) as ImageLayout | undefined;
+          const blur = el.getAttribute("data-placeholder") === "blur";
+          for (const a of ["data-widths", "data-avif", "data-layout", "data-placeholder", "data-quality"]) {
+            el.removeAttribute(a);
+          }
+          const key = hash(`${src}:${width}:${extra}:${picture}:${layout ?? ""}:${blur}`);
           let optimized;
           try {
-            optimized = build && (await build.optimize(src, width, extra, picture));
+            optimized = build && (await build.optimize(src, width, extra, picture, layout, blur));
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             throw new Error(`Page ${page.path}: failed to load local asset "${src}" (${msg})`);
@@ -1119,7 +1179,16 @@ export async function document(
           const high = el.getAttribute("fetchpriority") === "high";
           if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
           const auto = el.getAttribute("loading") === "lazy" ? "auto, " : "";
-          const fallback = width ? `${width}px` : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
+          const fallback =
+            layout === "full-width"
+              ? "100vw"
+              : layout === "constrained"
+                ? `(max-width: ${asset.width}px) 100vw, ${asset.width}px`
+                : layout === "fixed"
+                  ? `${asset.width}px`
+                  : width
+                    ? `${width}px`
+                    : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
           // HTMLRewriter returns attribute values with their entities still encoded.
           const sizes = (el.getAttribute(hint ? "data-sizes" : "sizes") ?? auto + fallback).replaceAll('"', "&quot;");
           const preferred = asset.avif ?? asset;
@@ -1135,7 +1204,14 @@ export async function document(
           }
           if (asset.width && !width) el.setAttribute("width", String(asset.width));
           if (asset.height && !el.hasAttribute("height")) el.setAttribute("height", String(asset.height));
-          if (!el.hasAttribute("decoding")) el.setAttribute("decoding", "async");
+          if (!el.hasAttribute("decoding")) el.setAttribute("decoding", high ? "auto" : "async");
+          if (asset.blur) {
+            const prev = el.getAttribute("style") ?? "";
+            el.setAttribute(
+              "style",
+              `background-size:cover;background-position:center;background-image:url(${asset.blur});${prev}`,
+            );
+          }
           if (asset.srcset) {
             el.setAttribute("srcset", asset.srcset);
             if (!el.hasAttribute("sizes")) el.setAttribute("sizes", sizes);
@@ -1150,6 +1226,14 @@ export async function document(
         },
       },
     );
+    if (snippet.includes("data-remote")) {
+      const { rewriteRemoteImage } = await import("./image-route");
+      rewriter.on("img[data-remote]", {
+        element(el) {
+          rewriteRemoteImage(el, site.images, config.basePath, extraTags);
+        },
+      });
+    }
     let executable = false;
     if (build)
       rewriter.on("script:not([src])", {
@@ -1172,9 +1256,10 @@ export async function document(
   }
   if (deferred) {
     const end = result.lastIndexOf("</body>");
-    const tailEntries = [...entries].map((u) => `<script type="module" async src="${u}"></script>`).join("");
+    const tailEntries = [...entries].map((u) => `<script${na} type="module" async src="${u}"></script>`).join("");
+    const swapTag = na ? swap.replace("<script>", `<script${na}>`) : swap;
     return {
-      html: finish(result.slice(0, end)) + (entries.size > 1 ? tailEntries + swap : deferredTail(entry)),
+      html: finish(result.slice(0, end)) + (entries.size > 1 ? tailEntries + swapTag : deferredTail(entry, nonce)),
       parts: parts(result.slice(end)),
     };
   }
@@ -1208,12 +1293,12 @@ export async function document(
             return `<link rel="modulepreload" href="${url}">`;
           })
           .join("");
-        if (!partHtml.includes("./")) {
-          yield `${chunkAssets}<template data-defer="${id}">${partHtml}</template><script>$defer(${id})</script>`;
+        if (!partHtml.includes("./") && !partHtml.includes("data-remote")) {
+          yield `${chunkAssets}<template data-defer="${id}">${partHtml}</template><script${na}>$defer(${id})</script>`;
         } else {
           const preloads: string[] = [];
           const part = await localize(partHtml, preloads);
-          yield `${chunkAssets}${preloads.join("")}<template data-defer="${id}">${part}</template><script>$defer(${id})</script>`;
+          yield `${chunkAssets}${preloads.join("")}<template data-defer="${id}">${part}</template><script${na}>$defer(${id})</script>`;
         }
         add(id);
       }

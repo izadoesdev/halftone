@@ -90,14 +90,18 @@ Add `action(request, ctx)` to a live page (`render` is required). `<form method=
 - Wrap slow async subtrees in `<Defer fallback={<p>Loading...</p>} error={<p>Unavailable</p>}>{async (signal) => ...}</Defer>` (outside `island()`).
 - Set `revalidate: 60` on a live page to share one anonymous rendered copy across visitors with background refresh. Call `await revalidate("/news/")` from `bloodjet/server` to invalidate.
 
-## Forms & Actions
+## API Endpoints & Origin Checks
 
-- Place HTTP handlers in `api/items.ts` or `api/items/[id].ts` (next to `site.tsx`), exporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS` typed with `Handler` from `"bloodjet"`:
-  ```ts
-  import type { Handler } from "bloodjet";
-  export const GET: Handler<"/api/items/[id]"> = (_req, { params }) => Response.json({ id: params.id });
-  ```
-- Within one server process (`bloodjet start` or a single `bloodjet dev` build), `site.tsx` and `api/*.ts` share module instances.
-- `Site.middleware` wraps **static pages, live pages (`render`), their `.md` twins, `/llms.txt`, `/llms-full.txt`, and `api/` endpoints** (hashed `/_bloodjet/` assets stay public). Pass `Site.middleware: { match: ["/members/*", "/api/*"], handle(req, ctx, next) { ... } }` to keep unmatched public static pages fast.
-- Always add `meta: { robots: { index: false } }` to private/logged-in live pages (e.g. `/account/`) so they stay out of `sitemap.xml`.
-- `bloodjet check` audits the built HTML in `dist/` (including layout links and dynamic route patterns for broken-link and orphan checks).
+- Place HTTP handlers in `api/items.ts` or `api/items/[id].ts`, exporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`.
+- Mutating methods (`POST`, `PUT`, `PATCH`, `DELETE`) run the same shared `checkOrigin()` guard as page actions (`403` on cross-site browser requests; non-browser clients with no `Origin`, `Sec-Fetch-Site`, `Referer`, or `Cookie` such as `curl`, webhooks, and MCP CLIs keep working).
+- Opt out per endpoint with `export const originCheck = false` (webhooks/public APIs) or allow specific origins with `export const originCheck = ["https://partner.example"]`.
+
+## Middleware, Security Headers, CSP, Request Context & `Site.trustProxy`
+
+- `Site.middleware` wraps **static pages, live pages (`render`), their `.md` twins, `/llms.txt`, `/llms-full.txt`, and `api/` endpoints** (hashed assets under `/_bloodjet/` bypass middleware). Pass a function for all routes, or `{ match: ["/members/*", "/api/*"], handle(req, ctx, next) { ... } }` to keep unmatched public static pages fast and public. Compose middlewares with `composeMiddleware(...)` from `bloodjet/server`.
+- **Default security headers:** all responses emit `X-Content-Type-Options: nosniff`; HTML pages emit `Referrer-Policy: strict-origin-when-cross-origin` and `X-Frame-Options: SAMEORIGIN`. Override or remove (`""`) any header via `Site.headers`.
+- **CSP with nonces:** mount `csp()` from `bloodjet/server` in `Site.middleware`. Generates a fresh 128-bit nonce per request (`getNonce()` / `ctx.locals.nonce`), stamps framework tags during live streaming without buffering `Defer` or stamping untrusted body HTML, and enforces `Cache-Control: private, no-store`.
+- **Request context (`bloodjet/server`):** `getRequest()`, `getContext()`, `getClient()`, `getNonce()`, `dedupe(key, fn)`, and `after(fn)` (drained via `drainPendingAfter()`).
+- **Trusted proxies (`Site.trustProxy`):** off by default (warns once if forwarding headers arrive while unset; `true` is rejected). Set a hop count (`1`), a named single-IP header (`"fly-client-ip"`, `"cf-connecting-ip"`, `"x-real-ip"`), proxy CIDRs (`["10.0.0.0/8"]`), or `{ cidrs, header: "cf-connecting-ip" }`.
+- **External proxy rewrites:** `Site.rewrites` targeting `http(s)://` block private/loopback/metadata IPs (including DNS) and encoded `..%2f`/`..%252f` traversal by default; pass `allowPrivate: true` on static-host rules to reach an internal backend. Name wildcards in `from` (`/pa/*rest`) and interpolate with `:rest` in `to`.
+- **Important for auth-protected routes:** always add `meta: { robots: { index: false } }` to private pages so they stay out of `sitemap.xml`.

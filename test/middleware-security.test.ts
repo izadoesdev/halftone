@@ -1,0 +1,907 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { publish } from "../src/build";
+import { applyNonceToHtml, csp, DEFAULT_CSP_DIRECTIVES, generateNonce, isValidNonce } from "../src/csp";
+import { asset, mergeVary } from "../src/delivery";
+import { dev } from "../src/dev-server";
+import { redirect } from "../src/index";
+import { negotiateAccept } from "../src/negotiate";
+import { checkOrigin } from "../src/origin";
+import { compileTrustProxy, isPrivateIp, resolveClient } from "../src/proxy";
+import {
+  compileRules,
+  directClientInfo,
+  evaluateRedirects,
+  evaluateRewrites,
+  isValidHost,
+  resetProxyWarning,
+} from "../src/rules";
+import { start } from "../src/serve";
+import { after, drainPendingAfter } from "../src/shared/request-scope";
+
+let root: string;
+const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
+
+beforeEach(() => {
+  root = import.meta.dir + "/.mw-sec-" + Bun.randomUUIDv7();
+});
+afterEach(() => rm(root, { force: true, recursive: true }));
+
+async function rawHttp(port: number, rawRequest: string) {
+  let buf = "";
+  let closed = false;
+  const sock = await Bun.connect({
+    hostname: "127.0.0.1",
+    port,
+    socket: {
+      data(_s, d) {
+        buf += Buffer.from(d).toString("utf8");
+      },
+      open(s) {
+        s.write(rawRequest);
+      },
+      close() {
+        closed = true;
+      },
+      error() {
+        closed = true;
+      },
+    },
+  });
+  for (let i = 0; i < 60 && !closed; i++) await Bun.sleep(5);
+  sock.end();
+  const idx = buf.indexOf("\r\n\r\n");
+  const head = idx === -1 ? buf : buf.slice(0, idx);
+  const body = idx === -1 ? "" : buf.slice(idx + 4);
+  const lines = head.split("\r\n");
+  const status = Number(lines[0]?.split(" ")[1] ?? 0);
+  const headers: Record<string, string> = {};
+  for (const line of lines.slice(1)) {
+    const c = line.indexOf(":");
+    if (c !== -1) headers[line.slice(0, c).trim().toLowerCase()] = line.slice(c + 1).trim();
+  }
+  return { status, headers, body };
+}
+
+test("testing/REPORT.md 5 bugs + wildcard target mapping & unsupported /* target compile rejection", async () => {
+  // Unsupported wildcard "*" in target "to" fails at compile/build time with clear message!
+  expect(() => compileRules({ rewrites: [{ from: "/pa/*", to: "https://api.example/public/*" }] })).toThrow(
+    /not interpolated in "to".*:rest/,
+  );
+  expect(() => compileRules({ redirects: [{ from: "/old/*", to: "/new/*" }] })).toThrow(
+    /not interpolated in "to".*:rest/,
+  );
+
+  // Named wildcard maps real rest of path (and rejects single/double-encoded .. traversal)
+  const rules = compileRules({
+    rewrites: [
+      { from: "/pa/*rest", to: "https://api.internal/public/:rest" },
+      { from: "/int/*rest", to: "/dest/:rest" },
+    ],
+    redirects: [
+      { from: "/r/*rest", to: "/to/:rest" },
+      { from: "/emoji", to: "/posts/🚀/café/", status: 301 },
+      { from: "/ext-uni", to: "https://example.com/日本語/🚀?q=1", status: 302 },
+    ],
+  });
+
+  const mapped = evaluateRewrites(rules, new Request("http://x/pa/a/b?k=1"), new URL("http://x/pa/a/b?k=1"), "/pa/a/b");
+  expect(mapped).toEqual({ kind: "proxy", url: new URL("https://api.internal/public/a/b?k=1"), allowPrivate: false });
+
+  for (const badPath of [
+    "/pa/..%2fsecret",
+    "/pa/a/..%2f..%2fsecret",
+    "/pa/..%252fsecret",
+    "/pa/%252e%252e/secret",
+    "/pa/.%2fsecret",
+    "/int/..%2fsecret",
+    "/int/..%252fsecret",
+  ]) {
+    expect(evaluateRewrites(rules, new Request("http://x" + badPath), new URL("http://x" + badPath), badPath)).toEqual({
+      kind: "invalid",
+    });
+  }
+  for (const badPath of ["/r/..%2fsecret", "/r/..%252fsecret", "/r/%2e%2e/secret"]) {
+    expect(
+      evaluateRedirects(rules, new Request("http://x" + badPath), new URL("http://x" + badPath), badPath, "")?.status,
+    ).toBe(400);
+  }
+
+  // Non-Latin / emoji redirect targets percent-encode cleanly (no 500 TypeError)
+  const emojiRes = evaluateRedirects(rules, new Request("http://x/emoji"), new URL("http://x/emoji"), "/emoji", "");
+  expect(emojiRes?.status).toBe(301);
+  expect(emojiRes?.headers.get("location")).toBe("/posts/%F0%9F%9A%80/caf%C3%A9/");
+  const extUni = evaluateRedirects(rules, new Request("http://x/ext-uni"), new URL("http://x/ext-uni"), "/ext-uni", "");
+  expect(extUni?.headers.get("location")).toBe("https://example.com/%E6%97%A5%E6%9C%AC%E8%AA%9E/%F0%9F%9A%80?q=1");
+  expect(redirect("/posts/🚀/").headers.get("location")).toBe("/posts/%F0%9F%9A%80/");
+
+  // mergeVary wildcard collapses to "*" (RFC 9110 §12.5.5)
+  expect(mergeVary("Accept-Encoding", "*")).toBe("*");
+  expect(mergeVary("*", "Accept-Encoding")).toBe("*");
+  expect(mergeVary("Accept-Encoding", "Accept, *")).toBe("*");
+  expect(mergeVary("Accept-Encoding", "Accept")).toBe("Accept-Encoding, Accept");
+
+  // negotiateAccept duplicate q=0 is order-independent
+  expect(negotiateAccept("text/markdown;q=0, text/markdown;q=0.9")).toBe("html");
+  expect(negotiateAccept("text/markdown;q=0.9, text/markdown;q=0")).toBe("html");
+  expect(negotiateAccept("text/markdown;q=0.9, text/html;q=0.5")).toBe("markdown");
+
+  // Accept-Encoding: extension params accepted, scientific notation rejected
+  const h = await asset(
+    { read: async () => undefined, quality: 1 },
+    new Blob(["hello ".repeat(80)], { type: "text/plain" }),
+    { "Content-Type": "text/plain" },
+    200,
+  );
+  expect(
+    h(new Request("http://x/", { headers: { "Accept-Encoding": "br;q=1.0;foo=bar" } })).headers.get("content-encoding"),
+  ).toBe("br");
+  expect(
+    h(new Request("http://x/", { headers: { "Accept-Encoding": "br;q=1e0" } })).headers.get("content-encoding"),
+  ).toBeNull();
+});
+
+test("advisories: Next.js, Astro, h3, Rack, Nitro, Express + internal rewrites into protected routes", async () => {
+  await write(
+    "site.tsx",
+    `import { redirect, unauthorized, type Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      middleware: {
+        match: ["/members/*", "/account/*", "/u/*", "/redir-guard/*"],
+        handle(req, _ctx, next) {
+          const p = new URL(req.url).pathname;
+          if (p.startsWith("/redir-guard")) return redirect("/login/");
+          if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
+          return next();
+        },
+      },
+      rewrites: [
+        { from: "/public-alias", to: "/members/" },
+        { from: "/live-alias", to: "/account/" },
+      ],
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/login/", meta: { title: "Login" }, body: "Login" },
+        { path: "/members/", meta: { title: "Members" }, body: <main>STATIC_SECRET</main> },
+        { path: "/account/", meta: { title: "Account" }, body: null, render: () => <main>LIVE_SECRET</main> },
+        { path: "/u/[id]/", meta: { title: "User" }, body: null, render: (_r, { params }) => <main>USER:{params.id}</main> },
+        { path: "/catch/[...slug]/", meta: { title: "Catch" }, body: null, render: (_r, { params }) => <main>CATCH:{params.slug}</main> },
+      ],
+    } satisfies Site;`,
+  );
+
+  await publish(root, { json: true });
+  for (const open of [start, dev]) {
+    using server = await open(root, 0);
+    const port = server.port!;
+
+    for (const [k, v] of [
+      ["x-middleware-subrequest", "middleware:middleware:middleware:middleware:middleware"],
+      ["x-middleware-rewrite", "/members/"],
+      ["x-middleware-next", "1"],
+      ["x-invoke-path", "/account/"],
+      ["x-bloodjet-skip", "1"],
+      ["x-nextjs-data", "1"],
+    ]) {
+      expect((await fetch(server.url.origin + "/members/", { headers: { [k]: v } })).status).toBe(401);
+      expect((await fetch(server.url.origin + "/account/", { headers: { [k]: v } })).status).toBe(401);
+    }
+
+    const redirRes = await fetch(server.url.origin + "/redir-guard/", {
+      redirect: "manual",
+      headers: { "x-nextjs-data": "1" },
+    });
+    expect(redirRes.status).toBe(303);
+    expect(redirRes.headers.get("location")).toBe("/login/");
+    expect(redirRes.headers.get("cache-control")).toBe("private, no-store");
+
+    const dyn = await fetch(server.url.origin + "/u/guest/?id=admin", { headers: { Authorization: "Bearer ok" } });
+    expect(await dyn.text()).toContain("USER:guest");
+
+    const deepEncoded = await rawHttp(
+      port,
+      `GET /%252525252525252525252561ccount/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+    );
+    expect(deepEncoded.status).not.toBe(200);
+    expect(deepEncoded.body).not.toContain("LIVE_SECRET");
+
+    for (const hdr of [
+      "X-Forwarded-Proto: x:account?\r\n",
+      "X-Forwarded-Proto: https://evil.com/?q=\r\n",
+      "X-Forwarded-Host: evil.com/account?\r\n",
+      "X-Forwarded-Port: 443/evil\r\n",
+    ]) {
+      const r = await rawHttp(
+        port,
+        `GET /account/ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${hdr}Connection: close\r\n\r\n`,
+      );
+      expect(r.status).toBe(401);
+      expect(r.body).not.toContain("LIVE_SECRET");
+    }
+
+    const protoRel = await rawHttp(
+      port,
+      `GET //evil.com HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+    );
+    expect(protoRel.headers["location"]?.startsWith("//")).not.toBe(true);
+
+    expect((await fetch(server.url.origin + "/public-alias")).status).toBe(401);
+    expect((await fetch(server.url.origin + "/live-alias")).status).toBe(401);
+    expect(
+      await (await fetch(server.url.origin + "/public-alias", { headers: { Authorization: "Bearer ok" } })).text(),
+    ).toContain("STATIC_SECRET");
+    expect(
+      await (await fetch(server.url.origin + "/live-alias", { headers: { Authorization: "Bearer ok" } })).text(),
+    ).toContain("LIVE_SECRET");
+  }
+
+  for (const bad of [
+    "//evil.com",
+    "/\\evil.com",
+    "\\evil.com",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    "https:evil.com",
+    "/ok\r\nX-Bad: 1",
+    "/%2fevil.com",
+    "https://user:pass@evil.com/",
+  ]) {
+    expect(() => redirect(bad)).toThrow(/Unsafe redirect/);
+  }
+});
+
+test("SSRF & wildcard proxy: blocks private/metadata IPs & ..%2f/..%252f, maps /pa/*rest cleanly, rejects /pa/* -> .../*", async () => {
+  expect(() =>
+    compileRules({ rewrites: [{ from: "/p/:host/*rest", to: "https://:host/:rest", allowPrivate: true }] }),
+  ).toThrow(/allowPrivate requires a static host/);
+  for (const ip of [
+    "127.0.0.1",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.64.0.1",
+    "0.0.0.0",
+    "::1",
+    "::ffff:127.0.0.1",
+    "fc00::1",
+    "fe80::1",
+    "64:ff9b::1",
+  ]) {
+    expect(isPrivateIp(ip)).toBe(true);
+  }
+  for (const pub of ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"]) expect(isPrivateIp(pub)).toBe(false);
+
+  let upstreamHits = 0;
+  using internal = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      upstreamHits++;
+      const u = new URL(req.url);
+      if (u.pathname === "/public/redir")
+        return new Response(null, { status: 302, headers: { Location: "http://169.254.169.254/latest/meta-data/" } });
+      return new Response("UPSTREAM:" + u.pathname + u.search);
+    },
+  });
+
+  // Unsupported /* in target fails publish() cleanly at build time
+  await write(
+    "site.tsx",
+    `export default { rewrites: [{ from: "/pa/*", to: "${internal.url.origin}/public/*", allowPrivate: true }], pages: [{ path: "/", meta: { title: "H" }, body: "H" }] };`,
+  );
+  await expect(publish(root, { json: true })).rejects.toThrow(/not interpolated in "to"/);
+
+  await write(
+    "site.tsx",
+    `export default {
+      rewrites: [
+        { from: "/ssrf-local/*rest", to: "${internal.url.origin}/:rest" },
+        { from: "/ssrf-dyn/:host/*rest", to: "http://:host/:rest" },
+        { from: "/pa/*rest", to: "${internal.url.origin}/public/:rest", allowPrivate: true },
+      ],
+      pages: [{ path: "/", meta: { title: "Home" }, body: "Home" }],
+    };`,
+  );
+  await publish(root, { json: true });
+  using server = await start(root, 0);
+
+  expect((await fetch(server.url.origin + "/ssrf-local/secret")).status).toBe(403);
+  for (const host of [
+    `127.0.0.1:${internal.port}`,
+    `localhost:${internal.port}`,
+    "169.254.169.254",
+    "10.0.0.1",
+    "0.0.0.0",
+    "2130706433",
+    "0x7f000001",
+    "0177.0.0.1",
+    "[::1]",
+    "[::ffff:127.0.0.1]",
+    "[fc00::1]",
+  ]) {
+    expect([400, 403]).toContain((await fetch(server.url.origin + `/ssrf-dyn/${host}/meta`)).status);
+  }
+  for (const esc of ["/pa/..%2fsecret", "/pa/a/..%2f..%2fsecret", "/pa/..%252fsecret", "/pa/%252e%252e/secret"]) {
+    const r = await rawHttp(
+      server.port!,
+      `GET ${esc} HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nConnection: close\r\n\r\n`,
+    );
+    expect(r.status).toBe(400);
+  }
+  expect(upstreamHits).toBe(0);
+
+  // Named wildcard maps /pa/a and /pa/a/b?x=1 to the real rest of the path (never literal /*)
+  expect(await (await fetch(server.url.origin + "/pa/a")).text()).toBe("UPSTREAM:/public/a");
+  expect(await (await fetch(server.url.origin + "/pa/a/b?x=1")).text()).toBe("UPSTREAM:/public/a/b?x=1");
+  const redir = await fetch(server.url.origin + "/pa/redir", { redirect: "manual" });
+  expect(redir.status).toBe(302);
+  expect(redir.headers.get("location")).toBe("http://169.254.169.254/latest/meta-data/");
+});
+
+test("shared src/origin.ts: api/ endpoints block cross-site browser mutations, allow curl/webhooks/MCP/opt-out/allowlist, respect Site.trustProxy", async () => {
+  await write(
+    "api/cart.ts",
+    `export const GET = () => Response.json({ items: [] }); export const POST = () => Response.json({ added: true }); export const PUT = () => Response.json({ ok: 1 }); export const PATCH = () => Response.json({ ok: 1 }); export const DELETE = () => Response.json({ ok: 1 });`,
+  );
+  await write(
+    "api/webhook.ts",
+    `export const originCheck = false; export const POST = () => Response.json({ hook: true });`,
+  );
+  await write(
+    "api/partner.ts",
+    `export const originCheck = ["https://partner.example"]; export const POST = () => Response.json({ partner: true });`,
+  );
+  await write(
+    "api/mcp.ts",
+    `import { createMcpHandler, defineTool } from "bloodjet/mcp"; export const POST = createMcpHandler({ name: "shop", version: "1.0.0", auth: "public", allowedOrigins: ["https://inspector.example"], tools: [defineTool({ name: "ping", description: "ping", inputSchema: { type: "object" }, handler: () => "pong" })] });`,
+  );
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet"; export default { origin: "https://shop.example", trustProxy: ["127.0.0.1"], pages: [{ path: "/", meta: { title: "Shop" }, body: "Shop" }, { path: "/checkout/", meta: { title: "Checkout" }, body: null, render: (_r, { result }) => <main>{String(result ?? "ready")}</main>, action: () => "ordered" }] } satisfies Site;`,
+  );
+
+  await publish(root, { json: true });
+  for (const open of [start, dev]) {
+    using server = await open(root, 0);
+    const base = server.url.origin;
+
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      for (const headers of [
+        { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json" },
+        { Origin: "https://evil.example", "Content-Type": "text/plaiN" },
+        { Origin: "https://evil.example", "Content-Type": "application/x-www-form-urlencoded; abc" },
+        { Origin: "null" },
+        { "Sec-Fetch-Site": "cross-site" },
+        { "Sec-Fetch-Site": "same-site" },
+      ] as Record<string, string>[]) {
+        expect((await fetch(base + "/api/cart", { method, headers, body: "{}" })).status).toBe(403);
+      }
+      expect((await fetch(base + "/api/cart", { method, body: "{}" })).status).toBe(200);
+    }
+
+    expect(
+      (await fetch(base + "/api/cart", { headers: { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" } }))
+        .status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(base + "/api/cart", {
+          method: "POST",
+          headers: { Origin: base, "Sec-Fetch-Site": "same-origin" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(base + "/api/cart", {
+          method: "POST",
+          headers: {
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "shop.example",
+            Origin: "https://shop.example",
+            "Sec-Fetch-Site": "same-origin",
+          },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(base + "/checkout/", {
+          method: "POST",
+          headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "shop.example", Origin: "https://shop.example" },
+          body: "a=1",
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await fetch(base + "/api/webhook", {
+          method: "POST",
+          headers: { Origin: "https://stripe.example", "Sec-Fetch-Site": "cross-site" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(base + "/api/partner", {
+          method: "POST",
+          headers: { Origin: "https://partner.example", "Sec-Fetch-Site": "cross-site" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(base + "/api/partner", {
+          method: "POST",
+          headers: { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+        })
+      ).status,
+    ).toBe(403);
+
+    const mcpBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    const mcpHdrs = {
+      "Content-Type": "application/json",
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/list",
+    };
+    expect((await fetch(base + "/api/mcp", { method: "POST", headers: mcpHdrs, body: mcpBody })).status).toBe(200);
+    expect(
+      (
+        await fetch(base + "/api/mcp", {
+          method: "POST",
+          headers: { ...mcpHdrs, Origin: "https://inspector.example", "Sec-Fetch-Site": "cross-site" },
+          body: mcpBody,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(base + "/api/mcp", {
+          method: "POST",
+          headers: {
+            ...mcpHdrs,
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "shop.example",
+            Origin: "https://shop.example",
+          },
+          body: mcpBody,
+        })
+      ).status,
+    ).toBe(200);
+    const badMcp = await fetch(base + "/api/mcp", {
+      method: "POST",
+      headers: { ...mcpHdrs, Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+      body: mcpBody,
+    });
+    expect(badMcp.status).toBe(403);
+    expect(((await badMcp.json()) as any).error.message).toBe("Forbidden origin");
+  }
+
+  expect(
+    checkOrigin(
+      new Request("http://127.0.0.1:4101/api/cart", {
+        method: "POST",
+        headers: { Host: "127.0.0.1:4101", "X-Forwarded-Host": "evil.example", Origin: "https://evil.example" },
+      }),
+    ),
+  ).toBe(false);
+});
+
+test("unified Site.trustProxy: hops, named header, CIDRs, { cidrs, header }, Envoy short-chain, CVE-2026-90711, one-time warning", () => {
+  expect(() => compileTrustProxy(true)).toThrow(/cannot be true/);
+  expect(() => compileTrustProxy(-1)).toThrow(/non-negative integer/);
+  expect(() => compileTrustProxy("x-forwarded-for")).toThrow(/hop count or CIDR/);
+  expect(() => compileTrustProxy(["::ffff:10.0.0.0/8"])).toThrow(/prefix >= 96/);
+
+  const fly = compileTrustProxy("fly-client-ip")!;
+  expect(
+    resolveClient(
+      new Request("http://app.internal/a", {
+        headers: {
+          Host: "app.internal",
+          "Fly-Client-IP": "198.51.100.12",
+          "X-Forwarded-Proto": "https",
+          "X-Forwarded-Host": "flyapp.dev",
+        },
+      }),
+      "172.19.0.1",
+      fly,
+    ),
+  ).toEqual({ ip: "198.51.100.12", proto: "https", host: "flyapp.dev", origin: "https://flyapp.dev" });
+
+  const cf = compileTrustProxy({ cidrs: ["10.0.0.0/8"], header: "cf-connecting-ip" })!;
+  expect(
+    resolveClient(
+      new Request("http://origin/a", {
+        headers: { Host: "origin", "CF-Connecting-IP": "198.51.100.8", "X-Forwarded-Proto": "https" },
+      }),
+      "10.1.2.3",
+      cf,
+    ),
+  ).toEqual({ ip: "198.51.100.8", proto: "https", host: "origin", origin: "https://origin" });
+  expect(
+    resolveClient(
+      new Request("http://origin/a", { headers: { Host: "origin", "CF-Connecting-IP": "198.51.100.8" } }),
+      "203.0.113.99",
+      cf,
+    ).ip,
+  ).toBe("203.0.113.99");
+
+  const v4m = compileTrustProxy(["::ffff:10.0.0.0/104"])!;
+  expect(
+    resolveClient(
+      new Request("http://i/a", { headers: { Host: "i", "X-Forwarded-For": "1.1.1.1, 203.0.113.9" } }),
+      "10.0.0.5",
+      v4m,
+    ).ip,
+  ).toBe("203.0.113.9");
+  expect(
+    resolveClient(new Request("http://i/a", { headers: { Host: "i", "X-Forwarded-For": "1.2.3.4" } }), "8.8.8.8", v4m)
+      .ip,
+  ).toBe("8.8.8.8");
+
+  const hops1 = compileTrustProxy(1)!,
+    hops2 = compileTrustProxy(2)!;
+  expect(
+    resolveClient(
+      new Request("http://127.0.0.1/a", {
+        headers: {
+          Host: "127.0.0.1",
+          "X-Forwarded-For": "9.9.9.9, 198.51.100.42",
+          "X-Forwarded-Proto": "https, http",
+          "X-Forwarded-Host": "evil.com, real.example",
+        },
+      }),
+      "127.0.0.1",
+      hops1,
+    ),
+  ).toEqual({ ip: "198.51.100.42", proto: "http", host: "real.example", origin: "http://real.example" });
+  expect(
+    resolveClient(
+      new Request("http://127.0.0.1/a", { headers: { Host: "127.0.0.1", "X-Forwarded-For": "1.2.3.4" } }),
+      "10.0.0.2",
+      hops2,
+    ).ip,
+  ).toBe("10.0.0.2");
+  expect(
+    resolveClient(
+      new Request("http://127.0.0.1/a", {
+        headers: {
+          Host: "127.0.0.1",
+          Forwarded: `for=1.1.1.1;proto=http, for="[2001:db8::7]:4711";proto=https;host="app.example:8443"`,
+        },
+      }),
+      "127.0.0.1",
+      hops1,
+    ),
+  ).toEqual({ ip: "2001:db8::7", proto: "https", host: "app.example:8443", origin: "https://app.example:8443" });
+
+  resetProxyWarning();
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    directClientInfo(
+      new Request("http://127.0.0.1/a", { headers: { Host: "127.0.0.1", "X-Forwarded-For": "1.2.3.4" } }),
+      "127.0.0.1",
+    );
+    directClientInfo(
+      new Request("http://127.0.0.1/b", { headers: { Host: "127.0.0.1", "X-Forwarded-For": "5.6.7.8" } }),
+      "127.0.0.1",
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("Site.trustProxy");
+  } finally {
+    warn.mockRestore();
+  }
+  expect(isValidHost("web_app:3000")).toBe(true);
+  expect(isValidHost("x:")).toBe(true);
+  expect(isValidHost("[::1]:3000")).toBe(true);
+  expect(isValidHost("[::gggg]")).toBe(false);
+});
+
+test("leaders (Helmet/Cloudflare/Envoy), default security headers, ALS concurrency isolation, after() waves & composeMiddleware", async () => {
+  for (const bad of ["self", "none", "unsafe-inline", "strict-dynamic", "nonce"]) {
+    expect(() => csp({ directives: { "script-src": [bad] } })).toThrow(/single-quoted/);
+  }
+  expect(DEFAULT_CSP_DIRECTIVES["script-src-attr"]).toEqual(["'none'"]);
+
+  const afterLog: string[] = [];
+  Reflect.set(globalThis, root, afterLog);
+  try {
+    await write(
+      "api/ctx.ts",
+      `import { after, getClient, getContext, getRequest } from "bloodjet/server";
+       export const GET = async () => {
+         const id = getRequest().headers.get("x-req-id"), ctx = getContext();
+         await Bun.sleep(Math.floor(Math.random() * 12));
+         const afterSleepId = getRequest().headers.get("x-req-id");
+         after(() => {
+           const log = (globalThis as any)["${root}"] as string[];
+           log.push("w1:" + getRequest().headers.get("x-req-id"));
+           after(() => log.push("w2:" + getClient().ip));
+         });
+         return Response.json({ id, afterSleepId, localId: ctx.locals.id, ip: ctx.client.ip });
+       };`,
+    );
+    await write(
+      "site.tsx",
+      `import { unauthorized, type Site } from "bloodjet";
+      import { composeMiddleware } from "bloodjet/server";
+      export default {
+        trustProxy: 1,
+        headers: [
+          { match: "/embed/", set: { "X-Frame-Options": "", "X-Custom": "embedded" } },
+          { match: "/members/*", set: { "X-Guard-Hdr": "yes" } },
+        ],
+        middleware: composeMiddleware(
+          async (req, ctx, next) => {
+            ctx.locals.id = req.headers.get("x-req-id") ?? "none";
+            if (new URL(req.url).pathname.startsWith("/members") && req.headers.get("authorization") !== "Bearer ok") return unauthorized;
+            const res = await next(), h = new Headers(res.headers);
+            h.set("X-MW-Order", (h.get("X-MW-Order") ?? "") + "1");
+            return new Response(res.body, { status: res.status, headers: h });
+          },
+          async (_req, _ctx, next) => {
+            const res = await next(), h = new Headers(res.headers);
+            h.set("X-MW-Order", "2>");
+            return new Response(res.body, { status: res.status, headers: h });
+          },
+        ),
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <main>Home</main> },
+          { path: "/embed/", meta: { title: "Embed" }, body: <main>Embed</main> },
+          { path: "/members/", meta: { title: "Members" }, body: <main>SECRET_MEM</main> },
+        ],
+      } satisfies Site;`,
+    );
+    await publish(root, { json: true });
+    using server = await start(root, 0);
+
+    const home = await fetch(server.url.origin + "/");
+    expect(home.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(home.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    expect(home.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    expect(home.headers.get("x-mw-order")).toBe("2>1");
+
+    const embed = await fetch(server.url.origin + "/embed/");
+    expect(embed.headers.get("x-frame-options")).toBeNull();
+    expect(embed.headers.get("x-custom")).toBe("embedded");
+
+    for (const p of ["/something%2F..%2Fmembers/", "/members%5C", "/members%5c..%5cmembers/"]) {
+      const r = await rawHttp(
+        server.port!,
+        `GET ${p} HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nConnection: close\r\n\r\n`,
+      );
+      expect([400, 401]).toContain(r.status);
+      expect(r.body).not.toContain("SECRET_MEM");
+    }
+    const encHdr = await rawHttp(
+      server.port!,
+      `GET /%6dembers/ HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nConnection: close\r\n\r\n`,
+    );
+    expect(encHdr.status).toBe(401);
+    expect(encHdr.headers["x-guard-hdr"]).toBe("yes");
+
+    const results = await Promise.all(
+      Array.from({ length: 40 }, async (_, i) => {
+        const ip = `203.0.113.${i + 1}`;
+        const r = await fetch(server.url.origin + "/api/ctx", {
+          headers: { "x-req-id": `req-${i}`, "X-Forwarded-For": ip },
+        });
+        return { i, ip, data: (await r.json()) as any };
+      }),
+    );
+    for (const { i, ip, data } of results) {
+      expect(data.id).toBe(`req-${i}`);
+      expect(data.afterSleepId).toBe(`req-${i}`);
+      expect(data.localId).toBe(`req-${i}`);
+      expect(data.ip).toBe(ip);
+    }
+    await drainPendingAfter(2000);
+    expect(afterLog.filter((s) => s.startsWith("w1:")).length).toBe(40);
+    expect(afterLog.filter((s) => s.startsWith("w2:")).length).toBe(40);
+    expect(() => after(() => {})).toThrow(/request scope/);
+  } finally {
+    Reflect.deleteProperty(globalThis, root);
+  }
+});
+
+test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, islands, inline styles, XSS & onerror blocked in real Chromium", async () => {
+  expect(isValidNonce(generateNonce())).toBe(true);
+  expect(isValidNonce("short")).toBe(false);
+  expect(() => csp({ directives: { "bad dir": ["'self'"] } })).toThrow(/Invalid CSP directive/);
+  expect(() => csp({ directives: { "script-src": ["'self'; evil"] } })).toThrow(/Invalid CSP source/);
+  const stamped = applyNonceToHtml(
+    `<!-- <script>c</script> --><style>a{}</style><script type="application/ld+json">{"a":1}</script><script>x()</script><textarea><script>t</script></textarea>`,
+    "NONCE1234567890123",
+  );
+  expect(stamped).toContain(`<style nonce="NONCE1234567890123">a{}</style>`);
+  expect(stamped).toContain(`<script type="application/ld+json">{"a":1}</script>`);
+  expect(stamped).toContain(`<script nonce="NONCE1234567890123">x()</script>`);
+  expect(stamped).toContain(`<!-- <script>c</script> -->`);
+  expect(stamped).toContain(`<textarea><script>t</script></textarea>`);
+
+  await write("style.css", "body{font-family:sans-serif}");
+  await write(
+    "counter.tsx",
+    `import { useState } from "preact/hooks"; import { island } from "bloodjet"; export default island(import.meta, function Counter({ start }: { start: number }) { const [n, setN] = useState(start); return <button id="btn" style={{ color: "rgb(20, 100, 200)" }} onClick={() => setN(n + 1)}>Count: {n}</button>; });`,
+  );
+  await write(
+    "site.tsx",
+    `import { Defer, type Site } from "bloodjet";
+     import { csp, getNonce } from "bloodjet/server";
+     import Counter from "./counter";
+     export default {
+       origin: "https://csp.example", style: "style.css", viewTransitions: true, prefetch: true, middleware: csp(),
+       pages: [
+         { path: "/", meta: { title: "Static CSP" }, body: <main><h1 style={{ color: "rgb(10, 120, 60)" }}>Static</h1><p>${"pad ".repeat(80)}</p><Counter start={5} /></main> },
+         {
+           path: "/live/", meta: { title: "Live CSP" }, body: <main><Counter start={0} /></main>,
+           render: () => {
+             const nonce = getNonce();
+             return (
+               <main>
+                 <style nonce={nonce}>{".pad13 { padding-left: 13px; }"}</style>
+                 <h1 id="title" class="pad13">Live</h1>
+                 <Counter start={10} />
+                 <Defer fallback={<p id="slot">Loading...</p>}>
+                   {async () => { await Bun.sleep(100); return <p id="done" style={{ color: "rgb(0, 128, 0)" }}>Streamed OK</p>; }}
+                 </Defer>
+                 <script nonce={nonce}>{"window.__trusted = 42;"}</script>
+                 <div dangerouslySetInnerHTML={{ __html: '<script>window.__xss = 1;</script><img src="data:invalid" onerror="window.__attrXss = 1">' }} />
+               </main>
+             );
+           },
+         },
+       ],
+     } satisfies Site;`,
+  );
+
+  await publish(root, { json: true });
+  using server = await start(root, 0);
+
+  const s1 = await fetch(server.url.origin + "/", { headers: { "Accept-Encoding": "br, gzip" } });
+  const s2 = await fetch(server.url.origin + "/", { headers: { "Accept-Encoding": "br, gzip" } });
+  expect(s1.headers.get("cache-control")).toBe("private, no-store");
+  expect(s1.headers.get("etag")).toBeNull();
+  const n1 = s1.headers.get("content-security-policy")!.match(/'nonce-([^']+)'/)![1];
+  const n2 = s2.headers.get("content-security-policy")!.match(/'nonce-([^']+)'/)![1];
+  expect(n1).not.toBe(n2);
+  expect(await s1.text()).toContain(`nonce="${n1}"`);
+
+  const t0 = performance.now();
+  const lr = await fetch(server.url.origin + "/live/");
+  const liveNonce = lr.headers.get("content-security-policy")!.match(/'nonce-([^']+)'/)![1];
+  const reader = lr.body!.getReader();
+  const first = await reader.read();
+  const firstMs = performance.now() - t0;
+  let full = new TextDecoder().decode(first.value, { stream: true });
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    full += new TextDecoder().decode(value, { stream: true });
+  }
+  expect(firstMs).toBeLessThan(80);
+  expect(full).toContain(`<script nonce="${liveNonce}">$defer(0)</script>`);
+  expect(full).toContain("<script>window.__xss = 1;</script>");
+  expect(full).not.toContain(`<script nonce="${liveNonce}">window.__xss`);
+
+  const chromeBin = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"].find((p) =>
+    existsSync(p),
+  );
+  if (chromeBin) {
+    const cdpPort = 9300 + Math.floor(Math.random() * 400);
+    const chrome = Bun.spawn(
+      [
+        chromeBin,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        `--remote-debugging-port=${cdpPort}`,
+        "about:blank",
+      ],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    try {
+      let wsUrl = "";
+      for (let i = 0; i < 50 && !wsUrl; i++) {
+        try {
+          const list = (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()) as any[];
+          wsUrl = list.find((t) => t.type === "page")?.webSocketDebuggerUrl ?? "";
+        } catch {}
+        if (!wsUrl) await Bun.sleep(80);
+      }
+      expect(wsUrl).toBeTruthy();
+      const ws = new WebSocket(wsUrl);
+      await new Promise((r) => (ws.onopen = r));
+      let cid = 0;
+      const waiters = new Map<number, (v: any) => void>();
+      ws.onmessage = (ev) => {
+        const m = JSON.parse(String(ev.data));
+        if (m.id && waiters.has(m.id)) {
+          waiters.get(m.id)!(m);
+          waiters.delete(m.id);
+        }
+      };
+      const send = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<any>((r) => {
+          const id = ++cid;
+          waiters.set(id, r);
+          ws.send(JSON.stringify({ id, method, params }));
+        });
+      await send("Page.enable");
+      await send("Runtime.enable");
+      await send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `window.__v=[];document.addEventListener("securitypolicyviolation",e=>window.__v.push(e.effectiveDirective));`,
+      });
+      const check = async (path: string) => {
+        await send("Page.navigate", { url: server.url.origin + path });
+        await Bun.sleep(350);
+        await send("Runtime.evaluate", { expression: `document.getElementById("btn")?.click()` });
+        await Bun.sleep(80);
+        const r = await send("Runtime.evaluate", {
+          expression: `({btn:document.getElementById("btn")?.textContent,col:getComputedStyle(document.getElementById("btn")).color,done:document.getElementById("done")?.textContent??null,pad:document.getElementById("title")?getComputedStyle(document.getElementById("title")).paddingLeft:null,trusted:window.__trusted??null,xss:window.__xss??null,attrXss:window.__attrXss??null,v:window.__v})`,
+          returnByValue: true,
+        });
+        return r.result.result.value;
+      };
+      const stStatic = await check("/");
+      expect(stStatic.btn).toBe("Count: 6");
+      expect(stStatic.col).toBe("rgb(20, 100, 200)");
+      expect(stStatic.v).toEqual([]);
+
+      const stLive = await check("/live/");
+      expect(stLive.btn).toBe("Count: 11");
+      expect(stLive.col).toBe("rgb(20, 100, 200)");
+      expect(stLive.done).toBe("Streamed OK");
+      expect(stLive.pad).toBe("13px");
+      expect(stLive.trusted).toBe(42);
+      expect(stLive.xss).toBeNull();
+      expect(stLive.attrXss).toBeNull();
+      expect(stLive.v).toContain("script-src-elem");
+      expect(stLive.v).toContain("script-src-attr");
+      ws.close();
+    } finally {
+      chrome.kill();
+    }
+  }
+});
+
+test("composeMiddleware(csp(), auth) preserves StatusSymbol (unauthorized/forbidden) instead of turning it into 200", async () => {
+  await write(
+    "site.tsx",
+    `import { forbidden, unauthorized, type Site } from "bloodjet";
+     import { composeMiddleware, csp } from "bloodjet/server";
+     const auth = (req: Request, _ctx: any, next: any) => {
+       const p = new URL(req.url).pathname;
+       if (p.startsWith("/admin")) return forbidden;
+       if (p.startsWith("/members") && req.headers.get("authorization") !== "Bearer ok") return unauthorized;
+       return next();
+     };
+     export default {
+       middleware: composeMiddleware(csp(), auth),
+       pages: [
+         { path: "/", meta: { title: "Home" }, body: "Home" },
+         { path: "/members/", meta: { title: "Members" }, body: "SECRET_MEM" },
+         { path: "/admin/", meta: { title: "Admin" }, body: null, render: () => "SECRET_ADM" },
+       ],
+     } satisfies Site;`,
+  );
+  await publish(root, { json: true });
+  using srv = await start(root, 0);
+  const m = await fetch(srv.url.origin + "/members/");
+  expect(m.status).toBe(401);
+  expect(await m.text()).not.toContain("SECRET_MEM");
+  const a = await fetch(srv.url.origin + "/admin/");
+  expect(a.status).toBe(403);
+  expect(await a.text()).not.toContain("SECRET_ADM");
+  const ok = await fetch(srv.url.origin + "/members/", { headers: { Authorization: "Bearer ok" } });
+  expect(ok.status).toBe(200);
+  expect(ok.headers.get("content-security-policy")).toContain("'nonce-");
+});

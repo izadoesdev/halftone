@@ -1,4 +1,4 @@
-/** Shared request scope (dedupe + after + cache isolation) and Middleware composition helpers. */
+/** Shared request scope (dedupe + after + cache isolation + client/nonce ALS) and Middleware composition helpers. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Middleware } from "../index";
 
@@ -8,10 +8,21 @@ export interface PageCacheCollector {
   minTtl?: number;
 }
 
+export interface ClientInfo {
+  ip: string;
+  proto: "http" | "https";
+  host: string;
+  origin: string;
+}
+
 export interface RequestScope {
   request: Request;
   locals: Record<string, unknown>;
   cookies?: Bun.CookieMap;
+  params?: Record<string, any>;
+  client?: ClientInfo;
+  nonce?: string;
+  nonceStamped?: boolean;
   dedupe: Map<string, Promise<unknown>>;
   after: Array<() => unknown | Promise<unknown>>;
   draft?: boolean;
@@ -20,13 +31,46 @@ export interface RequestScope {
   cacheEvents?: unknown[];
 }
 
+type ScopeInit = Pick<RequestScope, "request" | "locals" | "cookies" | "params" | "client" | "draft">;
+
 const storage = new AsyncLocalStorage<RequestScope>();
 const inFlightAfter = new Set<Promise<void>>();
 
-export const getRequestScope = () => storage.getStore();
+function need(name: string): RequestScope {
+  const scope = storage.getStore();
+  if (!scope) throw new Error(`${name}() requires a request scope.`);
+  return scope;
+}
 
-export function runInScope<T>(scope: RequestScope, fn: () => T): T {
-  return storage.run(scope, fn);
+const mkScope = (init: ScopeInit): RequestScope => {
+  const parent = storage.getStore();
+  return { ...init, dedupe: new Map(), after: [], ...(parent?.cacheEvents ? { cacheEvents: parent.cacheEvents } : {}) };
+};
+
+export const getRequestScope = () => storage.getStore();
+export const getNonce = () => storage.getStore()?.nonce;
+export const getRequest = () => need("getRequest").request;
+
+export function getClient(): ClientInfo {
+  const scope = need("getClient");
+  if (scope.client) return scope.client;
+  const parsed = URL.parse(scope.request.url);
+  const proto: "http" | "https" = parsed?.protocol === "https:" ? "https" : "http";
+  const host = scope.request.headers.get("host") ?? parsed?.host ?? "localhost";
+  return { ip: "127.0.0.1", proto, host, origin: `${proto}://${host}` };
+}
+
+export function getContext() {
+  const scope = need("getContext");
+  return {
+    request: scope.request,
+    locals: scope.locals,
+    params: scope.params ?? {},
+    client: getClient(),
+    get cookies() {
+      return (scope.cookies ??= new Bun.CookieMap(scope.request.headers.get("cookie") ?? ""));
+    },
+  };
 }
 
 function trackAfterPromise(promise: Promise<void>): Promise<void> {
@@ -36,39 +80,61 @@ function trackAfterPromise(promise: Promise<void>): Promise<void> {
 }
 
 export function drainScope(scope: RequestScope, defer = false): Promise<void> {
-  if (!scope.after.length) return Promise.resolve();
-  const runWaves = async () => {
-    while (scope.after.length) {
-      const batch = scope.after.splice(0);
-      await Promise.all(
-        batch.map((task) =>
-          storage.run(scope, async () => {
+  if (!scope.after.length) {
+    scope.locked = true;
+    return Promise.resolve();
+  }
+  const runWaves = () =>
+    storage.run(scope, async () => {
+      scope.locked = true;
+      while (scope.after.length) {
+        const tasks = scope.after.splice(0);
+        await Promise.all(
+          tasks.map(async (fn) => {
             try {
-              await task();
+              await fn();
             } catch (err) {
               console.error("[bloodjet] after() failed:", err);
             }
           }),
-        ),
-      );
-    }
-  };
+        );
+      }
+    });
   return trackAfterPromise(defer ? Promise.resolve().then(runWaves) : runWaves());
 }
 
+export function runRequestScope<T>(init: ScopeInit, fn: (scope: RequestScope) => T): T {
+  const scope = mkScope(init);
+  const flush = () => {
+    if (scope.after.length) void drainScope(scope);
+    else scope.locked = true;
+  };
+  const out = storage.run(scope, () => fn(scope));
+  if (out && typeof (out as { then?: unknown }).then === "function") {
+    return (out as unknown as Promise<unknown>).finally(flush) as T;
+  }
+  flush();
+  return out;
+}
+
 export async function runWithRequestScope<T>(
-  input: Pick<RequestScope, "request" | "locals" | "cookies" | "draft">,
+  input: ScopeInit,
   fn: () => T | Promise<T>,
 ): Promise<{ result: T; drained: Promise<void> }> {
-  const scope: RequestScope = { ...input, dedupe: new Map(), after: [] };
+  const scope = mkScope(input);
   return storage.run(scope, async () => {
     try {
-      return { result: await fn(), drained: drainScope(scope) };
+      const result = await fn();
+      return { result, drained: drainScope(scope, true) };
     } catch (err) {
-      void drainScope(scope);
+      drainScope(scope, true);
       throw err;
     }
   });
+}
+
+export function runInScope<T>(scope: RequestScope, fn: () => T): T {
+  return storage.run(scope, fn);
 }
 
 export function after(task: () => unknown | Promise<unknown>): void {
@@ -141,7 +207,7 @@ export function composeMiddleware(...middlewares: readonly Middleware[]): Middle
   };
 }
 
-export function withRequestScope(): Middleware {
-  return async (request, context, next) =>
-    (await runWithRequestScope({ request, locals: context.locals, cookies: context.cookies }, next)).result;
-}
+export const withRequestScope =
+  (): Middleware =>
+  async (request, { locals, cookies }, next) =>
+    (await runWithRequestScope({ request, locals, cookies }, next)).result;

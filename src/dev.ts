@@ -1,12 +1,13 @@
 import { type BigIntStats, readdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createBuildCache } from "./build";
-import type { Middleware, RealtimeServer } from "./index";
+import type { Middleware, RealtimeServer, Site } from "./index";
 import { match, type Route } from "./live";
 import type { AgentDetector } from "./negotiate";
 import { assetPrefix, type Files } from "./render";
 import { decodePathname, type RouteManifest } from "./route-match";
-import type { CompiledRules, MiddlewareMatcher, ResolvedConfig } from "./rules";
+import { loadClientResolver, type CompiledRules, type MiddlewareMatcher, type ResolvedConfig } from "./rules";
+import type { ClientInfo } from "./shared/request-scope";
 
 // Retain directory listings and check each known file without rescanning or sorting the tree.
 export function inputChanges(root: string, getDistDir?: () => string) {
@@ -95,8 +96,8 @@ export type Snapshot = {
   id: string;
   pub: number;
   files: Files;
-  graph: Bun.ModuleGraph;
   routes: Route[];
+  graph: Bun.ModuleGraph;
   rendering: number;
   config: ResolvedConfig;
   rules: CompiledRules;
@@ -107,6 +108,9 @@ export type Snapshot = {
   mwMatches: MiddlewareMatcher | null;
   routeManifest?: RouteManifest;
   realtime?: RealtimeServer;
+  resolveClient: (req: Request, peerIp?: string) => ClientInfo;
+  images?: Site["images"];
+  imageHandler?: (req: Request) => Promise<Response>;
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
@@ -143,8 +147,15 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         const { loadSite } = await graph.import<typeof import("./render")>(import.meta.dir + "/render.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
-        const { config, rules, preview, origin, detector, middleware, mwMatches, routeManifest, realtime } =
+        const { config, rules, preview, origin, detector, middleware, mwMatches, routeManifest, realtime, images } =
           await graph.run(loadSite, root);
+        const imageHandler =
+          images && !images.loader
+            ? (await import("./image-route")).createImageRoute({
+                cacheDir: resolve(root, ".bloodjet-cache/remote-images"),
+                ...images,
+              })
+            : undefined;
         distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
@@ -160,6 +171,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           for (const [p, f] of current.files) if (p.startsWith(prevPrefix) && !files.has(p)) previous.set(p, f);
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
+        const resolveClient = await loadClientResolver(config.trustProxy);
         current = {
           id: Bun.randomUUIDv7(),
           pub,
@@ -176,6 +188,9 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           mwMatches,
           routeManifest,
           realtime,
+          resolveClient,
+          images,
+          imageHandler,
         };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
@@ -203,7 +218,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
     build: () => (failure ? "" : (current?.id ?? "")),
     load: () => (pending ??= refresh(true).finally(() => (pending = undefined))),
     check: () => (pending ??= refresh(false).finally(() => (pending = undefined))),
-    render(snapshot: Snapshot, path: string, req: Request) {
+    render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
       const found = match(snapshot.routes, path);
       const dec = path.includes("%") ? decodePathname(path) : null;
       const cleanPath = dec && !dec.hasSlash ? dec.normalized : path;
@@ -228,7 +243,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         if (!snapshot.rendering && snapshot !== current) snapshot.graph.dispose();
       };
       return snapshot.graph
-        .run(async () => handler(req, found.params))
+        .run(async () => handler(req, found.params, undefined, client))
         .then(
           (response) => {
             if (!response.headers.has("X-Accel-Buffering") || !response.body) {

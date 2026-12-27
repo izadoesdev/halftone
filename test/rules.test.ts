@@ -154,7 +154,7 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
         { from: "/alias/:name", to: "/target/:name/" },
         { from: "/loop-a", to: "/loop-b" },
         { from: "/loop-b", to: "/loop-a" },
-        { from: "/proxy/*rest", to: "${upstream.url.origin}/up/:rest" },
+        { from: "/proxy/*rest", to: "${upstream.url.origin}/up/:rest", allowPrivate: true },
       ],
       headers: [
         { match: "/*", set: { "X-Global": "1", "X-Override": "first", Vary: "X-Lang" } },

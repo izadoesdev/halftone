@@ -55,10 +55,22 @@ function choose<T>(header: string | null, plain: T, br?: T, gzip?: T) {
     return plain;
   }
   const weights = new Map<string, number>();
+  const qRe = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/;
   for (const tok of header.toLowerCase().split(",")) {
-    const [name, w] = tok.trim().split(/\s*;\s*q\s*=\s*/),
-      q = Number(w ?? 1);
-    weights.set(name, q >= 0 && q <= 1 ? q : 0);
+    const parts = tok.trim().split(";");
+    const name = parts[0].trim();
+    if (!name) continue;
+    let q = 1;
+    let valid = true;
+    for (let i = 1; i < parts.length; i++) {
+      const eq = parts[i].indexOf("=");
+      if (eq === -1 || parts[i].slice(0, eq).trim() !== "q") continue;
+      const rq = parts[i].slice(eq + 1).trim();
+      if (!qRe.test(rq)) valid = false;
+      else q = Number(rq);
+      break;
+    }
+    if (valid) weights.set(name, q);
   }
   const wild = weights.get("*"),
     b = br ? (weights.get("br") ?? wild ?? 0) : 0,
@@ -181,6 +193,8 @@ const privatePlainBase = {
   "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
   Vary: "Accept-Encoding",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "X-Frame-Options": "SAMEORIGIN",
 };
 const privatePlainHeaders = new Headers(privatePlainBase);
 const privateGzipHeaders = new Headers({ ...privatePlainBase, "Content-Encoding": "gzip" });
@@ -273,7 +287,8 @@ export function privatePage(
 }
 
 export function mergeVary(existing: string | null, added: string | null): string | null {
-  if (existing?.trim() === "*") return "*";
+  const hasStar = (v: string | null) => !!v && v.split(",").some((t) => t.trim() === "*");
+  if (hasStar(existing) || hasStar(added)) return "*";
   if (!added || !existing) return added ?? existing;
   const seen = new Set(existing.split(",").map((v) => v.trim().toLowerCase())),
     out = [existing];
@@ -305,7 +320,16 @@ export function fileHeaders(key: string, localAssetPrefix = "/_bloodjet/", reval
     "Content-Type": mime,
     "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
     "X-Content-Type-Options": "nosniff",
-    ...(preview && key.endsWith(".html") ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
+    ...(key.endsWith(".html")
+      ? {
+          "Referrer-Policy": "strict-origin-when-cross-origin",
+          "X-Frame-Options": "SAMEORIGIN",
+          ...(preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
+        }
+      : {}),
+    ...(key.endsWith(".svg")
+      ? { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" }
+      : {}),
   };
 }
 

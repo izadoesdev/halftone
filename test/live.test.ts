@@ -144,7 +144,11 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     expect(log).toHaveBeenCalledTimes(1);
     state.fail = false;
     expect((await get("/", { method: "POST", redirect: "manual" })).status).toBe(303);
-    const reply = await get("/", { method: "POST", body: "Thanks", headers: { Cookie: "session=secret" } });
+    const reply = await get("/", {
+      method: "POST",
+      body: "Thanks",
+      headers: { Cookie: "session=secret", "Sec-Fetch-Site": "same-origin" },
+    });
     expect(await reply.text()).toContain("Thanks");
     expect(state.headers).toBe("");
     const latest = state.renders + 1;

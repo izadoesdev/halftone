@@ -415,3 +415,126 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
     expect((await rawGet(port, "/", null, "1.1")).status).toBe(400);
   }
 });
+
+test("full leak matrix (global & scoped { match, handle } across start/dev): 32 hostile paths x 5 mods never leak", async () => {
+  const paths = [
+    "/members/",
+    "/members",
+    "/members.md",
+    "/members/index.md",
+    "/members/index.html",
+    "/members/index.html.br",
+    "/%6dembers/",
+    "/%6Dembers.md",
+    "/members%2F",
+    "/members%2Emd",
+    "//members/",
+    "//members.md",
+    "/members//",
+    "/./members/",
+    "/x/../members/",
+    "/x/%2e%2e/members/",
+    "/members/?a=1",
+    "/members/;a",
+    "/MEMBERS/",
+    "/members/%00",
+    "/account/",
+    "/account.md",
+    "//account/",
+    "/%61ccount/",
+    "/u/1/",
+    "/u/1.md",
+    "/%75/1/",
+    "/u//1/",
+    "/llms.txt",
+    "/llms-full.txt",
+    "/dist/members/index.html",
+    "/members.html",
+  ];
+  const mods: RequestInit[] = [
+    {},
+    { headers: { Accept: "text/markdown" } },
+    { method: "HEAD" },
+    { headers: { Range: "bytes=0-2000" } },
+    { method: "POST" },
+  ];
+  const configs = [
+    `import type { Site } from "bloodjet";
+      const auth = (req: Request, _ctx: any, next: any) =>
+        /^\\/(members|account|u)\\b/i.test(new URL(req.url).pathname) && req.headers.get("cookie") !== "s=1"
+          ? new Response("login", { status: 401 }) : next();
+      export default { origin: "https://example.com", meta: { title: "T", description: "d" }, middleware: auth, pages: [
+        { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        { path: "/members/", meta: { title: "MSECRETTITLE" }, body: <main><h1>STATICSECRET</h1></main> },
+        { path: "/account/", meta: { title: "Acc" }, body: null, render: () => <main>LIVESECRET</main> },
+        { path: "/u/[id]/", meta: { title: "U" }, body: null, revalidate: 60, render: () => <main>LIVESECRET</main> },
+      ] } satisfies Site;`,
+    `import type { Site } from "bloodjet";
+      const auth = (req: Request, _ctx: any, next: any) =>
+        req.headers.get("cookie") !== "s=1" ? new Response("login", { status: 401 }) : next();
+      export default {
+        origin: "https://example.com", meta: { title: "T", description: "d" },
+        middleware: { match: ["/members/*", "/account/*", "/u/*"], handle: auth },
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+          { path: "/members/", meta: { title: "MSECRETTITLE" }, body: <main><h1>STATICSECRET</h1></main> },
+          { path: "/account/", meta: { title: "Acc" }, body: null, render: () => <main>LIVESECRET</main> },
+          { path: "/u/[id]/", meta: { title: "U" }, body: null, revalidate: 60, render: () => <main>LIVESECRET</main> },
+        ],
+      } satisfies Site;`,
+  ];
+  async function rawGet(port: number, reqLine: string, extra = "") {
+    let buf = "";
+    let closed = false;
+    const sock = await Bun.connect({
+      hostname: "127.0.0.1",
+      port,
+      socket: {
+        data(_s, d) {
+          buf += Buffer.from(d).toString("utf8");
+        },
+        open(s) {
+          s.write(`${reqLine} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${extra}Connection: close\r\n\r\n`);
+        },
+        close() {
+          closed = true;
+        },
+        error() {
+          closed = true;
+        },
+      },
+    });
+    for (let i = 0; i < 40 && !closed; i++) await Bun.sleep(3);
+    sock.end();
+    const idx = buf.indexOf("\r\n\r\n");
+    return { body: idx === -1 ? "" : buf.slice(idx + 4) };
+  }
+  for (const code of configs) {
+    await write("site.tsx", code);
+    await publish(root, { json: true });
+    for (const open of [start, dev]) {
+      using server = await open(root, 0);
+      for (const p of paths) {
+        for (const mod of mods) {
+          const hdrs = mod.headers
+            ? Object.entries(mod.headers as Record<string, string>)
+                .map(([k, v]) => `${k}: ${v}\r\n`)
+                .join("")
+            : "";
+          const { body } = await rawGet(server.port!, `${mod.method ?? "GET"} ${p}`, hdrs);
+          expect(body).not.toContain("STATICSECRET");
+          expect(body).not.toContain("LIVESECRET");
+          expect(body).not.toContain("MSECRETTITLE");
+        }
+      }
+      expect((await fetch(server.url.origin + "/")).status).toBe(200);
+      expect((await fetch(server.url.origin + "/members/")).status).toBe(401);
+      const authed = await fetch(server.url.origin + "/members/", { headers: { Cookie: "s=1" } });
+      expect(authed.status).toBe(200);
+      expect(authed.headers.get("cache-control")).toBe("private, no-store");
+      expect(authed.headers.get("etag")).toBeNull();
+      expect(await authed.text()).toContain("STATICSECRET");
+      expect((await fetch(server.url.origin + "/members/", { headers: { "If-None-Match": '"x"' } })).status).toBe(401);
+    }
+  }
+});

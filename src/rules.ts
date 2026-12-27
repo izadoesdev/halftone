@@ -1,6 +1,8 @@
+export { stripHopByHop } from "./proxy";
 import { isAbsolute, resolve, sep } from "node:path";
 import { mergeVary } from "./delivery";
-import type { Middleware, MiddlewareConfig, Site } from "./index";
+import type { Middleware, Site } from "./index";
+import type { ClientInfo } from "./shared/request-scope";
 
 export interface RuleCondition {
   headers?: Record<string, string>;
@@ -8,22 +10,32 @@ export interface RuleCondition {
   query?: Record<string, string>;
   host?: string;
 }
+
 export interface RedirectRule {
   from: string;
   to: string;
   status?: 301 | 302 | 303 | 307 | 308;
   when?: RuleCondition;
 }
+
 export interface RewriteRule {
   from: string;
   to: string;
   when?: RuleCondition;
+  /** Allow proxying to private/loopback addresses (static-host targets only). */
+  allowPrivate?: boolean;
 }
+
 export interface HeaderRule {
   match: string;
   set: Record<string, string>;
   when?: RuleCondition;
 }
+
+export type MiddlewareConfig = Middleware | { match?: readonly string[]; handle: Middleware };
+
+export type TrustProxyConfig =
+  false | number | string | readonly string[] | { cidrs: readonly string[]; header?: string };
 
 export interface ResolvedConfig {
   basePath: string;
@@ -33,12 +45,15 @@ export interface ResolvedConfig {
   trailingSlash: boolean;
   allowedDevOrigins?: string[];
   maxRequestBodySize?: number;
+  trustProxy?: TrustProxyConfig;
 }
 
 export const assetPrefix = "/_bloodjet/";
+/** Internal marker for handlers (e.g. createMcpHandler) that run the shared origin check themselves. */
+export const OWN_ORIGIN_CHECK = Symbol.for("bloodjet.ownOriginCheck");
 
 const CTRL = /[\x00-\x1f\x7f]/;
-const ENCODED_CRLF = /%0[ad0]/i;
+const ENCODED_CTRL = /%0[0ad]/i;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const BASE_PATH_RE = /^\/(?:[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)$/;
@@ -46,431 +61,34 @@ const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HTTP_RE = /^https?:\/\//i;
 const PARAM_RE = /:([a-zA-Z_]\w*)/g;
 const IDENT_RE = /^[a-zA-Z_]\w*$/;
-const HOP_BY_HOP = new Set([
-  "connection",
-  "keep-alive",
-  "transfer-encoding",
-  "te",
-  "trailer",
-  "upgrade",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "proxy-connection",
-]);
-const NO_STORE = { "Cache-Control": "no-store" };
+const HOST_NAME_RE = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i;
+const PORT_RE = /^[1-9]\d{0,4}$/;
+const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+const FWD_HEADERS = [
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-proto",
+  "x-forwarded-host",
+  "cf-connecting-ip",
+  "fly-client-ip",
+];
 
-const hasDot = (p: string) => p.split("/").some((s) => s === "." || s === "..");
+const hasDot = (path: string) => path.split("/").some((s) => s === "." || s === "..");
 const withSlash = (s: string) => (s.endsWith("/") ? s : s + "/");
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const boolOpt = (v: unknown, def: boolean, name: string): boolean => {
+const badReq = (msg: string, status = 400) => new Response(msg, { status, headers: NO_STORE });
+
+function boolOpt(v: unknown, def: boolean, name: string): boolean {
   const out = v ?? def;
   if (typeof out !== "boolean") throw new Error(`${name} must be a boolean`);
   return out;
-};
-const posInt = (v: unknown, name: string) => {
-  if (v !== undefined && (!Number.isSafeInteger(v) || (v as number) < 1))
+}
+
+function posInt(v: unknown, name: string): void {
+  if (v !== undefined && (!Number.isSafeInteger(v) || (v as number) < 1)) {
     throw new Error(`${name} must be a positive integer`);
-};
-
-export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfig {
-  const basePath = site.basePath ?? "";
-  if (typeof basePath !== "string") throw new Error("basePath must be a string");
-  if (basePath && (!BASE_PATH_RE.test(basePath) || hasDot(basePath)))
-    throw new Error(
-      `Invalid basePath: "${basePath}". Must start with "/", have no trailing slash, and contain no "." or ".." segments.`,
-    );
-
-  let publicAssetPrefix = basePath + assetPrefix,
-    localAssetPrefix = assetPrefix;
-  if (site.assetPrefix !== undefined) {
-    const raw = site.assetPrefix;
-    if (typeof raw !== "string" || !raw || CTRL.test(raw) || /[?#\\]/.test(raw))
-      throw new Error(`Invalid assetPrefix: "${raw}"`);
-    if (HTTP_RE.test(raw)) {
-      const u = URL.parse(raw);
-      if (!u || !/^https?:$/.test(u.protocol) || u.search || u.hash || hasDot(u.pathname))
-        throw new Error(`Invalid assetPrefix: "${raw}"`);
-      publicAssetPrefix = withSlash(u.href);
-      const pn = withSlash(u.pathname);
-      localAssetPrefix = pn === "/" ? assetPrefix : pn;
-    } else if (raw.startsWith("/") && !raw.startsWith("//") && !hasDot(raw)) {
-      publicAssetPrefix = localAssetPrefix = withSlash(raw);
-    } else throw new Error(`Invalid assetPrefix: "${raw}"`);
-  }
-
-  const rawDist = site.distDir ?? "dist";
-  const distDir = typeof rawDist === "string" ? rawDist.replace(/\/+$/, "") : "";
-  if (
-    typeof rawDist !== "string" ||
-    !distDir ||
-    /[\0\\]/.test(rawDist) ||
-    isAbsolute(rawDist) ||
-    rawDist.startsWith("/") ||
-    distDir.split("/").some((s) => !s || s === "." || s === "..")
-  )
-    throw new Error(`Invalid distDir: "${rawDist}". Must be a safe relative directory inside the project root.`);
-  if (root) {
-    const rr = resolve(root),
-      rd = resolve(rr, distDir);
-    if (rd === rr || !rd.startsWith(rr + sep))
-      throw new Error(`Invalid distDir: "${rawDist}". Must stay inside the project root.`);
-  }
-
-  const { allowedDevOrigins, maxRequestBodySize } = site;
-  if (
-    allowedDevOrigins !== undefined &&
-    (!Array.isArray(allowedDevOrigins) || allowedDevOrigins.some((o) => typeof o !== "string"))
-  )
-    throw new Error("allowedDevOrigins must be an array of strings");
-  posInt(maxRequestBodySize, "maxRequestBodySize");
-
-  return {
-    basePath,
-    publicAssetPrefix,
-    localAssetPrefix,
-    distDir,
-    trailingSlash: boolOpt(site.trailingSlash, true, "trailingSlash"),
-    allowedDevOrigins,
-    maxRequestBodySize,
-  };
-}
-
-export function isAllowedDevOrigin(originHeader: string | null, host: string, allowedDevOrigins?: string[]) {
-  const parsed = URL.parse(originHeader ?? "");
-  if (!parsed) return false;
-  if (parsed.host === host) return true;
-  const hostL = parsed.host.toLowerCase(),
-    nameL = parsed.hostname.toLowerCase();
-  for (const entry of allowedDevOrigins ?? []) {
-    const t = entry.trim();
-    if (!t) continue;
-    if (t.includes("://")) {
-      if (URL.parse(t)?.origin === parsed.origin) return true;
-    } else if (t.startsWith("*.")) {
-      const s = t.slice(1).toLowerCase();
-      if (nameL.endsWith(s) && nameL.length > s.length) return true;
-    } else {
-      const l = t.toLowerCase();
-      if (hostL === l || nameL === l) return true;
-    }
-  }
-  return false;
-}
-
-type ParamSpec = { name: string | null; kind: "param" | "wildcard" };
-type CompiledPattern = { regex: RegExp; params: ParamSpec[] };
-
-function compilePattern(pattern: string): CompiledPattern {
-  if (typeof pattern !== "string" || !pattern.startsWith("/") || CTRL.test(pattern))
-    throw new Error(`Invalid rule pattern: "${pattern}"`);
-  if (pattern === "/") return { regex: /^\/$/, params: [] };
-  const segs = pattern.split("/"),
-    params: ParamSpec[] = [],
-    seen = new Set<string>(),
-    parts: string[] = [];
-  const addParam = (name: string, kind: "param" | "wildcard") => {
-    if (name && !IDENT_RE.test(name))
-      throw new Error(`Invalid ${kind === "wildcard" ? "wildcard" : "parameter"} name in rule pattern: "${pattern}"`);
-    if (kind === "param" && !name) throw new Error(`Invalid parameter name in rule pattern: "${pattern}"`);
-    if (name) {
-      if (seen.has(name)) throw new Error(`Duplicate parameter "${name}" in rule pattern: "${pattern}"`);
-      seen.add(name);
-    }
-    params.push({ name: name || null, kind });
-  };
-  for (let i = 1; i < segs.length; i++) {
-    const seg = segs[i],
-      beforeTrail = i === segs.length - 2 && segs[segs.length - 1] === "";
-    if (seg.startsWith("*")) {
-      if (i !== segs.length - 1 && !beforeTrail)
-        throw new Error(`Wildcard segment must be last in rule pattern: "${pattern}"`);
-      addParam(seg.slice(1), "wildcard");
-      parts.push(beforeTrail ? "(.*?)" : "(.*)");
-    } else if (seg.startsWith(":")) {
-      addParam(seg.slice(1), "param");
-      parts.push("([^/]+)");
-    } else {
-      parts.push(seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-    }
-  }
-  return { regex: new RegExp("^/" + parts.join("/") + "$"), params };
-}
-
-function matchPattern(
-  compiled: CompiledPattern,
-  pathname: string,
-): { params: Record<string, string>; unsafe: boolean } | null {
-  const m = compiled.regex.exec(pathname);
-  if (!m) return null;
-  const params: Record<string, string> = {};
-  let unsafe = false;
-  for (let i = 0; i < compiled.params.length; i++) {
-    const spec = compiled.params[i],
-      raw = m[i + 1] ?? "";
-    if (CTRL.test(raw) || ENCODED_CRLF.test(raw)) unsafe = true;
-    else
-      try {
-        const dec = decodeURIComponent(raw);
-        if (CTRL.test(dec) || dec.includes("\\") || (spec.kind === "param" && dec.includes("/"))) unsafe = true;
-      } catch {
-        unsafe = true;
-      }
-    if (spec.name) params[spec.name] = raw;
-  }
-  return { params, unsafe };
-}
-
-const interpolate = (tpl: string, params: Record<string, string>) =>
-  tpl.replace(PARAM_RE, (full, name: string) => (Object.hasOwn(params, name) ? params[name] : full));
-
-function fixedOriginOf(tpl: string): string | null {
-  if (!HTTP_RE.test(tpl)) return null;
-  const start = tpl.indexOf("://") + 3,
-    slash = tpl.indexOf("/", start);
-  PARAM_RE.lastIndex = 0;
-  if (PARAM_RE.test(slash === -1 ? tpl.slice(start) : tpl.slice(start, slash))) return null;
-  return URL.parse(tpl.replace(PARAM_RE, "placeholder"))?.origin ?? null;
-}
-
-function validateStaticTarget(tpl: string, kind: "redirect" | "rewrite") {
-  if (typeof tpl !== "string" || !tpl || CTRL.test(tpl)) throw new Error(`Invalid ${kind} target: "${tpl}"`);
-  if (tpl.startsWith("//") || tpl.startsWith("/\\") || tpl.startsWith("\\"))
-    throw new Error(`Unsafe ${kind} target: "${tpl}"`);
-  if (HTTP_RE.test(tpl)) {
-    const u = URL.parse(tpl.replace(PARAM_RE, "placeholder"));
-    if (!u || !/^https?:$/.test(u.protocol)) throw new Error(`Invalid ${kind} URL: "${tpl}"`);
-    return;
-  }
-  if (SCHEME_RE.test(tpl)) throw new Error(`Unsupported protocol in ${kind} target: "${tpl}"`);
-  if (kind === "rewrite" && !tpl.startsWith("/"))
-    throw new Error(`Rewrite target must be an internal path starting with "/" or an HTTP(S) URL: "${tpl}"`);
-}
-
-function validateResolvedLocation(tpl: string, resolved: string, expectedOrigin: string | null): boolean {
-  if (!resolved || CTRL.test(resolved) || ENCODED_CRLF.test(resolved)) return false;
-  if (HTTP_RE.test(tpl)) {
-    const u = URL.parse(resolved);
-    return (
-      !!u &&
-      /^https?:$/.test(u.protocol) &&
-      !u.username &&
-      !u.password &&
-      (expectedOrigin === null || u.origin === expectedOrigin)
-    );
-  }
-  if (!resolved.startsWith("/") || resolved.startsWith("//") || resolved.startsWith("/\\")) return false;
-  const beforeQ = resolved.split(/[?#]/, 1)[0];
-  if (beforeQ.includes("\\")) return false;
-  try {
-    const dec = decodeURIComponent(beforeQ);
-    if (CTRL.test(dec) || dec.startsWith("//") || dec.includes("\\")) return false;
-  } catch {
-    return false;
-  }
-  return URL.parse(resolved, "http://bloodjet.invalid")?.origin === "http://bloodjet.invalid";
-}
-
-function validateCondition(when: RuleCondition | undefined) {
-  if (!when) return;
-  if (when.host !== undefined && (typeof when.host !== "string" || CTRL.test(when.host)))
-    throw new Error(`Invalid rule condition host: "${String(when.host)}"`);
-  for (const field of ["headers", "cookies", "query"] as const) {
-    const map = when[field];
-    if (map === undefined) continue;
-    if (!isObj(map)) throw new Error(`Invalid rule condition ${field}`);
-    for (const [k, v] of Object.entries(map))
-      if (typeof k !== "string" || typeof v !== "string") throw new Error(`Invalid rule condition ${field} entry`);
   }
 }
-
-const allMatch = (map: Record<string, string> | undefined, get: (k: string) => string | null) =>
-  !map || Object.entries(map).every(([k, v]) => get(k) === v);
-
-function matchesCondition(when: RuleCondition | undefined, req: Request, url: URL): boolean {
-  if (!when) return true;
-  if (when.host !== undefined) {
-    const actual = (req.headers.get("host") ?? url.host).toLowerCase(),
-      expected = when.host.toLowerCase();
-    if (actual !== expected) {
-      if (expected.includes(":")) return false;
-      const host = actual.startsWith("[") ? actual.slice(0, actual.indexOf("]") + 1) : actual.split(":", 1)[0];
-      if (host !== expected) return false;
-    }
-  }
-  if (!allMatch(when.headers, (k) => req.headers.get(k))) return false;
-  if (!allMatch(when.query, (k) => url.searchParams.get(k))) return false;
-  if (when.cookies) {
-    const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
-    if (!allMatch(when.cookies, (k) => cookies.get(k))) return false;
-  }
-  return true;
-}
-
-type CompiledTargetRule = {
-  pattern: CompiledPattern;
-  to: string;
-  external: boolean;
-  expectedOrigin: string | null;
-  when?: RuleCondition;
-};
-type CompiledRedirect = CompiledTargetRule & { status: 301 | 302 | 303 | 307 | 308 };
-type CompiledHeader = { pattern: CompiledPattern; entries: [string, string][]; when?: RuleCondition };
-export interface CompiledRules {
-  redirects: CompiledRedirect[];
-  rewrites: CompiledTargetRule[];
-  headers: CompiledHeader[];
-  hasAny: boolean;
-}
-
-function compileTargetRule(
-  rule: { from: string; to: string; when?: RuleCondition },
-  kind: "redirect" | "rewrite",
-): CompiledTargetRule {
-  validateStaticTarget(rule.to, kind);
-  validateCondition(rule.when);
-  return {
-    pattern: compilePattern(rule.from),
-    to: rule.to,
-    external: HTTP_RE.test(rule.to),
-    expectedOrigin: fixedOriginOf(rule.to),
-    when: rule.when,
-  };
-}
-
-export function compileRules(site: Pick<Site, "redirects" | "rewrites" | "headers">): CompiledRules {
-  const redirects: CompiledRedirect[] = (site.redirects ?? []).map((rule) => {
-    const status = rule.status ?? 307;
-    if (!REDIRECT_STATUS.has(status)) throw new Error(`Invalid redirect status: ${String(status)}`);
-    return { ...compileTargetRule(rule, "redirect"), status };
-  });
-  const rewrites = (site.rewrites ?? []).map((rule) => compileTargetRule(rule, "rewrite"));
-  const headers: CompiledHeader[] = (site.headers ?? []).map((rule) => {
-    validateCondition(rule.when);
-    if (!isObj(rule.set)) throw new Error("HeaderRule.set must be an object");
-    const entries: [string, string][] = Object.entries(rule.set).map(([name, value]) => {
-      if (!HEADER_NAME.test(name)) throw new Error(`Invalid header name: "${name}"`);
-      if (typeof value !== "string" || CTRL.test(value)) throw new Error(`Invalid header value for "${name}"`);
-      return [name, value];
-    });
-    return { pattern: compilePattern(rule.match), entries, when: rule.when };
-  });
-  return { redirects, rewrites, headers, hasAny: !!(redirects.length || rewrites.length || headers.length) };
-}
-
-function matchTargetRule<T extends CompiledTargetRule>(rules: T[], req: Request, url: URL, internalPath: string) {
-  for (const rule of rules) {
-    const matched = matchPattern(rule.pattern, internalPath);
-    if (!matched || !matchesCondition(rule.when, req, url)) continue;
-    if (matched.unsafe) return { rule, resolved: null };
-    const resolved = interpolate(rule.to, matched.params);
-    return { rule, resolved: validateResolvedLocation(rule.to, resolved, rule.expectedOrigin) ? resolved : null };
-  }
-  return null;
-}
-
-export function evaluateRedirects(
-  rules: CompiledRules,
-  req: Request,
-  url: URL,
-  internalPath: string,
-  basePath: string,
-): Response | null {
-  const hit = matchTargetRule(rules.redirects, req, url, internalPath);
-  if (!hit) return null;
-  if (hit.resolved === null) return new Response("Invalid redirect target", { status: 400, headers: NO_STORE });
-  const location = !hit.rule.external && basePath ? basePath + hit.resolved : hit.resolved;
-  return new Response(null, { status: hit.rule.status, headers: { Location: location, ...NO_STORE } });
-}
-
-export type RewriteResult =
-  { kind: "internal"; pathname: string; search: string } | { kind: "proxy"; url: URL } | { kind: "invalid" };
-
-export function evaluateRewrites(
-  rules: CompiledRules,
-  req: Request,
-  url: URL,
-  internalPath: string,
-): RewriteResult | null {
-  const hit = matchTargetRule(rules.rewrites, req, url, internalPath);
-  if (!hit) return null;
-  if (hit.resolved === null) return { kind: "invalid" };
-  const target = hit.rule.external ? new URL(hit.resolved) : new URL(hit.resolved, "http://bloodjet.invalid");
-  if (url.search) {
-    if (!target.search) target.search = url.search;
-    else for (const [k, v] of url.searchParams) if (!target.searchParams.has(k)) target.searchParams.append(k, v);
-  }
-  return hit.rule.external
-    ? { kind: "proxy", url: target }
-    : { kind: "internal", pathname: target.pathname, search: target.search };
-}
-
-export function stripHopByHop(source: Headers, extraStrip?: Iterable<string>): Headers {
-  const out = new Headers(),
-    dyn = new Set<string>(extraStrip);
-  for (const tok of (source.get("connection") ?? "").split(",")) {
-    const n = tok.trim().toLowerCase();
-    if (n) dyn.add(n);
-  }
-  source.forEach((value, name) => {
-    const l = name.toLowerCase();
-    if (l === "set-cookie" || HOP_BY_HOP.has(l) || l.startsWith("proxy-") || dyn.has(l)) return;
-    out.set(name, value);
-  });
-  for (const cookie of source.getSetCookie()) out.append("Set-Cookie", cookie);
-  return out;
-}
-
-export async function proxyRewrite(req: Request, targetUrl: URL): Promise<Response> {
-  if (!/^https?:$/.test(targetUrl.protocol))
-    return new Response("Invalid proxy target", { status: 400, headers: NO_STORE });
-  const upstream = await fetch(targetUrl.href, {
-    method: req.method,
-    headers: stripHopByHop(req.headers, ["host"]),
-    body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined,
-    redirect: "manual",
-  });
-  const extraStrip = upstream.headers.has("content-encoding") ? ["content-encoding", "content-length"] : undefined;
-  return new Response(req.method === "HEAD" ? null : upstream.body, {
-    status: upstream.status,
-    statusText: upstream.statusText,
-    headers: stripHopByHop(upstream.headers, extraStrip),
-  });
-}
-
-export function applyHeaders(
-  response: Response,
-  rules: CompiledRules,
-  req: Request,
-  url: URL,
-  originalPath: string,
-  effectivePath?: string,
-): Response {
-  if (!rules.headers.length) return response;
-  const toApply: [string, string][] = [];
-  for (const rule of rules.headers) {
-    const matched =
-      matchPattern(rule.pattern, originalPath) ??
-      (effectivePath && effectivePath !== originalPath ? matchPattern(rule.pattern, effectivePath) : null);
-    if (!matched || !matchesCondition(rule.when, req, url)) continue;
-    for (const [name, tpl] of rule.entries) {
-      const value = matched.unsafe ? tpl : interpolate(tpl, matched.params);
-      if (!CTRL.test(value)) toApply.push([name, value]);
-    }
-  }
-  if (!toApply.length) return response;
-  const headers = new Headers(response.headers);
-  for (const [name, value] of toApply) {
-    const l = name.toLowerCase();
-    if (l === "set-cookie") headers.append(name, value);
-    else if (l === "vary") headers.set("Vary", mergeVary(headers.get("Vary"), value)!);
-    else headers.set(name, value);
-  }
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
-
-const HOST_NAME_RE = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i;
-const PORT_RE = /^[1-9]\d{0,4}$/;
-const BAD_HOST_HEADERS = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 
 /** Validate HTTP Host header (allows underscores and WHATWG empty port; rejects /, ?, #, @, \, spaces, bad ports). */
 export function isValidHost(raw: string | null): boolean {
@@ -500,7 +118,6 @@ export function isValidHost(raw: string | null): boolean {
 }
 
 let cachedOriginPrefix = "";
-const badHostRes = () => new Response("Invalid Host header", { status: 400, headers: BAD_HOST_HEADERS });
 
 /**
  * Validate Host and normalize hostless HTTP/1.0 requests onto a safe absolute origin.
@@ -511,8 +128,7 @@ export function normalizeHostRequest(req: Request, fallbackOrigin?: string): Req
   if (cachedOriginPrefix && url.startsWith(cachedOriginPrefix)) return req;
   const host = req.headers.get("host");
   if (host === null) {
-    // HTTP/1.0 without Host (Bun already rejects HTTP/1.1 without Host with 400).
-    if (!url.startsWith("/") || url.startsWith("//") || CTRL.test(url)) return badHostRes();
+    if (!url.startsWith("/") || url.startsWith("//") || CTRL.test(url)) return badReq("Invalid Host header");
     const parsedOrigin = fallbackOrigin ? URL.parse(fallbackOrigin) : null;
     const base = parsedOrigin && /^https?:$/.test(parsedOrigin.protocol) ? parsedOrigin.origin : "http://localhost";
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
@@ -522,10 +138,559 @@ export function normalizeHostRequest(req: Request, fallbackOrigin?: string): Req
       body: hasBody ? req.body : undefined,
     });
   }
-  if (url.charCodeAt(0) === 47 || !isValidHost(host)) return badHostRes();
+  if (url.charCodeAt(0) === 47 || !isValidHost(host)) return badReq("Invalid Host header");
   const prefix = (url.startsWith("https://") ? "https://" : "http://") + host + "/";
   if (url.startsWith(prefix)) cachedOriginPrefix = prefix;
   return req;
+}
+
+let warnedUnconfiguredProxy = false;
+export function resetProxyWarning() {
+  warnedUnconfiguredProxy = false;
+}
+
+export function directClientInfo(req: Request, peerIp?: string): ClientInfo {
+  if (!warnedUnconfiguredProxy && FWD_HEADERS.some((h) => req.headers.has(h))) {
+    warnedUnconfiguredProxy = true;
+    console.warn(
+      "[bloodjet] Received proxy forwarding headers while Site.trustProxy is off; ignoring them. " +
+        'Set Site.trustProxy (e.g. 1, "fly-client-ip", or proxy CIDRs) if behind a reverse proxy.',
+    );
+  }
+  const proto: "http" | "https" = req.url.startsWith("https://") ? "https" : "http";
+  const rawHost = req.headers.get("host");
+  const host = isValidHost(rawHost) ? rawHost! : (URL.parse(req.url)?.host ?? "localhost");
+  return { ip: peerIp || "127.0.0.1", proto, host, origin: `${proto}://${host}` };
+}
+
+export async function loadClientResolver(
+  cfg?: TrustProxyConfig,
+): Promise<(req: Request, peerIp?: string) => ClientInfo> {
+  if (!cfg || (Array.isArray(cfg) && !cfg.length)) return directClientInfo;
+  const { compileTrustProxy, resolveClient } = await import("./proxy");
+  const compiled = compileTrustProxy(cfg);
+  return compiled ? (req, peer) => resolveClient(req, peer, compiled) : directClientInfo;
+}
+
+/** Percent-encode non-ASCII characters so HTTP Location headers never throw TypeError. */
+export function encodeLocation(loc: string): string {
+  if (!/[^\x21-\x7e]/.test(loc)) return loc;
+  if (HTTP_RE.test(loc)) return new URL(loc).href;
+  const parsed = new URL(loc, "http://bloodjet.invalid");
+  return parsed.pathname + parsed.search + parsed.hash;
+}
+
+export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfig {
+  const basePath = site.basePath ?? "";
+  if (typeof basePath !== "string" || (basePath && (!BASE_PATH_RE.test(basePath) || hasDot(basePath)))) {
+    throw new Error(`Invalid basePath: "${String(basePath)}". Must start with "/", no trailing slash, no "."/"..".`);
+  }
+
+  let publicAssetPrefix = basePath + assetPrefix;
+  let localAssetPrefix = assetPrefix;
+  if (site.assetPrefix !== undefined) {
+    const raw = site.assetPrefix;
+    if (typeof raw !== "string" || !raw || CTRL.test(raw) || /[?#\\]/.test(raw)) {
+      throw new Error(`Invalid assetPrefix: "${raw}"`);
+    }
+    if (HTTP_RE.test(raw)) {
+      const u = URL.parse(raw);
+      if (!u || !/^https?:$/.test(u.protocol) || u.search || u.hash || hasDot(u.pathname)) {
+        throw new Error(`Invalid assetPrefix: "${raw}"`);
+      }
+      publicAssetPrefix = withSlash(u.href);
+      const pathname = withSlash(u.pathname);
+      localAssetPrefix = pathname === "/" ? assetPrefix : pathname;
+    } else if (raw.startsWith("/") && !raw.startsWith("//") && !hasDot(raw)) {
+      publicAssetPrefix = localAssetPrefix = withSlash(raw);
+    } else {
+      throw new Error(`Invalid assetPrefix: "${raw}"`);
+    }
+  }
+
+  const rawDist = site.distDir ?? "dist";
+  const cleanDist = typeof rawDist === "string" ? rawDist.replace(/\/+$/, "") : "";
+  if (
+    typeof rawDist !== "string" ||
+    !cleanDist ||
+    /[\0\\]/.test(rawDist) ||
+    isAbsolute(rawDist) ||
+    rawDist.startsWith("/") ||
+    cleanDist.split("/").some((s) => !s || s === "." || s === "..")
+  ) {
+    throw new Error(`Invalid distDir: "${rawDist}". Must be a safe relative directory inside the project root.`);
+  }
+  if (root) {
+    const resolvedRoot = resolve(root);
+    const resolvedDist = resolve(resolvedRoot, cleanDist);
+    if (resolvedDist === resolvedRoot || !resolvedDist.startsWith(resolvedRoot + sep)) {
+      throw new Error(`Invalid distDir: "${rawDist}". Must stay inside the project root.`);
+    }
+  }
+
+  const { allowedDevOrigins, maxRequestBodySize } = site;
+  const trustProxy = (site as { trustProxy?: TrustProxyConfig }).trustProxy;
+  if (
+    allowedDevOrigins !== undefined &&
+    (!Array.isArray(allowedDevOrigins) || allowedDevOrigins.some((o) => typeof o !== "string"))
+  ) {
+    throw new Error("allowedDevOrigins must be an array of strings");
+  }
+  posInt(maxRequestBodySize, "maxRequestBodySize");
+  if ((trustProxy as unknown) === true) {
+    throw new Error(
+      "Site.trustProxy cannot be true (allows IP spoofing). Use a hop count, header name, or proxy CIDRs.",
+    );
+  }
+
+  return {
+    basePath,
+    publicAssetPrefix,
+    localAssetPrefix,
+    distDir: cleanDist,
+    trailingSlash: boolOpt(site.trailingSlash, true, "trailingSlash"),
+    allowedDevOrigins,
+    maxRequestBodySize,
+    trustProxy,
+  };
+}
+
+export function isAllowedDevOrigin(originHeader: string | null, host: string, allowedDevOrigins?: string[]) {
+  const parsed = URL.parse(originHeader ?? "");
+  if (!parsed) return false;
+  if (parsed.host === host) return true;
+  for (const entry of allowedDevOrigins ?? []) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes("://")) {
+      if (URL.parse(trimmed)?.origin === parsed.origin) return true;
+    } else if (trimmed.startsWith("*.")) {
+      const suffix = trimmed.slice(1).toLowerCase();
+      const hostname = parsed.hostname.toLowerCase();
+      if (hostname.endsWith(suffix) && hostname.length > suffix.length) return true;
+    } else {
+      const lower = trimmed.toLowerCase();
+      if (parsed.host.toLowerCase() === lower || parsed.hostname.toLowerCase() === lower) return true;
+    }
+  }
+  return false;
+}
+
+type ParamSpec = { name: string | null; wild: boolean };
+type CompiledPattern = { regex: RegExp; params: ParamSpec[] };
+
+function compilePattern(pattern: string, caseInsensitive = false): CompiledPattern {
+  if (typeof pattern !== "string" || !pattern.startsWith("/") || CTRL.test(pattern)) {
+    throw new Error(`Invalid rule pattern: "${pattern}"`);
+  }
+  if (pattern === "/") return { regex: /^\/$/, params: [] };
+  const segments = pattern.split("/");
+  const params: ParamSpec[] = [];
+  const seen = new Set<string>();
+  const parts: string[] = [];
+
+  for (let i = 1; i < segments.length; i++) {
+    const seg = segments[i];
+    const beforeTrail = i === segments.length - 2 && segments[segments.length - 1] === "";
+    if (seg.startsWith("*") || seg.startsWith(":")) {
+      const wild = seg.startsWith("*");
+      const name = seg.slice(1);
+      if (wild && i !== segments.length - 1 && !beforeTrail) {
+        throw new Error(`Wildcard segment must be last in rule pattern: "${pattern}"`);
+      }
+      if ((!wild || name) && !IDENT_RE.test(name)) {
+        throw new Error(`Invalid parameter name in rule pattern: "${pattern}"`);
+      }
+      if (name) {
+        if (seen.has(name)) throw new Error(`Duplicate parameter "${name}" in rule pattern: "${pattern}"`);
+        seen.add(name);
+      }
+      params.push({ name: name || null, wild });
+      parts.push(wild ? (beforeTrail ? "(.*?)" : "(.*)") : "([^/]+)");
+    } else {
+      parts.push(seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    }
+  }
+  return { regex: new RegExp("^/" + parts.join("/") + "$", caseInsensitive ? "i" : ""), params };
+}
+
+/** Reject control chars, backslashes, and single/multi-encoded "." or ".." segments (Nitro CVE-2026-44373). */
+function isUnsafeCapture(raw: string, wild: boolean): boolean {
+  if (CTRL.test(raw) || ENCODED_CTRL.test(raw) || hasDot(raw)) return true;
+  let cur = raw;
+  for (let i = 0; i < 5; i++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return true;
+    }
+    if (CTRL.test(next) || next.includes("\\") || hasDot(next) || (!wild && next.includes("/"))) return true;
+    if (next === cur) return false;
+    cur = next;
+  }
+  try {
+    return decodeURIComponent(cur) !== cur;
+  } catch {
+    return true;
+  }
+}
+
+function matchPattern(compiled: CompiledPattern, pathname: string) {
+  const m = compiled.regex.exec(pathname);
+  if (!m) return null;
+  const params: Record<string, string> = {};
+  let unsafe = false;
+  for (let i = 0; i < compiled.params.length; i++) {
+    const { name, wild } = compiled.params[i];
+    const raw = m[i + 1] ?? "";
+    if (isUnsafeCapture(raw, wild)) unsafe = true;
+    if (name) params[name] = raw;
+  }
+  return { params, unsafe };
+}
+
+const interpolate = (tpl: string, params: Record<string, string>) =>
+  tpl.replace(PARAM_RE, (full, name: string) => (Object.hasOwn(params, name) ? params[name] : full));
+
+export function validateRedirectLocation(loc: string): boolean {
+  if (typeof loc !== "string" || !loc || CTRL.test(loc) || ENCODED_CTRL.test(loc)) return false;
+  if (loc.startsWith("//") || loc.startsWith("/\\") || loc.startsWith("\\")) return false;
+  if (HTTP_RE.test(loc)) {
+    const u = URL.parse(loc);
+    return !!u && /^https?:$/.test(u.protocol) && !u.username && !u.password;
+  }
+  if (SCHEME_RE.test(loc) || !loc.startsWith("/")) return false;
+  const pathPart = loc.split(/[?#]/, 1)[0];
+  if (pathPart.includes("\\")) return false;
+  try {
+    const dec = decodeURIComponent(pathPart);
+    if (CTRL.test(dec) || dec.startsWith("//") || dec.includes("\\")) return false;
+  } catch {
+    return false;
+  }
+  return URL.parse(loc, "http://bloodjet.invalid")?.origin === "http://bloodjet.invalid";
+}
+
+function validateCondition(when?: RuleCondition): void {
+  if (!when) return;
+  if (when.host !== undefined && (typeof when.host !== "string" || CTRL.test(when.host))) {
+    throw new Error(`Invalid rule condition host: "${String(when.host)}"`);
+  }
+  for (const field of ["headers", "cookies", "query"] as const) {
+    const map = when[field];
+    if (map === undefined) continue;
+    if (!isObj(map) || Object.values(map).some((v) => typeof v !== "string")) {
+      throw new Error(`Invalid rule condition ${field}`);
+    }
+  }
+}
+
+function matchesCondition(when: RuleCondition | undefined, req: Request, url: URL, clientHost?: string): boolean {
+  if (!when) return true;
+  if (when.host !== undefined) {
+    const actual = (clientHost ?? req.headers.get("host") ?? url.host).toLowerCase();
+    const expected = when.host.toLowerCase();
+    if (actual !== expected) {
+      if (expected.includes(":")) return false;
+      const hostname = actual.startsWith("[") ? actual.slice(0, actual.indexOf("]") + 1) : actual.split(":", 1)[0];
+      if (hostname !== expected) return false;
+    }
+  }
+  if (when.headers) {
+    for (const [k, v] of Object.entries(when.headers)) if (req.headers.get(k) !== v) return false;
+  }
+  if (when.query) {
+    for (const [k, v] of Object.entries(when.query)) if (url.searchParams.get(k) !== v) return false;
+  }
+  if (when.cookies) {
+    const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
+    for (const [k, v] of Object.entries(when.cookies)) if (cookies.get(k) !== v) return false;
+  }
+  return true;
+}
+
+type CompiledTargetRule = {
+  pattern: CompiledPattern;
+  to: string;
+  external: boolean;
+  expectedOrigin: string | null;
+  allowPrivate: boolean;
+  when?: RuleCondition;
+};
+
+type CompiledRedirect = CompiledTargetRule & { status: 301 | 302 | 303 | 307 | 308 };
+type CompiledHeader = { pattern: CompiledPattern; entries: [string, string][]; when?: RuleCondition };
+
+export interface CompiledRules {
+  redirects: CompiledRedirect[];
+  rewrites: CompiledTargetRule[];
+  headers: CompiledHeader[];
+  hasAny: boolean;
+}
+
+function compileTargetRule(
+  rule: { from: string; to: string; when?: RuleCondition; allowPrivate?: boolean },
+  kind: "redirect" | "rewrite",
+): CompiledTargetRule {
+  const tpl = rule.to;
+  if (typeof tpl !== "string" || !tpl || CTRL.test(tpl)) {
+    throw new Error(`Invalid ${kind} target: "${tpl}"`);
+  }
+  if (tpl.startsWith("//") || tpl.startsWith("/\\") || tpl.startsWith("\\")) {
+    throw new Error(`Unsafe ${kind} target: "${tpl}"`);
+  }
+  if (tpl.split(/[?#]/, 1)[0].includes("*")) {
+    throw new Error(
+      `Invalid ${kind} target "${tpl}": "*" is not interpolated in "to". ` +
+        `Name the wildcard in "from" and interpolate it in "to" (e.g. from: "/pa/*rest", to: ".../:rest").`,
+    );
+  }
+
+  const external = HTTP_RE.test(tpl);
+  let expectedOrigin: string | null = null;
+  if (external) {
+    const parsed = URL.parse(tpl.replace(PARAM_RE, "placeholder"));
+    if (!parsed || !/^https?:$/.test(parsed.protocol)) throw new Error(`Invalid ${kind} URL: "${tpl}"`);
+    const schemeEnd = tpl.indexOf("://") + 3;
+    const pathStart = tpl.indexOf("/", schemeEnd);
+    const authority = pathStart === -1 ? tpl.slice(schemeEnd) : tpl.slice(schemeEnd, pathStart);
+    PARAM_RE.lastIndex = 0;
+    expectedOrigin = PARAM_RE.test(authority) ? null : parsed.origin;
+  } else {
+    if (SCHEME_RE.test(tpl)) throw new Error(`Unsupported protocol in ${kind} target: "${tpl}"`);
+    if (kind === "rewrite" && !tpl.startsWith("/")) {
+      throw new Error(`Rewrite target must start with "/" or http(s)://: "${tpl}"`);
+    }
+  }
+
+  validateCondition(rule.when);
+  const allowPrivate = boolOpt(rule.allowPrivate, false, "RewriteRule.allowPrivate");
+  if (allowPrivate && external && expectedOrigin === null) {
+    throw new Error(`Unsafe rewrite "${rule.from}": allowPrivate requires a static host.`);
+  }
+  return {
+    pattern: compilePattern(rule.from),
+    to: tpl,
+    external,
+    expectedOrigin,
+    allowPrivate,
+    when: rule.when,
+  };
+}
+
+export function compileRules(site: Pick<Site, "redirects" | "rewrites" | "headers">): CompiledRules {
+  const redirects: CompiledRedirect[] = (site.redirects ?? []).map((rule) => {
+    const status = rule.status ?? 307;
+    if (!REDIRECT_STATUS.has(status)) throw new Error(`Invalid redirect status: ${String(status)}`);
+    return { ...compileTargetRule(rule, "redirect"), status };
+  });
+  const rewrites = (site.rewrites ?? []).map((rule) => compileTargetRule(rule, "rewrite"));
+  const headers: CompiledHeader[] = (site.headers ?? []).map((rule) => {
+    validateCondition(rule.when);
+    if (!isObj(rule.set)) throw new Error("HeaderRule.set must be an object");
+    const entries: [string, string][] = Object.entries(rule.set).map(([name, value]) => {
+      if (!HEADER_NAME.test(name)) throw new Error(`Invalid header name: "${name}"`);
+      if (typeof value !== "string" || CTRL.test(value)) {
+        throw new Error(`Invalid header value for "${name}"`);
+      }
+      return [name, value];
+    });
+    return { pattern: compilePattern(rule.match), entries, when: rule.when };
+  });
+  return {
+    redirects,
+    rewrites,
+    headers,
+    hasAny: redirects.length > 0 || rewrites.length > 0 || headers.length > 0,
+  };
+}
+
+function matchTargetRule<T extends CompiledTargetRule>(
+  rules: T[],
+  req: Request,
+  url: URL,
+  path: string,
+  clientHost?: string,
+) {
+  for (const rule of rules) {
+    const matched = matchPattern(rule.pattern, path);
+    if (!matched || !matchesCondition(rule.when, req, url, clientHost)) continue;
+    if (matched.unsafe) return { rule, resolved: null };
+    const resolved = interpolate(rule.to, matched.params);
+    let ok = validateRedirectLocation(resolved);
+    if (ok && rule.external) {
+      const parsed = URL.parse(resolved);
+      ok =
+        !!parsed &&
+        (rule.expectedOrigin === null || parsed.origin === rule.expectedOrigin) &&
+        !isUnsafeCapture(parsed.pathname, true);
+    } else if (ok) {
+      ok = !isUnsafeCapture(resolved.split(/[?#]/, 1)[0], true);
+    }
+    return { rule, resolved: ok ? resolved : null };
+  }
+  return null;
+}
+
+export function evaluateRedirects(
+  rules: CompiledRules,
+  req: Request,
+  url: URL,
+  internalPath: string,
+  basePath: string,
+  clientHost?: string,
+): Response | null {
+  const hit = matchTargetRule(rules.redirects, req, url, internalPath, clientHost);
+  if (!hit) return null;
+  if (hit.resolved === null) return badReq("Invalid redirect target");
+  const rawLocation = !hit.rule.external && basePath ? basePath + hit.resolved : hit.resolved;
+  return new Response(null, {
+    status: hit.rule.status,
+    headers: {
+      ...NO_STORE,
+      Location: encodeLocation(rawLocation),
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+    },
+  });
+}
+
+export type RewriteResult =
+  | { kind: "internal"; pathname: string; search: string }
+  | { kind: "proxy"; url: URL; allowPrivate: boolean }
+  | { kind: "invalid" };
+
+export function evaluateRewrites(
+  rules: CompiledRules,
+  req: Request,
+  url: URL,
+  internalPath: string,
+  clientHost?: string,
+): RewriteResult | null {
+  const hit = matchTargetRule(rules.rewrites, req, url, internalPath, clientHost);
+  if (!hit) return null;
+  if (hit.resolved === null) return { kind: "invalid" };
+  const target = hit.rule.external ? new URL(hit.resolved) : new URL(hit.resolved, "http://bloodjet.invalid");
+  if (url.search) {
+    if (!target.search) target.search = url.search;
+    else {
+      for (const [k, v] of url.searchParams) {
+        if (!target.searchParams.has(k)) target.searchParams.append(k, v);
+      }
+    }
+  }
+  return hit.rule.external
+    ? { kind: "proxy", url: target, allowPrivate: hit.rule.allowPrivate }
+    : { kind: "internal", pathname: target.pathname, search: target.search };
+}
+
+export const proxyRewrite = async (req: Request, targetUrl: URL, allowPrivate = false): Promise<Response> =>
+  (await import("./proxy")).proxyRewrite(req, targetUrl, allowPrivate);
+
+export function applyHeaders(
+  response: Response,
+  rules: CompiledRules,
+  req: Request,
+  url: URL,
+  originalPath: string,
+  effectivePath?: string,
+  clientHost?: string,
+): Response {
+  if (!rules.headers.length) return response;
+  const canonical = originalPath.includes("%") || originalPath.includes("//") ? canonicalizePath(originalPath) : null;
+  const toApply: [string, string][] = [];
+  for (const rule of rules.headers) {
+    const matched =
+      matchPattern(rule.pattern, originalPath) ??
+      (effectivePath && effectivePath !== originalPath ? matchPattern(rule.pattern, effectivePath) : null) ??
+      (canonical && canonical !== originalPath ? matchPattern(rule.pattern, canonical) : null);
+    if (!matched || !matchesCondition(rule.when, req, url, clientHost)) continue;
+    for (const [name, tpl] of rule.entries) {
+      const value = matched.unsafe ? tpl : interpolate(tpl, matched.params);
+      if (!CTRL.test(value) && !/[^\x00-\xff]/.test(value)) toApply.push([name, value]);
+    }
+  }
+  if (!toApply.length) return response;
+  const headers = new Headers(response.headers);
+  for (const [name, value] of toApply) {
+    const lower = name.toLowerCase();
+    if (value === "") headers.delete(name);
+    else if (lower === "set-cookie") headers.append(name, value);
+    else if (lower === "vary") headers.set("Vary", mergeVary(headers.get("Vary"), value)!);
+    else headers.set(name, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export function canonicalizePath(
+  rawPath: string,
+  opts?: { stripMd?: boolean; trailingSlash?: boolean },
+): string | null {
+  if (CTRL.test(rawPath) || ENCODED_CTRL.test(rawPath)) return null;
+  let path = rawPath;
+  for (let i = 0; i < 5; i++) {
+    let next: string;
+    try {
+      next = decodeURIComponent(path);
+    } catch {
+      return null;
+    }
+    if (next === path) break;
+    path = next;
+    if (i === 4) {
+      try {
+        if (decodeURIComponent(path) !== path) return null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (CTRL.test(path) || path.includes("\\")) return null;
+  const collapsed = path.replace(/\/{2,}/g, "/");
+  const segments: string[] = [];
+  for (const seg of collapsed.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") segments.pop();
+    else segments.push(seg);
+  }
+  path = segments.length ? "/" + segments.join("/") + (collapsed.endsWith("/") ? "/" : "") : "/";
+  if (opts?.stripMd && /\.md$/i.test(path)) {
+    const lower = path.toLowerCase();
+    const slash = opts.trailingSlash ? "/" : "";
+    if (lower === "/index.md" || lower === "/.md") path = "/";
+    else if (lower.endsWith("/index.md")) path = path.slice(0, -9) + slash;
+    else if (lower.endsWith("/.md")) path = path.slice(0, -4) + slash;
+    else path = path.slice(0, -3) + slash;
+  }
+  return path || "/";
+}
+
+export function canonicalMiddlewareRequest(req: Request, config: ResolvedConfig): Request | null {
+  const u = new URL(req.url);
+  let raw = u.pathname;
+  if (config.basePath && raw.startsWith(config.basePath + "/")) raw = raw.slice(config.basePath.length);
+  else if (config.basePath && raw === config.basePath) raw = "/";
+  const target = canonicalizePath(raw, { stripMd: true, trailingSlash: config.trailingSlash });
+  if (target === null) return null;
+  const nextPath = config.basePath
+    ? target === "/"
+      ? config.trailingSlash
+        ? config.basePath + "/"
+        : config.basePath
+      : config.basePath + target
+    : target;
+  if (nextPath === u.pathname) return req;
+  u.pathname = nextPath;
+  const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  return new Request(u.href, {
+    method: req.method,
+    headers: req.headers,
+    body: hasBody ? req.body : undefined,
+  });
 }
 
 export type MiddlewareMatcher = (pathname: string) => boolean;
@@ -534,29 +699,23 @@ export function createMiddlewareMatcher(patterns?: readonly string[]): Middlewar
   if (!patterns?.length) return () => true;
   const compiled = patterns.map((raw) => {
     const clean = raw.trim();
-    if (!clean.startsWith("/")) throw new Error(`Invalid middlewareMatch pattern "${raw}": must start with "/"`);
-    if (clean.endsWith("/*")) {
-      const prefix = clean.slice(0, -2) || "/";
-      return (p: string) => prefix === "/" || p === prefix || p === prefix + "/" || p.startsWith(prefix + "/");
+    if (!clean.startsWith("/")) {
+      throw new Error(`Invalid middlewareMatch pattern "${raw}": must start with "/"`);
     }
-    const pat = compilePattern(clean);
-    const alt = clean !== "/" ? compilePattern(clean.endsWith("/") ? clean.slice(0, -1) : clean + "/") : null;
+    if (clean.endsWith("/*")) {
+      const prefix = (clean.slice(0, -2) || "/").toLowerCase();
+      return (p: string) => {
+        const lower = p.toLowerCase();
+        return prefix === "/" || lower === prefix || lower === prefix + "/" || lower.startsWith(prefix + "/");
+      };
+    }
+    const pat = compilePattern(clean, true);
+    const alt = clean !== "/" ? compilePattern(clean.endsWith("/") ? clean.slice(0, -1) : clean + "/", true) : null;
     return (p: string) => !!matchPattern(pat, p) || (!!alt && !!matchPattern(alt, p));
   });
-
   return (rawPath: string) => {
-    let p = rawPath.replace(/\/{2,}/g, "/");
-    try {
-      p = decodeURIComponent(p);
-    } catch {
-      return true;
-    }
-    p = p.replace(/\/{2,}/g, "/");
-    if (p === "/index.md" || p === "/.md") p = "/";
-    else if (p.endsWith("/index.md")) p = p.slice(0, -9) + "/";
-    else if (p.endsWith("/.md")) p = p.slice(0, -4) + "/";
-    else if (p.endsWith(".md")) p = p.slice(0, -3) + "/";
-    return compiled.some((fn) => fn(p));
+    const p = canonicalizePath(rawPath, { stripMd: true, trailingSlash: true });
+    return p === null ? true : compiled.some((fn) => fn(p));
   };
 }
 

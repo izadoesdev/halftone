@@ -34,3 +34,42 @@ export function redisCacheStore(clientOrUrl?: string | Bun.RedisClient, options?
   const mod = require("./batteries/cache-redis") as typeof import("./batteries/cache-redis");
   return mod.redisCacheStore(clientOrUrl, options);
 }
+export {
+  composeMiddleware,
+  drainPendingAfter,
+  getClient,
+  getContext,
+  getNonce,
+  getRequest,
+  withRequestScope,
+  type ClientInfo,
+} from "./shared/request-scope";
+export {
+  applyNonceToHtml,
+  csp,
+  DEFAULT_CSP_DIRECTIVES,
+  generateNonce,
+  isValidNonce,
+  type CspOptions,
+} from "./csp";
+export { checkOrigin, isOriginChecked, markOriginChecked, type OriginCheckOptions } from "./origin";
+export type { TrustProxyConfig } from "./rules";
+export { blurPlaceholder } from "./images";
+export {
+  createImageRoute,
+  signImageUrl,
+  verifyImageSignature,
+  type ImageLoader,
+  type ImageRouteOptions,
+} from "./image-route";
+export {
+  fetchPublicUrl,
+  isPrivateIp,
+  matchesRemotePattern,
+  SsrfError,
+  validateRemoteUrl,
+  type DnsLookupRecord,
+  type FetchLike,
+  type RemotePattern,
+  type SafeFetchOptions,
+} from "./shared/ssrf";

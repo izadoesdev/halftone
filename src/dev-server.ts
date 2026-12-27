@@ -201,11 +201,11 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
         if (activeRt?.owns?.(ws)) return activeRt.websocket.pong?.(ws, data);
       },
     },
-    fetch: async (rawReq) => {
-      setPeer(rawReq, server);
-      const checked = normalizeHostRequest(rawReq, site.config()?.basePath ? undefined : undefined);
+    fetch: async (rawReq, srv) => {
+      setPeer(rawReq, srv);
+      const checked = normalizeHostRequest(rawReq);
       if (checked instanceof Response) return checked;
-      const req = checked !== rawReq ? setPeer(checked, rawReq) : checked;
+      const req = checked !== rawReq ? setPeer(checked, rawReq) : setPeer(checked, srv);
       const reqStart = performance.now();
       const urlPath = new URL(req.url).pathname;
       if (urlPath === "/_bloodjet/cache") return (await import("./mcp-dev")).devCacheView(req);
@@ -229,7 +229,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
           return (await devMcpPromise)(req);
         }
       }
-      const response = await respond(req).catch(failed);
+      const response = await respond(req, srv.requestIP(rawReq)?.address).catch(failed);
       if (response) {
         recentRequests.push({
           ts: new Date().toISOString(),
@@ -252,7 +252,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   boundPort = server.port!;
   const builds = new WeakMap<Request, string>();
 
-  async function respond(req: Request): Promise<Response | undefined> {
+  async function respond(req: Request, peerIp?: string): Promise<Response | undefined> {
     const url = new URL(req.url),
       { pathname: path, searchParams, host } = url,
       knownConfig = site.config();
@@ -303,7 +303,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     builds.set(req, snapshot.id);
     const { config, rules } = snapshot;
     const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
-    const prepared = await prepareRequest(req, url, config, rules);
+    const client = snapshot.resolveClient(req, peerIp);
+    const prepared = await prepareRequest(req, url, config, rules, client.host);
     if (prepared.kind === "miss") return statusRes(notFound)!;
     if (prepared.kind === "response") return prepared.response;
     const { originalPath, effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
@@ -313,6 +314,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     }
     if (originalPath === manifestPath) return missing.clone();
     if (effectivePath === manifestPath) return finish(missing.clone());
+    if (effectivePath === "/_bloodjet/image" && snapshot.imageHandler) {
+      return finish(await snapshot.imageHandler(effectiveReq));
+    }
     const assetAfterLoad = site.asset(effectivePath);
     if (assetAfterLoad)
       return finish(reads ? await serve(effectiveReq, effectivePath, assetAfterLoad, config) : methodError.clone());
@@ -322,12 +326,12 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     const isPagePath = config.trailingSlash
       ? effectivePath.endsWith("/")
       : effectivePath === "/" || !effectivePath.endsWith("/");
-    const live = site.render(snapshot, effectivePath, effectiveReq);
+    const live = site.render(snapshot, effectivePath, effectiveReq, client);
     if (live && !(inspect && isPagePath)) return finish(await live);
 
-    const guard = createStaticGuard(config, statusRes, snapshot.middleware, snapshot.mwMatches);
+    const guard = createStaticGuard(config, statusRes, snapshot.middleware, snapshot.mwMatches, snapshot.resolveClient);
     const send = async (fn: () => Response | Promise<Response>) =>
-      finish(await guard.run(effectivePath, effectiveReq, fn));
+      finish(await guard.run(effectivePath, effectiveReq, fn, client));
 
     const needsDec = effectivePath.includes("%") || /[^\x00-\x7f]/.test(effectivePath);
     const decDev = needsDec ? decodePathname(effectivePath) : null;

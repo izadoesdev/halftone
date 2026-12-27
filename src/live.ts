@@ -38,7 +38,6 @@ import {
   type AgentDetector,
 } from "./negotiate";
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
-import type { ResolvedConfig } from "./rules";
 import { createRouteMatcher, type RouteMatcher, type RouteParamsRecord } from "./route-match";
 import type { FileEndpoint } from "./routes";
 import {
@@ -63,27 +62,38 @@ import {
   type CacheStore,
 } from "./batteries/cache";
 export { revalidate };
+import { checkOrigin, markOriginChecked } from "./origin";
+import { canonicalMiddlewareRequest, directClientInfo, OWN_ORIGIN_CHECK, type ResolvedConfig } from "./rules";
+import { getRequestScope, runRequestScope, type ClientInfo } from "./shared/request-scope";
+import { tellWorkers } from "./workers";
 import { Defer, notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
 type Params = RouteParamsRecord;
 type RequestContext = { value: Context; send(response: Response): Response };
-type Handler = (request: Request, params?: Params, current?: RequestContext) => Response | Promise<Response>;
+type Handler = (
+  request: Request,
+  params?: Params,
+  current?: RequestContext,
+  client?: ClientInfo,
+) => Response | Promise<Response>;
 /** A pattern with :name single-segment and *name catch-all segments, such as /shows/:city/ or /docs/*slug/. */
 export type Route = { path: string; methods: Record<string, Handler>; allow?: string };
 
-const noStore = { "Cache-Control": "no-store" };
+const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const emptyLocals: Record<string, unknown> = Object.freeze({});
 const emptyParams: Params = {};
 
 class ReqContext implements RequestContext {
   params: Params;
   result?: unknown;
+  client: ClientInfo;
   private _req: Request;
   private _cookies?: Bun.CookieMap;
   private _locals?: Record<string, unknown>;
-  constructor(request: Request, params: Params) {
+  constructor(request: Request, params: Params, client: ClientInfo) {
     this._req = request;
     this.params = params;
+    this.client = client;
   }
   get value(): Context {
     return this as unknown as Context;
@@ -112,12 +122,33 @@ class ReqContext implements RequestContext {
   }
 }
 
-// Browsers attach cookies to forms on other sites. Only accept posts that started on this one.
-function sameOrigin(request: Request) {
-  const site = request.headers.get("sec-fetch-site");
-  if (site) return site === "same-origin" || site === "none";
-  const origin = request.headers.get("origin");
-  return !origin || URL.parse(origin)?.host === request.headers.get("host");
+const peers = new WeakMap<Request, [Bun.Server<unknown>, Request]>();
+
+export function setPeer(req: Request, src: Bun.Server<unknown> | Request): Request {
+  const entry = src instanceof Request ? peers.get(src) : ([src, req] as [Bun.Server<unknown>, Request]);
+  if (entry) peers.set(req, entry);
+  return req;
+}
+
+export function requestIp(req: Request): string | undefined {
+  const entry = peers.get(req);
+  return entry?.[0].requestIP(entry[1])?.address;
+}
+
+function clientOf(req: Request, passed?: RequestContext, client?: ClientInfo): ClientInfo {
+  return passed?.value.client ?? client ?? directClientInfo(req, requestIp(req));
+}
+
+function withScope<T>(
+  request: Request,
+  params: Params,
+  passed: RequestContext | undefined,
+  ci: ClientInfo,
+  fn: (cur: RequestContext) => T,
+): T {
+  if (passed) return fn(passed);
+  const cur = new ReqContext(request, params, ci);
+  return runRequestScope({ request, locals: cur.locals, params, client: ci }, () => fn(cur));
 }
 
 function isView(reply: unknown): reply is View {
@@ -148,21 +179,7 @@ type FastPageSlot = {
   ttlMs: number;
   bake: SecondBake;
 };
-let peerOn = false;
-const peers = new WeakMap<Request, [Bun.Server<unknown>, Request]>();
-export const enablePeers = () => {
-  peerOn = true;
-};
-export const setPeer = (req: Request, src: Bun.Server<unknown> | Request) => {
-  if (!peerOn) return req;
-  const p = src instanceof Request ? peers.get(src) : ([src, req] as [Bun.Server<unknown>, Request]);
-  if (p) peers.set(req, p);
-  return req;
-};
-export const requestIp = (req: Request) => {
-  const p = peers.get(req);
-  return p?.[0].requestIP(p[1])?.address;
-};
+export const enablePeers = () => {};
 
 const explicitMdRequests = new WeakSet<Request>();
 const sharedHandlers = new WeakSet<Handler>();
@@ -379,6 +396,8 @@ function shared(
           "Content-Type": "text/html;charset=utf-8",
           ...cdn,
           "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "strict-origin-when-cross-origin",
+          "X-Frame-Options": "SAMEORIGIN",
           ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
           ...(mdText !== null
             ? { Vary: opts.varyHeader, Link: htmlLinkHeader(twinPath, config.basePath, opts.llmsPath) }
@@ -425,7 +444,7 @@ function shared(
               if (personalExtra) setHeaders(h, personalExtra);
               return new Response(null, { status: 200, headers: h });
             }
-            const ctx = passed?.value ?? new ReqContext(req, p);
+            const ctx = passed?.value ?? new ReqContext(req, p, clientOf(req, passed));
             const res = renderVisitor(req, ctx as Context);
             const finish = async (doc: { html: string; parts?: Parts }) => {
               const cleaned = doc.html.includes("data-ai-only")
@@ -567,11 +586,12 @@ function pageRoute(
     request: Request,
     stream = false,
     visitor?: { request: Request; context: Context },
+    nonce?: string,
   ):
     | { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }
     | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
-    const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, visitor, prepared };
+    const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, visitor, prepared, nonce };
     const check = (d: { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }) =>
       dev ? checkDevLeak(d, path) : d;
     const renderDoc = () =>
@@ -775,10 +795,17 @@ function pageRoute(
       }
     }
 
-    const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate, {
-      request: visitor,
-      context: current.value,
-    });
+    const scope = getRequestScope();
+    const rawNonce = current.value.locals.nonce ?? scope?.nonce;
+    const nonce = typeof rawNonce === "string" ? rawNonce : undefined;
+    if (nonce && scope) scope.nonceStamped = true;
+    const rendered = html(
+      reply,
+      request,
+      request.method !== "HEAD" && !page.revalidate,
+      { request: visitor, context: current.value },
+      nonce,
+    );
     const includeLink = mdEnabled && (reply.status ?? 200) === 200;
     const usePrebaked = includeLink && !reply.headers && !!prebakedHtml;
     const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink);
@@ -846,36 +873,47 @@ function pageRoute(
             toMarkdown: convertToMarkdown,
           },
         )
-      : (request, params = emptyParams, passed) => fresh(request, passed ?? new ReqContext(request, params), !passed);
+      : (request, params = emptyParams, passed, client) =>
+          withScope(request, params, passed, clientOf(request, passed, client), (cur) => fresh(request, cur, !passed));
   const methods: Route["methods"] = { GET };
   const { action } = page;
   if (action)
-    methods.POST = async (request, params = {}, passed) => {
-      if (!sameOrigin(request)) return new Response("Cross-site form post", { status: 403, headers: noStore });
-      const current = passed ?? new ReqContext(request, params);
-      const finish = (response: Response) => (passed ? response : current.send(response));
-      const { pathname, search } = new URL(request.url);
-      const result = await action.call(page, request, current.value);
-      await revalidate(pathname);
-      const statusRes = toStatusResponse(result);
-      if (statusRes) return finish(statusRes);
-      if (result instanceof Response) return finish(result);
-      if (result === undefined) return finish(redirect(pathname + search));
-      if (page.revalidate)
-        return fresh(
-          new Request(request.url),
-          { value: anonymous(params, result), send: current.send },
-          !passed,
-          request,
-        );
-      current.value.result = result;
-      return fresh(request, current, !passed);
+    methods.POST = (request, params = {}, passed, client) => {
+      const ci = clientOf(request, passed, client);
+      if (!checkOrigin(request, { origin: site.origin, allowedOrigins: site.allowedOrigins, client: ci })) {
+        return new Response("Cross-site form post", { status: 403, headers: noStore });
+      }
+      markOriginChecked(request);
+      return withScope(request, params, passed, ci, async (current) => {
+        const finish = (response: Response) => (passed ? response : current.send(response));
+        const { pathname, search } = new URL(request.url);
+        const result = await action.call(page, request, current.value);
+        await revalidate(pathname);
+        const statusRes = toStatusResponse(result);
+        if (statusRes) return finish(statusRes);
+        if (result instanceof Response) return finish(result);
+        if (result === undefined) return finish(redirect(pathname + search));
+        if (page.revalidate) {
+          return fresh(
+            new Request(request.url),
+            { value: anonymous(params, result), send: current.send },
+            !passed,
+            request,
+          );
+        }
+        current.value.result = result;
+        return fresh(request, current, !passed);
+      });
     };
   return { path: outputToPath(filename(page.path), config.trailingSlash), methods };
 }
 
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-type Endpoint = Record<string, ((request: Request, context: Context) => Response | Promise<Response>) | undefined>;
+const mutatingVerbs = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+type EpFn = (request: Request, context: Context) => Response | Promise<Response>;
+type Endpoint = Record<string, EpFn | boolean | readonly string[] | undefined> & {
+  originCheck?: boolean | readonly string[];
+};
 const endpointFile =
   /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
 
@@ -893,29 +931,41 @@ export function scanEndpoints(root: string, srcDir: string) {
   return found;
 }
 
-async function endpoints(root: string, srcDir: string) {
+async function endpoints(root: string, srcDir: string, site: Site) {
   const found = scanEndpoints(root, srcDir);
   const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
   return found.map(({ name }, index): Route => {
-    const endpoint = modules[index];
-    const allowed = verbs.filter((verb) => endpoint[verb]);
-    if (endpoint.GET) allowed.push("HEAD");
-    const allowHeader = allowed.join(", ");
+    const ep = modules[index];
+    const oc = ep.originCheck;
+    if (oc !== undefined && typeof oc !== "boolean" && (!Array.isArray(oc) || oc.some((o) => typeof o !== "string"))) {
+      throw new Error(`Invalid originCheck in /${name}`);
+    }
+    const allowedOrigins = Array.isArray(oc) ? oc : site.allowedOrigins;
+    const allowed = verbs.filter((verb) => typeof ep[verb] === "function");
+    if (typeof ep.GET === "function") allowed.push("HEAD");
+    const allow = allowed.join(", ");
     const methods: Route["methods"] = {};
     for (const verb of verbs) {
-      const handler = endpoint[verb];
+      const handler = typeof ep[verb] === "function" ? (ep[verb] as EpFn) : undefined;
+      const ownOrigin = !!(handler as unknown as Record<symbol, unknown> | undefined)?.[OWN_ORIGIN_CHECK];
+      const needsOrigin = !!handler && mutatingVerbs.has(verb) && oc !== false && !ownOrigin;
       methods[verb] = handler
-        ? (request, params = emptyParams, passed) => {
-            const current = passed ?? new ReqContext(request, params);
-            const res = handler(request, current.value);
-            if (res && typeof (res as PromiseLike<Response>).then === "function") {
-              return (res as Promise<Response>).then((r) => (passed ? r : current.send(r)));
+        ? (request, params = emptyParams, passed, client) => {
+            const ci = clientOf(request, passed, client);
+            if (needsOrigin && !checkOrigin(request, { origin: site.origin, allowedOrigins, client: ci })) {
+              return new Response("Cross-site request forbidden", { status: 403, headers: noStore });
             }
-            return passed ? (res as Response) : current.send(res as Response);
+            return withScope(request, params, passed, ci, (cur) => {
+              const res = handler(request, cur.value);
+              if (res && typeof (res as PromiseLike<Response>).then === "function") {
+                return (res as Promise<Response>).then((r) => (passed ? r : cur.send(r)));
+              }
+              return passed ? (res as Response) : cur.send(res as Response);
+            });
           }
-        : () => new Response(null, { status: 405, headers: { Allow: allowHeader } });
+        : () => new Response(null, { status: 405, headers: { Allow: allow, "X-Content-Type-Options": "nosniff" } });
     }
-    return { path: "/" + name.slice(0, -3), methods, allow: allowHeader };
+    return { path: "/" + name.slice(0, -3), methods, allow };
   });
 }
 
@@ -925,8 +975,9 @@ function compileFileEndpoints(list: readonly FileEndpoint[]): Route[] {
     for (const verb of verbs) {
       const handler = ep.handlers[verb as keyof typeof ep.handlers];
       methods[verb] = handler
-        ? (request, params = emptyParams, passed) => {
-            const current = passed ?? new ReqContext(request, params);
+        ? (request, params = emptyParams, passed, client) => {
+            const ci = clientOf(request, passed, client);
+            const current = passed ?? new ReqContext(request, params, ci);
             const res = handler(request, current.value);
             if (res && typeof (res as PromiseLike<Response>).then === "function") {
               return (res as Promise<Response>).then((r) => (passed ? r : current.send(r)));
@@ -947,7 +998,7 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
   const distDir = resolve(projectRoot, config.distDir);
   const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
   const [legacyEndpoints, toStatusResponse] = await Promise.all([
-    endpoints(projectRoot, srcDir),
+    endpoints(projectRoot, srcDir, site),
     loadStatusResponder(read, !!files),
   ]);
   const routes = [...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints) : []), ...legacyEndpoints];
@@ -997,8 +1048,7 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
     u.pathname = config.basePath + mdPagePath(stripBasePath(u.pathname, config.basePath), config.trailingSlash);
     const mapped = new Request(u.href, { method: request.method, headers: request.headers });
     explicitMdRequests.add(mapped);
-    setPeer(mapped, request);
-    return mapped;
+    return setPeer(mapped, request);
   };
   for (const alias of mdAliases) {
     const orig = alias.methods.GET;
@@ -1008,13 +1058,18 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
     for (const route of routes) {
       const isAlias = mdAliases.has(route);
       for (const [method, handle] of Object.entries(route.methods)) {
-        route.methods[method] = async (request, params = {}) => {
+        route.methods[method] = async (request, params = {}, _cur, client) => {
           const req = isAlias ? toCanonicalMdReq(request) : request;
+          const mwReq = canonicalMiddlewareRequest(req, config);
+          if (!mwReq) return new Response("Invalid path", { status: 400, headers: noStore });
+          if (mwReq !== req) setPeer(mwReq, req);
+          const ci = clientOf(req, undefined, client);
           const relPath = stripBasePath(pathnameOf(req.url), config.basePath);
-          if (!mwMatches(relPath)) return handle(req, params);
-          const current = new ReqContext(req, params);
-          const reply = await middleware(req, current.value, async () => handle(req, params, current));
-          return current.send(toStatusResponse(reply) ?? (reply as Response));
+          if (!mwMatches(relPath)) return handle(req, params, undefined, ci);
+          return withScope(mwReq, params, undefined, ci, async (cur) => {
+            const reply = await middleware(mwReq, cur.value, async () => handle(req, params, cur, ci));
+            return cur.send(toStatusResponse(reply) ?? (reply as Response));
+          });
         };
       }
     }
@@ -1031,8 +1086,8 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
   for (const route of routes) {
     for (const [method, handle] of Object.entries(route.methods)) {
       if (!isDev && method === "GET" && sharedHandlers.has(handle)) continue;
-      route.methods[method] = (req, params, cur) =>
-        runSyncRequestScope(req, () => handle(req, params, cur), attachTiming, isCacheTraceOn());
+      route.methods[method] = (req, params, cur, client) =>
+        runSyncRequestScope(req, () => handle(req, params, cur, client), attachTiming, isCacheTraceOn());
     }
   }
   // Fixed segments sort first, then :param (|), :opt? (~), *rest (\x7f), *rest? (\u0080).
