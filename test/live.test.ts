@@ -732,3 +732,84 @@ test.skipIf(process.platform !== "linux")("workers share a port and clear each o
   }
   expect(await cli.exited).toBe(0);
 });
+
+test("production fault isolation: a throwing render never breaks subsequent live, async, or interactive pages", async () => {
+  const errSpy = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await write(
+      "counter.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function Counter({ start = 0 }: { start?: number }) {
+        const [n, setN] = useState(start);
+        return <button onClick={() => setN(n + 1)}>Count:{n}</button>;
+      }
+      export default island(import.meta, Counter);`,
+    );
+    await write(
+      "site.tsx",
+      `import { Defer, type Site } from "bloodjet";
+      import Counter from "./counter";
+      export default {
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
+          {
+            path: "/throw/",
+            meta: { title: "Throw" },
+            body: null,
+            render: () => { throw new Error("SECRET_RENDER_BOOM"); },
+          },
+          {
+            path: "/live/",
+            meta: { title: "Live" },
+            body: null,
+            render: (req) => <p>Live:{new URL(req.url).searchParams.get("v") ?? "ok"}</p>,
+          },
+          {
+            path: "/async/",
+            meta: { title: "Async" },
+            body: null,
+            render: async () => (
+              <main>
+                <p>Shell</p>
+                <Defer fallback={<p>Loading</p>}>{async () => <p>Streamed:ok</p>}</Defer>
+              </main>
+            ),
+          },
+          {
+            path: "/interactive/",
+            meta: { title: "Interactive" },
+            body: <Counter start={0} />,
+            render: () => <Counter start={7} />,
+          },
+        ],
+      } satisfies Site;`,
+    );
+    await publish(root);
+    using server = await start(root, 0);
+
+    // Trigger throwing render first and verify production never leaks the error text.
+    const bad = await fetch(new URL("/throw/", server.url));
+    expect(bad.status).toBe(500);
+    expect(await bad.text()).not.toContain("SECRET_RENDER_BOOM");
+
+    // Subsequent healthy live, async (Defer), and interactive (island) pages MUST all return 200.
+    const live = await fetch(new URL("/live/?v=healthy", server.url));
+    expect(live.status).toBe(200);
+    expect(await live.text()).toContain("Live:healthy");
+
+    const streamed = await fetch(new URL("/async/", server.url));
+    expect(streamed.status).toBe(200);
+    const streamBody = await streamed.text();
+    expect(streamBody).toContain("Shell");
+    expect(streamBody).toContain("Streamed:ok");
+
+    const interactive = await fetch(new URL("/interactive/", server.url));
+    expect(interactive.status).toBe(200);
+    const intBody = await interactive.text();
+    expect(intBody).toContain("Count:7");
+    expect(intBody).toContain("data-island=");
+  } finally {
+    errSpy.mockRestore();
+  }
+});

@@ -22,50 +22,74 @@ jobs:
         env:
           BLOODJET_BLOOD: ${{ runner.temp }}/blood/blood
       - run: bun run build
-      - name: Verify core/module source, install, dependency, and client JS budgets
+      - name: Verify minified source, line-length, install, dependency, and client JS budgets
         run: |
           set -euo pipefail
           bun -e '
-            import { statSync } from "node:fs";
+            import { readFileSync } from "node:fs";
+            const minBytes = (file: string) => {
+              const out = Bun.spawnSync([process.execPath, "build", "--no-bundle", "--minify", file], { stdout: "pipe", stderr: "pipe" });
+              if (out.exitCode !== 0) throw new Error(`Minify failed for ${file}: ${out.stderr.toString()}`);
+              return out.stdout.byteLength;
+            };
             const optional: Record<string, { files: string[]; max: number }> = {
-              blood: { files: ["src/blood.ts"], max: 16384 },
-              "seo-jsonld": { files: ["src/jsonld.ts", "src/seo-entry.ts"], max: 12288 },
-              feeds: { files: ["src/feeds.ts"], max: 8192 },
-              indexnow: { files: ["src/indexnow.ts"], max: 8192 },
-              check: { files: ["src/check.ts"], max: 34816 },
-              mcp: { files: ["src/mcp.ts"], max: 20480 },
-              "mcp-dev": { files: ["src/mcp-dev.ts"], max: 12288 },
-              "shared-crypto": { files: ["src/shared/crypto.ts"], max: 8192 },
-              "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 4096 },
-              "shared-atomic-store": { files: ["src/shared/atomic-store.ts"], max: 6144 },
-              "shared-request-scope": { files: ["src/shared/request-scope.ts"], max: 4096 },
+              blood: { files: ["src/blood.ts"], max: 8192 },
+              "seo-jsonld": { files: ["src/jsonld.ts", "src/seo-entry.ts"], max: 4096 },
+              feeds: { files: ["src/feeds.ts"], max: 3072 },
+              indexnow: { files: ["src/indexnow.ts"], max: 4096 },
+              check: { files: ["src/check.ts"], max: 18874 },
+              mcp: { files: ["src/mcp.ts"], max: 9216 },
+              "mcp-dev": { files: ["src/mcp-dev.ts"], max: 5632 },
+              "shared-crypto": { files: ["src/shared/crypto.ts"], max: 4608 },
+              "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 2048 },
+              "shared-atomic-store": { files: ["src/shared/atomic-store.ts"], max: 4096 },
+              "shared-request-scope": { files: ["src/shared/request-scope.ts"], max: 2048 },
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
-            const totalBytes = all.reduce((n, f) => n + statSync(f).size, 0);
-            const totalMax = 444318;
-            console.log(`Total source (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
-            if (totalBytes > totalMax) throw new Error(`Total source ${totalBytes} B exceeds ${totalMax} B`);
+            const sizes = new Map(all.map((f) => [f, minBytes(f)]));
+            const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
+            const totalMax = 231616;
+            console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
+            if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
-            const defaultOptMax = 16384;
+            const defaultOptMax = 8192;
             for (const file of all) {
-              const bytes = statSync(file).size;
               if (owned.has(file)) continue;
+              const bytes = sizes.get(file)!;
               if (file.startsWith("src/batteries/")) {
-                console.log(`Optional battery ${file}: ${bytes} B (budget <= ${defaultOptMax} B)`);
-                if (bytes > defaultOptMax) throw new Error(`${file} exceeds ${defaultOptMax} B`);
+                console.log(`Optional battery ${file} (min): ${bytes} B (budget <= ${defaultOptMax} B)`);
+                if (bytes > defaultOptMax) throw new Error(`${file} (${bytes} B min) exceeds ${defaultOptMax} B`);
                 continue;
               }
               coreBytes += bytes;
             }
-            const coreMax = 340000;
-            console.log(`Core source: ${coreBytes} B (budget <= ${coreMax} B)`);
-            if (coreBytes > coreMax) throw new Error(`Core source ${coreBytes} B exceeds ${coreMax} B`);
+            const coreMax = 172664;
+            console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, parity bd8c286 ceiling)`);
+            if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
-              const bytes = files.reduce((n, f) => n + statSync(f).size, 0);
-              console.log(`Optional module ${name}: ${bytes} B (budget <= ${max} B)`);
-              if (bytes > max) throw new Error(`Module ${name} (${bytes} B) exceeds ${max} B`);
+              const bytes = files.reduce((n, f) => n + (sizes.get(f) ?? 0), 0);
+              console.log(`Optional module ${name} (min): ${bytes} B (budget <= ${max} B)`);
+              if (bytes > max) throw new Error(`Module ${name} (${bytes} B min) exceeds ${max} B`);
             }
+            const longLineCap: Record<string, number> = {
+              "src/blood.ts": 21, "src/build.tsx": 34, "src/check.ts": 67, "src/cli.ts": 6,
+              "src/delivery.ts": 14, "src/dev-server.ts": 22, "src/dev.ts": 16, "src/feeds.ts": 7,
+              "src/images.ts": 7, "src/index.tsx": 3, "src/indexnow.ts": 6, "src/init.ts": 17,
+              "src/jsonld.ts": 24, "src/jsx-precompile.ts": 18, "src/live.ts": 27, "src/llms.ts": 6,
+              "src/markdown.ts": 35, "src/mcp-dev.ts": 18, "src/mcp.ts": 25, "src/negotiate.ts": 9,
+              "src/props.ts": 4, "src/refresh.ts": 5, "src/render.tsx": 19, "src/report.ts": 1,
+              "src/rules.ts": 26, "src/seo.ts": 37, "src/serve.ts": 30,
+              "src/shared/atomic-store.ts": 10, "src/shared/crypto.ts": 6, "src/sitemaps.ts": 19,
+            };
+            const violations: string[] = [];
+            for (const file of all) {
+              const over = readFileSync(file, "utf8").split("\n").filter((l) => l.length > 120).length;
+              const cap = longLineCap[file] ?? 0;
+              if (over > cap) violations.push(`${file}: ${over} lines >120 chars (max ${cap})`);
+            }
+            if (violations.length) throw new Error("Line length (>120 chars) regressed:\n" + violations.join("\n"));
+            console.log("Line-length check (<=120 chars): ok");
           '
 
           DIR="$(mktemp -d)"
