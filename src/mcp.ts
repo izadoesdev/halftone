@@ -6,6 +6,9 @@ import { resolve } from "node:path";
 import { toMarkdownPath } from "./negotiate";
 
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
+export const MCP_SUPPORTED_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"] as const;
+export type McpProtocolVersion = (typeof MCP_SUPPORTED_VERSIONS)[number];
+const SUPPORTED_SET = new Set<string>(MCP_SUPPORTED_VERSIONS);
 
 export type JsonSchema = {
   type?: "object" | "string" | "number" | "integer" | "boolean" | "array";
@@ -149,19 +152,19 @@ export function validateJsonSchema(schema: JsonSchema, value: unknown, path = "$
   return null;
 }
 
-function rpcResponse(status: number, body: Record<string, unknown>) {
+function rpcResponse(status: number, body: Record<string, unknown>, version: string = MCP_PROTOCOL_VERSION) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...NO_STORE, "Content-Type": "application/json; charset=utf-8", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION },
+    headers: { ...NO_STORE, "Content-Type": "application/json; charset=utf-8", "MCP-Protocol-Version": version },
   });
 }
 
-function rpcError(status: number, id: unknown, code: number, message: string, data?: unknown) {
+function rpcError(status: number, id: unknown, code: number, message: string, version: string = MCP_PROTOCOL_VERSION, data?: unknown) {
   return rpcResponse(status, {
     jsonrpc: "2.0",
     id: id ?? null,
     error: data !== undefined ? { code, message, data } : { code, message },
-  });
+  }, version);
 }
 
 function isOriginAllowed(req: Request, allowed?: readonly string[]): boolean {
@@ -266,53 +269,61 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
     const method: string = msg.method;
     const params: Record<string, unknown> = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
 
-    // 2026-07-28 mirrored HTTP header validation (unsupported version vs -32020 HeaderMismatch).
-    const decodeMcpHeader = (raw: string | null): string | null => {
-      if (raw === null) return null;
-      const m = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/.exec(raw);
-      if (!m) return raw;
-      try { return Buffer.from(m[1], "base64").toString("utf8"); } catch { return null; }
-    };
+    // Per-version protocol header validation: 2026-07-28 (strict mirrored headers) + 2025-11-25 / 2025-06-18 (stateless).
     const hdrVersion = request.headers.get("mcp-protocol-version");
-    if (hdrVersion !== MCP_PROTOCOL_VERSION) {
-      return rpcError(400, id, -32020, `Unsupported MCP-Protocol-Version (expected ${MCP_PROTOCOL_VERSION})`);
+    if (hdrVersion !== null && !SUPPORTED_SET.has(hdrVersion)) {
+      return rpcError(400, id, -32020, `Unsupported MCP-Protocol-Version "${hdrVersion}" (supported: ${MCP_SUPPORTED_VERSIONS.join(", ")})`);
     }
-    const metaVersion = (params._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"];
-    if (metaVersion !== undefined && metaVersion !== hdrVersion) {
-      return rpcError(400, id, -32020, "HeaderMismatch: _meta protocolVersion disagrees with MCP-Protocol-Version");
-    }
-    if (request.headers.get("mcp-method") !== method) {
-      return rpcError(400, id, -32020, "HeaderMismatch: Mcp-Method must match JSON-RPC method");
-    }
-    if (method === "tools/call" || method === "resources/read") {
-      const expectedName = method === "tools/call" ? params.name : params.uri;
-      const decodedName = decodeMcpHeader(request.headers.get("mcp-name"));
-      if (typeof expectedName !== "string" || decodedName !== expectedName) {
-        return rpcError(400, id, -32020, "HeaderMismatch: Mcp-Name must match target name or uri");
+    const reqParamVer = typeof params.protocolVersion === "string" ? params.protocolVersion : undefined;
+    const protocolVersion: string =
+      hdrVersion ?? (method === "initialize" && reqParamVer && SUPPORTED_SET.has(reqParamVer) ? reqParamVer : "2025-11-25");
+
+    if (protocolVersion === "2026-07-28") {
+      const decodeMcpHeader = (raw: string | null): string | null => {
+        if (raw === null) return null;
+        const m = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/.exec(raw);
+        if (!m) return raw;
+        try { return Buffer.from(m[1], "base64").toString("utf8"); } catch { return null; }
+      };
+      const metaVersion = (params._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"];
+      if (metaVersion !== undefined && metaVersion !== protocolVersion) {
+        return rpcError(400, id, -32020, "HeaderMismatch: _meta protocolVersion disagrees with MCP-Protocol-Version", protocolVersion);
+      }
+      if (request.headers.get("mcp-method") !== method) {
+        return rpcError(400, id, -32020, "HeaderMismatch: Mcp-Method must match JSON-RPC method", protocolVersion);
+      }
+      if (method === "tools/call" || method === "resources/read") {
+        const expectedName = method === "tools/call" ? params.name : params.uri;
+        const decodedName = decodeMcpHeader(request.headers.get("mcp-name"));
+        if (typeof expectedName !== "string" || decodedName !== expectedName) {
+          return rpcError(400, id, -32020, "HeaderMismatch: Mcp-Name must match target name or uri", protocolVersion);
+        }
       }
     }
 
-    // Notifications (no id) -> 202 Accepted with empty body.
+    // Notifications (no id, including notifications/initialized) -> 202 Accepted with empty body.
     if (id === undefined) {
-      return new Response(null, { status: 202, headers: NO_STORE });
+      return new Response(null, { status: 202, headers: { ...NO_STORE, "MCP-Protocol-Version": protocolVersion } });
     }
 
+    const isModern = protocolVersion === "2026-07-28";
+
     if (method === "ping") {
-      return rpcResponse(200, { jsonrpc: "2.0", id, result: {} });
+      return rpcResponse(200, { jsonrpc: "2.0", id, result: {} }, protocolVersion);
     }
     if (method === "server/info" || method === "initialize") {
       return rpcResponse(200, {
         jsonrpc: "2.0",
         id,
         result: {
-          protocolVersion: MCP_PROTOCOL_VERSION,
+          protocolVersion,
           serverInfo: { name: config.name, version: config.version },
           capabilities: {
             ...(toolMap.size ? { tools: {} } : {}),
             ...(resourceMap.size ? { resources: {} } : {}),
           },
         },
-      });
+      }, protocolVersion);
     }
     if (method === "tools/list") {
       return rpcResponse(200, {
@@ -321,18 +332,18 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
         result: {
           tools: [...toolMap.values()].map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
         },
-      });
+      }, protocolVersion);
     }
     if (method === "tools/call") {
       const tool = toolMap.get(String(params.name));
-      if (!tool) return rpcError(404, id, -32602, `Unknown tool: ${String(params.name)}`);
+      if (!tool) return rpcError(isModern ? 404 : 200, id, -32602, `Unknown tool: ${String(params.name)}`, protocolVersion);
       const args = params.arguments ?? {};
       const schemaErr = validateJsonSchema(tool.inputSchema, args);
-      if (schemaErr) return rpcError(400, id, -32602, `Invalid tool arguments: ${schemaErr}`);
+      if (schemaErr) return rpcError(isModern ? 400 : 200, id, -32602, `Invalid tool arguments: ${schemaErr}`, protocolVersion);
       let parsedArgs: unknown = args;
       if (tool.validate) {
         const res = tool.validate(args);
-        if (!res.ok) return rpcError(400, id, -32602, `Invalid tool arguments: ${res.error}`);
+        if (!res.ok) return rpcError(isModern ? 400 : 200, id, -32602, `Invalid tool arguments: ${res.error}`, protocolVersion);
         parsedArgs = res.value;
       }
       try {
@@ -342,14 +353,14 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
           jsonrpc: "2.0",
           id,
           result: { content: [{ type: "text", text }], isError: false },
-        });
+        }, protocolVersion);
       } catch (err) {
         const msgText = config.exposeErrors && err instanceof Error ? err.message : "Tool execution failed";
         return rpcResponse(200, {
           jsonrpc: "2.0",
           id,
           result: { content: [{ type: "text", text: msgText }], isError: true },
-        });
+        }, protocolVersion);
       }
     }
     if (method === "resources/list") {
@@ -361,24 +372,23 @@ export function createMcpHandler<Auth = unknown>(config: McpServerConfig<Auth>):
             uri: r.uri, name: r.name, description: r.description, mimeType: r.mimeType ?? "text/markdown",
           })),
         },
-      });
+      }, protocolVersion);
     }
     if (method === "resources/read") {
       const resDef = resourceMap.get(String(params.uri));
-      if (!resDef) return rpcError(404, id, -32002, `Resource not found: ${String(params.uri)}`);
+      if (!resDef) return rpcError(isModern ? 404 : 200, id, -32002, `Resource not found: ${String(params.uri)}`, protocolVersion);
       try {
         const text = await resDef.read({ request, auth: authVal });
         return rpcResponse(200, {
           jsonrpc: "2.0",
           id,
           result: { contents: [{ uri: resDef.uri, mimeType: resDef.mimeType ?? "text/markdown", text }] },
-        });
+        }, protocolVersion);
       } catch {
-        return rpcError(500, id, -32603, "Failed to read resource");
+        return rpcError(500, id, -32603, "Failed to read resource", protocolVersion);
       }
     }
 
-    // 2026-07-28 spec: unknown method -> HTTP 404 + JSON-RPC -32601.
-    return rpcError(404, id, -32601, `Method not found: ${method}`);
+    return rpcError(isModern ? 404 : 200, id, -32601, `Method not found: ${method}`, protocolVersion);
   };
 }

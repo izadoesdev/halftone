@@ -103,7 +103,7 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   expect(unauth.headers.get("www-authenticate")).toBe("Bearer");
 
   // 4. 2026-07-28 HeaderMismatch (-32020) -> HTTP 400
-  const badVer = await mcpPost(url, "tools/list", undefined, { version: "2025-03-26", headers: auth });
+  const badVer = await mcpPost(url, "tools/list", undefined, { version: "2024-11-05", headers: auth });
   expect(badVer.status).toBe(400);
   expect((await badVer.json()).error.code).toBe(-32020);
 
@@ -213,4 +213,68 @@ test("bloodjet/mcp cancels oversized chunked streams without full buffering and 
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: {} } }),
   }));
   expect(okRes.status).toBe(200);
+});
+
+
+test("bloodjet/mcp supports stateless 2025-11-25 and 2025-06-18 initialize/initialized negotiation without Mcp-Method headers", async () => {
+  const h = createMcpHandler({
+    name: "compat-mcp",
+    version: "1.0.0",
+    auth: "public",
+    tools: [
+      defineTool({
+        name: "double",
+        description: "Double a number",
+        inputSchema: { type: "object", properties: { n: { type: "number" } }, required: ["n"] },
+        handler: ({ n }: { n: number }) => n * 2,
+      }),
+    ],
+  });
+
+  for (const ver of ["2025-11-25", "2025-06-18"]) {
+    // 1. initialize without MCP-Protocol-Version header negotiates requested version
+    const initRes = await h(new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: ver, capabilities: {}, clientInfo: { name: "sdk", version: "1" } } }),
+    }));
+    expect(initRes.status).toBe(200);
+    expect(initRes.headers.get("mcp-protocol-version")).toBe(ver);
+    expect(initRes.headers.get("mcp-session-id")).toBeNull();
+    const initJson = await initRes.json();
+    expect(initJson.result.protocolVersion).toBe(ver);
+
+    // 2. notifications/initialized -> 202 Accepted
+    const notifRes = await h(new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "MCP-Protocol-Version": ver },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    }));
+    expect(notifRes.status).toBe(202);
+
+    // 3. tools/list & tools/call work with MCP-Protocol-Version header and NO Mcp-Method/Mcp-Name
+    const listRes = await h(new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": ver },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    }));
+    expect(listRes.status).toBe(200);
+    expect((await listRes.json()).result.tools.map((t: any) => t.name)).toEqual(["double"]);
+
+    const callRes = await h(new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": ver },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "double", arguments: { n: 21 } } }),
+    }));
+    expect(callRes.status).toBe(200);
+    expect((await callRes.json()).result.content[0].text).toBe("42");
+  }
+
+  // Unsupported version (2024-11-05) still rejected with 400
+  const oldRes = await h(new Request("http://127.0.0.1/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "2024-11-05" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+  }));
+  expect(oldRes.status).toBe(400);
 });

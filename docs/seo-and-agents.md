@@ -36,7 +36,7 @@ Every non-error, indexable page automatically serves a Markdown twin at `.md` (`
 
 ## Opt-In App MCP (`bloodjet/mcp`)
 
-Expose chosen typed functions as MCP tools and chosen pages as Markdown resources over Streamable HTTP (`2026-07-28`) in `api/mcp.ts`:
+Expose chosen typed functions as MCP tools and chosen pages as Markdown resources over Streamable HTTP (`2026-07-28`, `2025-11-25`, `2025-06-18`) in `api/mcp.ts`:
 
 ```ts
 import { createMcpHandler, defineTool, pageResources } from "bloodjet/mcp";

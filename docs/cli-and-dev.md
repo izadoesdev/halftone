@@ -11,7 +11,7 @@ All commands are non-interactive and support `--json` with deterministic exit co
 
 ## Dev-Only MCP (`/_bloodjet/mcp`)
 
-While `bloodjet dev` is running, POST JSON-RPC 2.0 requests (MCP `2026-07-28`, loopback `Host` and `Origin` enforced) to `http://127.0.0.1:4381/_bloodjet/mcp`:
+While `bloodjet dev` is running, POST JSON-RPC 2.0 requests (MCP `2026-07-28` / `2025-11-25` / `2025-06-18`, loopback `Host` and `Origin` enforced) to `http://127.0.0.1:4381/_bloodjet/mcp`:
 
 - `list_routes` — static/live/shared pages, API endpoints, redirects/rewrites.
 - `get_errors` — current build and recent runtime errors with file/line/column positions.
