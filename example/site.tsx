@@ -1,10 +1,14 @@
 import { redirect, type Site } from "bloodjet";
 import Install from "./copy";
-import jet from "./jet.svg" with { type: "text" };
-import copy from "./copy.tsx" with { type: "text" };
 
-const repo = "https://github.com/izadoesdev/halftone";
-const source = repo + "/tree/bloodjet-rebrand";
+const [jet, copy] = await Promise.all([
+  Bun.file(import.meta.dir + "/jet.svg").text(),
+  Bun.file(import.meta.dir + "/copy.tsx").text(),
+]);
+
+const repo = "izadoesdev/halftone";
+const branch = "bloodjet-rebrand";
+const source = `https://github.com/${repo}/tree/${branch}`;
 const description = "Bloodjet uses Bun to render Preact as HTML at build time or on request.";
 
 function Header() {
@@ -37,7 +41,7 @@ function Home() {
             <h2>Run Bloodjet locally</h2>
             <p>Use Bun 1.4.5 or later. Bloodjet is not on npm yet.</p>
           </div>
-          <Install command={`bunx github:izadoesdev/halftone#bloodjet-rebrand init my-site
+          <Install command={`bunx github:${repo}#${branch} init my-site
 cd my-site
 bun install
 bun run dev`} />
@@ -91,7 +95,7 @@ export default {
       <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
       <link rel="preload" as="font" href="/hanken.woff2" type="font/woff2" crossOrigin="anonymous" />
       <meta name="theme-color" content="#10090c" />
-      <meta property="og:image" content="https://raw.githubusercontent.com/izadoesdev/halftone/bloodjet-rebrand/example/public/bloodjet.png" />
+      <meta property="og:image" content={`https://raw.githubusercontent.com/${repo}/${branch}/example/public/bloodjet.png`} />
       <meta property="og:image:alt" content="Bloodjet · Render Preact with Bun and send JavaScript only where you need it." />
       <meta name="twitter:card" content="summary_large_image" />
     </>

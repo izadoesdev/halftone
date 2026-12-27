@@ -12,6 +12,8 @@ jobs:
           bun-version: 1.4.5
       - run: bun install --frozen-lockfile
       - run: bun check
-      - run: echo "BLOODJET_BLOOD=$(bash native/setup.sh "$RUNNER_TEMP/blood" | tail -1)" >> "$GITHUB_ENV"
+      - run: bash native/setup.sh "$RUNNER_TEMP/blood"
       - run: bun test
+        env:
+          BLOODJET_BLOOD: ${{ runner.temp }}/blood/blood
       - run: bun run build
