@@ -182,6 +182,8 @@ import { notFound, type Context } from "halftonejs";
 Add `middleware` to `Site` to share auth guards, security headers or per-request `locals` across all live pages and API endpoints.
 
 ```tsx
+import { redirect, type Site } from "halftonejs";
+
 export default {
   async middleware(request, { cookies, locals }, next) {
     const user = await loadUser(cookies.get("session"));

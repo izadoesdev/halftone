@@ -29,6 +29,7 @@ const tsconfig = `{
 const gitignore = `node_modules/
 dist/
 .halftone-cache/
+.halftone-*/
 `;
 
 const style = `:root {
@@ -202,6 +203,7 @@ export async function init(directory: string) {
     Bun.write(root + "/counter.tsx", counter),
     Bun.write(root + "/site.tsx", site),
   ]);
-  const target = directory === "." ? "" : `  cd ${directory}\n`;
+  const quoted = /[^\w./@-]/.test(directory) ? `'${directory.replaceAll("'", "'\\''")}'` : directory;
+  const target = directory === "." ? "" : `  cd ${quoted}\n`;
   console.log(`Created Halftone site in ${root}\n\n${target}  bun install\n  bun run dev`);
 }

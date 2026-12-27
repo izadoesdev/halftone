@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { assetPrefix, type Bundle, type Client } from "./build";
 import { hash } from "./cache";
 
@@ -60,9 +60,11 @@ async function enhanceVersions(
 ) {
   const byResolved = new Map<string, string[]>();
   for (const [key, info] of Object.entries(metafile.inputs)) {
+    const resolvedKey = resolve(key);
+    const dir = dirname(resolvedKey);
     byResolved.set(
-      resolve(key),
-      info.imports.map((dep) => resolve(dep.path)),
+      resolvedKey,
+      info.imports.map((dep) => (dep.path.startsWith(".") ? resolve(dir, dep.path) : resolve(dep.path))),
     );
   }
   const cache = new Map<string, string>();
@@ -93,10 +95,15 @@ async function enhanceVersions(
   );
 }
 
-/** Rewrite a real top-level `export default function Name` without matching inside strings or comments. */
-function rewriteDefaultFunction(source: string) {
+/** Rewrite a real module-top-level `export default function Name` without matching strings, regexes, comments, or JSX text. */
+function rewriteDefaultFunction(source: string, loader: "tsx" | "jsx") {
+  if (!new Bun.Transpiler({ loader }).scan(source).exports.includes("default")) return source;
   let lineStart = true;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let prevToken = "";
   const exprDepth: number[] = [];
+  const regexBefore = new Set(["", "(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">", "return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "yield", "await"]);
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
     const next = source[i + 1];
@@ -113,9 +120,23 @@ function rewriteDefaultFunction(source: string) {
       i = end + 1;
       continue;
     }
+    if (ch === "/" && regexBefore.has(prevToken)) {
+      lineStart = false;
+      let inClass = false;
+      for (i++; i < source.length; i++) {
+        if (source[i] === "\\") i++;
+        else if (source[i] === "[") inClass = true;
+        else if (source[i] === "]") inClass = false;
+        else if (source[i] === "/" && !inClass) break;
+        else if (source[i] === "\n") break;
+      }
+      prevToken = ")";
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       lineStart = false;
       for (i++; i < source.length && source[i] !== ch; i++) if (source[i] === "\\") i++;
+      prevToken = ")";
       continue;
     }
     if (ch === "`") {
@@ -125,8 +146,12 @@ function rewriteDefaultFunction(source: string) {
         else if (source[i] === "$" && source[i + 1] === "{") {
           exprDepth.push(0);
           i++;
+          prevToken = "{";
           break;
-        } else if (source[i] === "`") break;
+        } else if (source[i] === "`") {
+          prevToken = ")";
+          break;
+        }
       }
       continue;
     }
@@ -140,17 +165,23 @@ function rewriteDefaultFunction(source: string) {
             else if (source[i] === "$" && source[i + 1] === "{") {
               exprDepth.push(0);
               i++;
+              prevToken = "{";
               break;
-            } else if (source[i] === "`") break;
+            } else if (source[i] === "`") {
+              prevToken = ")";
+              break;
+            }
           }
+          lineStart = false;
+          continue;
         } else exprDepth[exprDepth.length - 1]--;
       }
       lineStart = ch === "\n";
+      if (!/\s/.test(ch)) prevToken = ch;
       continue;
     }
-    if (lineStart) {
-      if (ch === " " || ch === "\t" || ch === "\r") continue;
-      if (ch === "\n") continue;
+    if (lineStart && braceDepth === 0 && parenDepth === 0) {
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") continue;
       const match = /^export default (function ([A-Za-z_$][\w$]*))/.exec(source.slice(i));
       if (match) {
         return (
@@ -161,6 +192,19 @@ function rewriteDefaultFunction(source: string) {
         );
       }
     }
+    if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
+    else if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < source.length && /[\w$]/.test(source[end])) end++;
+      prevToken = source.slice(i, end);
+      i = end - 1;
+      lineStart = false;
+      continue;
+    }
+    if (!/\s/.test(ch)) prevToken = ch;
     lineStart = ch === "\n";
   }
   return source;
@@ -178,7 +222,7 @@ export async function refreshBundle(
   const eager = clients.map(({ path, mode }, id) =>
     mode === "load" || mode === "enhance" ? `import C${id} from ${JSON.stringify(path)};` : "",
   );
-  const versionsPlaceholder = "__HALFTONE_ENHANCE_VERSIONS__";
+  const versionsPlaceholder = "__HALFTONE_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
   const list = clients.map(({ path, mode }, id) => {
     const load = eager[id] ? `C${id}` : `import(${JSON.stringify(path)}).then(m => m.default)`;
     const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
@@ -228,10 +272,8 @@ export async function refreshBundle(
           build.onLoad({ filter: /\.[jt]sx$/ }, async ({ path }) => {
             if (path.includes("/node_modules/")) return;
             const source = assets[path] ?? (await Bun.file(path).text());
-            return {
-              contents: rewriteDefaultFunction(source),
-              loader: path.endsWith("x") && path.at(-3) === "t" ? "tsx" : "jsx",
-            };
+            const loader = path.endsWith("x") && path.at(-3) === "t" ? "tsx" : "jsx";
+            return { contents: rewriteDefaultFunction(source, loader), loader };
           });
         },
       },

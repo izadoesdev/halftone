@@ -13,12 +13,12 @@ export async function reportBuild(
   const external = new Set<string>();
 
   const origin = new URL(site.origin ?? "https://local.invalid").origin;
-  const htmlTexts = new Map<string, string>();
+  const htmlTexts = publicPaths ? new Map<string, string>() : undefined;
   for (const [file, js] of pages) {
     const path = file.replace(/index\.html$|\.html$/, "");
     const html = files.get(file)!;
     const text = await html.text();
-    htmlTexts.set(file, text);
+    htmlTexts?.set(file, text);
     const initial = new Set([file]);
     if (/<(?:script|link)\b/i.test(text)) {
       await new HTMLRewriter()
@@ -54,7 +54,7 @@ export async function reportBuild(
       bytes += file.size;
     }
     if (!/\.(?:html|css|m?js)$/.test(name)) continue;
-    const text = htmlTexts.get(name) ?? (await file.text());
+    const text = htmlTexts?.get(name) ?? (await file.text());
     for (const [path] of text.matchAll(/\/(?:[\w-]+\/)*[\w.-]+\.\w+/g))
       publicPaths.delete(path);
   }

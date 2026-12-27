@@ -21,7 +21,7 @@ type Handler = (
   current?: RequestContext,
 ) => Response | Promise<Response>;
 /** A pattern with :name single-segment and *name catch-all segments, such as /shows/:city/ or /docs/*slug/. */
-export type Route = { path: string; methods: Record<string, Handler> };
+export type Route = { path: string; methods: Record<string, Handler>; allow?: string };
 
 const noStore = { "Cache-Control": "no-store" };
 const emptyLocals: Record<string, unknown> = Object.freeze({});
@@ -269,7 +269,7 @@ async function endpoints(root: string) {
           }
         : () => new Response(null, { status: 405, headers: { Allow: allowHeader } });
     }
-    return { path: "/" + name.slice(0, -3), methods };
+    return { path: "/" + name.slice(0, -3), methods, allow: allowHeader };
   });
 }
 

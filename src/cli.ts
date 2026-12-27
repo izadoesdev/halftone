@@ -240,17 +240,19 @@ export async function start(root: string, port: number, reusePort = false) {
   const dir = root + "/dist";
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
+  const allowedMethods: Record<string, string> = {};
   const allRoutes = await serverRoutes(root);
   const hasCatchAll = allRoutes.some((route) => route.path.includes("*"));
   const dynamic: Route[] = [];
   for (const route of allRoutes) {
-    const { path, methods } = route;
+    const { path, methods, allow } = route;
     // When catch-alls exist, dispatch all dynamic patterns through one precedence-aware matcher.
     if (path.includes("*") || (hasCatchAll && path.includes(":"))) {
       dynamic.push(route);
       continue;
     }
     routes[path] = {};
+    if (allow !== undefined) allowedMethods[path] = allow;
     for (const [method, handle] of Object.entries(methods))
       routes[path][method] = (req) => {
         if (!path.includes(":") || !req.url.includes("%")) return handle(req, req.params);
@@ -294,9 +296,10 @@ export async function start(root: string, port: number, reusePort = false) {
         const pathname = new URL(req.url).pathname;
         // Fixed routes own their exact address even for unsupported methods.
         if (Object.hasOwn(routes, pathname)) {
-          const methods = Object.keys(routes[pathname]);
-          if (routes[pathname].GET && !methods.includes("HEAD")) methods.push("HEAD");
-          return new Response(null, { status: 405, headers: { Allow: methods.join(", ") } });
+          const allow =
+            allowedMethods[pathname] ??
+            [...Object.keys(routes[pathname]), ...(routes[pathname].GET ? ["HEAD"] : [])].join(", ");
+          return new Response(null, { status: 405, headers: { Allow: allow } });
         }
         const found = match(dynamic, pathname);
         if (found) {

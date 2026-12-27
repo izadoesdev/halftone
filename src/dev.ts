@@ -145,8 +145,11 @@ export function devSite(root: string) {
     },
     render(snapshot: Snapshot, path: string, req: Request) {
       const found = match(snapshot.routes, path);
-      // As in production, a page with a fixed address wins over a pattern.
-      if ((found?.route.path.includes(":") || found?.route.path.includes("*")) && snapshot.files.has(path + "index.html"))
+      // As in production, a fixed page or public file wins over a pattern.
+      if (
+        (found?.route.path.includes(":") || found?.route.path.includes("*")) &&
+        (snapshot.files.has(path) || snapshot.files.has(path + "index.html"))
+      )
         return;
       const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
       if (!handler) return;
