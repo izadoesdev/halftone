@@ -522,7 +522,7 @@ test("src/site.tsx auto-detection works, and rejects ambiguous (both) or missing
   await expect(publish(root)).rejects.toThrow(/both site\.tsx and src\/site\.tsx/i);
 });
 
-test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, compress: false, generateEtags: false, allowedDevOrigins, maxRequestBodySize", async () => {
+test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, compress: false, allowedDevOrigins, maxRequestBodySize", async () => {
   await write("style.css", "body { background: #fff; }");
   await write(
     "btn.tsx",
@@ -540,7 +540,6 @@ test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, com
       outputHashSalt: ${JSON.stringify(salt)},
       productionBrowserSourceMaps: true,
       compress: false,
-      generateEtags: false,
       allowedDevOrigins: ["https://trusted.example"],
       maxRequestBodySize: 64,
       pages: [
@@ -576,11 +575,11 @@ test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, com
     await rm(root2, { force: true, recursive: true });
   }
 
-  // Verify compress: false, generateEtags: false, maxRequestBodySize in production
+  // Verify compress: false, maxRequestBodySize in production
   using prod = await start(root, 0);
   const staticRes = await fetch(prod.url, { headers: { "Accept-Encoding": "br, gzip" }, decompress: false });
   expect(staticRes.headers.get("content-encoding")).toBeNull();
-  expect(staticRes.headers.get("etag")).toBeNull();
+  expect(staticRes.headers.get("etag")).toBeTruthy();
 
   const liveRes = await fetch(new URL("/live/", prod.url), {
     headers: { "Accept-Encoding": "gzip" },

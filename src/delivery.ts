@@ -284,18 +284,18 @@ function httpDate(value: string | null) {
 }
 
 // RFC 9110 §13.2.2. Check preconditions before ranges, and prefer tags to second-resolution dates.
-function precondition(headers: Headers, tag: string | undefined, modified: number) {
+function precondition(headers: Headers, tag: string, modified: number) {
   const match = headers.get("if-match");
   if (
     match !== null
-      ? !tag || !matches(match, tag, false)
+      ? !matches(match, tag, false)
       : modified > httpDate(headers.get("if-unmodified-since"))
   )
     return 412;
   const none = headers.get("if-none-match");
   if (
     none !== null
-      ? !!tag && matches(none, tag, true)
+      ? matches(none, tag, true)
       : modified <= httpDate(headers.get("if-modified-since"))
   )
     return 304;
@@ -323,7 +323,7 @@ function partial(request: Headers, body: Blob, headers: Headers) {
   return response;
 }
 
-export type AssetOptions = { compress?: boolean; etag?: boolean };
+export type AssetOptions = { compress?: boolean };
 
 // Keep temporary input buffers out of the long-lived request handler's closure.
 async function snapshot(
@@ -334,7 +334,6 @@ async function snapshot(
   options?: AssetOptions,
 ) {
   const allowCompress = options?.compress ?? true;
-  const allowEtag = options?.etag ?? true;
   const bytes = new Uint8Array(await file.arrayBuffer());
   const hash = key(bytes);
   const mtime = "lastModified" in file ? Number(file.lastModified) : NaN;
@@ -352,8 +351,8 @@ async function snapshot(
     ...(canCompress && { Vary: "Accept-Encoding" }),
   };
   function representation(payload: BodyInit, digest: string, encoding?: string) {
-    const tag = allowEtag ? `"${digest}"` : undefined;
-    const validators = tag ? { ...common, ETag: tag } : { ...common };
+    const tag = `"${digest}"`;
+    const validators = { ...common, ETag: tag };
     const valid = new Response(null, { status: 304, headers: validators });
     const full = new Response(payload, {
       status,

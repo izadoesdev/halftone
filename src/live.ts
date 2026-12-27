@@ -134,7 +134,7 @@ function shared(
       new Blob([(await page(reply, request)).html], { type: "text/html;charset=utf-8" }),
       Object.fromEntries(headers),
       200,
-      { compress: config.compress, etag: config.generateEtags },
+      { compress: config.compress },
     );
     entry.respond = respond;
     entry.expires = Date.now() + seconds * 1000;

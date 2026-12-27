@@ -132,8 +132,6 @@ export interface Site {
   maxRequestBodySize?: number;
   /** Enable HTTP response compression (default true). */
   compress?: boolean;
-  /** Emit ETag headers on static and shared responses (default true). */
-  generateEtags?: boolean;
   /** Concurrency and per-page timeout controls for static generation during compile(). */
   staticGeneration?: StaticGenerationConfig;
   /** Declarative HTTP redirects evaluated before route dispatch. */

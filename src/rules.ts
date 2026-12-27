@@ -45,7 +45,6 @@ export interface ResolvedConfig {
   productionBrowserSourceMaps: boolean;
   maxRequestBodySize?: number;
   compress: boolean;
-  generateEtags: boolean;
   staticGeneration?: StaticGenerationConfig;
 }
 
@@ -186,9 +185,6 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
   const compress = site.compress ?? true;
   if (typeof compress !== "boolean") throw new Error("compress must be a boolean");
 
-  const generateEtags = site.generateEtags ?? true;
-  if (typeof generateEtags !== "boolean") throw new Error("generateEtags must be a boolean");
-
   let staticGeneration: StaticGenerationConfig | undefined;
   if (site.staticGeneration !== undefined) {
     const { concurrency, timeoutMs } = site.staticGeneration;
@@ -214,7 +210,6 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     productionBrowserSourceMaps,
     maxRequestBodySize,
     compress,
-    generateEtags,
     staticGeneration,
   };
 }

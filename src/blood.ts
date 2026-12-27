@@ -54,8 +54,7 @@ export async function prepareBloodIndex(root: string) {
     config.basePath ||
     !config.trailingSlash ||
     config.skipTrailingSlashRedirect ||
-    !config.compress ||
-    !config.generateEtags
+    !config.compress
   ) {
     throw new Error(
       "--engine blood supports default static sites only. Use the default Bun engine for custom basePath, trailingSlash, rules, or delivery options.",

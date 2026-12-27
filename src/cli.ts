@@ -135,16 +135,15 @@ export function dev(root: string, port: number) {
   const site = devSite(root);
   const responses = new WeakMap<Blob, Map<string, ReturnType<typeof asset>>>();
   async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig) {
-    const etag = cfg?.generateEtags ?? true;
     const prefix = cfg?.localAssetPrefix ?? assetPrefix;
-    const cacheKey = `${etag}:${prefix}:${key}`;
+    const cacheKey = `${prefix}:${key}`;
     let byKey = responses.get(file);
     if (!byKey) {
       byKey = new Map();
       responses.set(file, byKey);
     }
     const respond = await byKey.getOrInsertComputed(cacheKey, () =>
-      asset(undefined, file, fileHeaders(key, prefix), 200, { compress: false, etag }),
+      asset(undefined, file, fileHeaders(key, prefix), 200, { compress: false }),
     );
     return respond(req);
   }
@@ -494,7 +493,7 @@ export async function start(root: string, port: number, reusePort = false) {
   }
 
   const cache = config.compress ? httpCache(root) : undefined;
-  const assetOptions = { compress: config.compress, etag: config.generateEtags };
+  const assetOptions = { compress: config.compress };
   const pending: { name: string; path: string; page: boolean }[] = [];
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     if (errorOutputs.has("/" + name)) continue;
