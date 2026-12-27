@@ -522,7 +522,7 @@ test("src/site.tsx auto-detection works, and rejects ambiguous (both) or missing
   await expect(publish(root)).rejects.toThrow(/both site\.tsx and src\/site\.tsx/i);
 });
 
-test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, compress: false, allowedDevOrigins, maxRequestBodySize", async () => {
+test("crossOrigin, assetPrefix, productionBrowserSourceMaps, compress: false, allowedDevOrigins, maxRequestBodySize", async () => {
   await write("style.css", "body { background: #fff; }");
   await write(
     "btn.tsx",
@@ -532,12 +532,11 @@ test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, com
     "api/upload.ts",
     'export const POST = async (req: Request) => new Response("len:" + (await req.text()).length);',
   );
-  const makeSite = (salt: string) => `
+  const siteCode = `
     import Btn from "./btn";
     export default {
       style: "style.css",
       crossOrigin: "anonymous",
-      outputHashSalt: ${JSON.stringify(salt)},
       productionBrowserSourceMaps: true,
       compress: false,
       allowedDevOrigins: ["https://trusted.example"],
@@ -549,7 +548,7 @@ test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, com
     };
   `;
 
-  await write("site.tsx", makeSite("salt-v1"));
+  await write("site.tsx", siteCode);
   await publish(root);
   const html1 = await Bun.file(root + "/dist/index.html").text();
   expect(html1).toMatch(/<link rel="stylesheet" href="\/_bloodjet\/[^"]+\.css" crossorigin="anonymous">/);
@@ -557,23 +556,6 @@ test("crossOrigin, assetPrefix, outputHashSalt, productionBrowserSourceMaps, com
 
   const script1 = html1.match(/src="(\/_bloodjet\/[^"]+\.js)"/)![1];
   expect(await Bun.file(root + "/dist" + script1 + ".map").exists()).toBe(true);
-
-  // Changing outputHashSalt changes asset filenames
-  const root2 = import.meta.dir + "/.rules-salt-" + Bun.randomUUIDv7();
-  try {
-    await Bun.write(root2 + "/style.css", "body { background: #fff; }");
-    await Bun.write(
-      root2 + "/btn.tsx",
-      'import { island } from "bloodjet"; export default island(import.meta, () => <button>Click</button>);',
-    );
-    await Bun.write(root2 + "/site.tsx", makeSite("salt-v2"));
-    await publish(root2);
-    const html2 = await Bun.file(root2 + "/dist/index.html").text();
-    const script2 = html2.match(/src="(\/_bloodjet\/[^"]+\.js)"/)![1];
-    expect(script2).not.toBe(script1);
-  } finally {
-    await rm(root2, { force: true, recursive: true });
-  }
 
   // Verify compress: false, maxRequestBodySize in production
   using prod = await start(root, 0);

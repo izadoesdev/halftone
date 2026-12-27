@@ -40,7 +40,6 @@ export interface ResolvedConfig {
   trailingSlash: boolean;
   skipTrailingSlashRedirect: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
-  outputHashSalt?: string;
   allowedDevOrigins?: string[];
   productionBrowserSourceMaps: boolean;
   maxRequestBodySize?: number;
@@ -159,11 +158,6 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     throw new Error(`Invalid crossOrigin: "${String(crossOrigin)}". Expected "anonymous" or "use-credentials".`);
   }
 
-  const outputHashSalt = site.outputHashSalt;
-  if (outputHashSalt !== undefined && typeof outputHashSalt !== "string") {
-    throw new Error("outputHashSalt must be a string");
-  }
-
   const allowedDevOrigins = site.allowedDevOrigins;
   if (
     allowedDevOrigins !== undefined &&
@@ -205,7 +199,6 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     trailingSlash,
     skipTrailingSlashRedirect,
     crossOrigin,
-    outputHashSalt,
     allowedDevOrigins,
     productionBrowserSourceMaps,
     maxRequestBodySize,

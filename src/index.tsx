@@ -122,8 +122,6 @@ export interface Site {
   skipTrailingSlashRedirect?: boolean;
   /** Emitted as crossorigin on built script and stylesheet/modulepreload link tags. */
   crossOrigin?: "anonymous" | "use-credentials";
-  /** Optional salt mixed into built asset hashes. */
-  outputHashSalt?: string;
   /** Additional origins permitted to connect to the dev live-reload WebSocket. */
   allowedDevOrigins?: string[];
   /** Emit external source maps for production browser bundles. */

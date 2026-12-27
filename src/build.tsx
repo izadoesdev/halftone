@@ -117,7 +117,6 @@ export type Bundle = { urls: string[]; files: Files; inputs: Set<string> };
 type BundleOptions = {
   publicAssetPrefix?: string;
   localAssetPrefix?: string;
-  outputHashSalt?: string;
   sourcemap?: boolean;
 };
 
@@ -130,8 +129,7 @@ async function bundle(
 ): Promise<Bundle> {
   const publicPrefix = options?.publicAssetPrefix ?? assetPrefix;
   const localPrefix = options?.localAssetPrefix ?? assetPrefix;
-  const saltPrefix = options?.outputHashSalt ? hash(options.outputHashSalt).slice(0, 6) + "-" : "";
-  const name = `${saltPrefix}[hash].[ext]`;
+  const name = "[hash].[ext]";
   const { outputs, metafile } = await Bun.build({
     metafile: true,
     entrypoints: [entry],
@@ -657,7 +655,6 @@ export async function document(
             config.crossOrigin,
             config.basePath,
             config.trailingSlash,
-            config.outputHashSalt,
           ]),
       )
     : "";
@@ -870,7 +867,6 @@ export async function compile(
   const bundleOptions: BundleOptions = {
     publicAssetPrefix: config.publicAssetPrefix,
     localAssetPrefix: config.localAssetPrefix,
-    outputHashSalt: config.outputHashSalt,
     sourcemap: config.productionBrowserSourceMaps && !next,
   };
   if (next) next.assets = hash(JSON.stringify([assets, bundleOptions]));
@@ -904,14 +900,13 @@ export async function compile(
       return built.urls;
     });
   }
-  const saltPrefix = config.outputHashSalt ? hash(config.outputHashSalt).slice(0, 6) + "-" : "";
   const imageFiles =
     config.publicAssetPrefix === config.localAssetPrefix
       ? files
       : ({ set: (path: string, blob: Blob) => files.set(toLocalKey(path), blob) } as Files);
   const images = media(
     root,
-    config.publicAssetPrefix + saltPrefix,
+    config.publicAssetPrefix,
     imageFiles,
     cache?.images,
     next?.images,
@@ -941,7 +936,6 @@ export async function compile(
       if (
         !next ||
         config.publicAssetPrefix !== assetPrefix ||
-        config.outputHashSalt ||
         !clients.some((client) => client.mode !== "enhance")
       ) {
         return { urls };
