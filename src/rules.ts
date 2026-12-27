@@ -38,7 +38,6 @@ export interface ResolvedConfig {
   localAssetPrefix: string;
   distDir: string;
   trailingSlash: boolean;
-  skipTrailingSlashRedirect: boolean;
   crossOrigin?: "anonymous" | "use-credentials";
   allowedDevOrigins?: string[];
   productionBrowserSourceMaps: boolean;
@@ -148,11 +147,6 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
   const trailingSlash = site.trailingSlash ?? true;
   if (typeof trailingSlash !== "boolean") throw new Error("trailingSlash must be a boolean");
 
-  const skipTrailingSlashRedirect = site.skipTrailingSlashRedirect ?? false;
-  if (typeof skipTrailingSlashRedirect !== "boolean") {
-    throw new Error("skipTrailingSlashRedirect must be a boolean");
-  }
-
   const crossOrigin = site.crossOrigin;
   if (crossOrigin !== undefined && crossOrigin !== "anonymous" && crossOrigin !== "use-credentials") {
     throw new Error(`Invalid crossOrigin: "${String(crossOrigin)}". Expected "anonymous" or "use-credentials".`);
@@ -197,7 +191,6 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     localAssetPrefix,
     distDir: cleanDist,
     trailingSlash,
-    skipTrailingSlashRedirect,
     crossOrigin,
     allowedDevOrigins,
     productionBrowserSourceMaps,

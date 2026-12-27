@@ -53,7 +53,6 @@ export async function prepareBloodIndex(root: string) {
     rules.hasAny ||
     config.basePath ||
     !config.trailingSlash ||
-    config.skipTrailingSlashRedirect ||
     !config.compress
   ) {
     throw new Error(

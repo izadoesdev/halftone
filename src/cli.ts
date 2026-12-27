@@ -86,17 +86,17 @@ function resolveBasePath(
   search: string,
   config: ResolvedConfig,
 ): { kind: "ok"; internalPath: string } | { kind: "redirect"; location: string } | { kind: "miss" } {
-  const { basePath, trailingSlash, skipTrailingSlashRedirect } = config;
+  const { basePath, trailingSlash } = config;
   if (!basePath) return { kind: "ok", internalPath: pathname };
   if (pathname === basePath) {
-    if (!trailingSlash) return { kind: "ok", internalPath: "/" };
-    if (!skipTrailingSlashRedirect) return { kind: "redirect", location: basePath + "/" + search };
-    return { kind: "miss" };
+    return trailingSlash
+      ? { kind: "redirect", location: basePath + "/" + search }
+      : { kind: "ok", internalPath: "/" };
   }
   if (pathname === basePath + "/") {
-    if (trailingSlash) return { kind: "ok", internalPath: "/" };
-    if (!skipTrailingSlashRedirect) return { kind: "redirect", location: basePath + search };
-    return { kind: "miss" };
+    return trailingSlash
+      ? { kind: "ok", internalPath: "/" }
+      : { kind: "redirect", location: basePath + search };
   }
   if (pathname.startsWith(basePath + "/")) {
     return { kind: "ok", internalPath: pathname.slice(basePath.length) };
@@ -337,7 +337,7 @@ export function dev(root: string, port: number) {
     const live = site.render(snapshot, effectivePath, effectiveReq);
     if (live && !(inspect && isPagePath)) return finish(await live);
 
-    if (!config.skipTrailingSlashRedirect) {
+    {
       if (config.trailingSlash && !effectivePath.endsWith("/")) {
         const withSlash = effectivePath + "/";
         if (
@@ -450,11 +450,7 @@ export async function start(root: string, port: number, reusePort = false) {
   const dir = resolve(root, config.distDir);
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
 
-  const useNativeRoutes =
-    !rules.hasAny &&
-    !config.basePath &&
-    config.trailingSlash &&
-    !config.skipTrailingSlashRedirect;
+  const useNativeRoutes = !rules.hasAny && !config.basePath && config.trailingSlash;
 
   const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
   const allowedMethods: Record<string, string> = {};
@@ -605,7 +601,7 @@ export async function start(root: string, port: number, reusePort = false) {
       }
     }
 
-    if (!config.skipTrailingSlashRedirect) {
+    {
       if (config.trailingSlash && !effectivePath.endsWith("/")) {
         const withSlash = effectivePath + "/";
         const targetFixed = fixedMap.get(withSlash);

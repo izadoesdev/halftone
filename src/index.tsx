@@ -118,8 +118,6 @@ export interface Site {
   distDir?: string;
   /** Whether page routes end with a trailing slash (default true). */
   trailingSlash?: boolean;
-  /** Disable automatic 308 trailing-slash normalization redirects (default false). */
-  skipTrailingSlashRedirect?: boolean;
   /** Emitted as crossorigin on built script and stylesheet/modulepreload link tags. */
   crossOrigin?: "anonymous" | "use-credentials";
   /** Additional origins permitted to connect to the dev live-reload WebSocket. */

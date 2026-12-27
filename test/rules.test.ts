@@ -419,7 +419,7 @@ test("basePath prefixes routes, assets, canonical URLs, sitemaps, and redirects 
   });
 });
 
-test("trailingSlash: false serves paths without trailing slash and respects skipTrailingSlashRedirect", async () => {
+test("trailingSlash: false serves paths without trailing slash", async () => {
   await write(
     "site.tsx",
     `export default {
@@ -452,29 +452,6 @@ test("trailingSlash: false serves paths without trailing slash and respects skip
     expect(docsSlash.headers.get("location")).toBe("/docs/a/b");
   });
 
-  // skipTrailingSlashRedirect: true suppresses automatic 308 redirects
-  const skipRoot = import.meta.dir + "/.rules-skip-" + Bun.randomUUIDv7();
-  try {
-    await Bun.write(
-      skipRoot + "/site.tsx",
-      `export default {
-        trailingSlash: false,
-        skipTrailingSlashRedirect: true,
-        pages: [
-          { path: "/", title: "Home", body: "Home" },
-          { path: "/about", title: "About", body: "About" },
-        ],
-      };`,
-    );
-    await publish(skipRoot);
-    for (const open of [start, dev]) {
-      using server = await open(skipRoot, 0);
-      expect((await fetch(new URL("/about", server.url), { redirect: "manual" })).status).toBe(200);
-      expect((await fetch(new URL("/about/", server.url), { redirect: "manual" })).status).toBe(404);
-    }
-  } finally {
-    await rm(skipRoot, { force: true, recursive: true });
-  }
 });
 
 test("distDir supports custom relative paths and rejects traversal / absolute paths", async () => {
@@ -666,7 +643,7 @@ test("staticGeneration bounds concurrency and fails cleanly on timeout, then rec
   }
 });
 
-test("basePath + trailingSlash: false, skipTrailingSlashRedirect with trailingSlash: true, use-credentials, optional catch-all API, and Blood guard", async () => {
+test("basePath + trailingSlash: false, use-credentials, optional catch-all API, and Blood guard", async () => {
   await write("api/files/[[...path]].ts", "export const GET = (_, { params }) => Response.json({ path: params.path });");
   await write("style.css", "body { margin: 0; }");
   await write(
@@ -705,27 +682,4 @@ test("basePath + trailingSlash: false, skipTrailingSlashRedirect with trailingSl
   const { prepareBloodIndex } = await import("../src/blood");
   await expect(prepareBloodIndex(root)).rejects.toThrow("default static sites only");
 
-  // skipTrailingSlashRedirect: true with trailingSlash: true
-  const skipTrueRoot = import.meta.dir + "/.rules-skip-true-" + Bun.randomUUIDv7();
-  try {
-    await Bun.write(
-      skipTrueRoot + "/site.tsx",
-      `export default {
-        trailingSlash: true,
-        skipTrailingSlashRedirect: true,
-        pages: [
-          { path: "/", title: "Home", body: "Home" },
-          { path: "/about/", title: "About", body: "About" },
-        ],
-      };`,
-    );
-    await publish(skipTrueRoot);
-    for (const open of [start, dev]) {
-      using server = await open(skipTrueRoot, 0);
-      expect((await fetch(new URL("/about/", server.url), { redirect: "manual" })).status).toBe(200);
-      expect((await fetch(new URL("/about", server.url), { redirect: "manual" })).status).toBe(404);
-    }
-  } finally {
-    await rm(skipTrueRoot, { force: true, recursive: true });
-  }
 });
