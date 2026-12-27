@@ -1,16 +1,18 @@
 import { promisify } from "node:util";
-import { brotliCompress, constants } from "node:zlib";
+import { brotliCompress, constants, createGzip } from "node:zlib";
 import { contentCache, hash as key } from "./cache";
 
 const text = /^(text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:xml|json|javascript|wasm)\b)/;
 const compressible = (size: number, mime: string) => size >= 128 && text.test(mime);
 export const httpCache = (root: string) => contentCache(root, "http", "*.{br,gz}");
-type Cache = ReturnType<typeof httpCache>;
+type Cache = Pick<ReturnType<typeof httpCache>, "read"> & { quality?: number };
+/** For pages rendered while visitors wait, where maximum Brotli costs more time than it saves. */
+export const uncached: Cache = { read: async () => undefined, quality: 5 };
 const brotli = promisify(brotliCompress);
 
-async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string) {
+async function compress(bytes: Uint8Array<ArrayBuffer>, ext: string, quality = 11) {
   if (ext === "gz") return Bun.gzipSync(bytes, { level: 9 });
-  return brotli(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } });
+  return brotli(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: quality } });
 }
 
 export async function prepare(root: string, files: Map<string, Blob>) {
@@ -42,7 +44,8 @@ export async function prepare(root: string, files: Map<string, Blob>) {
     }
   }
   // Finish outstanding cache writes before a failed build can be retried.
-  const jobs = await Promise.allSettled(Array.from({ length: 4 }, worker));
+  const concurrency = Math.max(4, Math.min(navigator.hardwareConcurrency || 4, 8));
+  const jobs = await Promise.allSettled(Array.from({ length: concurrency }, worker));
   for (const job of jobs) if (job.status === "rejected") throw job.reason;
   await cache.prune();
   return sizes;
@@ -74,25 +77,75 @@ function unacceptable() {
   return new Response(null, { status: 406, headers: { Vary: "Accept-Encoding" } });
 }
 
-export function privatePage(req: Request, html: string) {
-  // Compress live HTML with fast gzip. Static responses get the slower Brotli pass at build time.
+type Parts = AsyncIterable<string>;
+
+/** Send each part as soon as it exists. Compression would otherwise hold small parts back. */
+async function* stream(html: string, parts: Parts, gzip: boolean) {
+  if (!gzip) {
+    yield Buffer.from(html);
+    for await (const part of parts) yield Buffer.from(part);
+    return;
+  }
+  const zip = createGzip({ level: 1 });
+  const ready: Buffer[] = [];
+  zip.on("data", (data: Buffer) => ready.push(data));
+  async function* all() {
+    yield html;
+    yield* parts;
+  }
+  for await (const part of all()) {
+    zip.write(part);
+    await new Promise<void>((done) => zip.flush(constants.Z_SYNC_FLUSH, done));
+    yield Buffer.concat(ready.splice(0));
+  }
+  const ended = new Promise((done) => zip.once("end", done));
+  zip.end();
+  await ended;
+  yield Buffer.concat(ready);
+}
+
+const privatePlainHeaders = {
+  "Content-Type": "text/html;charset=utf-8",
+  "Cache-Control": "private, no-store",
+  "X-Content-Type-Options": "nosniff",
+  Vary: "Accept-Encoding",
+};
+const privateGzipHeaders = { ...privatePlainHeaders, "Content-Encoding": "gzip" };
+
+export function privatePage(
+  req: Request,
+  { html, parts }: { html: string; parts?: Parts },
+  status = 200,
+  extra?: HeadersInit,
+) {
+  // Compress live HTML with fast gzip. Streamed pages can grow past the shell size.
   const format = choose(
     req.headers.get("accept-encoding"),
     "identity",
     undefined,
-    html.length >= 512 ? "gzip" : undefined,
+    parts || html.length >= 512 ? "gzip" : undefined,
   );
   if (!format) return unacceptable();
   const gzip = format === "gzip";
-  return new Response(gzip ? Bun.gzipSync(html, { level: 1 }) : html, {
-    headers: {
-      "Content-Type": "text/html;charset=utf-8",
-      "Cache-Control": "private, no-store",
-      "X-Content-Type-Options": "nosniff",
-      Vary: "Accept-Encoding",
-      ...(gzip && { "Content-Encoding": "gzip" }),
-    },
-  });
+  const body = parts ? stream(html, parts, gzip) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
+  const headers = parts
+    ? { ...(gzip ? privateGzipHeaders : privatePlainHeaders), "X-Accel-Buffering": "no" }
+    : gzip
+      ? privateGzipHeaders
+      : privatePlainHeaders;
+  const response = new Response(body as BodyInit, { status, headers });
+  if (extra) setHeaders(response.headers, extra);
+  return response;
+}
+
+export function setHeaders(headers: Headers, extra: HeadersInit) {
+  const added = new Headers(extra);
+  for (const cookie of added.getSetCookie()) headers.append("Set-Cookie", cookie);
+  added.delete("Set-Cookie");
+  // Compression still depends on Accept-Encoding when a page adds its own Vary.
+  const vary = [headers.get("Vary"), added.get("Vary")].filter(Boolean).join(", ");
+  added.forEach((value, name) => headers.set(name, value));
+  if (vary) headers.set("Vary", vary);
 }
 
 function matches(list: string, tag: string, weak: boolean) {
@@ -151,7 +204,12 @@ async function snapshot(
   const hash = key(bytes);
   const mtime = "lastModified" in file ? Number(file.lastModified) : NaN;
   const modified = mtime <= Date.now() ? Math.floor(mtime / 1000) * 1000 : NaN;
-  const { "Content-Type": type = file.type, ...metadata } = headers;
+  let type = file.type;
+  const metadata: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() === "content-type") type = value;
+    else metadata[name] = value;
+  }
   const canCompress = cache && compressible(bytes.length, type);
   const common = {
     ...metadata,
@@ -178,7 +236,7 @@ async function snapshot(
     if (!cache || !canCompress) return;
     const stored = await cache.read(hash, ext);
     // A copied dist still compresses even when its build cache was left behind.
-    const data = stored?.bytes ?? (await compress(bytes, ext));
+    const data = stored?.bytes ?? (await compress(bytes, ext, cache.quality));
     if (data.length >= bytes.length) return;
     return representation(data, stored?.digest ?? key(data), encoding);
   }

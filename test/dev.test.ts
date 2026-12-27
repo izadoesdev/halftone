@@ -164,8 +164,14 @@ test("dev recovers from a malformed site on first use and keeps existing assets 
   await write("site.tsx", "export default {");
   expect((await fetch(server.url)).status).toBe(500);
   expect((await fetch(url)).status).toBe(200);
+  await write("site.tsx", source.replace("app.css", "missing.css"));
+  const missingCss = await fetch(server.url);
+  expect(missingCss.status).toBe(500);
+  expect(await missingCss.text()).toContain("missing.css");
   await write("site.tsx", source.replace("Ready", "Changed"));
-  expect(await (await fetch(server.url)).text()).toContain("Changed");
+  const recovered = await fetch(server.url);
+  expect(recovered.status).toBe(200);
+  expect(await recovered.text()).toContain("Changed");
 });
 
 test("dev and production reject request-only assets without leaking a private response", async () => {

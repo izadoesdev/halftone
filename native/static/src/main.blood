@@ -1,0 +1,255 @@
+namespace halftone_static
+
+@derive(std.Json)
+pub struct Source {
+    encoding: str,
+    source: str,
+    crc: u64,
+    tag: str,
+    headers: str,
+    validators: str,
+}
+
+@derive(std.Json)
+pub struct Row {
+    path: str,
+    modified: str,
+    variants: Vec<Source>,
+}
+
+pub struct Variant {
+    data: std.bytes.Bytes,
+    start: u64,
+    stamp: u64,
+    meta: Source,
+}
+
+pub struct Asset {
+    modified: Option<std.time.Timestamp>,
+    reps: Vec<Variant>,
+    br: u64 = 0,
+    gz: u64 = 0,
+    missing: bool,
+}
+
+pub struct Site {
+    files: Map<str, Asset>,
+}
+
+pub fn load(index_path: str) -> Site needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let rows: Vec<Row> = std.json.decode(std.sys.Fs.read_text(index_path)?)?
+    let site = Site { files: Map.new() }
+    for row in rows {
+        let a = Asset { modified: http.parse_date(row.modified), reps: [], missing: row.path == "" }
+        for v in row.variants {
+            let raw = std.sys.Fs.read(v.source)?
+            if std.hash.crc32(raw).to_u64() != v.crc { fail std.sys.io(.Invalid, v.source) }
+            let b = std.bytes.Bytes.with_capacity(raw.len() + 512)
+            b.push_str(if a.missing { "HTTP/1.1 404 Not Found\r\n" } else { "HTTP/1.1 200 OK\r\n" })
+            let stamp = b.len()
+            b.push_str("Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n")
+            b.push_str(v.headers)
+            b.push_str("Content-Length: ${raw.len()}\r\n\r\n")
+            let start = b.len()
+            b.push_bytes(raw)
+            if v.encoding == "br" { a.br = a.reps.len() }
+            if v.encoding == "gzip" { a.gz = a.reps.len() }
+            a.reps.push(Variant { data: move b, start, stamp, meta: v.clone() })
+        }
+        if a.reps.is_empty() || a.reps[0].meta.encoding != "identity" { fail std.sys.io(.Invalid, row.path) }
+        site.files.insert(row.path.clone(), move a)
+    }
+    if !site.files.contains("/") { fail std.sys.io(.Invalid, "index") }
+    site
+}
+
+priv fn parse_ipv4(host: str) -> u32 fails { std.Malformed, std.Overflow } {
+    if host == "localhost" { return 0x7f000001 }
+    let parts = host.split(".")
+    if parts.len() != 4 { fail std.Malformed { at: 0 } }
+    let out: u64 = 0
+    for part in parts {
+        let octet = std.num.parse_u64(part)?
+        if octet > 255 { fail std.Malformed { at: 0 } }
+        out = (out * 256) + octet
+    }
+    out.to_u32()
+}
+
+priv fn choose(a: Asset, header: str) -> Option<u64> {
+    if header.is_empty() { return .Some(0) }
+    let br: f64 = -1.0
+    let gz: f64 = -1.0
+    let plain: f64 = -1.0
+    let star: f64 = -1.0
+    let at: u64 = 0
+    while at < header.len() {
+        let end = header.find_from(",", at) ?? header.len()
+        let token = header[at..end].trim_view()
+        let semi = token.find(";") ?? token.len()
+        let name = token[0..semi].trim_view()
+        let q: f64 = 1.0
+        if semi < token.len() {
+            let eq = token.find("=") ?? token.len()
+            if eq > semi && eq < token.len() && std.text.eq_ignore_ascii_case(token[semi + 1..eq].trim_view(), "q") {
+                q = std.num.parse_f64(token[eq + 1..token.len()].trim_view()) ?? 0.0
+                if !(q >= 0.0 && q <= 1.0) { q = 0.0 }
+            } else {
+                at = end + 1
+                continue
+            }
+        }
+        if std.text.eq_ignore_ascii_case(name, "br") { br = q }
+        if std.text.eq_ignore_ascii_case(name, "gzip") { gz = q }
+        if std.text.eq_ignore_ascii_case(name, "identity") { plain = q }
+        if name == "*" { star = q }
+        at = end + 1
+    }
+    if br < 0.0 { br = star }
+    if gz < 0.0 { gz = star }
+    if plain < 0.0 { plain = star }
+    if a.br == 0 { br = 0.0 }
+    if a.gz == 0 { gz = 0.0 }
+    if br > 0.0 && br >= gz && br >= plain { return .Some(a.br) }
+    if gz > 0.0 && gz >= plain { return .Some(a.gz) }
+    if plain == 0.0 { .None } else { .Some(0) }
+}
+
+priv fn begin(mut tx: std.bytes.Bytes, status: str, date: [u8], close: bool) {
+    tx.push_str("HTTP/1.1 $status\r\n")
+    tx.push_bytes(date)
+    if close { tx.push_str("Connection: close\r\n") }
+}
+
+priv fn empty(mut tx: std.bytes.Bytes, status: str, fields: str, date: [u8], close: bool) {
+    begin(mut tx, status, date, close)
+    tx.push_str(fields)
+    if !status.starts_with("304") { tx.push_str("Content-Length: 0\r\n") }
+    tx.push_str("\r\n")
+}
+
+priv fn plain_missing(mut tx: std.bytes.Bytes, head: bool, date: [u8], close: bool) {
+    begin(mut tx, "404 Not Found", date, close)
+    tx.push_str("Cache-Control: no-store\r\nContent-Type: text/plain;charset=utf-8\r\nContent-Length: 14\r\n\r\n")
+    if !head { tx.push_str("Page not found") }
+}
+
+priv fn reply(a: Asset, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    let encoding = http.request_header(req, rx, "accept-encoding") ?? ""
+    let .Some(idx) = choose(a, encoding) else {
+        empty(mut tx, "406 Not Acceptable", "Vary: Accept-Encoding\r\n", date, close)
+        return
+    }
+    let .Some(v) = a.reps.get_view(idx) else { return }
+    if !a.missing {
+        match http.check_conditions(req, rx, a.modified, .Some(v.meta.tag.clone())) {
+            .NotModified => {
+                empty(mut tx, "304 Not Modified", v.meta.validators, date, close)
+                return
+            },
+            .PreconditionFailed => {
+                empty(mut tx, "412 Precondition Failed", "", date, close)
+                return
+            },
+            .Proceed => (),
+        }
+        if idx == 0 && req.head.method is .Get {
+            if http.request_header(req, rx, "range") is .Some(r) {
+                let check = http.request_header(req, rx, "if-range") ?? v.meta.tag.clone()
+                let size = v.data.len() - v.start
+                if check == v.meta.tag {
+                    match http.parse_byte_range(r, size) {
+                        .Satisfied(part) => {
+                            begin(mut tx, "206 Partial Content", date, close)
+                            tx.push_str(v.meta.headers)
+                            tx.push_str("Content-Range: bytes ${part.start}-${part.end - 1}/$size\r\nContent-Length: ${part.end - part.start}\r\n\r\n")
+                            tx.push_bytes(v.data.view_of()[v.start + part.start..v.start + part.end])
+                            return
+                        },
+                        .Unsatisfiable => {
+                            empty(mut tx, "416 Range Not Satisfiable", "Content-Range: bytes */$size\r\n", date, close)
+                            return
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+    let base = tx.len()
+    let end = if req.head.method is .Head { v.start } else { v.data.len() }
+    if close {
+        tx.push_bytes(v.data.view_of()[0..v.stamp])
+        tx.push_bytes(date)
+        tx.push_str("Connection: close\r\n")
+        tx.push_bytes(v.data.view_of()[v.stamp + 37..end])
+    } else {
+        tx.push_bytes(v.data.view_of()[0..end])
+        tx.copy_from_slice(base + v.stamp, date, 0, 37)
+    }
+}
+
+impl http.Handler for Site {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        if !(req.head.method is .Get | .Head) {
+            empty(mut tx, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", date, close)
+            return
+        }
+        let path = http.path(rx, req.head)
+        if h.files.get_view(path) is .Some(a) {
+            reply(a, req, rx, date, close, mut tx)
+            return
+        }
+        if !path.ends_with("/") && h.files.contains("$path/") {
+            let target = http.target(rx, req.head)
+            let query = if target.len() <= path.len() + 1 { "" } else { target[path.len()..target.len()].clone() }
+            empty(mut tx, "308 Permanent Redirect", "Location: $path/$query\r\n", date, close)
+            return
+        }
+        if h.files.get_view("") is .Some(fallback) {
+            reply(fallback, req, rx, date, close, mut tx)
+        } else {
+            plain_missing(mut tx, req.head.method is .Head, date, close)
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Signals } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    let index_path = std.sys.Env.var("HALFTONE_INDEX") ?? ".halftone-cache/blood/index.json"
+    let site = load(index_path)?
+    let host = std.sys.Env.var("HOST") ?? "127.0.0.1"
+    let addr = parse_ipv4(host)?
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "4381")?
+    if port == 0 || port > 65535 { fail std.sys.io(.Invalid, "port") }
+    let reuse = (std.sys.Env.var("HALFTONE_REUSEPORT") ?? "0") == "1"
+    let fd = if reuse { http.listen_reuseport_on(addr, port.to_u16())? } else { http.listen_on(addr, port.to_u16())? }
+    defer std.sys.Net.close_quiet(move fd)
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    let options = http.ServeOptions {
+        addr,
+        config: http.Config { read_progress_ms: 15000 },
+        max_conns: 16384,
+        drain_ms: 5000,
+    }
+    let res = try http.serve_on_signals_handler_plain(fd, mut site, signals, options)
+    std.sys.Signals.close(move signals)?
+    res?
+}
+
+test "negotiates encodings with weights and exclusions" {
+    let a = Asset { modified: .None, reps: [], br: 1, gz: 2, missing: false }
+    assert choose(a, "") == .Some(0)
+    assert choose(a, "gzip, br") == .Some(1)
+    assert choose(a, "br;q=0.3, gzip;q=0.8") == .Some(2)
+    assert choose(a, "br;q=0, gzip;q=0, *;q=0") == .None
+    assert choose(a, "br;q=0, *;q=1") == .Some(2)
+    assert choose(a, "identity;q=0, br;q=0, gzip;q=0") == .None
+    assert choose(a, "gzip;level=5, br") == .Some(1)
+}
+
+test "parses ipv4 and localhost" {
+    assert parse_ipv4("127.0.0.1")? == 0x7f000001
+    assert parse_ipv4("localhost")? == 0x7f000001
+    assert parse_ipv4("0.0.0.0")? == 0
+}

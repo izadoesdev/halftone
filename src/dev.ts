@@ -1,5 +1,6 @@
 import { type BigIntStats, readdirSync, statSync } from "node:fs";
-import { assetPrefix, createBuildCache, type Files, type serverPages } from "./build";
+import { assetPrefix, createBuildCache, type Files } from "./build";
+import { match, type Route } from "./live";
 
 // Watch events can land after refresh. A directory stamp detects new names but misses in-place
 // writes, so retain its listing and check each known file without rescanning or sorting the tree.
@@ -64,9 +65,11 @@ export function inputChanges(root: string) {
 }
 
 type Snapshot = {
+  id: string;
+  pub: number;
   files: Files;
   graph: Bun.ModuleGraph;
-  live: Awaited<ReturnType<typeof serverPages>>;
+  routes: Route[];
   rendering: number;
 };
 
@@ -76,38 +79,52 @@ export function devSite(root: string) {
   const cache = createBuildCache();
   const poll = inputChanges(root);
   let valid = false;
+  let pub = 0;
+  let publicTouched = false;
   const previous: Files = new Map();
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
+  let failure: { error: unknown } | undefined;
 
-  async function refresh() {
+  async function refresh(retry: boolean) {
     let changed = poll();
     if (valid && current && !changed.size) return current;
+    // Requests retry a failed build. Background checks wait for an edit.
+    if (failure && !changed.size && !retry) throw failure.error;
+    failure = undefined;
+    const isPublic = (path: string) => path === root + "/public" || path.startsWith(root + "/public/");
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (current && [...changed].some(isPublic)) publicTouched = true;
       const graph = session.run(() => new Bun.ModuleGraph());
       try {
-        const { compile, serverPages } = await graph.import<typeof import("./build")>(
-          import.meta.dir + "/build.tsx",
-        );
+        const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
+        const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
-        const live = await graph.run(serverPages, root, files);
+        const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
         valid = true;
         if (changed.size) continue;
+        if (publicTouched) {
+          pub++;
+          publicTouched = false;
+        }
         // Pages already open can still request a lazy chunk from the preceding build.
         previous.clear();
         if (current) {
           for (const [path, file] of current.files) {
             if (path.startsWith(assetPrefix) && !files.has(path)) previous.set(path, file);
           }
-          if (current.live.size && !current.rendering) current.graph.dispose();
+          if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        return (current = { files, live, graph, rendering: 0 });
+        return (current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0 });
       } catch (error) {
         valid = false;
-        if (!poll().size) throw error;
+        if (!poll().size) {
+          failure = { error };
+          throw error;
+        }
       } finally {
-        if (current?.graph !== graph || !current.live.size) graph.dispose();
+        if (current?.graph !== graph || !current.routes.length) graph.dispose();
       }
     }
     valid = false;
@@ -118,18 +135,52 @@ export function devSite(root: string) {
     asset(path: string) {
       if (path.startsWith(assetPrefix)) return current?.files.get(path) ?? previous.get(path);
     },
+    /** The build a request failed on, or nothing when the build itself failed. */
+    build: () => (failure ? "" : (current?.id ?? "")),
     load() {
-      return (pending ??= refresh().finally(() => (pending = undefined)));
+      return (pending ??= refresh(true).finally(() => (pending = undefined)));
     },
-    render(snapshot: Snapshot, key: string, req: Request) {
-      const handler = snapshot.live.get(key);
+    check() {
+      return (pending ??= refresh(false).finally(() => (pending = undefined)));
+    },
+    render(snapshot: Snapshot, path: string, req: Request) {
+      const found = match(snapshot.routes, path);
+      // As in production, a fixed page or public file wins over a pattern.
+      if (
+        (found?.route.path.includes(":") || found?.route.path.includes("*")) &&
+        (snapshot.files.has(path) || snapshot.files.has(path + "index.html"))
+      )
+        return;
+      const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
       if (!handler) return;
       snapshot.rendering++;
-      return snapshot.graph.run(handler, req).finally(() => {
+      let finished = false;
+      function done() {
+        if (finished) return;
+        finished = true;
         // Disposing a graph cancels its timers and I/O, including in-flight renders.
         snapshot.rendering--;
         if (!snapshot.rendering && snapshot !== current) snapshot.graph.dispose();
-      });
+      }
+      return snapshot.graph
+        .run(async () => handler(req, found.params))
+        .then(
+          (response) => {
+            if (!response.headers.has("X-Accel-Buffering") || !response.body) {
+              done();
+              return response;
+            }
+            // A streamed page is still rendering after its response starts.
+            const body = response.body.pipeThrough(
+              new TransformStream({ flush: done, cancel: done } as Transformer),
+            );
+            return new Response(body, response);
+          },
+          (error) => {
+            done();
+            throw error;
+          },
+        );
     },
     close() {
       session.dispose();
@@ -138,4 +189,111 @@ export function devSite(root: string) {
       previous.clear();
     },
   };
+}
+
+// Runs in the browser on every dev page. Production never includes it.
+export function liveReload() {
+  const page = document.documentElement;
+  const failed = page.dataset.halftoneError;
+  const [visit] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+  const timing = visit?.serverTiming?.find(({ name }) => name === "halftone");
+  let current = failed ?? (timing?.description || undefined);
+  const parse = (html: string) => new DOMParser().parseFromString(html, "text/html").documentElement;
+  // The browser still has the exact HTML it just loaded, unless the response was private.
+  const parsed = page.cloneNode(true) as HTMLElement;
+  let source = fetch(location.href, { cache: "only-if-cached", mode: "same-origin" })
+    .then(async (res) => (res.ok ? parse(await res.text()) : parsed))
+    .catch(() => parsed);
+
+  function overlay(error?: string) {
+    document.getElementById("halftone-error")?.remove();
+    if (!error) return;
+    const box = document.createElement("pre");
+    box.id = "halftone-error";
+    box.role = "alert";
+    box.textContent = error;
+    box.style.cssText = look;
+    document.body.append(box);
+  }
+  const look =
+    "position:fixed;inset:0;z-index:2147483647;margin:0;padding:24px;overflow:auto;background:#161616;color:#fff;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
+  if (failed !== undefined) document.querySelector("pre")!.style.cssText = look;
+
+  const styles = (root: Element) => [
+    ...root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_halftone/"]'),
+  ];
+  const hasPublicStyle = () =>
+    !!page.querySelector('link[rel="stylesheet"][href^="/"]:not([href^="/_halftone/"])');
+  const entry = (root: Element) =>
+    root.querySelector('script[type="module"][src^="/_halftone/"]:not([src$="/dev.js"])')?.getAttribute("src");
+
+  /** The page without the parts that can change in place. */
+  function outline(root: HTMLElement) {
+    const copy = root.cloneNode(true) as HTMLElement;
+    for (const el of copy.querySelectorAll("[data-island],noscript")) el.textContent = "";
+    for (const el of styles(copy)) el.href = "";
+    for (const el of copy.querySelectorAll('[src^="/_halftone/"][type="module"]')) el.removeAttribute("src");
+    for (const el of copy.querySelectorAll('link[rel="modulepreload"]')) el.remove();
+    return copy.outerHTML;
+  }
+
+  let running = false;
+  let queued = false;
+  let publicChanged = false;
+  let lastPub: number | undefined;
+
+  async function update() {
+    if (running) {
+      queued = true;
+      return;
+    }
+    running = true;
+    try {
+      do {
+        queued = false;
+        const reloadPublic = publicChanged;
+        publicChanged = false;
+        if (failed !== undefined || (reloadPublic && hasPublicStyle())) return location.reload();
+        const before = await source;
+        const res = await fetch(location.href);
+        const after = parse(await res.text());
+        const links = styles(page);
+        const next = styles(after);
+        if (!res.ok || next.length !== links.length || outline(before) !== outline(after))
+          return location.reload();
+        const script = entry(after);
+        if (script !== entry(before)) {
+          const { $halftone } = globalThis as { $halftone?: { update(url: string): Promise<boolean> } };
+          if (!script || !(await $halftone?.update(script))) return location.reload();
+        }
+        source = Promise.resolve(after);
+        for (const [i, link] of links.entries()) {
+          const href = next[i].getAttribute("href")!;
+          if (link.getAttribute("href") === href) continue;
+          // Keep the old styles until the new file is ready to avoid a flash.
+          const fresh = link.cloneNode() as HTMLLinkElement;
+          fresh.onload = () => link.remove();
+          fresh.href = href;
+          link.after(fresh);
+        }
+      } while (queued);
+    } finally {
+      running = false;
+    }
+  }
+
+  function connect() {
+    const socket = new WebSocket(new URL("/_halftone/dev.js", location.href.replace(/^http/, "ws")));
+    socket.onmessage = ({ data }) => {
+      const { id, pub, error } = JSON.parse(data);
+      if (failed === undefined) overlay(error);
+      if (error) return;
+      if (lastPub !== undefined && pub !== undefined && pub !== lastPub) publicChanged = true;
+      lastPub = pub;
+      if (current !== undefined && current !== id) void update();
+      current = id;
+    };
+    socket.onclose = () => setTimeout(connect, 500);
+  }
+  connect();
 }

@@ -1,0 +1,725 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { rm } from "node:fs/promises";
+import { dev, publish, start } from "../src/cli";
+
+let root: string;
+const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
+
+beforeEach(() => {
+  root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
+});
+afterEach(() => rm(root, { force: true, recursive: true }));
+
+type Get = (path: string, init?: RequestInit) => Promise<Response>;
+async function onBothServers(check: (get: Get) => Promise<void>) {
+  await publish(root);
+  for (const open of [start, dev]) {
+    using server = await open(root, 0);
+    await check((path, init) => fetch(new URL(path, server.url), { redirect: "manual", ...init }));
+  }
+}
+
+test("dynamic pages read params, set their own metadata and never shadow a fixed page", async () => {
+  await write(
+    "site.tsx",
+    `import { notFound } from "halftonejs";
+    export default { origin: "https://example.org", layout: ({path, children}) => <main data-path={path}>{children}</main>, pages: [
+      { path: "/", title: "Home", body: "Home" },
+      { path: "/shows/new/", title: "New", body: "Add a show" },
+      { path: "/shows/[city]", title: "Show", body: null, render(request, { params }) {
+        if (params.city === "nowhere") return notFound;
+        return { title: params.city + " & co", description: "In " + params.city, status: 203,
+          headers: { "X-City": "yes", Vary: "Cookie" }, body: <h1>{params.city}</h1> };
+      }},
+      { path: "/[team]/new/", title: "Team", body: null, render: (request, { params }) => params.team },
+      { path: "/404", title: "Missing", body: "Nothing here" },
+    ]}`,
+  );
+  await onBothServers(async (get) => {
+    const oslo = await get("/shows/S%C3%A3o%20Paulo%3Cb%3E/");
+    expect(oslo.status).toBe(203);
+    expect(oslo.headers.get("x-city")).toBe("yes");
+    expect(oslo.headers.get("vary")).toBe("Accept-Encoding, Cookie");
+    expect((await get("/shows/Oslo", { method: "POST" })).status).toBe(308);
+    const html = await oslo.text();
+    expect(html).toContain("<title>São Paulo&lt;b> &amp; co</title>");
+    expect(html).toContain("<h1>São Paulo&lt;b></h1>");
+    expect(html).toContain('content="In São Paulo');
+    expect(html).toContain('href="https://example.org/shows/S%C3%A3o%20Paulo%3Cb%3E/"');
+    expect(await (await get("/shows/new/")).text()).toContain("Add a show");
+    expect(await (await get("/crew/new/")).text()).toContain("crew");
+    const moved = await get("/shows/Oslo?day=1");
+    expect(moved.status).toBe(308);
+    expect(moved.headers.get("location")).toBe("/shows/Oslo/?day=1");
+    for (const path of ["/shows/nowhere/", "/shows/a/b/", "/shows//", "/shows/%E0%A4%A/"]) {
+      const missing = await get(path);
+      expect(missing.status).toBe(404);
+      expect(await missing.text()).toContain("Nothing here");
+    }
+    expect(await (await get("/sitemap.xml")).text()).not.toContain("city");
+  });
+  expect([...new Bun.Glob("dist/**/*city*").scanSync({ cwd: root })]).toEqual([]);
+});
+
+test("forms work without JavaScript, keep errors on the page and reject other sites", async () => {
+  await write(
+    "site.tsx",
+    `import { redirect } from "halftonejs";
+    export default { pages: [{ path: "/", title: "Guests", body: null,
+      render: (request, { cookies, result }) => <p>{result?.error ?? "Hello " + (cookies.get("name") ?? "stranger")}</p>,
+      async action(request, { cookies }) {
+        const name = (await request.formData()).get("name");
+        if (name === "away") return redirect("/elsewhere/");
+        if (!name) return { error: "Enter a name" };
+        cookies.set("name", name);
+      }
+    }, { path: "/static/", title: "Static", body: "Static" }]}`,
+  );
+  await onBothServers(async (get) => {
+    const post = (name: string, headers: HeadersInit = {}) =>
+      get("/?from=form", { method: "POST", body: new URLSearchParams({ name }), headers });
+    const saved = await post("Ada", { "Sec-Fetch-Site": "same-origin" });
+    expect(saved.status).toBe(303);
+    expect(saved.headers.get("location")).toBe("/?from=form");
+    const cookie = saved.headers.get("set-cookie")!;
+    expect(cookie).toContain("name=Ada");
+    expect(await (await get("/", { headers: { Cookie: cookie.split(";")[0] } })).text()).toContain("Hello Ada");
+    expect(await (await get("/")).text()).toContain("Hello stranger");
+    const invalid = await post("");
+    expect(await invalid.text()).toContain("Enter a name");
+    expect(invalid.headers.get("set-cookie")).toBeNull();
+    expect((await post("away")).headers.get("location")).toBe("/elsewhere/");
+    for (const headers of [
+      { "Sec-Fetch-Site": "cross-site" } as HeadersInit,
+      { "Sec-Fetch-Site": "same-site" },
+      { Origin: "https://evil.example" },
+      { Origin: "null" },
+    ])
+      expect((await post("Eve", headers)).status).toBe(403);
+    expect((await get("/static/", { method: "POST" })).status).toBe(405);
+  });
+});
+
+test("shared pages hide the visitor, refresh in the background and survive a failed refresh", async () => {
+  const state = { renders: 0, fail: false, status: 200, headers: "" };
+  Reflect.set(globalThis, root, state);
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await write(
+      "site.tsx",
+      `const state = globalThis[import.meta.dir];
+      export default { pages: [{ path: "/", title: "News", body: null, revalidate: 0.15, async render(request, context) {
+        const count = ++state.renders;
+        state.headers += request.headers.get("cookie") ?? "";
+        await Bun.sleep(5);
+        if (state.fail) throw Error("Feed is down");
+        return { status: state.status, body: "Render " + count + new URL(request.url).search + (context.result ?? "") };
+      }, action: async request => (await request.text()) || undefined },
+      { path: "/private/", title: "", body: null, revalidate: 1, render: (request, { cookies }) => cookies.get("a") }]}`,
+    );
+    await publish(root);
+    using server = await start(root, 0);
+    const get = (path = "/", init?: RequestInit) => fetch(new URL(path, server.url), init);
+    const text = async (path?: string) => (await get(path)).text();
+    const all = await Promise.all(
+      Array.from({ length: 5 }, () => get("/", { headers: { Cookie: "session=secret" } })),
+    );
+    for (const res of all) expect(await res.text()).toContain("Render 1");
+    expect(state.headers).toBe("");
+    const etag = all[0].headers.get("etag")!;
+    expect((await get("/", { headers: { "If-None-Match": etag } })).status).toBe(304);
+    expect(await text("/?q")).toContain("Render 2?q");
+    await Bun.sleep(200);
+    expect(await text()).toContain("Render 1");
+    await Bun.sleep(40);
+    expect(await text()).toContain("Render 3");
+    state.fail = true;
+    await Bun.sleep(200);
+    expect(await text()).toContain("Render 3");
+    await Bun.sleep(40);
+    expect(await text()).toContain("Render 3");
+    expect(log).toHaveBeenCalledTimes(1);
+    state.fail = false;
+    expect((await get("/", { method: "POST", redirect: "manual" })).status).toBe(303);
+    const reply = await get("/", { method: "POST", body: "Thanks", headers: { Cookie: "session=secret" } });
+    expect(await reply.text()).toContain("Thanks");
+    expect(state.headers).toBe("");
+    const latest = state.renders + 1;
+    expect(await text()).toContain("Render " + latest);
+    state.status = 503;
+    await get("/", { method: "POST", redirect: "manual" });
+    expect((await get()).status).toBe(503);
+    state.status = 200;
+    expect((await get()).status).toBe(200);
+    expect((await get("/private/")).status).toBe(500);
+  } finally {
+    Reflect.deleteProperty(globalThis, root);
+  }
+});
+
+test("endpoints accept every method, read params and pick up edits in dev", async () => {
+  await write("site.tsx", 'export default { pages: [{ path: "/", title: "Home", body: "Home" }] }');
+  const source = `export const GET = (request, { params }) => Response.json({ id: params.id, version: 1 });
+    export async function PUT(request, { params, cookies }) {
+      cookies.set("seen", params.id);
+      return new Response(await request.text(), { status: 201 });
+    }`;
+  await write("api/items/[id].ts", source);
+  await onBothServers(async (get) => {
+    expect(await (await get("/api/items/a%2Fb")).json()).toEqual({ id: "a/b", version: 1 });
+    const saved = await get("/api/items/7", { method: "PUT", body: "Saved" });
+    expect(saved.status).toBe(201);
+    expect(await saved.text()).toBe("Saved");
+    expect(saved.headers.get("set-cookie")).toContain("seen=7");
+    const denied = await get("/api/items/7", { method: "DELETE" });
+    expect(denied.status).toBe(405);
+    expect(denied.headers.get("allow")).toBe("GET, PUT, HEAD");
+    expect((await get("/api/items/7", { method: "HEAD" })).status).toBe(200);
+  });
+  using server = dev(root, 0);
+  const version = async () => (await (await fetch(new URL("/api/items/1", server.url))).json()).version;
+  expect(await version()).toBe(1);
+  await write("api/items/[id].ts", source.replace("version: 1", "version: 2"));
+  expect(await version()).toBe(2);
+});
+
+test("rejects routes that could never work before replacing the published site", async () => {
+  const page = (extra: string) =>
+    write(
+      "site.tsx",
+      `export default { pages: [{ path: "/", title: "Home", body: "Home" }, { title: "", body: null, ${extra} }] }`,
+    );
+  for (const extra of [
+    'path: "/[a]/[a]/", render: () => ""',
+    'path: "/[a]/"',
+    'path: "/x/", action() {}',
+    'path: "/x/", revalidate: 5',
+    'path: "/x/", revalidate: 0, render: () => ""',
+  ]) {
+    await page(extra);
+    await expect(publish(root)).rejects.toThrow(/route|needs render/);
+  }
+  await page('path: "/[a]/", render: () => "" }, { path: "/[b]/", title: "", body: null, render: () => ""');
+  await expect(publish(root)).rejects.toThrow("same addresses");
+});
+
+test("navigation hints ship no executable script", async () => {
+  await write(
+    "site.tsx",
+    `export default { prefetch: true, viewTransitions: true, maxClientBytes: 0,
+      pages: [{ path: "/", title: "Home", body: "Home" }] }`,
+  );
+  await publish(root);
+  const html = await Bun.file(root + "/dist/index.html").text();
+  const rules = JSON.parse(html.match(/<script type="speculationrules">(.+?)<\/script>/)![1]);
+  expect(rules.prefetch[0].eagerness).toBe("moderate");
+  expect(html).toContain("@view-transition");
+  expect(html).not.toContain("dev.js");
+});
+
+test("open tabs hear about a broken build once, then the fix, and strangers hear nothing", async () => {
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  const source = `export default { pages: [{ path: "/", title: "Home", body: "Ready" },
+    { path: "/live/", title: "Live", body: null, render: () => "Now" }] }`;
+  await write("site.tsx", source);
+  const server = dev(root, 0);
+  try {
+    let build = "";
+    for (const path of ["/", "/live/"]) {
+      const res = await fetch(new URL(path, server.url));
+      expect(await res.text()).toContain('src="/_halftone/dev.js"');
+      build = res.headers.get("server-timing")!;
+    }
+    const url = new URL("/_halftone/dev.js", server.url);
+    const open = (origin: string) => {
+      const socket = new WebSocket(url.href.replace("http", "ws"), { headers: { Origin: origin } } as never);
+      const messages: { id?: string; error?: string }[] = [];
+      socket.onmessage = ({ data }) => messages.push(JSON.parse(data));
+      return { socket, messages };
+    };
+    const until = async (ready: () => boolean) => {
+      for (let i = 0; i < 100 && !ready(); i++) await Bun.sleep(30);
+      expect(ready()).toBe(true);
+    };
+    const stranger = open("https://evil.example");
+    const { socket, messages } = open(url.origin);
+    await until(() => messages.length === 1);
+    const first = messages[0].id;
+    expect(build).toBe(`halftone;desc="${first}"`);
+    await write("site.tsx", "export default {");
+    await until(() => messages.length === 2);
+    expect(messages[1].error).toContain("site.tsx");
+    await Bun.sleep(700);
+    expect(messages).toHaveLength(2);
+    expect(log).toHaveBeenCalledTimes(1);
+    await write("site.tsx", source.replace("Ready", "Fixed"));
+    await until(() => messages.length === 3);
+    expect(messages[2].id).not.toBe(first);
+    expect(stranger.messages).toEqual([]);
+    socket.close();
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("a slow part streams after the page, brings its islands and waits its turn when nested", async () => {
+  await write("tag.ts", "export default el => { el.title = 'ready' }");
+  await write(
+    "site.tsx",
+    `import { createContext } from "preact";
+    import { useContext } from "preact/hooks";
+    import { Defer, enhance } from "halftonejs";
+    const Tag = enhance(import.meta, ({ name }) => <b>{name}</b>, "./tag.ts");
+    const Theme = createContext("light");
+    const Themed = () => <i>{useContext(Theme)}</i>;
+    const slow = (request) => <Theme.Provider value="dark"><h1>Shell</h1>
+      <Defer fallback={<p>Loading</p>}>{async () => {
+        await Bun.sleep(120);
+        return <><Tag name="<Slow>"/><Themed/><Defer fallback="Inner">{async () => <em>Nested</em>}</Defer></>;
+      }}</Defer>
+      <Defer fallback="Wait" error={<p>Sorry</p>}>{async () => {
+        if (new URL(request?.url ?? "http://x").search) throw Error("Down");
+        return "Fine";
+      }}</Defer></Theme.Provider>;
+    export default { pages: [
+      { path: "/", title: "Static", body: slow() },
+      { path: "/live/", title: "Live", body: <Tag name=""/>, render: slow },
+      { path: "/shared/", title: "Shared", body: <Tag name=""/>, revalidate: 60, render: slow },
+    ]}`,
+  );
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  await onBothServers(async (get) => {
+    for (const path of ["/", "/shared/"]) {
+      const whole = await (await get(path)).text();
+      expect(whole).toContain("&lt;Slow>");
+      expect(whole).toContain("<i>dark</i>");
+      expect(whole).toContain("<em>Nested</em>");
+      expect(whole).toContain("Fine");
+      expect(whole).not.toMatch(/Loading|Inner|data-defer|<template/);
+    }
+    for (const encoding of ["identity", "gzip"]) {
+      const res = await get("/live/?fail", { headers: { "Accept-Encoding": encoding } });
+      expect(res.headers.get("content-encoding")).toBe(encoding === "gzip" ? "gzip" : null);
+      const parts: string[] = [];
+      const times: number[] = [];
+      for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) {
+        parts.push(chunk);
+        times.push(performance.now());
+      }
+      expect(times.at(-1)! - times[0]).toBeGreaterThan(80);
+      expect(parts[0]).toContain("Shell");
+      expect(parts[0]).toContain("Loading");
+      expect(parts[0]).toMatch(/<script type="module" async src="[^"]+"><\/script>/);
+      const html = parts.join("");
+      expect(html.indexOf("<p>Sorry</p>")).toBeLessThan(html.indexOf("&lt;Slow>"));
+      expect(html.indexOf("&lt;Slow>")).toBeLessThan(html.indexOf("Nested"));
+      expect(html).toContain("<i>dark</i>");
+      expect(html).not.toContain("Down");
+      expect(html.endsWith("</body></html>")).toBe(true);
+    }
+    expect((await get("/live/", { method: "HEAD" })).status).toBe(200);
+  });
+  expect(log).toHaveBeenCalled();
+});
+
+test("dev islands get a bundle that keeps state, and production does not", async () => {
+  await write("part.tsx", 'import { useState } from "preact/hooks";\nexport default function Part() {\n  const [n] = useState(1);\n  return <b>{n}</b>;\n}');
+  await write(
+    "counter.tsx",
+    'import { island } from "halftonejs"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter);',
+  );
+  await write(
+    "lazy.tsx",
+    'import { island } from "halftonejs"; import Part from "./part"; const Lazy = () => <Part />; export default island(import.meta, Lazy, "visible");',
+  );
+  await write(
+    "site.tsx",
+    'import C from "./counter"; import L from "./lazy"; export default { maxClientBytes: 20000, pages: [{ path: "/", title: "", body: <><C/><L/></> }] }',
+  );
+  await publish(root);
+  using server = dev(root, 0);
+  const scripts = async () => {
+    const html = await (await fetch(server.url)).text();
+    return html.match(/type="module" src="(\/_halftone\/(?!dev)[^"]+)"/)![1];
+  };
+  const first = await scripts();
+  expect(await Bun.file(root + "/dist" + first).exists()).toBe(false);
+  const code = await (await fetch(new URL(first, server.url))).text();
+  expect(code).toContain("$RefreshReg$(Counter, ");
+  const runtime = code.match(/"(\/_halftone\/refresh-[^"]+)"/)![1];
+  expect((await fetch(new URL(runtime, server.url))).status).toBe(200);
+  const chunks = [code];
+  for (const [, url] of code.matchAll(/from "(\/_halftone\/[^"]+)"/g))
+    chunks.push(await (await fetch(new URL(url, server.url))).text());
+  expect(chunks.length).toBeGreaterThan(1);
+  for (const chunk of chunks) {
+    if (chunk.includes("$halftone.modules")) expect(chunk).toContain(`import "${runtime}"`.replace(" ", ""));
+  }
+  await write("part.tsx", "export default function Part() { return <b>changed</b> }");
+  expect(await scripts()).not.toBe(first);
+});
+
+test("useId values stay unique across shell, Defer parts and multiple island instances", async () => {
+  await write(
+    "field.tsx",
+    `import { useId } from "preact/hooks";
+    import { island } from "halftonejs";
+    function Field({ label }: { label: string }) {
+      const id = useId();
+      return <label for={id}>{label}<input id={id} /></label>;
+    }
+    export default island(import.meta, Field);`,
+  );
+  await write(
+    "site.tsx",
+    `import { useId } from "preact/hooks";
+    import { Defer } from "halftonejs";
+    import Field from "./field";
+    function ServerField({ name }: { name: string }) {
+      const id = useId();
+      return <span data-id={id}>{name}</span>;
+    }
+    const page = () => <>
+      <ServerField name="shell" />
+      <Field label="a" />
+      <Field label="b" />
+      <Defer fallback="...">{async () => <><ServerField name="d0" /><Field label="c" /></>}</Defer>
+      <Defer fallback="...">{async () => <ServerField name="d1" />}</Defer>
+    </>;
+    export default { pages: [
+      { path: "/", title: "Static", body: page() },
+      { path: "/live/", title: "Live", body: <Field label="" />, render: page },
+    ] };`,
+  );
+  await onBothServers(async (get) => {
+    for (const path of ["/", "/live/"]) {
+      const html = await (await get(path)).text();
+      const ids = [...html.matchAll(/(?:data-id|id)="([^"]+)"/g)].map((m) => m[1]);
+      expect(ids.length).toBe(6);
+      expect(new Set(ids).size).toBe(6);
+    }
+    // Even a small streamed shell uses gzip when requested.
+    const gz = await get("/live/", { headers: { "Accept-Encoding": "gzip" } });
+    expect(gz.headers.get("content-encoding")).toBe("gzip");
+  });
+});
+
+test("dev preserves immutable headers on HTML responses from fetch", async () => {
+  await write(
+    "site.tsx",
+    `export default { pages: [
+      { path: "/", title: "Home", body: "Home" },
+      { path: "/proxy/", title: "Proxy", body: null, render: async () => {
+        const res = new Response("<h1>Upstream</h1>", { headers: { "Content-Type": "text/html" } });
+        Object.defineProperty(res, "headers", { value: Object.assign(new Headers(res.headers), {
+          set() { throw new TypeError("Headers are immutable"); },
+        }) });
+        return res;
+      }},
+    ] };`,
+  );
+  using server = dev(root, 0);
+  const res = await fetch(new URL("/proxy/", server.url));
+  expect(res.status).toBe(200);
+  expect(res.headers.get("server-timing")).toContain("halftone;desc=");
+  expect(await res.text()).toBe("<h1>Upstream</h1>");
+});
+
+test("dev tracks enhance client versions separately from islands so unchanged enhance controls stay mounted", async () => {
+  await write("enh.ts", "export default function attach(el) { el.dataset.v = '1'; return () => {}; }");
+  await write(
+    "widget.tsx",
+    'import { useState } from "preact/hooks"; import { island } from "halftonejs"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>{n}</b>; });',
+  );
+  await write(
+    "site.tsx",
+    `import { enhance } from "halftonejs";
+    import Widget from "./widget";
+    const Enh = enhance(import.meta, () => <button>Go</button>, "./enh.ts");
+    export default { pages: [{ path: "/", title: "", body: <><Enh /><Widget /></> }] };`,
+  );
+  using server = dev(root, 0);
+  const entryCode = async () => {
+    const html = await (await fetch(server.url)).text();
+    const url = html.match(/type="module" src="(\/_halftone\/(?!dev)[^"]+)"/)![1];
+    return await (await fetch(new URL(url, server.url))).text();
+  };
+  const v1 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
+  expect(v1).toBeTruthy();
+  await write(
+    "widget.tsx",
+    'import { useState } from "preact/hooks"; import { island } from "halftonejs"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>v2:{n}</b>; });',
+  );
+  const v2 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
+  expect(v2).toBe(v1);
+  await write("enh.ts", "export default function attach(el) { el.dataset.v = '2'; return () => {}; }");
+  const v3 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
+  expect(v3).not.toBe(v2);
+});
+
+test("middleware guards live pages and endpoints, passes locals, sets cookies and keeps revalidate anonymous", async () => {
+  await write(
+    "api/me.ts",
+    `export const GET = (req, { locals, cookies }) => {
+      cookies.set("api", "1");
+      return Response.json({ user: locals.user });
+    };`,
+  );
+  await write(
+    "site.tsx",
+    `import { notFound, redirect } from "halftonejs";
+    export default {
+      async middleware(request, { cookies, locals }, next) {
+        const path = new URL(request.url).pathname;
+        if (path === "/hidden/") return notFound;
+        const user = cookies.get("user");
+        if (path.startsWith("/app/") && !user) return redirect("/login/");
+        locals.user = user ?? "guest";
+        cookies.set("mw", "yes");
+        const res = await next();
+        res.headers.set("X-Guard", "ok");
+        return res;
+      },
+      pages: [
+        { path: "/", title: "Home", body: "Static" },
+        { path: "/login/", title: "Login", body: "Please sign in" },
+        { path: "/app/", title: "App", body: null, render: (_, { locals }) => "User:" + locals.user },
+        { path: "/hidden/", title: "Hidden", body: null, render: () => "Secret" },
+        { path: "/shared/", title: "Shared", body: null, revalidate: 60, render: (_, { locals }) => "Shared:" + String(locals.user) },
+        { path: "/404", title: "Missing", body: "Custom 404" },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    const denied = await get("/app/");
+    expect(denied.status).toBe(303);
+    expect(denied.headers.get("location")).toBe("/login/");
+    const allowed = await get("/app/", { headers: { Cookie: "user=ada" } });
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get("x-guard")).toBe("ok");
+    expect(allowed.headers.get("set-cookie")).toContain("mw=yes");
+    expect(await allowed.text()).toContain("User:ada");
+    const hidden = await get("/hidden/");
+    expect(hidden.status).toBe(404);
+    expect(await hidden.text()).toContain("Custom 404");
+    const shared = await get("/shared/", { headers: { Cookie: "user=ada" } });
+    expect(shared.headers.get("x-guard")).toBe("ok");
+    expect(shared.headers.get("set-cookie")).toContain("mw=yes");
+    expect(await shared.text()).toContain("Shared:undefined");
+    const api = await get("/api/me", { headers: { Cookie: "user=ada" } });
+    expect(api.headers.get("x-guard")).toBe("ok");
+    expect(api.headers.getSetCookie().join(";")).toContain("mw=yes");
+    expect(api.headers.getSetCookie().join(";")).toContain("api=1");
+    expect(await api.json()).toEqual({ user: "ada" });
+  });
+});
+
+test("pages can nest one or more layouts or opt out of the site layout", async () => {
+  await write(
+    "site.tsx",
+    `const SiteLayout = ({ path, children }) => <div data-site={path}>{children}</div>;
+    const DocsLayout = ({ children }) => <section data-docs="">{children}</section>;
+    const InnerLayout = ({ children }) => <article data-inner="">{children}</article>;
+    export default {
+      layout: SiteLayout,
+      pages: [
+        { path: "/", title: "Home", body: "Home" },
+        { path: "/docs/", title: "Docs", layout: DocsLayout, body: "Guide" },
+        { path: "/docs/deep/", title: "Deep", layout: [DocsLayout, InnerLayout], body: "Deep" },
+        { path: "/bare/", title: "Bare", layout: false, body: "Bare", render: () => "Bare live" },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    const docs = await (await get("/docs/")).text();
+    expect(docs).toContain('<div data-site="/docs/"><section data-docs>Guide</section></div>');
+    const deep = await (await get("/docs/deep/")).text();
+    expect(deep).toContain(
+      '<div data-site="/docs/deep/"><section data-docs><article data-inner>Deep</article></section></div>',
+    );
+    const bare = await (await get("/bare/")).text();
+    expect(bare).toContain("<body>Bare live</body>");
+    expect(bare).not.toContain("data-site");
+  });
+});
+
+test("catch-all routes match multi-segment pages and endpoints with proper precedence and validation", async () => {
+  await write("api/files/[...path].ts", "export const GET = (_, { params }) => Response.json(params.path);");
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://example.org",
+      pages: [
+        { path: "/", title: "Home", body: "Home" },
+        { path: "/docs/intro/", title: "Intro", body: "Fixed intro" },
+        { path: "/docs/[section]/", title: "Section", body: null, render: (_, { params }) => "Section:" + params.section },
+        { path: "/docs/[...slug]/", title: "Docs", body: null, render: (_, { params }) => "Catch:" + params.slug },
+        { path: "/404", title: "404", body: "Not here" },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    expect(await (await get("/docs/intro/")).text()).toContain("Fixed intro");
+    expect(await (await get("/docs/routing/")).text()).toContain("Section:routing");
+    expect(await (await get("/docs/guides/getting%20started/")).text()).toContain("Catch:guides/getting started");
+    const moved = await get("/docs/a/b?x=1");
+    expect(moved.status).toBe(308);
+    expect(moved.headers.get("location")).toBe("/docs/a/b/?x=1");
+    expect((await get("/docs/a//b/")).status).toBe(404);
+    expect((await get("/docs/%E0%A4%A/b/")).status).toBe(404);
+    expect((await get("/docs/a/b/", { method: "POST" })).status).toBe(405);
+    expect(await (await get("/api/files/a/b%20c/d.txt")).json()).toBe("a/b c/d.txt");
+    expect(await (await get("/sitemap.xml")).text()).not.toContain("slug");
+  });
+  await write(
+    "site.tsx",
+    'export default { pages: [{ path: "/", title: "", body: "" }, { path: "/docs/[...slug]/edit/", title: "", body: null, render: () => "" }] }',
+  );
+  await expect(publish(root)).rejects.toThrow("Invalid route");
+  await write(
+    "site.tsx",
+    'export default { pages: [{ path: "/", title: "", body: "" }, { path: "/docs/[...a]/", title: "", body: null, render: () => "" }, { path: "/docs/[...b]/", title: "", body: null, render: () => "" }] }',
+  );
+  await expect(publish(root)).rejects.toThrow("same addresses");
+});
+
+test("custom /500 page serves production errors without appearing in sitemap or direct routes", async () => {
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://example.org",
+      pages: [
+        { path: "/", title: "Home", body: "Home" },
+        { path: "/boom/", title: "Boom", body: null, render() { throw new Error("kaboom"); } },
+        { path: "/500", title: "Oops", body: <h1>Custom 500</h1> },
+      ],
+    };`,
+  );
+  await publish(root);
+  const sitemap = await Bun.file(root + "/dist/sitemap.xml").text();
+  expect(sitemap).not.toContain("500");
+  expect(await Bun.file(root + "/dist/500.html").text()).toContain('content="noindex"');
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  using server = await start(root, 0);
+  const boom = await fetch(new URL("/boom/", server.url));
+  expect(boom.status).toBe(500);
+  expect(boom.headers.get("cache-control")).toBe("no-store");
+  expect(await boom.text()).toContain("<h1>Custom 500</h1>");
+  expect((await fetch(new URL("/500.html", server.url))).status).toBe(404);
+  expect(log).toHaveBeenCalled();
+});
+
+test("halftone init scaffolds a buildable site and refuses non-empty directories", async () => {
+  const { init } = await import("../src/init");
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const target = root + "/starter";
+  await init(target);
+  await expect(init(target)).rejects.toThrow("non-empty");
+  await mkdir(target + "/node_modules", { recursive: true });
+  await symlink(import.meta.dir + "/..", target + "/node_modules/halftonejs");
+  await symlink(import.meta.dir + "/../node_modules/preact", target + "/node_modules/preact");
+  // Running the CLI from a plain folder with no ancestor tsconfig.json must also work.
+  const plain = "/tmp/halftone-cli-" + Bun.randomUUIDv7();
+  await mkdir(plain, { recursive: true });
+  try {
+    const cliInit = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "init", "from-cli"], {
+      cwd: plain,
+    });
+    expect(cliInit.exitCode).toBe(0);
+    const cliBuild = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "build", target], {
+      cwd: plain,
+    });
+    expect(cliBuild.exitCode).toBe(0);
+  } finally {
+    await rm(plain, { force: true, recursive: true });
+  }
+  using server = await start(target, 0);
+  expect(await (await fetch(server.url)).text()).toContain("Hello from Halftone");
+  expect(await (await fetch(new URL("/about/", server.url))).text()).not.toContain('type="module"');
+  expect(await (await fetch(new URL("/hello/Ada/", server.url))).text()).toContain("Hello Ada");
+});
+
+test("route precedence, fixed-route 405, middleware sync error catch and template literal default export", async () => {
+  await write(
+    "demo.tsx",
+    `import { useState } from "preact/hooks";
+    import { island } from "halftonejs";
+    const sample = \`
+export default function Fake() {}
+\`;
+    export default function Demo() {
+      const [n] = useState(1);
+      return <pre>{sample}{n}</pre>;
+    }`,
+  );
+  await write(
+    "site.tsx",
+    `import { island } from "halftonejs";
+    import Demo from "./demo";
+    const Wrapped = island(import.meta, Demo);
+    export default {
+      async middleware(request, _ctx, next) {
+        if (new URL(request.url).pathname === "/sync-throw/") {
+          return await next().catch(() => new Response("caught", { status: 200 }));
+        }
+        return next();
+      },
+      pages: [
+        { path: "/", title: "Home", body: <Wrapped /> },
+        { path: "/docs/intro/", title: "Intro", body: "Fixed" },
+        { path: "/docs/[section]/[item]/", title: "Item", body: null, render: (_, { params }) => "Param:" + params.section + "/" + params.item },
+        { path: "/docs/reference/[...slug]/", title: "Ref", body: null, render: (_, { params }) => "Ref:" + params.slug, action: () => "act" },
+        { path: "/docs/[...slug]/", title: "Any", body: null, render: (_, { params }) => "Any:" + params.slug, action: () => "any-act" },
+        { path: "/[city]/[...path]/", title: "City", body: null, render: (_, { params }) => "City:" + params.city + "/" + params.path },
+        { path: "/[team]/new/[...rest]/", title: "TeamNew", body: null, render: (_, { params }) => "TeamNew:" + params.team + "/" + params.rest },
+        { path: "/sync-throw/", title: "Throw", body: null, render() { throw new Error("sync"); } },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    expect(await (await get("/docs/reference/start/")).text()).toContain("Ref:start");
+    expect(await (await get("/docs/guide/start/")).text()).toContain("Param:guide/start");
+    expect((await get("/docs/intro/", { method: "POST" })).status).toBe(405);
+    expect(await (await get("/crew/new/page/")).text()).toContain("TeamNew:crew/page");
+    expect(await (await get("/sync-throw/")).text()).toBe("caught");
+  });
+});
+
+test.skipIf(process.platform !== "linux")("workers share a port and clear each other's pages", async () => {
+  await write(
+    "site.tsx",
+    `const start = process.pid; let n = 0;
+    export default { pages: [{ path: "/", title: "", body: null, revalidate: 60, render: () => start + ":" + ++n, action() {} },
+      { path: "/crash/", title: "", body: null, render: () => process.exit(1) }] }`,
+  );
+  await publish(root);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
+    env: { ...process.env, PORT: String(port), WORKERS: "3" },
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  try {
+    for await (const chunk of cli.stdout) if (new TextDecoder().decode(chunk).includes("3 processes")) break;
+    const url = `http://127.0.0.1:${port}/`;
+    const visit = async () => {
+      const seen = new Map<string, number>();
+      for (let i = 0; i < 60; i++) {
+        const html = await (await fetch(url, { headers: { Connection: "close" }, keepalive: false })).text();
+        const [, pid, n] = html.match(/<body>(\d+):(\d+)/)!;
+        seen.set(pid, Number(n));
+      }
+      return seen;
+    };
+    const before = await visit();
+    expect(before.size).toBe(3);
+    expect((await fetch(url, { method: "POST", redirect: "manual" })).status).toBe(303);
+    for (const [pid, n] of await visit()) expect(n).toBe(before.get(pid)! + 1);
+    await fetch(url + "crash/").catch(() => {});
+    await Bun.sleep(1000);
+    expect((await visit()).size).toBe(3);
+  } finally {
+    cli.kill("SIGTERM");
+  }
+  expect(await cli.exited).toBe(0);
+});

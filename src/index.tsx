@@ -1,17 +1,78 @@
-import { createContext, isValidElement, type ComponentChildren, type ComponentType, type JSX } from "preact";
+/** @jsxImportSource preact */
+import {
+  Component,
+  createContext,
+  isValidElement,
+  type ComponentChildren,
+  type ComponentType,
+  type JSX,
+} from "preact";
 import { useContext } from "preact/hooks";
 
+/** What a live page or endpoint knows about the current request. */
+export interface Context<
+  Params extends string = string,
+  Result = unknown,
+  Locals extends Record<string, unknown> = Record<string, unknown>,
+> {
+  /** Decoded values for the [name] and [...name] segments of the path. */
+  params: Record<Params, string>;
+  /** Changes are sent with the response. */
+  cookies: Bun.CookieMap;
+  /** Per-request values set by site middleware. */
+  locals: Locals;
+  /** What the page's action returned, when this render follows a form post. */
+  result?: Result;
+}
+
+/** Shared wrapper around a page's body. */
+export type Layout = ComponentType<{ path: string; children: ComponentChildren }>;
+
+/** Runs around live pages and API endpoints. */
+export type Middleware = (
+  request: Request,
+  context: { cookies: Bun.CookieMap; locals: Record<string, unknown> },
+  next: () => Promise<Response>,
+) => Response | typeof notFound | Promise<Response | typeof notFound>;
+
+/** A live page that also sets its own metadata, status or headers. */
+export interface View {
+  body: ComponentChildren;
+  title?: string;
+  description?: string;
+  head?: ComponentChildren;
+  status?: number;
+  headers?: HeadersInit;
+}
+
+/** Return this from render or action to answer with the site's 404 page. */
+export const notFound: unique symbol = Symbol.for("halftone.notFound") as never;
+
+/** Send the browser elsewhere. The default turns a form post into a GET. */
+export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 = 303) {
+  return new Response(null, { status, headers: { Location: location, "Cache-Control": "no-store" } });
+}
+
+type Reply = ComponentChildren | View | Response | typeof notFound;
+
 export interface Page {
+  /** Use [name] for a dynamic segment, or [...name] as the final segment to match the rest of the path. */
   path: string;
   title: string;
   description?: string;
   /** Loaded after the site stylesheet, only on this route. */
   style?: string;
   head?: ComponentChildren;
+  /** Nested inside the site layout, or false to omit the site layout. */
+  layout?: Layout | readonly Layout[] | false;
   /** Static HTML, also the fallback for a route with live content. */
   body: ComponentChildren;
-  /** Private, per-request server rendering on Bun. */
-  render?: (request: Request) => ComponentChildren | Promise<ComponentChildren>;
+  /** Server rendering on Bun, private to each request unless revalidate is set. */
+  render?(request: Request, context: Context): Reply | Promise<Reply>;
+  /** Handle a form posted to this page. Return data to render it, or nothing to reload the page. */
+  action?(request: Request, context: Context): unknown;
+  /** Share one rendered page between visitors and refresh it in the background after this many seconds. */
+  revalidate?: number;
 }
 
 export interface Site {
@@ -28,7 +89,13 @@ export interface Site {
   /** Generated file contents keyed by site-relative import path. */
   assets?: Record<string, string>;
   head?: ComponentChildren;
-  layout?: ComponentType<{ path: string; children: ComponentChildren }>;
+  /** Load a page when a visitor is about to open its link. "prerender" also runs its scripts. */
+  prefetch?: boolean | "prerender";
+  /** Cross-fade between pages in browsers that support it. */
+  viewTransitions?: boolean;
+  layout?: Layout;
+  /** Runs around live pages and API endpoints for shared guards, headers, and per-request locals. */
+  middleware?: Middleware;
 }
 
 type ImageProps = JSX.IntrinsicElements["img"] & {
@@ -78,8 +145,53 @@ export function ImagePreload({
 type Hydration = "load" | "visible" | "idle";
 export type Mode = Hydration | "enhance";
 
+/** @internal Give a separately rendered subtree its own useId prefix without adding DOM nodes. */
+export class IdScope extends Component<{
+  prefix?: string;
+  mask?: [string, number];
+  children: ComponentChildren;
+}> {
+  __m?: [string, number];
+  render() {
+    this.__m ??= this.props.mask ?? [this.props.prefix!, 0];
+    return this.props.children;
+  }
+}
+
 /** @internal One registry per document, including concurrent server renders. */
-export const Islands = createContext<((path: string, mode: Mode) => number) | null>(null);
+export const Islands = createContext<((path: string, mode: Mode) => [number, [string, number]]) | null>(null);
+
+type Start = {
+  (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object): number;
+  streams: boolean;
+};
+/** @internal Collects slow parts of the document being rendered. */
+export const Deferred = createContext<Start | null>(null);
+
+/**
+ * Send the rest of a live page right away and this part when it is ready.
+ * Static and shared pages wait for it instead. The error replaces the fallback if a streamed part fails.
+ */
+export function Defer(
+  {
+    children,
+    fallback = null,
+    error = null,
+  }: {
+    children: () => ComponentChildren | Promise<ComponentChildren>;
+    fallback?: ComponentChildren;
+    error?: ComponentChildren;
+  },
+  context: object = {},
+) {
+  const start = useContext(Deferred);
+  if (!start || !useContext(Islands)) throw new Error("Use Defer inside a page and outside islands");
+  return (
+    <div data-defer={start(children, error, context)} style="display:contents">
+      {start.streams ? fallback : null}
+    </div>
+  );
+}
 
 function interactive<P extends object>(
   Component: ComponentType<P>,
@@ -89,7 +201,7 @@ function interactive<P extends object>(
   return function Island(props: P) {
     const register = useContext(Islands);
     if (!register) throw new Error("An island must be rendered inside a page, outside other islands");
-    const id = register(path, mode);
+    const [id, mask] = register(path, mode);
     const data = JSON.stringify(props, (key, value) => {
       if (
         value === null ||
@@ -105,10 +217,11 @@ function interactive<P extends object>(
       }
       throw new TypeError(`${path}: island prop "${key}" must be JSON data`);
     });
+    const rendered = <Component {...JSON.parse(data)} />;
     return (
-      <div data-island={id} data-props={data}>
+      <div data-island={id} data-scope={mode === "enhance" ? undefined : mask[0]} data-props={data}>
         <Islands.Provider value={null}>
-          <Component {...JSON.parse(data)} />
+          {mode === "enhance" ? rendered : <IdScope mask={mask}>{rendered}</IdScope>}
         </Islands.Provider>
       </div>
     );
