@@ -109,7 +109,11 @@ import Counter from "./counter";
 
 export default {
   style: "style.css",
-  head: <link rel="icon" href="./mark.svg" type="image/svg+xml" />,
+  meta: {
+    title: { default: "Bloodjet Site", template: "%s · Bloodjet Site" },
+    description: "Built with Bloodjet.",
+    icons: { icon: { url: "./mark.svg", type: "image/svg+xml" } },
+  },
   prefetch: true,
   viewTransitions: true,
   layout: ({ path, children }) => (
@@ -126,7 +130,7 @@ export default {
   pages: [
     {
       path: "/",
-      title: "Bloodjet Site",
+      meta: { title: { absolute: "Bloodjet Site" } },
       body: (
         <>
           <h1>Hello from Bloodjet</h1>
@@ -137,7 +141,7 @@ export default {
     },
     {
       path: "/about/",
-      title: "About",
+      meta: { title: "About" },
       body: (
         <>
           <h1>About</h1>
@@ -147,10 +151,10 @@ export default {
     },
     {
       path: "/hello/[name]/",
-      title: "Hello",
+      meta: { title: "Hello" },
       body: null,
       render: (_, { params, result }: Context<"name", string>) => ({
-        title: \`Hello \${params.name}\`,
+        meta: { title: \`Hello \${params.name}\` },
         status: result ? 422 : 200,
         body: (
           <>
@@ -171,12 +175,12 @@ export default {
     },
     {
       path: "/500",
-      title: "Server error · Bloodjet",
+      meta: { title: { absolute: "Server error · Bloodjet" } },
       body: <><h1>Server error</h1><a href="/">Back home</a></>,
     },
     {
       path: "/404",
-      title: "Page not found",
+      meta: { title: "Page not found" },
       body: (
         <>
           <h1>Page not found</h1>

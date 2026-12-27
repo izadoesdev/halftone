@@ -15,7 +15,9 @@ import type {
   StaticGenerationConfig,
 } from "./rules";
 
-export type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, StaticGenerationConfig };
+import type { Metadata, WebManifest } from "./seo";
+export type { HeaderRule, Metadata, RedirectRule, RewriteRule, RuleCondition, StaticGenerationConfig, WebManifest };
+export { withMeta } from "./seo";
 
 /** What a live page or endpoint knows about the current request. */
 export interface Context<
@@ -34,7 +36,7 @@ export interface Context<
 }
 
 /** Shared wrapper around a page's body. */
-export type Layout = ComponentType<{ path: string; children: ComponentChildren }>;
+export type Layout = ComponentType<{ path: string; children: ComponentChildren }> & { meta?: Metadata };
 
 /** Return this from render, action, or middleware to answer with the site's 404 page. */
 export const notFound: unique symbol = Symbol.for("bloodjet.notFound") as never;
@@ -55,8 +57,7 @@ export type Middleware = (
 /** A live page that also sets its own metadata, status or headers. */
 export interface View {
   body: ComponentChildren;
-  title?: string;
-  description?: string;
+  meta?: Metadata;
   head?: ComponentChildren;
   status?: number;
   headers?: HeadersInit;
@@ -72,8 +73,7 @@ type Reply = ComponentChildren | View | Response | StatusSymbol;
 export interface Page {
   /** Use [name] for a dynamic segment, [...name] for a catch-all, or [[...name]] for an optional catch-all. */
   path: string;
-  title: string;
-  description?: string;
+  meta?: Metadata;
   /** Loaded after the site stylesheet, only on this route. */
   style?: string;
   head?: ComponentChildren;
@@ -91,9 +91,10 @@ export interface Page {
 
 export interface Site {
   pages: Page[];
-  lang?: string;
-  description?: string;
-  /** Absolute public origin for canonical links and sitemap.xml. */
+  meta?: Metadata;
+  manifest?: WebManifest;
+  preview?: boolean;
+  /** Absolute public origin for canonical links, Open Graph URLs, breadcrumbs, and sitemaps. */
   origin?: string;
   style?: string;
   /** Fail the build when a page exceeds this many initial bundled and inline JS bytes before compression. */

@@ -10,21 +10,36 @@
   },
   "homepage": "https://github.com/izadoesdev/halftone#readme",
   "bugs": "https://github.com/izadoesdev/halftone/issues",
-  "keywords": ["bun", "preact", "static-site-generator", "islands", "ssr", "web-framework", "bloodjet"],
+  "keywords": [
+    "bun",
+    "preact",
+    "static-site-generator",
+    "islands",
+    "ssr",
+    "web-framework",
+    "bloodjet"
+  ],
   "type": "module",
-  "sideEffects": ["*.css", "./src/refresh.client.ts"],
+  "sideEffects": [
+    "*.css",
+    "./src/refresh.client.ts"
+  ],
   "exports": {
     ".": "./src/index.tsx",
     "./build": "./src/public-build.ts",
     "./prefetch": "./src/prefetch.ts",
-    "./server": "./src/public-server.ts"
+    "./server": "./src/public-server.ts",
+    "./seo": "./src/seo-entry.ts"
   },
-  "files": ["src", "native"],
+  "files": [
+    "src",
+    "native"
+  ],
   "bin": {
     "bloodjet": "./src/cli.ts"
   },
   "engines": {
-    "bun": ">=1.4.5"
+    "bun": ">=1.5.0"
   },
   "scripts": {
     "dev": "bun src/cli.ts dev example",

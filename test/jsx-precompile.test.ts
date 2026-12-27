@@ -236,8 +236,8 @@ test("precompiled server JSX works end-to-end with useId, Defer, and island in b
     );
     export default {
       pages: [
-        { path: "/", title: "Pre", body: view("<Static>") },
-        { path: "/live/", title: "Live", body: <Counter label="" />, render: (req) => view(new URL(req.url).searchParams.get("q") ?? "<Live>") },
+        { path: "/", meta: { title: "Pre" }, body: view("<Static>") },
+        { path: "/live/", meta: { title: "Live" }, body: <Counter label="" />, render: (req) => view(new URL(req.url).searchParams.get("q") ?? "<Live>") },
       ],
     };`,
   );

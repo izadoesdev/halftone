@@ -250,12 +250,15 @@ export function mergeVary(existing: string | null, added: string | null): string
   return out.join(", ");
 }
 
-export function fileHeaders(key: string, localAssetPrefix = "/_bloodjet/", revalidate = "no-cache") {
+export function fileHeaders(key: string, localAssetPrefix = "/_bloodjet/", revalidate = "no-cache", preview = false) {
   const immutable = key.startsWith(localAssetPrefix) || key.startsWith("/_bloodjet/");
   return {
-    "Content-Type": Bun.file(key).type,
+    "Content-Type": key.endsWith(".webmanifest")
+      ? "application/manifest+json;charset=utf-8"
+      : Bun.file(key).type,
     "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
     "X-Content-Type-Options": "nosniff",
+    ...(preview && key.endsWith(".html") ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
   };
 }
 

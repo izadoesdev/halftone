@@ -28,12 +28,12 @@ test("CLI rejects unknown engines and --engine blood rejects live sites and miss
 
   await write(
     "site.tsx",
-    'export default { pages: [{ path: "/", title: "Live", body: "Home", render: () => "Now" }] }',
+    'export default { pages: [{ path: "/", meta: { title: "Live" }, body: "Home", render: () => "Now" }] }',
   );
   await publish(root);
   await expect(prepareBloodIndex(root)).rejects.toThrow("static sites only");
 
-  await write("site.tsx", 'export default { pages: [{ path: "/", title: "Static", body: "Home" }] }');
+  await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Static" }, body: "Home" }] }');
   await write("api/ping.ts", 'export const GET = () => new Response("ok")');
   await publish(root);
   await expect(prepareBloodIndex(root)).rejects.toThrow("static sites only");
@@ -79,9 +79,9 @@ test.skipIf(!hasPinnedBlood())(
       `export default {
         style: "style.css",
         pages: [
-          { path: "/", title: "Home", body: ${JSON.stringify(big)} },
-          { path: "/work/", title: "Work", body: "Work page" },
-          { path: "/404", title: "Missing", body: "Custom 404" },
+          { path: "/", meta: { title: "Home" }, body: ${JSON.stringify(big)} },
+          { path: "/work/", meta: { title: "Work" }, body: "Work page" },
+          { path: "/404", meta: { title: "Missing" }, body: "Custom 404" },
         ],
       }`,
     );

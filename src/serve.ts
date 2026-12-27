@@ -6,6 +6,7 @@ import { asset, fileHeaders, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { match, serverRoutes, type Route } from "./live";
 import { waterfall } from "./report";
+import { isPreviewDeployment } from "./seo";
 import {
   applyHeaders,
   compileRules,
@@ -177,16 +178,16 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     console.log(`  rebuilt in ${ms} ms  (${label})`);
   } : undefined);
   const responses = new WeakMap<Blob, Map<string, ReturnType<typeof asset>>>();
-  async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig) {
+  async function serve(req: Request, key: string, file: Blob, cfg?: ResolvedConfig, isPreview = false) {
     const prefix = cfg?.localAssetPrefix ?? assetPrefix;
-    const cacheKey = `${prefix}:${key}`;
+    const cacheKey = `${prefix}:${isPreview}:${key}`;
     let byKey = responses.get(file);
     if (!byKey) {
       byKey = new Map();
       responses.set(file, byKey);
     }
     const respond = await byKey.getOrInsertComputed(cacheKey, () =>
-      asset(undefined, file, fileHeaders(key, prefix), 200, { compress: false }),
+      asset(undefined, file, fileHeaders(key, prefix, "no-cache", isPreview), 200, { compress: false }),
     );
     return respond(req);
   }
@@ -405,7 +406,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     }
 
     const file = staticKey && !errorOutputs.has(staticKey) ? snapshot.files.get(staticKey) : undefined;
-    if (file) return finish(await serve(effectiveReq, staticKey!, file, config));
+    if (file) return finish(await serve(effectiveReq, staticKey!, file, config, snapshot.preview));
     const fallback = snapshot.files.get("/404.html");
     return finish(
       fallback
@@ -439,6 +440,7 @@ async function loadStartConfig(root: string): Promise<{
   config: ResolvedConfig;
   rules: CompiledRules;
   hasSiteEntry: boolean;
+  preview: boolean;
 }> {
   let entry: string;
   try {
@@ -449,6 +451,7 @@ async function loadStartConfig(root: string): Promise<{
         config: resolveConfig({}, root),
         rules: compileRules({}),
         hasSiteEntry: false,
+        preview: isPreviewDeployment({}),
       };
     }
     throw error;
@@ -460,11 +463,12 @@ async function loadStartConfig(root: string): Promise<{
     config: resolveConfig(site, root),
     rules: compileRules(site),
     hasSiteEntry: true,
+    preview: isPreviewDeployment(site),
   };
 }
 
 export async function start(root: string, port: number, reusePort = false) {
-  const { config, rules, hasSiteEntry } = await loadStartConfig(root);
+  const { config, rules, hasSiteEntry, preview } = await loadStartConfig(root);
   const dir = resolve(root, config.distDir);
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
 
@@ -532,7 +536,7 @@ export async function start(root: string, port: number, reusePort = false) {
         const handler = await asset(
           cache,
           Bun.file(dir + "/" + name),
-          fileHeaders("/" + name, config.localAssetPrefix),
+          fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
           200,
           assetOptions,
         );

@@ -6,7 +6,7 @@ let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);
 const home = () => Bun.file(root + "/dist/index.html").text();
 const site = (body: string, pages = "") =>
-  write("site.tsx", `export default { pages: [{ path: "/", title: "Home", body: ${body} }, ${pages}] }`);
+  write("site.tsx", `export default { pages: [{ path: "/", meta: { title: "Home" }, body: ${body} }, ${pages}] }`);
 
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
@@ -29,8 +29,8 @@ test("builds an escaped static page and hydrates only the pages with islands", a
     `
     import Widget from "./widget";
     export default { style: "style.css", layout: ({children}) => <main>{children}</main>, pages: [
-      { path: "/", title: 'A & B', body: <h1>{'<test>'}</h1> },
-      { path: "/work/a", title: 'Demo', body: <><Widget name={'"demo" & <script>'}/><Widget name="B"/></> }
+      { path: "/", meta: { title: 'A & B' }, body: <h1>{'<test>'}</h1> },
+      { path: "/work/a", meta: { title: 'Demo' }, body: <><Widget name={'"demo" & <script>'}/><Widget name="B"/></> }
     ] };
   `,
   );
@@ -58,7 +58,7 @@ test("rejects invalid routes and unsafe assets without replacing the last good b
   await publish(root);
   const original = await home();
   for (const path of ["/", "/../outside", "/a//b", "/_bloodjet/css", "/x?y"]) {
-    await site("null", `{path: "${path}", title: "Test", body: null}`);
+    await site("null", `{path: "${path}", meta: { title: "Test" }, body: null}`);
     await expect(publish(root)).rejects.toThrow(/route/);
   }
   await write(".hidden", "private");
@@ -87,7 +87,7 @@ test("does not discard component children or functions sent as island data", asy
   for (const jsx of ["<Widget onClick={()=>0}/>", "<Widget><b>child</b></Widget>"]) {
     await write(
       "site.tsx",
-      `import Widget from "./widget"; export default { pages:[{path:"/",title:"",body:${jsx}}] }`,
+      `import Widget from "./widget"; export default { pages:[{path:"/",meta: { title: "" },body:${jsx}}] }`,
     );
     await expect(publish(root)).rejects.toThrow("JSON data");
   }
@@ -97,7 +97,7 @@ test("serves the built snapshot, negotiates compression and validates caches", a
   await write("photo.png", Bun.file(import.meta.dir + "/fixture.png"));
   await site(
     '<img src="./photo.png" alt="" width={32}/>',
-    '{path:"/work", title:"Work", body:"Here"}, {path:"/404", title:"404", body:"Missing page"}',
+    '{path:"/work", meta: { title: "Work" }, body:"Here"}, {path:"/404", meta: { title: "404" }, body:"Missing page"}',
   );
   await publish(root);
   const html = await home();
@@ -146,7 +146,7 @@ test("serves the built snapshot, negotiates compression and validates caches", a
 test("dev reloads imported components and recovers after errors", async () => {
   await write(
     "site.tsx",
-    'import Title from "./title"; export default {pages:[{path:"/",title:"Test",body:<Title/>}]}',
+    'import Title from "./title"; export default {pages:[{path:"/",meta: { title: "Test" },body:<Title/>}]}',
   );
   await write("title.tsx", "export default () => <h1>Before</h1>");
   using server = dev(root, 0);
@@ -169,7 +169,7 @@ test("public assets keep their URLs and GET endpoints stay out of static output"
     'export function GET(req) { return Response.json(new URL(req.url).searchParams.get("q")) }',
   );
   await write("style.css", 'body { background-image: url("/photo.webp"); }');
-  await write("site.tsx", 'export default { style:"style.css", pages:[{path:"/",title:"Test",body:null}] }');
+  await write("site.tsx", 'export default { style:"style.css", pages:[{path:"/",meta: { title: "Test" },body:null}] }');
   await publish(root);
   expect(await Bun.file(root + "/dist/api/data.ts").exists()).toBe(false);
   expect(await Bun.file(root + "/dist/.env").exists()).toBe(false);
@@ -197,13 +197,13 @@ test("renders private requests independently, reuses build assets and ships a st
       origin: "https://example.org",
       layout: ({children}) => <main>{children}</main>,
       pages: [
-        { path:"/", title:"Home", body: "Home" },
-        { path:"/hello", title:"Hello", body: view("Visitor"), render: async request => {
+        { path:"/", meta: { title: "Home" }, body: "Home" },
+        { path:"/hello", meta: { title: "Hello" }, body: view("Visitor"), render: async request => {
           const user = new URL(request.url).searchParams.get("name") ?? "Guest";
           await Bun.sleep(user === "Fast" ? 1 : 10);
           return view(user);
         }},
-        { path:"/404", title:"Missing", body:null },
+        { path:"/404", meta: { title: "Missing" }, body:null },
       ]
     }
   `,
@@ -246,7 +246,7 @@ test("delays the Preact runtime for visible and idle islands until their trigger
   await write(
     "site.tsx",
     `import A from "./visible"; import B from "./idle";
-    export default { pages: [{ path:"/", title:"Test", body:<><A/><B/></> }] };`,
+    export default { pages: [{ path:"/", meta: { title: "Test" }, body:<><A/><B/></> }] };`,
   );
   await publish(root);
   const html = await home();
@@ -270,7 +270,7 @@ test("a script over budget cannot replace the published site", async () => {
     "site.tsx",
     `import {enhance} from "bloodjet";
     const Button = enhance(import.meta, () => <button>Hide</button>, "./action.ts");
-    export default {maxClientBytes: 0, pages: [{path:"/", title:"Test",body:<Button/>}]}`,
+    export default {maxClientBytes: 0, pages: [{path:"/", meta: { title: "Test" },body:<Button/>}]}`,
   );
   await expect(publish(root)).rejects.toThrow("maxClientBytes");
   expect(await home()).toBe(original);
@@ -352,7 +352,7 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
     `
     import {Image} from "bloodjet";
     const picture = <Image src="./grid.png" alt="Grid" priority width={512} sizes="(width < 600px) 100vw, 512px"/>;
-    export default { pages: [{path:"/",title:"Test", body:<>{picture}{picture}</>,render:()=>picture}] }`,
+    export default { pages: [{path:"/",meta: { title: "Test" }, body:<>{picture}{picture}</>,render:()=>picture}] }`,
   );
   await publish(root);
   const html = await home();
@@ -437,7 +437,7 @@ test("counts inline executable bytes in the budget and ignores data blocks", asy
   const build = async (n: number) => {
     await write(
       "site.tsx",
-      `export default {maxClientBytes:${n},pages:[{path:"/",title:"",body:${markup}}]}`,
+      `export default {maxClientBytes:${n},pages:[{path:"/",meta: { title: "" },body:${markup}}]}`,
     );
     return publish(root);
   };
@@ -458,7 +458,7 @@ test("one lazy island takes one deferred request and shared styles load only onc
   await write(
     "site.tsx",
     `import A from "./a";import B from "./b";
-    export default {pages:[{path:"/",title:"",body:<A/>},{path:"/both",title:"",body:<><A/><B/></>}]}`,
+    export default {pages:[{path:"/",meta: { title: "" },body:<A/>},{path:"/both",meta: { title: "" },body:<><A/><B/></>}]}`,
   );
   await publish(root);
   for (const path of ["", "both/"]) {
@@ -492,7 +492,7 @@ test("build data survives a new graph, expires and recovers without caching a fa
     const load = async () => Bun.file(import.meta.dir + "/source.json").json();
     const read = () => cacheJSON(import.meta.dir, "feed", load, (data) => data.day === day);
     const [a,b] = await Promise.all([read(),read()]);
-    export default { pages: [{path:"/", title:a.value,body:b.value}] }`,
+    export default { pages: [{path:"/", meta: { title: a.value },body:b.value}] }`,
   );
   await write("day", "1");
   await publish(root);

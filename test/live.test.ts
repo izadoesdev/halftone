@@ -24,15 +24,15 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     "site.tsx",
     `import { notFound } from "bloodjet";
     export default { origin: "https://example.org", layout: ({path, children}) => <main data-path={path}>{children}</main>, pages: [
-      { path: "/", title: "Home", body: "Home" },
-      { path: "/shows/new/", title: "New", body: "Add a show" },
-      { path: "/shows/[city]", title: "Show", body: null, render(request, { params }) {
+      { path: "/", meta: { title: "Home" }, body: "Home" },
+      { path: "/shows/new/", meta: { title: "New" }, body: "Add a show" },
+      { path: "/shows/[city]", meta: { title: "Show" }, body: null, render(request, { params }) {
         if (params.city === "nowhere") return notFound;
-        return { title: params.city + " & co", description: "In " + params.city, status: 203,
+        return { meta: { title: params.city + " & co", description: "In " + params.city }, status: 203,
           headers: { "X-City": "yes", Vary: "Cookie" }, body: <h1>{params.city}</h1> };
       }},
-      { path: "/[team]/new/", title: "Team", body: null, render: (request, { params }) => params.team },
-      { path: "/404", title: "Missing", body: "Nothing here" },
+      { path: "/[team]/new/", meta: { title: "Team" }, body: null, render: (request, { params }) => params.team },
+      { path: "/404", meta: { title: "Missing" }, body: "Nothing here" },
     ]}`,
   );
   await onBothServers(async (get) => {
@@ -42,7 +42,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     expect(oslo.headers.get("vary")).toBe("Accept-Encoding, Cookie");
     expect((await get("/shows/Oslo", { method: "POST" })).status).toBe(308);
     const html = await oslo.text();
-    expect(html).toContain("<title>São Paulo&lt;b> &amp; co</title>");
+    expect(html).toContain("<title>São Paulo&lt;b&gt; &amp; co</title>");
     expect(html).toContain("<h1>São Paulo&lt;b></h1>");
     expect(html).toContain('content="In São Paulo');
     expect(html).toContain('href="https://example.org/shows/S%C3%A3o%20Paulo%3Cb%3E/"');
@@ -65,7 +65,7 @@ test("forms work without JavaScript, keep errors on the page and reject other si
   await write(
     "site.tsx",
     `import { redirect } from "bloodjet";
-    export default { pages: [{ path: "/", title: "Guests", body: null,
+    export default { pages: [{ path: "/", meta: { title: "Guests" }, body: null,
       render: (request, { cookies, result }) => <p>{result?.error ?? "Hello " + (cookies.get("name") ?? "stranger")}</p>,
       async action(request, { cookies }) {
         const name = (await request.formData()).get("name");
@@ -73,7 +73,7 @@ test("forms work without JavaScript, keep errors on the page and reject other si
         if (!name) return { error: "Enter a name" };
         cookies.set("name", name);
       }
-    }, { path: "/static/", title: "Static", body: "Static" }]}`,
+    }, { path: "/static/", meta: { title: "Static" }, body: "Static" }]}`,
   );
   await onBothServers(async (get) => {
     const post = (name: string, headers: HeadersInit = {}) =>
@@ -108,14 +108,14 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     await write(
       "site.tsx",
       `const state = globalThis[import.meta.dir];
-      export default { pages: [{ path: "/", title: "News", body: null, revalidate: 0.15, async render(request, context) {
+      export default { pages: [{ path: "/", meta: { title: "News" }, body: null, revalidate: 0.15, async render(request, context) {
         const count = ++state.renders;
         state.headers += request.headers.get("cookie") ?? "";
         await Bun.sleep(5);
         if (state.fail) throw Error("Feed is down");
         return { status: state.status, body: "Render " + count + new URL(request.url).search + (context.result ?? "") };
       }, action: async request => (await request.text()) || undefined },
-      { path: "/private/", title: "", body: null, revalidate: 1, render: (request, { cookies }) => cookies.get("a") }]}`,
+      { path: "/private/", meta: { title: "" }, body: null, revalidate: 1, render: (request, { cookies }) => cookies.get("a") }]}`,
     );
     await publish(root);
     using server = await start(root, 0);
@@ -158,7 +158,7 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
 });
 
 test("endpoints accept every method, read params and pick up edits in dev", async () => {
-  await write("site.tsx", 'export default { pages: [{ path: "/", title: "Home", body: "Home" }] }');
+  await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Home" }, body: "Home" }] }');
   const source = `export const GET = (request, { params }) => Response.json({ id: params.id, version: 1 });
     export async function PUT(request, { params, cookies }) {
       cookies.set("seen", params.id);
@@ -187,7 +187,7 @@ test("rejects routes that could never work before replacing the published site",
   const page = (extra: string) =>
     write(
       "site.tsx",
-      `export default { pages: [{ path: "/", title: "Home", body: "Home" }, { title: "", body: null, ${extra} }] }`,
+      `export default { pages: [{ path: "/", meta: { title: "Home" }, body: "Home" }, { meta: { title: "" }, body: null, ${extra} }] }`,
     );
   for (const extra of [
     'path: "/[a]/[a]/", render: () => ""',
@@ -199,7 +199,7 @@ test("rejects routes that could never work before replacing the published site",
     await page(extra);
     await expect(publish(root)).rejects.toThrow(/route|needs render/);
   }
-  await page('path: "/[a]/", render: () => "" }, { path: "/[b]/", title: "", body: null, render: () => ""');
+  await page('path: "/[a]/", render: () => "" }, { path: "/[b]/", meta: { title: "" }, body: null, render: () => ""');
   await expect(publish(root)).rejects.toThrow("same addresses");
 });
 
@@ -207,7 +207,7 @@ test("navigation hints ship no executable script", async () => {
   await write(
     "site.tsx",
     `export default { prefetch: true, viewTransitions: true, maxClientBytes: 0,
-      pages: [{ path: "/", title: "Home", body: "Home" }] }`,
+      pages: [{ path: "/", meta: { title: "Home" }, body: "Home" }] }`,
   );
   await publish(root);
   const html = await Bun.file(root + "/dist/index.html").text();
@@ -219,8 +219,8 @@ test("navigation hints ship no executable script", async () => {
 
 test("open tabs hear about a broken build once, then the fix, and strangers hear nothing", async () => {
   using log = spyOn(console, "error").mockImplementation(() => {});
-  const source = `export default { pages: [{ path: "/", title: "Home", body: "Ready" },
-    { path: "/live/", title: "Live", body: null, render: () => "Now" }] }`;
+  const source = `export default { pages: [{ path: "/", meta: { title: "Home" }, body: "Ready" },
+    { path: "/live/", meta: { title: "Live" }, body: null, render: () => "Now" }] }`;
   await write("site.tsx", source);
   const server = dev(root, 0);
   try {
@@ -282,9 +282,9 @@ test("a slow part streams after the page, brings its islands and waits its turn 
         return "Fine";
       }}</Defer></Theme.Provider>;
     export default { pages: [
-      { path: "/", title: "Static", body: slow() },
-      { path: "/live/", title: "Live", body: <Tag name=""/>, render: slow },
-      { path: "/shared/", title: "Shared", body: <Tag name=""/>, revalidate: 60, render: slow },
+      { path: "/", meta: { title: "Static" }, body: slow() },
+      { path: "/live/", meta: { title: "Live" }, body: <Tag name=""/>, render: slow },
+      { path: "/shared/", meta: { title: "Shared" }, body: <Tag name=""/>, revalidate: 60, render: slow },
     ]}`,
   );
   using log = spyOn(console, "error").mockImplementation(() => {});
@@ -334,7 +334,7 @@ test("dev islands get a bundle that keeps state, and production does not", async
   );
   await write(
     "site.tsx",
-    'import C from "./counter"; import L from "./lazy"; export default { maxClientBytes: 20000, pages: [{ path: "/", title: "", body: <><C/><L/></> }] }',
+    'import C from "./counter"; import L from "./lazy"; export default { maxClientBytes: 20000, pages: [{ path: "/", meta: { title: "" }, body: <><C/><L/></> }] }',
   );
   await publish(root);
   using server = dev(root, 0);
@@ -387,8 +387,8 @@ test("useId values stay unique across shell, Defer parts and multiple island ins
       <Defer fallback="...">{async () => <ServerField name="d1" />}</Defer>
     </>;
     export default { pages: [
-      { path: "/", title: "Static", body: page() },
-      { path: "/live/", title: "Live", body: <Field label="" />, render: page },
+      { path: "/", meta: { title: "Static" }, body: page() },
+      { path: "/live/", meta: { title: "Live" }, body: <Field label="" />, render: page },
     ] };`,
   );
   await onBothServers(async (get) => {
@@ -408,8 +408,8 @@ test("dev preserves immutable headers on HTML responses from fetch", async () =>
   await write(
     "site.tsx",
     `export default { pages: [
-      { path: "/", title: "Home", body: "Home" },
-      { path: "/proxy/", title: "Proxy", body: null, render: async () => {
+      { path: "/", meta: { title: "Home" }, body: "Home" },
+      { path: "/proxy/", meta: { title: "Proxy" }, body: null, render: async () => {
         const res = new Response("<h1>Upstream</h1>", { headers: { "Content-Type": "text/html" } });
         Object.defineProperty(res, "headers", { value: Object.assign(new Headers(res.headers), {
           set() { throw new TypeError("Headers are immutable"); },
@@ -436,7 +436,7 @@ test("dev tracks enhance client versions separately from islands so unchanged en
     `import { enhance } from "bloodjet";
     import Widget from "./widget";
     const Enh = enhance(import.meta, () => <button>Go</button>, "./enh.ts");
-    export default { pages: [{ path: "/", title: "", body: <><Enh /><Widget /></> }] };`,
+    export default { pages: [{ path: "/", meta: { title: "" }, body: <><Enh /><Widget /></> }] };`,
   );
   using server = dev(root, 0);
   const entryCode = async () => {
@@ -481,12 +481,12 @@ test("middleware guards live pages and endpoints, passes locals, sets cookies an
         return res;
       },
       pages: [
-        { path: "/", title: "Home", body: "Static" },
-        { path: "/login/", title: "Login", body: "Please sign in" },
-        { path: "/app/", title: "App", body: null, render: (_, { locals }) => "User:" + locals.user },
-        { path: "/hidden/", title: "Hidden", body: null, render: () => "Secret" },
-        { path: "/shared/", title: "Shared", body: null, revalidate: 60, render: (_, { locals }) => "Shared:" + String(locals.user) },
-        { path: "/404", title: "Missing", body: "Custom 404" },
+        { path: "/", meta: { title: "Home" }, body: "Static" },
+        { path: "/login/", meta: { title: "Login" }, body: "Please sign in" },
+        { path: "/app/", meta: { title: "App" }, body: null, render: (_, { locals }) => "User:" + locals.user },
+        { path: "/hidden/", meta: { title: "Hidden" }, body: null, render: () => "Secret" },
+        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: (_, { locals }) => "Shared:" + String(locals.user) },
+        { path: "/404", meta: { title: "Missing" }, body: "Custom 404" },
       ],
     };`,
   );
@@ -523,10 +523,10 @@ test("pages can nest one or more layouts or opt out of the site layout", async (
     export default {
       layout: SiteLayout,
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/docs/", title: "Docs", layout: DocsLayout, body: "Guide" },
-        { path: "/docs/deep/", title: "Deep", layout: [DocsLayout, InnerLayout], body: "Deep" },
-        { path: "/bare/", title: "Bare", layout: false, body: "Bare", render: () => "Bare live" },
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/docs/", meta: { title: "Docs" }, layout: DocsLayout, body: "Guide" },
+        { path: "/docs/deep/", meta: { title: "Deep" }, layout: [DocsLayout, InnerLayout], body: "Deep" },
+        { path: "/bare/", meta: { title: "Bare" }, layout: false, body: "Bare", render: () => "Bare live" },
       ],
     };`,
   );
@@ -550,11 +550,11 @@ test("catch-all routes match multi-segment pages and endpoints with proper prece
     `export default {
       origin: "https://example.org",
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/docs/intro/", title: "Intro", body: "Fixed intro" },
-        { path: "/docs/[section]/", title: "Section", body: null, render: (_, { params }) => "Section:" + params.section },
-        { path: "/docs/[...slug]/", title: "Docs", body: null, render: (_, { params }) => "Catch:" + params.slug },
-        { path: "/404", title: "404", body: "Not here" },
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed intro" },
+        { path: "/docs/[section]/", meta: { title: "Section" }, body: null, render: (_, { params }) => "Section:" + params.section },
+        { path: "/docs/[...slug]/", meta: { title: "Docs" }, body: null, render: (_, { params }) => "Catch:" + params.slug },
+        { path: "/404", meta: { title: "404" }, body: "Not here" },
       ],
     };`,
   );
@@ -573,12 +573,12 @@ test("catch-all routes match multi-segment pages and endpoints with proper prece
   });
   await write(
     "site.tsx",
-    'export default { pages: [{ path: "/", title: "", body: "" }, { path: "/docs/[...slug]/edit/", title: "", body: null, render: () => "" }] }',
+    'export default { pages: [{ path: "/", meta: { title: "" }, body: "" }, { path: "/docs/[...slug]/edit/", meta: { title: "" }, body: null, render: () => "" }] }',
   );
   await expect(publish(root)).rejects.toThrow("Invalid route");
   await write(
     "site.tsx",
-    'export default { pages: [{ path: "/", title: "", body: "" }, { path: "/docs/[...a]/", title: "", body: null, render: () => "" }, { path: "/docs/[...b]/", title: "", body: null, render: () => "" }] }',
+    'export default { pages: [{ path: "/", meta: { title: "" }, body: "" }, { path: "/docs/[...a]/", meta: { title: "" }, body: null, render: () => "" }, { path: "/docs/[...b]/", meta: { title: "" }, body: null, render: () => "" }] }',
   );
   await expect(publish(root)).rejects.toThrow("same addresses");
 });
@@ -589,9 +589,9 @@ test("custom /500 page serves production errors without appearing in sitemap or 
     `export default {
       origin: "https://example.org",
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/boom/", title: "Boom", body: null, render() { throw new Error("kaboom"); } },
-        { path: "/500", title: "Oops", body: <h1>Custom 500</h1> },
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/boom/", meta: { title: "Boom" }, body: null, render() { throw new Error("kaboom"); } },
+        { path: "/500", meta: { title: "Oops" }, body: <h1>Custom 500</h1> },
       ],
     };`,
   );
@@ -665,14 +665,14 @@ export default function Fake() {}
         return next();
       },
       pages: [
-        { path: "/", title: "Home", body: <Wrapped /> },
-        { path: "/docs/intro/", title: "Intro", body: "Fixed" },
-        { path: "/docs/[section]/[item]/", title: "Item", body: null, render: (_, { params }) => "Param:" + params.section + "/" + params.item },
-        { path: "/docs/reference/[...slug]/", title: "Ref", body: null, render: (_, { params }) => "Ref:" + params.slug, action: () => "act" },
-        { path: "/docs/[...slug]/", title: "Any", body: null, render: (_, { params }) => "Any:" + params.slug, action: () => "any-act" },
-        { path: "/[city]/[...path]/", title: "City", body: null, render: (_, { params }) => "City:" + params.city + "/" + params.path },
-        { path: "/[team]/new/[...rest]/", title: "TeamNew", body: null, render: (_, { params }) => "TeamNew:" + params.team + "/" + params.rest },
-        { path: "/sync-throw/", title: "Throw", body: null, render() { throw new Error("sync"); } },
+        { path: "/", meta: { title: "Home" }, body: <Wrapped /> },
+        { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed" },
+        { path: "/docs/[section]/[item]/", meta: { title: "Item" }, body: null, render: (_, { params }) => "Param:" + params.section + "/" + params.item },
+        { path: "/docs/reference/[...slug]/", meta: { title: "Ref" }, body: null, render: (_, { params }) => "Ref:" + params.slug, action: () => "act" },
+        { path: "/docs/[...slug]/", meta: { title: "Any" }, body: null, render: (_, { params }) => "Any:" + params.slug, action: () => "any-act" },
+        { path: "/[city]/[...path]/", meta: { title: "City" }, body: null, render: (_, { params }) => "City:" + params.city + "/" + params.path },
+        { path: "/[team]/new/[...rest]/", meta: { title: "TeamNew" }, body: null, render: (_, { params }) => "TeamNew:" + params.team + "/" + params.rest },
+        { path: "/sync-throw/", meta: { title: "Throw" }, body: null, render() { throw new Error("sync"); } },
       ],
     };`,
   );
@@ -689,8 +689,8 @@ test.skipIf(process.platform !== "linux")("workers share a port and clear each o
   await write(
     "site.tsx",
     `const start = process.pid; let n = 0;
-    export default { pages: [{ path: "/", title: "", body: null, revalidate: 60, render: () => start + ":" + ++n, action() {} },
-      { path: "/crash/", title: "", body: null, render: () => process.exit(1) }] }`,
+    export default { pages: [{ path: "/", meta: { title: "" }, body: null, revalidate: 60, render: () => start + ":" + ++n, action() {} },
+      { path: "/crash/", meta: { title: "" }, body: null, render: () => process.exit(1) }] }`,
   );
   await publish(root);
   const port = 20000 + Math.floor(Math.random() * 20000);

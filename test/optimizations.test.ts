@@ -31,9 +31,9 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
     const version=await Bun.file(import.meta.dir+"/version").text();
     const body=<img src="./icon.svg"/>;
     export default {style:"base.css",assets:{"data.json":"["+version+"]"},pages:[
-      {path:"/",title:"",body,style:"base.css",render:()=>body},
-      {path:"/a",title:"",body:<C/>,style:"section.css"},
-      {path:"/b",title:"",body:<em>plain</em>,style:"section.css"}
+      {path:"/",meta: { title: "" },body,style:"base.css",render:()=>body},
+      {path:"/a",meta: { title: "" },body:<C/>,style:"section.css"},
+      {path:"/b",meta: { title: "" },body:<em>plain</em>,style:"section.css"}
     ]}`,
   );
   const site = devSite(root);
@@ -89,7 +89,7 @@ test("production accounts for compressed resources once and never replaces a goo
     write(
       "site.tsx",
       `export default {style:"style.css",maxTransferBytes:${limit},pages:[{
-    path:"/",title:"test",body:<><script src="/x.js"/><link rel="modulepreload" href="/x.js"/><script src="https://cdn.example.com/file.js?private=123"/></>
+    path:"/",meta: { title: "test" },body:<><script src="/x.js"/><link rel="modulepreload" href="/x.js"/><script src="https://cdn.example.com/file.js?private=123"/></>
   }]}`,
     );
   await site(500);
@@ -127,7 +127,7 @@ test("production accounts for compressed resources once and never replaces a goo
 test("the opt-in dev waterfall works for static and live HTML without entering production", async () => {
   await write(
     "site.tsx",
-    `export default {pages:[{path:"/",title:"test",body:"static"},{path:"/live",title:"",body:"static",render:()=>"live".repeat(256)}]}`,
+    `export default {pages:[{path:"/",meta: { title: "test" },body:"static"},{path:"/live",meta: { title: "" },body:"static",render:()=>"live".repeat(256)}]}`,
   );
   using server = dev(root, 0);
   for (const path of ["", "live/"]) {
@@ -160,8 +160,8 @@ test("deferred image hints stay in their template and select the same resource a
     `import {Image,ImagePreload} from "bloodjet";
   const props={src:"./photo.png",width:180,widths:[220],sizes:"(width < 500px) 44vw, 180px"};
   export default {pages:[
-    {path:"/",title:"",body:<template><ImagePreload {...props}/><ImagePreload src="./icon.svg"/></template>},
-    {path:"/project",title:"",body:<><Image {...props} alt="photo" priority/><Image src="./icon.svg" alt="" priority/></>}
+    {path:"/",meta: { title: "" },body:<template><ImagePreload {...props}/><ImagePreload src="./icon.svg"/></template>},
+    {path:"/project",meta: { title: "" },body:<><Image {...props} alt="photo" priority/><Image src="./icon.svg" alt="" priority/></>}
   ]}`,
   );
   await publish(root);
@@ -235,7 +235,7 @@ test("bloodjet build --fast uses Brotli Q9 and produces valid compressed output"
     "site.tsx",
     `export default {
       style: "style.css",
-      pages: [{ path: "/", title: "Fast", body: <main>{"Bloodjet fast build content. ".repeat(80)}</main> }],
+      pages: [{ path: "/", meta: { title: "Fast" }, body: <main>{"Bloodjet fast build content. ".repeat(80)}</main> }],
     }`,
   );
   const cli = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "build", root, "--fast"], {

@@ -53,9 +53,9 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
         { from: "/raw/:target", to: ":target", status: 307 },
       ],
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/vip/", title: "VIP", body: "Regular" },
-        { path: "/vip-lounge/", title: "Lounge", body: "Lounge" },
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/vip/", meta: { title: "VIP" }, body: "Regular" },
+        { path: "/vip-lounge/", meta: { title: "Lounge" }, body: "Lounge" },
       ],
     };`,
   );
@@ -148,9 +148,9 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
         { match: "/secret/", set: { "X-Secret": "1" }, when: { headers: { "x-allow": "yes" } } },
       ],
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/target/[name]/", title: "Target", body: null, render: (req, { params }) => "Hit:" + params.name + new URL(req.url).search },
-        { path: "/secret/", title: "Secret", body: "Secret" },
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/target/[name]/", meta: { title: "Target" }, body: null, render: (req, { params }) => "Hit:" + params.name + new URL(req.url).search },
+        { path: "/secret/", meta: { title: "Secret" }, body: "Secret" },
       ],
     };`,
   );
@@ -204,12 +204,12 @@ test("optional catch-all [[...slug]] matches empty & deep paths with strict spec
     "site.tsx",
     `export default {
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/docs/intro/", title: "Intro", body: "Fixed:intro" },
-        { path: "/docs/[section]/", title: "Section", body: null, render: (_, { params }) => "Param:" + params.section },
-        { path: "/docs/[...rest]/", title: "CatchAll", body: null, render: (_, { params }) => "Catch:" + params.rest },
-        { path: "/docs/[[...slug]]/", title: "OptCatchAll", body: null, render: (_, { params }) => "Opt:[" + params.slug + "]" },
-        { path: "/wiki/[[...slug]]/", title: "Wiki", body: null, render: (_, { params }) => "Wiki:[" + params.slug + "]" },
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed:intro" },
+        { path: "/docs/[section]/", meta: { title: "Section" }, body: null, render: (_, { params }) => "Param:" + params.section },
+        { path: "/docs/[...rest]/", meta: { title: "CatchAll" }, body: null, render: (_, { params }) => "Catch:" + params.rest },
+        { path: "/docs/[[...slug]]/", meta: { title: "OptCatchAll" }, body: null, render: (_, { params }) => "Opt:[" + params.slug + "]" },
+        { path: "/wiki/[[...slug]]/", meta: { title: "Wiki" }, body: null, render: (_, { params }) => "Wiki:[" + params.slug + "]" },
       ],
     };`,
   );
@@ -240,9 +240,9 @@ test("optional catch-all [[...slug]] matches empty & deep paths with strict spec
   await write(
     "site.tsx",
     `export default { pages: [
-      { path: "/", title: "Home", body: "Home" },
-      { path: "/docs/[[...a]]/", title: "A", body: null, render: () => "A" },
-      { path: "/docs/[[...b]]/", title: "B", body: null, render: () => "B" },
+      { path: "/", meta: { title: "Home" }, body: "Home" },
+      { path: "/docs/[[...a]]/", meta: { title: "A" }, body: null, render: () => "A" },
+      { path: "/docs/[[...b]]/", meta: { title: "B" }, body: null, render: () => "B" },
     ] };`,
   );
   await expect(publish(root)).rejects.toThrow("same addresses");
@@ -251,8 +251,8 @@ test("optional catch-all [[...slug]] matches empty & deep paths with strict spec
   await write(
     "site.tsx",
     `export default { pages: [
-      { path: "/", title: "Home", body: "Home" },
-      { path: "/docs/[[...a]]/tail/", title: "A", body: null, render: () => "A" },
+      { path: "/", meta: { title: "Home" }, body: "Home" },
+      { path: "/docs/[[...a]]/tail/", meta: { title: "A" }, body: null, render: () => "A" },
     ] };`,
   );
   await expect(publish(root)).rejects.toThrow("Invalid route");
@@ -271,10 +271,10 @@ test("unauthorized (401) and forbidden (403) symbols work in render, action, and
         return next();
       },
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/mw-401/", title: "MW401", body: null, render: () => "ok" },
-        { path: "/mw-403/", title: "MW403", body: null, render: () => "ok" },
-        { path: "/page-auth/", title: "Auth", body: null,
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/mw-401/", meta: { title: "MW401" }, body: null, render: () => "ok" },
+        { path: "/mw-403/", meta: { title: "MW403" }, body: null, render: () => "ok" },
+        { path: "/page-auth/", meta: { title: "Auth" }, body: null,
           render(req) {
             const q = new URL(req.url).searchParams.get("mode");
             if (q === "401") return unauthorized;
@@ -330,11 +330,11 @@ test("unauthorized (401) and forbidden (403) symbols work in render, action, and
       export default {
         origin: "https://example.org",
         pages: [
-          { path: "/", title: "Home", body: "Home" },
-          { path: "/need-login/", title: "Login", body: null, render: () => unauthorized },
-          { path: "/admin/", title: "Admin", body: null, render: () => forbidden },
-          { path: "/401", title: "Sign in", body: <h1>Custom 401</h1> },
-          { path: "/403", title: "Denied", body: <h1>Custom 403</h1> },
+          { path: "/", meta: { title: "Home" }, body: "Home" },
+          { path: "/need-login/", meta: { title: "Login" }, body: null, render: () => unauthorized },
+          { path: "/admin/", meta: { title: "Admin" }, body: null, render: () => forbidden },
+          { path: "/401", meta: { title: "Sign in" }, body: <h1>Custom 401</h1> },
+          { path: "/403", meta: { title: "Denied" }, body: <h1>Custom 403</h1> },
         ],
       };`,
     );
@@ -382,8 +382,8 @@ test("basePath prefixes routes, assets, canonical URLs, sitemaps, and redirects 
       style: "style.css",
       redirects: [{ from: "/old", to: "/about/", status: 301 }],
       pages: [
-        { path: "/", title: "Home", body: "App Home" },
-        { path: "/about/", title: "About", body: "App About" },
+        { path: "/", meta: { title: "Home" }, body: "App Home" },
+        { path: "/about/", meta: { title: "About" }, body: "App About" },
       ],
     };`,
   );
@@ -426,9 +426,9 @@ test("trailingSlash: false serves paths without trailing slash", async () => {
       origin: "https://example.org",
       trailingSlash: false,
       pages: [
-        { path: "/", title: "Home", body: "Home" },
-        { path: "/about/", title: "About", body: "About Page" },
-        { path: "/docs/[[...slug]]/", title: "Docs", body: null, render: (_, { params }) => "Docs:[" + params.slug + "]" },
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/about/", meta: { title: "About" }, body: "About Page" },
+        { path: "/docs/[[...slug]]/", meta: { title: "Docs" }, body: null, render: (_, { params }) => "Docs:[" + params.slug + "]" },
       ],
     };`,
   );
@@ -462,7 +462,7 @@ test("distDir supports custom relative paths and rejects traversal / absolute pa
 
   await write(
     "site.tsx",
-    `export default { distDir: "build/web", pages: [{ path: "/", title: "Home", body: "Custom Dist" }] };`,
+    `export default { distDir: "build/web", pages: [{ path: "/", meta: { title: "Home" }, body: "Custom Dist" }] };`,
   );
   await publish(root);
   expect(await Bun.file(root + "/build/web/index.html").exists()).toBe(true);
@@ -483,8 +483,8 @@ test("src/site.tsx auto-detection works, and rejects ambiguous (both) or missing
     `export default {
       style: "style.css",
       pages: [
-        { path: "/", title: "SrcHome", body: "From src/site.tsx" },
-        { path: "/live/", title: "Live", body: null, render: () => "SrcLive" },
+        { path: "/", meta: { title: "SrcHome" }, body: "From src/site.tsx" },
+        { path: "/live/", meta: { title: "Live" }, body: null, render: () => "SrcLive" },
       ],
     };`,
   );
@@ -495,7 +495,7 @@ test("src/site.tsx auto-detection works, and rejects ambiguous (both) or missing
   });
 
   // Both site.tsx and src/site.tsx -> throws clear error
-  await write("site.tsx", 'export default { pages: [{ path: "/", title: "Root", body: "Root" }] };');
+  await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Root" }, body: "Root" }] };');
   await expect(publish(root)).rejects.toThrow(/both site\.tsx and src\/site\.tsx/i);
 });
 
@@ -519,8 +519,8 @@ test("crossOrigin, assetPrefix, productionBrowserSourceMaps, compress: false, al
       allowedDevOrigins: ["https://trusted.example"],
       maxRequestBodySize: 64,
       pages: [
-        { path: "/", title: "Home", body: <><p>${"x".repeat(600)}</p><Btn /></> },
-        { path: "/live/", title: "Live", body: null, render: () => "${"y".repeat(600)}" },
+        { path: "/", meta: { title: "Home" }, body: <><p>${"x".repeat(600)}</p><Btn /></> },
+        { path: "/live/", meta: { title: "Live" }, body: null, render: () => "${"y".repeat(600)}" },
       ],
     };
   `;
@@ -581,7 +581,7 @@ test("crossOrigin, assetPrefix, productionBrowserSourceMaps, compress: false, al
       `export default {
         assetPrefix: "https://cdn.example.com/_bloodjet/",
         style: "style.css",
-        pages: [{ path: "/", title: "CDN", body: "CDN" }],
+        pages: [{ path: "/", meta: { title: "CDN" }, body: "CDN" }],
       };`,
     );
     await publish(cdnRoot);
@@ -614,10 +614,10 @@ test("staticGeneration bounds concurrency and fails cleanly on timeout, then rec
       export default {
         staticGeneration: { concurrency: 2, timeoutMs: 40 },
         pages: [
-          { path: "/", title: "Home", body: slow("home") },
-          { path: "/p1/", title: "P1", body: slow("p1") },
-          { path: "/p2/", title: "P2", body: slow("p2") },
-          { path: "/p3/", title: "P3", body: slow("p3") },
+          { path: "/", meta: { title: "Home" }, body: slow("home") },
+          { path: "/p1/", meta: { title: "P1" }, body: slow("p1") },
+          { path: "/p2/", meta: { title: "P2" }, body: slow("p2") },
+          { path: "/p3/", meta: { title: "P3" }, body: slow("p3") },
         ],
       };`,
     );
@@ -654,8 +654,8 @@ test("basePath + trailingSlash: false, use-credentials, optional catch-all API, 
       crossOrigin: "use-credentials",
       style: "style.css",
       pages: [
-        { path: "/", title: "Home", body: "NoSlashHome" },
-        { path: "/about/", title: "About", body: "NoSlashAbout" },
+        { path: "/", meta: { title: "Home" }, body: "NoSlashHome" },
+        { path: "/about/", meta: { title: "About" }, body: "NoSlashAbout" },
       ],
     };`,
   );

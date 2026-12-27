@@ -7,6 +7,7 @@ import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
+import { buildCanonicalUrl, isPreviewDeployment, renderSeoHead, resolveMetadata, serializeManifest, type Metadata } from "./seo";
 import { refreshBundle, refreshRuntime } from "./refresh";
 import { assetPrefix, compileRules, resolveConfig, type ResolvedConfig } from "./rules";
 import { Deferred, IdScope, Islands, type Mode } from "./internal";
@@ -229,18 +230,19 @@ function prefetchLinks(basePath: string) {
   ]);
 }
 
-function canonicalUrl(pagePath: string, origin: string, config: ResolvedConfig) {
-  let full: string;
-  if (pagePath === "/") {
-    full = config.basePath ? (config.trailingSlash ? config.basePath + "/" : config.basePath) : "/";
-  } else {
-    const normalized = config.trailingSlash ? pagePath : pagePath.replace(/\/+$/, "");
-    full = config.basePath + normalized;
-  }
-  return new URL(full, origin).href;
+const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
+
+function manifestHref(site: Site, config: ResolvedConfig): string | undefined {
+  return site.manifest ? config.basePath + "/manifest.webmanifest" : undefined;
 }
 
-const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
+function pageMetaLayers(site: Site, layouts: Layout[], page: Page, viewMeta?: Metadata): (Metadata | undefined)[] {
+  const layers: (Metadata | undefined)[] = [site.meta];
+  for (const layout of layouts) if (layout.meta) layers.push(layout.meta);
+  layers.push(page.meta);
+  if (viewMeta) layers.push(viewMeta);
+  return layers;
+}
 
 function renderVNode(vnode: VNode, context?: object): string | Promise<string> {
   try {
@@ -295,13 +297,11 @@ export type PreparedLive = {
   entry: string | undefined;
   tagsHtml: string;
   deferredTagsHtml: string;
-  langPrefix: string;
   siteHeadHtml: string | null;
   pageHeadHtml: string | null;
-  defaultTitle: string;
-  defaultDescription: string | undefined;
-  defaultCanonical: string;
   errorPage: boolean;
+  preview: boolean;
+  siteManifestPath: string | undefined;
   defaultPrefix: string | null;
   defaultDeferredPrefix: string | null;
   hasDefer: boolean;
@@ -324,34 +324,22 @@ export function prepareLive(
   const deferred = headTags(site, route.urls, true, dev, cfg);
   const tagsHtml = normal.tags.join("");
   const deferredTagsHtml = deferred.tags.join("");
-  const langPrefix = `<!doctype html><html lang="${escapeHtml(site.lang ?? "en")}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>`;
   const siteHeadHtml = isStaticNode(site.head)
-    ? site.head == null
-      ? ""
-      : renderToString(<>{site.head}</>)
+    ? site.head == null ? "" : renderToString(<>{site.head}</>)
     : null;
   const pageHeadHtml = isStaticNode(page.head)
-    ? page.head == null
-      ? ""
-      : renderToString(<>{page.head}</>)
+    ? page.head == null ? "" : renderToString(<>{page.head}</>)
     : null;
   const errorPage = errorOutputs.has(output);
+  const preview = isPreviewDeployment(site);
+  const siteManifestPath = manifestHref(site, cfg);
   const dynamic = page.path.includes("[");
-  const defaultTitle = escapeHtml(page.title);
-  const defaultDescription = page.description ?? site.description;
-  const defaultCanonical = errorPage
-    ? '<meta name="robots" content="noindex"/>'
-    : !dynamic && site.origin
-      ? `<link rel="canonical" href="${escapeHtml(canonicalUrl(page.path, site.origin, cfg))}"/>`
-      : "";
   let defaultPrefix: string | null = null;
   let defaultDeferredPrefix: string | null = null;
   if (!dynamic && siteHeadHtml !== null && pageHeadHtml !== null) {
+    const resolved = resolveMetadata({ layers: pageMetaLayers(site, layouts, page), siteManifestPath });
     const base =
-      langPrefix +
-      `<title>${defaultTitle}</title>` +
-      (defaultDescription ? `<meta name="description" content="${escapeHtml(defaultDescription)}"/>` : "") +
-      defaultCanonical +
+      renderSeoHead({ resolved, pagePath: page.path, origin: site.origin, config: cfg, errorPage, preview }) +
       siteHeadHtml +
       pageHeadHtml;
     if (!base.includes("./")) {
@@ -360,24 +348,9 @@ export function prepareLive(
     }
   }
   return {
-    output,
-    route,
-    layouts,
-    config: cfg,
-    crossOriginAttr: normal.xo,
-    entry: normal.entry,
-    tagsHtml,
-    deferredTagsHtml,
-    langPrefix,
-    siteHeadHtml,
-    pageHeadHtml,
-    defaultTitle,
-    defaultDescription,
-    defaultCanonical,
-    errorPage,
-    defaultPrefix,
-    defaultDeferredPrefix,
-    hasDefer: false,
+    output, route, layouts, config: cfg, crossOriginAttr: normal.xo, entry: normal.entry,
+    tagsHtml, deferredTagsHtml, siteHeadHtml, pageHeadHtml, errorPage, preview, siteManifestPath,
+    defaultPrefix, defaultDeferredPrefix, hasDefer: false,
     counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
   };
 }
@@ -443,27 +416,12 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     throw error;
   }
   if (bodyHtml.includes("./")) return null;
-  if (
-    view.title === undefined &&
-    view.description === undefined &&
-    prep.defaultPrefix !== null
-  ) {
+  if (view.meta === undefined && prep.defaultPrefix !== null) {
     return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
   }
-  const titleHtml = view.title === undefined ? prep.defaultTitle : escapeHtml(String(view.title));
-  const description = view.description ?? prep.defaultDescription;
-  const canonicalHtml = prep.errorPage
-    ? '<meta name="robots" content="noindex"/>'
-    : prep.defaultCanonical && path === page.path
-      ? prep.defaultCanonical
-      : site.origin
-        ? `<link rel="canonical" href="${escapeHtml(canonicalUrl(path, site.origin, prep.config))}"/>`
-        : "";
+  const resolved = resolveMetadata({ layers: pageMetaLayers(site, prep.layouts, page, view.meta), siteManifestPath: prep.siteManifestPath });
   const head =
-    prep.langPrefix +
-    `<title>${titleHtml}</title>` +
-    (description ? `<meta name="description" content="${escapeHtml(description)}"/>` : "") +
-    canonicalHtml +
+    renderSeoHead({ resolved, pagePath: path, origin: site.origin, config: prep.config, errorPage: prep.errorPage, preview: prep.preview }) +
     prep.siteHeadHtml +
     prep.pageHeadHtml;
   if (head.includes("./")) return null;
@@ -567,54 +525,25 @@ export async function document(
 
   const deferred = streams && jobs.length > 0;
   // Live fast path: precomputed static shell with no local ./ references to rewrite.
-  if (
-    prep &&
-    !bodyHtml.includes("./") &&
-    view.title === undefined &&
-    view.description === undefined &&
-    view.head === undefined &&
-    prep.defaultPrefix !== null
-  ) {
+  if (prep && !bodyHtml.includes("./") && view.meta === undefined && view.head === undefined && prep.defaultPrefix !== null) {
     if (!deferred) return { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
-    const start = prep.entry
-      ? `<script type="module" async src="${prep.entry}"${prep.crossOriginAttr}></script>`
-      : "";
-    return {
-      html: prep.defaultDeferredPrefix! + bodyHtml + start + swap,
-      parts: parts("</body></html>"),
-    };
+    const start = prep.entry ? `<script type="module" async src="${prep.entry}"${prep.crossOriginAttr}></script>` : "";
+    return { html: prep.defaultDeferredPrefix! + bodyHtml + start + swap, parts: parts("</body></html>") };
   }
-
-  const description = view.description ?? (prep ? prep.defaultDescription : (page.description ?? site.description));
   const errorPage = prep ? prep.errorPage : errorOutputs.has(output);
+  const preview = prep ? prep.preview : isPreviewDeployment(site);
+  const siteManifestPath = prep ? prep.siteManifestPath : manifestHref(site, config);
   const siteHeadHtml =
     prep?.siteHeadHtml !== undefined && prep.siteHeadHtml !== null
       ? prep.siteHeadHtml
-      : site.head == null
-        ? ""
-        : await renderVNode(<>{site.head}</>);
+      : site.head == null ? "" : await renderVNode(<>{site.head}</>);
   const pageHeadHtml =
     view.head === undefined && prep?.pageHeadHtml !== undefined && prep.pageHeadHtml !== null
       ? prep.pageHeadHtml
-      : (view.head ?? page.head) == null
-        ? ""
-        : await renderVNode(<>{view.head ?? page.head}</>);
-  const canonicalHtml = errorPage
-    ? '<meta name="robots" content="noindex"/>'
-    : prep && prep.defaultCanonical && path === page.path
-      ? prep.defaultCanonical
-      : site.origin
-        ? `<link rel="canonical" href="${escapeHtml(canonicalUrl(path, site.origin, config))}"/>`
-        : "";
-  const titleHtml =
-    view.title === undefined && prep ? prep.defaultTitle : escapeHtml(String(view.title ?? page.title));
+      : (view.head ?? page.head) == null ? "" : await renderVNode(<>{view.head ?? page.head}</>);
+  const resolvedMeta = resolveMetadata({ layers: pageMetaLayers(site, layouts, page, live ? live.view.meta : undefined), siteManifestPath });
   const headBase =
-    (prep
-      ? prep.langPrefix
-      : `<!doctype html><html lang="${escapeHtml(site.lang ?? "en")}"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>`) +
-    `<title>${titleHtml}</title>` +
-    (description ? `<meta name="description" content="${escapeHtml(description)}"/>` : "") +
-    canonicalHtml +
+    renderSeoHead({ resolved: resolvedMeta, pagePath: path, origin: site.origin, config, errorPage, preview }) +
     siteHeadHtml +
     pageHeadHtml;
 
@@ -673,10 +602,10 @@ export async function document(
     // Skip HTMLRewriter when there are no local ./ references and no inline scripts to measure.
     if (!snippet.includes("./") && (!build || !/<script/i.test(snippet))) return snippet;
     const rewriter = new HTMLRewriter().on(
-      'img[src^="./"],link[rel="icon"][href^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
+      'img[src^="./"],link[rel="icon"][href^="./"],link[rel="shortcut icon"][href^="./"],link[rel="apple-touch-icon"][href^="./"],meta[property="og:image"][content^="./"],meta[name="twitter:image"][content^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
       {
         async element(el) {
-          const attr = el.tagName === "img" ? "src" : "href";
+          const attr = el.tagName === "img" ? "src" : el.tagName === "meta" ? "content" : "href";
           const src = el.getAttribute(attr)!;
           if (src.startsWith("./public/")) build?.publicPaths?.delete(src.slice(8));
           if (el.hasAttribute("srcset"))
@@ -694,7 +623,7 @@ export async function document(
           const asset = optimized?.asset ?? manifest.assets[key];
           if (!asset) throw new Error("Include local images and downloads in the static page body");
           if (page.render && build) manifest.assets[key] = asset;
-          if (!hint) el.setAttribute(attr, asset.src);
+          if (!hint) el.setAttribute(attr, el.tagName === "meta" && site.origin ? new URL(asset.src, site.origin).href : asset.src);
           if (attr !== "src" && !hint) return;
           const high = el.getAttribute("fetchpriority") === "high";
           if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
@@ -986,31 +915,24 @@ export async function compile(
   await Promise.all(Array.from({ length: maxConcurrency }, renderPageWorker));
 
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
+  if (site.manifest && !files.has("/manifest.webmanifest")) {
+    files.set("/manifest.webmanifest", new Blob([serializeManifest(site.manifest, config)], { type: "application/manifest+json;charset=utf-8" }));
+  }
+  const preview = isPreviewDeployment(site);
   if (site.origin) {
     const url = new URL(site.origin);
     if (!/^https?:$/.test(url.protocol) || url.origin + "/" !== url.href)
       throw new Error("Expected an HTTP(S) origin");
     if (!files.has("/sitemap.xml")) {
       const entries = site.pages
-        .filter((page) => {
-          const out = filename(page.path);
-          return !errorOutputs.has(out) && !page.path.includes("[");
-        })
-        .map((page) => `<url><loc>${canonicalUrl(page.path, url.origin, config)}</loc></url>`);
-      files.set(
-        "/sitemap.xml",
-        new Blob([
-          '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
-          ...entries,
-          "</urlset>",
-        ]),
-      );
+        .filter((page) => !errorOutputs.has(filename(page.path)) && !page.path.includes("["))
+        .map((page) => `<url><loc>${buildCanonicalUrl(page.path, url.origin, config)}</loc></url>`);
+      files.set("/sitemap.xml", new Blob(['<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">', ...entries, "</urlset>"]));
     }
     if (!files.has("/robots.txt"))
-      files.set(
-        "/robots.txt",
-        new Blob([`User-agent: *\nAllow: /\nSitemap: ${url.origin}${config.basePath}/sitemap.xml\n`]),
-      );
+      files.set("/robots.txt", new Blob([preview ? "User-agent: *\nDisallow: /\n" : `User-agent: *\nAllow: /\nSitemap: ${url.origin}${config.basePath}/sitemap.xml\n`]));
+  } else if (preview && !files.has("/robots.txt")) {
+    files.set("/robots.txt", new Blob(["User-agent: *\nDisallow: /\n"]));
   }
   if (Object.keys(manifest.routes).length) files.set(manifestPath, new Blob([JSON.stringify(manifest)]));
   if (next) {

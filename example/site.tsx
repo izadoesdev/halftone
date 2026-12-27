@@ -85,20 +85,19 @@ bun run dev`} />
 
 export default {
   style: "style.css",
-  description,
   prefetch: true,
   viewTransitions: true,
-  head: (
-    <>
-      <link rel="icon" type="image/svg+xml" href="/mark.svg" />
-      <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-      <link rel="preload" as="font" href="/hanken.woff2" type="font/woff2" crossOrigin="anonymous" />
-      <meta name="theme-color" content="#10090c" />
-      <meta property="og:image" content={`https://raw.githubusercontent.com/${repo}/${ref}/example/public/bloodjet.png`} />
-      <meta property="og:image:alt" content="Bloodjet · Render Preact with Bun and send JavaScript only where you need it." />
-      <meta name="twitter:card" content="summary_large_image" />
-    </>
-  ),
+  meta: {
+    title: { default: "Bloodjet · Bun web framework", template: "%s · Bloodjet" },
+    description,
+    themeColor: "#10090c",
+    icons: { icon: { url: "/mark.svg", type: "image/svg+xml" }, apple: "/apple-touch-icon.png" },
+    openGraph: {
+      siteName: "Bloodjet",
+      images: [{ url: `https://raw.githubusercontent.com/${repo}/${ref}/example/public/bloodjet.png`, alt: "Bloodjet · Fast Bun web framework with zero JavaScript by default." }],
+    },
+  },
+  head: <link rel="preload" as="font" href="/hanken.woff2" type="font/woff2" crossOrigin="anonymous" />,
   layout: ({ children }) => (
     <main class="inner">
       <Header />
@@ -111,20 +110,20 @@ export default {
   pages: [
     {
       path: "/",
-      title: "Bloodjet · Bun and Preact web framework",
+      meta: { title: { absolute: "Bloodjet · Bun web framework" } },
       layout: false,
       body: <main><Home /></main>,
     },
     {
       path: "/static/",
-      title: "Static HTML · Bloodjet",
+      meta: { title: "Static HTML" },
       body: (
         <>
           <h1>Static HTML</h1>
           <p>Bun rendered this page at build time. The production page loads zero JavaScript.</p>
           <pre><code>{`{
   path: "/static/",
-  title: "Static HTML · Bloodjet",
+  meta: { title: "Static HTML" },
   body: <h1>Static HTML</h1>,
 }`}</code></pre>
         </>
@@ -132,10 +131,10 @@ export default {
     },
     {
       path: "/hello/[name]/",
-      title: "Hello · Bloodjet",
+      meta: { title: "Hello" },
       body: null,
       render: (_, { params, result }) => ({
-        title: `Hello ${params.name} · Bloodjet`,
+        meta: { title: `Hello ${params.name}` },
         status: result ? 422 : 200,
         body: (
           <>
@@ -154,7 +153,7 @@ export default {
         return name ? redirect(`/hello/${encodeURIComponent(name)}/`) : "Enter your name first.";
       },
     },
-    { path: "/404", title: "Page not found · Bloodjet", body: <h1>Page not found</h1> },
-    { path: "/500", title: "Server error · Bloodjet", body: <h1>Server error</h1> },
+    { path: "/404", meta: { title: "Page not found" }, body: <h1>Page not found</h1> },
+    { path: "/500", meta: { title: "Server error" }, body: <h1>Server error</h1> },
   ],
 } satisfies Site;

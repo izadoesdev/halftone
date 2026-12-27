@@ -109,6 +109,7 @@ function shared(
   render: (request: Request, params: Params) => Promise<Response | View>,
   page: (view: View, request: Request) => Promise<{ html: string }>,
   config: ResolvedConfig,
+  preview = false,
 ): Handler {
   async function refresh(url: string, entry: Entry, params: Params) {
     // Visitors share the result, so render never sees who asked for it.
@@ -126,6 +127,7 @@ function shared(
       "Content-Type": "text/html;charset=utf-8",
       "Cache-Control": "public, no-cache",
       "X-Content-Type-Options": "nosniff",
+      ...(preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
     });
     if (reply.headers) setHeaders(headers, reply.headers);
     if (headers.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
@@ -216,6 +218,12 @@ function pageRoute(
       return (reply as Promise<unknown>).then(normalize);
     return normalize(reply);
   }
+  const withPreview = (extra?: HeadersInit): HeadersInit | undefined => {
+    if (!prepared.preview) return extra;
+    const h = new Headers(extra);
+    if (!h.has("X-Robots-Tag")) h.set("X-Robots-Tag", "noindex, nofollow");
+    return h;
+  };
   function sendReply(
     reply: Response | View,
     request: Request,
@@ -225,13 +233,14 @@ function pageRoute(
   ): Response | Promise<Response> {
     if (reply instanceof Response) return flush ? current.send(reply) : reply;
     const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate);
+    const extraHeaders = withPreview(reply.headers);
     if ("then" in rendered) {
       return rendered.then((doc) => {
-        const res = privatePage(visitor, doc, reply.status, reply.headers, config.compress);
+        const res = privatePage(visitor, doc, reply.status, extraHeaders, config.compress);
         return flush ? current.send(res) : res;
       });
     }
-    const res = privatePage(visitor, rendered, reply.status, reply.headers, config.compress);
+    const res = privatePage(visitor, rendered, reply.status, extraHeaders, config.compress);
     return flush ? current.send(res) : res;
   }
   function fresh(
@@ -261,6 +270,7 @@ function pageRoute(
         (request, params) => Promise.resolve(render(request, anonymous(params))),
         (view, request) => Promise.resolve(html(view, request)),
         config,
+        prepared.preview,
       )
     : (request, params = emptyParams, passed) => fresh(request, passed ?? new ReqContext(request, params), !passed);
   const methods: Route["methods"] = { GET };

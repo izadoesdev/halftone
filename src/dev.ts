@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { assetPrefix, createBuildCache, type Files } from "./build";
 import { match, type Route } from "./live";
 import type { CompiledRules, ResolvedConfig } from "./rules";
+import { isPreviewDeployment } from "./seo";
 
 // Watch events can land after refresh. A directory stamp detects new names but misses in-place
 // writes, so retain its listing and check each known file without rescanning or sorting the tree.
@@ -77,6 +78,7 @@ export type Snapshot = {
   rendering: number;
   config: ResolvedConfig;
   rules: CompiledRules;
+  preview: boolean;
 };
 
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
@@ -120,7 +122,8 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         const { compile, loadSite } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
-        const { config, rules } = await graph.run(loadSite, root);
+        const { site, config, rules } = await graph.run(loadSite, root);
+        const preview = isPreviewDeployment(site);
         distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
@@ -139,7 +142,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           }
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules };
+        current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0, config, rules, preview };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
       } catch (error) {

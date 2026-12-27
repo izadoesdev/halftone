@@ -53,7 +53,7 @@ test("dev shares a build across redirects and concurrent pages, and keeps the pr
     `const id = Bun.randomUUIDv7();
     const data = await Bun.file(import.meta.dir + "/app/data.txt").text();
     export default {style:"app/theme.css", pages: ["/", "/about"].map(path => ({
-      path, title: id, body: <main>{data}</main>
+      path, meta: { title: id }, body: <main>{data}</main>
     }))}`,
   );
   using server = dev(root, 0);
@@ -115,7 +115,7 @@ test("dev retries edits during compilation and lets an in-flight render finish o
       const value = await Bun.file(import.meta.dir + "/data.txt").text();
       gates.building.resolve();
       await gates.resume.promise;
-      export default { pages: [{ path: "/", title: "Test", body: value, async render(req) {
+      export default { pages: [{ path: "/", meta: { title: "Test" }, body: value, async render(req) {
         if (new URL(req.url).search) {
           gates.rendering.resolve();
           await gates.finish.promise;
@@ -157,7 +157,7 @@ test("dev recovers from a malformed site on first use and keeps existing assets 
   using server = dev(root, 0);
   expect((await fetch(server.url)).status).toBe(500);
   await write("app.css", "body { color: red }");
-  const source = 'export default { style: "app.css", pages: [{path:"/", title:"Home", body:"Ready"}] }';
+  const source = 'export default { style: "app.css", pages: [{path:"/", meta: { title: "Home" }, body:"Ready"}] }';
   await write("site.tsx", source);
   const html = await (await fetch(server.url)).text();
   const url = new URL(html.match(/href="([^"]+\.css)"/)![1], server.url);
@@ -178,7 +178,7 @@ test("dev and production reject request-only assets without leaking a private re
   await write("private.txt", "Only on the server");
   await write(
     "site.tsx",
-    `export default { pages: [{ path: "/", title: "Test", body: "Fallback", render(request) {
+    `export default { pages: [{ path: "/", meta: { title: "Test" }, body: "Fallback", render(request) {
       return new URL(request.url).search ? <a download href="./private.txt"/> : "Personal";
     }}] }`,
   );
@@ -530,7 +530,7 @@ test("liveReload patches body/title in-place without reload and falls back when 
 });
 
 test("dev logs a one-line rebuild summary with changed file and duration when logBuilds is enabled", async () => {
-  await write("site.tsx", 'export default { pages: [{ path: "/", title: "One", body: "v1" }] };');
+  await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "One" }, body: "v1" }] };');
   const lines: string[] = [];
   const origLog = console.log;
   console.log = (...args: unknown[]) => lines.push(args.map(String).join(" "));
@@ -538,7 +538,7 @@ test("dev logs a one-line rebuild summary with changed file and duration when lo
     using server = dev(root, 0, { logBuilds: true });
     expect(await (await fetch(server.url)).text()).toContain("v1");
     expect(lines).toHaveLength(0);
-    await write("site.tsx", 'export default { pages: [{ path: "/", title: "Two", body: "v2" }] };');
+    await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Two" }, body: "v2" }] };');
     expect(await (await fetch(server.url)).text()).toContain("v2");
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/^  rebuilt in \d+ ms  \(site\.tsx\)$/);
