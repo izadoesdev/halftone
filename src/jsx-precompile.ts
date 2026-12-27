@@ -192,16 +192,22 @@ const REGEX_PREV_KEYWORDS = new Set([
   "await",
 ]);
 
-const transpilerTSX = new Bun.Transpiler({
-  loader: "tsx",
-  target: "bun",
-  tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
-});
-const transpilerJSX = new Bun.Transpiler({
-  loader: "jsx",
-  target: "bun",
-  tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
-});
+let transpilerTSX: Bun.Transpiler | undefined;
+let transpilerJSX: Bun.Transpiler | undefined;
+function getTranspiler(isTsx: boolean) {
+  if (isTsx) {
+    return (transpilerTSX ??= new Bun.Transpiler({
+      loader: "tsx",
+      target: "bun",
+      tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
+    }));
+  }
+  return (transpilerJSX ??= new Bun.Transpiler({
+    loader: "jsx",
+    target: "bun",
+    tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
+  }));
+}
 
 const RUNTIME_SPECIFIER = JSON.stringify(import.meta.path);
 
@@ -785,7 +791,7 @@ export function precompileJsx(source: string, isTsx: boolean): string | null {
   if (CUSTOM_JSX_PRAGMA.test(source)) return null;
   let lowered: string;
   try {
-    lowered = (isTsx ? transpilerTSX : transpilerJSX).transformSync(source);
+    lowered = getTranspiler(isTsx).transformSync(source);
   } catch {
     return null;
   }
