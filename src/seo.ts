@@ -1,9 +1,9 @@
 import type { ResolvedConfig } from "./rules";
+
 export type JsonLdNode = { "@context"?: string; "@type": string | readonly string[]; "@id"?: string; [k: string]: unknown };
 export type BreadcrumbItem = { name: string; url?: string };
 export type BreadcrumbsFromPathOptions = { homeLabel?: string; labels?: Record<string, string>; trailingSlash?: boolean; basePath?: string; includeLastUrl?: boolean };
 
-const JSONLD_ESC = /[<>&\u2028\u2029]/g;
 const JSONLD_MAP: Record<string, string> = { "<": "\\u003c", ">": "\\u003e", "&": "\\u0026", "\u2028": "\\u2028", "\u2029": "\\u2029" };
 const cleanLd = (v: unknown): unknown =>
   Array.isArray(v) ? v.filter((x) => x !== undefined).map(cleanLd)
@@ -11,11 +11,10 @@ const cleanLd = (v: unknown): unknown =>
       : v;
 
 export function serializeJsonLd(input: JsonLdNode | readonly JsonLdNode[]): string {
-  const stripCtx = ({ "@context": _, ...rest }: JsonLdNode) => rest;
   const payload = Array.isArray(input)
-    ? { "@context": "https://schema.org", "@graph": (input as readonly JsonLdNode[]).map(stripCtx) }
+    ? { "@context": "https://schema.org", "@graph": (input as readonly JsonLdNode[]).map(({ "@context": _, ...rest }) => rest) }
     : { "@context": (input as JsonLdNode)["@context"] ?? "https://schema.org", ...(input as JsonLdNode) };
-  return JSON.stringify(cleanLd(payload)).replace(JSONLD_ESC, (c) => JSONLD_MAP[c]);
+  return JSON.stringify(cleanLd(payload)).replace(/[<>&\u2028\u2029]/g, (c) => JSONLD_MAP[c]);
 }
 
 export const jsonLdScript = (input: JsonLdNode | readonly JsonLdNode[]): string =>
@@ -27,26 +26,26 @@ export const breadcrumbs = (items: readonly BreadcrumbItem[]): JsonLdNode => ({
   itemListElement: items.map((item, idx) => ({ "@type": "ListItem", position: idx + 1, name: item.name, item: item.url })),
 });
 
-export function breadcrumbsFromPath(path: string, origin: string, options?: BreadcrumbsFromPathOptions): JsonLdNode {
-  const trailingSlash = options?.trailingSlash ?? true;
-  const basePath = (options?.basePath ?? "").replace(/\/+$/, "");
+export function breadcrumbsFromPath(path: string, origin: string, opts?: BreadcrumbsFromPathOptions): JsonLdNode {
+  const trailing = opts?.trailingSlash ?? true;
+  const basePath = (opts?.basePath ?? "").replace(/\/+$/, "");
   const cleanOrigin = origin.replace(/\/+$/, "");
-  const homePath = basePath ? (trailingSlash ? basePath + "/" : basePath) : "/";
-  const segments = path.split(/[?#]/, 1)[0].split("/").filter(Boolean);
-  const items: BreadcrumbItem[] = [
-    { name: options?.homeLabel ?? options?.labels?.["/"] ?? "Home", url: segments.length || options?.includeLastUrl ? new URL(homePath, cleanOrigin).href : undefined },
-  ];
-  let acc = "";
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
+  const homePath = basePath ? (trailing ? basePath + "/" : basePath) : "/";
+  const segs = path.split(/[?#]/, 1)[0].split("/").filter(Boolean);
+  const items: BreadcrumbItem[] = [{
+    name: opts?.homeLabel ?? opts?.labels?.["/"] ?? "Home",
+    url: segs.length || opts?.includeLastUrl ? new URL(homePath, cleanOrigin).href : undefined,
+  }];
+  for (let i = 0, acc = ""; i < segs.length; i++) {
+    const seg = segs[i];
     acc += "/" + seg;
     const keySlash = acc + "/";
     let decoded = seg;
     try { decoded = decodeURIComponent(seg); } catch {}
     const label = decoded.replace(/[-_]+/g, " ").replace(/(^|\s)(\p{L})/gu, (_, sp: string, ch: string) => sp + ch.toUpperCase());
     items.push({
-      name: options?.labels?.[keySlash] ?? options?.labels?.[acc] ?? options?.labels?.[seg] ?? label,
-      url: i < segments.length - 1 || options?.includeLastUrl ? new URL(basePath + (trailingSlash ? keySlash : acc), cleanOrigin).href : undefined,
+      name: opts?.labels?.[keySlash] ?? opts?.labels?.[acc] ?? opts?.labels?.[seg] ?? label,
+      url: i < segs.length - 1 || opts?.includeLastUrl ? new URL(basePath + (trailing ? keySlash : acc), cleanOrigin).href : undefined,
     });
   }
   return breadcrumbs(items);
@@ -81,21 +80,11 @@ export type WebManifest = {
 export type ThemeColorEntry = string | { color: string; media?: string };
 
 export interface Metadata {
-  title?: TitleConfig;
-  description?: string;
-  lang?: string;
-  canonical?: string | false;
-  robots?: string | RobotsDirectives;
-  alternates?: AlternatesMeta;
-  openGraph?: OpenGraphMeta | false;
-  twitter?: TwitterMeta | false;
-  icons?: IconsMeta;
-  manifest?: string;
-  viewport?: string | false;
-  themeColor?: ThemeColorEntry | readonly ThemeColorEntry[];
-  verification?: VerificationMeta;
-  jsonLd?: JsonLdNode | readonly JsonLdNode[];
-  breadcrumbs?: boolean | BreadcrumbsFromPathOptions;
+  title?: TitleConfig; description?: string; lang?: string; canonical?: string | false;
+  robots?: string | RobotsDirectives; alternates?: AlternatesMeta; openGraph?: OpenGraphMeta | false;
+  twitter?: TwitterMeta | false; icons?: IconsMeta; manifest?: string; viewport?: string | false;
+  themeColor?: ThemeColorEntry | readonly ThemeColorEntry[]; verification?: VerificationMeta;
+  jsonLd?: JsonLdNode | readonly JsonLdNode[]; breadcrumbs?: boolean | BreadcrumbsFromPathOptions;
 }
 
 export interface ResolvedMetadata {
@@ -111,6 +100,7 @@ const CTRL = /[\x00-\x1f\x7f]/;
 const asList = <T>(v: T | readonly T[] | undefined): T[] => (v === undefined ? [] : Array.isArray(v) ? [...v] : [v as T]);
 const esc = (v: string) => (v ? Bun.escapeHTML(v) : "");
 const mTag = (attr: "name" | "property", key: string, val: string) => `<meta ${attr}="${esc(key)}" content="${esc(val)}"/>`;
+const mergeRec = <T extends Record<string, any>>(a?: T, b?: T): T | undefined => (a || b ? ({ ...a, ...b } as T) : undefined);
 
 export function isPreviewDeployment(site: { preview?: boolean }): boolean {
   if (site.preview !== undefined) return site.preview;
@@ -123,16 +113,14 @@ export function isPreviewDeployment(site: { preview?: boolean }): boolean {
 }
 
 export function resolveMetaUrl(raw: string, origin?: string, opts?: { allowLocal?: boolean; field?: string }): string {
-  const v = raw.trim();
-  const label = opts?.field ? ` (${opts.field})` : "";
+  const v = raw.trim(), label = opts?.field ? ` (${opts.field})` : "";
   if (!v || CTRL.test(v)) throw new Error(`Invalid metadata URL${label}: "${raw}"`);
   if (v.startsWith("./")) {
     if (opts?.allowLocal) return v;
     throw new Error(`Local "./" path not allowed in metadata${label}: "${raw}"`);
   }
-  if (v.startsWith("//") || v.startsWith("/\\") || v.startsWith("\\")) {
+  if (v.startsWith("//") || v.startsWith("/\\") || v.startsWith("\\"))
     throw new Error(`Unsafe protocol-relative URL in metadata${label}: "${raw}"`);
-  }
   if (v.startsWith("/")) {
     if (!origin) return v;
     const u = URL.parse(v, origin);
@@ -148,10 +136,8 @@ function formatRobots(d: Omit<RobotsDirectives, "googleBot">): string | undefine
   const t: string[] = [];
   if (d.index !== undefined) t.push(d.index ? "index" : "noindex");
   if (d.follow !== undefined) t.push(d.follow ? "follow" : "nofollow");
-  if (d.nosnippet) t.push("nosnippet");
-  if (d.noimageindex) t.push("noimageindex");
-  if (d.notranslate) t.push("notranslate");
-  if (d.indexifembedded) t.push("indexifembedded");
+  for (const flag of ["nosnippet", "noimageindex", "notranslate", "indexifembedded"] as const)
+    if (d[flag]) t.push(flag);
   if (d.maxSnippet !== undefined) t.push(`max-snippet:${Math.trunc(d.maxSnippet)}`);
   if (d.maxImagePreview) t.push(`max-image-preview:${d.maxImagePreview}`);
   if (d.maxVideoPreview !== undefined) t.push(`max-video-preview:${Math.trunc(d.maxVideoPreview)}`);
@@ -168,12 +154,10 @@ export function resolveMetadata(opts: {
   let description: string | undefined, lang = "en", canonical: string | false | undefined;
   let robotsRaw: string | RobotsDirectives | undefined;
   let alternates: AlternatesMeta | undefined = opts.feedAlternates ? { types: { ...opts.feedAlternates } } : undefined;
-  let openGraph = {} as OpenGraphMeta | false;
-  let twitter = undefined as TwitterMeta | false | undefined;
+  let openGraph: OpenGraphMeta | false = {}, twitter: TwitterMeta | false | undefined;
   let icons: IconsMeta | undefined, manifest = opts.siteManifestPath;
   let viewport: string | false = "width=device-width, initial-scale=1";
-  let themeColor: ThemeColorEntry[] | undefined, verification: VerificationMeta | undefined;
-  let jsonLd: JsonLdNode[] | undefined;
+  let themeColor: ThemeColorEntry[] | undefined, verification: VerificationMeta | undefined, jsonLd: JsonLdNode[] | undefined;
   let breadcrumbsOpt: boolean | BreadcrumbsFromPathOptions = true;
 
   for (const l of opts.layers) {
@@ -190,42 +174,31 @@ export function resolveMetadata(opts: {
     if (l.lang !== undefined) lang = l.lang;
     if (l.canonical !== undefined) canonical = l.canonical;
     if (l.robots !== undefined) robotsRaw = l.robots;
-    if (l.alternates) {
-      alternates = {
-        languages: alternates?.languages || l.alternates.languages ? { ...alternates?.languages, ...l.alternates.languages } : undefined,
-        types: alternates?.types || l.alternates.types ? { ...alternates?.types, ...l.alternates.types } : undefined,
-      };
-    }
+    if (l.alternates) alternates = { languages: mergeRec(alternates?.languages, l.alternates.languages), types: mergeRec(alternates?.types, l.alternates.types) };
     if (l.openGraph !== undefined) openGraph = l.openGraph === false ? false : { ...(openGraph || {}), ...l.openGraph };
     if (l.twitter !== undefined) twitter = l.twitter === false ? false : { ...(twitter || {}), ...l.twitter };
     if (l.icons) icons = { ...icons, ...l.icons };
     if (l.manifest !== undefined) manifest = l.manifest;
     if (l.viewport !== undefined) viewport = l.viewport;
     if (l.themeColor !== undefined) themeColor = asList(l.themeColor);
-    if (l.verification) {
-      verification = {
-        ...verification, ...l.verification,
-        other: verification?.other || l.verification.other ? { ...verification?.other, ...l.verification.other } : undefined,
-      };
-    }
+    if (l.verification) verification = { ...verification, ...l.verification, other: mergeRec(verification?.other, l.verification.other) };
     if (l.jsonLd !== undefined) {
-      const merged = [...(jsonLd ?? []), ...asList(l.jsonLd)];
       const byId = new Map<string, number>();
-      jsonLd = [];
-      for (const n of merged) {
+      const next: JsonLdNode[] = [];
+      for (const n of [...(jsonLd ?? []), ...asList(l.jsonLd)]) {
         const id = typeof n["@id"] === "string" ? n["@id"] : undefined;
-        if (id && byId.has(id)) jsonLd[byId.get(id)!] = n;
-        else { if (id) byId.set(id, jsonLd.length); jsonLd.push(n); }
+        if (id && byId.has(id)) next[byId.get(id)!] = n;
+        else { if (id) byId.set(id, next.length); next.push(n); }
       }
+      jsonLd = next;
     }
     if (l.breadcrumbs !== undefined) breadcrumbsOpt = l.breadcrumbs;
   }
 
   const title = absTitle ?? (expTitle !== undefined ? (tpl ? tpl.replace("%s", expTitle) : expTitle) : (defTitle ?? ""));
-  const robots = typeof robotsRaw === "string" ? robotsRaw : robotsRaw ? formatRobots(robotsRaw) : undefined;
-  const googleBot = typeof robotsRaw === "object" && robotsRaw.googleBot
-    ? typeof robotsRaw.googleBot === "string" ? robotsRaw.googleBot : formatRobots(robotsRaw.googleBot)
-    : undefined;
+  const normRobots = (v?: string | Omit<RobotsDirectives, "googleBot">) => (typeof v === "string" ? v : v ? formatRobots(v) : undefined);
+  const robots = normRobots(robotsRaw);
+  const googleBot = typeof robotsRaw === "object" ? normRobots(robotsRaw.googleBot) : undefined;
 
   return { title, description, lang, canonical, robots, googleBot, alternates, openGraph, twitter, icons, manifest, viewport, themeColor, verification, jsonLd, breadcrumbs: breadcrumbsOpt };
 }
@@ -241,49 +214,38 @@ export const isNoindex = (r: ResolvedMetadata, errorPage: boolean, preview: bool
   preview || errorPage || (!!r.robots && /\b(?:noindex|none)\b/i.test(r.robots));
 
 export function renderSeoHead(opts: {
-  resolved: ResolvedMetadata;
-  pagePath: string;
-  origin?: string;
-  config: ResolvedConfig;
-  errorPage: boolean;
-  preview: boolean;
-  markdownAlternate?: string;
+  resolved: ResolvedMetadata; pagePath: string; origin?: string;
+  config: ResolvedConfig; errorPage: boolean; preview: boolean; markdownAlternate?: string;
 }): string {
   const { resolved: r, pagePath, origin, config, errorPage, preview, markdownAlternate } = opts;
   const out = [`<!doctype html><html lang="${esc(r.lang)}"><head><meta charset="utf-8"/>`];
+  const pushMeta = (attr: "name" | "property", pairs: readonly [string, string | readonly string[] | undefined][]) => {
+    for (const [k, vals] of pairs) for (const v of asList(vals)) if (v) out.push(mTag(attr, k, v));
+  };
+
   if (r.viewport !== false) out.push(mTag("name", "viewport", r.viewport));
   out.push(`<title>${esc(r.title)}</title>`);
-  if (r.description) out.push(mTag("name", "description", r.description));
-
   const robots = preview ? "noindex, nofollow" : errorPage ? (r.robots ?? "noindex") : r.robots;
-  if (robots) out.push(mTag("name", "robots", robots));
-  if (r.googleBot && !preview) out.push(mTag("name", "googlebot", r.googleBot));
+  pushMeta("name", [["description", r.description], ["robots", robots], ["googlebot", !preview ? r.googleBot : undefined]]);
 
-  let canonicalHref: string | undefined;
-  if (!errorPage && r.canonical !== false) {
-    canonicalHref = typeof r.canonical === "string"
-      ? resolveMetaUrl(r.canonical, origin, { field: "canonical" })
-      : origin ? buildCanonicalUrl(pagePath, origin, config) : undefined;
-  }
+  const canonicalHref = !errorPage && r.canonical !== false
+    ? typeof r.canonical === "string" ? resolveMetaUrl(r.canonical, origin, { field: "canonical" })
+      : origin ? buildCanonicalUrl(pagePath, origin, config) : undefined
+    : undefined;
   if (canonicalHref) out.push(`<link rel="canonical" href="${esc(canonicalHref)}"/>`);
 
-  // HTML <link rel="alternate" type="text/markdown"> so static hosts that drop HTTP Link headers still advertise twins!
   if (markdownAlternate && !errorPage && !isNoindex(r, false, preview)) {
     const mdHref = origin ? resolveMetaUrl(markdownAlternate, origin, { field: "markdownAlternate" }) : markdownAlternate;
     out.push(`<link rel="alternate" type="text/markdown" href="${esc(mdHref)}"/>`);
   }
 
-  for (const tc of r.themeColor ?? []) {
-    out.push(typeof tc === "string"
-      ? mTag("name", "theme-color", tc)
-      : `<meta name="theme-color" content="${esc(tc.color)}"${tc.media ? ` media="${esc(tc.media)}"` : ""}/>`);
-  }
-  for (const [hl, raw] of Object.entries(r.alternates?.languages ?? {})) {
-    out.push(`<link rel="alternate" hreflang="${esc(hl)}" href="${esc(resolveMetaUrl(raw, origin, { field: `alternates.languages.${hl}` }))}"/>`);
-  }
-  for (const [type, raw] of Object.entries(r.alternates?.types ?? {})) {
-    out.push(`<link rel="alternate" type="${esc(type)}" href="${esc(resolveMetaUrl(raw, origin, { field: `alternates.types.${type}` }))}"/>`);
-  }
+  for (const tc of r.themeColor ?? [])
+    out.push(typeof tc === "string" ? mTag("name", "theme-color", tc) : `<meta name="theme-color" content="${esc(tc.color)}"${tc.media ? ` media="${esc(tc.media)}"` : ""}/>`);
+
+  for (const [attr, field, map] of [["hreflang", "languages", r.alternates?.languages], ["type", "types", r.alternates?.types]] as const)
+    for (const [k, raw] of Object.entries(map ?? {}))
+      out.push(`<link rel="alternate" ${attr}="${esc(k)}" href="${esc(resolveMetaUrl(raw, origin, { field: `alternates.${field}.${k}` }))}"/>`);
+
   if (r.icons) {
     for (const [entries, defRel] of [[r.icons.icon, "icon"], [r.icons.shortcut, "shortcut icon"], [r.icons.apple, "apple-touch-icon"]] as const) {
       for (const e of asList(entries)) {
@@ -296,89 +258,65 @@ export function renderSeoHead(opts: {
   }
   if (r.manifest) out.push(`<link rel="manifest" href="${esc(resolveMetaUrl(r.manifest, undefined, { field: "manifest" }))}"/>`);
   if (r.verification) {
-    const pairs: [string, string | readonly string[] | undefined][] = [
-      ["google-site-verification", r.verification.google],
-      ["msvalidate.01", r.verification.bing],
-      ["yandex-verification", r.verification.yandex],
-      ...Object.entries(r.verification.other ?? {}),
-    ];
-    for (const [k, vals] of pairs) for (const v of asList(vals)) out.push(mTag("name", k, v));
+    pushMeta("name", [
+      ["google-site-verification", r.verification.google], ["msvalidate.01", r.verification.bing],
+      ["yandex-verification", r.verification.yandex], ...Object.entries(r.verification.other ?? {}),
+    ]);
   }
 
   const ogImgs: SocialImage[] = [];
   if (!errorPage && r.openGraph !== false) {
-    const og = r.openGraph;
-    const ogTitle = og.title ?? r.title;
-    const ogDesc = og.description ?? r.description;
+    const og = r.openGraph, ogTitle = og.title ?? r.title, ogDesc = og.description ?? r.description;
     const ogUrl = og.url ? resolveMetaUrl(og.url, origin, { field: "openGraph.url" }) : canonicalHref;
     const ogType = og.type ?? "website";
     ogImgs.push(...asList(og.images));
     if (ogTitle || ogDesc || ogUrl || ogImgs.length || og.siteName) {
-      if (ogTitle) out.push(mTag("property", "og:title", ogTitle));
-      if (ogDesc) out.push(mTag("property", "og:description", ogDesc));
-      if (ogUrl) out.push(mTag("property", "og:url", ogUrl));
-      if (og.siteName) out.push(mTag("property", "og:site_name", og.siteName));
-      out.push(mTag("property", "og:type", ogType));
-      if (og.locale) out.push(mTag("property", "og:locale", og.locale));
-      for (const loc of og.alternateLocale ?? []) out.push(mTag("property", "og:locale:alternate", loc));
+      pushMeta("property", [
+        ["og:title", ogTitle], ["og:description", ogDesc], ["og:url", ogUrl], ["og:site_name", og.siteName],
+        ["og:type", ogType], ["og:locale", og.locale], ["og:locale:alternate", og.alternateLocale],
+      ]);
       for (const img of ogImgs) {
         const o = typeof img === "string" ? { url: img } : img;
-        out.push(mTag("property", "og:image", resolveMetaUrl(o.url, origin, { allowLocal: true, field: "openGraph.images" })));
-        if (o.width) out.push(mTag("property", "og:image:width", String(o.width)));
-        if (o.height) out.push(mTag("property", "og:image:height", String(o.height)));
-        if (o.alt) out.push(mTag("property", "og:image:alt", o.alt));
-        if (o.type) out.push(mTag("property", "og:image:type", o.type));
+        pushMeta("property", [
+          ["og:image", resolveMetaUrl(o.url, origin, { allowLocal: true, field: "openGraph.images" })],
+          ["og:image:width", o.width ? String(o.width) : undefined],
+          ["og:image:height", o.height ? String(o.height) : undefined],
+          ["og:image:alt", o.alt], ["og:image:type", o.type],
+        ]);
       }
       if (ogType === "article") {
-        if (og.publishedTime) out.push(mTag("property", "article:published_time", og.publishedTime));
-        if (og.modifiedTime) out.push(mTag("property", "article:modified_time", og.modifiedTime));
-        if (og.section) out.push(mTag("property", "article:section", og.section));
-        for (const a of og.authors ?? []) out.push(mTag("property", "article:author", a));
-        for (const t of og.tags ?? []) out.push(mTag("property", "article:tag", t));
+        pushMeta("property", [
+          ["article:published_time", og.publishedTime], ["article:modified_time", og.modifiedTime],
+          ["article:section", og.section], ["article:author", og.authors], ["article:tag", og.tags],
+        ]);
       }
     }
   }
 
   if (!errorPage && r.twitter !== false && (r.twitter !== undefined || ogImgs.length > 0)) {
-    const tw = r.twitter ?? {};
-    const twImgs = asList(tw.images);
-    out.push(mTag("name", "twitter:card", tw.card ?? (twImgs.length || ogImgs.length ? "summary_large_image" : "summary")));
-    const twTitle = tw.title ?? (r.openGraph !== false ? r.openGraph.title : undefined) ?? r.title;
-    const twDesc = tw.description ?? (r.openGraph !== false ? r.openGraph.description : undefined) ?? r.description;
-    if (twTitle) out.push(mTag("name", "twitter:title", twTitle));
-    if (twDesc) out.push(mTag("name", "twitter:description", twDesc));
-    if (tw.site) out.push(mTag("name", "twitter:site", tw.site));
-    if (tw.creator) out.push(mTag("name", "twitter:creator", tw.creator));
+    const tw = r.twitter ?? {}, twImgs = asList(tw.images);
+    pushMeta("name", [
+      ["twitter:card", tw.card ?? (twImgs.length || ogImgs.length ? "summary_large_image" : "summary")],
+      ["twitter:title", tw.title ?? (r.openGraph !== false ? r.openGraph.title : undefined) ?? r.title],
+      ["twitter:description", tw.description ?? (r.openGraph !== false ? r.openGraph.description : undefined) ?? r.description],
+      ["twitter:site", tw.site], ["twitter:creator", tw.creator],
+    ]);
     for (const img of twImgs) {
       const o = typeof img === "string" ? { url: img } : img;
-      out.push(mTag("name", "twitter:image", resolveMetaUrl(o.url, origin, { allowLocal: true, field: "twitter.images" })));
-      if (o.alt) out.push(mTag("name", "twitter:image:alt", o.alt));
+      pushMeta("name", [["twitter:image", resolveMetaUrl(o.url, origin, { allowLocal: true, field: "twitter.images" })], ["twitter:image:alt", o.alt]]);
     }
   }
 
   const nodes: JsonLdNode[] = [...(r.jsonLd ?? [])];
   if (r.breadcrumbs !== false && origin && !errorPage && (typeof r.breadcrumbs === "object" || pagePath !== "/")) {
     const hasBc = nodes.some((n) => n["@type"] === "BreadcrumbList" || (Array.isArray(n["@type"]) && n["@type"].includes("BreadcrumbList")));
-    if (!hasBc) {
-      nodes.push(breadcrumbsFromPath(pagePath, origin, {
-        trailingSlash: config.trailingSlash,
-        basePath: config.basePath,
-        ...(typeof r.breadcrumbs === "object" ? r.breadcrumbs : {}),
-      }));
-    }
+    if (!hasBc) nodes.push(breadcrumbsFromPath(pagePath, origin, { trailingSlash: config.trailingSlash, basePath: config.basePath, ...(typeof r.breadcrumbs === "object" ? r.breadcrumbs : {}) }));
   }
-  if (nodes.length === 1) out.push(jsonLdScript(nodes[0]));
-  else if (nodes.length > 1) out.push(jsonLdScript(nodes));
-
+  if (nodes.length) out.push(jsonLdScript(nodes.length === 1 ? nodes[0] : nodes));
   return out.join("");
 }
 
-export const withMeta = <L extends Function>(layout: L, meta: Metadata): L & { meta: Metadata } =>
-  Object.assign(layout, { meta });
+export const withMeta = <L extends Function>(layout: L, meta: Metadata): L & { meta: Metadata } => Object.assign(layout, { meta });
 
 export const serializeManifest = (manifest: WebManifest, config: ResolvedConfig): string =>
-  JSON.stringify({
-    start_url: config.basePath ? (config.trailingSlash ? config.basePath + "/" : config.basePath) : "/",
-    display: "standalone",
-    ...manifest,
-  }, null, 2) + "\n";
+  JSON.stringify({ start_url: config.basePath ? (config.trailingSlash ? config.basePath + "/" : config.basePath) : "/", display: "standalone", ...manifest }, null, 2) + "\n";

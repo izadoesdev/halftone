@@ -9,31 +9,20 @@ import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePa
 import { waterfall } from "./report";
 import { applyHeaders, isAllowedDevOrigin, type ResolvedConfig } from "./rules";
 import {
-  buildStatusResponder,
-  createStaticGuard,
-  isReadMethod,
-  mdRedirectPath,
-  methodError,
-  missing,
-  prepareRequest,
-  redirectTo,
-  slashRedirectPath,
+  buildStatusResponder, createStaticGuard, isReadMethod, mdRedirectPath,
+  methodError, missing, prepareRequest, redirectTo, slashRedirectPath,
 } from "./serve";
 
-// Bun prints a failed bundle once and then inspects it as an empty string, but its parts stay readable.
-function describe(error: unknown) {
-  const errors = error instanceof AggregateError && error.errors.length ? error.errors : [error];
-  return errors.map((item) => Bun.inspect(item)).join("\n\n");
-}
+const describe = (error: unknown) =>
+  (error instanceof AggregateError && error.errors.length ? error.errors : [error]).map((i) => Bun.inspect(i)).join("\n\n");
 
 export function dev(root: string, port: number, options?: { logBuilds?: boolean }) {
   const site = devSite(
     root,
     options?.logBuilds
       ? ({ ms, changed, initial }) => {
-          if (initial) return;
-          const label = changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site");
-          console.log(`  rebuilt in ${ms} ms  (${label})`);
+          if (!initial)
+            console.log(`  rebuilt in ${ms} ms  (${changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site")})`);
         }
       : undefined,
   );
@@ -48,110 +37,69 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     );
     return respond(req);
   }
-  // Open tabs learn about each new build, or the error that prevented it.
+
   const channel = "bloodjet";
   let checking = false, recheck = false, status = "", timer: Timer | undefined, watcher: FSWatcher | undefined, logged: unknown;
-  let lastBuildError: DevErrorEntry | null = null;
-  const runtimeErrors: DevErrorEntry[] = [];
-  const recentRequests: DevRequestLog[] = [];
+  let lastBuildError: DevErrorEntry | null = null, boundPort = port;
+  const runtimeErrors: DevErrorEntry[] = [], recentRequests: DevRequestLog[] = [];
   let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
-  let boundPort = port;
+
   function recordError(kind: "build" | "runtime", error: unknown) {
-    const message = describe(error);
-    const m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
-    const entry: DevErrorEntry = {
-      kind, ts: new Date().toISOString(), message,
-      file: m?.[1], line: m ? Number(m[2]) : undefined, column: m?.[3] ? Number(m[3]) : undefined,
-    };
+    const message = describe(error), m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+    const entry: DevErrorEntry = { kind, ts: new Date().toISOString(), message, file: m?.[1], line: m ? Number(m[2]) : undefined, column: m?.[3] ? Number(m[3]) : undefined };
     if (kind === "build") lastBuildError = entry;
-    else {
-      runtimeErrors.push(entry);
-      if (runtimeErrors.length > 25) runtimeErrors.shift();
-    }
+    else { runtimeErrors.push(entry); if (runtimeErrors.length > 25) runtimeErrors.shift(); }
   }
-  function log(error: unknown, kind: "build" | "runtime" = "build") {
+  const log = (error: unknown, kind: "build" | "runtime" = "build") => {
     recordError(kind, error);
     if (error !== logged) console.error(error);
     logged = error;
-  }
+  };
   async function check() {
     if (checking) { recheck = true; return; }
     checking = true;
     try {
       do {
         recheck = false;
-        const next = JSON.stringify(
-          await site.check().then(
-            ({ id, pub }) => ((lastBuildError = null), { id, pub }),
-            (error) => (log(error), { error: describe(error) }),
-          ),
-        );
+        const next = JSON.stringify(await site.check().then(({ id, pub }) => ((lastBuildError = null), { id, pub }), (e) => (log(e), { error: describe(e) })));
         if (next !== status) server.publish(channel, (status = next));
       } while (recheck);
-    } finally {
-      checking = false;
-    }
+    } finally { checking = false; }
   }
   const ignoredWatch = /^(?:dist|\.bloodjet-|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
-  function isIgnoredWatch(name: string) {
+  const isIgnoredWatch = (name: string) => {
     if (ignoredWatch.test(name)) return true;
     const distDir = site.config()?.distDir;
-    if (distDir && distDir !== "dist") {
-      const n = name.replaceAll("\\", "/");
-      if (n === distDir || n.startsWith(distDir + "/")) return true;
-    }
-    return false;
-  }
-  function startWatching() {
-    if (!timer) timer = setInterval(check, 1000);
-    if (watcher) return;
-    try {
-      watcher = watch(root, { recursive: true }, (_, name) => {
-        if (!name || !isIgnoredWatch(name)) void check();
-      });
+    if (!distDir || distDir === "dist") return false;
+    const n = name.replaceAll("\\", "/");
+    return n === distDir || n.startsWith(distDir + "/");
+  };
+  const startWatching = () => {
+    timer ??= setInterval(check, 1000);
+    if (!watcher) try {
+      watcher = watch(root, { recursive: true }, (_, name) => { if (!name || !isIgnoredWatch(name)) void check(); });
       watcher.on("error", () => {});
     } catch {}
-  }
-  function stopWatching() {
-    clearInterval(timer);
-    timer = undefined;
-    watcher?.close();
-    watcher = undefined;
-  }
+  };
+  const stopWatching = () => { clearInterval(timer); timer = undefined; watcher?.close(); watcher = undefined; };
+
   const server = Bun.serve({
-    port,
-    hostname: "127.0.0.1",
-    idleTimeout: 60,
-    development: false,
+    port, hostname: "127.0.0.1", idleTimeout: 60, development: false,
     websocket: {
-      open(ws) {
-        ws.subscribe(channel);
-        if (status) ws.send(status);
-        startWatching();
-        void check();
-      },
+      open(ws) { ws.subscribe(channel); if (status) ws.send(status); startWatching(); void check(); },
       message() {},
-      close() {
-        if (server.subscriberCount(channel)) return;
-        stopWatching();
-        status = "";
-      },
+      close() { if (!server.subscriberCount(channel)) { stopWatching(); status = ""; } },
     },
-    // Bun answers some failed bundles itself without calling its error handler.
     fetch: async (req) => {
-      const reqStart = performance.now();
-      const urlPath = new URL(req.url).pathname;
+      const reqStart = performance.now(), urlPath = new URL(req.url).pathname;
       if (urlPath === "/_bloodjet/mcp" || urlPath.endsWith("/_bloodjet/mcp")) {
         const cfg = site.config();
         if (urlPath === "/_bloodjet/mcp" || (cfg?.basePath && urlPath === cfg.basePath + "/_bloodjet/mcp")) {
           devMcpPromise ??= import("./mcp-dev").then(({ createDevMcpHandler }) =>
             createDevMcpHandler({
-              root,
-              port: boundPort,
-              getSnapshot: () => site.load().then((s) => ((lastBuildError = null), s), (err) => (recordError("build", err), null)),
-              getBuildError: () => lastBuildError,
-              getRuntimeErrors: () => [...runtimeErrors],
-              getRecentRequests: () => [...recentRequests],
+              root, port: boundPort,
+              getSnapshot: () => site.load().then((s) => ((lastBuildError = null), s), (e) => (recordError("build", e), null)),
+              getBuildError: () => lastBuildError, getRuntimeErrors: () => [...runtimeErrors], getRecentRequests: () => [...recentRequests],
             }),
           );
           return (await devMcpPromise)(req);
@@ -161,12 +109,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       if (response) {
         recentRequests.push({
           ts: new Date().toISOString(), method: req.method, path: urlPath, status: response.status,
-          durationMs: Number((performance.now() - reqStart).toFixed(2)),
-          contentType: response.headers.get("content-type") ?? "",
+          durationMs: Number((performance.now() - reqStart).toFixed(2)), contentType: response.headers.get("content-type") ?? "",
         });
         if (recentRequests.length > 50) recentRequests.shift();
       }
-      // A tab compares this with the current build, in case an edit lands while it is still loading.
       if (response?.headers.get("Content-Type")?.startsWith("text/html")) {
         const headers = new Headers(response.headers);
         headers.set("Server-Timing", `bloodjet;desc="${builds.get(req) ?? ""}"`);
@@ -177,34 +123,28 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   });
   boundPort = server.port!;
   const builds = new WeakMap<Request, string>();
+
   async function respond(req: Request): Promise<Response | undefined> {
-    const url = new URL(req.url);
-    const { pathname: path, searchParams, host } = url;
-    const knownConfig = site.config();
+    const url = new URL(req.url), { pathname: path, searchParams, host } = url, knownConfig = site.config();
     if (path === devScript || path.endsWith(devScript)) {
       const cfg = path === devScript ? knownConfig : (knownConfig ?? (await site.load().then((s) => s.config, () => undefined)));
       if (path === devScript || (cfg?.basePath && path === cfg.basePath + devScript)) {
         if (req.headers.get("upgrade") !== "websocket")
-          return new Response(`(${liveReload})(${JSON.stringify(path)})`, {
-            headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
-          });
+          return new Response(`(${liveReload})(${JSON.stringify(path)})`, { headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" } });
         const wsCfg = cfg ?? (await site.load().then((s) => s.config, () => undefined));
-        // Build errors include source, so other sites cannot listen in.
         return isAllowedDevOrigin(req.headers.get("origin"), host, wsCfg?.allowedDevOrigins) && server.upgrade(req)
-          ? undefined
-          : new Response(null, { status: 403 });
+          ? undefined : new Response(null, { status: 403 });
       }
     }
-    const strippedForCache =
-      knownConfig?.basePath && path.startsWith(knownConfig.basePath + "/") ? path.slice(knownConfig.basePath.length) : path;
-    if (strippedForCache === manifestPath) return missing.clone();
-    const cached = site.asset(strippedForCache);
-    const reads = isReadMethod(req.method);
+    const stripped = knownConfig?.basePath && path.startsWith(knownConfig.basePath + "/") ? path.slice(knownConfig.basePath.length) : path;
+    if (stripped === manifestPath) return missing.clone();
+    const cached = site.asset(stripped), reads = isReadMethod(req.method);
     if (cached) {
-      const res = reads ? await serve(req, strippedForCache, cached, knownConfig) : methodError.clone();
+      const res = reads ? await serve(req, stripped, cached, knownConfig) : methodError.clone();
       const knownRules = site.rules();
-      return knownRules ? applyHeaders(res, knownRules, req, url, strippedForCache) : res;
+      return knownRules ? applyHeaders(res, knownRules, req, url, stripped) : res;
     }
+
     const snapshot = await site.load();
     builds.set(req, snapshot.id);
     const { config, rules } = snapshot;
@@ -227,13 +167,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     const guard = createStaticGuard(config, statusRes, snapshot.middleware, snapshot.mwMatches);
     const send = async (fn: () => Response | Promise<Response>) => finish(await guard.run(effectivePath, effectiveReq, fn));
 
-    const slashTarget = slashRedirectPath(
-      effectivePath,
-      config,
-      (t) =>
-        ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
-        (reads && snapshot.files.has(config.trailingSlash ? t + "index.html" : t + "/index.html")),
-    );
+    const slashTarget = slashRedirectPath(effectivePath, config, (t) =>
+      ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
+      (reads && snapshot.files.has(config.trailingSlash ? t + "index.html" : t + "/index.html")));
     if (slashTarget) return send(() => redirectTo(config.basePath + slashTarget + effectiveUrl.search));
     if (!reads) return finish(methodError.clone());
 
@@ -241,23 +177,18 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     if (!effectivePath.endsWith("/index.html") && !errorOutputs.has(effectivePath)) {
       if (effectivePath === "/") staticKey = "/index.html";
       else if (config.trailingSlash) staticKey = effectivePath.endsWith("/") ? effectivePath + "index.html" : effectivePath;
-      else if (!effectivePath.endsWith("/")) {
-        staticKey = snapshot.files.has(effectivePath + "/index.html")
-          ? effectivePath + "/index.html"
+      else if (!effectivePath.endsWith("/"))
+        staticKey = snapshot.files.has(effectivePath + "/index.html") ? effectivePath + "/index.html"
           : snapshot.files.has(effectivePath) ? effectivePath : undefined;
-      }
     }
 
     if (inspect && isPagePath) {
       const page = live ? await live : staticKey ? snapshot.files.get(staticKey) : undefined;
-      if (page) {
-        return finish(
-          new Response(
-            (await page.text()).replace("</head>", () => "<script>(" + waterfall.toString() + ")()</script></head>"),
-            { headers: fileHeaders(staticKey ?? "/index.html", config.localAssetPrefix, "no-store") },
-          ),
-        );
-      }
+      if (page)
+        return finish(new Response(
+          (await page.text()).replace("</head>", () => `<script>(${waterfall.toString()})()</script></head>`),
+          { headers: fileHeaders(staticKey ?? "/index.html", config.localAssetPrefix, "no-store") },
+        ));
     }
 
     const canonMd = mdRedirectPath(effectivePath, (t) => snapshot.files.has(t) || !!match(snapshot.routes, t));
@@ -269,13 +200,11 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       const llmsPath = snapshot.files.has("/llms.txt") ? "/llms.txt" : undefined;
       const mdOpts = { config, origin: snapshot.origin, vary, llmsPath, preview: snapshot.preview };
       if (staticKey!.endsWith(".html")) {
-        const twinPath = toMarkdownPath(effectivePath);
-        const twinFile = snapshot.files.get(twinPath);
-        if (twinFile) {
+        const twinPath = toMarkdownPath(effectivePath), twinFile = snapshot.files.get(twinPath);
+        if (twinFile)
           return wantsMarkdown(effectiveReq, snapshot.detector)
             ? send(async () => serve(effectiveReq, twinPath, twinFile, config, snapshot.preview, await mdHeaders(effectivePath, await twinFile.text(), { ...mdOpts, explicit: false })))
             : send(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview, { Vary: vary, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) }));
-        }
       } else if (staticKey!.endsWith(".md")) {
         const pagePath = mdPagePath(staticKey!, config.trailingSlash);
         return send(async () => serve(effectiveReq, staticKey!, file, config, snapshot.preview, await mdHeaders(pagePath, await file.text(), { ...mdOpts, explicit: true })));
@@ -284,21 +213,18 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     }
     return send(() => statusRes(notFound)!);
   }
+
   function failed(error: unknown) {
     log(error, site.build() ? "runtime" : "build");
     const devPath = (site.config()?.basePath ?? "") + devScript;
-    // The reload script replaces this page after the next successful build.
     return new Response(
       `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devPath}"></script>`,
       { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
     );
   }
-  // Bun exposes both stop() and synchronous disposal for a "using" declaration.
+
   const stop = server.stop.bind(server);
-  server.stop = (force) => {
-    stopWatching();
-    return stop(force).finally(site.close);
-  };
+  server.stop = (force) => { stopWatching(); return stop(force).finally(site.close); };
   Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
   return server;
 }

@@ -1,28 +1,13 @@
 import type { ResolvedConfig } from "./rules";
 import { buildCanonicalUrl, resolveMetaUrl } from "./seo";
 
-export const AI_SEARCH_BOTS = [
-  "OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "Claude-User",
-  "PerplexityBot", "Perplexity-User", "Applebot", "Amzn-SearchBot", "Amzn-User",
-] as const;
-
-export const AI_TRAINING_BOTS = [
-  "GPTBot", "ClaudeBot", "Google-Extended", "GoogleOther",
-  "Applebot-Extended", "meta-externalagent", "Amazonbot", "CCBot", "Bytespider",
-] as const;
+export const AI_SEARCH_BOTS = ["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "Claude-User", "PerplexityBot", "Perplexity-User", "Applebot", "Amzn-SearchBot", "Amzn-User"] as const;
+export const AI_TRAINING_BOTS = ["GPTBot", "ClaudeBot", "Google-Extended", "GoogleOther", "Applebot-Extended", "meta-externalagent", "Amazonbot", "CCBot", "Bytespider"] as const;
 
 export type SitemapEntry = { path: string; lastmod?: string | Date; images?: readonly string[]; languages?: Record<string, string> };
-export type PageSitemapConfig = {
-  lastmod?: string | Date;
-  images?: readonly string[];
-  params?: () => readonly (Record<string, string> & { lastmod?: string | Date; images?: readonly string[] })[] | Promise<readonly (Record<string, string> & { lastmod?: string | Date; images?: readonly string[] })[]>;
-};
-export type SitemapConfig = {
-  maxUrls?: number;
-  maxBytes?: number;
-  exclude?: readonly string[];
-  extra?: readonly SitemapEntry[] | (() => readonly SitemapEntry[] | Promise<readonly SitemapEntry[]>);
-};
+type SitemapParamRow = Record<string, string> & { lastmod?: string | Date; images?: readonly string[] };
+export type PageSitemapConfig = { lastmod?: string | Date; images?: readonly string[]; params?: () => readonly SitemapParamRow[] | Promise<readonly SitemapParamRow[]> };
+export type SitemapConfig = { maxUrls?: number; maxBytes?: number; exclude?: readonly string[]; extra?: readonly SitemapEntry[] | (() => readonly SitemapEntry[] | Promise<readonly SitemapEntry[]>) };
 export type RobotsRule = { userAgent: string | readonly string[]; allow?: string | readonly string[]; disallow?: string | readonly string[]; crawlDelay?: number };
 export type RobotsAiConfig = { search?: "allow" | "disallow"; training?: "allow" | "disallow"; bots?: Record<string, "allow" | "disallow"> };
 export type RobotsConfig = { rules?: readonly RobotsRule[]; ai?: RobotsAiConfig; sitemaps?: readonly string[]; host?: string };
@@ -40,9 +25,7 @@ export function normalizeLastmod(value: string | Date): string {
     return value.toISOString();
   }
   const t = value.trim();
-  if (!W3C_DATE.test(t)) {
-    throw new Error(`Invalid sitemap lastmod "${value}". Use YYYY-MM-DD or ISO-8601 with explicit timezone.`);
-  }
+  if (!W3C_DATE.test(t)) throw new Error(`Invalid sitemap lastmod "${value}". Use YYYY-MM-DD or ISO-8601 with explicit timezone.`);
   return t;
 }
 
@@ -61,49 +44,36 @@ export function expandRoutePattern(pattern: string, params: Record<string, strin
     .replace(/\/{2,}/g, "/");
 }
 
-function wrapUrlset(xml: string[], img: boolean, xhtml: boolean): string {
-  const ns = [
+const wrapUrlset = (xml: string[], img: boolean, xhtml: boolean) =>
+  `<?xml version="1.0" encoding="UTF-8"?><urlset ${[
     'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"',
     img && 'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"',
     xhtml && 'xmlns:xhtml="http://www.w3.org/1999/xhtml"',
-  ].filter(Boolean).join(" ");
-  return `<?xml version="1.0" encoding="UTF-8"?><urlset ${ns}>${xml.join("")}</urlset>`;
-}
+  ].filter(Boolean).join(" ")}>${xml.join("")}</urlset>`;
 
-export function generateSitemaps(
-  entries: readonly SitemapEntry[],
-  origin: string,
-  config: ResolvedConfig,
-  opts?: Pick<SitemapConfig, "maxUrls" | "maxBytes" | "exclude">,
-): Map<string, string> {
-  const maxUrls = opts?.maxUrls ?? 50_000;
-  const maxBytes = opts?.maxBytes ?? 50 * 1024 * 1024;
+export function generateSitemaps(entries: readonly SitemapEntry[], origin: string, config: ResolvedConfig, opts?: Pick<SitemapConfig, "maxUrls" | "maxBytes" | "exclude">): Map<string, string> {
+  const maxUrls = opts?.maxUrls ?? 50_000, maxBytes = opts?.maxBytes ?? 50 * 1024 * 1024;
   if (!Number.isSafeInteger(maxUrls) || maxUrls < 1) throw new Error("sitemap.maxUrls must be a positive integer");
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 256) throw new Error("sitemap.maxBytes must be >= 256");
 
-  const excludes = opts?.exclude ?? [];
-  const seenLocs = new Set<string>();
+  const excludes = opts?.exclude ?? [], seenLocs = new Set<string>();
   const rendered: { xml: string; bytes: number; img: boolean; xhtml: boolean; lastmod?: string }[] = [];
 
   for (const e of entries) {
     if (excludes.some((p) => e.path === p || e.path.startsWith(p.endsWith("/") ? p : p + "/"))) continue;
-    const loc = /^https?:\/\//i.test(e.path)
-      ? resolveMetaUrl(e.path, origin, { field: "sitemap.path" })
-      : buildCanonicalUrl(e.path, origin, config);
+    const loc = /^https?:\/\//i.test(e.path) ? resolveMetaUrl(e.path, origin, { field: "sitemap.path" }) : buildCanonicalUrl(e.path, origin, config);
     if (seenLocs.has(loc)) continue;
     seenLocs.add(loc);
 
     const parts = [`<url><loc>${escapeXml(loc)}</loc>`];
     const lastmod = e.lastmod !== undefined ? normalizeLastmod(e.lastmod) : undefined;
     if (lastmod) parts.push(`<lastmod>${escapeXml(lastmod)}</lastmod>`);
-
-    let xhtml = false;
+    let xhtml = false, img = false;
     for (const [hl, raw] of Object.entries(e.languages ?? {})) {
       if (CTRL.test(hl)) throw new Error(`Invalid hreflang in sitemap: "${hl}"`);
       parts.push(`<xhtml:link rel="alternate" hreflang="${escapeXml(hl)}" href="${escapeXml(resolveMetaUrl(raw, origin, { field: `sitemap.languages.${hl}` }))}"/>`);
       xhtml = true;
     }
-    let img = false;
     const seenImg = new Set<string>();
     for (const raw of e.images ?? []) {
       if (seenImg.size >= 1000) break;
@@ -119,13 +89,11 @@ export function generateSitemaps(
   }
 
   const overhead = Buffer.byteLength(wrapUrlset([], true, true));
-  const shards: { items: string[]; img: boolean; xhtml: boolean; lastmod?: string }[] = [];
-  let cur = { items: [] as string[], bytes: overhead, img: false, xhtml: false, lastmod: undefined as string | undefined };
+  const emptyShard = () => ({ items: [] as string[], bytes: overhead, img: false, xhtml: false, lastmod: undefined as string | undefined });
+  const shards: ReturnType<typeof emptyShard>[] = [];
+  let cur = emptyShard();
   for (const item of rendered) {
-    if (cur.items.length > 0 && (cur.items.length >= maxUrls || cur.bytes + item.bytes > maxBytes)) {
-      shards.push(cur);
-      cur = { items: [], bytes: overhead, img: false, xhtml: false, lastmod: undefined };
-    }
+    if (cur.items.length > 0 && (cur.items.length >= maxUrls || cur.bytes + item.bytes > maxBytes)) { shards.push(cur); cur = emptyShard(); }
     cur.items.push(item.xml);
     cur.bytes += item.bytes;
     cur.img ||= item.img;
@@ -136,7 +104,7 @@ export function generateSitemaps(
 
   const out = new Map<string, string>();
   if (shards.length <= 1) {
-    const s = shards[0] ?? { items: [], img: false, xhtml: false };
+    const s = shards[0] ?? emptyShard();
     out.set("/sitemap.xml", wrapUrlset(s.items, s.img, s.xhtml));
     return out;
   }
@@ -154,11 +122,10 @@ const safeLine = (v: string, field: string) => {
   return v;
 };
 
-export function generateRobotsTxt(opts: {
+export function generateRobotsTxt({ origin, config, robots, preview, hasSitemap }: {
   origin?: string; config: ResolvedConfig; robots?: RobotsConfig; preview: boolean; hasSitemap: boolean;
 }): string {
-  if (opts.preview) return "User-agent: *\nDisallow: /\n";
-  const { origin, config, robots, hasSitemap } = opts;
+  if (preview) return "User-agent: *\nDisallow: /\n";
   const blocks: string[] = [];
   for (const r of robots?.rules?.length ? robots.rules : [{ userAgent: "*", allow: "/" }]) {
     const lines = [

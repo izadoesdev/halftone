@@ -4,27 +4,12 @@ import type { Middleware } from "./index";
 import { match, serverRoutes, type Route } from "./live";
 import { canonicalMarkdownRedirect, htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import {
-  assetPrefix,
-  errorOutputs,
-  loadSite,
-  loadStatusResponder,
-  mapPool,
-  mdHeaders,
-  mdPagePath,
-  outputToPath,
-  resolveSiteRuntime,
-  STATUS_PAGES,
-  type SiteRuntime,
-  type StatusResponder,
+  assetPrefix, errorOutputs, loadSite, loadStatusResponder, mapPool, mdHeaders, mdPagePath,
+  outputToPath, resolveSiteRuntime, STATUS_PAGES, type SiteRuntime, type StatusResponder,
 } from "./render";
 import {
-  applyHeaders,
-  evaluateRedirects,
-  evaluateRewrites,
-  proxyRewrite,
-  type CompiledRules,
-  type MiddlewareMatcher,
-  type ResolvedConfig,
+  applyHeaders, evaluateRedirects, evaluateRewrites, proxyRewrite,
+  type CompiledRules, type MiddlewareMatcher, type ResolvedConfig,
 } from "./rules";
 
 export const missing = new Response("Page not found", { status: 404, headers: { "Cache-Control": "no-store" } });
@@ -32,58 +17,28 @@ export const methodError = new Response(null, { status: 405, headers: { Allow: "
 export const isReadMethod = (method: string) => method === "GET" || method === "HEAD";
 export const redirectTo = (location: string) => new Response(null, { status: 308, headers: { Location: location } });
 
-function redirect(req: Request) {
-  const url = new URL(req.url);
-  return redirectTo(url.pathname + "/" + url.search);
-}
+const redirect = (req: Request) => { const u = new URL(req.url); return redirectTo(u.pathname + "/" + u.search); };
+const methodNotAllowed = (methods: Record<string, unknown>, allow?: string) =>
+  new Response(null, { status: 405, headers: { Allow: allow ?? [...Object.keys(methods), ...(methods.GET ? ["HEAD"] : [])].join(", ") } });
 
-function methodNotAllowed(methods: Record<string, unknown>, allow?: string) {
-  return new Response(null, {
-    status: 405,
-    headers: { Allow: allow ?? [...Object.keys(methods), ...(methods.GET ? ["HEAD"] : [])].join(", ") },
-  });
-}
-
-function resolveBasePath(
-  pathname: string,
-  search: string,
-  { basePath, trailingSlash }: ResolvedConfig,
-): { kind: "ok"; internalPath: string } | { kind: "redirect"; location: string } | { kind: "miss" } {
-  if (!basePath) return { kind: "ok", internalPath: pathname };
-  if (pathname === basePath) return trailingSlash ? { kind: "redirect", location: basePath + "/" + search } : { kind: "ok", internalPath: "/" };
-  if (pathname === basePath + "/") return trailingSlash ? { kind: "ok", internalPath: "/" } : { kind: "redirect", location: basePath + search };
-  return pathname.startsWith(basePath + "/") ? { kind: "ok", internalPath: pathname.slice(basePath.length) } : { kind: "miss" };
-}
-
-function rewriteRequest(req: Request, url: URL, pathname: string, search: string, basePath: string) {
-  const nextUrl = new URL(url.href);
-  nextUrl.pathname = basePath + pathname;
-  nextUrl.search = search;
-  return new Request(nextUrl.href, {
-    method: req.method,
-    headers: req.headers,
-    body: isReadMethod(req.method) ? undefined : req.body,
-  });
+function resolveBasePath(pathname: string, search: string, { basePath, trailingSlash }: ResolvedConfig) {
+  if (!basePath) return { kind: "ok" as const, internalPath: pathname };
+  if (pathname === basePath) return trailingSlash ? { kind: "redirect" as const, location: basePath + "/" + search } : { kind: "ok" as const, internalPath: "/" };
+  if (pathname === basePath + "/") return trailingSlash ? { kind: "ok" as const, internalPath: "/" } : { kind: "redirect" as const, location: basePath + search };
+  return pathname.startsWith(basePath + "/") ? { kind: "ok" as const, internalPath: pathname.slice(basePath.length) } : { kind: "miss" as const };
 }
 
 export type PreparedRequest =
   | { kind: "response"; response: Response }
   | { kind: "miss" }
-  | {
-      kind: "dispatch";
-      originalPath: string;
-      effectivePath: string;
-      effectiveReq: Request;
-      effectiveUrl: URL;
-      finish: (response: Response) => Response;
-    };
+  | { kind: "dispatch"; originalPath: string; effectivePath: string; effectiveReq: Request; effectiveUrl: URL; finish: (r: Response) => Response };
 
 export async function prepareRequest(req: Request, url: URL, config: ResolvedConfig, rules: CompiledRules): Promise<PreparedRequest> {
   const base = resolveBasePath(url.pathname, url.search, config);
-  if (base.kind === "miss") return { kind: "miss" };
-  if (base.kind === "redirect") {
+  if (base.kind === "miss") return base;
+  if (base.kind === "redirect")
     return { kind: "response", response: isReadMethod(req.method) || req.method === "POST" ? redirectTo(base.location) : methodError.clone() };
-  }
+
   const originalPath = base.internalPath;
   const redirected = evaluateRedirects(rules, req, url, originalPath, config.basePath);
   if (redirected) return { kind: "response", response: applyHeaders(redirected, rules, req, url, originalPath) };
@@ -91,18 +46,18 @@ export async function prepareRequest(req: Request, url: URL, config: ResolvedCon
   let effectivePath = originalPath, effectiveReq = req, effectiveUrl = url;
   const rewritten = evaluateRewrites(rules, req, url, originalPath);
   if (rewritten) {
-    if (rewritten.kind === "invalid") {
+    if (rewritten.kind === "invalid")
       return { kind: "response", response: new Response("Invalid rewrite target", { status: 400, headers: { "Cache-Control": "no-store" } }) };
-    }
-    if (rewritten.kind === "proxy") {
+    if (rewritten.kind === "proxy")
       return { kind: "response", response: applyHeaders(await proxyRewrite(req, rewritten.url), rules, req, url, originalPath) };
-    }
     effectivePath = rewritten.pathname;
-    effectiveReq = rewriteRequest(req, url, rewritten.pathname, rewritten.search, config.basePath);
+    const nextUrl = new URL(url.href);
+    nextUrl.pathname = config.basePath + rewritten.pathname;
+    nextUrl.search = rewritten.search;
+    effectiveReq = new Request(nextUrl.href, { method: req.method, headers: req.headers, body: isReadMethod(req.method) ? undefined : req.body });
     effectiveUrl = new URL(effectiveReq.url);
   }
-  const finish = (response: Response) => applyHeaders(response, rules, effectiveReq, effectiveUrl, originalPath, effectivePath);
-  return { kind: "dispatch", originalPath, effectivePath, effectiveReq, effectiveUrl, finish };
+  return { kind: "dispatch", originalPath, effectivePath, effectiveReq, effectiveUrl, finish: (r) => applyHeaders(r, rules, effectiveReq, effectiveUrl, originalPath, effectivePath) };
 }
 
 function canonicalPageUrlForMiddleware(req: Request, config: ResolvedConfig): Request {
@@ -125,49 +80,30 @@ function canonicalPageUrlForMiddleware(req: Request, config: ResolvedConfig): Re
   return new Request(u.href, { method: req.method, headers: req.headers });
 }
 
-function makePrivateResponse(res: Response, method: string, cookies: Bun.CookieMap): Response {
+async function runStaticMiddleware(req: Request, middleware: Middleware, config: ResolvedConfig, statusRes: StatusResponder, next: () => Response | Promise<Response>): Promise<Response> {
+  const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
+  const reply = await middleware(canonicalPageUrlForMiddleware(req, config), { cookies, locals: {} }, async () => await next());
+  const res = statusRes(reply) ?? (reply as Response);
   const headers = new Headers(res.headers);
   headers.set("Cache-Control", "private, no-store");
   headers.delete("ETag");
   headers.delete("Last-Modified");
   for (const c of cookies.toSetCookieHeaders()) headers.append("Set-Cookie", c);
-  return new Response(method === "HEAD" ? null : res.body, { status: res.status, statusText: res.statusText, headers });
+  return new Response(req.method === "HEAD" ? null : res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-async function runStaticMiddleware(
-  req: Request,
-  middleware: Middleware,
-  config: ResolvedConfig,
-  statusRes: StatusResponder,
-  next: () => Response | Promise<Response>,
-): Promise<Response> {
-  const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
-  const reply = await middleware(canonicalPageUrlForMiddleware(req, config), { cookies, locals: {} }, async () => await next());
-  return makePrivateResponse(statusRes(reply) ?? (reply as Response), req.method, cookies);
-}
+const PUBLIC_STATIC_EXT = /\.(?:css|m?js|map|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|wav|pdf|zip|gz|wasm|json|xml|webmanifest)$/i;
+const isStaticProtected = (p: string, localPrefix: string) =>
+  !p.startsWith(localPrefix) && !p.startsWith(assetPrefix) &&
+  (p === "/llms.txt" || p === "/llms-full.txt" || p.endsWith(".md") || p.endsWith(".html") || !PUBLIC_STATIC_EXT.test(p));
 
-const PUBLIC_STATIC_EXT =
-  /\.(?:css|m?js|map|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|wav|pdf|zip|gz|wasm|json|xml|webmanifest)$/i;
-
-function isStaticProtectedCandidate(path: string, localAssetPrefix: string): boolean {
-  if (path.startsWith(localAssetPrefix) || path.startsWith(assetPrefix)) return false;
-  if (path === "/llms.txt" || path === "/llms-full.txt" || path.endsWith(".md") || path.endsWith(".html")) return true;
-  return !PUBLIC_STATIC_EXT.test(path);
-}
-
-export function createStaticGuard(
-  config: ResolvedConfig,
-  statusRes: StatusResponder,
-  middleware?: Middleware,
-  mwMatches?: MiddlewareMatcher | null,
-) {
-  const matches = (path: string) =>
-    !!middleware && !!mwMatches && isStaticProtectedCandidate(path, config.localAssetPrefix) && mwMatches(path);
+export function createStaticGuard(config: ResolvedConfig, statusRes: StatusResponder, middleware?: Middleware, mwMatches?: MiddlewareMatcher | null) {
+  const hit = (p: string) => !!middleware && !!mwMatches && isStaticProtected(p, config.localAssetPrefix) && mwMatches(p);
   return {
-    run: (path: string, req: Request, next: () => Response | Promise<Response>) =>
-      matches(path) ? runStaticMiddleware(req, middleware!, config, statusRes, next) : next(),
-    wrap: (path: string, handler: (req: Request) => Response | Promise<Response>) =>
-      matches(path) ? (req: Request) => runStaticMiddleware(req, middleware!, config, statusRes, () => handler(req)) : handler,
+    run: (p: string, req: Request, next: () => Response | Promise<Response>) =>
+      hit(p) ? runStaticMiddleware(req, middleware!, config, statusRes, next) : next(),
+    wrap: (p: string, fn: (req: Request) => Response | Promise<Response>) =>
+      hit(p) ? (req: Request) => runStaticMiddleware(req, middleware!, config, statusRes, () => fn(req)) : fn,
   };
 }
 
@@ -200,9 +136,8 @@ export async function loadStartConfig(root: string): Promise<SiteRuntime & { has
     const { config, rules, preview, origin, detector, middleware, mwMatches } = await loadSite(root);
     return { config, rules, hasSiteEntry: true, preview, origin, detector, middleware, mwMatches };
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Could not find site.tsx")) {
+    if (error instanceof Error && error.message.startsWith("Could not find site.tsx"))
       return { ...resolveSiteRuntime({}, root), hasSiteEntry: false };
-    }
     throw error;
   }
 }
@@ -216,13 +151,16 @@ export async function start(root: string, port: number, reusePort = false) {
   const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
   const allowedMethods: Record<string, string> = {};
   const fixedMap = new Map<string, { methods: Record<string, (req: Request) => Response | Promise<Response>>; allow?: string }>();
+  const setGet = (path: string, GET: (req: Request) => Response | Promise<Response>) => {
+    if (useNativeRoutes) routes[path] = { GET };
+    else fixedMap.set(path, { methods: { GET } });
+  };
   const allRoutes = hasSiteEntry ? await serverRoutes(root) : [];
-  const hasCatchAll = allRoutes.some((route) => route.path.includes("*"));
+  const hasCatchAll = allRoutes.some((r) => r.path.includes("*"));
   const dynamic: Route[] = [];
 
   for (const route of allRoutes) {
     const { path, methods, allow } = route;
-    // When catch-alls exist or when running the unified dispatcher, route dynamic patterns through match().
     if (path.includes("*") || (path.includes(":") && (hasCatchAll || !useNativeRoutes || path.endsWith(".md")))) {
       dynamic.push(route);
       continue;
@@ -255,10 +193,8 @@ export async function start(root: string, port: number, reusePort = false) {
     }
   }
 
-  const cache = config.compress ? httpCache(root) : undefined;
-  const assetOptions = { compress: config.compress };
-  const allDisk = new Set<string>();
-  const pending: { name: string; path: string; page: boolean }[] = [];
+  const cache = config.compress ? httpCache(root) : undefined, assetOptions = { compress: config.compress };
+  const allDisk = new Set<string>(), pending: { name: string; path: string; page: boolean }[] = [];
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const key = "/" + name;
     allDisk.add(key);
@@ -268,12 +204,7 @@ export async function start(root: string, port: number, reusePort = false) {
     if (useNativeRoutes ? routes[path] : fixedMap.has(path)) continue;
     pending.push({ name, path, page });
   }
-  const guard = createStaticGuard(
-    config,
-    middleware ? await loadStatusResponder((p) => Bun.file(dir + p)) : () => undefined,
-    middleware,
-    mwMatches,
-  );
+  const guard = createStaticGuard(config, middleware ? await loadStatusResponder((p) => Bun.file(dir + p)) : () => undefined, middleware, mwMatches);
   const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
   const varyToken = detector ? "Accept, User-Agent" : "Accept";
   const negMd = new Map<string, (req: Request) => Response>();
@@ -283,40 +214,31 @@ export async function start(root: string, port: number, reusePort = false) {
       const file = Bun.file(dir + "/" + name);
       const baseMd = {
         ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
-        ...(await mdHeaders(mdPagePath(path, config.trailingSlash), await file.text(), {
-          config, origin, vary: varyToken, llmsPath, preview, explicit: false,
-        })),
+        ...(await mdHeaders(mdPagePath(path, config.trailingSlash), await file.text(), { config, origin, vary: varyToken, llmsPath, preview, explicit: false })),
       };
       const [expH, negH] = await Promise.all([
         asset(cache, file, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }, 200, assetOptions),
         asset(cache, file, baseMd, 200, assetOptions),
       ]);
       negMd.set(path, negH);
-      const guardedExp = guard.wrap(path, expH);
-      if (useNativeRoutes) routes[path] = { GET: guardedExp };
-      else fixedMap.set(path, { methods: { GET: guardedExp } });
+      setGet(path, guard.wrap(path, expH));
     });
   }
   await mapPool(pending.filter((p) => !p.name.endsWith(".md")), 32, async ({ name, path, page }) => {
-    const twinPath = page ? toMarkdownPath(path) : undefined;
-    const pairedMd = twinPath ? negMd.get(twinPath) : undefined;
+    const twinPath = page ? toMarkdownPath(path) : undefined, pairedMd = twinPath ? negMd.get(twinPath) : undefined;
     const hdrs = {
       ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
       ...(pairedMd && twinPath ? { Vary: varyToken, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) } : {}),
     };
     const htmlH = await asset(cache, Bun.file(dir + "/" + name), hdrs, 200, assetOptions);
-    const handler = guard.wrap(path, pairedMd ? (req) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH);
-    if (useNativeRoutes) {
-      routes[path] = { GET: handler };
-      if (page && path !== "/") routes[path.slice(0, -1)] = { GET: guard.wrap(path, redirect) };
-    } else fixedMap.set(path, { methods: { GET: handler } });
+    setGet(path, guard.wrap(path, pairedMd ? (req) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH));
+    if (useNativeRoutes && page && path !== "/") routes[path.slice(0, -1)] = { GET: guard.wrap(path, redirect) };
   });
 
-  const page404 = Bun.file(dir + "/404.html");
+  const page404 = Bun.file(dir + "/404.html"), page500 = Bun.file(dir + "/500.html");
   const fallback = (await page404.exists())
     ? await asset(cache, page404, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404, assetOptions)
     : () => missing.clone();
-  const page500 = Bun.file(dir + "/500.html");
   const serverError = (await page500.exists())
     ? new Response(await page500.arrayBuffer(), { status: 500, headers: fileHeaders("/500.html", config.localAssetPrefix, "no-store") })
     : new Response("Internal Server Error", { status: 500, headers: { "Cache-Control": "no-store" } });
@@ -340,10 +262,9 @@ export async function start(root: string, port: number, reusePort = false) {
       const handle = fixed.methods[req.method === "HEAD" ? "GET" : req.method];
       return finish(handle ? await handle(effectiveReq) : methodNotAllowed(fixed.methods, fixed.allow));
     }
-    if (dynamic.length) {
-      const dyn = dispatchDynamic(effectiveReq, effectivePath);
-      if (dyn) return finish(await dyn);
-    }
+    const dyn = dynamic.length ? dispatchDynamic(effectiveReq, effectivePath) : undefined;
+    if (dyn) return finish(await dyn);
+
     const canonMd = mdRedirectPath(effectivePath, (t) => fixedMap.has(t) || !!match(dynamic, t));
     if (canonMd) return finish(await guard.run(canonMd, effectiveReq, () => redirectTo(config.basePath + canonMd + effectiveUrl.search)));
 
@@ -352,29 +273,19 @@ export async function start(root: string, port: number, reusePort = false) {
       return Boolean((tf && (reads || (req.method === "POST" && tf.methods.POST))) || ((reads || req.method === "POST") && match(dynamic, t)));
     });
     if (slashTarget) return finish(await guard.run(slashTarget, effectiveReq, () => redirectTo(config.basePath + slashTarget + effectiveUrl.search)));
-
-    if (!reads) return finish(methodError.clone());
-    return finish(await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq)));
+    return finish(reads ? await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq)) : methodError.clone());
   }
 
   return Bun.serve({
-    hostname: Bun.env.HOST ?? "127.0.0.1",
-    port,
-    reusePort,
+    hostname: Bun.env.HOST ?? "127.0.0.1", port, reusePort,
     ...(useNativeRoutes ? { routes } : {}),
     ...(config.maxRequestBodySize !== undefined ? { maxRequestBodySize: config.maxRequestBodySize } : {}),
-    // Slow data must not look like a dead connection.
-    idleTimeout: 60,
-    development: false,
-    error(error) {
-      console.error(error);
-      return serverError.clone();
-    },
+    idleTimeout: 60, development: false,
+    error(error) { console.error(error); return serverError.clone(); },
     fetch(req) {
       if (!useNativeRoutes) return dispatchUnified(req);
       if (dynamic.length) {
         const pathname = new URL(req.url).pathname;
-        // Fixed routes own their exact address even for unsupported methods.
         if (Object.hasOwn(routes, pathname)) return methodNotAllowed(routes[pathname], allowedMethods[pathname]);
         const dyn = dispatchDynamic(req, pathname);
         if (dyn) return dyn;
