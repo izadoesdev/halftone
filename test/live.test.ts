@@ -618,7 +618,21 @@ test("halftone init scaffolds a buildable site and refuses non-empty directories
   await mkdir(target + "/node_modules", { recursive: true });
   await symlink(import.meta.dir + "/..", target + "/node_modules/halftonejs");
   await symlink(import.meta.dir + "/../node_modules/preact", target + "/node_modules/preact");
-  await publish(target);
+  // Running the CLI from a plain folder with no ancestor tsconfig.json must also work.
+  const plain = "/tmp/halftone-cli-" + Bun.randomUUIDv7();
+  await mkdir(plain, { recursive: true });
+  try {
+    const cliInit = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "init", "from-cli"], {
+      cwd: plain,
+    });
+    expect(cliInit.exitCode).toBe(0);
+    const cliBuild = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "build", target], {
+      cwd: plain,
+    });
+    expect(cliBuild.exitCode).toBe(0);
+  } finally {
+    await rm(plain, { force: true, recursive: true });
+  }
   using server = await start(target, 0);
   expect(await (await fetch(server.url)).text()).toContain("Hello from Halftone");
   expect(await (await fetch(new URL("/about/", server.url))).text()).not.toContain('type="module"');

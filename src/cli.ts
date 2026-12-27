@@ -315,7 +315,22 @@ if (import.meta.main) {
   const port = Number(Bun.env.PORT ?? 4381);
   if (command === "--version" || command === "-v") console.log(version);
   else if (command === "init") await init(directory);
-  else if (command === "build") await publish(root);
+  else if (
+    !worker &&
+    (command === "build" || command === "dev" || command === "start") &&
+    root !== process.cwd() &&
+    (await Bun.file(root + "/tsconfig.json").exists()) &&
+    !(await Bun.file(process.cwd() + "/tsconfig.json").exists())
+  ) {
+    // Bun reads tsconfig.json from the initial working directory, so re-launch with --cwd.
+    const child = Bun.spawn([process.execPath, "--cwd", root, ...process.execArgv, import.meta.path, command, root], {
+      stdio: ["inherit", "inherit", "inherit"],
+    });
+    const forward = (signal: NodeJS.Signals) => child.kill(signal);
+    process.on("SIGTERM", forward);
+    process.on("SIGINT", forward);
+    process.exitCode = await child.exited;
+  } else if (command === "build") await publish(root);
   else if (command === "start" && !worker && Bun.env.WORKERS) await runWorkers(Bun.env.WORKERS, port);
   else if (command === "dev" || command === "start") {
     const server = command === "dev" ? dev(root, port) : await start(root, port, worker);

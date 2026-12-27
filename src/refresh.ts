@@ -138,7 +138,12 @@ export async function refreshBundle(
           build.onLoad({ filter: /.*/, namespace: "shared" }, async ({ path }) => {
             const names = Object.keys(await import(Bun.resolveSync(path, root)));
             const lines = names.map((name) =>
-              name === "default" ? "export default m.default;" : `export const ${name} = m.${name};`,
+              path === "@preact/signals" && name === "useSignal"
+                ? // @prefresh/core invalidates useMemo on edit; backing useSignal with useState preserves its value.
+                  `export const useSignal = (v, o) => globalThis.$halftone.modules["preact/hooks"].useState(() => m.signal(v, o))[0];`
+                : name === "default"
+                  ? "export default m.default;"
+                  : `export const ${name} = m.${name};`,
             );
             return {
               loader: "js",

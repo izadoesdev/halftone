@@ -68,7 +68,7 @@ Each command accepts an optional site directory. Both servers default to `127.0.
 
 - Use top-level `await` for build-time data. The layout receives `path` and `children`. Set `layout` on a page to nest one or more section layouts inside the site layout, or `layout: false` to omit the site layout. A page can override the site's `description`.
 - Provide a home page at `/`. Other routes use lowercase letters, digits and hyphens in slash-separated segments. Halftone writes directory indexes and redirects to trailing slashes. The optional `/404` and `/500` entries provide the error pages.
-- Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Add a page-level `style` for a second stylesheet on selected routes. Shared CSS loads first and each URL appears once. Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits the 404 from the sitemap.
+- Set `style: "style.css"` to bundle and minify CSS with [Bun.build](https://bun.com/docs/bundler). Add a page-level `style` for a second stylesheet on selected routes. Shared CSS loads first and each URL appears once. Use `head` on the site or page for additional tags and `lang` to override English. Set `origin: "https://example.com"` for canonical links, `sitemap.xml` and `robots.txt`. Halftone keeps your explicit public files and omits `/404` and `/500` from the sitemap.
 - Local images, favicon links and download links use `./` paths relative to the site directory. Use regular files without hidden segments or symlinks. Treat the site module and its markup as trusted build inputs.
 
 ## Public build data
@@ -287,7 +287,7 @@ The production server stores a snapshot in memory and registers exact [Bun route
 
 Files in `public/` keep their root-relative URLs, including references in CSS. Use simple file names with extensions and keep private material outside this folder. HTML and the `/_halftone/` and `/api/` prefixes are reserved. Public files revalidate on the Bun server.
 
-For a data endpoint, export `GET`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS` from `api/data.ts`. Each takes `(request, { params, cookies })` and returns a Response. Both Bun servers handle `/api/data`, and `api/items/[id].ts` handles `/api/items/7`. Use lowercase letters, digits and hyphens in other names. Unlike `action`, endpoints accept requests from other sites, so check who is calling. Dev picks up edits. In production, restart after changing one. Deploy the endpoint separately when hosting `dist/` as static files.
+For a data endpoint, export `GET`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS` from `api/data.ts`. Each takes `(request, { params, cookies, locals })` and returns a Response. Both Bun servers handle `/api/data`, `api/items/[id].ts` handles `/api/items/7`, and `api/files/[...path].ts` handles `/api/files/a/b.txt`. Use lowercase letters, digits and hyphens in other names. Unlike `action`, endpoints accept requests from other sites, so check who is calling. Dev picks up edits. In production, restart after changing one. Deploy the endpoint separately when hosting `dist/` as static files.
 
 ## Run the example and tests
 

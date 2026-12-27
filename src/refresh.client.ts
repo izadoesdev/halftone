@@ -38,7 +38,7 @@ export default function start(modules: Record<string, unknown>) {
   let pending: Promise<boolean> = Promise.resolve(false);
   let queue: Promise<boolean> = Promise.resolve(true);
 
-  async function mount(id: number, el: HTMLElement, prefix: string) {
+  async function mount(id: number, el: HTMLElement) {
     // Re-check after awaiting in case an edit replaced the loader while it was in flight.
     let current = clients[id];
     const props = JSON.parse(el.dataset.props!);
@@ -54,31 +54,26 @@ export default function start(modules: Record<string, unknown>) {
       if (!instances) enhanced.set(id, (instances = new Map()));
       instances.set(el, typeof cleanup === "function" ? cleanup : null);
     } else {
-      hydrate(h(IdScope, { p: prefix, c: h(Loaded as ComponentType<object>, props) }), el);
+      hydrate(h(IdScope, { p: el.dataset.scope ?? `I${id}`, c: h(Loaded as ComponentType<object>, props) }), el);
     }
   }
 
-  function mountAll(root: ParentNode, scope = "") {
+  function mountAll(root: ParentNode) {
     for (const [id, { mode }] of clients.entries()) {
-      const elements = [...root.querySelectorAll<HTMLElement>(`[data-island="${id}"]`)];
-      const prefix = (index: number) => `${scope}I${id}-${index}`;
-      const all = () => elements.forEach((el, index) => void mount(id, el, prefix(index)));
+      const elements = root.querySelectorAll<HTMLElement>(`[data-island="${id}"]`);
+      const all = () => elements.forEach((el) => void mount(id, el));
       if (mode === "visible" && "IntersectionObserver" in window) {
-        const indices = new WeakMap<Element, number>();
         const observer = new IntersectionObserver(
           (entries) => {
             for (const { isIntersecting, target } of entries) {
               if (!isIntersecting) continue;
               observer.unobserve(target);
-              void mount(id, target as HTMLElement, prefix(indices.get(target) ?? 0));
+              void mount(id, target as HTMLElement);
             }
           },
           { rootMargin: "200px" },
         );
-        elements.forEach((el, index) => {
-          indices.set(el, index);
-          observer.observe(el);
-        });
+        elements.forEach((el) => observer.observe(el));
       } else if (mode === "idle" && "requestIdleCallback" in window)
         requestIdleCallback(all, { timeout: 1500 });
       else all();

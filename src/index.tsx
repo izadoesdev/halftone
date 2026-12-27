@@ -1,3 +1,4 @@
+/** @jsxImportSource preact */
 import {
   Component,
   createContext,
@@ -218,7 +219,7 @@ function interactive<P extends object>(
     });
     const rendered = <Component {...JSON.parse(data)} />;
     return (
-      <div data-island={id} data-props={data}>
+      <div data-island={id} data-scope={mode === "enhance" ? undefined : mask[0]} data-props={data}>
         <Islands.Provider value={null}>
           {mode === "enhance" ? rendered : <IdScope mask={mask}>{rendered}</IdScope>}
         </Islands.Provider>
