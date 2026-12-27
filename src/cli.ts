@@ -163,16 +163,23 @@ if (import.meta.main) {
     console.error(`Unknown engine: ${engine} (expected "bun" or "blood")`);
     process.exitCode = 1;
   } else if (command === "start" && engine === "blood") {
-    const { execBlood, startBlood } = await import("./blood");
-    if (!Bun.env.WORKERS || Bun.env.WORKERS === "1") {
-      await execBlood(root, port);
+    try {
+      const { execBlood, startBlood } = await import("./blood");
+      if (!Bun.env.WORKERS || Bun.env.WORKERS === "1") {
+        await execBlood(root, port);
+      }
+      const server = await startBlood(root, port, Bun.env.WORKERS);
+      const suffix = server.workers > 1 ? `  ${server.workers} processes` : "";
+      console.log(`Bloodjet start (blood)  ${server.url}${suffix}`);
+      const shutdown = () => void server.stop().then(() => process.exit());
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (json) console.log(JSON.stringify({ ok: false, error: msg }));
+      else console.error(msg);
+      process.exitCode = 1;
     }
-    const server = await startBlood(root, port, Bun.env.WORKERS);
-    const suffix = server.workers > 1 ? `  ${server.workers} processes` : "";
-    console.log(`Bloodjet start (blood)  ${server.url}${suffix}`);
-    const shutdown = () => void server.stop().then(() => process.exit());
-    process.once("SIGTERM", shutdown);
-    process.once("SIGINT", shutdown);
   } else if (command === "start" && !isWorker && Bun.env.WORKERS) {
     const { runWorkers } = await import("./workers");
     await runWorkers(Bun.env.WORKERS, port);
