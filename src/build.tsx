@@ -6,7 +6,7 @@ import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
 import { refreshBundle, refreshRuntime } from "./refresh";
-import { Deferred, Islands, type Mode, type Page, type Site, type View } from "./index";
+import { Deferred, IdScope, Islands, type Mode, type Page, type Site, type View } from "./index";
 
 export { cacheJSON } from "./cache";
 export type Files = Map<string, Blob>;
@@ -36,36 +36,46 @@ export type Manifest = { routes: Record<string, Route>; assets: Record<string, M
 
 function bootstrap(entry: string, clients: Client[], live = false) {
   const modules: Record<string, string> = {};
-  let imports = clients.some((c) => c.mode === "load") ? 'import { h, hydrate } from "preact";' : "";
-  let js = "";
+  const hasLoad = clients.some((c) => c.mode === "load");
+  let imports = hasLoad ? 'import { Component, h, hydrate } from "preact";' : "";
+  let js = hasLoad
+    ? "class $s extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}"
+    : "";
   for (const [id, { path, mode }] of clients.entries()) {
     const spec = JSON.stringify(path);
     const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${id}"]')`;
     const props = "JSON.parse(el.dataset.props)";
+    const prefix = live ? `scope+"I${id}-"+idx` : `"I${id}-"+idx`;
     if (mode === "enhance" || mode === "load") {
-      const mount = mode === "enhance" ? `C${id}(el, ${props})` : `hydrate(h(C${id}, ${props}), el)`;
+      const mount =
+        mode === "enhance"
+          ? `C${id}(el, ${props})`
+          : `hydrate(h($s, { p: ${prefix}, c: h(C${id}, ${props}) }), el)`;
       imports += `import C${id} from ${spec};`;
-      js += `for(const el of ${elements}) ${mount};`;
+      js += `${elements}.forEach((el, idx) => ${mount});`;
       continue;
     }
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] = `import {h, hydrate} from "preact"; import C from ${spec};
-      export default el => hydrate(h(C, ${props}), el);`;
+    modules[lazy] = `import {Component, h, hydrate} from "preact"; import C from ${spec};
+      class S extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}
+      export default (el, p) => hydrate(h(S, {p, c: h(C, ${props})}), el);`;
     js += `{
-      const mount = async el => (await import(${JSON.stringify(lazy)})).default(el);
-      const all = () => ${elements}.forEach(mount);`;
+      const mount = async (el, p) => (await import(${JSON.stringify(lazy)})).default(el, p);
+      const list = [...${elements}];
+      const all = () => list.forEach((el, idx) => mount(el, ${prefix}));`;
     js +=
       mode === "idle"
         ? 'if ("requestIdleCallback" in window) requestIdleCallback(all, {timeout:1500}); else setTimeout(all);}'
         : `if ("IntersectionObserver" in window) {
+           const ids = new WeakMap();
            const io = new IntersectionObserver(entries => {
-             for (const e of entries) if (e.isIntersecting) {io.unobserve(e.target); mount(e.target);}
+             for (const e of entries) if (e.isIntersecting) {io.unobserve(e.target); mount(e.target, ids.get(e.target));}
            }, {rootMargin:"200px"});
-           ${elements}.forEach(el => io.observe(el));
+           list.forEach((el, idx) => {ids.set(el, ${prefix}); io.observe(el);});
          } else all();}`;
   }
   // A streamed part calls $mount once its islands are in the document.
-  modules[entry] = imports + (live ? `(globalThis.$mount = root => {${js}})(document);` : js);
+  modules[entry] = imports + (live ? `(globalThis.$mount = (root, scope = "") => {${js}})(document);` : js);
   return modules;
 }
 
@@ -158,7 +168,7 @@ const links = JSON.stringify([
   },
 ]);
 
-const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
+const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d,"D"+i)}</script>`;
 
 export type Live = { view: View; path: string; keys: Map<string, string>; dev: boolean; stream: boolean };
 
@@ -180,7 +190,7 @@ export async function document(
   const output = filename(page.path);
   const route: Route = build ? { urls: [], clients: [] } : manifest.routes[output];
   const clients: Client[] = [];
-  function register(path: string, mode: Mode) {
+  function registerId(path: string, mode: Mode) {
     const source = mode + ":" + path;
     const key =
       live?.keys.get(source) ??
@@ -192,6 +202,16 @@ export async function document(
     clients.push({ path, mode });
     return route.clients.push(key) - 1;
   }
+  function registerScope(scope: string) {
+    const counts = new Map<number, number>();
+    return (path: string, mode: Mode): [number, string] => {
+      const id = registerId(path, mode);
+      const index = counts.get(id) ?? 0;
+      counts.set(id, index + 1);
+      return [id, `${scope}I${id}-${index}`];
+    };
+  }
+  const register = registerScope("");
 
   const jobs: { owner: number; html: Promise<string> }[] = [];
   const streams = !!live?.stream;
@@ -200,7 +220,14 @@ export async function document(
       (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object) => {
         const id = jobs.length;
         const part = async (body: ComponentChildren) =>
-          renderToStringAsync(<Deferred.Provider value={deferTo(id)}>{body}</Deferred.Provider>, context);
+          renderToStringAsync(
+            <Islands.Provider value={streams ? registerScope("D" + id) : register}>
+              <Deferred.Provider value={deferTo(id)}>
+                <IdScope prefix={"D" + id}>{body}</IdScope>
+              </Deferred.Provider>
+            </Islands.Provider>,
+            context,
+          );
         const html = (async () => part(await load()))().catch((cause) => {
           if (!streams) throw cause;
           console.error(cause);
@@ -458,15 +485,20 @@ export async function compile(
         statSync(path, { throwIfNoEntry: false })?.isDirectory(),
     );
   const bundles = new Map<string, Promise<string[]>>();
-  function link(entry: string, clients?: Client[], live?: boolean, runtime?: string) {
-    const key = clients ? JSON.stringify([clients, live, runtime]) : entry;
+  function link(
+    entry: string,
+    clients?: Client[],
+    live?: boolean,
+    runtime?: { url: string; shared: string[] },
+  ) {
+    const key = clients ? JSON.stringify([clients, live, runtime?.url]) : entry;
     return bundles.getOrInsertComputed(key, async () => {
       const old = reusable && before.bundles.get(key);
       const built =
         old && !updates.some((path) => old.inputs.has(path))
           ? old
           : clients && runtime
-            ? await refreshBundle(entry, assets, clients, runtime)
+            ? await refreshBundle(root, entry, assets, clients, runtime)
             : await bundle(entry, assets, clients && bootstrap(entry, clients, live));
       next?.bundles.set(key, built);
       for (const [url, file] of built.files) files.set(url, file);
@@ -491,7 +523,7 @@ export async function compile(
       if (!next || !clients.some((client) => client.mode !== "enhance")) return { urls };
       next.refresh ??= await (cache.refresh ?? refreshRuntime(root));
       files.set(next.refresh.url, next.refresh.file);
-      const dev = await link(entry, clients, true, next.refresh.url);
+      const dev = await link(entry, clients, true, next.refresh);
       return { urls, dev: dev.length ? join(dev) : undefined };
     },
   };

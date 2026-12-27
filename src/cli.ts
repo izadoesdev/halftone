@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { watch, type FSWatcher } from "node:fs";
 import { resolve } from "node:path";
 import { version } from "../package.json";
 import { assetPrefix, devScript, manifestPath } from "./build";
@@ -75,30 +76,55 @@ export function dev(root: string, port: number) {
   // Open tabs learn about each new build, or the error that prevented it.
   const channel = "halftone";
   let checking = false;
+  let recheck = false;
   let status = "";
   let timer: Timer | undefined;
+  let watcher: FSWatcher | undefined;
   let logged: unknown;
   function log(error: unknown) {
     if (error !== logged) console.error(error);
     logged = error;
   }
   async function check() {
-    if (checking) return;
+    if (checking) {
+      recheck = true;
+      return;
+    }
     checking = true;
     try {
-      const next = JSON.stringify(
-        await site.check().then(
-          ({ id }) => ({ id }),
-          (error) => {
-            log(error);
-            return { error: describe(error) };
-          },
-        ),
-      );
-      if (next !== status) server.publish(channel, (status = next));
+      do {
+        recheck = false;
+        const next = JSON.stringify(
+          await site.check().then(
+            ({ id, pub }) => ({ id, pub }),
+            (error) => {
+              log(error);
+              return { error: describe(error) };
+            },
+          ),
+        );
+        if (next !== status) server.publish(channel, (status = next));
+      } while (recheck);
     } finally {
       checking = false;
     }
+  }
+  const ignoredWatch = /^(?:dist|\.halftone-|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
+  function startWatching() {
+    if (!timer) timer = setInterval(check, 1000);
+    if (watcher) return;
+    try {
+      watcher = watch(root, { recursive: true }, (_, name) => {
+        if (!name || !ignoredWatch.test(name)) void check();
+      });
+      watcher.on("error", () => {});
+    } catch {}
+  }
+  function stopWatching() {
+    clearInterval(timer);
+    timer = undefined;
+    watcher?.close();
+    watcher = undefined;
   }
   const server = Bun.serve({
     port,
@@ -109,13 +135,13 @@ export function dev(root: string, port: number) {
       open(ws) {
         ws.subscribe(channel);
         if (status) ws.send(status);
-        timer ??= setInterval(check, 300);
+        startWatching();
+        void check();
       },
       message() {},
       close() {
         if (server.subscriberCount(channel)) return;
-        clearInterval(timer);
-        timer = undefined;
+        stopWatching();
         status = "";
       },
     },
@@ -123,8 +149,15 @@ export function dev(root: string, port: number) {
     fetch: async (req) => {
       const response = await respond(req).catch(failed);
       // A tab compares this with the current build, in case an edit lands while it is still loading.
-      if (response?.headers.get("Content-Type")?.startsWith("text/html"))
-        response.headers.set("Server-Timing", `halftone;desc="${builds.get(req) ?? ""}"`);
+      if (response?.headers.get("Content-Type")?.startsWith("text/html")) {
+        const headers = new Headers(response.headers);
+        headers.set("Server-Timing", `halftone;desc="${builds.get(req) ?? ""}"`);
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      }
       return response;
     },
   });
@@ -187,7 +220,7 @@ export function dev(root: string, port: number) {
   // Bun exposes both stop() and synchronous disposal for a "using" declaration.
   const stop = server.stop.bind(server);
   server.stop = (force) => {
-    clearInterval(timer);
+    stopWatching();
     return stop(force).finally(site.close);
   };
   Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });

@@ -66,6 +66,7 @@ export function inputChanges(root: string) {
 
 type Snapshot = {
   id: string;
+  pub: number;
   files: Files;
   graph: Bun.ModuleGraph;
   routes: Route[];
@@ -78,6 +79,7 @@ export function devSite(root: string) {
   const cache = createBuildCache();
   const poll = inputChanges(root);
   let valid = false;
+  let pub = 0;
   const previous: Files = new Map();
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
@@ -89,7 +91,10 @@ export function devSite(root: string) {
     // Requests retry a failed build. Background checks wait for an edit.
     if (failure && !changed.size && !retry) throw failure.error;
     failure = undefined;
+    let publicTouched = false;
+    const isPublic = (path: string) => path === root + "/public" || path.startsWith(root + "/public/");
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (valid && [...changed].some(isPublic)) publicTouched = true;
       const graph = session.run(() => new Bun.ModuleGraph());
       try {
         const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
@@ -99,6 +104,7 @@ export function devSite(root: string) {
         changed = poll();
         valid = true;
         if (changed.size) continue;
+        if (publicTouched) pub++;
         // Pages already open can still request a lazy chunk from the preceding build.
         previous.clear();
         if (current) {
@@ -107,7 +113,7 @@ export function devSite(root: string) {
           }
           if (current.routes.length && !current.rendering) current.graph.dispose();
         }
-        return (current = { id: Bun.randomUUIDv7(), files, routes, graph, rendering: 0 });
+        return (current = { id: Bun.randomUUIDv7(), pub, files, routes, graph, rendering: 0 });
       } catch (error) {
         valid = false;
         if (!poll().size) {
@@ -209,6 +215,8 @@ export function liveReload() {
   const styles = (root: Element) => [
     ...root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_halftone/"]'),
   ];
+  const hasPublicStyle = () =>
+    !!page.querySelector('link[rel="stylesheet"][href^="/"]:not([href^="/_halftone/"])');
   const entry = (root: Element) =>
     root.querySelector('script[type="module"][src^="/_halftone/"]:not([src$="/dev.js"])')?.getAttribute("src");
 
@@ -222,38 +230,59 @@ export function liveReload() {
     return copy.outerHTML;
   }
 
+  let running = false;
+  let queued = false;
+  let publicChanged = false;
+  let lastPub: number | undefined;
+
   async function update() {
-    if (failed !== undefined) return location.reload();
-    const before = await source;
-    const res = await fetch(location.href);
-    const after = parse(await res.text());
-    const links = styles(page);
-    const next = styles(after);
-    if (!res.ok || next.length !== links.length || outline(before) !== outline(after))
-      return location.reload();
-    const script = entry(after);
-    if (script !== entry(before)) {
-      const { $halftone } = globalThis as { $halftone?: { update(url: string): Promise<boolean> } };
-      if (!script || !(await $halftone?.update(script))) return location.reload();
+    if (running) {
+      queued = true;
+      return;
     }
-    source = Promise.resolve(after);
-    for (const [i, link] of links.entries()) {
-      const href = next[i].getAttribute("href")!;
-      if (link.getAttribute("href") === href) continue;
-      // Keep the old styles until the new file is ready to avoid a flash.
-      const fresh = link.cloneNode() as HTMLLinkElement;
-      fresh.onload = () => link.remove();
-      fresh.href = href;
-      link.after(fresh);
+    running = true;
+    try {
+      do {
+        queued = false;
+        const reloadPublic = publicChanged;
+        publicChanged = false;
+        if (failed !== undefined || (reloadPublic && hasPublicStyle())) return location.reload();
+        const before = await source;
+        const res = await fetch(location.href);
+        const after = parse(await res.text());
+        const links = styles(page);
+        const next = styles(after);
+        if (!res.ok || next.length !== links.length || outline(before) !== outline(after))
+          return location.reload();
+        const script = entry(after);
+        if (script !== entry(before)) {
+          const { $halftone } = globalThis as { $halftone?: { update(url: string): Promise<boolean> } };
+          if (!script || !(await $halftone?.update(script))) return location.reload();
+        }
+        source = Promise.resolve(after);
+        for (const [i, link] of links.entries()) {
+          const href = next[i].getAttribute("href")!;
+          if (link.getAttribute("href") === href) continue;
+          // Keep the old styles until the new file is ready to avoid a flash.
+          const fresh = link.cloneNode() as HTMLLinkElement;
+          fresh.onload = () => link.remove();
+          fresh.href = href;
+          link.after(fresh);
+        }
+      } while (queued);
+    } finally {
+      running = false;
     }
   }
 
   function connect() {
     const socket = new WebSocket(new URL("/_halftone/dev.js", location.href.replace(/^http/, "ws")));
     socket.onmessage = ({ data }) => {
-      const { id, error } = JSON.parse(data);
+      const { id, pub, error } = JSON.parse(data);
       if (failed === undefined) overlay(error);
       if (error) return;
+      if (lastPub !== undefined && pub !== undefined && pub !== lastPub) publicChanged = true;
+      lastPub = pub;
       if (current !== undefined && current !== id) void update();
       current = id;
     };

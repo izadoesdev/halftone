@@ -109,12 +109,12 @@ export function privatePage(
   status = 200,
   extra?: HeadersInit,
 ) {
-  // Compress live HTML with fast gzip. Static responses get the slower Brotli pass at build time.
+  // Compress live HTML with fast gzip. Streamed pages can grow past the shell size.
   const format = choose(
     req.headers.get("accept-encoding"),
     "identity",
     undefined,
-    html.length >= 512 ? "gzip" : undefined,
+    parts || html.length >= 512 ? "gzip" : undefined,
   );
   if (!format) return unacceptable();
   const gzip = format === "gzip";

@@ -1,4 +1,11 @@
-import { createContext, isValidElement, type ComponentChildren, type ComponentType, type JSX } from "preact";
+import {
+  Component,
+  createContext,
+  isValidElement,
+  type ComponentChildren,
+  type ComponentType,
+  type JSX,
+} from "preact";
 import { useContext } from "preact/hooks";
 
 /** What a live page or endpoint knows about the current request. */
@@ -117,8 +124,17 @@ export function ImagePreload({
 type Hydration = "load" | "visible" | "idle";
 export type Mode = Hydration | "enhance";
 
+/** @internal Give a separately rendered subtree its own useId prefix without adding DOM nodes. */
+export class IdScope extends Component<{ prefix: string; children: ComponentChildren }> {
+  __m?: [string, number];
+  render() {
+    this.__m ??= [this.props.prefix, 0];
+    return this.props.children;
+  }
+}
+
 /** @internal One registry per document, including concurrent server renders. */
-export const Islands = createContext<((path: string, mode: Mode) => number) | null>(null);
+export const Islands = createContext<((path: string, mode: Mode) => [number, string]) | null>(null);
 
 type Start = {
   (load: () => ComponentChildren | Promise<ComponentChildren>, error: ComponentChildren, context: object): number;
@@ -160,7 +176,7 @@ function interactive<P extends object>(
   return function Island(props: P) {
     const register = useContext(Islands);
     if (!register) throw new Error("An island must be rendered inside a page, outside other islands");
-    const id = register(path, mode);
+    const [id, prefix] = register(path, mode);
     const data = JSON.stringify(props, (key, value) => {
       if (
         value === null ||
@@ -176,10 +192,11 @@ function interactive<P extends object>(
       }
       throw new TypeError(`${path}: island prop "${key}" must be JSON data`);
     });
+    const rendered = <Component {...JSON.parse(data)} />;
     return (
       <div data-island={id} data-props={data}>
         <Islands.Provider value={null}>
-          <Component {...JSON.parse(data)} />
+          {mode === "enhance" ? rendered : <IdScope prefix={prefix}>{rendered}</IdScope>}
         </Islands.Provider>
       </div>
     );

@@ -359,6 +359,104 @@ test("dev islands get a bundle that keeps state, and production does not", async
   expect(await scripts()).not.toBe(first);
 });
 
+test("useId values stay unique across shell, Defer parts and multiple island instances", async () => {
+  await write(
+    "field.tsx",
+    `import { useId } from "preact/hooks";
+    import { island } from "halftonejs";
+    function Field({ label }: { label: string }) {
+      const id = useId();
+      return <label for={id}>{label}<input id={id} /></label>;
+    }
+    export default island(import.meta, Field);`,
+  );
+  await write(
+    "site.tsx",
+    `import { useId } from "preact/hooks";
+    import { Defer } from "halftonejs";
+    import Field from "./field";
+    function ServerField({ name }: { name: string }) {
+      const id = useId();
+      return <span data-id={id}>{name}</span>;
+    }
+    const page = () => <>
+      <ServerField name="shell" />
+      <Field label="a" />
+      <Field label="b" />
+      <Defer fallback="...">{async () => <><ServerField name="d0" /><Field label="c" /></>}</Defer>
+      <Defer fallback="...">{async () => <ServerField name="d1" />}</Defer>
+    </>;
+    export default { pages: [
+      { path: "/", title: "Static", body: page() },
+      { path: "/live/", title: "Live", body: <Field label="" />, render: page },
+    ] };`,
+  );
+  await onBothServers(async (get) => {
+    for (const path of ["/", "/live/"]) {
+      const html = await (await get(path)).text();
+      const ids = [...html.matchAll(/(?:data-id|id)="([^"]+)"/g)].map((m) => m[1]);
+      expect(ids.length).toBe(6);
+      expect(new Set(ids).size).toBe(6);
+    }
+    // Even a small streamed shell uses gzip when requested.
+    const gz = await get("/live/", { headers: { "Accept-Encoding": "gzip" } });
+    expect(gz.headers.get("content-encoding")).toBe("gzip");
+  });
+});
+
+test("dev preserves immutable headers on HTML responses from fetch", async () => {
+  await write(
+    "site.tsx",
+    `export default { pages: [
+      { path: "/", title: "Home", body: "Home" },
+      { path: "/proxy/", title: "Proxy", body: null, render: async () => {
+        const res = new Response("<h1>Upstream</h1>", { headers: { "Content-Type": "text/html" } });
+        Object.defineProperty(res, "headers", { value: Object.assign(new Headers(res.headers), {
+          set() { throw new TypeError("Headers are immutable"); },
+        }) });
+        return res;
+      }},
+    ] };`,
+  );
+  using server = dev(root, 0);
+  const res = await fetch(new URL("/proxy/", server.url));
+  expect(res.status).toBe(200);
+  expect(res.headers.get("server-timing")).toContain("halftone;desc=");
+  expect(await res.text()).toBe("<h1>Upstream</h1>");
+});
+
+test("dev tracks enhance client versions separately from islands so unchanged enhance controls stay mounted", async () => {
+  await write("enh.ts", "export default function attach(el) { el.dataset.v = '1'; return () => {}; }");
+  await write(
+    "widget.tsx",
+    'import { useState } from "preact/hooks"; import { island } from "halftonejs"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>{n}</b>; });',
+  );
+  await write(
+    "site.tsx",
+    `import { enhance } from "halftonejs";
+    import Widget from "./widget";
+    const Enh = enhance(import.meta, () => <button>Go</button>, "./enh.ts");
+    export default { pages: [{ path: "/", title: "", body: <><Enh /><Widget /></> }] };`,
+  );
+  using server = dev(root, 0);
+  const entryCode = async () => {
+    const html = await (await fetch(server.url)).text();
+    const url = html.match(/type="module" src="(\/_halftone\/(?!dev)[^"]+)"/)![1];
+    return await (await fetch(new URL(url, server.url))).text();
+  };
+  const v1 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
+  expect(v1).toBeTruthy();
+  await write(
+    "widget.tsx",
+    'import { useState } from "preact/hooks"; import { island } from "halftonejs"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>v2:{n}</b>; });',
+  );
+  const v2 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
+  expect(v2).toBe(v1);
+  await write("enh.ts", "export default function attach(el) { el.dataset.v = '2'; return () => {}; }");
+  const v3 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
+  expect(v3).not.toBe(v2);
+});
+
 test.skipIf(process.platform !== "linux")("workers share a port and clear each other's pages", async () => {
   await write(
     "site.tsx",

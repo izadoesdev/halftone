@@ -1,8 +1,9 @@
 import { resolve } from "node:path";
 import { assetPrefix, type Bundle, type Client } from "./build";
+import { hash } from "./cache";
 
 // Every edit produces a new bundle. State only survives if all of them share one copy of Preact.
-const shared = [
+const baseShared = [
   "preact",
   "preact/hooks",
   "preact/compat",
@@ -10,9 +11,22 @@ const shared = [
   "preact/jsx-runtime",
   "preact/jsx-dev-runtime",
 ];
+const optionalShared = ["@preact/signals", "@preact/signals-core"];
 
-/** One dev file with Preact and the code that swaps components in place. */
+function resolvedShared(root: string) {
+  const list = [...baseShared];
+  for (const name of optionalShared) {
+    try {
+      Bun.resolveSync(name, root);
+      list.push(name);
+    } catch {}
+  }
+  return list;
+}
+
+/** One dev file with Preact (and signals if installed) plus the code that swaps components in place. */
 export async function refreshRuntime(root: string) {
+  const shared = resolvedShared(root);
   const entry = root + "/.halftone-refresh.js";
   const imports = shared.map((name, i) => `import * as m${i} from "${name}";`).join("");
   const modules = shared.map((name, i) => `"${name}": m${i}`).join();
@@ -28,35 +42,81 @@ export async function refreshRuntime(root: string) {
       {
         name: "one-preact",
         setup(build) {
-          build.onResolve({ filter: /^preact(\/|$)/ }, ({ path }) => ({ path: Bun.resolveSync(path, root) }));
+          build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) => ({
+            path: Bun.resolveSync(path, root),
+          }));
         },
       },
     ],
   });
-  return { url: assetPrefix + outputs[0].path.slice(2), file: outputs[0] as Blob };
+  return { url: assetPrefix + outputs[0].path.slice(2), file: outputs[0] as Blob, shared };
+}
+
+/** Hash an enhance client's reachable source files so unchanged enhance modules stay mounted. */
+async function enhanceVersions(
+  clients: Client[],
+  metafile: Bun.BuildMetafile,
+  assets: Record<string, string>,
+) {
+  const byResolved = new Map<string, string[]>();
+  for (const [key, info] of Object.entries(metafile.inputs)) {
+    byResolved.set(
+      resolve(key),
+      info.imports.map((dep) => resolve(dep.path)),
+    );
+  }
+  const cache = new Map<string, string>();
+  async function read(path: string) {
+    let text = cache.get(path);
+    if (text === undefined) {
+      text = assets[path] ?? (await Bun.file(path).text().catch(() => ""));
+      cache.set(path, text);
+    }
+    return text;
+  }
+  return Promise.all(
+    clients.map(async ({ path, mode }) => {
+      if (mode !== "enhance") return "";
+      const seen = new Set<string>();
+      const queue = [resolve(path)];
+      while (queue.length) {
+        const next = queue.pop()!;
+        if (seen.has(next)) continue;
+        seen.add(next);
+        for (const dep of byResolved.get(next) ?? []) queue.push(dep);
+      }
+      const parts = await Promise.all(
+        [...seen].sort().map(async (file) => `${file}:${hash(await read(file))}`),
+      );
+      return hash(parts.join("\n"));
+    }),
+  );
 }
 
 /** Bundle islands so edits can replace their code. No URLs means the page has to reload instead. */
 export async function refreshBundle(
+  root: string,
   entry: string,
   assets: Record<string, string>,
   clients: Client[],
-  runtime: string,
+  runtime: { url: string; shared: string[] },
 ): Promise<Bundle> {
   const none: Bundle = { urls: [], files: new Map(), inputs: new Set() };
   const eager = clients.map(({ path, mode }, id) =>
     mode === "load" || mode === "enhance" ? `import C${id} from ${JSON.stringify(path)};` : "",
   );
+  const versionsPlaceholder = "__HALFTONE_ENHANCE_VERSIONS__";
   const list = clients.map(({ path, mode }, id) => {
     const load = eager[id] ? `C${id}` : `import(${JSON.stringify(path)}).then(m => m.default)`;
-    return `{ mode: "${mode}", load: async () => ${load} }`;
+    const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
+    return `{ mode: "${mode}"${ver}, load: async () => ${load} }`;
   });
   const name = "[hash].[ext]";
   const { outputs, metafile } = await Bun.build({
     entrypoints: [entry],
     files: {
       ...assets,
-      [entry]: `import "${runtime}";${eager.join("")}export default globalThis.$halftone.page([${list}]);`,
+      [entry]: `import "${runtime.url}";${eager.join("")}export default globalThis.$halftone.page([${list}]);`,
     },
     metafile: true,
     target: "browser",
@@ -65,25 +125,25 @@ export async function refreshBundle(
     // Bun 1.5 requires this for reactFastRefresh.
     define: { "process.env.NODE_ENV": '"development"' },
     splitting: true,
-    external: [runtime],
+    external: [runtime.url],
     publicPath: assetPrefix,
     naming: { entry: name, asset: name, chunk: name },
     plugins: [
       {
         name: "refresh",
         setup(build) {
-          build.onResolve({ filter: /^preact(\/|$)/ }, ({ path }) =>
-            shared.includes(path) ? { path, namespace: "shared" } : undefined,
+          build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) =>
+            runtime.shared.includes(path) ? { path, namespace: "shared" } : undefined,
           );
           build.onLoad({ filter: /.*/, namespace: "shared" }, async ({ path }) => {
-            const names = Object.keys(await import(path));
+            const names = Object.keys(await import(Bun.resolveSync(path, root)));
             const lines = names.map((name) =>
               name === "default" ? "export default m.default;" : `export const ${name} = m.${name};`,
             );
             return {
               loader: "js",
               // Files shared between islands run before the entry, so each one asks for the runtime.
-              contents: `import "${runtime}";const m = globalThis.$halftone.modules[${JSON.stringify(path)}];${lines.join("")}`,
+              contents: `import "${runtime.url}";const m = globalThis.$halftone.modules[${JSON.stringify(path)}];${lines.join("")}`,
             };
           });
           // Bun 1.4 and 1.5 declare a default-exported function with hooks twice.
@@ -102,21 +162,29 @@ export async function refreshBundle(
   });
   if (!metafile) return none;
   const inputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name)));
-  // A second copy of signals cannot update components that subscribed through the first.
-  if ([...inputs].some((path) => path.includes("/node_modules/@preact/signals"))) return { ...none, inputs };
+  const versions = clients.some((c) => c.mode === "enhance")
+    ? await enhanceVersions(clients, metafile, assets)
+    : undefined;
   const files: Bundle["files"] = new Map();
   const url = (path: string) => assetPrefix + path.slice(2);
   const main = outputs.find((output) => output.kind === "entry-point")!;
   const css = metafile.outputs[main.path].cssBundle;
   for (const output of outputs) {
     if (css && output.path.endsWith(".css") && output.path !== css) continue;
-    files.set(url(output.path), output);
-    if (!output.path.endsWith(".js")) continue;
-    try {
-      new Bun.Transpiler({ loader: "js" }).scan(await output.text());
-    } catch {
-      return { ...none, inputs };
+    let file: Blob = output;
+    if (output.path.endsWith(".js")) {
+      let text = await output.text();
+      if (versions && output === main) {
+        text = text.replaceAll(versionsPlaceholder, JSON.stringify(versions));
+        file = new Blob([text], { type: output.type });
+      }
+      try {
+        new Bun.Transpiler({ loader: "js" }).scan(text);
+      } catch {
+        return { ...none, inputs };
+      }
     }
+    files.set(url(output.path), file);
   }
   return { urls: [...(css ? [url(css)] : []), url(main.path)], files, inputs };
 }
