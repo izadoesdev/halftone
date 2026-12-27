@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { bloodVersion, prepareBloodIndex, resolveBloodBinary, startBlood } from "../src/blood";
 import { publish, start } from "../src/cli";
@@ -12,6 +13,8 @@ beforeEach(() => {
 afterEach(() => rm(root, { force: true, recursive: true }));
 
 function hasPinnedBlood() {
+  const prebuilt = Bun.env.HALFTONE_BLOOD_BIN;
+  if (prebuilt && existsSync(prebuilt)) return true;
   const bin = Bun.env.HALFTONE_BLOOD ?? Bun.which("blood");
   if (!bin) return false;
   const out = Bun.spawnSync([bin, "--version"], { stdout: "pipe", stderr: "pipe" });
@@ -46,6 +49,15 @@ test("CLI rejects unknown engines and --engine blood rejects live sites and miss
     delete Bun.env.HALFTONE_BLOOD;
     Bun.env.PATH = "";
     await expect(resolveBloodBinary(root)).rejects.toThrow(new RegExp(`Blood ${bloodVersion}`));
+
+    const prevHost = Bun.env.HOST;
+    try {
+      Bun.env.HOST = "::1";
+      await expect(startBlood(root, 0)).rejects.toThrow("IPv4 HOST");
+    } finally {
+      if (prevHost === undefined) delete Bun.env.HOST;
+      else Bun.env.HOST = prevHost;
+    }
   } finally {
     if (prevBin === undefined) delete Bun.env.HALFTONE_BLOOD_BIN;
     else Bun.env.HALFTONE_BLOOD_BIN = prevBin;
