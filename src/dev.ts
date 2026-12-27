@@ -37,7 +37,7 @@ export function inputChanges(root: string) {
           if (
             directory &&
             path === root &&
-            (name === "dist" || name === ".vercel" || name.startsWith(".halftone-"))
+            (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"))
           )
             continue;
           const child = path + "/" + name;
@@ -128,7 +128,7 @@ export function devSite(root: string) {
       }
     }
     valid = false;
-    throw new Error("Site inputs changed during every build. Write generated files in .halftone-cache/.");
+    throw new Error("Site inputs changed during every build. Write generated files in .bloodjet-cache/.");
   }
 
   return {
@@ -194,9 +194,9 @@ export function devSite(root: string) {
 // Runs in the browser on every dev page. Production never includes it.
 export function liveReload() {
   const page = document.documentElement;
-  const failed = page.dataset.halftoneError;
+  const failed = page.dataset.bloodjetError;
   const [visit] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
-  const timing = visit?.serverTiming?.find(({ name }) => name === "halftone");
+  const timing = visit?.serverTiming?.find(({ name }) => name === "bloodjet");
   let current = failed ?? (timing?.description || undefined);
   const parse = (html: string) => new DOMParser().parseFromString(html, "text/html").documentElement;
   // The browser still has the exact HTML it just loaded, unless the response was private.
@@ -206,33 +206,39 @@ export function liveReload() {
     .catch(() => parsed);
 
   function overlay(error?: string) {
-    document.getElementById("halftone-error")?.remove();
+    document.getElementById("bloodjet-error")?.remove();
     if (!error) return;
     const box = document.createElement("pre");
-    box.id = "halftone-error";
+    box.id = "bloodjet-error";
     box.role = "alert";
     box.textContent = error;
-    box.style.cssText = look;
+    styleError(box);
     document.body.append(box);
   }
-  const look =
-    "position:fixed;inset:0;z-index:2147483647;margin:0;padding:24px;overflow:auto;background:#161616;color:#fff;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
-  if (failed !== undefined) document.querySelector("pre")!.style.cssText = look;
+  function styleError(box: HTMLElement) {
+    box.style.cssText =
+      "all:initial;position:fixed;inset:0;z-index:2147483647;margin:0;padding:clamp(18px,5vw,72px);overflow:auto;background:#10090c;color:#fff4e7;border-top:5px solid #ff394b;font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left";
+    const heading = document.createElement("strong");
+    heading.style.cssText = "display:block;margin-bottom:24px;color:#ff394b;font:700 22px/1.2 system-ui";
+    heading.textContent = "Bloodjet · Development error";
+    box.prepend(heading);
+  }
+  if (failed !== undefined) styleError(document.querySelector("pre")!);
 
   const styles = (root: Element) => [
-    ...root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_halftone/"]'),
+    ...root.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="/_bloodjet/"]'),
   ];
   const hasPublicStyle = () =>
-    !!page.querySelector('link[rel="stylesheet"][href^="/"]:not([href^="/_halftone/"])');
+    !!page.querySelector('link[rel="stylesheet"][href^="/"]:not([href^="/_bloodjet/"])');
   const entry = (root: Element) =>
-    root.querySelector('script[type="module"][src^="/_halftone/"]:not([src$="/dev.js"])')?.getAttribute("src");
+    root.querySelector('script[type="module"][src^="/_bloodjet/"]:not([src$="/dev.js"])')?.getAttribute("src");
 
   /** The page without the parts that can change in place. */
   function outline(root: HTMLElement) {
     const copy = root.cloneNode(true) as HTMLElement;
     for (const el of copy.querySelectorAll("[data-island],noscript")) el.textContent = "";
     for (const el of styles(copy)) el.href = "";
-    for (const el of copy.querySelectorAll('[src^="/_halftone/"][type="module"]')) el.removeAttribute("src");
+    for (const el of copy.querySelectorAll('[src^="/_bloodjet/"][type="module"]')) el.removeAttribute("src");
     for (const el of copy.querySelectorAll('link[rel="modulepreload"]')) el.remove();
     return copy.outerHTML;
   }
@@ -263,8 +269,8 @@ export function liveReload() {
           return location.reload();
         const script = entry(after);
         if (script !== entry(before)) {
-          const { $halftone } = globalThis as { $halftone?: { update(url: string): Promise<boolean> } };
-          if (!script || !(await $halftone?.update(script))) return location.reload();
+          const { $bloodjet } = globalThis as { $bloodjet?: { update(url: string): Promise<boolean> } };
+          if (!script || !(await $bloodjet?.update(script))) return location.reload();
         }
         source = Promise.resolve(after);
         for (const [i, link] of links.entries()) {
@@ -283,7 +289,7 @@ export function liveReload() {
   }
 
   function connect() {
-    const socket = new WebSocket(new URL("/_halftone/dev.js", location.href.replace(/^http/, "ws")));
+    const socket = new WebSocket(new URL("/_bloodjet/dev.js", location.href.replace(/^http/, "ws")));
     socket.onmessage = ({ data }) => {
       const { id, pub, error } = JSON.parse(data);
       if (failed === undefined) overlay(error);

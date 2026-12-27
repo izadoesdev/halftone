@@ -1,7 +1,7 @@
 type Message = { ready?: true; clear?: string; id?: number; cleared?: number };
 
 /** Whether this process is one of several behind the same port. */
-export const worker = Bun.env.HALFTONE_WORKER === "1" && !!process.send;
+export const worker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;
 
 const waiting = new Map<number, () => void>();
 let ids = 0;
@@ -59,7 +59,7 @@ export async function runWorkers(setting: string, port: number) {
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     let ready = false;
     const child: Child = Bun.spawn([process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
-      env: { ...process.env, HALFTONE_WORKER: "1" },
+      env: { ...process.env, BLOODJET_WORKER: "1" },
       stdio: ["ignore", "inherit", "inherit"],
       async ipc(message: Message) {
         if (message.ready) {
@@ -96,7 +96,7 @@ export async function runWorkers(setting: string, port: number) {
   process.on("SIGINT", stop);
   try {
     await Promise.all(Array.from({ length: total }, launch));
-    console.log(`Halftone start  http://${Bun.env.HOST ?? "127.0.0.1"}:${port}/  ${total} processes`);
+    console.log(`Bloodjet start  http://${Bun.env.HOST ?? "127.0.0.1"}:${port}/  ${total} processes`);
   } catch (error) {
     stop();
     throw error;

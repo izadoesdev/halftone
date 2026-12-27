@@ -46,7 +46,7 @@ export interface View {
 }
 
 /** Return this from render or action to answer with the site's 404 page. */
-export const notFound: unique symbol = Symbol.for("halftone.notFound") as never;
+export const notFound: unique symbol = Symbol.for("bloodjet.notFound") as never;
 
 /** Send the browser elsewhere. The default turns a form post into a GET. */
 export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 = 303) {

@@ -22,7 +22,7 @@ async function onBothServers(check: (get: Get) => Promise<void>) {
 test("dynamic pages read params, set their own metadata and never shadow a fixed page", async () => {
   await write(
     "site.tsx",
-    `import { notFound } from "halftonejs";
+    `import { notFound } from "bloodjet";
     export default { origin: "https://example.org", layout: ({path, children}) => <main data-path={path}>{children}</main>, pages: [
       { path: "/", title: "Home", body: "Home" },
       { path: "/shows/new/", title: "New", body: "Add a show" },
@@ -64,7 +64,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
 test("forms work without JavaScript, keep errors on the page and reject other sites", async () => {
   await write(
     "site.tsx",
-    `import { redirect } from "halftonejs";
+    `import { redirect } from "bloodjet";
     export default { pages: [{ path: "/", title: "Guests", body: null,
       render: (request, { cookies, result }) => <p>{result?.error ?? "Hello " + (cookies.get("name") ?? "stranger")}</p>,
       async action(request, { cookies }) {
@@ -227,10 +227,10 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
     let build = "";
     for (const path of ["/", "/live/"]) {
       const res = await fetch(new URL(path, server.url));
-      expect(await res.text()).toContain('src="/_halftone/dev.js"');
+      expect(await res.text()).toContain('src="/_bloodjet/dev.js"');
       build = res.headers.get("server-timing")!;
     }
-    const url = new URL("/_halftone/dev.js", server.url);
+    const url = new URL("/_bloodjet/dev.js", server.url);
     const open = (origin: string) => {
       const socket = new WebSocket(url.href.replace("http", "ws"), { headers: { Origin: origin } } as never);
       const messages: { id?: string; error?: string }[] = [];
@@ -245,7 +245,7 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
     const { socket, messages } = open(url.origin);
     await until(() => messages.length === 1);
     const first = messages[0].id;
-    expect(build).toBe(`halftone;desc="${first}"`);
+    expect(build).toBe(`bloodjet;desc="${first}"`);
     await write("site.tsx", "export default {");
     await until(() => messages.length === 2);
     expect(messages[1].error).toContain("site.tsx");
@@ -268,7 +268,7 @@ test("a slow part streams after the page, brings its islands and waits its turn 
     "site.tsx",
     `import { createContext } from "preact";
     import { useContext } from "preact/hooks";
-    import { Defer, enhance } from "halftonejs";
+    import { Defer, enhance } from "bloodjet";
     const Tag = enhance(import.meta, ({ name }) => <b>{name}</b>, "./tag.ts");
     const Theme = createContext("light");
     const Themed = () => <i>{useContext(Theme)}</i>;
@@ -326,11 +326,11 @@ test("dev islands get a bundle that keeps state, and production does not", async
   await write("part.tsx", 'import { useState } from "preact/hooks";\nexport default function Part() {\n  const [n] = useState(1);\n  return <b>{n}</b>;\n}');
   await write(
     "counter.tsx",
-    'import { island } from "halftonejs"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter);',
+    'import { island } from "bloodjet"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter);',
   );
   await write(
     "lazy.tsx",
-    'import { island } from "halftonejs"; import Part from "./part"; const Lazy = () => <Part />; export default island(import.meta, Lazy, "visible");',
+    'import { island } from "bloodjet"; import Part from "./part"; const Lazy = () => <Part />; export default island(import.meta, Lazy, "visible");',
   );
   await write(
     "site.tsx",
@@ -340,20 +340,20 @@ test("dev islands get a bundle that keeps state, and production does not", async
   using server = dev(root, 0);
   const scripts = async () => {
     const html = await (await fetch(server.url)).text();
-    return html.match(/type="module" src="(\/_halftone\/(?!dev)[^"]+)"/)![1];
+    return html.match(/type="module" src="(\/_bloodjet\/(?!dev)[^"]+)"/)![1];
   };
   const first = await scripts();
   expect(await Bun.file(root + "/dist" + first).exists()).toBe(false);
   const code = await (await fetch(new URL(first, server.url))).text();
   expect(code).toContain("$RefreshReg$(Counter, ");
-  const runtime = code.match(/"(\/_halftone\/refresh-[^"]+)"/)![1];
+  const runtime = code.match(/"(\/_bloodjet\/refresh-[^"]+)"/)![1];
   expect((await fetch(new URL(runtime, server.url))).status).toBe(200);
   const chunks = [code];
-  for (const [, url] of code.matchAll(/from "(\/_halftone\/[^"]+)"/g))
+  for (const [, url] of code.matchAll(/from "(\/_bloodjet\/[^"]+)"/g))
     chunks.push(await (await fetch(new URL(url, server.url))).text());
   expect(chunks.length).toBeGreaterThan(1);
   for (const chunk of chunks) {
-    if (chunk.includes("$halftone.modules")) expect(chunk).toContain(`import "${runtime}"`.replace(" ", ""));
+    if (chunk.includes("$bloodjet.modules")) expect(chunk).toContain(`import "${runtime}"`.replace(" ", ""));
   }
   await write("part.tsx", "export default function Part() { return <b>changed</b> }");
   expect(await scripts()).not.toBe(first);
@@ -363,7 +363,7 @@ test("useId values stay unique across shell, Defer parts and multiple island ins
   await write(
     "field.tsx",
     `import { useId } from "preact/hooks";
-    import { island } from "halftonejs";
+    import { island } from "bloodjet";
     function Field({ label }: { label: string }) {
       const id = useId();
       return <label for={id}>{label}<input id={id} /></label>;
@@ -373,7 +373,7 @@ test("useId values stay unique across shell, Defer parts and multiple island ins
   await write(
     "site.tsx",
     `import { useId } from "preact/hooks";
-    import { Defer } from "halftonejs";
+    import { Defer } from "bloodjet";
     import Field from "./field";
     function ServerField({ name }: { name: string }) {
       const id = useId();
@@ -421,7 +421,7 @@ test("dev preserves immutable headers on HTML responses from fetch", async () =>
   using server = dev(root, 0);
   const res = await fetch(new URL("/proxy/", server.url));
   expect(res.status).toBe(200);
-  expect(res.headers.get("server-timing")).toContain("halftone;desc=");
+  expect(res.headers.get("server-timing")).toContain("bloodjet;desc=");
   expect(await res.text()).toBe("<h1>Upstream</h1>");
 });
 
@@ -429,11 +429,11 @@ test("dev tracks enhance client versions separately from islands so unchanged en
   await write("enh.ts", "export default function attach(el) { el.dataset.v = '1'; return () => {}; }");
   await write(
     "widget.tsx",
-    'import { useState } from "preact/hooks"; import { island } from "halftonejs"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>{n}</b>; });',
+    'import { useState } from "preact/hooks"; import { island } from "bloodjet"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>{n}</b>; });',
   );
   await write(
     "site.tsx",
-    `import { enhance } from "halftonejs";
+    `import { enhance } from "bloodjet";
     import Widget from "./widget";
     const Enh = enhance(import.meta, () => <button>Go</button>, "./enh.ts");
     export default { pages: [{ path: "/", title: "", body: <><Enh /><Widget /></> }] };`,
@@ -441,14 +441,14 @@ test("dev tracks enhance client versions separately from islands so unchanged en
   using server = dev(root, 0);
   const entryCode = async () => {
     const html = await (await fetch(server.url)).text();
-    const url = html.match(/type="module" src="(\/_halftone\/(?!dev)[^"]+)"/)![1];
+    const url = html.match(/type="module" src="(\/_bloodjet\/(?!dev)[^"]+)"/)![1];
     return await (await fetch(new URL(url, server.url))).text();
   };
   const v1 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
   expect(v1).toBeTruthy();
   await write(
     "widget.tsx",
-    'import { useState } from "preact/hooks"; import { island } from "halftonejs"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>v2:{n}</b>; });',
+    'import { useState } from "preact/hooks"; import { island } from "bloodjet"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>v2:{n}</b>; });',
   );
   const v2 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
   expect(v2).toBe(v1);
@@ -467,7 +467,7 @@ test("middleware guards live pages and endpoints, passes locals, sets cookies an
   );
   await write(
     "site.tsx",
-    `import { notFound, redirect } from "halftonejs";
+    `import { notFound, redirect } from "bloodjet";
     export default {
       async middleware(request, { cookies, locals }, next) {
         const path = new URL(request.url).pathname;
@@ -609,17 +609,17 @@ test("custom /500 page serves production errors without appearing in sitemap or 
   expect(log).toHaveBeenCalled();
 });
 
-test("halftone init scaffolds a buildable site and refuses non-empty directories", async () => {
+test("bloodjet init scaffolds a buildable site and refuses non-empty directories", async () => {
   const { init } = await import("../src/init");
   const { mkdir, symlink } = await import("node:fs/promises");
   const target = root + "/starter";
   await init(target);
   await expect(init(target)).rejects.toThrow("non-empty");
   await mkdir(target + "/node_modules", { recursive: true });
-  await symlink(import.meta.dir + "/..", target + "/node_modules/halftonejs");
+  await symlink(import.meta.dir + "/..", target + "/node_modules/bloodjet");
   await symlink(import.meta.dir + "/../node_modules/preact", target + "/node_modules/preact");
   // Running the CLI from a plain folder with no ancestor tsconfig.json must also work.
-  const plain = "/tmp/halftone-cli-" + Bun.randomUUIDv7();
+  const plain = "/tmp/bloodjet-cli-" + Bun.randomUUIDv7();
   await mkdir(plain, { recursive: true });
   try {
     const cliInit = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "init", "from-cli"], {
@@ -634,7 +634,7 @@ test("halftone init scaffolds a buildable site and refuses non-empty directories
     await rm(plain, { force: true, recursive: true });
   }
   using server = await start(target, 0);
-  expect(await (await fetch(server.url)).text()).toContain("Hello from Halftone");
+  expect(await (await fetch(server.url)).text()).toContain("Hello from Bloodjet");
   expect(await (await fetch(new URL("/about/", server.url))).text()).not.toContain('type="module"');
   expect(await (await fetch(new URL("/hello/Ada/", server.url))).text()).toContain("Hello Ada");
 });
@@ -643,7 +643,7 @@ test("route precedence, fixed-route 405, middleware sync error catch and templat
   await write(
     "demo.tsx",
     `import { useState } from "preact/hooks";
-    import { island } from "halftonejs";
+    import { island } from "bloodjet";
     const sample = \`
 export default function Fake() {}
 \`;
@@ -654,7 +654,7 @@ export default function Fake() {}
   );
   await write(
     "site.tsx",
-    `import { island } from "halftonejs";
+    `import { island } from "bloodjet";
     import Demo from "./demo";
     const Wrapped = island(import.meta, Demo);
     export default {

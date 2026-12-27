@@ -2,7 +2,7 @@ node_modules/
 dist/
 .DS_Store
 
-.halftone-cache/
+.bloodjet-cache/
 
 .env*
 test/.site-*/

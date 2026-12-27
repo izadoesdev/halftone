@@ -26,7 +26,7 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
   await write(
     "site.tsx",
     `
-    import {enhance} from "halftonejs";
+    import {enhance} from "bloodjet";
     const C=enhance(import.meta,()=><strong>content</strong>,"./client.ts");
     const version=await Bun.file(import.meta.dir+"/version").text();
     const body=<img src="./icon.svg"/>;
@@ -64,7 +64,7 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
     expect(third.get(a)).not.toBe(second.get(a));
     expect(third.get(home)).toBe(second.get(home));
     const rendered = await site.render(await site.load(), "/", new Request("http://localhost/"))!;
-    expect(await rendered.text()).toContain('src="/_halftone/');
+    expect(await rendered.text()).toContain('src="/_bloodjet/');
     await write("version", "2");
     const edited = await load();
     expect(edited.has(data)).toBeFalse();
@@ -134,7 +134,7 @@ test("the opt-in dev waterfall works for static and live HTML without entering p
     const url = new URL(path, server.url);
     const plain = await (await fetch(url)).text();
     expect(plain).not.toContain("PerformanceObserver");
-    const diagnostic = await fetch(url + "?__halftone");
+    const diagnostic = await fetch(url + "?__bloodjet");
     expect(diagnostic.headers.get("cache-control")).toBe("no-store");
     const html = await diagnostic.text();
     expect(html).toContain("PerformanceObserver");
@@ -157,7 +157,7 @@ test("deferred image hints stay in their template and select the same resource a
   await write("icon.svg", "<svg/>");
   await write(
     "site.tsx",
-    `import {Image,ImagePreload} from "halftonejs";
+    `import {Image,ImagePreload} from "bloodjet";
   const props={src:"./photo.png",width:180,widths:[220],sizes:"(width < 500px) 44vw, 180px"};
   export default {pages:[
     {path:"/",title:"",body:<template><ImagePreload {...props}/><ImagePreload src="./icon.svg"/></template>},

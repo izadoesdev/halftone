@@ -1,13 +1,13 @@
 import { basename, resolve } from "node:path";
 import { mkdir, readdir } from "node:fs/promises";
-import { version } from "../package.json";
+import { installSpec } from "./source";
 
 function packageName(directory: string) {
   const clean = basename(directory)
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^[._-]+|[._-]+$/g, "");
-  return clean || "halftone-site";
+  return clean || "bloodjet-site";
 }
 
 const tsconfig = `{
@@ -28,12 +28,15 @@ const tsconfig = `{
 
 const gitignore = `node_modules/
 dist/
-.halftone-cache/
-.halftone-*/
+.bloodjet-cache/
+.bloodjet-*/
 `;
 
 const style = `:root {
   color-scheme: light dark;
+  color: light-dark(#10090c, #fff4e7);
+  background: light-dark(#fff4e7, #10090c);
+  --accent: light-dark(#ad0020, #ff394b);
   font-family: system-ui, -apple-system, sans-serif;
   line-height: 1.6;
 }
@@ -50,12 +53,22 @@ main {
 
 nav {
   display: flex;
+  align-items: center;
   gap: 1rem;
   margin-bottom: 2rem;
 }
 
+a { color: inherit; text-underline-offset: .25em; }
+a[aria-current], a:hover, [role="alert"] { color: var(--accent); }
+h1 { line-height: 1.1; letter-spacing: -.04em; }
+
 button {
   font: inherit;
+  font-weight: 600;
+  border: 0;
+  border-radius: 6px;
+  color: light-dark(#fff4e7, #10090c);
+  background: var(--accent);
   padding: 0.45rem 0.9rem;
   cursor: pointer;
 }
@@ -75,7 +88,7 @@ input {
 `;
 
 const counter = `import { useState } from "preact/hooks";
-import { island } from "halftonejs";
+import { island } from "bloodjet";
 
 function Counter({ start = 0 }: { start?: number }) {
   const [count, setCount] = useState(start);
@@ -89,16 +102,18 @@ function Counter({ start = 0 }: { start?: number }) {
 export default island(import.meta, Counter);
 `;
 
-const site = `import { redirect, type Context, type Site } from "halftonejs";
+const site = `import { redirect, type Context, type Site } from "bloodjet";
 import Counter from "./counter";
 
 export default {
   style: "style.css",
+  head: <link rel="icon" href="./mark.svg" type="image/svg+xml" />,
   prefetch: true,
   viewTransitions: true,
   layout: ({ path, children }) => (
     <main>
       <nav>
+        <img src="./mark.svg" width="32" height="32" alt="Bloodjet" />
         <a href="/" aria-current={path === "/" ? "page" : undefined}>Home</a>
         <a href="/about/" aria-current={path === "/about/" ? "page" : undefined}>About</a>
         <a href="/hello/world/" aria-current={path.startsWith("/hello/") ? "page" : undefined}>Live</a>
@@ -109,10 +124,10 @@ export default {
   pages: [
     {
       path: "/",
-      title: "Halftone Site",
+      title: "Bloodjet Site",
       body: (
         <>
-          <h1>Hello from Halftone</h1>
+          <h1>Hello from Bloodjet</h1>
           <p>Static HTML by default. Only the counter below ships JavaScript.</p>
           <Counter start={0} />
         </>
@@ -153,6 +168,11 @@ export default {
       },
     },
     {
+      path: "/500",
+      title: "Server error · Bloodjet",
+      body: <><h1>Server error</h1><a href="/">Back home</a></>,
+    },
+    {
       path: "/404",
       title: "Page not found",
       body: (
@@ -166,7 +186,7 @@ export default {
 } satisfies Site;
 `;
 
-/** Scaffold a new Halftone site in an empty or new directory. */
+/** Scaffold a new Bloodjet site in an empty or new directory. */
 export async function init(directory: string) {
   const root = resolve(directory);
   const existing = await readdir(root).catch((error: Bun.SystemError) => {
@@ -182,13 +202,13 @@ export async function init(directory: string) {
     private: true,
     type: "module",
     scripts: {
-      dev: "halftone dev",
-      build: "halftone build",
-      start: "halftone start",
+      dev: "bloodjet dev",
+      build: "bloodjet build",
+      start: "bloodjet start",
       check: "bun check",
     },
     dependencies: {
-      halftonejs: `github:izadoesdev/halftone#v${version}`,
+      bloodjet: installSpec,
       preact: "^11.3.0",
     },
     devDependencies: {
@@ -200,10 +220,11 @@ export async function init(directory: string) {
     Bun.write(root + "/tsconfig.json", tsconfig),
     Bun.write(root + "/.gitignore", gitignore),
     Bun.write(root + "/style.css", style),
+    Bun.write(root + "/mark.svg", Bun.file(import.meta.dir + "/../example/public/mark.svg")),
     Bun.write(root + "/counter.tsx", counter),
     Bun.write(root + "/site.tsx", site),
   ]);
   const quoted = /[^\w./@-]/.test(directory) ? `'${directory.replaceAll("'", "'\\''")}'` : directory;
   const target = directory === "." ? "" : `  cd ${quoted}\n`;
-  console.log(`Created Halftone site in ${root}\n\n${target}  bun install\n  bun run dev`);
+  console.log(`Created Bloodjet site in ${root}\n\n${target}  bun install\n  bun run dev`);
 }

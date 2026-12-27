@@ -1,6 +1,6 @@
 Package {
-  name: "halftone_static"
-  entry: "halftone_static.main"
+  name: "bloodjet_static"
+  entry: "bloodjet_static.main"
   deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
   grants: [
     Grant { via: ["http", "schedule"], caps: [.Clock] }

@@ -23,7 +23,7 @@ async function build(root: string) {
 export async function publish(root: string) {
   const start = performance.now();
   const dist = root + "/dist";
-  const temp = root + "/.halftone-" + Bun.randomUUIDv7();
+  const temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
   const replace = await Bun.file(dist + manifestPath).exists();
   if (
     !replace &&
@@ -32,7 +32,7 @@ export async function publish(root: string) {
       () => false,
     ))
   ) {
-    throw new Error("Refusing to overwrite a non-Halftone dist directory");
+    throw new Error("Refusing to overwrite a non-Bloodjet dist directory");
   }
   const files = await build(root);
   try {
@@ -51,7 +51,7 @@ export async function publish(root: string) {
   }
   const pages = [...files.keys()].filter((path) => path.endsWith(".html")).length;
   console.log(
-    `Built ${pages} pages and ${files.size - pages - Number(files.has(manifestPath))} assets in ${Math.round(performance.now() - start)} ms`,
+    `Bloodjet built ${pages} pages and ${files.size - pages - Number(files.has(manifestPath))} assets in ${Math.round(performance.now() - start)} ms`,
   );
 }
 
@@ -82,7 +82,7 @@ export function dev(root: string, port: number) {
     return respond(req);
   }
   // Open tabs learn about each new build, or the error that prevented it.
-  const channel = "halftone";
+  const channel = "bloodjet";
   let checking = false;
   let recheck = false;
   let status = "";
@@ -117,7 +117,7 @@ export function dev(root: string, port: number) {
       checking = false;
     }
   }
-  const ignoredWatch = /^(?:dist|\.halftone-|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
+  const ignoredWatch = /^(?:dist|\.bloodjet-|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
   function startWatching() {
     if (!timer) timer = setInterval(check, 1000);
     if (watcher) return;
@@ -159,7 +159,7 @@ export function dev(root: string, port: number) {
       // A tab compares this with the current build, in case an edit lands while it is still loading.
       if (response?.headers.get("Content-Type")?.startsWith("text/html")) {
         const headers = new Headers(response.headers);
-        headers.set("Server-Timing", `halftone;desc="${builds.get(req) ?? ""}"`);
+        headers.set("Server-Timing", `bloodjet;desc="${builds.get(req) ?? ""}"`);
         return new Response(response.body, {
           status: response.status,
           statusText: response.statusText,
@@ -188,7 +188,7 @@ export function dev(root: string, port: number) {
     if (cached) return reads ? serve(req, path, cached) : methodError.clone();
     const snapshot = await site.load();
     builds.set(req, snapshot.id);
-    const inspect = req.method === "GET" && searchParams.has("__halftone");
+    const inspect = req.method === "GET" && searchParams.has("__bloodjet");
     if (inspect) req.headers.set("accept-encoding", "identity");
     const key = path.endsWith("/") ? path + "index.html" : path;
     const live = site.render(snapshot, path, req);
@@ -222,7 +222,7 @@ export function dev(root: string, port: number) {
     log(error);
     // The reload script replaces this page after the next successful build.
     return new Response(
-      `<!doctype html><html data-halftone-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Error</title><pre>${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devScript}"></script>`,
+      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML(describe(error))}</pre><script type="module" src="${devScript}"></script>`,
       { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
     );
   }
@@ -322,7 +322,7 @@ export async function start(root: string, port: number, reusePort = false) {
 }
 
 function parseArgs(argv: string[]) {
-  let engine = Bun.env.HALFTONE_ENGINE ?? "bun";
+  let engine = Bun.env.BLOODJET_ENGINE ?? "bun";
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -367,7 +367,7 @@ if (import.meta.main) {
     const { startBlood } = await import("./blood");
     const server = await startBlood(root, port, Bun.env.WORKERS);
     const suffix = server.workers > 1 ? `  ${server.workers} processes` : "";
-    console.log(`Halftone start (blood)  ${server.url}${suffix}`);
+    console.log(`Bloodjet start (blood)  ${server.url}${suffix}`);
     const shutdown = () => void server.stop().then(() => process.exit());
     process.once("SIGTERM", shutdown);
     process.once("SIGINT", shutdown);
@@ -375,13 +375,13 @@ if (import.meta.main) {
   else if (command === "dev" || command === "start") {
     const server = command === "dev" ? dev(root, port) : await start(root, port, worker);
     if (worker) process.send!({ ready: true });
-    else console.log(`Halftone ${command}  ${server.url}`);
+    else console.log(`Bloodjet ${command}  ${server.url}`);
     // Let requests in progress finish when a host replaces this process.
     if (command === "start") process.once("SIGTERM", () => server.stop().then(() => process.exit()));
   } else {
-    const help = `Halftone ${version}
+    const help = `Bloodjet ${version}
 
-Usage: halftone <command> [site-directory] [--engine bun|blood]
+Usage: bloodjet <command> [site-directory] [--engine bun|blood]
 
   init    Create a starter site in an empty directory
   dev     Rebuild when site inputs change
@@ -390,7 +390,7 @@ Usage: halftone <command> [site-directory] [--engine bun|blood]
 
 The site directory defaults to the current directory. Set PORT to override 4381.
 On Linux, set WORKERS to a number or "max" to start one server process per CPU.
-Pass --engine blood on static sites to serve dist/ with the optional native Blood listener.`;
+Pass --engine blood on static sites to serve dist/ with the experimental native Blood listener.`;
     if (!command || command === "--help" || command === "-h") console.log(help);
     else {
       console.error(`Unknown command: ${command}\n\n${help}`);

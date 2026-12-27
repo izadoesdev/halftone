@@ -60,7 +60,7 @@ test("recovers from damaged compression files at startup and repairs them on the
   await Bun.write(file, data);
   const files = new Map([["/page.html", file]]);
   await prepare(root, files);
-  const stored = [...new Bun.Glob(".halftone-cache/http/*").scanSync({ cwd: root })];
+  const stored = [...new Bun.Glob(".bloodjet-cache/http/*").scanSync({ cwd: root })];
   expect(stored).toHaveLength(2);
   for (const path of stored) await Bun.write(root + "/" + path, "corrupt");
   const get = await asset(httpCache(root), file, {});
@@ -94,7 +94,7 @@ test("failed preparation drains shared work and preserves the last cache until a
     ["/a.html", page],
     ["/b.html", page],
   ]);
-  const cached = () => [...new Bun.Glob(".halftone-cache/http/*").scanSync({ cwd: root })];
+  const cached = () => [...new Bun.Glob(".bloodjet-cache/http/*").scanSync({ cwd: root })];
   await expect(prepare(root, files)).rejects.toMatchObject({ code: "ENOENT" });
   expect(cached()).toHaveLength(4);
   files.delete("/removed.css");

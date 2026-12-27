@@ -1,4 +1,4 @@
-import { enhance } from "halftonejs";
+import { enhance } from "bloodjet";
 
 function Install({ command }: { command: string }) {
   return (

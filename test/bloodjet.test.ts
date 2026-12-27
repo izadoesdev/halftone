@@ -20,7 +20,7 @@ test("builds an escaped static page and hydrates only the pages with islands", a
   await write(
     "widget.tsx",
     `
-    import { island } from "halftonejs";
+    import { island } from "bloodjet";
     export default island(import.meta, ({name}) => <button>{name}</button>);
   `,
   );
@@ -43,7 +43,7 @@ test("builds an escaped static page and hydrates only the pages with islands", a
   expect(demo.match(/<script/g)).toHaveLength(1);
   expect(demo.match(/data-island="0"/g)).toHaveLength(2);
   expect(demo).toContain("<button>B</button>");
-  for (const [, url] of demo.matchAll(/(?:src|href)="(\/_halftone\/[^"]+)"/g)) {
+  for (const [, url] of demo.matchAll(/(?:src|href)="(\/_bloodjet\/[^"]+)"/g)) {
     const bundle = await Bun.file(root + "/dist" + url).text();
     expect(bundle.length).toBeGreaterThan(0);
     expect(bundle).not.toContain(root);
@@ -57,13 +57,13 @@ test("rejects invalid routes and unsafe assets without replacing the last good b
   await site("<p>Ready</p>");
   await publish(root);
   const original = await home();
-  for (const path of ["/", "/../outside", "/a//b", "/_halftone/css", "/x?y"]) {
+  for (const path of ["/", "/../outside", "/a//b", "/_bloodjet/css", "/x?y"]) {
     await site("null", `{path: "${path}", title: "Test", body: null}`);
     await expect(publish(root)).rejects.toThrow(/route/);
   }
   await write(".hidden", "private");
   await Bun.$`ln -s ${import.meta.path} ${root + "/other.txt"}`;
-  for (const src of ["./.hidden", "./../halftone.test.ts", "./other.txt"]) {
+  for (const src of ["./.hidden", "./../bloodjet.test.ts", "./other.txt"]) {
     await site(`<a download href="${src}">Download</a>`);
     await expect(publish(root)).rejects.toThrow("inside the site");
   }
@@ -82,7 +82,7 @@ test("leaves a pre-existing output directory alone", async () => {
 test("does not discard component children or functions sent as island data", async () => {
   await write(
     "widget.tsx",
-    'import { island } from "halftonejs"; export default island(import.meta, () => <div/>);',
+    'import { island } from "bloodjet"; export default island(import.meta, () => <div/>);',
   );
   for (const jsx of ["<Widget onClick={()=>0}/>", "<Widget><b>child</b></Widget>"]) {
     await write(
@@ -102,7 +102,7 @@ test("serves the built snapshot, negotiates compression and validates caches", a
   await publish(root);
   const html = await home();
   const reservedHeight = Number(html.match(/<img [^>]*height="(\d+)"/)?.[1]);
-  const sources = [...html.matchAll(/(\/_halftone\/\w+\.webp) (\d+)w/g)];
+  const sources = [...html.matchAll(/(\/_bloodjet\/\w+\.webp) (\d+)w/g)];
   expect(sources).toHaveLength(2);
   using server = await start(root, 0);
   const get = (path: string, init?: BunFetchRequestInit) => fetch(new URL(path, server.url), init);
@@ -190,7 +190,7 @@ test("renders private requests independently, reuses build assets and ships a st
   await write(
     "site.tsx",
     `
-    import { enhance } from "halftonejs";
+    import { enhance } from "bloodjet";
     const Greeting = enhance(import.meta, ({user}) => <button>{user}</button>, "./attach.ts");
     const view = user => <><img src="./avatar.png" width={32} fetchpriority="high"/><Greeting user={user}/></>;
     export default {
@@ -228,7 +228,7 @@ test("renders private requests independently, reuses build assets and ships a st
     expect(html).toContain('rel="canonical" href="https://example.org/hello"');
     expect(await fast.text()).toContain("<button>Fast</button>");
     expect(await (await get("/hello/index.html")).text()).not.toContain("&lt;i>");
-    expect((await get("/.halftone")).status).toBe(404);
+    expect((await get("/.bloodjet")).status).toBe(404);
     const sitemap = await (await get("/sitemap.xml")).text();
     expect(sitemap).toContain("<loc>https://example.org/hello</loc>");
     expect(sitemap).not.toContain("404");
@@ -239,7 +239,7 @@ test("delays the Preact runtime for visible and idle islands until their trigger
   for (const mode of ["visible", "idle"]) {
     await write(
       `${mode}.tsx`,
-      `import { island } from "halftonejs";
+      `import { island } from "bloodjet";
       export default island(import.meta, () => <button>${mode}</button>, "${mode}");`,
     );
   }
@@ -268,7 +268,7 @@ test("a script over budget cannot replace the published site", async () => {
   await write("action.ts", "export default el => el.onclick = () => el.toggleAttribute('hidden')");
   await write(
     "site.tsx",
-    `import {enhance} from "halftonejs";
+    `import {enhance} from "bloodjet";
     const Button = enhance(import.meta, () => <button>Hide</button>, "./action.ts");
     export default {maxClientBytes: 0, pages: [{path:"/", title:"Test",body:<Button/>}]}`,
   );
@@ -343,7 +343,7 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
   await write(
     "site.tsx",
     `
-    import {Image} from "halftonejs";
+    import {Image} from "bloodjet";
     const picture = <Image src="./grid.png" alt="Grid" priority width={512} sizes="(width < 600px) 100vw, 512px"/>;
     export default { pages: [{path:"/",title:"Test", body:<>{picture}{picture}</>,render:()=>picture}] }`,
   );
@@ -370,7 +370,7 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
   }
   using server = await start(root, 0);
   expect(await (await fetch(server.url)).text()).toContain(`srcset="${avif}"`);
-  const cached = () => [...new Bun.Glob(".halftone-cache/images/*").scanSync({ cwd: root })].sort();
+  const cached = () => [...new Bun.Glob(".bloodjet-cache/images/*").scanSync({ cwd: root })].sort();
   const entries = cached();
   expect(entries).toHaveLength(4);
   const timestamps = () => entries.map((path) => Bun.file(root + "/" + path).lastModified);
@@ -444,7 +444,7 @@ test("one lazy island takes one deferred request and shared styles load only onc
     await write(id + ".css", "." + id + "{color:red}");
     await write(
       id + ".tsx",
-      `import {island} from "halftonejs";import "./${id}.css";
+      `import {island} from "bloodjet";import "./${id}.css";
        export default island(import.meta,()=><p class="${id}">${id}</p>,"visible");`,
     );
   }
@@ -480,7 +480,7 @@ test("build data survives a new graph, expires and recovers without caching a fa
   await write(
     "site.tsx",
     `
-    import {cacheJSON} from "halftonejs/build";
+    import {cacheJSON} from "bloodjet/build";
     const day = Number(await Bun.file(import.meta.dir + "/day").text());
     const load = async () => Bun.file(import.meta.dir + "/source.json").json();
     const read = () => cacheJSON(import.meta.dir, "feed", load, (data) => data.day === day);
@@ -498,10 +498,18 @@ test("build data survives a new graph, expires and recovers without caching a fa
   await write("source.json", '{"day":2,"value":"recovered"}');
   await publish(root);
   expect(await home()).toContain("recovered");
-  const files = [...new Bun.Glob(".halftone-cache/data/*.json").scanSync({ cwd: root })];
+  const files = [...new Bun.Glob(".bloodjet-cache/data/*.json").scanSync({ cwd: root })];
   expect(files).toHaveLength(1);
   await write(files[0], "broken");
   await write("source.json", '{"day":2,"value":"repaired"}');
   await publish(root);
   expect(await home()).toContain("repaired");
+});
+
+test("install source stays centralized in src/source.ts and aligned with README.md", async () => {
+  const { installSpec, ref } = await import("../src/source");
+  const readme = await Bun.file(import.meta.dir + "/../README.md").text();
+  expect(readme).toContain(`bunx ${installSpec} init my-site`);
+  expect(readme).toContain(`bun add preact@11 ${installSpec}`);
+  expect(readme).toContain(`--branch ${ref}`);
 });

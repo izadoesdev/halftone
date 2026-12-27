@@ -11,8 +11,8 @@ import { Deferred, IdScope, Islands, type Layout, type Mode, type Page, type Sit
 
 export { cacheJSON } from "./cache";
 export type Files = Map<string, Blob>;
-export const assetPrefix = "/_halftone/";
-export const manifestPath = "/.halftone";
+export const assetPrefix = "/_bloodjet/";
+export const manifestPath = "/.bloodjet";
 export const devScript = assetPrefix + "dev.js";
 
 const route = /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]))\/?$/;
@@ -581,7 +581,7 @@ export async function document(
           const src = el.getAttribute(attr)!;
           if (src.startsWith("./public/")) build?.publicPaths?.delete(src.slice(8));
           if (el.hasAttribute("srcset"))
-            throw new Error(`Remove srcset from ${src}. Halftone generates it from width and sizes.`);
+            throw new Error(`Remove srcset from ${src}. Bloodjet generates it from width and sizes.`);
           const hint = el.tagName === "link" && el.getAttribute("as") === "image";
           const width =
             hint || attr === "src" ? Number(el.getAttribute(hint ? "data-width" : "width")) : undefined;
@@ -767,7 +767,7 @@ export async function compile(
       const styles = await Promise.all(
         [site.style, page.style].filter((path) => !!path).map((path) => link(resolve(root, path!))),
       );
-      const entry = root + "/.halftone.js";
+      const entry = root + "/.bloodjet.js";
       const join = (urls: string[]) => [...new Set([...styles.flat(), ...urls])];
       const urls = join(clients.length ? await link(entry, clients, !!page.render) : []);
       // Budgets measure the production bundle. Dev pages load one that keeps component state across edits.
