@@ -9,6 +9,11 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "types": ["bun"]
-  }
+    "types": [
+      "bun"
+    ]
+  },
+  "exclude": [
+    "examples/sign-in"
+  ]
 }

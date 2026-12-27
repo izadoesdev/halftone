@@ -96,4 +96,5 @@ export default {
 
 - [Routing, Forms & Middleware](./routing-and-forms.md)
 - [SEO, Sitemaps, Markdown Twins & MCP](./seo-and-agents.md)
+- [Sign-In & Authentication](./sign-in.md)
 - [CLI & Dev MCP](./cli-and-dev.md)

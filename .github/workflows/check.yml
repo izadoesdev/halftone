@@ -55,7 +55,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 265155;
+            const totalMax = 265279;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -70,7 +70,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 183401;
+            const coreMax = 183525;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, permanent post-Personal ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -112,3 +112,33 @@ jobs:
           echo "Counter island JS: ${JS_RAW} B raw (budget <= 13900 B), ${JS_BR} B br (budget <= 5400 B)"
           test "$JS_RAW" -le 13900
           test "$JS_BR" -le 5400
+
+  sign-in-better-auth:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ba_user
+          POSTGRES_PASSWORD: ba_pass
+          POSTGRES_DB: ba_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - run: bun install --frozen-lockfile
+      - run: bun install --cwd examples/sign-in
+      - run: bun check
+        working-directory: examples/sign-in
+      - run: bun test ./sign-in.ci.ts
+        working-directory: examples/sign-in
+        env:
+          PG_URL: postgres://ba_user:ba_pass@127.0.0.1:5432/ba_test

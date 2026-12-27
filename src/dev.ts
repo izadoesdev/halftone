@@ -55,7 +55,13 @@ export function inputChanges(root: string, getDistDir?: () => string) {
         const next = new Set<string>();
         for (const entry of isDir ? readdirSync(path, { withFileTypes: true }) : []) {
           const name = entry.name;
-          if (name === "node_modules" || name === ".git" || name === ".DS_Store") continue;
+          if (
+            name === "node_modules" ||
+            name === ".git" ||
+            name === ".DS_Store" ||
+            /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i.test(name)
+          )
+            continue;
           const isChildDir = entry.isDirectory();
           const child = path + "/" + name;
           const ignoredRootDir =

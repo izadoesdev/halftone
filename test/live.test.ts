@@ -817,3 +817,15 @@ test("production fault isolation: a throwing render never breaks subsequent live
     errSpy.mockRestore();
   }
 });
+
+test("redirect() preserves multi-value Set-Cookie headers and Cache-Control: no-store", async () => {
+  const { redirect } = await import("../src/index");
+  const res = redirect("/account/", 303, [
+    ["Set-Cookie", "a=1; HttpOnly"],
+    ["Set-Cookie", "b=2; HttpOnly"],
+  ]);
+  expect(res.status).toBe(303);
+  expect(res.headers.get("location")).toBe("/account/");
+  expect(res.headers.get("cache-control")).toBe("no-store");
+  expect(res.headers.getSetCookie()).toEqual(["a=1; HttpOnly", "b=2; HttpOnly"]);
+});

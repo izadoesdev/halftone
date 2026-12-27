@@ -104,8 +104,11 @@ export interface View {
 }
 
 /** Send the browser elsewhere. The default turns a form post into a GET. */
-export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 = 303) {
-  return new Response(null, { status, headers: { Location: location, "Cache-Control": "no-store" } });
+export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 = 303, headers?: HeadersInit) {
+  const out = new Headers(headers);
+  out.set("Location", location);
+  if (!out.has("Cache-Control")) out.set("Cache-Control", "no-store");
+  return new Response(null, { status, headers: out });
 }
 
 type Reply = ComponentChildren | View | Response | StatusSymbol;
