@@ -40,6 +40,7 @@ export interface CheckReport {
   issues_count: number;
   elapsed_ms: number;
   issues: CheckFinding[];
+  hints?: string[];
 }
 
 const ERROR_FILES = new Set(["401.html", "403.html", "404.html", "500.html"]);
@@ -327,6 +328,19 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   const titleOwners = new Map<string, string>();
   const descOwners = new Map<string, string>();
   const origin = site?.origin ? new URL(site.origin).origin : undefined;
+  let needsOriginHint = false;
+  const dynamicRoutes = (site?.pages ?? [])
+    .filter((pg) => pg.path.includes("["))
+    .map((pg) => {
+      const norm = pg.path.replace(/\/+$/, "");
+      const body = norm
+        .replace(/[.*+?^${}()|[\]\\]/g, (m) => (m === "[" || m === "]" ? m : "\\" + m))
+        .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
+        .replace(/\[\.\.\.\w+\]/g, ".+")
+        .replace(/\[\w+\]/g, "[^/]+");
+      return new RegExp(`^${body}/?$`);
+    });
+  const redirectFroms = new Set((site?.redirects ?? []).map((r) => r.from));
 
   for (const p of pages) {
     if (!ERROR_FILES.has(p.rel)) {
@@ -367,7 +381,11 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       const exactSize = files.get(tp);
       const idxPath = tp.endsWith("/") ? `${tp}index.html` : `${tp}/index.html`;
       const isDirectIdx = tp === "/index.html" || tp.endsWith("/index.html");
-      const exists = !!targetPage || (!isDirectIdx && exactSize !== undefined) || files.has(idxPath);
+      const exists =
+        !!targetPage ||
+        (!isDirectIdx && exactSize !== undefined) ||
+        files.has(idxPath) ||
+        (r.kind === "link" && (redirectFroms.has(tp) || dynamicRoutes.some((re) => re.test(tp))));
       if (!exists) {
         const kind = r.kind === "link" ? "broken-link" : "missing-asset";
         issues.push({ kind, severity: "error", page: p.page, file: p.rel, sourceFile, line: r.line, detail: `${kind === "broken-link" ? "Broken link" : "Missing asset"} "${r.raw}"`, fix: `Create "${tp}" or update the reference on ${p.page}.` });
@@ -397,6 +415,10 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       for (const c of p.canonicals) {
         const parsed = URL.parse(c.href);
         if (!parsed || !/^https?:$/.test(parsed.protocol)) {
+          if (!origin && c.href.startsWith("/") && !c.href.startsWith("//")) {
+            needsOriginHint = true;
+            continue;
+          }
           issues.push({ kind: "bad-canonical", severity: "error", page: p.page, file: p.rel, sourceFile, line: c.line, detail: `Canonical "${c.href}" must be an absolute http(s) URL`, fix: `Set Site.origin or pass a full https:// URL to meta.canonical.` });
         } else if (origin && parsed.origin === origin) {
           const target = pageByUrl.get(parsed.pathname) ?? pageByUrl.get(parsed.pathname + "/");
@@ -413,6 +435,10 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     for (const img of p.socialImages) {
       const parsed = URL.parse(img.url);
       if (!parsed || !/^https?:$/.test(parsed.protocol)) {
+        if (!origin && img.url.startsWith("/") && !img.url.startsWith("//")) {
+          needsOriginHint = true;
+          continue;
+        }
         issues.push({ kind: "unusable-social-image", severity: "error", page: p.page, file: p.rel, sourceFile, line: img.line, detail: `${img.prop} "${img.url}" must be an absolute http(s) URL`, fix: "Set Site.origin or use an absolute https:// image URL." });
         continue;
       }
@@ -443,6 +469,10 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         }
         const parsed = URL.parse(hl.href);
         if (!parsed || !/^https?:$/.test(parsed.protocol)) {
+          if (!origin && hl.href.startsWith("/") && !hl.href.startsWith("//")) {
+            needsOriginHint = true;
+            continue;
+          }
           issues.push({ kind: "invalid-hreflang", severity: "error", page: p.page, file: p.rel, sourceFile, line: hl.line, detail: `hreflang "${hl.code}" href "${hl.href}" must be an absolute http(s) URL`, fix: "Set Site.origin so hreflang links resolve to full https:// URLs." });
           continue;
         }
@@ -526,6 +556,9 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   issues.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind) || a.detail.localeCompare(b.detail));
   const errors = issues.filter((i) => i.severity === "error").length;
   const warnings = issues.length - errors;
+  const hints = needsOriginHint
+    ? [`Set Site.origin in ${sourceFile} to emit absolute canonical, social image, hreflang, sitemap, and robots URLs.`]
+    : undefined;
   return {
     schema: 1,
     tool: "bloodjet-check",
@@ -537,6 +570,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     issues_count: issues.length,
     elapsed_ms: Number((performance.now() - t0).toFixed(2)),
     issues,
+    ...(hints ? { hints } : {}),
   };
 }
 
@@ -569,6 +603,9 @@ export async function runCheckCli(rawArgs: string[]) {
     for (const iss of report.issues) {
       const c = iss.severity === "error" ? red : yellow;
       console.log(`${c}${iss.severity}${reset} ${iss.kind}  ${iss.page} (${iss.file}:${iss.line}, source: ${iss.sourceFile})\n  ${iss.detail}\n  ${dim}Fix: ${iss.fix}${reset}`);
+    }
+    for (const hint of report.hints ?? []) {
+      console.log(`${dim}hint  ${hint}${reset}`);
     }
     const status = report.errors === 0 && report.warnings === 0
       ? `${green}ok${reset}`

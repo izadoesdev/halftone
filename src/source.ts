@@ -8,7 +8,7 @@ import { version } from "../package.json";
  * and falls back to ^version once published to npm.
  */
 export const repo = "izadoesdev/halftone";
-export const ref = "bloodjet-rebrand";
+export const ref = "parity";
 export const installSpec = `github:${repo}#${ref}`;
 
 export function resolveInstallSpec(pkgRoot = resolve(import.meta.dir, ".."), pkgVersion = version): string {

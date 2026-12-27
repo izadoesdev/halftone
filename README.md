@@ -9,7 +9,7 @@ Bloodjet is a small [Bun](https://bun.com/) web framework for Preact. It renders
 Requires Bun 1.5.0+.
 
 ```sh
-bunx github:izadoesdev/halftone#bloodjet-rebrand init my-site
+bunx github:izadoesdev/halftone#parity init my-site
 cd my-site
 bun install
 bun run dev
@@ -18,7 +18,7 @@ bun run dev
 Or add Bloodjet to an existing Bun project:
 
 ```sh
-bun add preact@11 github:izadoesdev/halftone#bloodjet-rebrand
+bun add preact@11 github:izadoesdev/halftone#parity
 bun add --dev @types/bun
 ```
 
@@ -127,7 +127,7 @@ export default island(import.meta, Counter);
 ## Run the example and tests
 
 ```sh
-git clone --branch bloodjet-rebrand https://github.com/izadoesdev/halftone.git bloodjet
+git clone --branch parity https://github.com/izadoesdev/halftone.git bloodjet
 cd bloodjet
 bun install --frozen-lockfile
 bun check

@@ -148,3 +148,35 @@ test("bloodjet check passes cleanly on a well-formed site and stays unloaded dur
   expect(report.errors).toBe(0);
   expect(report.warnings).toBe(0);
 });
+
+test("brand-new bloodjet init starter passes bloodjet check with 0 errors and 0 warnings", async () => {
+  const { init } = await import("../src/init");
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const starter = root + "/starter";
+  await init(starter);
+  await mkdir(starter + "/node_modules", { recursive: true });
+  await symlink(import.meta.dir + "/..", starter + "/node_modules/bloodjet");
+  await symlink(import.meta.dir + "/../node_modules/preact", starter + "/node_modules/preact");
+  await publish(starter);
+  const report = await auditSite(starter);
+  expect(report.errors).toBe(0);
+  expect(report.warnings).toBe(0);
+});
+
+test("missing Site.origin turns relative canonical/social URLs into one hint instead of errors", async () => {
+  await write("public/og.png", await Bun.file(import.meta.dir + "/fixture.png").bytes());
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      meta: { openGraph: { images: [{ url: "/og.png", width: 1200, height: 630 }] } },
+      pages: [{ path: "/", meta: { title: "Home", description: "Home desc" }, body: <main><h1>Home</h1></main> }],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const report = await auditSite(root);
+  expect(report.errors).toBe(0);
+  expect(report.warnings).toBe(0);
+  expect(report.hints?.length).toBe(1);
+  expect(report.hints?.[0]).toContain("Site.origin");
+});

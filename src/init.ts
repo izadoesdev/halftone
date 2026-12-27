@@ -131,7 +131,10 @@ export default {
   pages: [
     {
       path: "/",
-      meta: { title: { absolute: "Bloodjet Site" } },
+      meta: {
+        title: { absolute: "Bloodjet Site" },
+        description: "Static HTML by default, hydrating only the interactive counter.",
+      },
       body: (
         <>
           <h1>Hello from Bloodjet</h1>
@@ -142,7 +145,10 @@ export default {
     },
     {
       path: "/about/",
-      meta: { title: "About" },
+      meta: {
+        title: "About",
+        description: "A zero-JavaScript static page built with Bloodjet.",
+      },
       body: (
         <>
           <h1>About</h1>
