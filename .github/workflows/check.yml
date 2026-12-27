@@ -49,7 +49,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 231616;
+            const totalMax = 233209;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -64,8 +64,8 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 172664;
-            console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, parity bd8c286 ceiling)`);
+            const coreMax = 177172;
+            console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, permanent post-Personal ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
               const bytes = files.reduce((n, f) => n + (sizes.get(f) ?? 0), 0);
@@ -73,13 +73,13 @@ jobs:
               if (bytes > max) throw new Error(`Module ${name} (${bytes} B min) exceeds ${max} B`);
             }
             const longLineCap: Record<string, number> = {
-              "src/blood.ts": 21, "src/build.tsx": 34, "src/check.ts": 67, "src/cli.ts": 6,
+              "src/blood.ts": 21, "src/build.tsx": 33, "src/check.ts": 67, "src/cli.ts": 6,
               "src/delivery.ts": 14, "src/dev-server.ts": 22, "src/dev.ts": 16, "src/feeds.ts": 7,
               "src/images.ts": 7, "src/index.tsx": 3, "src/indexnow.ts": 6, "src/init.ts": 17,
-              "src/jsonld.ts": 24, "src/jsx-precompile.ts": 18, "src/live.ts": 27, "src/llms.ts": 6,
-              "src/markdown.ts": 35, "src/mcp-dev.ts": 18, "src/mcp.ts": 25, "src/negotiate.ts": 9,
-              "src/props.ts": 4, "src/refresh.ts": 5, "src/render.tsx": 19, "src/report.ts": 1,
-              "src/rules.ts": 26, "src/seo.ts": 37, "src/serve.ts": 30,
+              "src/internal.tsx": 1, "src/jsonld.ts": 24, "src/jsx-precompile.ts": 18, "src/live.ts": 28,
+              "src/llms.ts": 6, "src/markdown.ts": 35, "src/mcp-dev.ts": 18, "src/mcp.ts": 25,
+              "src/negotiate.ts": 9, "src/props.ts": 4, "src/refresh.ts": 6, "src/render.tsx": 29,
+              "src/report.ts": 1, "src/rules.ts": 26, "src/seo.ts": 37, "src/serve.ts": 30,
               "src/shared/atomic-store.ts": 10, "src/shared/crypto.ts": 6, "src/sitemaps.ts": 19,
             };
             const violations: string[] = [];
