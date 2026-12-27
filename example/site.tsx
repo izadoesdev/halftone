@@ -1,4 +1,5 @@
 import { redirect, type Site } from "bloodjet";
+import { installSpec, ref, repo } from "../src/source";
 import Install from "./copy";
 
 const [jet, copy] = await Promise.all([
@@ -6,9 +7,7 @@ const [jet, copy] = await Promise.all([
   Bun.file(import.meta.dir + "/copy.tsx").text(),
 ]);
 
-const repo = "izadoesdev/halftone";
-const branch = "bloodjet-rebrand";
-const source = `https://github.com/${repo}/tree/${branch}`;
+const source = `https://github.com/${repo}/tree/${ref}`;
 const description = "Bloodjet uses Bun to render Preact as HTML at build time or on request.";
 
 function Header() {
@@ -41,7 +40,7 @@ function Home() {
             <h2>Run Bloodjet locally</h2>
             <p>Use Bun 1.4.5 or later. Bloodjet is not on npm yet.</p>
           </div>
-          <Install command={`bunx github:${repo}#${branch} init my-site
+          <Install command={`bunx ${installSpec} init my-site
 cd my-site
 bun install
 bun run dev`} />

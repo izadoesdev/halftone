@@ -351,8 +351,7 @@ if (import.meta.main) {
     !(await Bun.file(process.cwd() + "/tsconfig.json").exists())
   ) {
     // Bun reads tsconfig.json from the initial working directory, so re-launch with --cwd.
-    const args = [process.execPath, "--cwd", root, ...process.execArgv, import.meta.path, command, root];
-    if (engine !== "bun") args.push("--engine", engine);
+    const args = [process.execPath, "--cwd", root, ...process.execArgv, import.meta.path, command, root, "--engine", engine];
     const child = Bun.spawn(args, {
       stdio: ["inherit", "inherit", "inherit"],
     });

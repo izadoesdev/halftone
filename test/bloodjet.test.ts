@@ -505,3 +505,11 @@ test("build data survives a new graph, expires and recovers without caching a fa
   await publish(root);
   expect(await home()).toContain("repaired");
 });
+
+test("install source stays centralized in src/source.ts and aligned with README.md", async () => {
+  const { installSpec, ref } = await import("../src/source");
+  const readme = await Bun.file(import.meta.dir + "/../README.md").text();
+  expect(readme).toContain(`bunx ${installSpec} init my-site`);
+  expect(readme).toContain(`bun add preact@11 ${installSpec}`);
+  expect(readme).toContain(`--branch ${ref}`);
+});

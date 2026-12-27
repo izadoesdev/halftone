@@ -1,4 +1,4 @@
-![Bloodjet · Render Preact with Bun and send JavaScript only where you need it.](https://raw.githubusercontent.com/izadoesdev/halftone/bloodjet-rebrand/example/public/bloodjet.png)
+![Bloodjet · Render Preact with Bun and send JavaScript only where you need it.](example/public/bloodjet.png)
 
 # Bloodjet
 

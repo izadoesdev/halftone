@@ -115,10 +115,14 @@ function findCompiler(root: string) {
   ];
   for (const candidate of candidates) {
     if (!candidate) continue;
+    const executable =
+      candidate.includes("/") || candidate.includes("\\")
+        ? resolve(candidate)
+        : (Bun.which(candidate, { PATH: Bun.env.PATH ?? "" }) ?? resolve(candidate));
     try {
-      const check = Bun.spawnSync([candidate, "--version"], { stdout: "pipe", stderr: "pipe" });
+      const check = Bun.spawnSync([executable, "--version"], { stdout: "pipe", stderr: "pipe" });
       if (check.exitCode === 0 && check.stdout.toString().includes(`blood ${bloodVersion} `)) {
-        return candidate;
+        return executable;
       }
     } catch {}
   }
@@ -137,10 +141,11 @@ async function sourceKey() {
 export async function resolveBloodBinary(root: string) {
   const override = Bun.env.BLOODJET_BLOOD_BIN;
   if (override) {
-    if (!(await Bun.file(override).exists())) {
+    const resolved = resolve(override);
+    if (!(await Bun.file(resolved).exists())) {
       throw new Error(`BLOODJET_BLOOD_BIN does not exist: ${override}`);
     }
-    return override;
+    return resolved;
   }
 
   if (!supportedTarget) {
@@ -202,9 +207,30 @@ export type BloodServer = {
   [Symbol.dispose](): void;
 };
 
+const ipv4Pattern = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+async function resolveBloodHost(raw: string) {
+  const host = raw.trim();
+  if (host === "localhost") return "127.0.0.1";
+  if (ipv4Pattern.test(host)) return host;
+  if (host.includes(":")) {
+    throw new Error(
+      `--engine blood only supports IPv4 HOST addresses (got "${host}"). Omit --engine blood to use the default Bun engine for IPv6.`,
+    );
+  }
+  try {
+    const records = await Bun.dns.lookup(host, { family: 4 });
+    const match = records.find((record) => ipv4Pattern.test(record.address));
+    if (match) return match.address;
+  } catch {}
+  throw new Error(
+    `--engine blood could not resolve HOST "${host}" to an IPv4 address. Pass an IPv4 HOST or use the default Bun engine.`,
+  );
+}
+
 /** Serve a static Bloodjet build with the optional native Blood listener. */
 export async function startBlood(root: string, port: number, workersSetting?: string): Promise<BloodServer> {
-  const host = Bun.env.HOST ?? "127.0.0.1";
+  const host = await resolveBloodHost(Bun.env.HOST ?? "127.0.0.1");
   const indexPath = await prepareBloodIndex(root);
   const binary = await resolveBloodBinary(root);
 
