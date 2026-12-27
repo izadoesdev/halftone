@@ -139,64 +139,39 @@ function stream(html: string, parts: Parts, gzip: boolean) {
   }
   return directStream(async (controller) => {
     const g = acquireGzip();
-    const handle = g._handle;
-    const state = g._writeState;
-    const out = g._outBuffer;
-    if (handle?.writeSync && state && out) {
-      let ok = false;
-      const writeChunk = (input: Uint8Array, flag: number) => {
-        let inOff = 0;
-        let availIn = input.byteLength;
-        while (true) {
-          handle.writeSync(flag, input, inOff, availIn, out, 0, out.byteLength);
-          const availOutAfter = state[0];
-          const availInAfter = state[1];
-          const have = out.byteLength - availOutAfter;
-          if (have > 0) controller.write(sliceCopy.call(out, 0, have));
-          inOff += availIn - availInAfter;
-          const prevAvailIn = availIn;
-          availIn = availInAfter;
-          if (availOutAfter > 0 && (availIn === 0 || (have === 0 && availIn === prevAvailIn))) break;
-          if (have === 0 && availIn === prevAvailIn) break;
-        }
-      };
-      try {
-        writeChunk(Buffer.from(html), constants.Z_SYNC_FLUSH);
-        await controller.flush();
-        for await (const part of parts) {
-          if (!part) continue;
-          writeChunk(Buffer.from(part), constants.Z_SYNC_FLUSH);
-          await controller.flush();
-        }
-        writeChunk(emptyBuf, constants.Z_FINISH);
-        ok = true;
-        controller.close();
-      } finally {
-        releaseGzip(g, ok);
+    const handle = g._handle!;
+    const state = g._writeState!;
+    const out = g._outBuffer!;
+    let ok = false;
+    const writeChunk = (input: Uint8Array, flag: number) => {
+      let inOff = 0;
+      let availIn = input.byteLength;
+      while (true) {
+        handle.writeSync(flag, input, inOff, availIn, out, 0, out.byteLength);
+        const availOutAfter = state[0];
+        const availInAfter = state[1];
+        const have = out.byteLength - availOutAfter;
+        if (have > 0) controller.write(sliceCopy.call(out, 0, have));
+        inOff += availIn - availInAfter;
+        const prevAvailIn = availIn;
+        availIn = availInAfter;
+        if (availOutAfter > 0 && (availIn === 0 || (have === 0 && availIn === prevAvailIn))) break;
+        if (have === 0 && availIn === prevAvailIn) break;
       }
-      return;
-    }
-    // Portable fallback if runtime does not expose NativeZlib.writeSync.
-    g.on("data", (chunk: Uint8Array) => {
-      controller.write(chunk);
-    });
-    const flush = () => new Promise<void>((done) => g.flush(constants.Z_SYNC_FLUSH, done));
+    };
     try {
-      g.write(html);
-      await flush();
+      writeChunk(Buffer.from(html), constants.Z_SYNC_FLUSH);
       await controller.flush();
       for await (const part of parts) {
         if (!part) continue;
-        g.write(part);
-        await flush();
+        writeChunk(Buffer.from(part), constants.Z_SYNC_FLUSH);
         await controller.flush();
       }
-      const ended = new Promise<void>((done) => g.once("end", done));
-      g.end();
-      await ended;
+      writeChunk(emptyBuf, constants.Z_FINISH);
+      ok = true;
       controller.close();
     } finally {
-      g.close();
+      releaseGzip(g, ok);
     }
   });
 }
