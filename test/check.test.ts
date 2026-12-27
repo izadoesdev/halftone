@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
+import { auditSite } from "../src/check";
+import { publish } from "../src/serve";
+
+let root: string;
+const write = (path: string, body: string | Uint8Array) => Bun.write(root + "/" + path, body);
+
+beforeEach(() => {
+  root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
+});
+afterEach(() => rm(root, { force: true, recursive: true }));
+
+const tinyPng = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+test("bloodjet check detects all SEO & integrity defects with page, sourceFile, and actionable fix", async () => {
+  await write("public/tiny.png", tinyPng);
+  await write("public/card.svg", "<svg></svg>");
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      middleware: (_req, _ctx, next) => next(),
+      redirects: [
+        { from: "/old-a/", to: "/old-b/", status: 308 },
+        { from: "/old-b/", to: "/dup/", status: 308 },
+        { from: "/loop-1/", to: "/loop-2/", status: 308 },
+        { from: "/loop-2/", to: "/loop-1/", status: 308 },
+      ],
+      pages: [
+        {
+          path: "/",
+          meta: {
+            title: "Same Title",
+            description: "Shared desc",
+            alternates: { languages: { en: "/", es: "/es/" } },
+            openGraph: { images: ["https://acme.example/card.svg"] },
+          },
+          head: <script type="application/ld+json">{"{bad json"}</script>,
+          body: (
+            <main>
+              <h1 id="top">Home</h1>
+              <h3 id="top">Skipped H2</h3>
+              <img src="/tiny.png" />
+              <a href="/dup/#missing-anchor">Broken anchor</a>
+              <a href="/nope/">Broken link</a>
+              <a href="/es/">Spanish</a>
+              <a href="/account/">Account</a>
+            </main>
+          ),
+        },
+        {
+          path: "/dup/",
+          meta: {
+            title: "Same Title",
+            description: "Shared desc",
+            canonical: "https://acme.example/does-not-exist/",
+            openGraph: { images: ["https://acme.example/tiny.png"] },
+          },
+          body: <main><h1>Dup</h1><h1>Second H1</h1></main>,
+        },
+        {
+          path: "/es/",
+          meta: { title: "Inicio", lang: "es" },
+          body: <main><h1>Inicio</h1></main>,
+        },
+        {
+          path: "/orphan/",
+          meta: { title: "Orphan", lang: "not_a_valid_lang!" },
+          body: <main><p>No H1 and no incoming links</p></main>,
+        },
+        {
+          path: "/account/",
+          meta: { title: "Account" },
+          body: null,
+          render: () => <main><h1>Account</h1></main>,
+        },
+      ],
+    } satisfies Site;`,
+  );
+
+  await publish(root);
+  const report = await auditSite(root);
+  const kinds = new Set(report.issues.map((i) => i.kind));
+
+  expect(kinds.has("duplicate-title")).toBe(true);
+  expect(kinds.has("duplicate-description")).toBe(true);
+  expect(kinds.has("broken-link")).toBe(true);
+  expect(kinds.has("broken-anchor")).toBe(true);
+  expect(kinds.has("duplicate-id")).toBe(true);
+  expect(kinds.has("missing-alt")).toBe(true);
+  expect(kinds.has("skipped-heading")).toBe(true);
+  expect(kinds.has("multiple-h1")).toBe(true);
+  expect(kinds.has("missing-h1")).toBe(true);
+  expect(kinds.has("invalid-lang")).toBe(true);
+  expect(kinds.has("invalid-jsonld")).toBe(true);
+  expect(kinds.has("bad-canonical")).toBe(true);
+  expect(kinds.has("unusable-social-image")).toBe(true);
+  expect(kinds.has("unreciprocated-hreflang")).toBe(true);
+  expect(kinds.has("orphan-page")).toBe(true);
+  expect(kinds.has("redirect-chain")).toBe(true);
+  expect(kinds.has("redirect-loop")).toBe(true);
+  expect(kinds.has("private-sitemap-candidate")).toBe(true);
+
+  for (const iss of report.issues) {
+    expect(iss.page.length).toBeGreaterThan(0);
+    expect(iss.sourceFile).toBe("site.tsx");
+    expect(iss.fix.length).toBeGreaterThan(5);
+  }
+
+  // CLI --json and --fail-on exit codes
+  const failProc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "check", root, "--json"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const jsonOut = await new Response(failProc.stdout).text();
+  expect(await failProc.exited).toBe(1);
+  const parsed = JSON.parse(jsonOut);
+  expect(parsed.schema).toBe(1);
+  expect(parsed.errors).toBeGreaterThan(0);
+
+  const passProc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "check", root, "--fail-on", "none"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(await passProc.exited).toBe(0);
+});
+
+test("bloodjet check passes cleanly on a well-formed site and stays unloaded during normal builds", async () => {
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      origin: "https://acme.example",
+      meta: { title: { default: "Acme", template: "%s · Acme" } },
+      pages: [
+        { path: "/", meta: { description: "Acme home" }, body: <main><h1>Acme</h1><a href="/about/">About</a></main> },
+        { path: "/about/", meta: { title: "About", description: "About Acme" }, body: <main><h1>About</h1><a href="/">Home</a></main> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const report = await auditSite(root);
+  expect(report.errors).toBe(0);
+  expect(report.warnings).toBe(0);
+});

@@ -2,7 +2,7 @@
 import { resolve } from "node:path";
 import { version } from "../package.json";
 
-const COMMANDS = ["init", "dev", "build", "start", "indexnow"] as const;
+const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow"] as const;
 
 function editDistance(a: string, b: string): number {
   const dp = Array.from({ length: b.length + 1 }, (_, j) => j);
@@ -60,6 +60,7 @@ Usage: bloodjet <command> [site-directory] [--engine bun|blood] [--fast]
   dev     Rebuild when site inputs change
   build   Write the site to dist/ (--fast uses Brotli Q9 for faster cold builds)
   start     Serve the built site
+  check     Audit built output for SEO, links, anchors, canonicals, JSON-LD, and hreflang
   indexnow  Submit built sitemap/URLs to IndexNow (opt-in)
 
 The site directory defaults to the current directory. Set PORT to override 4381.
@@ -69,6 +70,18 @@ Pass --engine blood on static sites to serve dist/ with the experimental native 
 if (import.meta.main) {
   const startedAt = performance.now();
   const rawArgv = Bun.argv.slice(2);
+  if (rawArgv[0] === "check") {
+    try {
+      const { runCheckCli } = await import("./check");
+      await runCheckCli(rawArgv.slice(1));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (rawArgv.includes("--json")) console.log(JSON.stringify({ ok: false, error: msg }));
+      else console.error(`bloodjet check: ${msg}`);
+      process.exitCode = 2;
+    }
+    process.exit(process.exitCode ?? 0);
+  }
   if (rawArgv[0] === "indexnow") {
     try {
       const [{ runIndexNowCli }, { loadStartConfig }] = await Promise.all([import("./indexnow"), import("./serve")]);
