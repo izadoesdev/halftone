@@ -202,6 +202,8 @@ const ptrArr = (bufs: Uint8Array[]) => {
   return arr;
 };
 
+let _execPins: unknown[] | undefined;
+
 export async function execBlood(root: string, port: number): Promise<never | void> {
   const { host, indexPath, binary, listenPort, url } = await bootBlood(root, port);
   const libName = process.platform === "darwin" ? "libSystem.B.dylib" : process.platform === "linux" ? "libc.so.6" : null;
@@ -214,11 +216,18 @@ export async function execBlood(root: string, port: number): Promise<never | voi
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) envMap[k] = v;
   Object.assign(envMap, { HOST: host, PORT: String(listenPort), BLOODJET_INDEX: indexPath, BLOODJET_REUSEPORT: "0" });
 
+  const origCwd = process.cwd();
   const binBuf = cstr(binary), rootBuf = cstr(root), argvBufs = [binBuf];
   const envBufs = Object.entries(envMap).map(([k, v]) => cstr(`${k}=${v}`));
   const argvPtrs = ptrArr(argvBufs), envPtrs = ptrArr(envBufs);
-  console.log(`Bloodjet start (blood)  ${url}`);
-  if (libc.symbols.chdir(ptr(rootBuf)) !== 0) return;
-  libc.symbols.execve(ptr(binBuf), ptr(argvPtrs), ptr(envPtrs));
-  void [binBuf, rootBuf, argvBufs, envBufs, argvPtrs, envPtrs];
+  _execPins = [binBuf, rootBuf, argvBufs, envBufs, argvPtrs, envPtrs];
+  try {
+    console.log(`Bloodjet start (blood)  ${url}`);
+    if (libc.symbols.chdir(ptr(rootBuf)) !== 0) return;
+    libc.symbols.execve(ptr(binBuf), ptr(argvPtrs), ptr(envPtrs));
+    try { process.chdir(origCwd); } catch {}
+  } finally {
+    _execPins = undefined;
+    libc.close();
+  }
 }

@@ -17,7 +17,8 @@ const loadSharp = () => (sharpP ??= import("sharp").then((m) => (m as SharpMod).
 function probe(b: Uint8Array, ext: string, anim = false): (Dim & { animated?: boolean }) | undefined {
   const len = b.byteLength, v = new DataView(b.buffer, b.byteOffset, len);
   const u32 = (o: number, le = false) => v.getUint32(o, le), u16 = (o: number, le = false) => v.getUint16(o, le);
-  const out = (width: number, height: number, animated = false) => (animated ? { width, height, animated } : { width, height });
+  const out = (width: number, height: number, animated = false) =>
+    width > 0 && height > 0 ? (animated ? { width, height, animated } : { width, height }) : undefined;
   if (ext === "png" && len >= 24 && u32(0) === 0x89504e47) {
     let a = false;
     if (anim) for (let i = 8; i + 12 <= len; i += 12 + u32(i)) {
@@ -59,7 +60,7 @@ function probe(b: Uint8Array, ext: string, anim = false): (Dim & { animated?: bo
             if (u16(o, le) === 0x0112) { orient = u16(o + 8, le); break; }
       }
       if (m >= 0xc0 && m <= 0xcf && (m === 0xc0 || (m & 3))) {
-        if (i + 7 > len) break;
+        if (i + 7 > end) break;
         const h = u16(i + 3), w = u16(i + 5);
         return orient >= 5 && orient <= 8 ? out(h, w) : out(w, h);
       }

@@ -108,7 +108,11 @@ function stream(html: string, parts: Parts, gzip: boolean, signal?: AbortSignal)
         inOff += availIn - availInAfter;
         const prev = availIn;
         availIn = availInAfter;
-        if ((availOutAfter > 0 && (availIn === 0 || (have === 0 && availIn === prev))) || (have === 0 && availIn === prev)) break;
+        if (have === 0 && availIn === prev) {
+          if (availIn > 0) throw new Error("Gzip stream stalled");
+          break;
+        }
+        if (availOutAfter > 0 && availIn === 0) break;
       }
     };
     try {
