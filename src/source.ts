@@ -27,12 +27,13 @@ export function resolveInstallSpec(pkgRoot = resolve(import.meta.dir, ".."), pkg
   } catch {}
   // 3. Running from a local git checkout (e.g. bun src/cli.ts init).
   try {
-    const git = Bun.spawnSync(["git", "-C", pkgRoot, "rev-parse", "HEAD"], {
+    const git = Bun.spawnSync(["git", "-C", pkgRoot, "rev-parse", "--show-prefix", "HEAD"], {
       stdout: "pipe",
       stderr: "pipe",
     });
-    const sha = git.exitCode === 0 ? git.stdout.toString().trim() : "";
-    if (/^[0-9a-f]{40}$/i.test(sha)) return `github:${repo}#${sha}`;
+    // An empty prefix means pkgRoot is the checkout itself, not a dependency inside another repository.
+    const [prefix, sha = ""] = git.exitCode === 0 ? git.stdout.toString().split("\n") : ["outside"];
+    if (prefix === "" && /^[0-9a-f]{40}$/i.test(sha)) return `github:${repo}#${sha}`;
   } catch {}
   // 4. Published npm release (no GitHub metadata and no .git directory).
   return `^${pkgVersion}`;

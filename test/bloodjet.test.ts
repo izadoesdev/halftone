@@ -544,6 +544,9 @@ test("resolveInstallSpec pins the exact GitHub commit and falls back to ^version
     const gitSpec = resolveInstallSpec(import.meta.dir + "/..", "0.1.0");
     expect(gitSpec).toMatch(/^github:izadoesdev\/halftone#[0-9a-f]{40}$/);
 
+    // A copy inside someone else's repository must not pin that repository's commit.
+    expect(resolveInstallSpec(import.meta.dir, "1.2.3")).toBe("^1.2.3");
+
     // 4. Published npm release (clean folder with no bun.lock, .bun-tag, or .git)
     const npmCase = "/tmp/bloodjet-npm-spec-" + Bun.randomUUIDv7();
     try {
