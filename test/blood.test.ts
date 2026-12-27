@@ -140,4 +140,6 @@ test.skipIf(!hasPinnedBlood())(
     // Graceful stop returns cleanly.
     await bloodServer.stop();
   },
+  // The first run downloads the locked Blood packages and compiles the server.
+  60_000,
 );

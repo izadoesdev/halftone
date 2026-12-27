@@ -170,13 +170,15 @@ export async function resolveBloodBinary(root: string) {
       copyFile(staticPkgDir + "/src/main.blood", buildDir + "/src/main.blood"),
     ]);
     const out = buildDir + "/halftone-static";
-    const built = Bun.spawnSync([compiler, "build", "--release", "--opt", "3", "-o", out], {
-      cwd: buildDir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (built.exitCode !== 0) {
-      throw new Error(`Blood build failed:\n${built.stderr.toString() || built.stdout.toString()}`);
+    // A fresh machine has none of the locked packages yet, and the build does not download them.
+    for (const args of [
+      ["pkg", "fetch"],
+      ["build", "--release", "--opt", "3", "-o", out],
+    ]) {
+      const step = Bun.spawnSync([compiler, ...args], { cwd: buildDir, stdout: "pipe", stderr: "pipe" });
+      if (step.exitCode !== 0) {
+        throw new Error(`Blood ${args[0]} failed:\n${step.stderr.toString() || step.stdout.toString()}`);
+      }
     }
     await chmod(out, 0o755);
     await rename(out, cached);
