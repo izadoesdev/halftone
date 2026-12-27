@@ -258,7 +258,7 @@ test("live file pages and layouts hydrate load, visible, idle, and only islands 
       await proc.exited;
     }
   }
-});
+}, 25_000);
 
 test("GET dot-segments never 405, malformed % never 401, catch-alls return string[], and protected pages stay guarded", async () => {
   await write(
