@@ -1,6 +1,6 @@
 import { basename, resolve } from "node:path";
 import { mkdir, readdir } from "node:fs/promises";
-import { installSpec } from "./source";
+import { resolveInstallSpec } from "./source";
 
 function packageName(directory: string) {
   const clean = basename(directory)
@@ -208,7 +208,7 @@ export async function init(directory: string) {
       check: "bun check",
     },
     dependencies: {
-      bloodjet: installSpec,
+      bloodjet: resolveInstallSpec(),
       preact: "^11.3.0",
     },
     devDependencies: {

@@ -520,3 +520,39 @@ test("install source stays centralized in src/source.ts and aligned with README.
   expect(readme).toContain(`bun add preact@11 ${installSpec}`);
   expect(readme).toContain(`--branch ${ref}`);
 });
+
+test("resolveInstallSpec pins the exact GitHub commit and falls back to ^version on npm", async () => {
+  const { rm } = await import("node:fs/promises");
+  const { resolveInstallSpec } = await import("../src/source");
+  const base = import.meta.dir + "/.spec-" + Bun.randomUUIDv7();
+  try {
+    // 1. Enclosing bun.lock from bunx github:owner/repo#ref
+    const lockCase = base + "/bunx/node_modules/halftone";
+    await Bun.write(
+      base + "/bunx/bun.lock",
+      '{"packages":{"halftone":["bloodjet@github:izadoesdev/halftone#86c5267",{}]}}',
+    );
+    await Bun.write(lockCase + "/package.json", "{}");
+    expect(resolveInstallSpec(lockCase, "0.1.0")).toBe("github:izadoesdev/halftone#86c5267");
+
+    // 2. .bun-tag fallback
+    const tagCase = base + "/tag";
+    await Bun.write(tagCase + "/.bun-tag", "izadoesdev-halftone-deadbee\n");
+    expect(resolveInstallSpec(tagCase, "0.1.0")).toBe("github:izadoesdev/halftone#deadbee");
+
+    // 3. Local git checkout
+    const gitSpec = resolveInstallSpec(import.meta.dir + "/..", "0.1.0");
+    expect(gitSpec).toMatch(/^github:izadoesdev\/halftone#[0-9a-f]{40}$/);
+
+    // 4. Published npm release (clean folder with no bun.lock, .bun-tag, or .git)
+    const npmCase = "/tmp/bloodjet-npm-spec-" + Bun.randomUUIDv7();
+    try {
+      await Bun.write(npmCase + "/package.json", "{}");
+      expect(resolveInstallSpec(npmCase, "1.2.3")).toBe("^1.2.3");
+    } finally {
+      await rm(npmCase, { force: true, recursive: true });
+    }
+  } finally {
+    await rm(base, { force: true, recursive: true });
+  }
+});
