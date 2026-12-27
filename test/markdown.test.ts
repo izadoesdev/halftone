@@ -549,3 +549,19 @@ test("htmlToMarkdown handles malformed tags like <div /a>, stray slashes, protot
   const deepAria = '<div role="table"><div role="row"><div role="cell">x</div>'.repeat(200) + "</div>".repeat(600);
   expect(measureMs(deepAria)).toBeLessThan(200);
 });
+
+test("htmlToMarkdown does not double-escape backticks, backslashes, brackets, or code spans inside links", () => {
+  const html = `<main>
+    <p><a href="https://acme.example/a">Use \`foo\` and [bar]</a></p>
+    <p><a href="https://acme.example/b"><code>arr[0] + a\\b</code></a></p>
+    <p><a href="https://acme.example/c"><strong>Read [docs]</strong> and <img src="/p.png" alt="Logo"/></a></p>
+    <a href="https://acme.example/card"><h3>Card \`v1\` [beta]</h3><p>Details</p></a>
+  </main>`;
+  const md = htmlToMarkdown(html, { origin: "https://acme.example" });
+  expect(md).toContain("[Use \\`foo\\` and \\[bar\\]](https://acme.example/a)");
+  expect(md).not.toContain("\\\\`");
+  expect(md).toContain("[`arr[0] + a\\b`](https://acme.example/b)");
+  expect(md).not.toContain("arr\\[0\\]");
+  expect(md).toContain("[**Read \\[docs\\]** and ![Logo](https://acme.example/p.png)](https://acme.example/c)");
+  expect(md).toContain("### [Card \\`v1\\` \\[beta\\]](https://acme.example/card)");
+});

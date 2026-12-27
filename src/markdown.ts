@@ -253,11 +253,20 @@ const visibleText = (n: DomNode): string => {
 
 /** Escape raw HTML tags (`<`, `>`) and backticks in Markdown prose so `<script>` or `Array<T>` render safely. */
 export const escapeMdText = (s: string) => s.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+<<<<<<< HEAD
 const escInline = (s: string) => escapeMdText(s).replaceAll("`", "\\`");
 const escLinkText = (s: string) =>
   s.split(/(!\[(?:\\.|[^\]])*\]\([^)]*\))/g)
     .map((part, i) => (i % 2 === 1 ? part : part.replaceAll("\\", "\\\\").replaceAll("[", "\\[").replaceAll("]", "\\]")))
     .join("");
+=======
+const escInline = (s: string, inLink = false) => {
+  const base = escapeMdText(s).replaceAll("`", "\\`");
+  return inLink ? base.replaceAll("[", "\\[").replaceAll("]", "\\]") : base;
+};
+const escPlainLinkLabel = (s: string) =>
+  escapeMdText(s).replaceAll("`", "\\`").replaceAll("[", "\\[").replaceAll("]", "\\]");
+>>>>>>> Fix: prevent double escaping of backticks, backslashes, brackets, and code spans in Markdown links
 const ws = (s: string) => s.replace(/\s+/g, " ");
 const isDropped = (e: ElemNode) =>
   "data-ai-ignore" in e.attrs ||
@@ -309,40 +318,84 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
   const joinInline = (out: string, piece: string) =>
     !piece ? out : out && !/[\s([{–—-]$/.test(out) && !/^[\s.,;:!?)\]}–—-]/.test(piece) ? out + " " + piece : out + piece;
 
-  function renderInline(nodes: DomNode[]): string {
+  function renderInline(nodes: DomNode[], inLink = false): string {
     let out = "";
     for (const n of nodes) {
-      if (n.kind === "text") { out += escInline(ws(n.text)); continue; }
-      if ("data-ai-content" in n.attrs) { out = joinInline(out, n.attrs["data-ai-content"]); continue; }
+      if (n.kind === "text") {
+        out += escInline(ws(n.text), inLink);
+        continue;
+      }
+      if ("data-ai-content" in n.attrs) {
+        out = joinInline(out, n.attrs["data-ai-content"]);
+        continue;
+      }
       if (isDropped(n)) continue;
-      let p = "";
+      let piece = "";
       switch (n.tag) {
-        case "svg": p = n.attrs["aria-label"] ? escInline(n.attrs["aria-label"].trim()) : ""; break;
-        case "br": out += "\n"; continue;
-        case "code": case "kbd": case "samp": { const t = ws(rawText(n)).trim(); if (t) p = codeSpan(t); break; }
-        case "strong": case "b": { const t = renderInline(n.children).trim(); if (t) p = `**${t}**`; break; }
-        case "em": case "i": { const t = renderInline(n.children).trim(); if (t) p = `_${t}_`; break; }
-        case "del": case "s": case "strike": { const t = renderInline(n.children).trim(); if (t) p = `~~${t}~~`; break; }
-        case "img": {
-          const alt = (n.attrs.alt ?? "").trim();
-          if (alt) { const src = safeUrl(n.attrs.src ?? "", origin, pagePath, true); p = src ? `![${escLinkText(escapeMdText(alt))}](${src})` : escapeMdText(alt); }
+        case "svg":
+          piece = n.attrs["aria-label"] ? escInline(n.attrs["aria-label"].trim(), inLink) : "";
+          break;
+        case "br":
+          out += "\n";
+          continue;
+        case "code":
+        case "kbd":
+        case "samp": {
+          const t = ws(rawText(n)).trim();
+          if (t) piece = codeSpan(t);
           break;
         }
-        case "picture": { const img = findFirst(n, (e) => e.tag === "img"); if (img) p = renderInline([img]).trim(); break; }
-        case "a": {
-          const text = renderInline(n.children).trim() || escapeMdText((n.attrs["aria-label"] ?? "").trim());
-          if (text) {
-            const href = safeUrl(n.attrs.href ?? "", origin, pagePath);
-            const isImageLink = text.startsWith("![") && text.endsWith(")") && !text.includes("\n");
-            p = href ? `[${isImageLink ? text : escLinkText(text)}](${href})` : text;
+        case "strong":
+        case "b": {
+          const t = renderInline(n.children, inLink).trim();
+          if (t) piece = `**${t}**`;
+          break;
+        }
+        case "em":
+        case "i": {
+          const t = renderInline(n.children, inLink).trim();
+          if (t) piece = `_${t}_`;
+          break;
+        }
+        case "del":
+        case "s":
+        case "strike": {
+          const t = renderInline(n.children, inLink).trim();
+          if (t) piece = `~~${t}~~`;
+          break;
+        }
+        case "img": {
+          const alt = (n.attrs.alt ?? "").trim();
+          if (alt) {
+            const src = safeUrl(n.attrs.src ?? "", origin, pagePath, true);
+            piece = src ? `![${escPlainLinkLabel(alt)}](${src})` : escapeMdText(alt);
           }
           break;
         }
-        case "button": if ("data-ai-only" in n.attrs) p = renderInline(n.children).trim(); break;
-        case "input": case "select": case "textarea": break;
-        default: p = renderInline(n.children);
+        case "picture": {
+          const img = findFirst(n, (e) => e.tag === "img");
+          if (img) piece = renderInline([img], inLink).trim();
+          break;
+        }
+        case "a": {
+          const text = renderInline(n.children, true).trim() || escPlainLinkLabel((n.attrs["aria-label"] ?? "").trim());
+          if (text) {
+            const href = safeUrl(n.attrs.href ?? "", origin, pagePath);
+            piece = href ? `[${text}](${href})` : text;
+          }
+          break;
+        }
+        case "button":
+          if ("data-ai-only" in n.attrs) piece = renderInline(n.children, inLink).trim();
+          break;
+        case "input":
+        case "select":
+        case "textarea":
+          break;
+        default:
+          piece = renderInline(n.children, inLink);
       }
-      if (p) out = joinInline(out, p);
+      if (piece) out = joinInline(out, piece);
     }
     return out;
   }
@@ -488,13 +541,16 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         const href = safeUrl(el.attrs.href ?? "", origin, pagePath);
         const h = findFirst(el, (c) => /^h[1-6]$/.test(c.tag));
         if (h) {
-          const ht = renderInline(h.children).trim();
-          const rest = el.children.filter((c) => c !== h).map((c) => (c.kind === "text" ? escInline(ws(c.text)).trim() : renderBlock(c, 0))).filter(Boolean);
-          const head = `${"#".repeat(Number(h.tag[1]))} ${href ? `[${escLinkText(ht)}](${href})` : ht}`;
+          const ht = renderInline(h.children, true).trim();
+          const rest = el.children
+            .filter((c) => c !== h)
+            .map((c) => (c.kind === "text" ? escInline(ws(c.text)).trim() : renderBlock(c, 0)))
+            .filter(Boolean);
+          const head = `${"#".repeat(Number(h.tag[1]))} ${href ? `[${ht}](${href})` : ht}`;
           return rest.length ? `${head}\n\n${rest.join("\n\n")}` : head;
         }
-        const t = renderBlocks(el.children, 0).replace(/\n+/g, " ").trim();
-        return t ? (href ? `[${escLinkText(t)}](${href})` : t) : "";
+        const t = renderInline(el.children, true).replace(/\n+/g, " ").trim();
+        return t ? (href ? `[${t}](${href})` : t) : "";
       }
       case "button": return "data-ai-only" in el.attrs ? renderInline(el.children).trim() : "";
       default: return renderBlocks(el.children, depth);
