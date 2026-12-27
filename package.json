@@ -44,7 +44,8 @@
     "./realtime/client": "./src/batteries/realtime.client.ts",
     "./db": "./src/batteries/db.ts",
     "./db/migrate": "./src/batteries/db-migrate.ts",
-    "./db/test": "./src/batteries/db-test.ts"
+    "./db/test": "./src/batteries/db-test.ts",
+    "./passkey/client": "./src/batteries/passkey.client.ts"
   },
   "files": [
     "src",

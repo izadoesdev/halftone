@@ -1,5 +1,7 @@
 import { redirect, unauthorized, type Context, type Site } from "bloodjet";
 import { getAuth } from "./auth";
+import PasskeyAccount from "./components/PasskeyAccount";
+import PasskeyLogin from "./components/PasskeyLogin";
 
 function redirectWithCookies(location: string, from: Response) {
   return redirect(location, 303, from.headers.getSetCookie().map((c): [string, string] => ["Set-Cookie", c]));
@@ -20,30 +22,34 @@ export default {
     {
       path: "/login/",
       meta: { title: "Sign in" },
-      body: null,
-      render: (_req: Request, { result }: Context<string, { error?: string }>) => (
-        <main>
-          <h1>Sign in</h1>
-          {result?.error && <p role="alert">{result.error}</p>}
-          <form method="post">
-            <input type="hidden" name="intent" value="signin" />
-            <label>Email <input name="email" type="email" required /></label>
-            <label>Password <input name="password" type="password" required /></label>
-            <button type="submit">Sign in</button>
-          </form>
-          <form method="post">
-            <input type="hidden" name="intent" value="signup" />
-            <label>Name <input name="name" required /></label>
-            <label>Email <input name="email" type="email" required /></label>
-            <label>Password <input name="password" type="password" minlength={8} required /></label>
-            <button type="submit">Create account</button>
-          </form>
-          <form method="post">
-            <button type="submit" name="provider" value="github">Continue with GitHub</button>
-            <button type="submit" name="provider" value="google">Continue with Google</button>
-          </form>
-        </main>
-      ),
+      body: <PasskeyLogin />,
+      render: (request: Request, { result }: Context<string, { error?: string }>) => {
+        const autofill = new URL(request.url).searchParams.get("autofill") !== "0";
+        return (
+          <main>
+            <h1>Sign in</h1>
+            {result?.error && <p role="alert">{result.error}</p>}
+            <form method="post">
+              <input type="hidden" name="intent" value="signin" />
+              <label>Email <input name="email" type="email" autocomplete="username webauthn" required /></label>
+              <label>Password <input name="password" type="password" required /></label>
+              <button type="submit">Sign in</button>
+            </form>
+            <PasskeyLogin autofill={autofill} />
+            <form method="post">
+              <input type="hidden" name="intent" value="signup" />
+              <label>Name <input name="name" required /></label>
+              <label>Email <input name="email" type="email" required /></label>
+              <label>Password <input name="password" type="password" minlength={8} required /></label>
+              <button type="submit">Create account</button>
+            </form>
+            <form method="post">
+              <button type="submit" name="provider" value="github">Continue with GitHub</button>
+              <button type="submit" name="provider" value="google">Continue with Google</button>
+            </form>
+          </main>
+        );
+      },
       async action(request: Request) {
         const auth = await getAuth();
         const form = await request.formData();
@@ -76,7 +82,7 @@ export default {
     {
       path: "/account/",
       meta: { title: "Account", robots: { index: false } },
-      body: null,
+      body: <PasskeyAccount />,
       async render(request: Request) {
         const auth = await getAuth();
         const session = await auth.api.getSession({ headers: request.headers });
@@ -85,6 +91,7 @@ export default {
           <main>
             <h1>Signed in as {session.user.name}</h1>
             <p>{session.user.email}</p>
+            <PasskeyAccount />
             <form method="post"><button type="submit">Sign out</button></form>
           </main>
         );

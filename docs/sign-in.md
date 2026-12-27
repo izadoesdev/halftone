@@ -262,3 +262,78 @@ export default {
 - **Mounted under `Site.basePath` (e.g. `"/app"`):** Set `AUTH_BASE_PATH=/app/api/auth` and prefix app redirects (`/app/account/`).
 - **With `Site.middleware`:** Pass `/api/auth/` through without redirecting, or scope `Site.middleware` with `{ match, handle }` so OAuth callbacks reach `api/auth/[...all].ts`.
 - **Optional Better Auth plugins:** `organization()` and `twoFactor()` are built into `better-auth` (0 extra packages, 0 B client JS with HTML forms). `@better-auth/api-key` adds ~0.2 MB (1 pkg). `@better-auth/passkey` adds ~3.2 MB (24 pkgs) and ~14.4 KB brotli client JS when bundled with `better-auth/client`.
+
+- **Optional Better Auth plugins:** `organization()` and `twoFactor()` are built into `better-auth` (0 extra packages, 0 B client JS with HTML forms). `@better-auth/api-key` adds ~0.2 MB (1 pkg). `@better-auth/passkey` adds ~3.2 MB (24 pkgs) on the server; pair it with `bloodjet/passkey/client` via `enhance()` (Section 7) to ship ~1.4 KB brotli on `/login/` instead of ~14.4 KB brotli from `better-auth/client`.
+
+## 7. Passkeys (`@better-auth/passkey` + `bloodjet/passkey/client`)
+
+Use Better Auth's `@better-auth/passkey` plugin on the server so passkeys share your `user` and `session` tables, and use Bloodjet's `bloodjet/passkey/client` (~1.1 KB brotli standalone) with `enhance()` in the browser so `/login/` ships ~1.4 KB brotli instead of ~14.5 KB brotli from `better-auth/client` + `@better-auth/passkey/client`, while public pages keep **0 B** of JS.
+
+```bash
+bun add @better-auth/passkey
+```
+
+Enable the plugin in `auth.ts`:
+
+```ts
+import { passkey } from "@better-auth/passkey";
+
+// inside betterAuth({ ... }):
+plugins: [
+  passkey({
+    rpID: process.env.PASSKEY_RP_ID,
+    rpName: "Acme",
+    origin: process.env.PASSKEY_ORIGIN,
+  }),
+],
+```
+
+Add `autocomplete="username webauthn"` to your email input on `/login/`, then wire `enhance()` to Better Auth's standard WebAuthn endpoints (`GET /api/auth/passkey/generate-authenticate-options`, `POST /api/auth/passkey/verify-authentication`, `GET /api/auth/passkey/generate-register-options`, `POST /api/auth/passkey/verify-registration`, `GET /api/auth/passkey/list-user-passkeys`, `POST /api/auth/passkey/delete-passkey`):
+
+```ts
+// components/passkey-login.client.ts
+import {
+  authenticatePasskey,
+  passkeyErrorMessage,
+  signalRemovedPasskey,
+  supportsAutofill,
+  supportsPasskeys,
+} from "bloodjet/passkey/client";
+
+export default function mount(root: HTMLElement) {
+  const button = root.querySelector<HTMLButtonElement>("[data-passkey-signin]");
+  const alertEl = root.querySelector<HTMLElement>("[data-passkey-error]");
+  if (!button || !alertEl || !supportsPasskeys()) return;
+
+  async function run(autofill: boolean) {
+    const options = await (await fetch("/api/auth/passkey/generate-authenticate-options")).json();
+    const response = await authenticatePasskey(options, { autofill });
+    const res = await fetch("/api/auth/passkey/verify-authentication", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response }),
+    });
+    if (res.ok) return location.assign("/account/");
+    if (res.status === 404) await signalRemovedPasskey(options.rpId, response.id);
+    throw new Error("Passkey sign-in failed.");
+  }
+
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    alertEl.hidden = true;
+    try {
+      await run(false);
+    } catch (err) {
+      alertEl.textContent = passkeyErrorMessage(err);
+      alertEl.hidden = false;
+    }
+  });
+
+  supportsAutofill().then((ok) => { if (ok) void run(true).catch(() => {}); });
+}
+```
+
+- Calling modal `authenticatePasskey(options)` automatically aborts any pending conditional autofill request.
+- Use `passkeyErrorMessage(err)` to show a clear message when the user cancels (`NotAllowedError` / `AbortError`) or already registered the device (`InvalidStateError`).
+- Call `signalRemovedPasskey(rpId, credentialId)` after deleting a passkey or if server verification fails after `registerPasskey()` so password managers hide stale credentials.
+- See `examples/sign-in/` for the complete runnable app tested with a real Chromium virtual authenticator.

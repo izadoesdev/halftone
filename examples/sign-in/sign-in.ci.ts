@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
+import zlib from "node:zlib";
 import { Pool } from "pg";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
-import { publish } from "../../src/build";
-import { start } from "../../src/serve";
-import { dev } from "../../src/dev-server";
+import { publish } from "./node_modules/bloodjet/src/build";
+import { start } from "./node_modules/bloodjet/src/serve";
+import { dev } from "./node_modules/bloodjet/src/dev-server";
 
 const enc = new TextEncoder();
 const APP_DIR = import.meta.dir;
@@ -181,7 +182,13 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
     expect(acct.headers.get("cache-control")).toContain("no-store");
     const acctHtml = await acct.text();
     expect(acctHtml).toContain("Signed in as Ada Lovelace");
-    expect(acctHtml).not.toContain("<script");
+    // / stays 0 B JS; /login/ ships only the tiny enhance() passkey client (~1.2-1.5 KB br, 0 B Preact)
+    const loginHtml = await Bun.file(resolve(APP_DIR, "dist/login/index.html")).text();
+    const loginJs = loginHtml.match(/\/_bloodjet\/([^"]+\.js)/);
+    expect(loginJs).not.toBeNull();
+    const loginRaw = await Bun.file(resolve(APP_DIR, "dist/_bloodjet", loginJs![1]!)).bytes();
+    const loginBr = zlib.brotliCompressSync(loginRaw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } });
+    expect(loginBr.byteLength).toBeLessThanOrEqual(1536);
 
     // Protected /api/me returns user JSON
     const me = await fetch(`${base}/api/me`, { headers: { Cookie: adaCookie } });
@@ -508,4 +515,147 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
       await rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("Chromium virtual authenticator: add passkey, modal sign-in, autofill sign-in, and clear error on cancel against real Better Auth", async () => {
+    const chromium = Bun.which("chromium") ?? Bun.which("chromium-browser") ?? Bun.which("google-chrome");
+    if (!chromium) return;
+
+    await publish(APP_DIR);
+    using srv = await start(APP_DIR, 0);
+    // WebAuthn requires a valid hostname like localhost (not raw IP 127.0.0.1).
+    const base = `http://localhost:${srv.url.port}`;
+    const userDataDir = resolve(APP_DIR, `.ci-chrome-${Bun.randomUUIDv7()}`);
+    const chrome = Bun.spawn(
+      [
+        chromium,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        `--user-data-dir=${userDataDir}`,
+        "--remote-debugging-port=0",
+        "about:blank",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+
+    let wsUrl = "";
+    const reader = chrome.stderr.getReader();
+    const dec = new TextDecoder();
+    let stderrBuf = "";
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      stderrBuf += dec.decode(value);
+      const mm = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (mm) { wsUrl = mm[1]!; break; }
+    }
+    if (!wsUrl) throw new Error("Chromium did not emit DevTools URL: " + stderrBuf);
+
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = rej; });
+    let nextId = 0;
+    const pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && pending.has(msg.id)) {
+        const p = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+        else p.resolve(msg.result);
+      }
+    };
+    const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<any> => {
+      const id = ++nextId;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      });
+    };
+
+    try {
+      const { targetId } = await send("Target.createTarget", { url: `${base}/login/?autofill=0` });
+      const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+      await send("Page.enable", {}, sessionId);
+      await send("Runtime.enable", {}, sessionId);
+      await send("WebAuthn.enable", { enableUI: false }, sessionId);
+
+      const evalJs = async <T = any>(body: string): Promise<T> => {
+        const r = await send(
+          "Runtime.evaluate",
+          { expression: `(async () => { ${body} })()`, awaitPromise: true, returnByValue: true },
+          sessionId,
+        );
+        if (r.exceptionDetails) throw new Error("Page JS error: " + JSON.stringify(r.exceptionDetails));
+        return r.result.value as T;
+      };
+      const waitFor = async (cond: string, timeoutMs = 10_000) => {
+        const end = Date.now() + timeoutMs;
+        while (Date.now() < end) {
+          if (await evalJs<boolean>(`return Boolean(${cond})`)) return;
+          await Bun.sleep(50);
+        }
+        throw new Error("Timed out waiting for: " + cond);
+      };
+
+      const { authenticatorId } = await send("WebAuthn.addVirtualAuthenticator", {
+        options: {
+          protocol: "ctap2",
+          transport: "internal",
+          hasResidentKey: true,
+          hasUserVerification: true,
+          isUserVerified: true,
+          automaticPresenceSimulation: true,
+          defaultBackupEligibility: true,
+          defaultBackupState: true,
+        },
+      }, sessionId);
+
+      // 1. Sign up as a fresh user in Chromium, then land on /account/
+      await waitFor(`document.querySelector('[data-passkey-signin]') && document.querySelector('[data-ready="1"]')`);
+      await evalJs(`
+        const f = document.querySelectorAll("form")[1];
+        f.querySelector('input[name="name"]').value = "Grace Hopper";
+        f.querySelector('input[name="email"]').value = "grace.passkey@acme.test";
+        f.querySelector('input[name="password"]').value = "StrongPassword123!";
+        f.submit();
+      `);
+      await waitFor(`location.pathname === "/account/" && document.querySelector('[data-passkey-add]') && document.querySelector('[data-ready="1"]')`);
+
+      // 2. Add a passkey via real Better Auth /api/auth/passkey/* endpoints
+      await evalJs(`document.querySelector('[data-passkey-add]').click()`);
+      await waitFor(`document.querySelector('[data-passkey-status]')?.textContent?.includes("Passkey added.")`);
+      expect(await evalJs<number>(`return document.querySelectorAll('[data-passkey-list] li').length`)).toBe(1);
+
+      // 3. Cancel adding a passkey -> clear user-visible error in [role="alert"]
+      await send("WebAuthn.setUserVerified", { authenticatorId, isUserVerified: false }, sessionId);
+      await evalJs(`document.querySelector('[data-passkey-add]').click()`);
+      await waitFor(`document.querySelector('[data-passkey-status]')?.textContent?.toLowerCase().includes("cancelled")`);
+      expect(await evalJs<string>(`return document.querySelector('[data-passkey-status]').textContent`)).toContain("cancelled");
+
+      // 4. Sign out -> on /login/?autofill=0, cancel passkey sign-in -> clear error in [role="alert"]
+      await evalJs(`document.querySelector('form button[type="submit"]').click()`);
+      await waitFor(`location.pathname === "/login/" && document.querySelector('[data-ready="1"]')`);
+      await send("Page.navigate", { url: `${base}/login/?autofill=0` }, sessionId);
+      await waitFor(`location.search === "?autofill=0" && document.querySelector('[data-ready="1"]')`);
+      await evalJs(`document.querySelector('[data-passkey-signin]').click()`);
+      await waitFor(`!document.querySelector('[data-passkey-error]').hidden`);
+      expect(await evalJs<string>(`return document.querySelector('[data-passkey-error]').textContent`)).toContain("cancelled");
+
+      // 5. Re-enable UV & click "Sign in with a passkey" (modal) -> signed in on /account/
+      await send("WebAuthn.setUserVerified", { authenticatorId, isUserVerified: true }, sessionId);
+      await evalJs(`document.querySelector('[data-passkey-signin]').click()`);
+      await waitFor(`location.pathname === "/account/" && document.body.textContent.includes("Grace Hopper")`);
+
+      // 6. Sign out to /login/ (autofill ON by default) -> conditional UI autofill signs in automatically!
+      await evalJs(`document.querySelector('form button[type="submit"]').click()`);
+      await waitFor(`location.pathname === "/account/" && document.body.textContent.includes("Grace Hopper")`);
+    } finally {
+      ws.close();
+      chrome.kill();
+      await rm(userDataDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

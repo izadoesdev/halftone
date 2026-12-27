@@ -87,6 +87,7 @@ jobs:
               db: { files: ["src/batteries/db.ts"], max: 3567 },
               "db-migrate": { files: ["src/batteries/db-migrate.ts"], max: 8612 },
               "db-test": { files: ["src/batteries/db-test.ts"], max: 1282 },
+              "passkey-client": { files: ["src/batteries/passkey.client.ts"], max: 3699 },
               "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3739 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
@@ -103,7 +104,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 383551;
+            const totalMax = 387250;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -146,8 +147,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2730587 B, reset once for Steps 1-16), pkgs: ${PKG_COUNT} (budget <= 4)"
-          test "$NM_BYTES" -le 2730587
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2743129 B, reset once for approved features), pkgs: ${PKG_COUNT} (budget <= 4)"
+          test "$NM_BYTES" -le 2743129
           test "$PKG_COUNT" -le 4
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
