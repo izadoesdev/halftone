@@ -304,7 +304,7 @@ type Endpoint = Record<
 const endpointFile =
   /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
 
-async function endpoints(root: string, srcDir: string) {
+export function scanEndpoints(root: string, srcDir: string) {
   const dirs = srcDir !== root ? [root, srcDir] : [root];
   const found: { dir: string; name: string }[] = [];
   for (const dir of dirs) {
@@ -315,6 +315,11 @@ async function endpoints(root: string, srcDir: string) {
       found.push({ dir, name });
     }
   }
+  return found;
+}
+
+async function endpoints(root: string, srcDir: string) {
+  const found = scanEndpoints(root, srcDir);
   const modules = await Promise.all(
     found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>),
   );

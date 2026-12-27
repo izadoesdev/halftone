@@ -1,4 +1,5 @@
 import { isAbsolute, resolve, sep } from "node:path";
+import { mergeVary } from "./delivery";
 import type { Site } from "./index";
 
 export interface RuleCondition {
@@ -46,7 +47,7 @@ export interface ResolvedConfig {
   staticGeneration?: StaticGenerationConfig;
 }
 
-export const defaultAssetPrefix = "/_bloodjet/";
+export const assetPrefix = "/_bloodjet/";
 
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const ENCODED_CRLF = /%0[ad0]/i;
@@ -87,8 +88,8 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
   let publicAssetPrefix: string;
   let localAssetPrefix: string;
   if (site.assetPrefix === undefined) {
-    publicAssetPrefix = basePath + defaultAssetPrefix;
-    localAssetPrefix = defaultAssetPrefix;
+    publicAssetPrefix = basePath + assetPrefix;
+    localAssetPrefix = assetPrefix;
   } else {
     const raw = site.assetPrefix;
     if (
@@ -109,7 +110,7 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
       if (hasDotSegment(parsed.pathname)) throw new Error(`Invalid assetPrefix: "${raw}"`);
       publicAssetPrefix = parsed.href.endsWith("/") ? parsed.href : parsed.href + "/";
       const pathname = parsed.pathname.endsWith("/") ? parsed.pathname : parsed.pathname + "/";
-      localAssetPrefix = pathname === "/" ? defaultAssetPrefix : pathname;
+      localAssetPrefix = pathname === "/" ? assetPrefix : pathname;
     } else if (raw.startsWith("/") && !raw.startsWith("//")) {
       if (hasDotSegment(raw)) throw new Error(`Invalid assetPrefix: "${raw}"`);
       const normalized = raw.endsWith("/") ? raw : raw + "/";
@@ -144,8 +145,14 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     }
   }
 
-  const trailingSlash = site.trailingSlash ?? true;
-  if (typeof trailingSlash !== "boolean") throw new Error("trailingSlash must be a boolean");
+  const bool = (value: unknown, fallback: boolean, name: string) => {
+    const resolved = value ?? fallback;
+    if (typeof resolved !== "boolean") throw new Error(`${name} must be a boolean`);
+    return resolved;
+  };
+  const trailingSlash = bool(site.trailingSlash, true, "trailingSlash");
+  const productionBrowserSourceMaps = bool(site.productionBrowserSourceMaps, false, "productionBrowserSourceMaps");
+  const compress = bool(site.compress, true, "compress");
 
   const crossOrigin = site.crossOrigin;
   if (crossOrigin !== undefined && crossOrigin !== "anonymous" && crossOrigin !== "use-credentials") {
@@ -160,18 +167,10 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     throw new Error("allowedDevOrigins must be an array of strings");
   }
 
-  const productionBrowserSourceMaps = site.productionBrowserSourceMaps ?? false;
-  if (typeof productionBrowserSourceMaps !== "boolean") {
-    throw new Error("productionBrowserSourceMaps must be a boolean");
-  }
-
   const maxRequestBodySize = site.maxRequestBodySize;
   if (maxRequestBodySize !== undefined && (!Number.isSafeInteger(maxRequestBodySize) || maxRequestBodySize <= 0)) {
     throw new Error("maxRequestBodySize must be a positive integer");
   }
-
-  const compress = site.compress ?? true;
-  if (typeof compress !== "boolean") throw new Error("compress must be a boolean");
 
   let staticGeneration: StaticGenerationConfig | undefined;
   if (site.staticGeneration !== undefined) {
@@ -676,20 +675,7 @@ export function applyHeaders(
     if (lower === "set-cookie") {
       headers.append(name, value);
     } else if (lower === "vary") {
-      const existing = headers.get("Vary");
-      if (!existing) headers.set("Vary", value);
-      else {
-        const parts = new Set(existing.split(",").map((v) => v.trim().toLowerCase()));
-        const next = [existing];
-        for (const token of value.split(",")) {
-          const trimmed = token.trim();
-          if (trimmed && !parts.has(trimmed.toLowerCase())) {
-            parts.add(trimmed.toLowerCase());
-            next.push(trimmed);
-          }
-        }
-        headers.set("Vary", next.join(", "));
-      }
+      headers.set("Vary", mergeVary(headers.get("Vary"), value)!);
     } else {
       headers.set(name, value);
     }

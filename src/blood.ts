@@ -2,10 +2,12 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { chmod, copyFile, mkdir, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { crc32 } from "node:zlib";
-import { assetPrefix, errorOutputs, manifestPath, resolveSiteEntry } from "./build";
+import { errorOutputs, manifestPath, resolveSiteEntry } from "./build";
 import { hash } from "./cache";
-import { asset, httpCache, prepare } from "./delivery";
+import { asset, fileHeaders, httpCache, prepare } from "./delivery";
+import { scanEndpoints } from "./live";
 import { compileRules, resolveConfig } from "./rules";
+import { parseWorkerCount } from "./workers";
 import type { Site } from "./index";
 
 const nativeDir = resolve(import.meta.dir, "../native");
@@ -21,18 +23,6 @@ export const bloodVersion = (
 const supportedTarget =
   (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||
   (process.platform === "darwin" && process.arch === "arm64");
-
-function fileHeaders(key: string, localAssetPrefix = assetPrefix, revalidate = "no-cache") {
-  const immutable = key.startsWith(localAssetPrefix) || key.startsWith(assetPrefix);
-  return {
-    "Content-Type": Bun.file(key).type,
-    "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
-    "X-Content-Type-Options": "nosniff",
-  };
-}
-
-const endpointFile =
-  /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
 
 /** Ensure the site is static-only, repair any missing/corrupt HTTP cache sidecars, and write the Blood index. */
 export async function prepareBloodIndex(root: string) {
@@ -64,17 +54,7 @@ export async function prepareBloodIndex(root: string) {
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const manifest = Bun.file(dir + manifestPath);
   const hasLivePages = (await manifest.exists()) && manifest.size > 0;
-  let hasEndpoints = false;
-  const apiDirs = srcDir !== resolve(root) ? [root, srcDir] : [root];
-  for (const apiDir of apiDirs) {
-    for (const name of new Bun.Glob("api/**/*.ts").scanSync({ cwd: apiDir })) {
-      if (endpointFile.test(name)) {
-        hasEndpoints = true;
-        break;
-      }
-    }
-    if (hasEndpoints) break;
-  }
+  const hasEndpoints = scanEndpoints(resolve(root), srcDir).length > 0;
   if (hasLivePages || hasEndpoints) {
     throw new Error(
       "--engine blood serves static sites only. Use the default Bun engine for live pages and API endpoints.",
@@ -275,15 +255,7 @@ export async function startBlood(root: string, port: number, workersSetting?: st
   const indexPath = await prepareBloodIndex(root);
   const binary = await resolveBloodBinary(root);
 
-  let count = 1;
-  if (workersSetting) {
-    count = workersSetting === "max" ? navigator.hardwareConcurrency : Number(workersSetting);
-    if (!Number.isSafeInteger(count) || count < 1) throw new Error('WORKERS must be a positive number or "max"');
-    if (process.platform !== "linux" && count > 1) {
-      console.warn("WORKERS needs Linux. Starting one process.");
-      count = 1;
-    }
-  }
+  const count = workersSetting ? parseWorkerCount(workersSetting) : 1;
 
   const listenPort = port || freePort(host);
   const reuse = count > 1;

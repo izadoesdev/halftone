@@ -2,7 +2,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { assetPrefix, devScript, errorOutputs, manifestPath, resolveSiteEntry } from "./build";
-import { asset, httpCache } from "./delivery";
+import { asset, fileHeaders, httpCache } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { match, serverRoutes, type Route } from "./live";
 import { waterfall } from "./report";
@@ -112,13 +112,56 @@ function rewriteRequest(req: Request, url: URL, pathname: string, search: string
   });
 }
 
-function fileHeaders(key: string, localAssetPrefix = assetPrefix, revalidate = "no-cache") {
-  const immutable = key.startsWith(localAssetPrefix) || key.startsWith(assetPrefix);
-  return {
-    "Content-Type": Bun.file(key).type,
-    "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
-    "X-Content-Type-Options": "nosniff",
-  };
+type PreparedRequest =
+  | { kind: "response"; response: Response }
+  | { kind: "miss" }
+  | {
+      kind: "dispatch";
+      originalPath: string;
+      effectivePath: string;
+      effectiveReq: Request;
+      effectiveUrl: URL;
+      finish: (response: Response) => Response;
+    };
+
+async function prepareRequest(
+  req: Request,
+  url: URL,
+  config: ResolvedConfig,
+  rules: CompiledRules,
+): Promise<PreparedRequest> {
+  const reads = req.method === "GET" || req.method === "HEAD";
+  const base = resolveBasePath(url.pathname, url.search, config);
+  if (base.kind === "miss") return { kind: "miss" };
+  if (base.kind === "redirect") {
+    return { kind: "response", response: reads || req.method === "POST" ? redirectTo(base.location) : methodError.clone() };
+  }
+  const originalPath = base.internalPath;
+  const redirected = evaluateRedirects(rules, req, url, originalPath, config.basePath);
+  if (redirected) return { kind: "response", response: applyHeaders(redirected, rules, req, url, originalPath) };
+
+  let effectivePath = originalPath;
+  let effectiveReq = req;
+  let effectiveUrl = url;
+  const rewritten = evaluateRewrites(rules, req, url, originalPath);
+  if (rewritten) {
+    if (rewritten.kind === "invalid") {
+      return {
+        kind: "response",
+        response: new Response("Invalid rewrite target", { status: 400, headers: { "Cache-Control": "no-store" } }),
+      };
+    }
+    if (rewritten.kind === "proxy") {
+      const proxied = await proxyRewrite(req, rewritten.url);
+      return { kind: "response", response: applyHeaders(proxied, rules, req, url, originalPath) };
+    }
+    effectivePath = rewritten.pathname;
+    effectiveReq = rewriteRequest(req, url, rewritten.pathname, rewritten.search, config.basePath);
+    effectiveUrl = new URL(effectiveReq.url);
+  }
+  const finish = (response: Response) =>
+    applyHeaders(response, rules, effectiveReq, effectiveUrl, originalPath, effectivePath);
+  return { kind: "dispatch", originalPath, effectivePath, effectiveReq, effectiveUrl, finish };
 }
 
 // Bun prints a failed bundle once and then inspects it as an empty string, but its parts stay readable.
@@ -281,8 +324,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     const snapshot = await site.load();
     builds.set(req, snapshot.id);
     const { config, rules } = snapshot;
-    const base = resolveBasePath(path, url.search, config);
-    if (base.kind === "miss") {
+    const prepared = await prepareRequest(req, url, config, rules);
+    if (prepared.kind === "miss") {
       const fallback = snapshot.files.get("/404.html");
       return fallback
         ? new Response(fallback, {
@@ -291,34 +334,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
           })
         : missing.clone();
     }
-    if (base.kind === "redirect") {
-      return reads || req.method === "POST" ? redirectTo(base.location) : methodError.clone();
-    }
-    const originalPath = base.internalPath;
+    if (prepared.kind === "response") return prepared.response;
+    const { originalPath, effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
     if (originalPath === manifestPath) return missing.clone();
-
-    const redirected = evaluateRedirects(rules, req, url, originalPath, config.basePath);
-    if (redirected) return applyHeaders(redirected, rules, req, url, originalPath);
-
-    let effectivePath = originalPath;
-    let effectiveReq = req;
-    let effectiveUrl = url;
-    const rewritten = evaluateRewrites(rules, req, url, originalPath);
-    if (rewritten) {
-      if (rewritten.kind === "invalid") {
-        return new Response("Invalid rewrite target", { status: 400, headers: { "Cache-Control": "no-store" } });
-      }
-      if (rewritten.kind === "proxy") {
-        const proxied = await proxyRewrite(req, rewritten.url);
-        return applyHeaders(proxied, rules, req, url, originalPath);
-      }
-      effectivePath = rewritten.pathname;
-      effectiveReq = rewriteRequest(req, url, rewritten.pathname, rewritten.search, config.basePath);
-      effectiveUrl = new URL(effectiveReq.url);
-    }
-
-    const finish = (response: Response) =>
-      applyHeaders(response, rules, effectiveReq, effectiveUrl, originalPath, effectivePath);
 
     if (effectivePath === manifestPath) return finish(missing.clone());
     const assetAfterLoad = site.asset(effectivePath);
@@ -550,37 +568,10 @@ export async function start(root: string, port: number, reusePort = false) {
   async function dispatchUnified(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const reads = req.method === "GET" || req.method === "HEAD";
-    const base = resolveBasePath(url.pathname, url.search, config);
-    if (base.kind === "miss") {
-      return reads ? fallback(req) : methodError.clone();
-    }
-    if (base.kind === "redirect") {
-      return reads || req.method === "POST" ? redirectTo(base.location) : methodError.clone();
-    }
-    const originalPath = base.internalPath;
-
-    const redirected = evaluateRedirects(rules, req, url, originalPath, config.basePath);
-    if (redirected) return applyHeaders(redirected, rules, req, url, originalPath);
-
-    let effectivePath = originalPath;
-    let effectiveReq = req;
-    let effectiveUrl = url;
-    const rewritten = evaluateRewrites(rules, req, url, originalPath);
-    if (rewritten) {
-      if (rewritten.kind === "invalid") {
-        return new Response("Invalid rewrite target", { status: 400, headers: { "Cache-Control": "no-store" } });
-      }
-      if (rewritten.kind === "proxy") {
-        const proxied = await proxyRewrite(req, rewritten.url);
-        return applyHeaders(proxied, rules, req, url, originalPath);
-      }
-      effectivePath = rewritten.pathname;
-      effectiveReq = rewriteRequest(req, url, rewritten.pathname, rewritten.search, config.basePath);
-      effectiveUrl = new URL(effectiveReq.url);
-    }
-
-    const finish = (response: Response) =>
-      applyHeaders(response, rules, effectiveReq, effectiveUrl, originalPath, effectivePath);
+    const prepared = await prepareRequest(req, url, config, rules);
+    if (prepared.kind === "miss") return reads ? fallback(req) : methodError.clone();
+    if (prepared.kind === "response") return prepared.response;
+    const { effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
 
     const verb = req.method === "HEAD" ? "GET" : req.method;
     const fixed = fixedMap.get(effectivePath);

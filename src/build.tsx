@@ -2,19 +2,19 @@
 import { resolve } from "node:path";
 import { statSync } from "node:fs";
 import { Fragment, type ComponentChildren, type VNode } from "preact";
-import { enableJsxPrecompile } from "./jsx-precompile";
+import { enableJsxPrecompile, escapeHtml } from "./jsx-precompile";
 import { renderToString, renderToStringAsync } from "preact-render-to-string";
 import { hash } from "./cache";
 import { createImageCache, media, type Media } from "./images";
 import { reportBuild } from "./report";
 import { refreshBundle, refreshRuntime } from "./refresh";
-import { compileRules, resolveConfig, type ResolvedConfig } from "./rules";
+import { assetPrefix, compileRules, resolveConfig, type ResolvedConfig } from "./rules";
 import { Deferred, IdScope, Islands, type Mode } from "./internal";
 import type { Layout, Page, Site, View } from "./index";
 
 export { cacheJSON } from "./cache";
 export type Files = Map<string, Blob>;
-export const assetPrefix = "/_bloodjet/";
+export { assetPrefix };
 export const manifestPath = "/.bloodjet";
 export const devScript = assetPrefix + "dev.js";
 export const errorPages = new Set(["/401", "/403", "/404", "/500"]);
@@ -241,12 +241,6 @@ function canonicalUrl(pagePath: string, origin: string, config: ResolvedConfig) 
 }
 
 const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();document.currentScript.remove();window.$mount&&$mount(d)}</script>`;
-
-const entities = /["&<]/;
-function escapeHtml(value: string) {
-  if (!value || !entities.test(value)) return value;
-  return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
-}
 
 function renderVNode(vnode: VNode, context?: object): string | Promise<string> {
   try {

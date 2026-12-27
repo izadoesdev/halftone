@@ -28,14 +28,22 @@ export function tellWorkers(path: string) {
   return promise;
 }
 
-/** Start one server process per CPU, replace any that crash and stop them together. */
-export async function runWorkers(setting: string, port: number) {
+/** Parse WORKERS (positive integer or "max") and cap to 1 on non-Linux hosts. */
+export function parseWorkerCount(setting: string): number {
   const count = setting === "max" ? navigator.hardwareConcurrency : Number(setting);
   if (!Number.isSafeInteger(count) || count < 1) throw new Error('WORKERS must be a positive number or "max"');
-  if (!port) throw new Error("WORKERS needs a fixed PORT");
   // Only Linux spreads connections between processes that share a port.
-  const total = process.platform === "linux" ? count : 1;
-  if (total < count) console.warn("WORKERS needs Linux. Starting one process.");
+  if (process.platform !== "linux" && count > 1) {
+    console.warn("WORKERS needs Linux. Starting one process.");
+    return 1;
+  }
+  return count;
+}
+
+/** Start one server process per CPU, replace any that crash and stop them together. */
+export async function runWorkers(setting: string, port: number) {
+  const total = parseWorkerCount(setting);
+  if (!port) throw new Error("WORKERS needs a fixed PORT");
 
   type Child = Bun.Subprocess<"ignore", "inherit", "inherit">;
   const children = new Set<Child>();

@@ -235,12 +235,36 @@ export function privatePage(
   return response;
 }
 
+export function mergeVary(existing: string | null, added: string | null): string | null {
+  if (!added) return existing;
+  if (!existing) return added;
+  const seen = new Set(existing.split(",").map((v) => v.trim().toLowerCase()));
+  const out = [existing];
+  for (const token of added.split(",")) {
+    const trimmed = token.trim();
+    if (trimmed && !seen.has(trimmed.toLowerCase())) {
+      seen.add(trimmed.toLowerCase());
+      out.push(trimmed);
+    }
+  }
+  return out.join(", ");
+}
+
+export function fileHeaders(key: string, localAssetPrefix = "/_bloodjet/", revalidate = "no-cache") {
+  const immutable = key.startsWith(localAssetPrefix) || key.startsWith("/_bloodjet/");
+  return {
+    "Content-Type": Bun.file(key).type,
+    "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
+    "X-Content-Type-Options": "nosniff",
+  };
+}
+
 export function setHeaders(headers: Headers, extra: HeadersInit) {
   const added = new Headers(extra);
   for (const cookie of added.getSetCookie()) headers.append("Set-Cookie", cookie);
   added.delete("Set-Cookie");
   // Compression still depends on Accept-Encoding when a page adds its own Vary.
-  const vary = [headers.get("Vary"), added.get("Vary")].filter(Boolean).join(", ");
+  const vary = mergeVary(headers.get("Vary"), added.get("Vary"));
   added.forEach((value, name) => headers.set(name, value));
   if (vary) headers.set("Vary", vary);
 }
