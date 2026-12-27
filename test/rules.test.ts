@@ -41,7 +41,7 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
     "site.tsx",
     `export default {
       redirects: [
-        { from: "/legacy/:slug", to: "/posts/$slug/", status: 301 },
+        { from: "/legacy/:slug", to: "/posts/:slug/", status: 301 },
         { from: "/docs-old/*rest", to: "/guides/:rest", status: 308 },
         { from: "/vip", to: "/vip-lounge/", status: 302, when: {
           headers: { "x-tier": "gold" },
@@ -49,8 +49,8 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
           query: { invite: "1" },
           host: "vip.example.test",
         }},
-        { from: "/go/*rest", to: "/$rest", status: 307 },
-        { from: "/raw/:target", to: "$target", status: 307 },
+        { from: "/go/*rest", to: "/:rest", status: 307 },
+        { from: "/raw/:target", to: ":target", status: 307 },
       ],
       pages: [
         { path: "/", title: "Home", body: "Home" },
@@ -136,10 +136,10 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
     "site.tsx",
     `export default {
       rewrites: [
-        { from: "/alias/:name", to: "/target/$name/" },
+        { from: "/alias/:name", to: "/target/:name/" },
         { from: "/loop-a", to: "/loop-b" },
         { from: "/loop-b", to: "/loop-a" },
-        { from: "/proxy/*rest", to: "${upstream.url.origin}/up/$rest" },
+        { from: "/proxy/*rest", to: "${upstream.url.origin}/up/:rest" },
       ],
       headers: [
         { match: "/*", set: { "X-Global": "1", "X-Override": "first", Vary: "X-Lang" } },

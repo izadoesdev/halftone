@@ -55,7 +55,7 @@ const VALID_REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const BASE_PATH_RE = /^\/(?:[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)$/;
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HTTP_SCHEME_RE = /^https?:\/\//i;
-const PARAM_TOKEN_RE = /(?:\$|:)([a-zA-Z_]\w*)/g;
+const PARAM_TOKEN_RE = /:([a-zA-Z_]\w*)/g;
 
 const HOP_BY_HOP = new Set([
   "connection",
