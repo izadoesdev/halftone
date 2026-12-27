@@ -29,7 +29,8 @@
     "./build": "./src/public-build.ts",
     "./prefetch": "./src/prefetch.ts",
     "./server": "./src/public-server.ts",
-    "./seo": "./src/seo-entry.ts"
+    "./seo": "./src/seo-entry.ts",
+    "./mcp": "./src/mcp.ts"
   },
   "files": [
     "src",
