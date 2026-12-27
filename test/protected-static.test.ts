@@ -110,16 +110,18 @@ test("Site.middleware protects static pages, .md twins, Accept: text/markdown, H
   expect(report.issues.some((i) => i.kind === "private-sitemap-candidate" && i.page === "/members/")).toBe(true);
 });
 
-test("Site.middlewareMatch keeps unmatched public static pages fast & public, omits page text from llms.txt, and honors explicit llms.full: true", async () => {
+test("Site.middleware { match, handle } keeps unmatched public static pages fast & public, omits page text from llms.txt, and honors explicit llms.full: true", async () => {
   await write(
     "site.tsx",
     `import { unauthorized, type Site } from "bloodjet";
     export default {
       origin: "https://acme.example",
-      middlewareMatch: ["/members/*"],
-      middleware(req, _ctx, next) {
-        if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
-        return next();
+      middleware: {
+        match: ["/members/*"],
+        handle(req, _ctx, next) {
+          if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
+          return next();
+        },
       },
       llms: { full: true },
       pages: [
@@ -170,12 +172,14 @@ test("middleware protects static pages with basePath and trailingSlash: false, a
       origin: "https://acme.example",
       basePath: "/app",
       trailingSlash: false,
-      middlewareMatch: ["/members/*"],
-      middleware(req, _ctx, next) {
-        if (new URL(req.url).pathname.startsWith("/app/members") && req.headers.get("authorization") !== "Bearer ok") {
-          return unauthorized;
-        }
-        return next();
+      middleware: {
+        match: ["/members/*"],
+        handle(req, _ctx, next) {
+          if (new URL(req.url).pathname.startsWith("/app/members") && req.headers.get("authorization") !== "Bearer ok") {
+            return unauthorized;
+          }
+          return next();
+        },
       },
       pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
@@ -220,8 +224,10 @@ test("static-host builds (VERCEL=1) fail with one clear line when Site.middlewar
     "site.tsx",
     `import { unauthorized, type Site } from "bloodjet";
     export default {
-      middleware: (req, _ctx, next) => (req.headers.get("cookie") === "s=1" ? next() : unauthorized),
-      middlewareMatch: ["/members/*"],
+      middleware: {
+        match: ["/members/*"],
+        handle: (req, _ctx, next) => (req.headers.get("cookie") === "s=1" ? next() : unauthorized),
+      },
       pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         { path: "/members/", meta: { title: "Members" }, body: <main><h1>Members</h1><p>STATICSECRET</p></main> },
@@ -263,8 +269,7 @@ test("static-host builds (VERCEL=1) fail with one clear line when Site.middlewar
     "site.tsx",
     `import { unauthorized, type Site } from "bloodjet";
     export default {
-      middleware: () => unauthorized,
-      middlewareMatch: ["/live/*"],
+      middleware: { match: ["/live/*"], handle: () => unauthorized },
       pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         { path: "/live/", meta: { title: "Live" }, body: null, render: () => <p>ok</p> },
@@ -289,8 +294,7 @@ test("middlewareMatch fails closed on malformed percent-encoding and omits llms-
     `import { unauthorized, type Site } from "bloodjet";
     export default {
       origin: "https://acme.example",
-      middlewareMatch: ["/members/*"],
-      middleware: () => unauthorized,
+      middleware: { match: ["/members/*"], handle: () => unauthorized },
       pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         { path: "/about/", meta: { title: "About" }, body: <main><h1>About</h1></main> },
@@ -310,10 +314,12 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
     `import { unauthorized, type Site } from "bloodjet";
     export default {
       origin: "https://example.com",
-      middlewareMatch: ["/members/*", "/account/*", "/shared/*"],
-      middleware(req, _ctx, next) {
-        if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
-        return next();
+      middleware: {
+        match: ["/members/*", "/account/*", "/shared/*"],
+        handle(req, _ctx, next) {
+          if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
+          return next();
+        },
       },
       pages: [
         { path: "/", meta: { title: "Home" }, body: "PUBLIC" },

@@ -1,0 +1,33 @@
+import { isAbsolute, relative } from "node:path";
+
+const EXP = /^((bloodjet\/)?server-only|bloodjet\/(env|server|build))$/;
+const OWN = /(^|\/)src\/(server-only|env)\.ts$/;
+const CONV = /(^|\/)server\/|\.server(\.[^/]+)*$/;
+const norm = (p: string) => p.replaceAll("\\", "/").split(/[?#]/, 1)[0];
+const rel = (p: string, r: string) => (isAbsolute(p) ? relative(r, p).replaceAll("\\", "/") : p);
+const deny = (p: string, by?: string): never => {
+  throw new Error(`Server-only "${p}" in browser${by ? ` (${by})` : ""}`);
+};
+const conv = (p: string, r: string) => !p.includes("node_modules/") && CONV.test(rel(p, r));
+
+export const assertServerOnly = () => {
+  if ((process as any).browser || (typeof window !== "undefined" && typeof Bun === "undefined"))
+    throw new Error("Server-only in browser");
+};
+assertServerOnly();
+
+export const serverOnlyPlugin = (root = process.cwd()): Bun.BunPlugin => ({
+  name: "bloodjet-server-only",
+  target: "browser",
+  setup(b) {
+    b.onResolve({ filter: /server|bloodjet\/(env|build)/ }, ({ path, importer }) => {
+      const p = norm(path);
+      if (EXP.test(p) || OWN.test(p) || (!norm(importer).includes("/node_modules/") && conv(p, root)))
+        deny(path, importer);
+    });
+    b.onLoad({ filter: /server|src[\\/]env\.ts$/ }, ({ path }) => {
+      const p = norm(path);
+      if (OWN.test(p) || conv(p, root)) deny(OWN.test(p) ? path : rel(p, root));
+    });
+  },
+});

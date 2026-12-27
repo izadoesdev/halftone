@@ -43,5 +43,5 @@ Add `action(request, ctx)` to a live page. `<form method="post">` works with zer
 ## API Endpoints & Middleware
 
 - Place HTTP handlers in `api/items.ts` or `api/items/[id].ts`, exporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`.
-- `Site.middleware` wraps **static pages, live pages (`render`), their `.md` twins, `/llms.txt`, `/llms-full.txt`, and `api/` endpoints** (hashed assets under `/_bloodjet/` bypass middleware). Set `Site.middlewareMatch: ["/members/*", "/api/*"]` to keep unmatched public static pages on the fast public path.
+- `Site.middleware` wraps **static pages, live pages (`render`), their `.md` twins, `/llms.txt`, `/llms-full.txt`, and `api/` endpoints** (hashed assets under `/_bloodjet/` bypass middleware). Pass `Site.middleware: { match: ["/members/*", "/api/*"], handle(req, ctx, next) { ... } }` to keep unmatched public static pages on the fast public path.
 - **Important for auth-protected live routes:** Bloodjet cannot know statically which live routes your middleware blocks. Always add `meta: { robots: { index: false } }` to private/logged-in live pages (e.g. `/account/`) so they are excluded from `sitemap.xml` and never indexed. Both `/account/` and `/account.md` run through `middleware` at the canonical `/account/` path.

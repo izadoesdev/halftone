@@ -7,7 +7,9 @@ import type { Page } from "./index";
 import { toMarkdownPath } from "./negotiate";
 import { clientPropsDecoder } from "./props";
 import { reactCompatPlugin } from "./compat";
+import { secretGuard } from "./internal";
 import { refreshBundle, refreshRuntime } from "./refresh";
+import { serverOnlyPlugin } from "./server-only";
 import {
   assetPrefix,
   document,
@@ -91,7 +93,12 @@ function bootstrap(entry: string, clients: Client[], live = false) {
 }
 
 export type Bundle = { urls: string[]; files: Files; inputs: Set<string> };
-type BundleOptions = { publicAssetPrefix?: string; localAssetPrefix?: string; sourcemap?: boolean };
+type BundleOptions = {
+  root?: string;
+  publicAssetPrefix?: string;
+  localAssetPrefix?: string;
+  define?: Record<string, string>;
+};
 
 function formatBuildError(error: unknown, root: string): Error {
   const list = error instanceof AggregateError && error.errors.length ? error.errors : [error];
@@ -159,14 +166,18 @@ async function bundle(
       files: { ...assets, ...code },
       modulePreload,
       target: "browser",
+      env: "disable",
+      define: options?.define,
+      plugins: code
+        ? [serverOnlyPlugin(options?.root || root), reactCompatPlugin(root || process.cwd(), "browser")]
+        : [serverOnlyPlugin(options?.root || root)],
       jsx: { development: false },
       minify: true,
-      sourcemap: options?.sourcemap ? "external" : "none",
+      sourcemap: "none",
       splitting: !!code,
       external: code ? [] : ["/*"],
       publicPath: pub,
       naming: { entry: name, asset: name, chunk: name },
-      plugins: code ? [reactCompatPlugin(root || process.cwd(), "browser")] : undefined,
     }));
   } catch (error) {
     throw formatBuildError(error, root);
@@ -212,20 +223,6 @@ export const createBuildCache = () => ({
   assets: "",
 });
 type BuildCache = ReturnType<typeof createBuildCache>;
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, path: string): Promise<T> {
-  promise.catch(() => {});
-  let timer: Timer | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`Static generation timed out for ${path} after ${timeoutMs}ms`)),
-        timeoutMs,
-      );
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
 
 const withNewline = (s: string) => (s.endsWith("\n") ? s : s + "\n");
 const textBlob = (s: string, type?: string) => (type ? new Blob([s], { type }) : new Blob([s]));
@@ -277,11 +274,13 @@ export async function compile(
     ["maxClientBytes", site.maxClientBytes],
   ] as const)
     if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new Error(`${k} must be a non-negative integer`);
-
+  const budget = site.maxClientBytes;
+  const publicDefines = site.env?.publicDefines();
   const bundleOptions: BundleOptions = {
+    root,
     publicAssetPrefix: config.publicAssetPrefix,
     localAssetPrefix: config.localAssetPrefix,
-    sourcemap: config.productionBrowserSourceMaps && !next,
+    define: publicDefines,
   };
   if (next) next.assets = hash(JSON.stringify([assets, bundleOptions]));
   const reusable =
@@ -301,7 +300,7 @@ export async function compile(
         old && !updates.some((path) => old.inputs.has(path))
           ? old
           : clients && runtime
-            ? await refreshBundle(root, entry, assets, clients, runtime)
+            ? await refreshBundle(root, entry, assets, clients, runtime, publicDefines)
             : await bundle(entry, assets, clients && bootstrap(entry, clients, live), false, bundleOptions, root);
       next?.bundles.set(key, built);
       for (const [u, f] of built.files) files.set(u, f);
@@ -363,11 +362,9 @@ export async function compile(
     return { page, output };
   });
 
-  const timeoutMs = config.staticGeneration?.timeoutMs;
-  const maxConcurrency = Math.max(1, config.staticGeneration?.concurrency ?? validatedPages.length);
+  const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
   await mapPool(validatedPages, maxConcurrency, async ({ page, output }) => {
-    const job = document(root, site, page, manifest, build);
-    const built = timeoutMs !== undefined ? await withTimeout(job, timeoutMs, page.path) : await job;
+    const built = await document(root, site, page, manifest, build);
     if (!built.blob) throw new Error("Missing static document");
     let js = built.inlineBytes ?? 0;
     for (const u of built.urls ?? []) if (u.endsWith(".js")) js += files.get(toLocalKey(u))!.size;
@@ -529,6 +526,18 @@ export async function compile(
   if (report || (!cache && site.maxTransferBytes !== undefined))
     await reportBuild(root, new Map([...files, ...patterns]), paths, site, build.publicPaths, fast ? 9 : 11);
   if (!cache) await images.prune();
+  const guard = secretGuard();
+  if (guard) {
+    const textRe = /\.(?:m?[jt]s|cjs|css|map|json|html|md|txt|xml|webmanifest)$/i;
+    for (const [filePath, blob] of files) {
+      if (!textRe.test(filePath)) continue;
+      const leaked = guard.find(await blob.text());
+      if (leaked)
+        throw new Error(
+          `Build blocked: "${filePath}" contains server secret "${leaked}". Remove it from client or static output.`,
+        );
+    }
+  }
   if (cache && next) Object.assign(cache, next);
   return files;
 }
@@ -557,7 +566,7 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
     const hit = protectedStatic.length ? STATIC_HOSTS.find(([k, v]) => Bun.env[k] === v) : undefined;
     if (hit)
       throw new Error(
-        `Site.middleware covers static page(s) (${protectedStatic.join(", ")}), which static hosting (${hit[0]}=${hit[1]}) cannot protect. Serve with "bloodjet start", add render() to those pages, or narrow Site.middlewareMatch.`,
+        `Site.middleware covers static page(s) (${protectedStatic.join(", ")}), which static hosting (${hit[0]}=${hit[1]}) cannot protect. Serve with "bloodjet start", add render() to those pages, or scope Site.middleware with { match, handle }.`,
       );
     files = await graph.run(runCompile, root, { report: !options?.json, fast: options?.fast });
   }

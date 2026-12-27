@@ -22,7 +22,8 @@
   "type": "module",
   "sideEffects": [
     "*.css",
-    "./src/refresh.client.ts"
+    "./src/refresh.client.ts",
+    "./src/server-only.ts"
   ],
   "exports": {
     ".": "./src/index.tsx",
@@ -30,7 +31,9 @@
     "./prefetch": "./src/prefetch.ts",
     "./server": "./src/public-server.ts",
     "./seo": "./src/seo-entry.ts",
-    "./mcp": "./src/mcp.ts"
+    "./mcp": "./src/mcp.ts",
+    "./env": "./src/env.ts",
+    "./server-only": "./src/server-only.ts"
   },
   "files": [
     "src",

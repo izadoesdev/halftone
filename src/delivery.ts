@@ -176,26 +176,26 @@ function stream(html: string, parts: Parts, gzip: boolean, signal?: AbortSignal)
   }, onCancel);
 }
 
-const privNoComp = {
+const privatePlainBase = {
   "Content-Type": "text/html;charset=utf-8",
   "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
+  Vary: "Accept-Encoding",
 };
-const privPlain = { ...privNoComp, Vary: "Accept-Encoding" };
-const H_PLAIN = new Headers(privPlain),
-  H_GZIP = new Headers({ ...privPlain, "Content-Encoding": "gzip" });
-const H_PLAIN_S = new Headers({ ...privPlain, "X-Accel-Buffering": "no" }),
-  H_GZIP_S = new Headers({ ...privPlain, "Content-Encoding": "gzip", "X-Accel-Buffering": "no" });
-const H_NOCOMP = new Headers(privNoComp),
-  H_NOCOMP_S = new Headers({ ...privNoComp, "X-Accel-Buffering": "no" });
+const privatePlainHeaders = new Headers(privatePlainBase);
+const privateGzipHeaders = new Headers({ ...privatePlainBase, "Content-Encoding": "gzip" });
+const privatePlainStreamHeaders = new Headers({ ...privatePlainBase, "X-Accel-Buffering": "no" });
+const privateGzipStreamHeaders = new Headers({
+  ...privatePlainBase,
+  "Content-Encoding": "gzip",
+  "X-Accel-Buffering": "no",
+});
 
 export type PrivateHeaderSet = {
   plain: Headers;
   gzip: Headers;
   plainStream: Headers;
   gzipStream: Headers;
-  noCompress: Headers;
-  noCompressStream: Headers;
 };
 export function createPrivateHeaderSet(extra: HeadersInit): PrivateHeaderSet {
   const bake = (base: Headers) => {
@@ -204,35 +204,31 @@ export function createPrivateHeaderSet(extra: HeadersInit): PrivateHeaderSet {
     return h;
   };
   return {
-    plain: bake(H_PLAIN),
-    gzip: bake(H_GZIP),
-    plainStream: bake(H_PLAIN_S),
-    gzipStream: bake(H_GZIP_S),
-    noCompress: bake(H_NOCOMP),
-    noCompressStream: bake(H_NOCOMP_S),
+    plain: bake(privatePlainHeaders),
+    gzip: bake(privateGzipHeaders),
+    plainStream: bake(privatePlainStreamHeaders),
+    gzipStream: bake(privateGzipStreamHeaders),
   };
 }
-
-const negotiateGzip = (req: Request, allowGzip: boolean) => {
-  const ae = req.headers.get("accept-encoding");
-  return allowGzip
-    ? choose(ae, "identity", undefined, "gzip")
-    : ae?.includes(";")
-      ? choose(ae, "identity")
-      : "identity";
-};
-
-export function privateMarkdown(req: Request, markdown: string, status = 200, extra?: HeadersInit, compress = true) {
-  const headers = new Headers({ ...privNoComp, "Content-Type": "text/markdown; charset=utf-8" });
+export function privateMarkdown(req: Request, markdown: string, status = 200, extra?: HeadersInit) {
+  const headers = new Headers({
+    "Content-Type": "text/markdown; charset=utf-8",
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+    Vary: "Accept-Encoding",
+  });
   let body: BodyInit | null = markdown;
-  if (compress) {
-    headers.set("Vary", "Accept-Encoding");
-    const fmt = negotiateGzip(req, markdown.length >= 512);
-    if (!fmt) return unacceptable();
-    if (fmt === "gzip") {
-      body = Bun.gzipSync(markdown, { level: 1 });
-      headers.set("Content-Encoding", "gzip");
-    }
+  const ae = req.headers.get("accept-encoding");
+  const format =
+    markdown.length >= 512
+      ? choose(ae, "identity", undefined, "gzip")
+      : ae?.includes(";")
+        ? choose(ae, "identity")
+        : "identity";
+  if (!format) return unacceptable();
+  if (format === "gzip") {
+    body = Bun.gzipSync(markdown, { level: 1 });
+    headers.set("Content-Encoding", "gzip");
   }
   if (extra) setHeaders(headers, extra);
   return new Response(req.method === "HEAD" ? null : body, { status, headers });
@@ -243,25 +239,18 @@ export function privatePage(
   { html, parts }: { html: string; parts?: Parts },
   status = 200,
   extra?: HeadersInit,
-  compress = true,
   prebaked?: PrivateHeaderSet,
 ) {
-  if (!compress) {
-    const body = parts ? stream(html, parts, false, req.signal) : html;
-    const headers = prebaked
-      ? parts
-        ? prebaked.noCompressStream
-        : prebaked.noCompress
-      : parts
-        ? H_NOCOMP_S
-        : H_NOCOMP;
-    const response = new Response(body as BodyInit, { status, headers });
-    if (extra) setHeaders(response.headers, extra);
-    return response;
-  }
-  const fmt = negotiateGzip(req, parts !== undefined || html.length >= 512);
-  if (!fmt) return unacceptable();
-  const gzip = fmt === "gzip";
+  // Compress live HTML with fast gzip. Streamed pages can grow past the shell size.
+  const ae = req.headers.get("accept-encoding");
+  const canGzip = parts !== undefined || html.length >= 512;
+  const format = canGzip
+    ? choose(ae, "identity", undefined, "gzip")
+    : ae && ae.includes(";")
+      ? choose(ae, "identity")
+      : "identity";
+  if (!format) return unacceptable();
+  const gzip = format === "gzip";
   const body = parts ? stream(html, parts, gzip, req.signal) : gzip ? Bun.gzipSync(html, { level: 1 }) : html;
   const headers = prebaked
     ? parts
@@ -273,11 +262,11 @@ export function privatePage(
         : prebaked.plain
     : parts
       ? gzip
-        ? H_GZIP_S
-        : H_PLAIN_S
+        ? privateGzipStreamHeaders
+        : privatePlainStreamHeaders
       : gzip
-        ? H_GZIP
-        : H_PLAIN;
+        ? privateGzipHeaders
+        : privatePlainHeaders;
   const response = new Response(body as BodyInit, { status, headers });
   if (extra) setHeaders(response.headers, extra);
   return response;
@@ -365,18 +354,10 @@ function partial(request: Headers, body: Blob, headers: Headers) {
   return res;
 }
 
-export type AssetOptions = { compress?: boolean };
-
-async function snapshot(
-  cache: Cache | undefined,
-  file: Blob,
-  headers: Record<string, string>,
-  status: number,
-  options?: AssetOptions,
-) {
-  const allowCompress = options?.compress ?? true,
-    bytes = new Uint8Array(await file.arrayBuffer()),
-    hash = key(bytes);
+// Keep temporary input buffers out of the long-lived request handler's closure.
+async function snapshot(cache: Cache | undefined, file: Blob, headers: Record<string, string>, status: number) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const hash = key(bytes);
   const mtime = "lastModified" in file ? Number(file.lastModified) : NaN;
   const modified = mtime <= Date.now() ? Math.floor(mtime / 1000) * 1000 : NaN;
   let type = file.type;
@@ -385,7 +366,7 @@ async function snapshot(
     if (k.toLowerCase() === "content-type") type = v;
     else metadata[k] = v;
   }
-  const canCompress = allowCompress && !!cache && compressible(bytes.length, type);
+  const canCompress = !!cache && compressible(bytes.length, type);
   const existingVary = metadata.Vary ?? metadata.vary ?? null;
   if ("vary" in metadata) delete metadata.vary;
   const varyVal = canCompress ? mergeVary(existingVary, "Accept-Encoding") : existingVary;
@@ -420,19 +401,13 @@ async function snapshot(
     return representation(data, stored?.digest ?? key(data), encoding);
   };
   const [br, gzip] = await Promise.all([variant("br", "br"), variant("gz", "gzip")]);
-  return { body, plain, br, gzip, modified, allowCompress };
+  return { body, plain, br, gzip, modified };
 }
 
-export async function asset(
-  cache: Cache | undefined,
-  file: Blob,
-  headers: Record<string, string>,
-  status = 200,
-  options?: AssetOptions,
-) {
-  const { body, plain, br, gzip, modified, allowCompress } = await snapshot(cache, file, headers, status, options);
+export async function asset(cache: Cache | undefined, file: Blob, headers: Record<string, string>, status = 200) {
+  const { body, plain, br, gzip, modified } = await snapshot(cache, file, headers, status);
   return (req: Request) => {
-    const response = allowCompress ? choose(req.headers.get("accept-encoding"), plain, br, gzip) : plain;
+    const response = choose(req.headers.get("accept-encoding"), plain, br, gzip);
     if (!response) return unacceptable();
     if (status !== 200) return response.full.clone();
     const res = precondition(req.headers, response.tag, modified);

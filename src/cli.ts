@@ -3,6 +3,10 @@ import { resolve } from "node:path";
 import { version } from "../package.json";
 
 const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow"] as const;
+const redactCli = (msg: string) =>
+  (globalThis as Record<symbol, { redact(s: string): string } | undefined>)[Symbol.for("bloodjet.secrets")]?.redact(
+    msg,
+  ) ?? msg;
 
 function editDistance(a: string, b: string): number {
   const dp = Array.from({ length: b.length + 1 }, (_, j) => j);
@@ -32,30 +36,37 @@ function suggestCommand(input: string): string | undefined {
 }
 
 function parseArgs(argv: string[]) {
-  let engine = Bun.env.BLOODJET_ENGINE ?? "bun",
-    fast = false,
-    json = false,
-    agents = false,
-    help = false,
-    showVersion = false;
+  let engine = Bun.env.BLOODJET_ENGINE ?? "bun";
+  let engineFlag = false;
+  let fast = false;
+  let json = false;
+  let agents = false;
+  let help = false;
+  let showVersion = false;
   let unknownFlag: string | undefined;
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--help" || a === "-h") help = true;
-    else if (a === "--version" || a === "-v") showVersion = true;
-    else if (a === "--engine") engine = argv[++i] ?? "";
-    else if (a.startsWith("--engine=")) engine = a.slice(9);
-    else if (a === "--fast") fast = true;
-    else if (a === "--json") json = true;
-    else if (a === "--agents") agents = true;
-    else if (a.startsWith("-")) unknownFlag ??= a;
-    else positional.push(a);
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") help = true;
+    else if (arg === "--version" || arg === "-v") showVersion = true;
+    else if (arg === "--engine") {
+      engine = argv[++i] ?? "";
+      engineFlag = true;
+    } else if (arg.startsWith("--engine=")) {
+      engine = arg.slice("--engine=".length);
+      engineFlag = true;
+    } else if (arg === "--fast") fast = true;
+    else if (arg === "--json") json = true;
+    else if (arg === "--agents") agents = true;
+    else if (arg.startsWith("-")) {
+      unknownFlag ??= arg;
+    } else positional.push(arg);
   }
   return {
     command: positional[0],
     directory: positional[1] ?? ".",
     engine,
+    engineFlag,
     fast,
     json,
     agents,
@@ -92,30 +103,39 @@ if (import.meta.main) {
         await runIndexNowCli(rawArgv.slice(1), loadStartConfig);
       }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const msg = redactCli(error instanceof Error ? error.message : String(error));
       if (rawArgv.includes("--json")) console.log(JSON.stringify({ ok: false, error: msg }));
       else console.error(`bloodjet ${sub}: ${msg}`);
       process.exitCode = 2;
     }
     process.exit(process.exitCode ?? 0);
   }
-
-  const { command, directory, engine, fast, json, agents, help, showVersion, unknownFlag } = parseArgs(rawArgv);
-  const root = resolve(directory),
-    port = Number(Bun.env.PORT ?? 4381);
+  const { command, directory, engine, engineFlag, fast, json, agents, help, showVersion, unknownFlag } =
+    parseArgs(rawArgv);
+  const root = resolve(directory);
+  const port = Number(Bun.env.PORT ?? 4381);
   const isWorker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;
   const failCli = (error: unknown, fix: string, code = 1) => {
-    const msg = error instanceof Error ? error.message : String(error);
+    const msg = redactCli(error instanceof Error ? error.message : String(error));
     if (json) console.log(JSON.stringify({ ok: false, error: msg, where: root, fix }));
     else console.error(`bloodjet ${command ?? ""}: ${msg}\n  Where: ${root}\n  Fix: ${fix}`);
     process.exitCode = code;
   };
-
-  if (unknownFlag) failCli(`Unknown option: ${unknownFlag}`, 'Run "bloodjet --help" to see supported flags.');
-  else if (showVersion && !command)
-    console.log(json ? JSON.stringify({ ok: true, name: "bloodjet", version }) : version);
-  else if (help || !command) console.log(json ? JSON.stringify({ ok: true, version, commands: COMMANDS }) : HELP);
-  else if (command === "init") {
+  if (unknownFlag) {
+    failCli(`Unknown option: ${unknownFlag}`, 'Run "bloodjet --help" to see supported flags.', 1);
+  } else if (engineFlag && command && command !== "start") {
+    failCli(
+      `--engine is only supported on "bloodjet start"`,
+      'Omit --engine or use "bloodjet start --engine bun|blood".',
+      1,
+    );
+  } else if (showVersion && !command) {
+    if (json) console.log(JSON.stringify({ ok: true, name: "bloodjet", version }));
+    else console.log(version);
+  } else if (help || !command) {
+    if (json) console.log(JSON.stringify({ ok: true, version, commands: COMMANDS }));
+    else console.log(HELP);
+  } else if (command === "init") {
     try {
       await (await import("./init")).init(directory, { agentsOnly: agents, json });
     } catch (err) {
@@ -128,23 +148,23 @@ if (import.meta.main) {
     (await Bun.file(root + "/tsconfig.json").exists()) &&
     !(await Bun.file(process.cwd() + "/tsconfig.json").exists())
   ) {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        "--cwd",
-        root,
-        ...process.execArgv,
-        import.meta.path,
-        command,
-        root,
-        "--engine",
-        engine,
-        ...(fast ? ["--fast"] : []),
-        ...(json ? ["--json"] : []),
-      ],
-      { stdio: ["inherit", "inherit", "inherit"] },
-    );
-    const forward = (s: NodeJS.Signals) => child.kill(s);
+    // Bun reads tsconfig.json from the initial working directory, so re-launch with --cwd.
+    const args = [
+      process.execPath,
+      "--cwd",
+      root,
+      ...process.execArgv,
+      import.meta.path,
+      command,
+      root,
+      ...(command === "start" ? ["--engine", engine] : []),
+      ...(fast ? ["--fast"] : []),
+      ...(json ? ["--json"] : []),
+    ];
+    const child = Bun.spawn(args, {
+      stdio: ["inherit", "inherit", "inherit"],
+    });
+    const forward = (signal: NodeJS.Signals) => child.kill(signal);
     process.on("SIGTERM", forward);
     process.on("SIGINT", forward);
     process.exitCode = await child.exited;
@@ -152,7 +172,7 @@ if (import.meta.main) {
     try {
       await (await import("./build")).publish(root, { fast, json });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactCli(err instanceof Error ? err.message : String(err));
       if (!json && msg.startsWith("Site.middleware covers static")) {
         console.error(msg);
         process.exitCode = 1;
@@ -171,7 +191,7 @@ if (import.meta.main) {
       process.once("SIGTERM", shutdown);
       process.once("SIGINT", shutdown);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactCli(err instanceof Error ? err.message : String(err));
       if (json) console.log(JSON.stringify({ ok: false, error: msg }));
       else console.error(msg);
       process.exitCode = 1;

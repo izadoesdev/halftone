@@ -105,7 +105,6 @@ export async function runIndexNowCli(
     hasDir = false,
     key = Bun.env.INDEXNOW_KEY ?? "",
     host = "",
-    fromSitemap = false,
     dryRun = false,
     json = false;
   let keyLocation: string | undefined, endpoint: string | undefined;
@@ -117,7 +116,6 @@ export async function runIndexNowCli(
     else if (a === "--key-location") keyLocation = rawArgs[++i];
     else if (a === "--endpoint") endpoint = rawArgs[++i];
     else if (a === "--url" && rawArgs[i + 1]) urls.push(rawArgs[++i]);
-    else if (a === "--from-sitemap") fromSitemap = true;
     else if (a === "--dry-run") dryRun = true;
     else if (a === "--json") json = true;
     else if (!a.startsWith("-") && !hasDir) {
@@ -127,7 +125,7 @@ export async function runIndexNowCli(
   }
   const root = resolve(dir);
   const { config } = await loadConfig(root);
-  if (fromSitemap || !urls.length) urls.push(...(await readUrlsFromBuiltSitemaps(resolve(root, config.distDir))));
+  if (!urls.length) urls.push(...(await readUrlsFromBuiltSitemaps(resolve(root, config.distDir))));
   if (!host && urls.length) host = new URL(urls[0]).host;
   if (!key) throw new Error("Missing IndexNow key. Pass --key <key> or set INDEXNOW_KEY.");
   const result = await submitIndexNow({ host, key, urls, keyLocation, endpoint, dryRun });

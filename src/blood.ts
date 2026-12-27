@@ -40,7 +40,7 @@ export async function prepareBloodIndex(root: string) {
     if (!(error instanceof Error && error.message.startsWith("Could not find site.tsx"))) throw error;
   }
 
-  if (rules.hasAny || config.basePath || !config.trailingSlash || !config.compress)
+  if (rules.hasAny || config.basePath || !config.trailingSlash)
     throw new Error(
       "--engine blood supports default static sites only. Use the default Bun engine for custom basePath, trailingSlash, rules, or delivery options.",
     );

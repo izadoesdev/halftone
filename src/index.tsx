@@ -1,9 +1,10 @@
 /** @jsxImportSource preact */
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
+import type { DefinedEnv } from "./env";
 import { Deferred, IdScope, Islands, PersonalCtx, type DeferError, type Mode, type PersonalLoad } from "./internal";
 import { encodeProps } from "./props";
-import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, StaticGenerationConfig } from "./rules";
+import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition } from "./rules";
 
 import type { SiteFeedsConfig } from "./feeds";
 import type { LlmsConfig } from "./llms";
@@ -21,7 +22,6 @@ export type {
   RuleCondition,
   SiteFeedsConfig,
   SitemapConfig,
-  StaticGenerationConfig,
   UserAgentDetectionConfig,
   WebManifest,
 };
@@ -63,6 +63,7 @@ export type Middleware = (
 ) => Response | StatusSymbol | Promise<Response | StatusSymbol>;
 
 export type BodyAttrs = Record<string, string | boolean | undefined>;
+export type MiddlewareConfig = Middleware | { match?: readonly string[]; handle: Middleware };
 
 /** A live page that also sets its own metadata, status or headers. */
 export interface View {
@@ -143,10 +144,8 @@ export interface Site {
   /** Cross-fade between pages in browsers that support it. */
   viewTransitions?: boolean;
   layout?: Layout;
-  /** Runs around pages (static and live), their .md twins, llms.txt, and API endpoints. */
-  middleware?: Middleware;
-  /** Optional path patterns (e.g. ["/members/*", "/api/*"]) limiting where Site.middleware runs so other static pages stay fast and public. */
-  middlewareMatch?: readonly string[];
+  /** Runs around pages (static and live), their .md twins, llms.txt, and API endpoints. Pass { match, handle } to scope to specific paths. */
+  middleware?: MiddlewareConfig;
   /** Mount path prefix starting with "/" and without a trailing slash (e.g. "/app"). */
   basePath?: string;
   /** Prefix or absolute CDN origin for built assets (default "/_bloodjet/"). */
@@ -155,24 +154,18 @@ export interface Site {
   distDir?: string;
   /** Whether page routes end with a trailing slash (default true). */
   trailingSlash?: boolean;
-  /** Emitted as crossorigin on built script and stylesheet/modulepreload link tags. */
-  crossOrigin?: "anonymous" | "use-credentials";
   /** Additional origins permitted to connect to the dev live-reload WebSocket. */
   allowedDevOrigins?: string[];
-  /** Emit external source maps for production browser bundles. */
-  productionBrowserSourceMaps?: boolean;
   /** Maximum HTTP request body size in bytes passed to Bun.serve. */
   maxRequestBodySize?: number;
-  /** Enable HTTP response compression (default true). */
-  compress?: boolean;
-  /** Concurrency and per-page timeout controls for static generation during compile(). */
-  staticGeneration?: StaticGenerationConfig;
   /** Declarative HTTP redirects evaluated before route dispatch. */
   redirects?: RedirectRule[];
   /** Declarative internal or external proxy rewrites evaluated before route dispatch. */
   rewrites?: RewriteRule[];
   /** Declarative response headers applied to matching requests. */
   headers?: HeaderRule[];
+  /** Validated environment variables from defineEnv(). Exposes only PUBLIC_* to browser bundles and guards server secrets. */
+  env?: DefinedEnv;
 }
 
 type ImageProps = JSX.IntrinsicElements["img"] & {

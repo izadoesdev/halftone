@@ -3,6 +3,7 @@ import type { Bundle } from "./build";
 import { checkIncompatiblePackage, INCOMPATIBLE_SPECIFIER, REACT_COMPAT_MAP, REACT_SPECIFIER } from "./compat";
 import { assetPrefix, type Client } from "./render";
 import { hash } from "./cache";
+import { serverOnlyPlugin } from "./server-only";
 import { scanNonPunct } from "./jsx-precompile";
 
 // Every edit produces a new bundle. State only survives if all of them share one copy of Preact.
@@ -137,6 +138,7 @@ export async function refreshBundle(
   assets: Record<string, string>,
   clients: Client[],
   runtime: { url: string; shared: string[] },
+  define?: Record<string, string>,
 ): Promise<Bundle> {
   const none: Bundle = { urls: [], files: new Map(), inputs: new Set() };
   const eager = clients.map(({ path, mode, exportName }, id) => {
@@ -165,12 +167,14 @@ export async function refreshBundle(
     reactFastRefresh: true,
     jsx: { development: true },
     // Bun 1.5 requires this for reactFastRefresh.
-    define: { "process.env.NODE_ENV": '"development"' },
+    env: "disable",
+    define: { ...define, "process.env.NODE_ENV": '"development"' },
     splitting: true,
     external: [runtime.url],
     publicPath: assetPrefix,
     naming: { entry: name, asset: name, chunk: name },
     plugins: [
+      serverOnlyPlugin(root),
       {
         name: "refresh",
         setup(build) {

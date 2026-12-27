@@ -1,3 +1,4 @@
+import { redactError, secretGuard } from "./internal";
 import { resolve } from "node:path";
 import { Fragment, h, isValidElement, type ComponentType } from "preact";
 import {
@@ -141,9 +142,7 @@ function shared(
       const htmlStr = rendered.html.includes("data-ai-only")
         ? (await import("./markdown")).stripAgentOnlyHtml(rendered.html)
         : rendered.html;
-      return {
-        html: (req: Request) => privatePage(req, { html: htmlStr }, reply.status, reply.headers, config.compress),
-      };
+      return { html: (req: Request) => privatePage(req, { html: htmlStr }, reply.status, reply.headers) };
     }
     const renderedDoc = await page(reply, request);
     const rawHtml = renderedDoc.html;
@@ -155,7 +154,7 @@ function shared(
       try {
         mdText = await opts.toMarkdown(rawHtml, pagePath, params, reply);
       } catch (err) {
-        console.error(err);
+        console.error(redactError(err));
       }
     }
     const extraPersonalHeaders = new Headers({
@@ -187,7 +186,7 @@ function shared(
           const cleaned = doc.html.includes("data-ai-only")
             ? { html: (await import("./markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
             : doc;
-          return privatePage(req, cleaned, 200, personalExtra, config.compress);
+          return privatePage(req, cleaned, 200, personalExtra);
         };
         return "then" in out ? out.then(finish) : finish(out);
       };
@@ -203,11 +202,10 @@ function shared(
         ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml)
         : rawHtml;
       htmlAsset = await asset(
-        config.compress ? uncached : undefined,
+        uncached,
         new Blob([cleanHtml], { type: "text/html;charset=utf-8" }),
         Object.fromEntries(htmlHeaders),
         200,
-        { compress: config.compress },
       );
     }
     let markdown: Handler | undefined, markdownExplicit: Handler | undefined;
@@ -223,19 +221,12 @@ function shared(
         ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
       };
       [markdown, markdownExplicit] = await Promise.all([
+        asset(uncached, new Blob([mdText], { type: "text/markdown; charset=utf-8" }), baseMd, 200),
         asset(
-          config.compress ? uncached : undefined,
-          new Blob([mdText], { type: "text/markdown; charset=utf-8" }),
-          baseMd,
-          200,
-          { compress: config.compress },
-        ),
-        asset(
-          config.compress ? uncached : undefined,
+          uncached,
           new Blob([mdText], { type: "text/markdown; charset=utf-8" }),
           { ...baseMd, "X-Robots-Tag": opts.preview ? "noindex, nofollow" : "noindex" },
           200,
-          { compress: config.compress },
         ),
       ]);
     }
@@ -257,7 +248,7 @@ function shared(
         .catch((err) => {
           if (!stale) throw err;
           entry.expires = Date.now() + Math.min(seconds, 5) * 1000;
-          console.error(err);
+          console.error(redactError(err));
           return entry.respond!;
         })
         .finally(() => (entry.pending = undefined));
@@ -306,8 +297,37 @@ function pageRoute(
   const prepared = prepareLive(site, page, manifest, dev, config);
   const ErrorComp = page.error;
   const Loading = page.loading;
-  const toError = (err: unknown) => (err instanceof Error ? err : new Error(String(err)));
+  const toError = (err: unknown) => {
+    const e = err instanceof Error ? err : new Error(String(err));
+    const g = secretGuard();
+    return g && g.find(e.message) ? new Error(g.redact(e.message)) : e;
+  };
   const errorView = (err: unknown): View => ({ status: 500, body: h(ErrorComp!, { error: toError(err) }) });
+
+  const checkDevLeak = (doc: { html: string; parts?: Parts; status?: number }, path: string) => {
+    const g = secretGuard();
+    if (!g) return doc;
+    const hit = g.find(doc.html);
+    if (hit)
+      throw new Error(
+        `Live page "${path}" rendered server secret "${hit}" into HTML (checked in dev; production skips live HTML body scans for speed).`,
+      );
+    if (!doc.parts) return doc;
+    const orig = doc.parts;
+    return {
+      ...doc,
+      parts: (async function* () {
+        for await (const part of orig) {
+          const h = g.find(part);
+          if (h)
+            throw new Error(
+              `Streamed Defer part on "${path}" rendered server secret "${h}" into HTML (checked in dev; production skips live HTML body scans for speed).`,
+            );
+          yield part;
+        }
+      })(),
+    };
+  };
 
   function html(
     view: View,
@@ -319,24 +339,26 @@ function pageRoute(
     | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
     const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, visitor, prepared };
+    const check = (d: { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }) =>
+      dev ? checkDevLeak(d, path) : d;
     const renderDoc = () =>
-      document(root, site, page, manifest, undefined, live).then(({ html, parts, personal }) => ({
-        html: html!,
-        parts,
-        personal,
-      }));
+      document(root, site, page, manifest, undefined, live).then(({ html, parts, personal }) =>
+        check({ html: html!, parts, personal }),
+      );
     if (!ErrorComp) {
       const fast = renderLiveSync(root, site, page, live);
-      return fast ?? renderDoc();
+      return fast ? check(fast) : renderDoc();
     }
     const onErr = (err: unknown) => {
-      console.error(err);
+      console.error(redactError(err));
       const fb: Live = { view: errorView(err), path, keys, ids, dev, stream: false, prepared };
-      return document(root, site, page, manifest, undefined, fb).then(({ html }) => ({ html: html!, status: 500 }));
+      return document(root, site, page, manifest, undefined, fb).then(({ html }) =>
+        check({ html: html!, status: 500 }),
+      );
     };
     try {
       const fast = renderLiveSync(root, site, page, live);
-      if (fast) return fast;
+      if (fast) return check(fast);
     } catch (err) {
       return onErr(err);
     }
@@ -354,7 +376,7 @@ function pageRoute(
       try {
         reply = page.render!(request, value);
       } catch (err) {
-        console.error(err);
+        console.error(redactError(err));
         return errorView(err);
       }
     } else {
@@ -390,7 +412,7 @@ function pageRoute(
         normalize,
         ErrorComp
           ? (err) => {
-              console.error(err);
+              console.error(redactError(err));
               return errorView(err);
             }
           : undefined,
@@ -495,10 +517,10 @@ function pageRoute(
                 }),
               ))
                 hdrs.set(k, v);
-              return out(privateMarkdown(visitor, md, reply.status, hdrs, config.compress));
+              return out(privateMarkdown(visitor, md, reply.status, hdrs));
             }
           } catch (err) {
-            console.error(err);
+            console.error(redactError(err));
             if (explicitMd) {
               return out(
                 new Response("Markdown conversion failed", {
@@ -514,7 +536,6 @@ function pageRoute(
               { html: await stripAi(doc.html) },
               reply.status,
               htmlExtras(reply.headers, pagePath, false),
-              config.compress,
             ),
           );
         });
@@ -536,13 +557,12 @@ function pageRoute(
           { html: await stripAi(doc.html), parts: doc.parts },
           doc.status ?? reply.status,
           extraHeaders,
-          config.compress,
           baked,
         ),
       );
     if ("then" in rendered) return rendered.then(sendHtml);
     if (rendered.html.includes("data-ai-only")) return sendHtml(rendered);
-    return out(privatePage(visitor, rendered, rendered.status ?? reply.status, extraHeaders, config.compress, baked));
+    return out(privatePage(visitor, rendered, rendered.status ?? reply.status, extraHeaders, baked));
   }
   function fresh(
     request: Request,

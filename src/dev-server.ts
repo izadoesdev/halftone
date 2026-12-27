@@ -1,6 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { asset, fileHeaders } from "./delivery";
 import { devSite, liveReload } from "./dev";
+import { secretGuard } from "./internal";
 import { notFound } from "./index";
 import { match } from "./live";
 import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
@@ -20,10 +21,12 @@ import {
   slashRedirectPath,
 } from "./serve";
 
-const describe = (error: unknown) =>
-  (error instanceof AggregateError && error.errors.length ? error.errors : [error])
-    .map((i) => Bun.inspect(i))
-    .join("\n\n");
+// Bun prints a failed bundle once and then inspects it as an empty string, but its parts stay readable.
+function describe(error: unknown) {
+  const errors = error instanceof AggregateError && error.errors.length ? error.errors : [error];
+  const text = errors.map((item) => Bun.inspect(item)).join("\n\n");
+  return secretGuard()?.redact(text) ?? text;
+}
 
 export function dev(root: string, port: number, options?: { logBuilds?: boolean }) {
   const site = devSite(
@@ -51,9 +54,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     let byKey = responses.get(file);
     if (!byKey) responses.set(file, (byKey = new Map()));
     const respond = await byKey.getOrInsertComputed(cacheKey, () =>
-      asset(undefined, file, { ...fileHeaders(key, prefix, "no-cache", isPreview), ...extra }, 200, {
-        compress: false,
-      }),
+      asset(undefined, file, { ...fileHeaders(key, prefix, "no-cache", isPreview), ...extra }, 200),
     );
     return respond(req);
   }
@@ -90,7 +91,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   }
   const log = (error: unknown, kind: "build" | "runtime" = "build") => {
     recordError(kind, error);
-    if (error !== logged) console.error(error);
+    if (error !== logged) console.error(describe(error));
     logged = error;
   };
   async function check() {

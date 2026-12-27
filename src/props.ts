@@ -1,4 +1,5 @@
 import { isValidElement } from "preact";
+import { secretGuard } from "./internal";
 
 const TAG = "$t";
 const fail = (path: string, key: string, msg = "must be JSON data"): never => {
@@ -23,6 +24,13 @@ export function encodeProps(
     }
     if (typeof v === "bigint") return tag("B", v.toString());
     if (typeof v !== "object" || isValidElement(v)) fail(path, key);
+    if (
+      v === process.env ||
+      (typeof Bun !== "undefined" && v === Bun.env) ||
+      Object.hasOwn(v as object, Symbol.for("bloodjet.env"))
+    ) {
+      throw new Error(`${path}: cannot pass env or process.env as island props`);
+    }
     if (v instanceof Date) return tag("D", Number.isNaN(v.getTime()) ? "NaN" : v.toISOString());
     if (v instanceof URL) return tag("L", v.href);
     if (v instanceof RegExp) return tag("R", [v.source, v.flags]);
@@ -57,6 +65,9 @@ export function encodeProps(
   }
 
   const data = JSON.stringify(enc(props, ""));
+  const leaked = secretGuard()?.find(data);
+  if (leaked)
+    throw new Error(`${path}: island props contain server secret "${leaked}". Pass only public data to islands.`);
   return { data, typed, value: (typed ? decodeProps(data) : JSON.parse(data)) as Record<string, unknown> };
 }
 

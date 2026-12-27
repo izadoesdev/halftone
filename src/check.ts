@@ -3,7 +3,7 @@ import { join, posix, relative, resolve } from "node:path";
 import { probeImageSize } from "./images";
 import type { Site } from "./index";
 import { resolveSiteEntry } from "./render";
-import { createMiddlewareMatcher, resolveConfig } from "./rules";
+import { resolveConfig, resolveMiddleware } from "./rules";
 
 export type CheckSeverity = "error" | "warning";
 export interface CheckFinding {
@@ -750,11 +750,11 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     const smPaths = new Set(
       [...(await smFile.text()).matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => URL.parse(m[1])?.pathname ?? ""),
     );
-    const mwMatches = site?.middleware ? createMiddlewareMatcher(site.middlewareMatch) : null;
+    const mw = resolveMiddleware(site?.middleware);
     for (const sp of smPaths) {
       if (!sp) continue;
       const stripped = site?.basePath && sp.startsWith(site.basePath) ? sp.slice(site.basePath.length) || "/" : sp;
-      const coveredByMw = !!mwMatches && (site?.middlewareMatch?.length ? mwMatches(stripped) : stripped !== "/");
+      const coveredByMw = !!mw && (mw.hasMatch ? mw.matches(stripped) : stripped !== "/");
       if (coveredByMw || PRIVATE_PATH_HINT.test(stripped))
         push(
           "private-sitemap-candidate",
@@ -763,7 +763,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
           "sitemap.xml",
           1,
           `Route "${sp}" in sitemap.xml${coveredByMw ? " is covered by Site.middleware" : " looks private"}`,
-          `Add meta: { robots: { index: false } } or narrow Site.middlewareMatch.`,
+          `Add meta: { robots: { index: false } } or scope Site.middleware with { match, handle }.`,
         );
     }
   }
@@ -797,8 +797,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
 export async function runCheckCli(rawArgs: string[]) {
   let target = ".",
     hasTarget = false,
-    json = false,
-    noColor = false;
+    json = false;
   let maxHtml = 0,
     maxAsset = 0,
     maxTransfer = 0,
@@ -807,7 +806,6 @@ export async function runCheckCli(rawArgs: string[]) {
   for (let i = 0; i < rawArgs.length; i++) {
     const a = rawArgs[i];
     if (a === "--json") json = true;
-    else if (a === "--no-color") noColor = true;
     else if (a === "--max-html-bytes") maxHtml = Number(rawArgs[++i]);
     else if (a === "--max-asset-bytes") maxAsset = Number(rawArgs[++i]);
     else if (a === "--max-transfer-bytes") maxTransfer = Number(rawArgs[++i]);
@@ -831,7 +829,7 @@ export async function runCheckCli(rawArgs: string[]) {
   if (json) console.log(JSON.stringify(report));
   else {
     const [red, yellow, green, dim, reset] =
-      !noColor && !Bun.env.NO_COLOR && process.stdout.isTTY
+      !Bun.env.NO_COLOR && process.stdout.isTTY
         ? ["\x1b[31m", "\x1b[33m", "\x1b[32m", "\x1b[2m", "\x1b[0m"]
         : ["", "", "", "", ""];
     for (const iss of report.issues)

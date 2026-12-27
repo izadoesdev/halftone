@@ -18,24 +18,25 @@ import {
   type Site,
   type View,
 } from "./index";
+import { enableReactCompat } from "./compat";
+import type { Parts } from "./delivery";
 import {
   Deferred,
   IdScope,
   Islands,
   PersonalCtx,
+  redactError,
   type DeferError,
   type Mode,
   type PersonalLoad,
   type PersonalSlot,
 } from "./internal";
-import type { Parts } from "./delivery";
-import { enableReactCompat } from "./compat";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
 import {
   assetPrefix,
   compileRules,
-  createMiddlewareMatcher,
+  resolveMiddleware,
   resolveConfig,
   type CompiledRules,
   type MiddlewareMatcher,
@@ -67,8 +68,8 @@ export function resolveSiteRuntime(site: Partial<Site>, root: string): SiteRunti
     preview: isPreviewDeployment(site),
     origin: site.origin,
     detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
-    middleware: site.middleware,
-    mwMatches: site.middleware ? createMiddlewareMatcher(site.middlewareMatch) : null,
+    middleware: resolveMiddleware(site.middleware)?.handle,
+    mwMatches: resolveMiddleware(site.middleware)?.matches ?? null,
   };
 }
 
@@ -205,8 +206,8 @@ const prefetchLinks = (basePath: string) =>
   ]);
 
 export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);if(t&&d){d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();window.$mount&&$mount(d)}document.currentScript&&document.currentScript.remove()}</script>`;
-const deferredTail = (entry: string | undefined, xo: string) =>
-  (entry ? `<script type="module" async src="${entry}"${xo}></script>` : "") + swap;
+const deferredTail = (entry: string | undefined) =>
+  (entry ? `<script type="module" async src="${entry}"></script>` : "") + swap;
 
 export const mdAlternateHref = (site: Site, page: Page, pagePath: string, config: ResolvedConfig) =>
   site.markdown === false || page.markdown === false ? undefined : config.basePath + toMarkdownPath(pagePath);
@@ -316,13 +317,12 @@ function islandKey(root: string, keys: Map<string, string> | undefined, sourcePa
 
 export function headTags(site: Site, urls: string[], deferred: boolean, dev: boolean, config: ResolvedConfig) {
   const entry = urls.find((url) => url.endsWith(".js"));
-  const xo = config.crossOrigin ? ` crossorigin="${config.crossOrigin}"` : "";
   const tags = urls.map((url) =>
     url.endsWith(".css")
-      ? `<link rel="stylesheet" href="${url}"${xo}>`
+      ? `<link rel="stylesheet" href="${url}">`
       : url === entry && !deferred
-        ? `<script type="module" src="${url}"${xo}></script>`
-        : `<link rel="modulepreload" href="${url}"${xo}>`,
+        ? `<script type="module" src="${url}"></script>`
+        : `<link rel="modulepreload" href="${url}">`,
   );
   if (site.viewTransitions) tags.push(transitions);
   if (site.prefetch) {
@@ -331,7 +331,7 @@ export function headTags(site: Site, urls: string[], deferred: boolean, dev: boo
   }
   // Dev compares pages as they arrived, so it runs before anything else.
   if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
-  return { entry, tags, xo };
+  return { entry, tags };
 }
 
 export type PreparedLive = {
@@ -339,7 +339,6 @@ export type PreparedLive = {
   route: Route;
   layouts: Layout[];
   config: ResolvedConfig;
-  crossOriginAttr: string;
   entry: string | undefined;
   tagsHtml: string;
   deferredTagsHtml: string;
@@ -405,7 +404,6 @@ export function prepareLive(
     route,
     layouts,
     config: cfg,
-    crossOriginAttr: normal.xo,
     entry: normal.entry,
     tagsHtml,
     deferredTagsHtml,
@@ -609,7 +607,7 @@ export async function document(
           );
         const html = (async () => part(await load(ac.signal)))().catch(async (cause) => {
           if (!streams && error === undefined) throw cause;
-          console.error(cause);
+          console.error(redactError(cause));
           try {
             const err = cause instanceof Error ? cause : new Error(String(cause));
             const fallbackNode = typeof error === "function" ? error(err) : (error ?? null);
@@ -657,7 +655,7 @@ export async function document(
     for (const slot of personalSlots) if (slot.marker) out = out.replace(`<!--${slot.marker}-->`, "");
     return out;
   };
-  function makePersonalRenderer(shellHtml: string, entryUrl: string | undefined, xoAttr: string): PersonalRenderer {
+  function makePersonalRenderer(shellHtml: string, entryUrl: string | undefined): PersonalRenderer {
     const inOrder = personalSlots.filter((s) => !s.hasFallback);
     const outOfOrder = personalSlots.filter((s) => s.hasFallback);
     const bodyEnd = shellHtml.lastIndexOf("</body>");
@@ -677,7 +675,7 @@ export async function document(
       }
     }
     segments.push(rest);
-    const tailScript = outOfOrder.length ? deferredTail(entryUrl, xoAttr) : "";
+    const tailScript = outOfOrder.length ? deferredTail(entryUrl) : "";
     const readOnlyCookies = (cookies: Bun.CookieMap) =>
       new Proxy(cookies, {
         get(target, prop, receiver) {
@@ -804,15 +802,12 @@ export async function document(
     if (hasPersonal && (!streams || !jobs.length)) {
       const shell =
         (hasOutOfOrderPersonal ? prep.defaultDeferredPrefix! : prep.defaultPrefix) + bodyHtml + "</body></html>";
-      const personal = makePersonalRenderer(shell, prep.entry, prep.crossOriginAttr);
+      const personal = makePersonalRenderer(shell, prep.entry);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return { html: stripPersonalMarkers(prep.defaultPrefix + bodyHtml + "</body></html>"), personal };
     }
     return deferred
-      ? {
-          html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry, prep.crossOriginAttr),
-          parts: parts("</body></html>"),
-        }
+      ? { html: prep.defaultDeferredPrefix! + bodyHtml + deferredTail(prep.entry), parts: parts("</body></html>") }
       : { html: prep.defaultPrefix + bodyHtml + "</body></html>" };
   }
   const renderHead = (cached: string | null | undefined, node: ComponentChildren) =>
@@ -848,23 +843,17 @@ export async function document(
   if (prep && !headBase.includes("./") && !bodyHtml.includes("./")) {
     if (hasPersonal && (!streams || !jobs.length)) {
       const tagsStr = hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml;
-      const shell = headBase + tagsStr + "</head><body>" + bodyHtml + "</body></html>";
-      const personal = makePersonalRenderer(shell, prep.entry, prep.crossOriginAttr);
+      const shell = headBase + tagsStr + "</head>" + bodyTag + bodyHtml + "</body></html>";
+      const personal = makePersonalRenderer(shell, prep.entry);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return {
-        html: stripPersonalMarkers(headBase + prep.tagsHtml + "</head><body>" + bodyHtml + "</body></html>"),
+        html: stripPersonalMarkers(headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>"),
         personal,
       };
     }
     return deferred
       ? {
-          html:
-            headBase +
-            prep.deferredTagsHtml +
-            "</head>" +
-            bodyTag +
-            bodyHtml +
-            deferredTail(prep.entry, prep.crossOriginAttr),
+          html: headBase + prep.deferredTagsHtml + "</head>" + bodyTag + bodyHtml + deferredTail(prep.entry),
           parts: parts("</body></html>"),
         }
       : { html: headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
@@ -882,15 +871,7 @@ export async function document(
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
   const signature = build?.next
     ? hash(
-        html +
-          JSON.stringify([
-            route.urls,
-            site.prefetch,
-            site.viewTransitions,
-            config.crossOrigin,
-            config.basePath,
-            config.trailingSlash,
-          ]),
+        html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions, config.basePath, config.trailingSlash]),
       )
     : "";
   const previous = build?.before?.pages.get(output);
@@ -907,7 +888,7 @@ export async function document(
     return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls };
   }
   const refs = new Map<string, OptimizedAsset>();
-  const { entry, tags, xo } = headTags(site, route.urls, deferred, !!(live?.dev || build?.next), config);
+  const { entry, tags } = headTags(site, route.urls, deferred, !!(live?.dev || build?.next), config);
   const finish = (doc: string) => doc.replace("</head>", () => tags.join("") + "</head>");
   let inlineBytes = 0;
   async function localize(snippet: string, extraTags: string[]) {
@@ -990,13 +971,13 @@ export async function document(
 
   const result = await localize(html, tags);
   if (hasPersonal && live && (!streams || !jobs.length)) {
-    const personal = makePersonalRenderer(finish(result), entry, xo);
+    const personal = makePersonalRenderer(finish(result), entry);
     if (live.visitor) return personal(live.visitor.request, live.visitor.context);
     return { html: stripPersonalMarkers(finish(result)), personal };
   }
   if (deferred) {
     const end = result.lastIndexOf("</body>");
-    return { html: finish(result.slice(0, end)) + deferredTail(entry, xo), parts: parts(result.slice(end)) };
+    return { html: finish(result.slice(0, end)) + deferredTail(entry), parts: parts(result.slice(end)) };
   }
   function parts(end: string) {
     const aborted = new Promise<null>((resolve) => {

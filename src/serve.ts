@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { asset, fileHeaders, httpCache } from "./delivery";
+import { redactError } from "./internal";
 import type { Middleware } from "./index";
 import { match, serverRoutes, type Route } from "./live";
 import { canonicalMarkdownRedirect, htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
@@ -313,10 +314,9 @@ export async function start(root: string, port: number, reusePort = false) {
     }
   }
 
-  const cache = config.compress ? httpCache(root) : undefined,
-    assetOptions = { compress: config.compress };
-  const allDisk = new Set<string>(),
-    pending: { name: string; path: string; page: boolean }[] = [];
+  const cache = httpCache(root);
+  const allDisk = new Set<string>();
+  const pending: { name: string; path: string; page: boolean }[] = [];
   for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const key = "/" + name;
     allDisk.add(key);
@@ -351,8 +351,8 @@ export async function start(root: string, port: number, reusePort = false) {
         })),
       };
       const [expH, negH] = await Promise.all([
-        asset(cache, file, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }, 200, assetOptions),
-        asset(cache, file, baseMd, 200, assetOptions),
+        asset(cache, file, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }, 200),
+        asset(cache, file, baseMd, 200),
       ]);
       negMd.set(path, negH);
       setGet(path, guard.wrap(path, expH));
@@ -368,7 +368,7 @@ export async function start(root: string, port: number, reusePort = false) {
         ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
         ...(pairedMd && twinPath ? { Vary: varyToken, Link: htmlLinkHeader(twinPath, config.basePath, llmsPath) } : {}),
       };
-      const htmlH = await asset(cache, Bun.file(dir + "/" + name), hdrs, 200, assetOptions);
+      const htmlH = await asset(cache, Bun.file(dir + "/" + name), hdrs, 200);
       setGet(
         path,
         guard.wrap(path, pairedMd ? (req) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH),
@@ -382,7 +382,7 @@ export async function start(root: string, port: number, reusePort = false) {
   const page404 = Bun.file(dir + "/404.html"),
     page500 = Bun.file(dir + "/500.html");
   const fallback = (await page404.exists())
-    ? await asset(cache, page404, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404, assetOptions)
+    ? await asset(cache, page404, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404)
     : () => missing.clone();
   const serverError = (await page500.exists())
     ? new Response(await page500.arrayBuffer(), {
@@ -446,7 +446,7 @@ export async function start(root: string, port: number, reusePort = false) {
     idleTimeout: 60,
     development: false,
     error(error) {
-      console.error(error);
+      console.error(redactError(error));
       return serverError.clone();
     },
     fetch(rawReq) {

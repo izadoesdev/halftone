@@ -1,6 +1,6 @@
 import { isAbsolute, resolve, sep } from "node:path";
 import { mergeVary } from "./delivery";
-import type { Site } from "./index";
+import type { Middleware, MiddlewareConfig, Site } from "./index";
 
 export interface RuleCondition {
   headers?: Record<string, string>;
@@ -24,22 +24,15 @@ export interface HeaderRule {
   set: Record<string, string>;
   when?: RuleCondition;
 }
-export interface StaticGenerationConfig {
-  concurrency?: number;
-  timeoutMs?: number;
-}
+
 export interface ResolvedConfig {
   basePath: string;
   publicAssetPrefix: string;
   localAssetPrefix: string;
   distDir: string;
   trailingSlash: boolean;
-  crossOrigin?: "anonymous" | "use-credentials";
   allowedDevOrigins?: string[];
-  productionBrowserSourceMaps: boolean;
   maxRequestBodySize?: number;
-  compress: boolean;
-  staticGeneration?: StaticGenerationConfig;
 }
 
 export const assetPrefix = "/_bloodjet/";
@@ -123,9 +116,7 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
       throw new Error(`Invalid distDir: "${rawDist}". Must stay inside the project root.`);
   }
 
-  const { crossOrigin, allowedDevOrigins, maxRequestBodySize } = site;
-  if (crossOrigin !== undefined && crossOrigin !== "anonymous" && crossOrigin !== "use-credentials")
-    throw new Error(`Invalid crossOrigin: "${String(crossOrigin)}". Expected "anonymous" or "use-credentials".`);
+  const { allowedDevOrigins, maxRequestBodySize } = site;
   if (
     allowedDevOrigins !== undefined &&
     (!Array.isArray(allowedDevOrigins) || allowedDevOrigins.some((o) => typeof o !== "string"))
@@ -133,27 +124,14 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     throw new Error("allowedDevOrigins must be an array of strings");
   posInt(maxRequestBodySize, "maxRequestBodySize");
 
-  let staticGeneration: StaticGenerationConfig | undefined;
-  if (site.staticGeneration !== undefined) {
-    const { concurrency, timeoutMs } = site.staticGeneration;
-    posInt(concurrency, "staticGeneration.concurrency");
-    if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0))
-      throw new Error("staticGeneration.timeoutMs must be a positive number");
-    staticGeneration = { concurrency, timeoutMs };
-  }
-
   return {
     basePath,
     publicAssetPrefix,
     localAssetPrefix,
     distDir,
     trailingSlash: boolOpt(site.trailingSlash, true, "trailingSlash"),
-    crossOrigin,
     allowedDevOrigins,
-    productionBrowserSourceMaps: boolOpt(site.productionBrowserSourceMaps, false, "productionBrowserSourceMaps"),
     maxRequestBodySize,
-    compress: boolOpt(site.compress, true, "compress"),
-    staticGeneration,
   };
 }
 
@@ -580,4 +558,12 @@ export function createMiddlewareMatcher(patterns?: readonly string[]): Middlewar
     else if (p.endsWith(".md")) p = p.slice(0, -3) + "/";
     return compiled.some((fn) => fn(p));
   };
+}
+
+export function resolveMiddleware(
+  mw?: MiddlewareConfig,
+): { handle: Middleware; matches: MiddlewareMatcher; hasMatch: boolean } | undefined {
+  if (!mw) return undefined;
+  if (typeof mw === "function") return { handle: mw, matches: createMiddlewareMatcher(), hasMatch: false };
+  return { handle: mw.handle, matches: createMiddlewareMatcher(mw.match), hasMatch: !!mw.match?.length };
 }

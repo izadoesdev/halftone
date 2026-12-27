@@ -66,3 +66,16 @@ type PersonalStart = (
 
 /** @internal Collects per-visitor personal holes that never enter shared caches or static output. */
 export const PersonalCtx = /* @__PURE__ */ createContext<PersonalStart | null>(null);
+
+export type SecretGuard = {
+  find(s: string): string | undefined;
+  redact(s: string): string;
+  values(): readonly string[];
+};
+export const secretGuard = (): SecretGuard | undefined =>
+  (globalThis as Record<symbol, SecretGuard | undefined>)[Symbol.for("bloodjet.secrets")];
+export function redactError(error: unknown): string {
+  const g = secretGuard();
+  const text = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  return g ? g.redact(text) : text;
+}

@@ -516,7 +516,7 @@ test("src/site.tsx auto-detection works, and rejects ambiguous (both) or missing
   await expect(publish(root)).rejects.toThrow(/both site\.tsx and src\/site\.tsx/i);
 });
 
-test("crossOrigin, assetPrefix, productionBrowserSourceMaps, compress: false, allowedDevOrigins, maxRequestBodySize", async () => {
+test("assetPrefix, allowedDevOrigins, maxRequestBodySize, and zero production source maps", async () => {
   await write("style.css", "body { background: #fff; }");
   await write(
     "btn.tsx",
@@ -530,9 +530,6 @@ test("crossOrigin, assetPrefix, productionBrowserSourceMaps, compress: false, al
     import Btn from "./btn";
     export default {
       style: "style.css",
-      crossOrigin: "anonymous",
-      productionBrowserSourceMaps: true,
-      compress: false,
       allowedDevOrigins: ["https://trusted.example"],
       maxRequestBodySize: 64,
       pages: [
@@ -545,23 +542,20 @@ test("crossOrigin, assetPrefix, productionBrowserSourceMaps, compress: false, al
   await write("site.tsx", siteCode);
   await publish(root);
   const html1 = await Bun.file(root + "/dist/index.html").text();
-  expect(html1).toMatch(/<link rel="stylesheet" href="\/_bloodjet\/[^"]+\.css" crossorigin="anonymous">/);
-  expect(html1).toMatch(/<script type="module" src="\/_bloodjet\/[^"]+\.js" crossorigin="anonymous"><\/script>/);
+  expect(html1).toMatch(/<link rel="stylesheet" href="\/_bloodjet\/[^"]+\.css">/);
+  expect(html1).toMatch(/<script type="module" src="\/_bloodjet\/[^"]+\.js"><\/script>/);
 
   const script1 = html1.match(/src="(\/_bloodjet\/[^"]+\.js)"/)![1];
-  expect(await Bun.file(root + "/dist" + script1 + ".map").exists()).toBe(true);
+  expect(await Bun.file(root + "/dist" + script1 + ".map").exists()).toBe(false);
 
-  // Verify compress: false, maxRequestBodySize in production
+  // Verify compression negotiation & maxRequestBodySize in production
   using prod = await start(root, 0);
   const staticRes = await fetch(prod.url, { headers: { "Accept-Encoding": "br, gzip" }, decompress: false });
-  expect(staticRes.headers.get("content-encoding")).toBeNull();
+  expect(staticRes.headers.get("content-encoding")).toBe("br");
   expect(staticRes.headers.get("etag")).toBeTruthy();
 
-  const liveRes = await fetch(new URL("/live/", prod.url), {
-    headers: { "Accept-Encoding": "gzip" },
-    decompress: false,
-  });
-  expect(liveRes.headers.get("content-encoding")).toBeNull();
+  const identityRes = await fetch(prod.url, { headers: { "Accept-Encoding": "identity" }, decompress: false });
+  expect(identityRes.headers.get("content-encoding")).toBeNull();
 
   const smallPost = await fetch(new URL("/api/upload", prod.url), { method: "POST", body: "hello" });
   expect(smallPost.status).toBe(200);
@@ -611,53 +605,7 @@ test("crossOrigin, assetPrefix, productionBrowserSourceMaps, compress: false, al
   }
 });
 
-test("staticGeneration bounds concurrency and fails cleanly on timeout, then recovers", async () => {
-  const tracker = { active: 0, maxActive: 0, delayMs: 120 };
-  Reflect.set(globalThis, root, tracker);
-  try {
-    await write(
-      "site.tsx",
-      `import { Defer } from "bloodjet";
-      const tracker = globalThis[import.meta.dir];
-      const slow = (name: string) => (
-        <Defer>{async () => {
-          tracker.active++;
-          tracker.maxActive = Math.max(tracker.maxActive, tracker.active);
-          await Bun.sleep(tracker.delayMs);
-          tracker.active--;
-          return <p>{name}</p>;
-        }}</Defer>
-      );
-      export default {
-        staticGeneration: { concurrency: 2, timeoutMs: 40 },
-        pages: [
-          { path: "/", meta: { title: "Home" }, body: slow("home") },
-          { path: "/p1/", meta: { title: "P1" }, body: slow("p1") },
-          { path: "/p2/", meta: { title: "P2" }, body: slow("p2") },
-          { path: "/p3/", meta: { title: "P3" }, body: slow("p3") },
-        ],
-      };`,
-    );
-
-    // Timeout failure
-    await expect(publish(root)).rejects.toThrow(/timed out/i);
-    expect(await Bun.file(root + "/dist/index.html").exists()).toBe(false);
-
-    // Recovery: faster render succeeds and respects concurrency <= 2
-    tracker.active = 0;
-    tracker.maxActive = 0;
-    tracker.delayMs = 15;
-    await write("site.tsx", (await Bun.file(root + "/site.tsx").text()).replace("timeoutMs: 40", "timeoutMs: 500"));
-    await publish(root);
-    expect(tracker.maxActive).toBeLessThanOrEqual(2);
-    expect(await Bun.file(root + "/dist/index.html").text()).toContain("<p>home</p>");
-    expect(await Bun.file(root + "/dist/p3/index.html").text()).toContain("<p>p3</p>");
-  } finally {
-    Reflect.deleteProperty(globalThis, root);
-  }
-});
-
-test("basePath + trailingSlash: false, use-credentials, optional catch-all API, and Blood guard", async () => {
+test("basePath + trailingSlash: false, optional catch-all API, and Blood guard", async () => {
   await write(
     "api/files/[[...path]].ts",
     "export const GET = (_, { params }) => Response.json({ path: params.path });",
@@ -668,7 +616,6 @@ test("basePath + trailingSlash: false, use-credentials, optional catch-all API, 
     `export default {
       basePath: "/app",
       trailingSlash: false,
-      crossOrigin: "use-credentials",
       style: "style.css",
       pages: [
         { path: "/", meta: { title: "Home" }, body: "NoSlashHome" },
@@ -682,7 +629,6 @@ test("basePath + trailingSlash: false, use-credentials, optional catch-all API, 
     expect(home.status).toBe(200);
     const html = await home.text();
     expect(html).toContain("NoSlashHome");
-    expect(html).toContain('crossorigin="use-credentials"');
 
     const rootSlash = await get("/app/");
     expect(rootSlash.status).toBe(308);

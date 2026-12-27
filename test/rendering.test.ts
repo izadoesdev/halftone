@@ -770,12 +770,14 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
       export default {
         origin: "https://shop.example", llms: { full: true },
         layout: Layout,
-        async middleware(req, ctx, next) {
+        middleware: {
+          match: ["/shop/", "/about/"],
+          handle: async (req, ctx, next) => {
           const u = ctx.cookies.get("user");
           if (u) ctx.locals.member = u;
           return next();
+          },
         },
-        middlewareMatch: ["/shop/", "/about/"],
         pages: [
           { path: "/", meta: { title: "Home" }, body: <main><h1>Welcome</h1></main> },
           { path: "/about/", meta: { title: "About" }, body: <main><h1>About Static</h1></main> },
