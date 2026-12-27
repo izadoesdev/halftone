@@ -86,7 +86,9 @@ function shared(
     // Visitors share the result, so render never sees who asked for it.
     const request = new Request(url);
     const reply = await render(request, params);
-    if (reply instanceof Response || (reply.status ?? 200) !== 200) {
+    const status = reply instanceof Response ? reply.status : (reply.status ?? 200);
+    if (entry.respond && status >= 500) throw new Error(`Shared page refresh returned HTTP ${status}`);
+    if (reply instanceof Response || status !== 200) {
       if (entries.get(url) === entry) entries.delete(url);
       if (reply instanceof Response) return () => reply.clone();
       const html = await page(reply, request);
@@ -101,7 +103,7 @@ function shared(
     if (headers.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
     const respond = await asset(
       uncached,
-      new Blob([(await page(reply, request)).html]),
+      new Blob([(await page(reply, request)).html], { type: "text/html;charset=utf-8" }),
       Object.fromEntries(headers),
     );
     entry.respond = respond;
@@ -182,7 +184,7 @@ function pageRoute(
     const finish = (response: Response) => (flush ? current.send(response) : response);
     const sendView = (reply: Response | View): Response | Promise<Response> => {
       if (reply instanceof Response) return finish(reply);
-      const rendered = html(reply, request, request.method !== "HEAD");
+      const rendered = html(reply, request, request.method !== "HEAD" && !page.revalidate);
       if ("then" in rendered)
         return rendered.then((doc) => finish(privatePage(visitor, doc, reply.status, reply.headers)));
       return finish(privatePage(visitor, rendered, reply.status, reply.headers));
@@ -304,16 +306,14 @@ export async function serverRoutes(root: string, files?: Files) {
       for (const [method, handle] of Object.entries(route.methods)) {
         route.methods[method] = async (request, params = {}) => {
           const current = context(request, params);
-          const reply = await middleware(request, current.value, () =>
-            Promise.resolve(handle(request, params, current)),
-          );
+          const reply = await middleware(request, current.value, async () => handle(request, params, current));
           return current.send(reply === notFound ? missing() : reply);
         };
       }
     }
   }
-  // Fixed segments sort first, then :param (~), then *rest (\x7f).
-  const rank = (path: string) => path.replaceAll(":", "~").replaceAll("*", "\x7f");
+  // Fixed segments sort first, then :param (~), then *rest (\x7f), ignoring parameter names.
+  const rank = (path: string) => path.replace(/\*\w+/g, "\x7f").replace(/:\w+/g, "~");
   return routes.sort((a, b) => (rank(a.path) < rank(b.path) ? -1 : rank(a.path) > rank(b.path) ? 1 : 0));
 }
 

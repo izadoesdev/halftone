@@ -20,7 +20,7 @@ export async function reportBuild(
     const text = await html.text();
     htmlTexts.set(file, text);
     const initial = new Set([file]);
-    if (text.includes("<script") || text.includes("<link")) {
+    if (/<(?:script|link)\b/i.test(text)) {
       await new HTMLRewriter()
         .on('script[src],link[rel~="stylesheet"],link[rel="modulepreload"],link[rel="preload"][as="script"]', {
           element(el) {

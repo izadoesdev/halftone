@@ -204,7 +204,12 @@ async function snapshot(
   const hash = key(bytes);
   const mtime = "lastModified" in file ? Number(file.lastModified) : NaN;
   const modified = mtime <= Date.now() ? Math.floor(mtime / 1000) * 1000 : NaN;
-  const { "Content-Type": type = file.type, ...metadata } = headers;
+  let type = file.type;
+  const metadata: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() === "content-type") type = value;
+    else metadata[name] = value;
+  }
   const canCompress = cache && compressible(bytes.length, type);
   const common = {
     ...metadata,

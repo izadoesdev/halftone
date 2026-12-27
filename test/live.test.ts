@@ -639,6 +639,52 @@ test("halftone init scaffolds a buildable site and refuses non-empty directories
   expect(await (await fetch(new URL("/hello/Ada/", server.url))).text()).toContain("Hello Ada");
 });
 
+test("route precedence, fixed-route 405, middleware sync error catch and template literal default export", async () => {
+  await write(
+    "demo.tsx",
+    `import { useState } from "preact/hooks";
+    import { island } from "halftonejs";
+    const sample = \`
+export default function Fake() {}
+\`;
+    export default function Demo() {
+      const [n] = useState(1);
+      return <pre>{sample}{n}</pre>;
+    }`,
+  );
+  await write(
+    "site.tsx",
+    `import { island } from "halftonejs";
+    import Demo from "./demo";
+    const Wrapped = island(import.meta, Demo);
+    export default {
+      async middleware(request, _ctx, next) {
+        if (new URL(request.url).pathname === "/sync-throw/") {
+          return await next().catch(() => new Response("caught", { status: 200 }));
+        }
+        return next();
+      },
+      pages: [
+        { path: "/", title: "Home", body: <Wrapped /> },
+        { path: "/docs/intro/", title: "Intro", body: "Fixed" },
+        { path: "/docs/[section]/[item]/", title: "Item", body: null, render: (_, { params }) => "Param:" + params.section + "/" + params.item },
+        { path: "/docs/reference/[...slug]/", title: "Ref", body: null, render: (_, { params }) => "Ref:" + params.slug, action: () => "act" },
+        { path: "/docs/[...slug]/", title: "Any", body: null, render: (_, { params }) => "Any:" + params.slug, action: () => "any-act" },
+        { path: "/[city]/[...path]/", title: "City", body: null, render: (_, { params }) => "City:" + params.city + "/" + params.path },
+        { path: "/[team]/new/[...rest]/", title: "TeamNew", body: null, render: (_, { params }) => "TeamNew:" + params.team + "/" + params.rest },
+        { path: "/sync-throw/", title: "Throw", body: null, render() { throw new Error("sync"); } },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    expect(await (await get("/docs/reference/start/")).text()).toContain("Ref:start");
+    expect(await (await get("/docs/guide/start/")).text()).toContain("Param:guide/start");
+    expect((await get("/docs/intro/", { method: "POST" })).status).toBe(405);
+    expect(await (await get("/crew/new/page/")).text()).toContain("TeamNew:crew/page");
+    expect(await (await get("/sync-throw/")).text()).toBe("caught");
+  });
+});
+
 test.skipIf(process.platform !== "linux")("workers share a port and clear each other's pages", async () => {
   await write(
     "site.tsx",

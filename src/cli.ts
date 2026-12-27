@@ -240,11 +240,14 @@ export async function start(root: string, port: number, reusePort = false) {
   const dir = root + "/dist";
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const routes: Record<string, Record<string, (req: Bun.BunRequest) => Response | Promise<Response>>> = {};
-  const catchAlls: Route[] = [];
-  for (const route of await serverRoutes(root)) {
+  const allRoutes = await serverRoutes(root);
+  const hasCatchAll = allRoutes.some((route) => route.path.includes("*"));
+  const dynamic: Route[] = [];
+  for (const route of allRoutes) {
     const { path, methods } = route;
-    if (path.includes("*")) {
-      catchAlls.push(route);
+    // When catch-alls exist, dispatch all dynamic patterns through one precedence-aware matcher.
+    if (path.includes("*") || (hasCatchAll && path.includes(":"))) {
+      dynamic.push(route);
       continue;
     }
     routes[path] = {};
@@ -287,9 +290,15 @@ export async function start(root: string, port: number, reusePort = false) {
       return serverError.clone();
     },
     fetch(req) {
-      if (catchAlls.length) {
+      if (dynamic.length) {
         const pathname = new URL(req.url).pathname;
-        const found = match(catchAlls, pathname);
+        // Fixed routes own their exact address even for unsupported methods.
+        if (Object.hasOwn(routes, pathname)) {
+          const methods = Object.keys(routes[pathname]);
+          if (routes[pathname].GET && !methods.includes("HEAD")) methods.push("HEAD");
+          return new Response(null, { status: 405, headers: { Allow: methods.join(", ") } });
+        }
+        const found = match(dynamic, pathname);
         if (found) {
           const verb = req.method === "HEAD" ? "GET" : req.method;
           const handle = found.route.methods[verb];
@@ -300,7 +309,7 @@ export async function start(root: string, port: number, reusePort = false) {
         }
         if (
           (req.method === "GET" || req.method === "HEAD" || req.method === "POST") &&
-          match(catchAlls, pathname + "/")
+          match(dynamic, pathname + "/")
         )
           return redirect(req);
       }

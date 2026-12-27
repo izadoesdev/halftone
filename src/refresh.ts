@@ -93,6 +93,79 @@ async function enhanceVersions(
   );
 }
 
+/** Rewrite a real top-level `export default function Name` without matching inside strings or comments. */
+function rewriteDefaultFunction(source: string) {
+  let lineStart = true;
+  const exprDepth: number[] = [];
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      i = source.indexOf("\n", i + 2);
+      if (i === -1) break;
+      lineStart = true;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end === -1) break;
+      if (source.slice(i, end).includes("\n")) lineStart = true;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      lineStart = false;
+      for (i++; i < source.length && source[i] !== ch; i++) if (source[i] === "\\") i++;
+      continue;
+    }
+    if (ch === "`") {
+      lineStart = false;
+      for (i++; i < source.length; i++) {
+        if (source[i] === "\\") i++;
+        else if (source[i] === "$" && source[i + 1] === "{") {
+          exprDepth.push(0);
+          i++;
+          break;
+        } else if (source[i] === "`") break;
+      }
+      continue;
+    }
+    if (exprDepth.length) {
+      if (ch === "{") exprDepth[exprDepth.length - 1]++;
+      else if (ch === "}") {
+        if (exprDepth[exprDepth.length - 1] === 0) {
+          exprDepth.pop();
+          for (i++; i < source.length; i++) {
+            if (source[i] === "\\") i++;
+            else if (source[i] === "$" && source[i + 1] === "{") {
+              exprDepth.push(0);
+              i++;
+              break;
+            } else if (source[i] === "`") break;
+          }
+        } else exprDepth[exprDepth.length - 1]--;
+      }
+      lineStart = ch === "\n";
+      continue;
+    }
+    if (lineStart) {
+      if (ch === " " || ch === "\t" || ch === "\r") continue;
+      if (ch === "\n") continue;
+      const match = /^export default (function ([A-Za-z_$][\w$]*))/.exec(source.slice(i));
+      if (match) {
+        return (
+          source.slice(0, i) +
+          match[1] +
+          source.slice(i + match[0].length) +
+          `\nexport { ${match[2]} as default };`
+        );
+      }
+    }
+    lineStart = ch === "\n";
+  }
+  return source;
+}
+
 /** Bundle islands so edits can replace their code. No URLs means the page has to reload instead. */
 export async function refreshBundle(
   root: string,
@@ -155,11 +228,10 @@ export async function refreshBundle(
           build.onLoad({ filter: /\.[jt]sx$/ }, async ({ path }) => {
             if (path.includes("/node_modules/")) return;
             const source = assets[path] ?? (await Bun.file(path).text());
-            const found = /^export default (function ([A-Za-z_$][\w$]*))/m.exec(source);
-            const contents = found
-              ? source.replace(found[0], () => found[1]) + `\nexport { ${found[2]} as default };`
-              : source;
-            return { contents, loader: path.endsWith("x") && path.at(-3) === "t" ? "tsx" : "jsx" };
+            return {
+              contents: rewriteDefaultFunction(source),
+              loader: path.endsWith("x") && path.at(-3) === "t" ? "tsx" : "jsx",
+            };
           });
         },
       },

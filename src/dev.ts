@@ -80,6 +80,7 @@ export function devSite(root: string) {
   const poll = inputChanges(root);
   let valid = false;
   let pub = 0;
+  let publicTouched = false;
   const previous: Files = new Map();
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
@@ -91,10 +92,9 @@ export function devSite(root: string) {
     // Requests retry a failed build. Background checks wait for an edit.
     if (failure && !changed.size && !retry) throw failure.error;
     failure = undefined;
-    let publicTouched = false;
     const isPublic = (path: string) => path === root + "/public" || path.startsWith(root + "/public/");
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (valid && [...changed].some(isPublic)) publicTouched = true;
+      if (current && [...changed].some(isPublic)) publicTouched = true;
       const graph = session.run(() => new Bun.ModuleGraph());
       try {
         const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
@@ -104,7 +104,10 @@ export function devSite(root: string) {
         changed = poll();
         valid = true;
         if (changed.size) continue;
-        if (publicTouched) pub++;
+        if (publicTouched) {
+          pub++;
+          publicTouched = false;
+        }
         // Pages already open can still request a lazy chunk from the preceding build.
         previous.clear();
         if (current) {
