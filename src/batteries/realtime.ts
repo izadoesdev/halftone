@@ -1,6 +1,6 @@
 import type { RedisClient } from "bun";
 import type { ComponentChildren } from "preact";
-import { renderToString } from "preact-render-to-string";
+import { renderServer } from "../ssr";
 import type { RealtimeServer } from "../index";
 import type { RedisBridge } from "./realtime-redis";
 import { isAllowedOrigin, sse, type AllowedOrigins, type SSEOptions, type SSEStream } from "./realtime-sse";
@@ -704,7 +704,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         publish: (params, data, pubOpts) => publishTopic(def, topic(params), data, pubOpts),
         publishHtml: (params, vnode, pubOpts) => {
           const payload = {
-            html: renderToString(vnode as any),
+            html: String(renderServer(vnode as any)),
             ...(pubOpts?.action && { action: pubOpts.action }),
             ...(pubOpts?.target && { target: pubOpts.target }),
           };

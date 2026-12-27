@@ -367,6 +367,9 @@ export class ErrorBoundary extends Component<
 > {
   override state: { error: Error | null } = { error: null };
   static getDerivedStateFromError(error: unknown) {
+    if (error === notFound || error === unauthorized || error === forbidden || error instanceof Response) {
+      throw error;
+    }
     return { error: error instanceof Error ? error : new Error(String(error)) };
   }
   override componentDidCatch(error: unknown) {
@@ -441,7 +444,18 @@ export function Personal(
   );
 }
 
-const ordinals = new Map<string, number>();
+const ordinals = /* @__PURE__ */ new Map<string, number>();
+
+function claimAsyncScope(component: unknown): string | undefined {
+  let node = (component as { __v?: Record<string, unknown> } | undefined)?.__v;
+  while (node) {
+    const owner = (node.__c || node) as { __m?: [string, number, boolean?] };
+    const mask = owner.__m;
+    if (mask) return mask[2] ? `${mask[0]}-${mask[1]++}` : undefined;
+    node = node.__ as Record<string, unknown> | undefined;
+  }
+  return undefined;
+}
 
 function interactive<P extends object>(
   Component: ComponentType<P>,
@@ -449,24 +463,36 @@ function interactive<P extends object>(
   mode: Mode,
   fallback?: ComponentChildren,
 ): ComponentType<P> {
+  if (mode !== "enhance" && Component.constructor?.name === "AsyncFunction") {
+    const name = Component.name || "anonymous";
+    throw new TypeError(
+      `Async component "${name}" in ${path} cannot be an island. ` +
+        `Load async data in a server component, <Defer>, or <Personal> and pass serializable props.`,
+    );
+  }
   const slot = mode === "enhance" ? 0 : (ordinals.get(path) ?? 0);
   if (mode !== "enhance") ordinals.set(path, slot + 1);
   const suffix = slot ? "#" + slot : "";
-  function Island(props: P) {
+  function Island(this: unknown, props: P) {
     const register = useContext(Islands);
     if (register === "nested" && mode !== "enhance") return <Component {...props} />;
     if (!register || register === "nested") throw new Error("An island must be rendered inside a page");
     const { data, typed, value } = encodeProps(props, path);
-    const [id, mask] = register(path, mode, typed, Island, Component.name, suffix);
+    const asyncScope = claimAsyncScope(this);
+    const [id, mask, propIdx, bagId] = register(path, mode, typed, Island, Component.name, suffix, data, asyncScope);
     const isEnhance = mode === "enhance";
     const isOnly = mode === "only";
     const inner = isOnly ? (fallback ?? null) : <Component {...(value as P)} />;
+    const scope = isEnhance ? "" : mask[0];
+    const startMarker = `$i:${id}:${propIdx}:${scope}:${bagId}`;
     return (
-      <div data-island={id} data-scope={isEnhance ? undefined : mask[0]} data-props={data}>
+      <Fragment>
+        {h(Fragment, { key: "s", UNSTABLE_comment: startMarker } as never)}
         <Islands.Provider value={isEnhance || isOnly ? null : "nested"}>
           {isEnhance || isOnly ? inner : <IdScope mask={mask}>{inner}</IdScope>}
         </Islands.Provider>
-      </div>
+        {h(Fragment, { key: "e", UNSTABLE_comment: "/$i" } as never)}
+      </Fragment>
     );
   }
   if (!process.browser) {

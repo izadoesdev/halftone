@@ -225,6 +225,6 @@ export default {
   expect(jsEntries.length).toBe(1);
   const js = await jsEntries[0][1].text();
   expect(js).not.toContain("createPortal");
-  expect(jsEntries[0][1].size).toBeLessThan(14000);
+  expect(jsEntries[0][1].size).toBeLessThan(14600);
   expect(await files.get("/about/index.html")!.text()).not.toContain("<script");
 });

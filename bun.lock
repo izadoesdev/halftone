@@ -6,12 +6,12 @@
       "name": "bloodjet",
       "dependencies": {
         "@prefresh/core": "1.5.11",
-        "preact-render-to-string": "^6.8.4",
       },
       "devDependencies": {
         "@biomejs/biome": "2.6.12",
         "@types/bun": "1.4.5",
         "preact": "^11.3.0",
+        "preact-render-to-string": "^6.8.4",
         "sharp": "0.35.6",
       },
       "peerDependencies": {

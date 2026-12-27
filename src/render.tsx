@@ -3,7 +3,7 @@ import { lstatSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
-import { renderToString, renderToStringAsync } from "preact-render-to-string";
+import { ASYNC_BAIL, renderServer } from "./ssr";
 import { hash } from "./cache";
 import { errorPage } from "./error-page";
 import type { ImageLayout, Media } from "./images";
@@ -24,12 +24,15 @@ import { enableReactCompat } from "./compat";
 import type { Parts } from "./delivery";
 import {
   Deferred,
+  escapeJsonForScript,
   IdScope,
   Islands,
   islandRegistry,
   pageSources,
   PersonalCtx,
   redactError,
+  propsTag,
+  reorderPropsBag,
   type DeferError,
   type Mode,
   type PersonalLoad,
@@ -37,6 +40,8 @@ import {
 } from "./internal";
 import { isValidRoutePath, type RouteManifest } from "./route-match";
 import type { CompiledFileRoutes } from "./routes";
+import type { PersonalRenderer } from "./personal";
+export type { PersonalRenderer };
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
 import {
@@ -294,18 +299,20 @@ export async function mdHeaders(
 
 const transitions = "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
 const prefetchLinks = (basePath: string) =>
-  JSON.stringify([
-    {
-      where: {
-        and: [
-          { href_matches: basePath + "/*" },
-          { not: { href_matches: basePath + "/api/*" } },
-          { not: { selector_matches: "[download],[data-no-prefetch]" } },
-        ],
+  escapeJsonForScript(
+    JSON.stringify([
+      {
+        where: {
+          and: [
+            { href_matches: basePath + "/*" },
+            { not: { href_matches: basePath + "/api/*" } },
+            { not: { selector_matches: "[download],[data-no-prefetch]" } },
+          ],
+        },
+        eagerness: "moderate",
       },
-      eagerness: "moderate",
-    },
-  ]);
+    ]),
+  );
 
 export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);if(t&&d){d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();window.$mount&&$mount(d)}document.currentScript&&document.currentScript.remove()}</script>`;
 const stampTags = (html: string, nonce?: string) =>
@@ -391,13 +398,7 @@ function renderPageSeo(
 }
 
 export function renderVNode(vnode: VNode, context?: object): string | Promise<string> {
-  try {
-    return renderToString(vnode, context);
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("renderToStringAsync"))
-      return renderToStringAsync(vnode, context);
-    throw error;
-  }
+  return renderServer(vnode, context);
 }
 
 export function isStaticNode(node: unknown): boolean {
@@ -505,8 +506,14 @@ export function prepareLive(
   const normal = headTags(site, route.urls, false, dev, cfg);
   const tagsHtml = normal.tags.join("");
   const deferredTagsHtml = headTags(site, route.urls, true, dev, cfg).tags.join("");
-  const siteHeadHtml = isStaticNode(site.head) ? (site.head == null ? "" : renderToString(<>{site.head}</>)) : null;
-  const pageHeadHtml = isStaticNode(page.head) ? (page.head == null ? "" : renderToString(<>{page.head}</>)) : null;
+  const renderHeadSync = (node: ComponentChildren): string | null => {
+    if (!isStaticNode(node)) return null;
+    if (node == null) return "";
+    const result = renderServer(<>{node}</>, undefined, true);
+    return typeof result === "string" ? result : null;
+  };
+  const siteHeadHtml = renderHeadSync(site.head);
+  const pageHeadHtml = renderHeadSync(page.head);
   const errorPage = errorOutputs.has(output);
   const preview = isPreviewDeployment(site);
   const siteManifestPath = manifestHref(site, cfg);
@@ -546,11 +553,6 @@ export function prepareLive(
   };
 }
 
-export type PersonalRenderer = (
-  request: Request,
-  context: Context,
-) => { html: string; parts?: Parts } | Promise<{ html: string; parts?: Parts }>;
-
 export type Live = {
   view: View;
   path: string;
@@ -577,18 +579,25 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   const content = wrapLayouts(prep.layouts, path, view.body);
   let bodyHtml: string;
   const counts = prep.counts;
+  const propsBag: string[] = [];
   try {
     if (live.dev) ensureHookGuard();
     if (!counts) {
       // Zero-island route: skip Islands.Provider, Deferred.Provider, Map, and closures completely.
       const guard = live.dev ? { violation: null as Error | null } : null;
       if (guard) activeSyncGuard = guard;
+      let rendered: string | Promise<string>;
       try {
-        bodyHtml = renderToString(content as VNode);
+        rendered = renderServer(content, undefined, true);
       } finally {
         if (guard) activeSyncGuard = null;
       }
       if (guard?.violation) throw guard.violation;
+      if (typeof rendered !== "string") {
+        prep.hasDefer = true;
+        return null;
+      }
+      bodyHtml = rendered;
     } else {
       const ids = (live.ids ??= new Map());
       counts.fill(0);
@@ -601,7 +610,8 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
           _ref?: unknown,
           _name?: string,
           suffix = "",
-        ): [number, [string, number]] => {
+          propsJson = "{}",
+        ): [number | string, [string, number], number, string] => {
           const source = mode + ":" + sourcePath + suffix;
           let id = ids.get(source);
           if (id === undefined) {
@@ -609,17 +619,26 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
             if (id === -1) throw DYNAMIC_ISLAND;
             ids.set(source, id);
           }
-          return [id, [`I${id}-${counts[id]++}`, 0]];
+          const propIdx = propsBag.push(propsJson) - 1;
+          return [id, [`I${id}-${counts[id]++}`, 0], propIdx, ""];
         },
         guardBox ? { __bjGuard: guardBox } : {},
       );
-      bodyHtml = renderToString(<Islands.Provider value={register}>{content}</Islands.Provider>);
+      const rendered = renderServer(<Islands.Provider value={register}>{content}</Islands.Provider>, undefined, true);
       if (guardBox?.violation) throw guardBox.violation;
+      if (typeof rendered !== "string") {
+        prep.hasDefer = true;
+        return null;
+      }
+      bodyHtml = rendered + propsTag("", propsBag);
     }
   } catch (error) {
     if (error === DYNAMIC_ISLAND) return null;
+    if (error === ASYNC_BAIL) {
+      prep.hasDefer = true;
+      return null;
+    }
     if (error instanceof Error) {
-      if (error.message.includes("renderToStringAsync")) return null;
       if (
         error.message === "Use Defer inside a page and outside islands" ||
         error.message === "Use Personal inside a page and outside islands"
@@ -735,24 +754,31 @@ export async function document(
   const checkHooks = Boolean(build || live?.dev);
   if (checkHooks) ensureHookGuard();
   const hookState = checkHooks ? { violation: null as Error | null } : null;
-  function registerScope(scope: string) {
+  function createScope(scope: string, shared?: { bagId: string; propsBag: string[] }) {
     const counts = new Map<number | string, number>();
-    const fn = (
+    const propsBag = shared ? shared.propsBag : [];
+    const bagId = shared ? shared.bagId : scope;
+    const rawRegister = (
       path: string,
       mode: Mode,
       typed?: boolean,
       ref?: unknown,
       name?: string,
       suffix = "",
-    ): [number | string, [string, number]] => {
+      propsJson = "{}",
+      asyncScope?: string,
+    ): [number | string, [string, number], number, string] => {
       const id = registerId(path, mode, typed, ref, name, suffix);
-      const index = counts.get(id) ?? 0;
-      counts.set(id, index + 1);
-      return [id, [`${scope}I${id}-${index}`, 0]];
+      const maskPrefix = asyncScope ?? `${scope}I${id}-${counts.get(id) ?? 0}`;
+      if (!asyncScope) counts.set(id, (counts.get(id) ?? 0) + 1);
+      const propIdx = propsBag.push(propsJson) - 1;
+      return [id, [maskPrefix, 0], propIdx, bagId];
     };
-    return hookState ? Object.assign(fn, { __bjGuard: hookState }) : fn;
+    const register = hookState ? Object.assign(rawRegister, { __bjGuard: hookState }) : rawRegister;
+    return { register, propsBag };
   }
-  const register = registerScope("");
+  const rootScope = createScope("");
+  const register = rootScope.register;
   const personalSlots: PersonalSlot[] = [];
   const personalToken = Bun.randomUUIDv7().slice(-12);
   const personalStart = (
@@ -786,16 +812,25 @@ export async function document(
           const prevDefer = inDeferChunk;
           if (streams) inDeferChunk = true;
           try {
-            const out = await renderVNode(
-              <Islands.Provider value={streams ? registerScope("D" + id) : register}>
+            const scope = streams
+              ? createScope("D" + id)
+              : createScope("D" + id, { bagId: "", propsBag: rootScope.propsBag });
+            const rendered = renderVNode(
+              <Islands.Provider value={scope.register}>
                 <Deferred.Provider value={deferTo(id)}>
                   <IdScope prefix={"D" + id}>{body}</IdScope>
                 </Deferred.Provider>
               </Islands.Provider>,
               context,
             );
+            const partWasAsync = typeof rendered !== "string";
+            let html = partWasAsync ? await rendered : rendered;
             if (hookState?.violation) throw hookState.violation;
-            return out;
+            if (streams) {
+              if (partWasAsync) html = reorderPropsBag(html, "D" + id, scope.propsBag);
+              return html + propsTag("D" + id, scope.propsBag);
+            }
+            return html;
           } finally {
             inDeferChunk = prevDefer;
           }
@@ -824,15 +859,18 @@ export async function document(
   const view: View = live ? live.view : { ...page, body: page.body ?? null };
   const path = live?.path ?? page.path;
   const layouts = prep ? prep.layouts : pageLayouts(site, page);
-  let bodyHtml = await renderVNode(
+  const renderedBody = renderVNode(
     <Islands.Provider value={register}>
       <Deferred.Provider value={deferTo(-1)}>
         <PersonalCtx.Provider value={personalStart}>{wrapLayouts(layouts, path, view.body)}</PersonalCtx.Provider>
       </Deferred.Provider>
     </Islands.Provider>,
   );
+  const bodyWasAsync = typeof renderedBody !== "string";
+  let bodyHtml = bodyWasAsync ? await renderedBody : renderedBody;
   if (hookState?.violation) throw hookState.violation;
-  if (!streams && jobs.length) {
+  const hadStaticDefer = !streams && jobs.length > 0;
+  if (hadStaticDefer) {
     // Finished parts can add more of their own.
     for (const [id, job] of jobs.entries()) {
       const part = await job.html;
@@ -842,6 +880,35 @@ export async function document(
       );
     }
   }
+  if (bodyWasAsync || hadStaticDefer) {
+    if (build && clients.length > 1) {
+      const idMap = new Map<number, number>();
+      bodyHtml = bodyHtml.replace(/<!--\$i:(\d+):(\d+):([^:>]*):([^>]*)-->/g, (_full, rawId, idx, scope, bag) => {
+        const oldId = Number(rawId);
+        let newId = idMap.get(oldId);
+        if (newId === undefined) {
+          newId = idMap.size;
+          idMap.set(oldId, newId);
+        }
+        return `<!--$i:${newId}:${idx}:${scope}:${bag}-->`;
+      });
+      if (idMap.size > 0) {
+        for (let i = 0; i < clients.length; i++) {
+          if (!idMap.has(i)) idMap.set(i, idMap.size);
+        }
+        const nextClients = new Array<Client>(clients.length);
+        const nextKeys = new Array<string>(route.clients.length);
+        for (const [oldId, newId] of idMap) {
+          nextClients[newId] = clients[oldId];
+          nextKeys[newId] = route.clients[oldId];
+        }
+        clients.splice(0, clients.length, ...nextClients);
+        route.clients.splice(0, route.clients.length, ...nextKeys);
+      }
+    }
+    bodyHtml = reorderPropsBag(bodyHtml, "", rootScope.propsBag);
+  }
+  bodyHtml += propsTag("", rootScope.propsBag);
 
   const nonce = live?.nonce;
   const na = nonce ? ` nonce="${nonce}"` : "";
@@ -853,140 +920,17 @@ export async function document(
     for (const slot of personalSlots) if (slot.marker) out = out.replace(`<!--${slot.marker}-->`, "");
     return out;
   };
-  function makePersonalRenderer(shellHtml: string, entryUrl: string | undefined): PersonalRenderer {
-    const inOrder = personalSlots.filter((s) => !s.hasFallback);
-    const outOfOrder = personalSlots.filter((s) => s.hasFallback);
-    const bodyEnd = shellHtml.lastIndexOf("</body>");
-    const preTail = outOfOrder.length ? shellHtml.slice(0, bodyEnd) : shellHtml;
-    const endTag = outOfOrder.length ? shellHtml.slice(bodyEnd) : "";
-    const segments: string[] = [];
-    let rest = preTail;
-    for (const slot of inOrder) {
-      const token = `<!--${slot.marker}-->`;
-      const idx = rest.indexOf(token);
-      if (idx === -1) {
-        segments.push(rest);
-        rest = "";
-      } else {
-        segments.push(rest.slice(0, idx));
-        rest = rest.slice(idx + token.length);
-      }
-    }
-    segments.push(rest);
-    const tailScript = outOfOrder.length ? deferredTail(entryUrl, nonce) : "";
-    const readOnlyCookies = (cookies: Bun.CookieMap) =>
-      new Proxy(cookies, {
-        get(target, prop, receiver) {
-          if (prop === "set" || prop === "delete") {
-            return () => {
-              throw new Error(
-                "Personal cannot modify cookies while streaming; set cookies in middleware, action, or an API route",
-              );
-            };
-          }
-          const val = Reflect.get(target, prop, target);
-          return typeof val === "function" ? val.bind(target) : val;
-        },
-      });
-
-    return (request: Request, visitorCtx: Context) => {
-      const vac = new AbortController();
-      if (request.signal.aborted) vac.abort();
-      else request.signal.addEventListener("abort", () => vac.abort(), { once: true });
-      const safeCtx: Context = {
-        params: visitorCtx.params,
-        locals: visitorCtx.locals,
-        result: visitorCtx.result,
-        get cookies() {
-          return readOnlyCookies(visitorCtx.cookies);
-        },
-      };
-      const runSlot = (slot: PersonalSlot): string | Promise<string> => {
-        const wrap = (body: ComponentChildren) =>
-          renderVNode(
-            <Islands.Provider value={registerScope("P" + slot.id)}>
-              <IdScope prefix={"P" + slot.id}>{body}</IdScope>
-            </Islands.Provider>,
-            slot.context,
-          );
-        const onFail = (cause: unknown): string | Promise<string> => {
-          console.error(cause);
-          try {
-            const err = cause instanceof Error ? cause : new Error(String(cause));
-            return wrap(typeof slot.error === "function" ? slot.error(err) : (slot.error ?? null));
-          } catch (e) {
-            console.error(e);
-            return "";
-          }
-        };
-        try {
-          const val = slot.load(request, safeCtx, vac.signal);
-          if (val && typeof (val as PromiseLike<unknown>).then === "function") {
-            return (val as Promise<ComponentChildren>).then((node) => wrap(node)).catch(onFail);
-          }
-          const out = wrap(val);
-          return typeof out === "string" ? out : out.catch(onFail);
-        } catch (cause) {
-          return onFail(cause);
-        }
-      };
-
-      // Start all personal slots concurrently for this visitor.
-      const inOrderRuns = inOrder.map(runSlot);
-      const outRuns = outOfOrder.map((s) => ({ id: s.id, res: runSlot(s) }));
-
-      // Synchronous fast path: all slots are in-order and resolved synchronously -> zero stream, zero JS!
-      if (!outRuns.length && inOrderRuns.every((r) => typeof r === "string")) {
-        let joined = segments[0];
-        for (let i = 0; i < inOrderRuns.length; i++) joined += (inOrderRuns[i] as string) + segments[i + 1];
-        if (!joined.includes("./")) return { html: joined };
-        return localize(joined, []).then((html) => ({ html }));
-      }
-
-      const aborted = new Promise<null>((resolve) => {
-        if (vac.signal.aborted) resolve(null);
-        else vac.signal.addEventListener("abort", () => resolve(null), { once: true });
-      });
-      async function* gen() {
-        for (let i = 0; i < inOrderRuns.length; i++) {
-          if (vac.signal.aborted) return;
-          const raw =
-            typeof inOrderRuns[i] === "string"
-              ? (inOrderRuns[i] as string)
-              : await Promise.race([aborted, inOrderRuns[i] as Promise<string>]);
-          if (raw === null) return;
-          const partHtml = raw.includes("./") ? await localize(raw, []) : raw;
-          yield partHtml + segments[i + 1];
-        }
-        if (outRuns.length && !vac.signal.aborted) {
-          if (inOrderRuns.length) yield tailScript;
-          const waiting = new Map<number, Promise<[number, string]>>();
-          for (const { id, res } of outRuns) {
-            waiting.set(
-              id,
-              Promise.resolve(res).then((h) => [id, h]),
-            );
-          }
-          while (waiting.size && !vac.signal.aborted) {
-            const next = await Promise.race([aborted, ...waiting.values()]);
-            if (!next) return;
-            const [id, raw] = next;
-            waiting.delete(id);
-            if (!raw.includes("./")) {
-              yield `<template data-defer="p${id}">${raw}</template><script${na}>$defer("p${id}")</script>`;
-            } else {
-              const preloads: string[] = [];
-              const part = await localize(raw, preloads);
-              yield `${preloads.join("")}<template data-defer="p${id}">${part}</template><script${na}>$defer("p${id}")</script>`;
-            }
-          }
-          if (!vac.signal.aborted) yield endTag;
-        }
-      }
-      const firstChunk = !inOrderRuns.length && outRuns.length ? segments[0] + tailScript : segments[0];
-      return { html: firstChunk, parts: Object.assign(gen(), { cancel: () => vac.abort() }) };
-    };
-  }
+  const buildPersonal = async (shellHtml: string, entryUrl: string | undefined) => {
+    const { makePersonalRenderer } = await import("./personal");
+    return makePersonalRenderer({
+      shellHtml,
+      personalSlots,
+      deferredTailHtml: deferredTail(entryUrl, nonce),
+      createScope,
+      renderNode: renderVNode,
+      localize,
+    });
+  };
 
   // Live fast path: precomputed static shell with no local ./ references to rewrite.
   if (
@@ -1010,7 +954,7 @@ export async function document(
           ? prep.defaultDeferredPrefix!
           : prep.defaultPrefix;
       const shell = defPrefix + bodyHtml + "</body></html>";
-      const personal = makePersonalRenderer(shell, prep.entry);
+      const personal = await buildPersonal(shell, prep.entry);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return { html: stripPersonalMarkers(prep.defaultPrefix + bodyHtml + "</body></html>"), personal };
     }
@@ -1065,7 +1009,7 @@ export async function document(
     if (hasPersonal && (!streams || !jobs.length)) {
       const tagsStr = stampTags(hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml, nonce);
       const shell = headBase + tagsStr + "</head>" + bodyTag + bodyHtml + "</body></html>";
-      const personal = makePersonalRenderer(shell, prep.entry);
+      const personal = await buildPersonal(shell, prep.entry);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return {
         html: stripPersonalMarkers(headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>"),
@@ -1250,7 +1194,7 @@ export async function document(
 
   const result = await localize(html, tags);
   if (hasPersonal && live && (!streams || !jobs.length)) {
-    const personal = makePersonalRenderer(finish(result), entry);
+    const personal = await buildPersonal(finish(result), entry);
     if (live.visitor) return personal(live.visitor.request, live.visitor.context);
     return { html: stripPersonalMarkers(finish(result)), personal };
   }

@@ -38,62 +38,128 @@ export { cacheJSON } from "./cache";
 const PREACT_IMPORTS = 'import { Component, hydrate } from "preact";import { jsx } from "preact/jsx-runtime";';
 const SCOPE_CLASS = "class $s extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}";
 
+// Preact 11 parentDom adapter that hydrates/renders strictly between two HTML comment markers.
+const ISLAND_ROOT_HELPER = [
+  "const $f=(s,e)=>{const p=s.parentNode;return{",
+  "nodeType:1,namespaceURI:p.namespaceURI,ownerDocument:p.ownerDocument,",
+  "get firstChild(){return s.nextSibling===e?null:s.nextSibling},",
+  "get childNodes(){const a=[];for(let n=s.nextSibling;n&&n!==e;n=n.nextSibling)a.push(n);return a},",
+  "insertBefore(n,r){return p.insertBefore(n,r&&r.parentNode===p?r:e)}}};",
+].join("");
+
+// Walks comment markers <!--$i:id:propIdx:scope:bag-->...<!--/$i--> in one pass (islands never nest markers).
+const FIND_ISLANDS_HELPER = [
+  "const $g=(r)=>{const o={},w=document.createTreeWalker(r,128);let n,c;",
+  "while(n=w.nextNode()){const d=n.data;",
+  'if(d[0]=="$"&&d[1]=="i")c=[n,...d.slice(3).split(":")];',
+  'else if(d=="/$i"&&c){(o[c[1]]||=[]).push([c[0],n,+c[2],c[3],c[4]||""]);c=0}}',
+  "return o};",
+].join("");
+
+const ENHANCE_EL_HELPER =
+  "const $el=(s,e)=>{for(let n=s.nextSibling;n&&n!==e;n=n.nextSibling)if(n.nodeType===1)return n;return s.parentElement};";
+
 function bootstrap(entry: string, clients: Client[], live = false, ids?: (number | string)[]) {
   const modules: Record<string, string> = {};
-  const eagerDecode = clients.some((c) => c.typed),
-    lazyDecode = live && !eagerDecode;
-  const fns = [
-    ...(clients.some((c) => c.mode === "load") ? ["hydrate"] : []),
-    ...(clients.some((c) => c.mode === "only") ? ["render"] : []),
-  ];
-  let imports = fns.length
-    ? `import { Component, ${fns.join(", ")} } from "preact";import { jsx } from "preact/jsx-runtime";`
+  const hasLoad = clients.some((c) => c.mode === "load");
+  const hasOnly = clients.some((c) => c.mode === "only");
+  const hasEnhance = clients.some((c) => c.mode === "enhance");
+  const hasEagerPreact = hasLoad || hasOnly;
+  const eagerDecode = clients.some((c) => c.typed);
+  const lazyDecode = live && !eagerDecode;
+  const preactFns = [...(hasLoad ? ["hydrate"] : []), ...(hasOnly ? ["render"] : [])];
+
+  let imports = preactFns.length
+    ? `import { Component, ${preactFns.join(", ")} } from "preact";import { jsx } from "preact/jsx-runtime";`
     : "";
+
   let decodeDecl = "";
-  if (eagerDecode) decodeDecl = clientPropsDecoder;
-  else if (lazyDecode) {
+  if (eagerDecode) {
+    decodeDecl = clientPropsDecoder;
+  } else if (lazyDecode) {
     const decFile = `${entry}.props.js`;
     modules[decFile] = `${clientPropsDecoder}export default $d;`;
-    decodeDecl = `const $d=s=>s.includes('"$t"')?import(${JSON.stringify(decFile)}).then(m=>m.default(s)):JSON.parse(s);`;
+    const decSpec = JSON.stringify(decFile);
+    decodeDecl = `const $d=s=>s.includes('"$t"')?import(${decSpec}).then(m=>m.default(s)):JSON.parse(s);`;
   }
+
+  const parseFn = eagerDecode || lazyDecode ? "$d" : "JSON.parse";
+  const bagsHelper = live
+    ? `const $b={};const $lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){` +
+      `$b[s.dataset.bjP||""]=${parseFn}(s.dataset.props);s.remove()}};`
+    : `const $p=(()=>{const s=document.querySelector("template[data-bj-p]");` +
+      `const a=s?${parseFn}(s.dataset.props):[];s&&s.remove();return a})();`;
+
+  const runHelper = lazyDecode
+    ? `const $h=new WeakSet(),$r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);try{const b=$b[m[4]];` +
+      `if(b&&b.then)b.then(a=>{try{f(m,a[m[2]])}catch(x){console.error(x)}},console.error);` +
+      `else f(m,b?b[m[2]]:{})}catch(x){console.error(x)}};`
+    : live
+      ? `const $h=new WeakSet(),$r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);` +
+        `try{const b=$b[m[4]];f(m,b?b[m[2]]:{})}catch(x){console.error(x)}};`
+      : `const $r=(m,f)=>{try{f(m,$p[m[2]])}catch(x){console.error(x)}};`;
+
   const preamble =
-    (fns.length ? SCOPE_CLASS : "") +
+    (hasEagerPreact ? SCOPE_CLASS + ISLAND_ROOT_HELPER : "") +
+    (hasEnhance ? ENHANCE_EL_HELPER : "") +
+    FIND_ISLANDS_HELPER +
     decodeDecl +
-    (lazyDecode
-      ? "const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{const p=$d(e.dataset.props);p&&p.then?p.then(v=>{try{f(e,v)}catch(x){console.error(x)}},console.error):f(e,p)}catch(x){console.error(x)}};"
-      : `const $h=new WeakSet(),$r=(e,f)=>{if($h.has(e))return;$h.add(e);try{f(e,${eagerDecode ? "$d" : "JSON.parse"}(e.dataset.props))}catch(x){console.error(x)}};`);
-  let body = "";
+    bagsHelper +
+    runHelper;
+
+  const rootArg = live ? "root" : "document";
+  let body = (live ? `$lb(${rootArg});` : "") + `const $m=$g(${rootArg});`;
   const importSpec = (exp: string | undefined, alias: string, spec: string) =>
     exp && exp !== "default" ? `import {${exp} as ${alias}} from ${spec};` : `import ${alias} from ${spec};`;
   for (const [idx, { path, mode, exportName }] of clients.entries()) {
     const domId = ids ? ids[idx] : idx;
     const id = idx;
     const spec = JSON.stringify(path);
-    const elements = `${live ? "root" : "document"}.querySelectorAll('[data-island="${domId}"]')`;
     if (mode === "enhance" || mode === "load" || mode === "only") {
       imports += importSpec(exportName, `C${id}`, spec);
       const mount =
         mode === "enhance"
-          ? `C${id}(e,p)`
+          ? `C${id}($el(m[0],m[1]),p)`
           : mode === "only"
-            ? `(e.textContent="",render(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e))`
-            : `hydrate(jsx($s,{p:e.dataset.scope,c:jsx(C${id},p)}),e)`;
-      body += `for(const el of ${elements})$r(el,(e,p)=>${mount});`;
+            ? `(()=>{while(m[0].nextSibling&&m[0].nextSibling!==m[1])m[0].nextSibling.remove();` +
+              `render(jsx($s,{p:m[3],c:jsx(C${id},p)}),$f(m[0],m[1]))})()`
+            : `hydrate(jsx($s,{p:m[3],c:jsx(C${id},p)}),$f(m[0],m[1]))`;
+      body += `for(const m of $m[${id}]||[])$r(m,(m,p)=>${mount});`;
       continue;
     }
+
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] =
-      `${PREACT_IMPORTS}${importSpec(exportName, "C", spec)}${SCOPE_CLASS}export default (el,p)=>hydrate(jsx($s,{p:el.dataset.scope,c:jsx(C,p)}),el);`;
-    body += `{const els=[...${elements}];if(els.length){const mount=el=>$r(el,async(e,p)=>{try{(await import(${JSON.stringify(lazy)})).default(e,p)}catch(x){console.error(x)}});const all=()=>els.forEach(mount);`;
+    modules[lazy] = [
+      PREACT_IMPORTS,
+      importSpec(exportName, "C", spec),
+      SCOPE_CLASS,
+      ISLAND_ROOT_HELPER,
+      "export default (s,e,sc,p)=>hydrate(jsx($s,{p:sc,c:jsx(C,p)}),$f(s,e));",
+    ].join("");
+
+    const lazySpec = JSON.stringify(lazy);
+    body +=
+      `{const list=$m[${id}]||[];if(list.length){const mount=m=>$r(m,async(m,p)=>{try{` +
+      `(await import(${lazySpec})).default(m[0],m[1],m[3],p)}catch(x){console.error(x)}});` +
+      `const all=()=>list.forEach(mount);`;
     if (mode === "idle") {
       body += 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}}';
     } else if (mode.startsWith("media:")) {
-      body += `const mq=matchMedia(${JSON.stringify(mode.slice(6))});if(mq.matches)all();else{const on=e=>{if(e.matches){mq.removeEventListener("change",on);all()}};mq.addEventListener("change",on);}}}`;
+      const mqStr = JSON.stringify(mode.slice(6));
+      body +=
+        `const mq=matchMedia(${mqStr});if(mq.matches)all();` +
+        `else{const on=e=>{if(e.matches){mq.removeEventListener("change",on);all()}};mq.addEventListener("change",on);}}}`;
     } else {
       body +=
-        'if("IntersectionObserver"in window){const io=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){io.unobserve(e.target);mount(e.target)}},{rootMargin:"200px"});els.forEach(el=>io.observe(el))}else all();}}';
+        'if("IntersectionObserver"in window){for(const m of list){const t=[];' +
+        "for(let n=m[0].nextSibling;n&&n!==m[1];n=n.nextSibling)if(n.nodeType===1)t.push(n);" +
+        "if(!t.length&&m[0].parentElement)t.push(m[0].parentElement);if(!t.length){mount(m);continue}" +
+        "const io=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting)){io.disconnect();mount(m)}}," +
+        '{rootMargin:"200px"});t.forEach(x=>io.observe(x))}}else all();}}';
     }
   }
+
+  // A streamed part calls $mount once its islands are in the document.
   modules[entry] = imports + preamble + (live ? `(globalThis.$mount=root=>{${body}})(document);` : body);
   return modules;
 }
@@ -696,7 +762,10 @@ const STATIC_HOSTS = [
 
 export async function publish(root: string, options?: { fast?: boolean; json?: boolean }) {
   const start = performance.now();
-  let files: Files, config: Awaited<ReturnType<typeof loadSite>>["config"], protectedStatic: string[];
+  let files: Files;
+  let config: Awaited<ReturnType<typeof loadSite>>["config"];
+  let protectedStatic: string[];
+  let personalStatic: string[] = [];
   {
     using graph = new Bun.ModuleGraph();
     const { compile: runCompile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
@@ -708,15 +777,30 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
           .filter((p) => !p.render && !errorPages.has(p.path) && loaded.mwMatches!(p.path))
           .map((p) => p.path)
       : [];
-    const hit = protectedStatic.length ? STATIC_HOSTS.find(([k, v]) => Bun.env[k] === v) : undefined;
-    if (hit)
+    const hit = STATIC_HOSTS.find(([k, v]) => Bun.env[k] === v);
+    if (protectedStatic.length && hit) {
       throw new Error(
         `Site.middleware covers static page(s) (${protectedStatic.join(", ")}), which static hosting (${hit[0]}=${hit[1]}) cannot protect. Serve with "bloodjet start", add render() to those pages, or scope Site.middleware with { match, handle }.`,
       );
+    }
     files = await graph.run(runCompile, root, { report: !options?.json, fast: options?.fast });
+    const manifestBlob = files.get(manifestPath);
+    if (manifestBlob && manifestBlob.size > 0) {
+      const builtManifest = JSON.parse(await manifestBlob.text()) as Manifest;
+      personalStatic = loaded.site.pages
+        .filter((p) => !p.render && !errorPages.has(p.path) && builtManifest.routes[filename(p.path)]?.personal)
+        .map((p) => p.path);
+      if (personalStatic.length && hit) {
+        throw new Error(
+          `Static page(s) (${personalStatic.join(", ")}) use <Personal>, ` +
+            `which static hosting (${hit[0]}=${hit[1]}) cannot render per visitor. ` +
+            `Serve with "bloodjet start", or add render() to those pages.`,
+        );
+      }
+    }
   }
-  const dist = resolve(root, config.distDir),
-    temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
+  const dist = resolve(root, config.distDir);
+  const temp = root + "/.bloodjet-" + Bun.randomUUIDv7();
   const replace = await Bun.file(dist + manifestPath).exists();
   if (
     !replace &&
@@ -724,8 +808,9 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
       () => true,
       () => false,
     ))
-  )
+  ) {
     throw new Error("Refusing to overwrite a non-Bloodjet dist directory");
+  }
   try {
     await Promise.all([...files].map(([name, data]) => Bun.write(temp + name, data)));
     if (!files.has(manifestPath)) await Bun.write(temp + manifestPath, "");
@@ -744,7 +829,7 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
   const pages = [...files.keys()].filter((p) => p.endsWith(".html")).length;
   const assets = files.size - pages - Number(files.has(manifestPath));
   const durationMs = Math.round(performance.now() - start);
-  if (options?.json)
+  if (options?.json) {
     console.log(
       JSON.stringify({
         ok: true,
@@ -754,13 +839,22 @@ export async function publish(root: string, options?: { fast?: boolean; json?: b
         assets,
         durationMs,
         ...(protectedStatic.length ? { protectedStatic } : {}),
+        ...(personalStatic.length ? { personalStatic } : {}),
       }),
     );
-  else {
+  } else {
     console.log(`Bloodjet built ${pages} pages and ${assets} assets in ${durationMs} ms`);
-    if (protectedStatic.length)
+    if (protectedStatic.length) {
       console.log(
-        `Note: Site.middleware protects static page(s) in dist/ (${protectedStatic.join(", ")}); serve with "bloodjet start", not a static host.`,
+        `Note: Site.middleware protects static page(s) in dist/ (${protectedStatic.join(", ")}); ` +
+          `serve with "bloodjet start", not a static host.`,
       );
+    }
+    if (personalStatic.length) {
+      console.log(
+        `Note: Static page(s) in dist/ (${personalStatic.join(", ")}) use <Personal>; ` +
+          `serve with "bloodjet start", not a static host.`,
+      );
+    }
   }
 }

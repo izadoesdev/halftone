@@ -25,7 +25,9 @@ export type IslandRegister = (
   ref?: unknown,
   name?: string,
   suffix?: string,
-) => [number | string, [string, number]];
+  propsJson?: string,
+  asyncScope?: string,
+) => [number | string, [string, number], number, string];
 export const registeredClients = /* @__PURE__ */ new Map<
   string,
   { path: string; mode: Mode; suffix?: string; exportName?: string; ref?: unknown; name?: string }
@@ -92,3 +94,57 @@ export const islandRegistry = /* @__PURE__ */ new Map<
 
 /** @internal Maps a live Page to its originating route/layout/boundary source files for island discovery. */
 export const pageSources = /* @__PURE__ */ new WeakMap<object, readonly string[]>();
+
+const SCRIPT_ESCAPES: Record<string, string> = {
+  "<": "\\u003c",
+  ">": "\\u003e",
+  "&": "\\u0026",
+  "\u2028": "\\u2028",
+  "\u2029": "\\u2029",
+};
+
+/** Escape serialized JSON so it cannot break out of an HTML <script> tag. */
+export function escapeJsonForScript(json: string): string {
+  return json.replace(/[<>&\u2028\u2029]/g, (ch) => SCRIPT_ESCAPES[ch]);
+}
+
+/** Reorder a props bag and its island marker indices into exact HTML document order after async rendering. */
+export function reorderPropsBag(html: string, bagId: string, propsBag: string[]): string {
+  if (propsBag.length <= 1) return html;
+  const ordered: string[] = [];
+  const nextHtml = html.replace(/<!--\$i:(\d+):(\d+):([^:>]*):([^>]*)-->/g, (full, id, idx, scope, bag) => {
+    if (bag !== bagId) return full;
+    const nextIdx = ordered.push(propsBag[Number(idx)]) - 1;
+    return `<!--$i:${id}:${nextIdx}:${scope}:${bag}-->`;
+  });
+  if (ordered.length !== propsBag.length) return html;
+  propsBag.length = 0;
+  propsBag.push(...ordered);
+  return nextHtml;
+}
+
+const SINGLE_ATTR_RE = /[&'<]/;
+
+/** Escape JSON for a single-quoted HTML attribute value (only &, ' and < need escaping). */
+export function escapeSingleAttr(text: string): string {
+  if (!text.length || !SINGLE_ATTR_RE.test(text)) return text;
+  let out = "";
+  let last = 0;
+  let i = 0;
+  for (; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const rep = code === 38 ? "&amp;" : code === 39 ? "&#39;" : code === 60 ? "&lt;" : "";
+    if (!rep) continue;
+    if (i !== last) out += text.slice(last, i);
+    out += rep;
+    last = i + 1;
+  }
+  return last !== i ? out + text.slice(last, i) : out;
+}
+
+/** Serialize one shared JSON props bag as single-quoted data-props='...' for a document or streamed chunk. */
+export function propsTag(bagId: string, propsBag: string[]): string {
+  if (propsBag.length === 0) return "";
+  const safeJson = escapeSingleAttr("[" + propsBag.join(",") + "]");
+  return `<template data-bj-p="${bagId}" data-props='${safeJson}'></template>`;
+}

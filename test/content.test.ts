@@ -495,8 +495,8 @@ export default {
       const r1 = await fetch(`${server.url}/blog/interactive/`);
       expect(r1.status).toBe(200);
       const html = await r1.text();
-      expect(html).toContain('data-island="0"');
-      expect(html).toContain('data-props="{&quot;start&quot;:7}"');
+      expect(html).toContain("<!--$i:0:");
+      expect(html).toContain("data-props=" + "'[{\"start\":7}]'");
 
       const rBoom = await fetch(`${server.url}/boom/`);
       expect(rBoom.status).toBe(500);

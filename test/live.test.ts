@@ -303,7 +303,7 @@ test("a slow part streams after the page, brings its islands and waits its turn 
       expect(whole).toContain("<i>dark</i>");
       expect(whole).toContain("<em>Nested</em>");
       expect(whole).toContain("Fine");
-      expect(whole).not.toMatch(/Loading|Inner|data-defer|<template/);
+      expect(whole).not.toMatch(/Loading|Inner|data-defer|<template data-defer/);
     }
     for (const encoding of ["identity", "gzip"]) {
       const res = await get("/live/?fail", { headers: { "Accept-Encoding": encoding } });
@@ -816,7 +816,7 @@ test("production fault isolation: a throwing render never breaks subsequent live
     expect(interactive.status).toBe(200);
     const intBody = await interactive.text();
     expect(intBody).toContain("Count:7");
-    expect(intBody).toContain("data-island=");
+    expect(intBody).toContain("<!--$i:0:");
   } finally {
     errSpy.mockRestore();
   }

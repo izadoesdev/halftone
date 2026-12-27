@@ -42,8 +42,9 @@ test("builds an escaped static page and hydrates only the pages with islands", a
   expect(html).toContain("<main><h1>&lt;test>");
   expect(html).not.toContain("<script");
   const demo = await Bun.file(root + "/dist/work/a/index.html").text();
-  expect(demo.match(/<script/g)).toHaveLength(1);
-  expect(demo.match(/data-island="0"/g)).toHaveLength(2);
+  expect(demo.match(/<script type="module"/g)).toHaveLength(1);
+  expect(demo.match(/<template data-bj-p="" data-props='/g)).toHaveLength(1);
+  expect(demo.match(/<!--\$i:0:/g)).toHaveLength(2);
   expect(demo).toContain("<button>B</button>");
   for (const [, url] of demo.matchAll(/(?:src|href)="(\/_bloodjet\/[^"]+)"/g)) {
     const bundle = await Bun.file(root + "/dist" + url).text();
@@ -213,7 +214,7 @@ test("renders private requests independently, reuses build assets and ships a st
   expect(fallback).toContain('rel="preload" as="image"');
   expect(fallback).toContain("imagesrcset=");
   const script = fallback.match(/<script type="module" src="([^"]+)"/)![1];
-  expect(Bun.file(root + "/dist" + script).size).toBeLessThan(512);
+  expect(Bun.file(root + "/dist" + script).size).toBeLessThan(1024);
   using production = await start(root, 0);
   using development = dev(root, 0);
   for (const server of [production, development]) {

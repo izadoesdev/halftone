@@ -363,9 +363,26 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       .sort()
       .join("\0");
 
-  function outline(root: HTMLElement) {
-    const copy = root.cloneNode(true) as HTMLElement;
-    for (const el of copy.querySelectorAll("[data-island],noscript")) el.textContent = "";
+  function outline(r: HTMLElement) {
+    const copy = r.cloneNode(true) as HTMLElement;
+    for (const el of copy.querySelectorAll("[data-island],[data-bj-p],noscript")) {
+      el.textContent = "";
+      el.removeAttribute("data-props");
+    }
+    if (typeof document.createTreeWalker === "function") {
+      const walker = document.createTreeWalker(copy, 128);
+      const ranges: [Node, Node][] = [];
+      const stack: Node[] = [];
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = (node as Comment).data;
+        if (text.startsWith("$i:")) stack.push(node);
+        else if (text === "/$i" && stack.length) ranges.push([stack.pop()!, node]);
+      }
+      for (const [start, end] of ranges) {
+        while (start.nextSibling && start.nextSibling !== end) start.nextSibling.remove();
+      }
+    }
     for (const el of styles(copy)) el.href = "";
     for (const el of copy.querySelectorAll(`[src^="${assetBase}"][type="module"]`)) el.removeAttribute("src");
     for (const el of copy.querySelectorAll('link[rel="modulepreload"]')) el.remove();
@@ -389,12 +406,13 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     )
       return false;
     if (
-      page.querySelector("[data-island]") ||
-      after.querySelector("[data-island]") ||
+      page.querySelector("[data-island],[data-bj-p]") ||
+      after.querySelector("[data-island],[data-bj-p]") ||
       document.body.querySelector("script") ||
       nextBody.querySelector("script")
-    )
+    ) {
       return false;
+    }
     const nextTitle = after.querySelector("title")?.textContent;
     if (nextTitle != null && document.title !== nextTitle) document.title = nextTitle;
     for (const attr of [...document.body.attributes]) {

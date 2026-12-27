@@ -1019,8 +1019,8 @@ test("rendering guards: class props, Defer inside island, request abort & stream
             async render(req) {
               await Bun.sleep(5);
               const q = new URL(req.url).searchParams.get("to");
-              if (q === "js") return redirect("javascript:alert(1)");
-              if (q === "proto") return redirect("//evil.test/x");
+              if (q === "js") return new Response(null, { status: 303, headers: { Location: "javascript:alert(1)" } });
+              if (q === "proto") return new Response(null, { status: 303, headers: { Location: "//evil.test/x" } });
               if (q === "priv") return { meta: { robots: { index: false } }, body: <main><h1>SECRET</h1></main> };
               return <main><h1>LOADED_CONTENT</h1></main>;
             },
@@ -1085,3 +1085,936 @@ test("rendering guards: class props, Defer inside island, request abort & stream
     Reflect.deleteProperty(globalThis, root + ":sig");
   }
 });
+
+test.skipIf(!CHROMIUM)(
+  "page.loading streaming redirects escape </script> breakouts safely and reject non-HTTP(S) targets in real Chromium",
+  async () => {
+    await write(
+      "site.tsx",
+      `import { redirect } from "bloodjet";
+      const Loading = () => <p>Loading...</p>;
+      export default {
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: "Home" },
+          { path: "/dest/", meta: { title: "Dest" }, body: <main id="dest">ARRIVED</main> },
+          {
+            path: "/redir/",
+            meta: { title: "Redir" },
+            body: null,
+            loading: Loading,
+            async render(req) {
+              await Bun.sleep(10);
+              const kind = new URL(req.url).searchParams.get("k");
+              if (kind === "xss") return new Response(null, { status: 303, headers: { Location: '/dest/?q=</script><script>window.__xss=1</script><!-- -->' } });
+              if (kind === "js") return new Response(null, { status: 303, headers: { Location: "javascript:window.__xss=1" } });
+              if (kind === "data") return new Response(null, { status: 303, headers: { Location: "data:text/html,<script>window.__xss=1</script>" } });
+              if (kind === "proto") return new Response(null, { status: 303, headers: { Location: "//evil.example/pwn" } });
+              if (kind === "bslash") return new Response(null, { status: 303, headers: { Location: "/" + String.fromCharCode(92) + "evil.example/pwn" } });
+              return <p>ok</p>;
+            },
+          },
+        ],
+      };`,
+    );
+    await publish(root);
+    using server = await start(root, 0);
+
+    // 1. </script> in redirect target must be JSON-escaped (\u003c) and execute cleanly without XSS
+    const xssRes = await fetch(new URL("/redir/?k=xss", server.url));
+    const xssHtml = await xssRes.text();
+    expect(xssHtml).not.toContain("</script><script>window.__xss=1");
+    expect(xssHtml).toContain("\\u003c/script\\u003e");
+
+    // 2. Hostile schemes and protocol-relative targets must emit NO location.replace or meta refresh
+    for (const k of ["js", "data", "proto", "bslash"]) {
+      const html = await (await fetch(new URL("/redir/?k=" + k, server.url))).text();
+      expect(html).not.toContain("location.replace");
+      expect(html).not.toContain('http-equiv="refresh"');
+    }
+
+    // 3. Real Chromium verification: no XSS executed, safe target navigates to /dest/, hostile target stays put
+    const b = (await getBrowser())!;
+    const p1 = await b.openPage(new URL("/redir/?k=xss", server.url).href);
+    await Bun.sleep(400);
+    expect(await p1.evalJs(`Boolean(window.__xss)`)).toBe(false);
+    expect(await p1.evalJs(`location.pathname`)).toBe("/dest/");
+    expect(await p1.evalJs(`document.getElementById("dest")?.textContent`)).toBe("ARRIVED");
+    await p1.close();
+
+    const p2 = await b.openPage(new URL("/redir/?k=js", server.url).href);
+    await Bun.sleep(300);
+    expect(await p2.evalJs(`Boolean(window.__xss)`)).toBe(false);
+    expect(await p2.evalJs(`location.pathname`)).toBe("/redir/");
+    await p2.close();
+  },
+  30_000,
+);
+
+test("async server components work everywhere (static, live, shared, Defer, Personal, ErrorBoundary, parallel siblings, thrown control flow) and fail if used as islands", async () => {
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  await write(
+    "mini-island.tsx",
+    `import { useState } from "preact/hooks";
+    import { island } from "bloodjet";
+    function MiniView({ initial }: { initial: number }) {
+      const [n, setN] = useState(initial);
+      return <button id="async-isl" onClick={() => setN((c) => c + 1)}>N:{n}</button>;
+    }
+    export const Mini = island(import.meta, MiniView);`,
+  );
+  await write(
+    "site.tsx",
+    `import { createContext } from "preact";
+    import { useContext, useId } from "preact/hooks";
+    import { Defer, ErrorBoundary, Personal, forbidden, notFound, redirect, unauthorized, type Site } from "bloodjet";
+    import { Mini } from "./mini-island";
+
+    const Theme = createContext("light");
+    const Slow = async ({ n, ms = 5 }: { n: string; ms?: number }) => {
+      const theme = useContext(Theme);
+      const id = useId();
+      await Bun.sleep(ms);
+      return <div data-id={id} data-theme={theme}>GOT-{n}</div>;
+    };
+    const AsyncWithPersonal = async () => {
+      await Bun.sleep(25);
+      return <span>FIRST(<Personal>{(_req, { cookies }) => cookies.get("a") ?? "none"}</Personal>)</span>;
+    };
+    const AsyncWithIsland = async () => {
+      await Bun.sleep(5);
+      return <Mini initial={4} />;
+    };
+    const AsyncWithDefer = async () => {
+      await Bun.sleep(5);
+      return <Defer fallback={<i>dw</i>}>{async () => <b>DEFER-IN-ASYNC</b>}</Defer>;
+    };
+    const AsyncFail = async () => {
+      await Bun.sleep(5);
+      throw new Error("async-comp-boom");
+    };
+    const AsyncControl = async ({ kind }: { kind: string }) => {
+      await Bun.sleep(5);
+      if (kind === "404") throw notFound;
+      if (kind === "401") throw unauthorized;
+      if (kind === "403") throw forbidden;
+      if (kind === "303") throw redirect("/dest/");
+      return <p>ok</p>;
+    };
+    const RouteErr = ({ error }: { error: Error }) => <p>ROUTE-ERR:{error.message}</p>;
+
+    export default {
+      layout: ({ children }) => <Theme.Provider value="dark"><section>{children}</section></Theme.Provider>,
+      pages: [
+        { path: "/", meta: { title: "Static" }, body: <main>1<Slow n="static" />2 END</main> },
+        { path: "/live/", meta: { title: "Live" }, body: <Mini initial={0} />, render: () => <main>1<Slow n="live" /><AsyncWithIsland />2 END</main> },
+        { path: "/shared/", meta: { title: "Shared" }, revalidate: 60, body: null, render: () => <main>1<Slow n="shared" />2 END</main> },
+        { path: "/defer/", meta: { title: "Defer" }, body: null, render: () => <main><Defer fallback="w">{async () => <Slow n="defer" />}</Defer></main> },
+        { path: "/withdefer/", meta: { title: "WD" }, body: null, render: () => <main><Slow n="wd" /><Defer fallback="w">{async () => <b>x</b>}</Defer></main> },
+        { path: "/defer-in-async/", meta: { title: "DIA" }, body: null, render: () => <main><AsyncWithDefer /></main> },
+        { path: "/parallel/", meta: { title: "Par" }, body: null, render: () => <main><Slow n="FIRST" ms={60} /><Slow n="SECOND" ms={60} /></main> },
+        {
+          path: "/late-personal/",
+          meta: { title: "LateP" },
+          revalidate: 60,
+          body: null,
+          render: () => (
+            <main>
+              <AsyncWithPersonal />
+              <span>MIDDLE</span>
+              <span>SECOND(<Personal>{(_req, { cookies }) => cookies.get("b") ?? "none"}</Personal>)</span>
+              <span>TAIL-INTACT</span>
+            </main>
+          ),
+        },
+        {
+          path: "/eb/",
+          meta: { title: "EB" },
+          body: null,
+          render: () => <main><ErrorBoundary fallback={(e) => <b>CAUGHT:{e.message}</b>}><AsyncFail /></ErrorBoundary>AFTER</main>,
+        },
+        {
+          path: "/ctrl/[kind]/",
+          meta: { title: "Ctrl" },
+          body: null,
+          error: RouteErr,
+          render: (_req, { params }) => (
+            <ErrorBoundary fallback={() => <b>WRONG-EB</b>}>
+              <AsyncControl kind={params.kind} />
+            </ErrorBoundary>
+          ),
+        },
+        { path: "/dest/", meta: { title: "Dest" }, body: "DEST-OK" },
+        { path: "/404", meta: { title: "404" }, body: "CUSTOM-404" },
+      ],
+    } satisfies Site;`,
+  );
+
+  await publish(root);
+  const staticHtml = await Bun.file(root + "/dist/index.html").text();
+  expect(staticHtml).toContain("GOT-static");
+  expect(staticHtml).toContain('data-theme="dark"');
+
+  using server = await start(root, 0);
+  const get = (p: string, init?: RequestInit) => fetch(new URL(p, server.url), { redirect: "manual", ...init });
+
+  for (const [path, expected] of [
+    ["/live/", "GOT-live"],
+    ["/shared/", "GOT-shared"],
+    ["/defer/", "GOT-defer"],
+    ["/withdefer/", "GOT-wd"],
+    ["/defer-in-async/", "DEFER-IN-ASYNC"],
+  ] as const) {
+    const res = await get(path);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain(expected);
+  }
+
+  // Parallel sibling loading: 2 x 60ms siblings must finish in < 110ms and keep doc order
+  const t0 = performance.now();
+  const parHtml = await (await get("/parallel/")).text();
+  const elapsed = performance.now() - t0;
+  expect(elapsed).toBeLessThan(110);
+  expect(parHtml.indexOf("GOT-FIRST")).toBeGreaterThan(-1);
+  expect(parHtml.indexOf("GOT-FIRST")).toBeLessThan(parHtml.indexOf("GOT-SECOND"));
+  const ids = [...parHtml.matchAll(/data-id="([^"]+)"/g)].map((m) => m[1]);
+  expect(new Set(ids).size).toBe(2);
+
+  // Async component registering <Personal> LATE before a sync <Personal> must NOT drop the rest of the page!
+  const lateHtml = await (await get("/late-personal/", { headers: { Cookie: "a=ALICE; b=BOB" } })).text();
+  expect(lateHtml).toContain("FIRST(ALICE)");
+  expect(lateHtml).toContain("MIDDLE");
+  expect(lateHtml).toContain("SECOND(BOB)");
+  expect(lateHtml).toContain("TAIL-INTACT");
+  expect(lateHtml.indexOf("FIRST(ALICE)")).toBeLessThan(lateHtml.indexOf("SECOND(BOB)"));
+
+  // ErrorBoundary catches async component rejection
+  const ebHtml = await (await get("/eb/")).text();
+  expect(ebHtml).toContain("CAUGHT:async-comp-boom");
+  expect(ebHtml).toContain("AFTER");
+
+  // Thrown control flow inside async component bypasses ErrorBoundary & Page.error
+  const r404 = await get("/ctrl/404/");
+  expect(r404.status).toBe(404);
+  expect(await r404.text()).toContain("CUSTOM-404");
+  expect((await get("/ctrl/401/")).status).toBe(401);
+  expect((await get("/ctrl/403/")).status).toBe(403);
+  const r303 = await get("/ctrl/303/");
+  expect(r303.status).toBe(303);
+  expect(r303.headers.get("location")).toBe("/dest/");
+
+  // Other pages stay healthy after errors/control flow
+  expect((await get("/")).status).toBe(200);
+
+  // Island rendered inside async component hydrates in real Chromium
+  if (CHROMIUM) {
+    const page = await (await getBrowser())!.openPage(new URL("/live/", server.url).href);
+    await Bun.sleep(400);
+    await page.evalJs(`document.getElementById("async-isl").click()`);
+    await Bun.sleep(80);
+    expect(await page.evalJs(`document.getElementById("async-isl").textContent`)).toBe("N:5");
+    await page.close();
+  }
+
+  // Async function passed to island() fails build with clear error
+  const rBad = import.meta.dir + "/.render-async-isl-" + Bun.randomUUIDv7();
+  try {
+    await Bun.write(
+      rBad + "/bad.tsx",
+      `import { island } from "bloodjet"; export default island(import.meta, async function AsyncBtn() { return <button/>; });`,
+    );
+    await Bun.write(
+      rBad + "/site.tsx",
+      `import Bad from "./bad"; export default { pages: [{ path: "/", body: <Bad /> }] };`,
+    );
+    await expect(publish(rBad)).rejects.toThrow(/Async component "AsyncBtn".*cannot be an island/);
+  } finally {
+    await rm(rBad, { recursive: true, force: true });
+  }
+});
+
+test("no silent drops: Promises & iterables work as children while unknown objects, functions, and symbols throw clear errors", async () => {
+  const { renderServer } = await import("../src/ssr");
+  const { h } = await import("preact");
+
+  // Non-async function returning a Promise + Promise children in parallel + Set & generator iterables
+  const PromiseComp = () => Promise.resolve(h("em", null, "FROM-PROMISE-COMP"));
+  function* gen() {
+    yield h("span", null, "G1");
+    yield "G2";
+  }
+  const okHtml = await renderServer(
+    h(
+      "div",
+      null,
+      h(PromiseComp, null),
+      Promise.resolve("PROM-CHILD"),
+      new Set([h("b", null, "S1"), h("b", null, "S2")]),
+      gen(),
+    ),
+  );
+  expect(okHtml).toBe("<div><em>FROM-PROMISE-COMP</em>PROM-CHILD<b>S1</b><b>S2</b><span>G1</span>G2</div>");
+
+  // Invalid children throw clear TypeErrors instead of silently returning ""
+  expect(() => renderServer(h("div", null, { secret: 1 } as any))).toThrow(
+    /Objects are not valid JSX children.*secret/,
+  );
+  expect(() => renderServer(h("div", null, (() => "hi") as any))).toThrow(/Functions are not valid JSX children/);
+  expect(() => renderServer(h("div", null, Symbol("oops") as any))).toThrow(/Symbols are not valid JSX children/);
+});
+
+test("static page with Personal fails on static hosts (VERCEL=1, CF_PAGES=1, NETLIFY=true, BLOODJET_STATIC_HOST=1) and lazy-loads personal.tsx only when used", async () => {
+  await write(
+    "site.tsx",
+    `import { Personal } from "bloodjet";
+    export default {
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: <main>Cart: <Personal>{(_, { cookies }) => cookies.get("c") ?? "0"}</Personal></main> },
+      ],
+    };`,
+  );
+
+  const prevVercel = Bun.env.VERCEL;
+  try {
+    Bun.env.VERCEL = "1";
+    await expect(publish(root)).rejects.toThrow(
+      /Static page\(s\) \(\/\) use <Personal>, which static hosting \(VERCEL=1\) cannot render/,
+    );
+  } finally {
+    if (prevVercel === undefined) delete Bun.env.VERCEL;
+    else Bun.env.VERCEL = prevVercel;
+  }
+
+  // Local build succeeds and prints a clear note
+  const notes: string[] = [];
+  using logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => notes.push(args.join(" ")));
+  await publish(root);
+  expect(notes.some((line) => line.includes("use <Personal>") && line.includes("bloodjet start"))).toBe(true);
+});
+
+test.skipIf(!CHROMIUM)(
+  "wrapperless comment-marker islands work inside <p>, <table>/<tbody>, <ul>, and CSS grid with unescaped shared JSON props",
+  async () => {
+    await write(
+      "inline.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function InlineView({ items }: { items: { id: number; name: string }[] }) {
+        const [n, setN] = useState(items.length);
+        return <button id="p-btn" onClick={() => setN((c) => c + 1)}>P:{n}</button>;
+      }
+      export const Inline = island(import.meta, InlineView);`,
+    );
+    await write(
+      "row.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function RowView() {
+        const [n, setN] = useState(1);
+        return <tr id="tbl-row"><td><button id="row-btn" onClick={() => setN((c) => c + 1)}>R:{n}</button></td></tr>;
+      }
+      export const Row = island(import.meta, RowView);`,
+    );
+    await write(
+      "item.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function ListItemView() {
+        const [n, setN] = useState(1);
+        return <li id="ul-item"><button id="li-btn" onClick={() => setN((c) => c + 1)}>L:{n}</button></li>;
+      }
+      export const ListItem = island(import.meta, ListItemView);`,
+    );
+    await write(
+      "card.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function GridCardView() {
+        const [n, setN] = useState(1);
+        return <article id="grid-card"><button id="card-btn" onClick={() => setN((c) => c + 1)}>G:{n}</button></article>;
+      }
+      export const GridCard = island(import.meta, GridCardView);`,
+    );
+    await write(
+      "site.tsx",
+      `import { Inline } from "./inline";
+      import { Row } from "./row";
+      import { ListItem } from "./item";
+      import { GridCard } from "./card";
+      const items = Array.from({ length: 100 }, (_, i) => ({ id: i, name: "Product " + i }));
+      export default {
+        pages: [{
+          path: "/",
+          meta: { title: "Layouts" },
+          body: (
+            <main>
+              <p id="para">Text <Inline items={items} /> more</p>
+              <table><tbody id="tbody"><Row /></tbody></table>
+              <ul id="list"><ListItem /></ul>
+              <div id="grid" style="display:grid;grid-template-columns:1fr 1fr"><GridCard /><div>Peer</div></div>
+            </main>
+          ),
+        }],
+      };`,
+    );
+
+    await publish(root);
+    const html = await Bun.file(root + "/dist/index.html").text();
+    // Shared JSON script block avoids &quot; bloat completely
+    expect(html).not.toContain("&quot;Product");
+    expect(html).toContain('"Product 0"');
+    expect(html).not.toContain("data-island=");
+
+    for (const open of [start, dev]) {
+      using server = await open(root, 0);
+      const page = await (await getBrowser())!.openPage(server.url.href);
+      await Bun.sleep(450);
+
+      // Verify DOM parentage in real browser HTML5 parser (no foster parenting, no broken <p>, direct flex/grid child!)
+      const parents = await page.evalJs<Record<string, string | null>>(`({
+        p: document.getElementById("p-btn")?.closest("p")?.id ?? null,
+        tbody: document.getElementById("tbl-row")?.parentElement?.id ?? null,
+        ul: document.getElementById("ul-item")?.parentElement?.id ?? null,
+        grid: document.getElementById("grid-card")?.parentElement?.id ?? null,
+      })`);
+      expect(parents).toEqual({ p: "para", tbody: "tbody", ul: "list", grid: "grid" });
+
+      // All 4 islands hydrate and respond to clicks
+      await page.evalJs(
+        `document.getElementById("p-btn").click(); document.getElementById("row-btn").click(); document.getElementById("li-btn").click(); document.getElementById("card-btn").click();`,
+      );
+      await Bun.sleep(80);
+      expect(await page.evalJs(`document.getElementById("p-btn").textContent`)).toBe("P:101");
+      expect(await page.evalJs(`document.getElementById("row-btn").textContent`)).toBe("R:2");
+      expect(await page.evalJs(`document.getElementById("li-btn").textContent`)).toBe("L:2");
+      expect(await page.evalJs(`document.getElementById("card-btn").textContent`)).toBe("G:2");
+      await page.close();
+    }
+  },
+  30_000,
+);
+
+test("useId is deterministic across concurrent async renders and preserves sync-only ids", async () => {
+  const { createContext, h } = await import("preact");
+  const { useContext, useId, useState } = await import("preact/hooks");
+  const { renderToString } = await import("preact-render-to-string");
+  const { renderServer } = await import("../src/ssr");
+
+  const UserCtx = createContext("NONE");
+  const Leaf = ({ n }: { n: string | number }) => {
+    const id = useId();
+    const [val] = useState(useContext(UserCtx));
+    return h("i", { id }, val, "/", n);
+  };
+
+  // Sync-only pages keep exact Preact useId values (P0-0, P0-1, P0-2)
+  const syncTree = h(
+    UserCtx.Provider,
+    { value: "sync" } as never,
+    h("main", null, h(Leaf, { n: 0 }), h(Leaf, { n: 1 }), h(Leaf, { n: 2 })),
+  );
+  const syncHtml = renderServer(syncTree);
+  expect(syncHtml).toBe(renderToString(syncTree));
+  expect(syncHtml).toContain('id="P0-0"');
+  expect(syncHtml).toContain('id="P0-1"');
+  expect(syncHtml).toContain('id="P0-2"');
+
+  // 3,000 concurrent renders of nested racing async siblings produce 1 distinct output and 0 duplicate ids
+  const Slow = async ({ n, d }: { n: number; d: number }): Promise<unknown> => {
+    await Bun.sleep(Math.random() * 5);
+    return h("b", null, h(Leaf, { n }), d ? h(Slow as never, { n: n + 1, d: d - 1 }) : null, h(Leaf, { n: "x" }));
+  };
+  const Page = ({ u }: { u: string }) =>
+    h(
+      UserCtx.Provider,
+      { value: u } as never,
+      h(
+        "main",
+        null,
+        h(Slow as never, { n: 0, d: 3 }),
+        h(Leaf, { n: "s" }),
+        h(UserCtx.Provider, { value: u + "-in" } as never, h(Slow as never, { n: 9, d: 1 })),
+        h(Leaf, { n: "e" }),
+      ),
+      h(Leaf, { n: "after" }),
+    );
+
+  const outputs = new Set<string>();
+  let wrongVisitor = 0;
+  let duplicateIds = 0;
+  await Promise.all(
+    Array.from({ length: 3000 }, async (_, i) => {
+      const user = "u" + i;
+      const html = String(await renderServer(h(Page, { u: user })));
+      const seen = [...html.matchAll(/>([^<]*)\/[^<]*<\/i>/g)].map((m) => m[1]);
+      const innerCount = seen.filter((s) => s === user + "-in").length;
+      if (seen.some((s) => s !== user && s !== user + "-in") || innerCount !== 4 || seen.length !== 15) {
+        wrongVisitor++;
+      }
+      const ids = [...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]);
+      if (new Set(ids).size !== ids.length) duplicateIds++;
+      outputs.add(html.replaceAll(user, "U"));
+    }),
+  );
+  expect(wrongVisitor).toBe(0);
+  expect(duplicateIds).toBe(0);
+  expect(outputs.size).toBe(1);
+
+  // Promise children resolving in opposite order produce identical output
+  const pOutputs = new Set<string>();
+  for (let i = 0; i < 20; i++) {
+    const fastFirst = i % 2 === 0;
+    const p1 = Bun.sleep(fastFirst ? 0 : 4).then(() => h(Leaf, { n: "p1" }));
+    const p2 = Bun.sleep(fastFirst ? 4 : 0).then(() => h(Leaf, { n: "p2" }));
+    pOutputs.add(String(await renderServer(h("div", null, p1, p2))));
+  }
+  expect(pOutputs.size).toBe(1);
+
+  // Full Bloodjet page with racing parallel async siblings rendering islands produces 1 distinct HTML output
+  await write(
+    "alpha.tsx",
+    `import { useId } from "preact/hooks";
+    import { island } from "bloodjet";
+    function AlphaView({ tag }: { tag: string }) {
+      const id = useId();
+      return <span data-alpha={tag} id={id}>{tag}:{id}</span>;
+    }
+    export const Alpha = island(import.meta, AlphaView);`,
+  );
+  await write(
+    "beta.tsx",
+    `import { useId } from "preact/hooks";
+    import { island } from "bloodjet";
+    function BetaView({ tag }: { tag: string }) {
+      const id = useId();
+      return <span data-beta={tag} id={id}>{tag}:{id}</span>;
+    }
+    export const Beta = island(import.meta, BetaView);`,
+  );
+  await write(
+    "site.tsx",
+    `import { Alpha } from "./alpha";
+    import { Beta } from "./beta";
+    async function SlowA({ flip }: { flip: boolean }) {
+      await Bun.sleep(flip ? 6 : 1);
+      return <Alpha tag="a" />;
+    }
+    async function SlowB({ flip }: { flip: boolean }) {
+      await Bun.sleep(flip ? 1 : 6);
+      return <><Beta tag="b" /><Alpha tag="a2" /></>;
+    }
+    export default {
+      pages: [
+        {
+          path: "/",
+          meta: { title: "Det" },
+          body: <main><Alpha tag="seed" /><Beta tag="seed" /></main>,
+          render: (req) => {
+            const flip = new URL(req.url).searchParams.get("flip") === "1";
+            return <main><SlowA flip={flip} /><SlowB flip={flip} /></main>;
+          },
+        },
+      ],
+    };`,
+  );
+
+  await publish(root);
+  using server = await start(root, 0);
+  const pageHtmls = new Set(
+    await Promise.all(
+      Array.from({ length: 40 }, (_, i) => fetch(server.url.href + "?flip=" + (i % 2)).then((r) => r.text())),
+    ),
+  );
+  expect(pageHtmls.size).toBe(1);
+});
+
+test.skipIf(!CHROMIUM)(
+  "island useId keeps its exact server id after hydration inside async components, Defer, and Personal",
+  async () => {
+    await write(
+      "id-widget.tsx",
+      `import { useId, useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function IdWidgetView({ label }: { label: string }) {
+        const inputId = useId();
+        const hintId = useId();
+        const [clicks, setClicks] = useState(0);
+        return (
+          <div data-widget={label} data-input-id={inputId} data-hint-id={hintId}>
+            <label htmlFor={inputId}>{label}</label>
+            <input id={inputId} aria-describedby={hintId} value={inputId} readOnly />
+            <span id={hintId}>{label}:{clicks}</span>
+            <button type="button" data-btn={label} onClick={() => setClicks((c) => c + 1)}>inc</button>
+          </div>
+        );
+      }
+      export const IdWidget = island(import.meta, IdWidgetView);`,
+    );
+    await write(
+      "site.tsx",
+      `import { useId } from "preact/hooks";
+      import { Defer, Personal } from "bloodjet";
+      import { IdWidget } from "./id-widget";
+
+      function ServerLeaf({ tag }: { tag: string }) {
+        const id = useId();
+        return <p data-leaf={tag} id={id}>{tag}:{id}</p>;
+      }
+      async function SlowIsland({ label, delay }: { label: string; delay: number }) {
+        await Bun.sleep(delay);
+        return <IdWidget label={label} />;
+      }
+
+      export default {
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <main>home</main> },
+          {
+            path: "/async/",
+            meta: { title: "Async" },
+            body: (
+              <main>
+                <ServerLeaf tag="top" />
+                <IdWidget label="sync" />
+                <SlowIsland label="async-a" delay={12} />
+                <SlowIsland label="async-b" delay={2} />
+              </main>
+            ),
+          },
+          {
+            path: "/defer/",
+            meta: { title: "Defer" },
+            body: <main><IdWidget label="seed" /></main>,
+            render: () => (
+              <main>
+                <ServerLeaf tag="defer-shell" />
+                <IdWidget label="defer-shell-island" />
+                <Defer fallback={<p>loading-defer</p>}>
+                  {async () => {
+                    await Bun.sleep(15);
+                    return (
+                      <section>
+                        <ServerLeaf tag="defer-inner" />
+                        <IdWidget label="defer-direct" />
+                        <SlowIsland label="defer-async" delay={5} />
+                      </section>
+                    );
+                  }}
+                </Defer>
+              </main>
+            ),
+          },
+          {
+            path: "/personal/",
+            meta: { title: "Personal" },
+            revalidate: 60,
+            body: <main><IdWidget label="seed" /></main>,
+            render: () => (
+              <main>
+                <ServerLeaf tag="personal-shell" />
+                <IdWidget label="personal-shell-island" />
+                <Personal>
+                  {async () => {
+                    await Bun.sleep(10);
+                    return (
+                      <section>
+                        <ServerLeaf tag="personal-in-leaf" />
+                        <IdWidget label="personal-in" />
+                        <SlowIsland label="personal-async" delay={4} />
+                      </section>
+                    );
+                  }}
+                </Personal>
+                <Personal fallback={<p>loading-personal</p>}>
+                  {async () => {
+                    await Bun.sleep(20);
+                    return (
+                      <section>
+                        <ServerLeaf tag="personal-ooo-leaf" />
+                        <IdWidget label="personal-ooo" />
+                      </section>
+                    );
+                  }}
+                </Personal>
+              </main>
+            ),
+          },
+        ],
+      };`,
+    );
+
+    await publish(root);
+    const routes: [string, string[]][] = [
+      ["/async/", ["sync", "async-a", "async-b"]],
+      ["/defer/", ["defer-shell-island", "defer-direct", "defer-async"]],
+      ["/personal/", ["personal-shell-island", "personal-in", "personal-async", "personal-ooo"]],
+    ];
+
+    function parseServerWidgets(html: string, labels: string[]) {
+      const map: Record<string, { inputId: string; hintId: string }> = {};
+      for (const label of labels) {
+        const re = new RegExp(`data-widget="${label}"[^>]*data-input-id="([^"]+)"[^>]*data-hint-id="([^"]+)"`);
+        const match = html.match(re);
+        expect(match, `missing server widget ${label}`).not.toBeNull();
+        map[label] = { inputId: match![1], hintId: match![2] };
+      }
+      return map;
+    }
+
+    for (const open of [start, dev]) {
+      using server = await open(root, 0);
+      for (const [routePath, labels] of routes) {
+        const rawHtml = await fetch(new URL(routePath, server.url).href).then((r) => r.text());
+        const serverWidgets = parseServerWidgets(rawHtml, labels);
+        const rawIds = [...rawHtml.matchAll(/(?<![\w-])id="([^"]+)"/g)].map((m) => m[1]);
+        expect(new Set(rawIds).size).toBe(rawIds.length);
+
+        const page = await (await getBrowser())!.openPage(new URL(routePath, server.url).href);
+        await Bun.sleep(600);
+
+        const beforeClick = await page.evalJs<
+          Record<string, { inputId: string; labelFor: string; hintId: string; linked: boolean; text: string }>
+        >(`(() => {
+          const out = {};
+          for (const el of document.querySelectorAll("[data-widget]")) {
+            const label = el.dataset.widget;
+            const input = el.querySelector("input");
+            const lbl = el.querySelector("label");
+            const span = el.querySelector("span");
+            out[label] = {
+              inputId: input.id,
+              labelFor: lbl.htmlFor,
+              hintId: span.id,
+              linked: lbl.control === input,
+              text: span.textContent,
+            };
+          }
+          return out;
+        })()`);
+
+        for (const label of labels) {
+          expect(beforeClick[label].inputId).toBe(serverWidgets[label].inputId);
+          expect(beforeClick[label].labelFor).toBe(serverWidgets[label].inputId);
+          expect(beforeClick[label].hintId).toBe(serverWidgets[label].hintId);
+          expect(beforeClick[label].linked).toBe(true);
+          expect(beforeClick[label].text).toBe(`${label}:0`);
+        }
+
+        // Click every island button to verify hydration + re-render keeps the exact same server id
+        await page.evalJs(`for (const b of document.querySelectorAll("[data-btn]")) b.click();`);
+        await Bun.sleep(100);
+
+        const afterClick = await page.evalJs<{
+          widgets: Record<string, { inputId: string; hintId: string; text: string }>;
+          allIds: string[];
+        }>(`(() => {
+          const widgets = {};
+          for (const el of document.querySelectorAll("[data-widget]")) {
+            const label = el.dataset.widget;
+            widgets[label] = {
+              inputId: el.querySelector("input").id,
+              hintId: el.querySelector("span").id,
+              text: el.querySelector("span").textContent,
+            };
+          }
+          const allIds = [...document.querySelectorAll("[id]")].map((e) => e.id);
+          return { widgets, allIds };
+        })()`);
+
+        for (const label of labels) {
+          expect(afterClick.widgets[label].text).toBe(`${label}:1`);
+          expect(afterClick.widgets[label].inputId).toBe(serverWidgets[label].inputId);
+          expect(afterClick.widgets[label].hintId).toBe(serverWidgets[label].hintId);
+        }
+        expect(new Set(afterClick.allIds).size).toBe(afterClick.allIds.length);
+        expect(page.errors).toEqual([]);
+        await page.close();
+      }
+    }
+  },
+  45_000,
+);
+
+test.skipIf(!CHROMIUM)(
+  "single-quoted data-props round-trips hostile strings in Chromium, Defer, Personal, dev, and check",
+  async () => {
+    const { escapeSingleAttr } = await import("../src/internal");
+    const { auditSite } = await import("../src/check");
+
+    // Unit check: only &, ' and < are escaped; ", >, U+2028, U+2029 stay unescaped
+    expect(escapeSingleAttr(`a & b 'c' "d" <e> \u2028\u2029`)).toBe(`a &amp; b &#39;c&#39; "d" &lt;e> \u2028\u2029`);
+
+    await write(
+      "hostile.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      export type HostilePayload = {
+        quotes: string;
+        closeScript: string;
+        closeTemplate: string;
+        comment: string;
+        entity: string;
+        lineSep: string;
+        nul: string;
+        gt: string;
+        typedMap: Map<string, string>;
+      };
+      function HostileView({ tag, payload }: { tag: string; payload: HostilePayload }) {
+        const [clicks, setClicks] = useState(0);
+        return (
+          <div data-hostile={tag}>
+            <pre data-json={tag}>{JSON.stringify({ ...payload, typedMap: [...payload.typedMap.entries()] })}</pre>
+            <button type="button" data-hbtn={tag} onClick={() => setClicks((c) => c + 1)}>
+              {tag}:{clicks}
+            </button>
+          </div>
+        );
+      }
+      export const Hostile = island(import.meta, HostileView);`,
+    );
+    await write(
+      "site.tsx",
+      `import { Defer, Personal } from "bloodjet";
+      import { Hostile, type HostilePayload } from "./hostile";
+
+      const payload: HostilePayload = {
+        quotes: "single ' and double \\" and both '\\"" + "\\\\'",
+        closeScript: "</script><script>window.__bjXss=1</script>",
+        closeTemplate: "</template><img src=x onerror=window.__bjXss=2>",
+        comment: "<!-- fake comment --> -->",
+        entity: "literal &#39; &amp; &lt; &quot; already in text",
+        lineSep: "before\\u2028middle\\u2029after",
+        nul: "zero\\u0000byte\\u0000end",
+        gt: "a > b >> c > 0",
+        typedMap: new Map([["k'<>&>", "</script><!--&#39;\\u2028\\u0000"]]),
+      };
+
+      export default {
+        origin: "https://hostile.example",
+        pages: [
+          {
+            path: "/",
+            meta: { title: "Hostile Static", description: "Single-quoted data-props check" },
+            body: (
+              <main>
+                <h1>Hostile Static</h1>
+                <Hostile tag="static" payload={payload} />
+              </main>
+            ),
+          },
+          {
+            path: "/defer/",
+            meta: { title: "Hostile Defer", description: "Defer hostile props" },
+            body: <main><h1>Defer</h1><Hostile tag="seed" payload={payload} /></main>,
+            render: () => (
+              <main>
+                <h1>Defer</h1>
+                <Defer fallback={<p>loading</p>}>
+                  {async () => {
+                    await Bun.sleep(10);
+                    return <Hostile tag="defer" payload={payload} />;
+                  }}
+                </Defer>
+              </main>
+            ),
+          },
+          {
+            path: "/personal/",
+            meta: { title: "Hostile Personal", description: "Personal hostile props" },
+            revalidate: 60,
+            body: <main><h1>Personal</h1><Hostile tag="seed" payload={payload} /></main>,
+            render: () => (
+              <main>
+                <h1>Personal</h1>
+                <Personal>{() => <Hostile tag="personal-in" payload={payload} />}</Personal>
+                <Personal fallback={<p>wait</p>}>
+                  {async () => {
+                    await Bun.sleep(12);
+                    return <Hostile tag="personal-ooo" payload={payload} />;
+                  }}
+                </Personal>
+              </main>
+            ),
+          },
+        ],
+      };`,
+    );
+
+    await publish(root);
+    const staticHtml = await Bun.file(root + "/dist/index.html").text();
+    // Single-quoted data-props with zero &quot; bloat and unescaped >
+    const tplMatch = staticHtml.match(/<template data-bj-p="" data-props='([^']*)'><\/template>/);
+    expect(tplMatch).not.toBeNull();
+    const rawAttr = tplMatch![1];
+    expect(rawAttr).not.toContain("&quot;");
+    expect(rawAttr).toContain(`"tag":"static"`);
+    expect(rawAttr).toContain("&lt;/script>");
+    expect(rawAttr).toContain("&amp;#39;");
+    expect(rawAttr).toContain("a > b >> c > 0");
+
+    // bloodjet check parses single-quoted data-props containing unescaped > cleanly with 0 errors
+    const report = await auditSite(root);
+    expect(report.errors).toBe(0);
+
+    const expected = {
+      quotes: "single ' and double \" and both '\"" + "\\'",
+      closeScript: "</script><script>window.__bjXss=1</script>",
+      closeTemplate: "</template><img src=x onerror=window.__bjXss=2>",
+      comment: "<!-- fake comment --> -->",
+      entity: "literal &#39; &amp; &lt; &quot; already in text",
+      lineSep: "before\u2028middle\u2029after",
+      nul: "zero\u0000byte\u0000end",
+      gt: "a > b >> c > 0",
+      typedMap: [["k'<>&>", "</script><!--&#39;\u2028\u0000"]],
+    };
+
+    const routes: [string, string[]][] = [
+      ["/", ["static"]],
+      ["/defer/", ["defer"]],
+      ["/personal/", ["personal-in", "personal-ooo"]],
+    ];
+
+    for (const open of [start, dev]) {
+      using server = await open(root, 0);
+      for (const [routePath, tags] of routes) {
+        const page = await (await getBrowser())!.openPage(new URL(routePath, server.url).href);
+        await Bun.sleep(600);
+
+        const state = await page.evalJs<{
+          xss: unknown;
+          parsed: Record<string, unknown>;
+          remainingBags: number;
+        }>(`(() => {
+          const parsed = {};
+          for (const el of document.querySelectorAll("[data-json]")) {
+            parsed[el.dataset.json] = JSON.parse(el.textContent);
+          }
+          return {
+            xss: window.__bjXss,
+            parsed,
+            remainingBags: document.querySelectorAll("template[data-bj-p]").length,
+          };
+        })()`);
+
+        expect(state.xss).toBeUndefined();
+        expect(state.remainingBags).toBe(0);
+        for (const tag of tags) {
+          expect(state.parsed[tag]).toEqual(expected);
+          const rec = state.parsed[tag] as typeof expected;
+          expect(rec.nul.charCodeAt(4)).toBe(0);
+          expect(rec.lineSep.charCodeAt(6)).toBe(0x2028);
+          expect(rec.lineSep.charCodeAt(13)).toBe(0x2029);
+        }
+
+        // Click button to prove live client hydration & state update with decoded props
+        await page.evalJs(`for (const b of document.querySelectorAll("[data-hbtn]")) b.click();`);
+        await Bun.sleep(100);
+        for (const tag of tags) {
+          const txt = await page.evalJs<string>(`document.querySelector(\`[data-hbtn="${tag}"]\`).textContent`);
+          expect(txt).toBe(`${tag}:1`);
+        }
+        expect(page.errors).toEqual([]);
+        await page.close();
+      }
+    }
+  },
+  45_000,
+);

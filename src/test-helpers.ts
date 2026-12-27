@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { h, type ComponentType } from "preact";
-import { renderToStringAsync } from "preact-render-to-string";
+import { renderServer } from "./ssr";
 import { compile } from "./build";
 import { Islands, type Mode } from "./internal";
 import { encodeProps } from "./props";
@@ -196,8 +196,8 @@ export async function createTestApp(root: string, options: TestAppOptions = {}) 
 export async function renderIsland<P extends object>(Island: ComponentType<P>, props: P) {
   let path = "",
     mode: Mode = "load";
-  const html = await renderToStringAsync(
-    h(Islands.Provider, { value: (p, m) => ((path = p), (mode = m), [0, ["I0-0", 0]]) }, h(Island, props)),
+  const html = await renderServer(
+    h(Islands.Provider, { value: (p, m) => ((path = p), (mode = m), [0, ["I0-0", 0], 0, ""]) }, h(Island, props)),
   );
   if (!path) throw new Error("Pass a component wrapped with island() or enhance()");
   return { html, props: encodeProps(props, path).value as P, mode: mode as Mode, path };

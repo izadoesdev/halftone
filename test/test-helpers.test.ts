@@ -241,7 +241,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
   expect(rendered.props.at).toBeInstanceOf(Date);
   expect(rendered.props.at?.toISOString()).toBe(stamp.toISOString());
   expect(rendered.path).toEndWith("/counter.tsx");
-  expect(rendered.html).toContain('data-island="0"');
+  expect(rendered.html).toContain("<!--$i:0:");
   expect(rendered.html).toContain("Score &lt;1>");
   expect(rendered.html).toContain("5@2026</button>");
   await expect(renderIsland(Counter, { start: (() => 1) as any })).rejects.toThrow("JSON data");

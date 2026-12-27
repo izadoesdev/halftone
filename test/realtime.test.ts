@@ -833,7 +833,7 @@ export default {
       params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
     });
     expect(cliBr.length).toBeLessThanOrEqual(1500);
-    expect(wsBr.length).toBeLessThanOrEqual(1600);
+    expect(wsBr.length).toBeLessThanOrEqual(1850);
 
     // Live SSE page script is tiny (< 700 B Brotli!)
     const sseHtml = await Bun.file(join(dir, "dist/live-sse/index.html")).text();
@@ -842,7 +842,7 @@ export default {
     const sseBr = brotliCompressSync(await Bun.file(join(dir, "dist", sseScript!)).bytes(), {
       params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
     });
-    expect(sseBr.length).toBeLessThanOrEqual(800);
+    expect(sseBr.length).toBeLessThanOrEqual(950);
 
     // Start production server, connect WS, POST /api/push -> receive live update!
     const server = await start(dir, 0);

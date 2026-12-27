@@ -1,5 +1,5 @@
 import { h, type ComponentType, type VNode } from "preact";
-import { renderToString } from "preact-render-to-string";
+import { renderServer } from "../ssr";
 import { tpl } from "../jsx-precompile";
 import {
   computeReadingTime,
@@ -431,7 +431,7 @@ export function renderMdx(markdown: string, options?: RenderMdxOptions): Rendere
   let htmlCache: string | undefined;
   return {
     get html() {
-      return (htmlCache ??= tree.slots.length ? renderToString(render()) : tree.html);
+      return (htmlCache ??= tree.slots.length ? String(renderServer(render())) : tree.html);
     },
     toc: state.toc,
     readingTime: computeReadingTime(markdown),
@@ -457,7 +457,7 @@ export async function renderMdxWithHook(
   const images: string[] = [];
   const ensureHtml = () => {
     if (htmlCache !== undefined) return htmlCache;
-    htmlCache = renderToString(render());
+    htmlCache = String(renderServer(render()));
     for (const m of htmlCache.matchAll(/<h([1-6])[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/h\1>/gi)) {
       toc.push({ depth: Number(m[1]), id: m[2], text: m[3].replace(/<[^>]+>/g, "").trim() });
     }

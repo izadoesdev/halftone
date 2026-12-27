@@ -198,7 +198,7 @@ test("precompileJsx returns null cleanly on fallback/unsupported paths and runti
   expect(attrStyle({ "--label": '"a&<b>"' })).toBe(' style="--label:&quot;a&amp;&lt;b>&quot;;"');
   expect(expr(null)).toBeNull();
   expect(expr(true)).toBeNull();
-  expect(expr(() => {})).toBeNull();
+  expect(() => expr(() => {})).toThrow(TypeError);
   expect(expr(123)).toBe("123");
   expect(expr("<b>")).toBe("&lt;b>");
   const node = h("span", null, "ok");
@@ -484,4 +484,65 @@ test("differential parity: edge cases (void children, duplicate keys, httpEquiv,
   } finally {
     opts.errorBoundaries = prevEB;
   }
+});
+
+test("differential parity: component children & props work with cloneElement, filter, count, and inspection from external modules", async () => {
+  const refCompiler = new Bun.Transpiler({
+    loader: "tsx",
+    target: "bun",
+    tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__ref_h", jsxFragmentFactory: "__ref_f" } },
+  });
+
+  // External library component (no cloneElement/asChild in the caller file!)
+  const libPath = `${tmpDir}/ext-lib-${Bun.randomUUIDv7()}.mjs`;
+  await Bun.write(
+    libPath,
+    `import { cloneElement, h, toChildArray } from "preact";
+    export function Cloner({ children, icon }) {
+      const list = toChildArray(children);
+      const kept = list.filter((c) => c && typeof c === "object" && c.type !== "del");
+      const cloned = kept.map((c, i) =>
+        c && typeof c === "object" ? cloneElement(c, { "aria-label": "item-" + i, "data-tag": String(c.type), "data-cls": c.props?.className ?? "" }) : c,
+      );
+      const iconCloned = icon ? cloneElement(icon, { "data-icon": "yes" }) : null;
+      return h("section", { "data-count": String(list.length) }, iconCloned, cloned);
+    }`,
+  );
+
+  const callerSnippet = `
+    import { Cloner } from ${JSON.stringify(libPath)};
+    const savedBtn = <button className="saved"><span>Saved</span></button>;
+    const items = ["a", "b"];
+    export default () => (
+      <main>
+        <Cloner icon={<span className="ic">I</span>}>
+          <button className="primary"><span>Go</span></button>
+          <del>skip</del>
+          {savedBtn}
+          {items.map((x) => <li key={x} className={"row-" + x}>{x}</li>)}
+        </Cloner>
+      </main>
+    );
+  `;
+
+  const precompiled = precompileJsx(callerSnippet, true);
+  expect(precompiled).not.toBeNull();
+  // Inner HTML like <span>Saved</span> and <main> is still precompiled, while Cloner's children/props stay real VNodes.
+  expect(precompiled!).toContain("__bj_t(");
+
+  const refCode =
+    `import { h as __ref_h, Fragment as __ref_f } from "preact";\n` + refCompiler.transformSync(callerSnippet);
+  const prePath = `${tmpDir}/cloner-pre.mjs`;
+  const refPath = `${tmpDir}/cloner-ref.mjs`;
+  await Promise.all([Bun.write(prePath, precompiled!), Bun.write(refPath, refCode)]);
+  const [preMod, refMod] = await Promise.all([import(prePath), import(refPath)]);
+  const preHtml = renderToString(preMod.default());
+  const refHtml = renderToString(refMod.default());
+  expect(preHtml).toBe(refHtml);
+  expect(preHtml).toContain('data-count="5"');
+  expect(preHtml).toContain('data-icon="yes"');
+  expect(preHtml).toContain('aria-label="item-0" data-tag="button" data-cls="primary"');
+  expect(preHtml).toContain('aria-label="item-1" data-tag="button" data-cls="saved"');
+  expect(preHtml).toContain('aria-label="item-2" data-tag="li" data-cls="row-a"');
+  expect(preHtml).not.toContain("<del>");
 });

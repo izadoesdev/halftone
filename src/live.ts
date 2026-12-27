@@ -65,6 +65,7 @@ export { revalidate };
 import { checkOrigin, markOriginChecked } from "./origin";
 import { canonicalMiddlewareRequest, directClientInfo, OWN_ORIGIN_CHECK, type ResolvedConfig } from "./rules";
 import { getRequestScope, runRequestScope, type ClientInfo } from "./shared/request-scope";
+import { escapeJsonForScript } from "./internal";
 import { tellWorkers } from "./workers";
 import { Defer, notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
@@ -151,6 +152,19 @@ function withScope<T>(
   return runRequestScope({ request, locals: cur.locals, params, client: ci }, () => fn(cur));
 }
 
+function safeRedirectTarget(raw: string | null): string | null {
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw) || raw !== raw.trim()) return null;
+  if (raw.startsWith("/")) {
+    if (raw.startsWith("//") || raw.startsWith("/\\")) return null;
+    return raw;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return raw;
+  } catch {}
+  return null;
+}
+
 function isView(reply: unknown): reply is View {
   return !!reply && typeof reply === "object" && !Array.isArray(reply) && !isValidElement(reply) && "body" in reply;
 }
@@ -222,6 +236,7 @@ function shared(
     tags?: readonly string[];
     cacheQuery?: readonly string[];
     toMarkdown: (rawHtml: string, pagePath: string, params: Params, view: View) => Promise<string | null>;
+    toControlFlow?: (cause: unknown) => Response | undefined;
   },
 ): Handler {
   const staticTags = opts.tags ? [...new Set(opts.tags.filter(Boolean))] : [];
@@ -362,7 +377,15 @@ function shared(
 
         const replyHeaders = reply.headers ? new Headers(reply.headers) : undefined;
         if (replyHeaders?.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
-        const renderedDoc = await page(reply, anonRequest);
+        let renderedDoc: { html: string; personal?: PersonalRenderer };
+        try {
+          renderedDoc = await page(reply, anonRequest);
+        } catch (cause) {
+          const ctrl = opts.toControlFlow?.(cause);
+          if (ctrl)
+            return { value: { html: () => ctrl.clone(), plainBytes: new Uint8Array(0) }, bypass: "control-flow" };
+          throw cause;
+        }
         const rawHtml = renderedDoc.html;
         const cleanHtml = rawHtml.includes("data-ai-only")
           ? (await import("./markdown")).stripAgentOnlyHtml(rawHtml)
@@ -555,6 +578,11 @@ function pageRoute(
     return g && g.find(e.message) ? new Error(g.redact(e.message)) : e;
   };
   const errorView = (err: unknown): View => ({ status: 500, body: h(ErrorComp!, { error: toError(err) }) });
+  const toControlFlow = (cause: unknown): Response | undefined => {
+    const statusRes = toStatusResponse(cause);
+    if (statusRes) return statusRes;
+    return cause instanceof Response ? cause : undefined;
+  };
 
   const checkDevLeak = (doc: { html: string; parts?: Parts; status?: number }, path: string) => {
     const g = secretGuard();
@@ -603,6 +631,7 @@ function pageRoute(
       return fast ? check(fast) : renderDoc();
     }
     const onErr = (err: unknown) => {
+      if (toControlFlow(err)) throw err;
       console.error(redactError(err));
       const fb: Live = { view: errorView(err), path, keys, ids, dev, stream: false, prepared };
       return document(root, site, page, manifest, undefined, fb).then(({ html }) =>
@@ -625,15 +654,16 @@ function pageRoute(
   }
   function render(request: Request, value: Context, canStream = false): Response | View | Promise<Response | View> {
     let reply: unknown;
-    if (ErrorComp) {
-      try {
-        reply = page.render!(request, value);
-      } catch (err) {
+    try {
+      reply = page.render!(request, value);
+    } catch (err) {
+      const ctrl = toControlFlow(err);
+      if (ctrl) return ctrl;
+      if (ErrorComp) {
         console.error(redactError(err));
         return errorView(err);
       }
-    } else {
-      reply = page.render!(request, value);
+      throw err;
     }
     if (reply && typeof (reply as PromiseLike<unknown>).then === "function") {
       if (Loading && canStream) {
@@ -645,12 +675,16 @@ function pageRoute(
             children: async () => {
               const norm = normalize(await (reply as Promise<unknown>));
               if (norm instanceof Response) {
-                const loc = norm.headers.get("location");
-                if (loc && norm.status >= 300 && norm.status < 400 && /^(?:\/(?!\/)|https?:\/\/)/i.test(loc)) {
+                const loc = safeRedirectTarget(norm.headers.get("location"));
+                if (loc && norm.status >= 300 && norm.status < 400) {
                   return h(
                     Fragment,
                     null,
-                    h("script", { dangerouslySetInnerHTML: { __html: `location.replace(${JSON.stringify(loc)})` } }),
+                    h("script", {
+                      dangerouslySetInnerHTML: {
+                        __html: `location.replace(${escapeJsonForScript(JSON.stringify(loc))})`,
+                      },
+                    }),
                     h("noscript", null, h("meta", { httpEquiv: "refresh", content: `0;url=${loc}` })),
                   );
                 }
@@ -661,15 +695,15 @@ function pageRoute(
           }),
         };
       }
-      return (reply as Promise<unknown>).then(
-        normalize,
-        ErrorComp
-          ? (err) => {
-              console.error(redactError(err));
-              return errorView(err);
-            }
-          : undefined,
-      );
+      return (reply as Promise<unknown>).then(normalize, (err) => {
+        const ctrl = toControlFlow(err);
+        if (ctrl) return ctrl;
+        if (ErrorComp) {
+          console.error(redactError(err));
+          return errorView(err);
+        }
+        throw err;
+      });
     }
     return normalize(reply);
   }
@@ -799,13 +833,20 @@ function pageRoute(
     const rawNonce = current.value.locals.nonce ?? scope?.nonce;
     const nonce = typeof rawNonce === "string" ? rawNonce : undefined;
     if (nonce && scope) scope.nonceStamped = true;
-    const rendered = html(
-      reply,
-      request,
-      request.method !== "HEAD" && !page.revalidate,
-      { request: visitor, context: current.value },
-      nonce,
-    );
+    let rendered: ReturnType<typeof html>;
+    try {
+      rendered = html(
+        reply,
+        request,
+        request.method !== "HEAD" && !page.revalidate,
+        { request: visitor, context: current.value },
+        nonce,
+      );
+    } catch (err) {
+      const ctrl = toControlFlow(err);
+      if (ctrl) return out(ctrl);
+      throw err;
+    }
     const includeLink = mdEnabled && (reply.status ?? 200) === 200;
     const usePrebaked = includeLink && !reply.headers && !!prebakedHtml;
     const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink);
@@ -820,7 +861,13 @@ function pageRoute(
           baked,
         ),
       );
-    if ("then" in rendered) return rendered.then(sendHtml);
+    if ("then" in rendered) {
+      return rendered.then(sendHtml, (err) => {
+        const ctrl = toControlFlow(err);
+        if (ctrl) return out(ctrl);
+        throw err;
+      });
+    }
     if (rendered.html.includes("data-ai-only")) return sendHtml(rendered);
     return out(privatePage(visitor, rendered, rendered.status ?? reply.status, extraHeaders, baked));
   }
@@ -871,6 +918,7 @@ function pageRoute(
             tags: page.tags,
             cacheQuery: page.cacheQuery,
             toMarkdown: convertToMarkdown,
+            toControlFlow,
           },
         )
       : (request, params = emptyParams, passed, client) =>
