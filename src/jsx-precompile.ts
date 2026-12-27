@@ -1,19 +1,13 @@
 import { Fragment, h, isValidElement, options, type VNode } from "preact";
 
-// --- Runtime helpers used by precompiled server JSX ---
 const ESC_RE = /["&<]/;
 export function escapeHtml(s: string): string {
   if (!s.length || !ESC_RE.test(s)) return s;
-  let out = "";
-  let last = 0;
-  let i = 0;
+  let out = "", last = 0, i = 0;
   for (; i < s.length; i++) {
     const c = s.charCodeAt(i);
-    let rep: string;
-    if (c === 34) rep = "&quot;";
-    else if (c === 38) rep = "&amp;";
-    else if (c === 60) rep = "&lt;";
-    else continue;
+    const rep = c === 34 ? "&quot;" : c === 38 ? "&amp;" : c === 60 ? "&lt;" : "";
+    if (!rep) continue;
     if (i !== last) out += s.slice(last, i);
     out += rep;
     last = i + 1;
@@ -21,128 +15,68 @@ export function escapeHtml(s: string): string {
   return last !== i ? out + s.slice(last, i) : out;
 }
 
-const STYLE_CACHE: Record<string, string> = {};
+const STYLE_CACHE = new Map<string, string>();
 const UPPER_RE = /[A-Z]/g;
-const UNITLESS = new Set([
-  "animation-iteration-count",
-  "border-image-outset",
-  "border-image-slice",
-  "border-image-width",
-  "box-flex",
-  "box-flex-group",
-  "box-ordinal-group",
-  "column-count",
-  "fill-opacity",
-  "flex",
-  "flex-grow",
-  "flex-negative",
-  "flex-order",
-  "flex-positive",
-  "flex-shrink",
-  "flood-opacity",
-  "font-weight",
-  "grid-column",
-  "grid-row",
-  "line-clamp",
-  "line-height",
-  "opacity",
-  "order",
-  "orphans",
-  "stop-opacity",
-  "stroke-dasharray",
-  "stroke-dashoffset",
-  "stroke-miterlimit",
-  "stroke-opacity",
-  "stroke-width",
-  "tab-size",
-  "widows",
-  "z-index",
-  "zoom",
-]);
+const UNITLESS = new Set("animation-iteration-count border-image-outset border-image-slice border-image-width box-flex box-flex-group box-ordinal-group column-count fill-opacity flex flex-grow flex-negative flex-order flex-positive flex-shrink flood-opacity font-weight grid-column grid-row line-clamp line-height opacity order orphans stop-opacity stroke-dasharray stroke-dashoffset stroke-miterlimit stroke-opacity stroke-width tab-size widows z-index zoom".split(" "));
 
 function styleObjToCss(obj: Record<string, unknown>): string | undefined {
   let css = "";
   for (const prop in obj) {
     const val = obj[prop];
     if (val != null && val !== "") {
-      const name =
-        prop[0] === "-" ? prop : STYLE_CACHE[prop] || (STYLE_CACHE[prop] = prop.replace(UPPER_RE, "-$&").toLowerCase());
-      const suffix = typeof val === "number" && !name.startsWith("--") && !UNITLESS.has(name) ? "px;" : ";";
-      css += name + ":" + val + suffix;
+      let name = prop[0] === "-" ? prop : STYLE_CACHE.get(prop);
+      if (name === undefined) {
+        name = prop.replace(UPPER_RE, "-$&").toLowerCase();
+        if (STYLE_CACHE.size < 512) STYLE_CACHE.set(prop, name);
+      }
+      css += name + ":" + val + (typeof val === "number" && !name.startsWith("--") && !UNITLESS.has(name) ? "px;" : ";");
     }
   }
   return css || undefined;
 }
 
-function unwrapSignal(v: unknown): unknown {
-  if (v !== null && typeof v === "object" && typeof (v as { peek?: unknown }).peek === "function" && "value" in v) {
-    return (v as { value: unknown }).value;
-  }
-  return v;
-}
+const unwrapSignal = (v: unknown) =>
+  v !== null && typeof v === "object" && typeof (v as { peek?: unknown }).peek === "function" && "value" in v
+    ? (v as { value: unknown }).value
+    : v;
 
-/** Standard HTML attribute helper (matches preact-render-to-string byte-for-byte). */
 export function attr(name: string, raw: unknown): string {
   const v = unwrapSignal(raw);
-  if (v == null || v === false || typeof v === "function") return "";
-  if (v === true || v === "") return " " + name;
-  return " " + name + '="' + escapeHtml("" + v) + '"';
+  if (v == null || v === false || (typeof v === "function" && name !== "class")) return "";
+  return v === true || v === "" ? " " + name : " " + name + '="' + escapeHtml("" + v) + '"';
 }
 
-/** Enumerated attribute helper (data-*, aria-*, draggable, spellcheck: booleans stringify). */
 export function attrEnum(name: string, raw: unknown): string {
   const v = unwrapSignal(raw);
   if (v == null || typeof v === "function") return "";
   const s = "" + v;
-  if (s === "") return " " + name;
-  return " " + name + '="' + escapeHtml(s) + '"';
+  return s === "" ? " " + name : " " + name + '="' + escapeHtml(s) + '"';
 }
 
-/** Style attribute helper supporting both string and object styles with px units. */
 export function attrStyle(raw: unknown): string {
   let v = unwrapSignal(raw);
   if (v == null || v === false || typeof v === "function") return "";
-  if (typeof v === "object") {
-    v = styleObjToCss(v as Record<string, unknown>);
-    if (v === undefined) return "";
-  }
-  if (v === true || v === "") return " style";
-  return ' style="' + escapeHtml("" + v) + '"';
+  if (typeof v === "object" && (v = styleObjToCss(v as Record<string, unknown>)) === undefined) return "";
+  return v === true || v === "" ? " style" : ' style="' + escapeHtml("" + v) + '"';
 }
 
-/** Child expression helper (non-mutating, zero double-escaping on arrays). */
-export function expr(v: unknown): unknown {
+export function expr(raw: unknown): unknown {
+  const v = unwrapSignal(raw);
   if (v == null || typeof v === "boolean" || typeof v === "function") return null;
   const t = typeof v;
   if (t === "number") return "" + v;
   if (t === "string") return escapeHtml(v as string);
-  if (t === "object") {
-    if (Array.isArray(v) || isValidElement(v)) return v;
-    return null;
-  }
-  return escapeHtml("" + v);
+  return t === "object" ? (Array.isArray(v) || isValidElement(v) ? v : null) : escapeHtml("" + v);
 }
 
 const VNODE_SYMBOL = Symbol.for("pv");
 let vnodeCounter = 0;
 
-/** Fast precompiled template VNode compatible with preact-render-to-string's tpl fast path. */
 export function tpl(strings: readonly string[], exprs?: unknown[]): VNode {
   const id = --vnodeCounter;
   const vnode = {
-    type: Fragment,
-    props: exprs ? { tpl: strings, exprs } : { tpl: strings },
-    key: id,
-    ref: undefined,
-    __k: null,
-    __: null,
-    __b: 0,
-    __e: null,
-    __c: null,
-    constructor: VNODE_SYMBOL,
-    __v: id,
-    __i: -1,
-    __u: 0,
+    type: Fragment, props: exprs ? { tpl: strings, exprs } : { tpl: strings }, key: id, ref: undefined,
+    __k: null, __: null, __b: 0, __e: null, __c: null, constructor: VNODE_SYMBOL, __v: id, __i: -1, __u: 0,
   } as unknown as VNode;
   if (options.vnode) options.vnode(vnode);
   return vnode;
@@ -150,512 +84,258 @@ export function tpl(strings: readonly string[], exprs?: unknown[]): VNode {
 
 export { Fragment, h };
 
-// --- Compile-time JSX -> tpl() transform ---
-
 const INVALID_NAME = /[\s\n\\/='"\0<>]/;
 const XML_NS = /^(xlink|xmlns|xml)([A-Z])/;
-const HTML_LOWER =
-  /^(?:accessK|auto[A-Z]|cell|ch|col|cont|cross|dateT|encT|form[A-Z]|frame|hrefL|inputM|maxL|minL|noV|playsI|popoverT|readO|rowS|src[A-Z]|tabI|useM|item[A-Z])/;
+const HTML_LOWER = /^(?:accessK|auto[A-Z]|cell|ch|col|cont|cross|dateT|encT|form[A-Z]|frame|hrefL|inputM|maxL|minL|noV|playsI|popoverT|readO|rowS|src[A-Z]|tabI|useM|item[A-Z])/;
+const SVG_CAMEL = /^ac|^ali|arabic|basel|cap|clipPath$|clipRule$|color|dominant|enable|fill|flood|font|glyph[^R]|horiz|image|letter|lighting|marker[^WUH]|overline|panose|pointe|paint|rendering|shape|stop|strikethrough|stroke|text[^L]|transform|underline|unicode|units|^v[^i]|^w|^xH/;
 const ENUM_ATTRS = new Set(["draggable", "spellcheck"]);
-const VOID_TAGS = new Set([
-  "area",
-  "base",
-  "br",
-  "col",
-  "command",
-  "embed",
-  "hr",
-  "img",
-  "input",
-  "keygen",
-  "link",
-  "meta",
-  "param",
-  "source",
-  "track",
-  "wbr",
-]);
-const BAIL_TAGS = new Set(["svg", "foreignObject", "select", "option", "textarea"]);
-const REGEX_PREV_KEYWORDS = new Set([
-  "return",
-  "case",
-  "throw",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "else",
-  "do",
-  "yield",
-  "await",
-]);
+const VOID_TAGS = new Set("area base br col command embed hr img input keygen link meta param source track wbr".split(" "));
+const BAIL_TAGS = new Set("svg foreignObject select option textarea g path circle rect line polygon polyline ellipse defs clipPath linearGradient radialGradient stop use symbol mask pattern marker filter text tspan textPath switch desc animate animateTransform animateMotion set mpath view font-face".split(" "));
+const REGEX_PREV = new Set("return case throw in of typeof void delete new else do yield await".split(" "));
 
 let transpilerTSX: Bun.Transpiler | undefined;
 let transpilerJSX: Bun.Transpiler | undefined;
-function getTranspiler(isTsx: boolean) {
-  if (isTsx) {
-    return (transpilerTSX ??= new Bun.Transpiler({
-      loader: "tsx",
-      target: "bun",
-      tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
-    }));
-  }
-  return (transpilerJSX ??= new Bun.Transpiler({
-    loader: "jsx",
-    target: "bun",
-    tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
-  }));
-}
+const getTranspiler = (isTsx: boolean) => {
+  const mk = (loader: "tsx" | "jsx") => new Bun.Transpiler({
+    loader, target: "bun", tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
+  });
+  return isTsx ? (transpilerTSX ??= mk("tsx")) : (transpilerJSX ??= mk("jsx"));
+};
 
 const RUNTIME_SPECIFIER = JSON.stringify(import.meta.path);
+const isIdentStart = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+const isIdentPart = (c: number) => isIdentStart(c) || (c >= 48 && c <= 57);
+const isSpace = (c: number) => c === 32 || c === 9 || c === 10 || c === 13;
 
-function isIdentStart(c: number): boolean {
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
-}
-function isIdentPart(c: number): boolean {
-  return isIdentStart(c) || (c >= 48 && c <= 57);
-}
-function isSpace(c: number): boolean {
-  return c === 32 || c === 9 || c === 10 || c === 13;
-}
-
-function skipString(src: string, i: number, quote: number): number {
-  i++;
-  while (i < src.length) {
+function skipString(src: string, i: number, q: number): number {
+  for (i++; i < src.length; i++) {
     const c = src.charCodeAt(i);
-    if (c === 92) {
-      i += 2;
-      continue;
-    }
-    if (c === quote) return i + 1;
-    i++;
+    if (c === 92) i++;
+    else if (c === q) return i + 1;
   }
   return i;
 }
 
 function skipRegex(src: string, i: number): number {
-  i++; // skip opening /
-  let inClass = false;
-  while (i < src.length) {
+  let cls = false;
+  for (i++; i < src.length; i++) {
     const c = src.charCodeAt(i);
-    if (c === 92) {
-      i += 2;
-      continue;
-    }
-    if (c === 91) inClass = true;
-    else if (c === 93) inClass = false;
-    else if (c === 47 && !inClass) {
-      i++;
-      while (i < src.length && isIdentPart(src.charCodeAt(i))) i++;
+    if (c === 92) i++;
+    else if (c === 91) cls = true;
+    else if (c === 93) cls = false;
+    else if (c === 47 && !cls) {
+      for (i++; i < src.length && isIdentPart(src.charCodeAt(i)); i++);
       return i;
     }
-    i++;
   }
   return i;
 }
 
 function skipTemplate(src: string, i: number): number {
-  i++; // skip `
-  while (i < src.length) {
+  for (i++; i < src.length; i++) {
     const c = src.charCodeAt(i);
-    if (c === 92) {
-      i += 2;
-      continue;
-    }
-    if (c === 96) return i + 1;
-    if (c === 36 && src.charCodeAt(i + 1) === 123) {
-      i = skipBalanced(src, i + 1, 123, 125);
-      continue;
-    }
-    i++;
+    if (c === 92) i++;
+    else if (c === 96) return i + 1;
+    else if (c === 36 && src.charCodeAt(i + 1) === 123) i = skipBalanced(src, i + 1, 123, 125) - 1;
   }
   return i;
 }
 
-function canStartRegex(prevTok: string): boolean {
-  if (!prevTok) return true;
-  const last = prevTok.charCodeAt(prevTok.length - 1);
-  if (last === 41 || last === 93) return false; // ) ]
-  if (prevTok === "++" || prevTok === "--") return false;
-  if (isIdentStart(prevTok.charCodeAt(0))) return REGEX_PREV_KEYWORDS.has(prevTok);
-  if (last >= 48 && last <= 57) return false;
-  if (last === 34 || last === 39 || last === 96) return false;
-  return true;
+function canStartRegex(prev: string): boolean {
+  if (!prev) return true;
+  const last = prev.charCodeAt(prev.length - 1);
+  if (last === 41 || last === 93 || prev === "++" || prev === "--") return false;
+  if (isIdentStart(prev.charCodeAt(0))) return REGEX_PREV.has(prev);
+  return !(last >= 48 && last <= 57) && last !== 34 && last !== 39 && last !== 96;
 }
 
-/** Skip from opening delimiter `open` (at index i) to index after matching `close`. */
+export function scanNonPunct(src: string, i: number, limit: number, prev: string): [number, string] | null {
+  const c = src.charCodeAt(i);
+  if (isSpace(c)) return [i + 1, prev];
+  if (c === 34 || c === 39) return [Math.min(limit, skipString(src, i, c)), '"'];
+  if (c === 96) return [Math.min(limit, skipTemplate(src, i)), "`"];
+  if (c === 47) {
+    const n = src.charCodeAt(i + 1);
+    if (n === 47) { for (i += 2; i < limit && src.charCodeAt(i) !== 10; i++); return [i, prev]; }
+    if (n === 42) { const e = src.indexOf("*/", i + 2); return [e === -1 || e + 2 > limit ? limit : e + 2, prev]; }
+    if (canStartRegex(prev)) return [Math.min(limit, skipRegex(src, i)), ")"];
+  }
+  if (isIdentStart(c)) { const s = i++; while (i < limit && isIdentPart(src.charCodeAt(i))) i++; return [i, src.slice(s, i)]; }
+  if (c >= 48 && c <= 57) { const s = i++; while (i < limit && (isIdentPart(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++; return [i, src.slice(s, i)]; }
+  if ((c === 43 && src.charCodeAt(i + 1) === 43) || (c === 45 && src.charCodeAt(i + 1) === 45)) return [i + 2, src.slice(i, i + 2)];
+  return null;
+}
+
 function skipBalanced(src: string, i: number, open: number, close: number): number {
-  let depth = 0;
-  let prevTok = "";
+  let depth = 0, prev = "";
   while (i < src.length) {
+    const step = scanNonPunct(src, i, src.length, prev);
+    if (step) { [i, prev] = step; continue; }
     const c = src.charCodeAt(i);
-    if (isSpace(c)) {
-      i++;
-      continue;
-    }
-    if (c === 34 || c === 39) {
-      i = skipString(src, i, c);
-      prevTok = '"';
-      continue;
-    }
-    if (c === 96) {
-      i = skipTemplate(src, i);
-      prevTok = "`";
-      continue;
-    }
-    if (c === 47) {
-      const next = src.charCodeAt(i + 1);
-      if (next === 47) {
-        i += 2;
-        while (i < src.length && src.charCodeAt(i) !== 10) i++;
-        continue;
-      }
-      if (next === 42) {
-        const end = src.indexOf("*/", i + 2);
-        i = end === -1 ? src.length : end + 2;
-        continue;
-      }
-      if (canStartRegex(prevTok)) {
-        i = skipRegex(src, i);
-        prevTok = ")";
-        continue;
-      }
-    }
-    if (c === open) {
-      depth++;
-      prevTok = src[i];
-      i++;
-      continue;
-    }
-    if (c === close) {
-      depth--;
-      prevTok = src[i];
-      i++;
-      if (depth === 0) return i;
-      continue;
-    }
-    if (isIdentStart(c)) {
-      const start = i++;
-      while (i < src.length && isIdentPart(src.charCodeAt(i))) i++;
-      prevTok = src.slice(start, i);
-      continue;
-    }
-    if (c >= 48 && c <= 57) {
-      const start = i++;
-      while (i < src.length && (isIdentPart(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++;
-      prevTok = src.slice(start, i);
-      continue;
-    }
-    if ((c === 43 && src.charCodeAt(i + 1) === 43) || (c === 45 && src.charCodeAt(i + 1) === 45)) {
-      prevTok = src.slice(i, i + 2);
-      i += 2;
-      continue;
-    }
-    prevTok = src[i];
-    i++;
+    if (c === open) depth++;
+    else if (c === close && --depth === 0) return i + 1;
+    prev = src[i++];
   }
   return i;
 }
 
-/** Split top-level comma-separated items inside `open..close` (src[start] === open, src[end-1] === close). */
 function splitTopLevel(src: string, start: number, end: number): string[] {
   const out: string[] = [];
-  let i = start + 1;
   const limit = end - 1;
-  let itemStart = i;
-  let depthParen = 0;
-  let depthBracket = 0;
-  let depthBrace = 0;
-  let prevTok = "";
+  let i = start + 1, itemStart = i, p = 0, b = 0, r = 0, prev = "";
   while (i < limit) {
+    const step = scanNonPunct(src, i, limit, prev);
+    if (step) { [i, prev] = step; continue; }
     const c = src.charCodeAt(i);
-    if (isSpace(c)) {
-      i++;
-      continue;
-    }
-    if (c === 34 || c === 39) {
-      i = skipString(src, i, c);
-      prevTok = '"';
-      continue;
-    }
-    if (c === 96) {
-      i = skipTemplate(src, i);
-      prevTok = "`";
-      continue;
-    }
-    if (c === 47) {
-      const next = src.charCodeAt(i + 1);
-      if (next === 47) {
-        i += 2;
-        while (i < limit && src.charCodeAt(i) !== 10) i++;
-        continue;
-      }
-      if (next === 42) {
-        const stop = src.indexOf("*/", i + 2);
-        i = stop === -1 || stop + 2 > limit ? limit : stop + 2;
-        continue;
-      }
-      if (canStartRegex(prevTok)) {
-        i = skipRegex(src, i);
-        prevTok = ")";
-        continue;
-      }
-    }
-    if (c === 40) depthParen++;
-    else if (c === 41) depthParen--;
-    else if (c === 91) depthBracket++;
-    else if (c === 93) depthBracket--;
-    else if (c === 123) depthBrace++;
-    else if (c === 125) depthBrace--;
-    else if (c === 44 && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+    if (c === 40) p++; else if (c === 41) p--;
+    else if (c === 91) b++; else if (c === 93) b--;
+    else if (c === 123) r++; else if (c === 125) r--;
+    else if (c === 44 && !p && !b && !r) {
       const piece = src.slice(itemStart, i).trim();
       if (piece) out.push(piece);
       itemStart = i + 1;
-      prevTok = ",";
-      i++;
-      continue;
     }
-    if (isIdentStart(c)) {
-      const s = i++;
-      while (i < limit && isIdentPart(src.charCodeAt(i))) i++;
-      prevTok = src.slice(s, i);
-      continue;
-    }
-    if (c >= 48 && c <= 57) {
-      const s = i++;
-      while (i < limit && (isIdentPart(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++;
-      prevTok = src.slice(s, i);
-      continue;
-    }
-    prevTok = src[i];
-    i++;
+    prev = src[i++];
   }
   const tail = src.slice(itemStart, limit).trim();
   if (tail) out.push(tail);
   return out;
 }
 
-/** Decode a JS string literal (double or single quoted), or return null if not a plain string literal. */
 function parseStringLiteral(exprSrc: string): string | null {
   if (exprSrc.length < 2) return null;
   const q = exprSrc.charCodeAt(0);
-  if (q !== 34 && q !== 39) return null;
-  if (skipString(exprSrc, 0, q) !== exprSrc.length) return null;
-  if (q === 34) {
-    try {
-      return JSON.parse(exprSrc);
-    } catch {
-      return null;
+  if ((q !== 34 && q !== 39) || skipString(exprSrc, 0, q) !== exprSrc.length) return null;
+  let raw = exprSrc;
+  if (q === 39) {
+    let inner = "";
+    for (let i = 1; i < exprSrc.length - 1; i++) {
+      const c = exprSrc[i];
+      if (c === "\\") {
+        const next = exprSrc[++i];
+        inner += next === "'" ? "'" : next === '"' ? '\\"' : "\\" + next;
+      } else inner += c === '"' ? '\\"' : c;
     }
+    raw = '"' + inner + '"';
   }
-  // Single-quoted literal -> convert safely to JSON string
-  let inner = "";
-  for (let i = 1; i < exprSrc.length - 1; i++) {
-    const c = exprSrc[i];
-    if (c === "\\") {
-      const next = exprSrc[++i];
-      if (next === "'") inner += "'";
-      else if (next === '"') inner += '\\"';
-      else inner += "\\" + next;
-    } else if (c === '"') {
-      inner += '\\"';
-    } else {
-      inner += c;
-    }
-  }
-  try {
-    return JSON.parse('"' + inner + '"');
-  } catch {
-    return null;
-  }
+  try { return JSON.parse(raw); } catch { return null; }
 }
 
 type StaticLit = { ok: true; value: string | number | boolean | null | undefined } | { ok: false };
-
-function parseStaticLiteral(exprSrc: string): StaticLit {
-  if (exprSrc === "null") return { ok: true, value: null };
-  if (exprSrc === "undefined" || exprSrc === "void 0") return { ok: true, value: undefined };
-  if (exprSrc === "true") return { ok: true, value: true };
-  if (exprSrc === "false") return { ok: true, value: false };
-  const s = parseStringLiteral(exprSrc);
-  if (s !== null) return { ok: true, value: s };
-  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(exprSrc)) {
-    const n = Number(exprSrc);
+function parseStaticLiteral(s: string): StaticLit {
+  if (s === "null") return { ok: true, value: null };
+  if (s === "undefined" || s === "void 0") return { ok: true, value: undefined };
+  if (s === "true") return { ok: true, value: true };
+  if (s === "false") return { ok: true, value: false };
+  const str = parseStringLiteral(s);
+  if (str !== null) return { ok: true, value: str };
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
     if (Number.isFinite(n)) return { ok: true, value: n };
   }
   return { ok: false };
 }
 
-/** Parse `{ key: val, ... }` into ordered entries, or return null if spread/computed/method/unsupported. */
 function parsePropsObject(propsSrc: string): { key: string; valSrc: string }[] | null {
   if (propsSrc === "null" || propsSrc === "undefined" || propsSrc === "void 0") return [];
-  if (!propsSrc.startsWith("{") || !propsSrc.endsWith("}")) return null;
-  if (skipBalanced(propsSrc, 0, 123, 125) !== propsSrc.length) return null;
-  const items = splitTopLevel(propsSrc, 0, propsSrc.length);
-  const entries: { key: string; valSrc: string }[] = [];
-  for (const item of items) {
+  if (!propsSrc.startsWith("{") || !propsSrc.endsWith("}") || skipBalanced(propsSrc, 0, 123, 125) !== propsSrc.length) return null;
+  const byKey = new Map<string, string>();
+  for (const item of splitTopLevel(propsSrc, 0, propsSrc.length)) {
     if (item.startsWith("...") || item.startsWith("[")) return null;
-    // Find first top-level ':'
-    let i = 0;
-    let key: string | null = null;
+    let i = 0, key: string | null = null;
     const c = item.charCodeAt(0);
-    if (c === 34 || c === 39) {
-      const end = skipString(item, 0, c);
-      key = parseStringLiteral(item.slice(0, end));
-      i = end;
-    } else if (isIdentStart(c)) {
-      while (i < item.length && isIdentPart(item.charCodeAt(i))) i++;
-      key = item.slice(0, i);
-    } else {
-      return null;
-    }
+    if (c === 34 || c === 39) { i = skipString(item, 0, c); key = parseStringLiteral(item.slice(0, i)); }
+    else if (isIdentStart(c)) { while (i < item.length && isIdentPart(item.charCodeAt(i))) i++; key = item.slice(0, i); }
+    else return null;
     if (key === null) return null;
     while (i < item.length && isSpace(item.charCodeAt(i))) i++;
-    if (i === item.length) {
-      // Shorthand property `{ foo }`
-      entries.push({ key, valSrc: key });
-      continue;
-    }
-    if (item.charCodeAt(i) !== 58) return null; // method or getter/setter
-    const valSrc = item.slice(i + 1).trim();
+    const valSrc = i === item.length ? key : item.charCodeAt(i) === 58 ? item.slice(i + 1).trim() : "";
     if (!valSrc) return null;
-    entries.push({ key, valSrc });
+    byKey.set(key, valSrc);
   }
-  return entries;
+  return [...byKey].map(([key, valSrc]) => ({ key, valSrc }));
 }
 
-type TemplateBuf = {
-  strings: string[];
-  exprs: string[];
-};
-
-function appendStatic(buf: TemplateBuf, text: string) {
-  buf.strings[buf.strings.length - 1] += text;
-}
-function appendExpr(buf: TemplateBuf, code: string) {
-  buf.exprs.push(code);
-  buf.strings.push("");
-}
+type TemplateBuf = { strings: string[]; exprs: string[] };
+const appendStatic = (buf: TemplateBuf, text: string) => { buf.strings[buf.strings.length - 1] += text; };
+const appendExpr = (buf: TemplateBuf, code: string) => { buf.exprs.push(code); buf.strings.push(""); };
 
 function mapHtmlAttrName(raw: string, hasFor: boolean, hasClass: boolean): string | null {
   switch (raw) {
-    case "key":
-    case "ref":
-    case "__self":
-    case "__source":
-      return null;
-    case "htmlFor":
-      return hasFor ? null : "for";
-    case "className":
-      return hasClass ? null : "class";
-    case "defaultChecked":
-      return "checked";
-    case "defaultSelected":
-      return "selected";
-    case "defaultValue":
-      return "value";
-    case "acceptCharset":
-      return "accept-charset";
-    case "httpEquiv":
-      return "http-equiv";
+    case "key": case "ref": case "__self": case "__source": return null;
+    case "htmlFor": return hasFor ? null : "for";
+    case "className": return hasClass ? null : "class";
+    case "defaultChecked": return "checked";
+    case "defaultSelected": return "selected";
+    case "defaultValue": return "value";
+    case "acceptCharset": return "accept-charset";
+    case "httpEquiv": return "http-equiv";
     default:
       if (INVALID_NAME.test(raw) || (raw[0] === "o" && raw[1] === "n")) return null;
       if (XML_NS.test(raw)) return raw.replace(XML_NS, "$1:$2").toLowerCase();
-      if (raw[4] !== "-" && !ENUM_ATTRS.has(raw) && HTML_LOWER.test(raw)) return raw.toLowerCase();
-      return raw;
+      return raw[4] !== "-" && !ENUM_ATTRS.has(raw) && HTML_LOWER.test(raw) ? raw.toLowerCase() : raw;
   }
 }
 
 class Compiler {
   templates: string[][] = [];
   templateMap = new Map<string, string>();
-  used = false;
-  usedAttr = false;
-  usedAttrEnum = false;
-  usedAttrStyle = false;
-  usedExpr = false;
+  used = false; usedAttr = false; usedAttrEnum = false; usedAttrStyle = false; usedExpr = false;
 
   internTemplate(strings: string[]): string {
     const key = JSON.stringify(strings);
     let name = this.templateMap.get(key);
-    if (!name) {
-      name = "__bj_t" + this.templates.length;
-      this.templates.push(strings);
-      this.templateMap.set(key, name);
-    }
+    if (!name) { name = "__bj_t" + this.templates.length; this.templates.push(strings); this.templateMap.set(key, name); }
     return name;
   }
 
-  /** Try to compile a `__bj_h(...)` call directly into `buf`. Returns false if it must stay as `h(...)`. */
   tryInlineCall(args: string[], buf: TemplateBuf): boolean {
     if (args.length < 2) return false;
-    const tagRaw = args[0];
-    const propsRaw = args[1];
+    const [tagRaw, propsRaw] = args;
     const childArgs = args.slice(2);
-
-    // Fragment: __bj_h(__bj_f, null, ...children)
     if (tagRaw === "__bj_f") {
       if (propsRaw !== "null" && propsRaw !== "undefined" && propsRaw !== "void 0") return false;
       for (const child of childArgs) this.emitChild(child, buf);
       return true;
     }
-
     const tag = parseStringLiteral(tagRaw);
-    if (tag === null) return false;
-    if (INVALID_NAME.test(tag) || BAIL_TAGS.has(tag)) return false;
-
+    if (tag === null || INVALID_NAME.test(tag) || BAIL_TAGS.has(tag) || /^fe[A-Z]/.test(tag)) return false;
     const entries = parsePropsObject(propsRaw);
     if (!entries) return false;
 
-    let hasFor = false;
-    let hasClass = false;
+    let hasFor = false, hasClass = false;
     for (const { key } of entries) {
       if (key === "dangerouslySetInnerHTML" || key === "children") return false;
+      if (key === "panose1" || (/[A-Z]/.test(key) && SVG_CAMEL.test(key) && !HTML_LOWER.test(key) && !XML_NS.test(key))) return false;
       if (key === "for") hasFor = true;
       else if (key === "class") hasClass = true;
     }
-
+    const isVoid = VOID_TAGS.has(tag);
+    if (isVoid && childArgs.length) {
+      for (const child of childArgs) {
+        const lit = parseStaticLiteral(child);
+        if (!lit.ok || (lit.value != null && typeof lit.value !== "boolean" && lit.value !== "")) return false;
+      }
+    }
     appendStatic(buf, "<" + tag);
     for (const { key, valSrc } of entries) {
       const mapped = mapHtmlAttrName(key, hasFor, hasClass);
       if (mapped === null) continue;
-      const isEnum = mapped[4] === "-" || ENUM_ATTRS.has(mapped);
+      const isEnum = key !== "httpEquiv" && (mapped[4] === "-" || ENUM_ATTRS.has(mapped));
       const lit = parseStaticLiteral(valSrc);
       if (lit.ok) {
         const v = lit.value;
         if (v == null) continue;
-        if (isEnum) {
-          const s = "" + v;
-          appendStatic(buf, s === "" ? " " + mapped : " " + mapped + '="' + escapeHtml(s) + '"');
-        } else if (v === false) {
-          continue;
-        } else if (v === true || v === "") {
-          appendStatic(buf, " " + mapped);
-        } else {
-          appendStatic(buf, " " + mapped + '="' + escapeHtml("" + v) + '"');
-        }
+        if (isEnum) { const s = "" + v; appendStatic(buf, s === "" ? " " + mapped : " " + mapped + '="' + escapeHtml(s) + '"'); }
+        else if (v !== false) appendStatic(buf, v === true || v === "" ? " " + mapped : " " + mapped + '="' + escapeHtml("" + v) + '"');
       } else {
-        const transformedVal = this.transformCode(valSrc, false);
-        if (mapped === "style") {
-          this.usedAttrStyle = true;
-          appendExpr(buf, `__bj_s(${transformedVal})`);
-        } else if (isEnum) {
-          this.usedAttrEnum = true;
-          appendExpr(buf, `__bj_ae(${JSON.stringify(mapped)}, ${transformedVal})`);
-        } else {
-          this.usedAttr = true;
-          appendExpr(buf, `__bj_a(${JSON.stringify(mapped)}, ${transformedVal})`);
-        }
+        const tv = this.transformCode(valSrc, false);
+        if (mapped === "style") { this.usedAttrStyle = true; appendExpr(buf, `__bj_s(${tv})`); }
+        else if (isEnum) { this.usedAttrEnum = true; appendExpr(buf, `__bj_ae(${JSON.stringify(mapped)},${tv})`); }
+        else { this.usedAttr = true; appendExpr(buf, `__bj_a(${JSON.stringify(mapped)},${tv})`); }
       }
     }
-
-    if (childArgs.length === 0 && VOID_TAGS.has(tag)) {
-      appendStatic(buf, "/>");
-      return true;
-    }
-
+    if (isVoid) { appendStatic(buf, "/>"); return true; }
     appendStatic(buf, ">");
     for (const child of childArgs) this.emitChild(child, buf);
     appendStatic(buf, "</" + tag + ">");
@@ -666,120 +346,48 @@ class Compiler {
     const lit = parseStaticLiteral(childSrc);
     if (lit.ok) {
       const v = lit.value;
-      if (v == null || typeof v === "boolean") return;
-      appendStatic(buf, typeof v === "number" ? "" + v : escapeHtml(v));
+      if (v != null && typeof v !== "boolean") appendStatic(buf, typeof v === "number" ? "" + v : escapeHtml(v));
       return;
     }
-    // Check if child is a direct __bj_h(...) call that can be inlined into the same template!
     if (childSrc.startsWith("__bj_h(") && skipBalanced(childSrc, 6, 40, 41) === childSrc.length) {
-      const subArgs = splitTopLevel(childSrc, 6, childSrc.length);
-      const savedLen = buf.strings.length;
-      const savedTail = buf.strings[savedLen - 1];
-      const savedExprLen = buf.exprs.length;
-      if (this.tryInlineCall(subArgs, buf)) return;
-      // Restore on bailout
-      buf.strings.length = savedLen;
-      buf.strings[savedLen - 1] = savedTail;
-      buf.exprs.length = savedExprLen;
+      const savedLen = buf.strings.length, savedTail = buf.strings[savedLen - 1], savedExpr = buf.exprs.length;
+      if (this.tryInlineCall(splitTopLevel(childSrc, 6, childSrc.length), buf)) return;
+      buf.strings.length = savedLen; buf.strings[savedLen - 1] = savedTail; buf.exprs.length = savedExpr;
     }
-    const transformed = this.transformCode(childSrc, false);
     this.usedExpr = true;
-    appendExpr(buf, `__bj_e(${transformed})`);
+    appendExpr(buf, `__bj_e(${this.transformCode(childSrc, false)})`);
   }
 
   transformCode(src: string, inSvg: boolean): string {
     if (!src.includes("__bj_h(")) return src;
-    let out = "";
-    let last = 0;
-    let i = 0;
-    let prevTok = "";
+    let out = "", last = 0, i = 0, prev = "";
     while (i < src.length) {
-      const c = src.charCodeAt(i);
-      if (isSpace(c)) {
-        i++;
-        continue;
-      }
-      if (c === 34 || c === 39) {
-        i = skipString(src, i, c);
-        prevTok = '"';
-        continue;
-      }
-      if (c === 96) {
-        i = skipTemplate(src, i);
-        prevTok = "`";
-        continue;
-      }
-      if (c === 47) {
-        const next = src.charCodeAt(i + 1);
-        if (next === 47) {
-          i += 2;
-          while (i < src.length && src.charCodeAt(i) !== 10) i++;
-          continue;
-        }
-        if (next === 42) {
-          const end = src.indexOf("*/", i + 2);
-          i = end === -1 ? src.length : end + 2;
-          continue;
-        }
-        if (canStartRegex(prevTok)) {
-          i = skipRegex(src, i);
-          prevTok = ")";
-          continue;
-        }
-      }
-      if (isIdentStart(c)) {
-        const start = i++;
-        while (i < src.length && isIdentPart(src.charCodeAt(i))) i++;
-        const ident = src.slice(start, i);
-        if (ident === "__bj_h" && prevTok !== "." && prevTok !== "function") {
-          let j = i;
-          while (j < src.length && isSpace(src.charCodeAt(j))) j++;
-          if (src.charCodeAt(j) === 40) {
-            const callEnd = skipBalanced(src, j, 40, 41);
-            const args = splitTopLevel(src, j, callEnd);
-            const tagLit = args.length >= 1 ? parseStringLiteral(args[0]) : null;
-            const childSvg = inSvg ? tagLit !== "foreignObject" : tagLit === "svg";
-            if (!inSvg) {
-              const buf: TemplateBuf = { strings: [""], exprs: [] };
-              if (this.tryInlineCall(args, buf)) {
-                this.used = true;
-                const tplName = this.internTemplate(buf.strings);
-                const replacement =
-                  buf.exprs.length === 0
-                    ? `__bj_t(${tplName})`
-                    : `__bj_t(${tplName}, [${buf.exprs.join(", ")}])`;
-                out += src.slice(last, start) + replacement;
-                last = callEnd;
-                i = callEnd;
-                prevTok = ")";
-                continue;
-              }
+      const start = i;
+      const step = scanNonPunct(src, i, src.length, prev);
+      if (!step) { prev = src[i++]; continue; }
+      const [nextI, tok] = step;
+      if (tok === "__bj_h" && prev !== "." && prev !== "function") {
+        let j = nextI;
+        while (j < src.length && isSpace(src.charCodeAt(j))) j++;
+        if (src.charCodeAt(j) === 40) {
+          const callEnd = skipBalanced(src, j, 40, 41);
+          const args = splitTopLevel(src, j, callEnd);
+          const tagLit = args.length ? parseStringLiteral(args[0]) : null;
+          const childSvg = inSvg ? tagLit !== "foreignObject" : tagLit === "svg";
+          if (!inSvg) {
+            const buf: TemplateBuf = { strings: [""], exprs: [] };
+            if (this.tryInlineCall(args, buf)) {
+              this.used = true;
+              const name = this.internTemplate(buf.strings);
+              out += src.slice(last, start) + (buf.exprs.length ? `__bj_t(${name},[${buf.exprs.join(",")}])` : `__bj_t(${name})`);
+              last = i = callEnd; prev = ")"; continue;
             }
-            // Bailout for this element, but still transform its arguments (with SVG tracking!)
-            const mappedArgs = args.map((a, idx) => (idx === 0 ? a : this.transformCode(a, childSvg)));
-            out += src.slice(last, start) + `__bj_h(${mappedArgs.join(", ")})`;
-            last = callEnd;
-            i = callEnd;
-            prevTok = ")";
-            continue;
           }
+          out += src.slice(last, start) + `__bj_h(${args.map((a, idx) => (idx ? this.transformCode(a, childSvg) : a)).join(",")})`;
+          last = i = callEnd; prev = ")"; continue;
         }
-        prevTok = ident;
-        continue;
       }
-      if (c >= 48 && c <= 57) {
-        const start = i++;
-        while (i < src.length && (isIdentPart(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++;
-        prevTok = src.slice(start, i);
-        continue;
-      }
-      if ((c === 43 && src.charCodeAt(i + 1) === 43) || (c === 45 && src.charCodeAt(i + 1) === 45)) {
-        prevTok = src.slice(i, i + 2);
-        i += 2;
-        continue;
-      }
-      prevTok = src[i];
-      i++;
+      i = nextI; prev = tok;
     }
     return last === 0 ? src : out + src.slice(last);
   }
@@ -789,25 +397,26 @@ const CUSTOM_JSX_PRAGMA = /@jsxImportSource\s+(?!preact\b)|@jsx\s+/;
 
 export function precompileJsx(source: string, isTsx: boolean): string | null {
   if (CUSTOM_JSX_PRAGMA.test(source)) return null;
+  let shebang = "", input = source;
+  if (source.startsWith("#!")) {
+    const nl = source.indexOf("\n");
+    if (nl === -1) return null;
+    shebang = source.slice(0, nl + 1);
+    input = source.slice(nl + 1);
+  }
   let lowered: string;
-  try {
-    lowered = getTranspiler(isTsx).transformSync(source);
-  } catch {
-    return null;
-  }
+  try { lowered = getTranspiler(isTsx).transformSync(input); } catch { return null; }
   if (!lowered.includes("__bj_h(")) return null;
-  const compiler = new Compiler();
-  const body = compiler.transformCode(lowered, false);
+  const c = new Compiler();
+  const body = c.transformCode(lowered, false);
   const imports = ["h as __bj_h", "Fragment as __bj_f"];
-  if (compiler.used) imports.push("tpl as __bj_t");
-  if (compiler.usedAttr) imports.push("attr as __bj_a");
-  if (compiler.usedAttrEnum) imports.push("attrEnum as __bj_ae");
-  if (compiler.usedAttrStyle) imports.push("attrStyle as __bj_s");
-  if (compiler.usedExpr) imports.push("expr as __bj_e");
-  let header = `import { ${imports.join(", ")} } from ${RUNTIME_SPECIFIER};\n`;
-  for (let i = 0; i < compiler.templates.length; i++) {
-    header += `const __bj_t${i} = ${JSON.stringify(compiler.templates[i])};\n`;
-  }
+  if (c.used) imports.push("tpl as __bj_t");
+  if (c.usedAttr) imports.push("attr as __bj_a");
+  if (c.usedAttrEnum) imports.push("attrEnum as __bj_ae");
+  if (c.usedAttrStyle) imports.push("attrStyle as __bj_s");
+  if (c.usedExpr) imports.push("expr as __bj_e");
+  let header = `${shebang}import { ${imports.join(", ")} } from ${RUNTIME_SPECIFIER};\n`;
+  for (let i = 0; i < c.templates.length; i++) header += `const __bj_t${i}=${JSON.stringify(c.templates[i])};\n`;
   return header + body;
 }
 
@@ -823,8 +432,9 @@ export function enableJsxPrecompile() {
         const source = await Bun.file(args.path).text();
         if (args.path.includes("/node_modules/")) return { contents: source, loader: isTsx ? "tsx" : "jsx" };
         const compiled = precompileJsx(source, isTsx);
-        if (compiled === null) return { contents: source, loader: isTsx ? "tsx" : "jsx" };
-        return { contents: compiled, loader: "js" };
+        return compiled === null
+          ? { contents: source, loader: isTsx ? "tsx" : "jsx" }
+          : { contents: compiled, loader: "js" };
       });
     },
   });
