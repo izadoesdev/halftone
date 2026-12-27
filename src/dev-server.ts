@@ -5,6 +5,7 @@ import { formatDevError } from "./dev-errors";
 import { secretGuard } from "./internal";
 import { notFound } from "./index";
 import { match, setPeer } from "./live";
+import { decodePathname } from "./route-match";
 import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePath } from "./render";
@@ -120,7 +121,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
       checking = false;
     }
   }
-  const ignoredWatch = /^(?:dist|\.bloodjet-|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
+  const ignoredWatch =
+    /^(?:dist|\.bloodjet(?:-|$|[/\\])|bloodjet-env\.d\.ts$|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
   const isIgnoredWatch = (name: string) => {
     if (ignoredWatch.test(name)) return true;
     const distDir = site.config()?.distDir;
@@ -300,26 +302,30 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     const send = async (fn: () => Response | Promise<Response>) =>
       finish(await guard.run(effectivePath, effectiveReq, fn));
 
-    const slashTarget = slashRedirectPath(
-      effectivePath,
-      config,
-      (t) =>
+    const needsDec = effectivePath.includes("%") || /[^\x00-\x7f]/.test(effectivePath);
+    const decDev = needsDec ? decodePathname(effectivePath) : null;
+    if (effectivePath.includes("%") && !decDev) return finish(reads ? statusRes(notFound)! : methodError.clone());
+    const normDevPath = decDev && !decDev.hasSlash ? decDev.normalized : effectivePath;
+    const slashTarget = slashRedirectPath(effectivePath, config, (t) => {
+      const dt = t.includes("%") || /[^\x00-\x7f]/.test(t) ? decodePathname(t) : null;
+      const nt = dt && !dt.hasSlash ? dt.normalized : t;
+      return (
         ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
-        (reads && snapshot.files.has(config.trailingSlash ? t + "index.html" : t + "/index.html")),
-    );
+        (reads && snapshot.files.has(config.trailingSlash ? nt + "index.html" : nt + "/index.html"))
+      );
+    });
     if (slashTarget) return send(() => redirectTo(config.basePath + slashTarget + effectiveUrl.search));
     if (!reads) return finish(methodError.clone());
 
     let staticKey: string | undefined;
-    if (!effectivePath.endsWith("/index.html") && !errorOutputs.has(effectivePath)) {
-      if (effectivePath === "/") staticKey = "/index.html";
-      else if (config.trailingSlash)
-        staticKey = effectivePath.endsWith("/") ? effectivePath + "index.html" : effectivePath;
-      else if (!effectivePath.endsWith("/"))
-        staticKey = snapshot.files.has(effectivePath + "/index.html")
-          ? effectivePath + "/index.html"
-          : snapshot.files.has(effectivePath)
-            ? effectivePath
+    if (!normDevPath.endsWith("/index.html") && !errorOutputs.has(normDevPath)) {
+      if (normDevPath === "/") staticKey = "/index.html";
+      else if (config.trailingSlash) staticKey = normDevPath.endsWith("/") ? normDevPath + "index.html" : normDevPath;
+      else if (!normDevPath.endsWith("/"))
+        staticKey = snapshot.files.has(normDevPath + "/index.html")
+          ? normDevPath + "/index.html"
+          : snapshot.files.has(normDevPath)
+            ? normDevPath
             : undefined;
     }
 

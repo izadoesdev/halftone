@@ -1,0 +1,642 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdir, rename, rm, symlink } from "node:fs/promises";
+import { prepareBloodIndex } from "../src/blood";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
+import { createRouteMatcher, href } from "../src/route-match";
+import { compileFileRoutes } from "../src/routes";
+import { start } from "../src/serve";
+
+const CHROMIUM = Bun.which("chromium") ?? Bun.which("chromium-browser") ?? Bun.which("google-chrome");
+
+let root: string;
+const write = (rel: string, body: string) => Bun.write(`${root}/${rel}`, body);
+
+beforeEach(async () => {
+  root = `${import.meta.dir}/.routes-${Bun.randomUUIDv7()}`;
+  await mkdir(root, { recursive: true });
+});
+afterEach(() => rm(root, { force: true, recursive: true }));
+
+type Get = (path: string, init?: RequestInit) => Promise<Response>;
+async function onBothServers(check: (get: Get) => Promise<void>) {
+  await publish(root);
+  for (const open of [start, dev]) {
+    using server = await open(root, 0);
+    await check((path, init) => fetch(new URL(path, server.url), { redirect: "manual", ...init }));
+  }
+}
+
+async function rawCurl(baseUrl: URL, rawPath: string): Promise<{ status: number; body: string }> {
+  const proc = Bun.spawn(["curl", "-s", "--path-as-is", "-w", "\n%{http_code}", baseUrl.origin + rawPath], {
+    stdout: "pipe",
+  });
+  const out = await new Response(proc.stdout).text();
+  const lastNl = out.lastIndexOf("\n");
+  return { status: Number(out.slice(lastNl + 1).trim()), body: out.slice(0, lastNl) };
+}
+
+test("routes/ works with site.tsx holding settings only, and even without site.tsx", async () => {
+  await write(
+    "routes/layout.tsx",
+    `export const meta = { title: { default: "App", template: "%s · App" } };
+     export default ({ path, children }: any) => <div data-layout="root" data-path={path}>{children}</div>;`,
+  );
+  await write(
+    "routes/page.tsx",
+    `export const meta = { title: { absolute: "Home" } }; export default () => <h1>Home</h1>;`,
+  );
+  await write("routes/_components/badge.tsx", `export const Badge = () => <span>badge</span>;`);
+  await write(
+    "routes/about/page.tsx",
+    `import { Badge } from "../_components/badge";
+     export const meta = { title: "About" }; export default () => <p>About <Badge /></p>;`,
+  );
+
+  await onBothServers(async (get) => {
+    const h = await (await get("/")).text();
+    expect(h).toContain('data-layout="root"');
+    expect(h).toContain("<h1>Home</h1>");
+    const a = await (await get("/about/")).text();
+    expect(a).toContain("<title>About · App</title>");
+    expect(a).toContain("<span>badge</span>");
+    expect((await get("/_components/badge/")).status).toBe(404);
+  });
+
+  expect(await Bun.file(`${root}/.bloodjet/routes.d.ts`).exists()).toBe(true);
+  expect(await Bun.file(`${root}/bloodjet-env.d.ts`).exists()).toBe(true);
+
+  await write("site.tsx", `export default { origin: "https://example.org", meta: { description: "Site desc" } };`);
+  await publish(root);
+  expect(await Bun.file(`${root}/dist/sitemap.xml`).text()).toContain("https://example.org/about/");
+});
+
+test("static-only routes/ site never loads src/routes.ts or src/typegen.ts during production start()", async () => {
+  await write("routes/page.tsx", `export default () => <h1>Static Only</h1>;`);
+  await write("routes/about/page.tsx", `export default () => <h1>About</h1>;`);
+  await publish(root);
+  const probe = Bun.spawnSync(
+    [
+      process.execPath,
+      "-e",
+      `import { start } from ${JSON.stringify(import.meta.dir + "/../src/serve.ts")};
+       using s = await start(${JSON.stringify(root)}, 0);
+       const res = await fetch(new URL("/about/", s.url));
+       const loaded = Object.keys(require.cache).filter((k) => /\\/src\\/(?:routes|typegen)\\.ts$/.test(k));
+       console.log(JSON.stringify({ status: res.status, loaded }));`,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  expect(probe.exitCode).toBe(0);
+  const info = JSON.parse(probe.stdout.toString().trim());
+  expect(info.status).toBe(200);
+  expect(info.loaded).toEqual([]);
+});
+
+test("live file pages and layouts hydrate load, visible, idle, and only islands in production", async () => {
+  await write(
+    "islands/load-btn.tsx",
+    `import { island } from "bloodjet"; import { useState } from "preact/hooks";
+     function LoadBtn({ n }: { n: number }) { const [v, setV] = useState(n); return <button id="btn-load" onClick={() => setV(v + 1)}>load:{v}</button>; }
+     export default island(import.meta, LoadBtn, "load");`,
+  );
+  await write(
+    "islands/visible-btn.tsx",
+    `import { island } from "bloodjet"; import { useState } from "preact/hooks";
+     function VisBtn({ n }: { n: number }) { const [v, setV] = useState(n); return <button id="btn-visible" onClick={() => setV(v + 1)}>visible:{v}</button>; }
+     export default island(import.meta, VisBtn, "visible");`,
+  );
+  await write(
+    "islands/idle-btn.tsx",
+    `import { island } from "bloodjet"; import { useState } from "preact/hooks";
+     function IdleBtn({ n }: { n: number }) { const [v, setV] = useState(n); return <button id="btn-idle" onClick={() => setV(v + 1)}>idle:{v}</button>; }
+     export default island(import.meta, IdleBtn, "idle");`,
+  );
+  await write(
+    "islands/only-btn.tsx",
+    `import { island } from "bloodjet"; import { useState } from "preact/hooks";
+     function OnlyBtn({ n }: { n: number }) { const [v, setV] = useState(n); return <button id="btn-only" onClick={() => setV(v + 1)}>only:{v}</button>; }
+     export default island(import.meta, OnlyBtn, "only", <span id="only-fb">loading-only</span>);`,
+  );
+  await write(
+    "islands/layout-btn.tsx",
+    `import { island } from "bloodjet"; import { useState } from "preact/hooks";
+     function LayBtn() { const [v, setV] = useState(1); return <button id="btn-layout" onClick={() => setV(v + 1)}>layout:{v}</button>; }
+     export default island(import.meta, LayBtn, "load");`,
+  );
+  await write("routes/page.tsx", `export default () => <h1>Home</h1>;`);
+  await write("routes/plain-live/page.tsx", `export const live = true; export default () => <p>No JS here</p>;`);
+  await write(
+    "routes/(interactive)/layout.tsx",
+    `import LayBtn from "../../islands/layout-btn";
+     export default ({ children }: any) => <div data-lay="i"><LayBtn />{children}</div>;`,
+  );
+  await write(
+    "routes/(interactive)/live-all/page.tsx",
+    `import LoadBtn from "../../../islands/load-btn";
+     import VisBtn from "../../../islands/visible-btn";
+     import IdleBtn from "../../../islands/idle-btn";
+     import OnlyBtn from "../../../islands/only-btn";
+     export default (_req: Request) => (
+       <main>
+         <LoadBtn n={7} />
+         <VisBtn n={2} />
+         <IdleBtn n={3} />
+         <OnlyBtn n={4} />
+       </main>
+     );`,
+  );
+
+  await publish(root);
+  using server = await start(root, 0);
+
+  // Islandless live page still ships 0 B JS
+  const plainHtml = await (await fetch(new URL("/plain-live/", server.url))).text();
+  expect(plainHtml).toContain("No JS here");
+  expect(plainHtml).not.toContain("<script");
+
+  // Live page with islands returns 200 (never 500) on repeated requests with scripts & SSR markup
+  for (let i = 0; i < 2; i++) {
+    const res = await fetch(new URL("/live-all/", server.url));
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("layout:1");
+    expect(html).toContain("load:7");
+    expect(html).toContain("visible:2");
+    expect(html).toContain("idle:3");
+    expect(html).toContain("loading-only");
+    expect(html).toContain('<script type="module"');
+  }
+
+  // Real Chromium hydration test in production for load, visible, idle, only, AND layout islands
+  if (CHROMIUM) {
+    const proc = Bun.spawn(
+      [
+        CHROMIUM,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--remote-debugging-port=0",
+        "about:blank",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      const reader = proc.stderr.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let wsUrl = "";
+      while (!wsUrl) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value);
+        const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) wsUrl = m[1];
+      }
+      reader.releaseLock();
+      const port = new URL(wsUrl).port;
+      const tab = (await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json()) as {
+        webSocketDebuggerUrl: string;
+      };
+      const ws = new WebSocket(tab.webSocketDebuggerUrl);
+      await new Promise<void>((res, rej) => {
+        ws.onopen = () => res();
+        ws.onerror = () => rej(new Error("ws"));
+      });
+      let seq = 0;
+      const pending = new Map<number, (v: any) => void>();
+      const pageErrors: string[] = [];
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id && pending.has(msg.id)) {
+          pending.get(msg.id)!(msg.result);
+          pending.delete(msg.id);
+        }
+        if (msg.method === "Runtime.exceptionThrown") pageErrors.push(JSON.stringify(msg.params));
+      };
+      const send = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<any>((res) => {
+          const id = ++seq;
+          pending.set(id, res);
+          ws.send(JSON.stringify({ id, method, params }));
+        });
+      await send("Page.enable");
+      await send("Runtime.enable");
+      await send("Page.navigate", { url: new URL("/live-all/", server.url).href });
+      await Bun.sleep(600);
+      const clickResult = await send("Runtime.evaluate", {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `(async () => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          for (let i = 0; i < 30 && !document.getElementById("btn-only"); i++) await wait(50);
+          for (const id of ["btn-layout", "btn-load", "btn-visible", "btn-idle", "btn-only"]) {
+            document.getElementById(id)?.click();
+          }
+          await wait(100);
+          return {
+            layout: document.getElementById("btn-layout")?.textContent,
+            load: document.getElementById("btn-load")?.textContent,
+            visible: document.getElementById("btn-visible")?.textContent,
+            idle: document.getElementById("btn-idle")?.textContent,
+            only: document.getElementById("btn-only")?.textContent,
+          };
+        })()`,
+      });
+      ws.close();
+      expect(pageErrors).toEqual([]);
+      expect(clickResult.result.value).toEqual({
+        layout: "layout:2",
+        load: "load:8",
+        visible: "visible:3",
+        idle: "idle:4",
+        only: "only:5",
+      });
+    } finally {
+      proc.kill();
+      await proc.exited;
+    }
+  }
+});
+
+test("GET dot-segments never 405, malformed % never 401, catch-alls return string[], and protected pages stay guarded", async () => {
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://example.com",
+      middleware: {
+        match: ["/admin/*", "/admin/"],
+        handle: (r: Request, _c: any, next: any) => r.headers.get("x-key") ? next() : new Response("no", { status: 401 }),
+      },
+    };`,
+  );
+  await write("routes/page.tsx", `export default () => <h1>home</h1>;`);
+  await write("routes/not-found.tsx", `export default () => <p>NOTFOUND</p>;`);
+  await write("routes/admin/page.tsx", `export default () => <p>ADMINSECRET</p>;`);
+  await write("routes/items/[id]/page.tsx", `export default (_r: Request, c: any) => <p>item={c.params.id}</p>;`);
+  await write(
+    "routes/docs/[...path]/page.tsx",
+    `export default (_r: Request, c: any) => <p>path={JSON.stringify(c.params.path)}</p>;`,
+  );
+  await write(
+    "routes/boom/page.tsx",
+    `export const render = () => { throw new Error("SECRETBOOM"); }; export default () => null;`,
+  );
+
+  await publish(root);
+  using server = await start(root, 0);
+
+  // Raw dot-segments & malformed encoding: NEVER 405, NEVER 401 on unguarded paths
+  expect((await rawCurl(server.url, "/items/%2e%2e/")).status).toBe(404);
+  expect((await rawCurl(server.url, "/items/../")).status).toBe(404);
+  expect((await rawCurl(server.url, "/items/%E0%A4%A/")).status).toBe(404);
+  expect((await rawCurl(server.url, "/docs/..%2f..%2fadmin/")).status).toBe(404);
+  expect((await rawCurl(server.url, "/x/..%2fadmin/")).status).toBe(404);
+
+  // Catch-all returns decoded string[] keeping %2F inside its segment distinct from "/"
+  const docsSlash = await rawCurl(server.url, "/docs/a%2Fb/c/");
+  expect(docsSlash.status).toBe(200);
+  expect(docsSlash.body).toContain("[&quot;a/b&quot;,&quot;c&quot;]");
+
+  // Protected /admin/ never leaks through any odd address
+  for (const odd of [
+    "/admin/",
+    "/admin",
+    "//admin/",
+    "/ADMIN/",
+    "/admin/index.html",
+    "/%61dmin/",
+    "/admin.md",
+    "/admin/index.md",
+  ]) {
+    const r = await rawCurl(server.url, odd);
+    expect([401, 404]).toContain(r.status);
+    expect(r.body).not.toContain("ADMINSECRET");
+  }
+
+  // Error page returns 500 without leaking error or breaking subsequent pages
+  const boom = await rawCurl(server.url, "/boom/");
+  expect(boom.status).toBe(500);
+  expect(boom.body).not.toContain("SECRETBOOM");
+  expect((await rawCurl(server.url, "/")).status).toBe(200);
+});
+
+test("both site.tsx pages and routes/ accept uppercase and dots (/Rust-1.101.0/, /tags/crates.io/, /pt-BR/)", async () => {
+  await write(
+    "site.tsx",
+    `export default {
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: "Home" },
+        { path: "/Rust-1.101.0/", meta: { title: "Rust" }, body: "RustRelease" },
+        { path: "/tags/crates.io/", meta: { title: "Crates" }, body: "CratesTag" },
+        { path: "/pt-BR/", meta: { title: "PT" }, body: "Portugues" },
+      ],
+    };`,
+  );
+  await onBothServers(async (get) => {
+    expect(await (await get("/Rust-1.101.0/")).text()).toContain("RustRelease");
+    expect(await (await get("/tags/crates.io/")).text()).toContain("CratesTag");
+    expect(await (await get("/pt-BR/")).text()).toContain("Portugues");
+    expect((await get("/rust-1.101.0/")).status).toBe(404);
+  });
+});
+
+test("staticParams accepts spaces ('b c'), Unicode, and special pchar values, refusing '', '.', '..'", async () => {
+  await write("routes/page.tsx", `export default () => "Home";`);
+  await write(
+    "routes/posts/[slug]/page.tsx",
+    `export const staticParams = () => [{ slug: "first" }, { slug: "b c" }, { slug: "café" }, { slug: "@iza" }];
+     export const dynamicParams = false;
+     export const meta = (p: Record<string, string>) => ({ title: "Post " + p.slug });
+     export default (_r: Request, { params }: any) => <h1>Post:{params.slug}</h1>;`,
+  );
+  await write(
+    "routes/wiki/[[...path]]/page.tsx",
+    `export const staticParams = () => [{}, { path: ["guide", "b c"] }];
+     export default (_r: Request, { params }: any) => <p>Wiki:{JSON.stringify(params.path)}</p>;`,
+  );
+
+  await onBothServers(async (get) => {
+    expect(await (await get("/posts/first/")).text()).toContain("<h1>Post:first</h1>");
+    expect(await (await get("/posts/b%20c/")).text()).toContain("<h1>Post:b c</h1>");
+    expect(await (await get("/posts/caf%C3%A9/")).text()).toContain("<h1>Post:café</h1>");
+    expect(await (await get("/posts/@iza/")).text()).toContain("<h1>Post:@iza</h1>");
+    expect((await get("/posts/unknown/")).status).toBe(404);
+    expect(await (await get("/wiki/")).text()).toContain("Wiki:[]");
+    expect(await (await get("/wiki/guide/b%20c/")).text()).toContain("Wiki:[&quot;guide&quot;,&quot;b c&quot;]");
+    expect(await (await get("/wiki/live/page/")).text()).toContain("Wiki:[&quot;live&quot;,&quot;page&quot;]");
+  });
+
+  // Refuse "", ".", ".."
+  for (const bad of ["", ".", ".."]) {
+    const dir = `${root}-bad-${bad.length}`;
+    await mkdir(`${dir}/routes/p/[id]`, { recursive: true });
+    await Bun.write(`${dir}/routes/page.tsx`, `export default () => "h";`);
+    await Bun.write(
+      `${dir}/routes/p/[id]/page.tsx`,
+      `export const staticParams = () => [{ id: ${JSON.stringify(bad)} }]; export default () => "x";`,
+    );
+    await expect(publish(dir)).rejects.toThrow(/Invalid route parameter/);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit live = true/false and modeReason on RouteManifestEntry", async () => {
+  await write("routes/page.tsx", `export default () => <h1>Home</h1>;`);
+  await write("routes/explicit-live/page.tsx", `export const live = true; export default () => <p>Live</p>;`);
+  await write(
+    "routes/explicit-static/page.tsx",
+    `export const live = false; export default (_unused?: Request) => <p>Static</p>;`,
+  );
+  await write("routes/with-render/page.tsx", `export const render = () => <p>Rendered</p>; export default () => null;`);
+
+  const compiled = await compileFileRoutes(root);
+  const byId = new Map(compiled.manifest.routes.map((r) => [r.id, r]));
+  expect(byId.get("/")?.modeReason).toBe("static");
+  expect(byId.get("/explicit-live/")?.mode).toBe("live");
+  expect(byId.get("/explicit-live/")?.modeReason).toBe("live: live = true");
+  expect(byId.get("/explicit-static/")?.mode).toBe("static");
+  expect(byId.get("/explicit-static/")?.modeReason).toBe("static: live = false");
+  expect(byId.get("/with-render/")?.modeReason).toBe("live: render");
+
+  await write(
+    "routes/conflict/page.tsx",
+    `export const live = false; export const render = () => "x"; export default () => null;`,
+  );
+  await expect(compileFileRoutes(root)).rejects.toThrow(/live = false/);
+});
+
+test("precedence, optional segments, route groups, scoped boundaries, and colocated route.ts", async () => {
+  await write("routes/layout.tsx", `export default ({ children }: any) => <div data-l="root">{children}</div>;`);
+  await write("routes/page.tsx", `export default () => "Home";`);
+  await write("routes/docs/intro/page.tsx", `export default () => "Static:intro";`);
+  await write("routes/docs/[slug]/page.tsx", `export default (_r: Request, { params }: any) => "Dyn:" + params.slug;`);
+  await write(
+    "routes/docs/[...rest]/page.tsx",
+    `export default (_r: Request, { params }: any) => "Catch:" + params.rest.join("|");`,
+  );
+  await write(
+    "routes/docs/[[...all]]/page.tsx",
+    `export default (_r: Request, { params }: any) => "OptCatch:" + JSON.stringify(params.all);`,
+  );
+  await write(
+    "routes/[[lang]]/about/page.tsx",
+    `export default (_r: Request, { params }: any) => "OptLang:" + (params.lang ?? "default");`,
+  );
+  await write("routes/[top]/page.tsx", `export default (_r: Request, { params }: any) => "Top:" + params.top;`);
+  await write(
+    "routes/shop/layout.tsx",
+    `export default ({ children }: any) => <section data-l="shop">{children}</section>;`,
+  );
+  await write(
+    "routes/shop/[[cat]]/page.tsx",
+    `export default (_r: Request, { params }: any) => "Shop:" + (params.cat ?? "all");`,
+  );
+  await write(
+    "routes/profile/[...rest]/page.tsx",
+    `export default (_r: Request, { params }: any) => "Profile:" + params.rest.join("|");`,
+  );
+  await write(
+    "routes/[a]/[b]/[c]/page.tsx",
+    `export default (_r: Request, { params }: any) => "Three:" + params.a + "/" + params.b + "/" + params.c;`,
+  );
+  await write(
+    "routes/users/[userId]/posts/page.tsx",
+    `export default (_r: Request, { params }: any) => "UP:" + params.userId;`,
+  );
+  await write(
+    "routes/users/[id]/settings/page.tsx",
+    `export default (_r: Request, { params }: any) => "US:" + params.id;`,
+  );
+  await write("routes/admin/not-found.tsx", `export default ({ path }: any) => <h2>Admin404:{path}</h2>;`);
+  await write("routes/admin/error.tsx", `export default ({ error }: any) => <h2>Admin500:{error.message}</h2>;`);
+  await write(
+    "routes/admin/t/[mode]/page.tsx",
+    `import { notFound } from "bloodjet";
+     export default (_r: Request, { params }: any) => {
+       if (params.mode === "nf") return notFound;
+       throw new Error("admin-fail");
+     };`,
+  );
+  await write(
+    "routes/api/items/[id]/route.ts",
+    `export const GET = (_r: Request, { params }: any) => Response.json({ id: params.id });`,
+  );
+
+  await onBothServers(async (get) => {
+    expect(await (await get("/docs/intro/")).text()).toContain("Static:intro");
+    expect(await (await get("/docs/guide/")).text()).toContain("Dyn:guide");
+    expect(await (await get("/docs/a/b/")).text()).toContain("Catch:a|b");
+    expect(await (await get("/docs/")).text()).toContain("OptCatch:[]");
+    expect(await (await get("/about/")).text()).toContain("OptLang:default");
+    expect(await (await get("/fr/about/")).text()).toContain("OptLang:fr");
+    expect(await (await get("/other/")).text()).toContain("Top:other");
+    // TanStack #5912: layout + optional child
+    const shop = await (await get("/shop/")).text();
+    expect(shop).toContain('data-l="shop"');
+    expect(shop).toContain("Shop:all");
+    // React Router #13666: static prefix catch-all beats 3-dynamic
+    expect(await (await get("/profile/x/y/")).text()).toContain("Profile:x|y");
+    expect(await (await get("/one/two/three/")).text()).toContain("Three:one/two/three");
+    // Different param names at same depth
+    expect(await (await get("/users/42/posts/")).text()).toContain("UP:42");
+    expect(await (await get("/users/99/settings/")).text()).toContain("US:99");
+    // Scoped boundaries
+    const nf = await get("/admin/t/nf/");
+    expect(nf.status).toBe(404);
+    expect(await nf.text()).toContain("Admin404:/admin/t/nf/");
+    const err = await get("/admin/t/boom/");
+    expect(err.status).toBe(500);
+    expect(await err.text()).toContain("Admin500:admin-fail");
+    // Colocated route.ts
+    expect(await (await get("/api/items/42")).json()).toEqual({ id: "42" });
+    expect((await get("/api/items/42", { method: "POST" })).status).toBe(405);
+  });
+  await expect(prepareBloodIndex(root)).rejects.toThrow(/static sites only/);
+});
+
+test("encoded & Unicode paths across basePath and trailingSlash on/off", async () => {
+  using errSpy = spyOn(console, "error").mockImplementation(() => {});
+  const baseRoot = root;
+  let idx = 0;
+  for (const cfg of [
+    { trailingSlash: true, basePath: "" },
+    { trailingSlash: false, basePath: "" },
+    { trailingSlash: true, basePath: "/app" },
+    { trailingSlash: false, basePath: "/app" },
+  ]) {
+    root = `${baseRoot}/c${idx++}`;
+    await mkdir(root, { recursive: true });
+    await write("site.tsx", `export default ${JSON.stringify(cfg)};`);
+    await write("routes/page.tsx", `export default () => "Home";`);
+    await write("routes/about/page.tsx", `export default () => "AboutStatic";`);
+    await write("routes/café/page.tsx", `export default () => "CafeStatic";`);
+    await write("routes/日本語/page.tsx", `export default () => "JapaneseStatic";`);
+    await write("routes/items/[id]/page.tsx", `export default (_r: Request, { params }: any) => "Item:" + params.id;`);
+    await write("routes/[slug]/page.tsx", `export default (_r: Request, { params }: any) => "Slug:" + params.slug;`);
+
+    const bp = cfg.basePath;
+    const sl = cfg.trailingSlash ? "/" : "";
+    await onBothServers(async (get) => {
+      expect(await (await get(`${bp}/caf%C3%A9${sl}`)).text()).toContain("CafeStatic");
+      expect(await (await get(`${bp}/cafe%CC%81${sl}`)).text()).toContain("CafeStatic");
+      expect(await (await get(`${bp}/${encodeURIComponent("日本語")}${sl}`)).text()).toContain("JapaneseStatic");
+      expect(await (await get(`${bp}/%61bout${sl}`)).text()).toContain("AboutStatic");
+      expect(await (await get(`${bp}/%2561bout${sl}`)).text()).toContain("Slug:%61bout");
+      expect(await (await get(`${bp}/items/a%2Fb${sl}`)).text()).toContain("Item:a/b");
+      for (const bad of [
+        `${bp}/%C0${sl}`,
+        `${bp}/items/%E0%A4%A${sl}`,
+        `${bp}/items/%00${sl}`,
+        `${bp}/items//x${sl}`,
+      ]) {
+        expect((await get(bad)).status).toBe(404);
+      }
+      if (bp) expect((await get("/about/")).status).toBe(404);
+    });
+  }
+  root = baseRoot;
+  expect(errSpy).not.toHaveBeenCalled();
+});
+
+test("clashing routes, cut parallel/intercepting routes, casing/NFC collisions, symlinks, and dev add/rename/delete", async () => {
+  const fresh = async () => {
+    await rm(root, { force: true, recursive: true });
+    await mkdir(root, { recursive: true });
+    await write("routes/page.tsx", `export default () => "Home";`);
+  };
+
+  await fresh();
+  await write("routes/(a)/about/page.tsx", `export default () => "A";`);
+  await write("routes/(b)/about/page.tsx", `export default () => "B";`);
+  await expect(publish(root)).rejects.toThrow(/Clashing routes/);
+
+  await fresh();
+  await write("routes/p/[id]/page.tsx", `export default () => "1";`);
+  await write("routes/p/[slug]/page.tsx", `export default () => "2";`);
+  await expect(publish(root)).rejects.toThrow(/Clashing routes/);
+
+  await fresh();
+  await write("routes/x/page.tsx", `export default () => "P";`);
+  await write("routes/x/route.ts", `export const GET = () => new Response("R");`);
+  await expect(publish(root)).rejects.toThrow(/Clashing routes/);
+
+  await fresh();
+  await write("routes/@modal/page.tsx", `export default () => "M";`);
+  await expect(publish(root)).rejects.toThrow(/Parallel slot.*unsupported/);
+
+  await fresh();
+  await write("routes/(.)photo/page.tsx", `export default () => "I";`);
+  await expect(publish(root)).rejects.toThrow(/Intercepting route.*unsupported/);
+
+  await fresh();
+  await write("routes/About/page.tsx", `export default () => "Big";`);
+  await write("routes/about/page.tsx", `export default () => "Small";`);
+  await expect(publish(root)).rejects.toThrow(/Case\/Unicode/);
+
+  await fresh();
+  await write("routes/about/Page.tsx", `export default () => "BadCase";`);
+  await expect(publish(root)).rejects.toThrow(/Invalid casing/);
+
+  await fresh();
+  await write("routes/caf\u00e9/page.tsx", `export default () => "NFC";`);
+  await write("routes/cafe\u0301/page.tsx", `export default () => "NFD";`);
+  await expect(publish(root)).rejects.toThrow(/Case\/Unicode/);
+
+  // Symlinks: valid inside root, escaping root, broken, cycle
+  await fresh();
+  await write("shared/hello/page.tsx", `export default () => "FromSymlink";`);
+  await symlink(`${root}/shared/hello`, `${root}/routes/linked`);
+  await onBothServers(async (get) => {
+    expect(await (await get("/linked/")).text()).toContain("FromSymlink");
+  });
+
+  await fresh();
+  await symlink("/etc", `${root}/routes/escape`);
+  await expect(publish(root)).rejects.toThrow(/escapes/);
+
+  await fresh();
+  await symlink(`${root}/missing`, `${root}/routes/broken`);
+  await expect(publish(root)).rejects.toThrow(/broken/);
+
+  await fresh();
+  await mkdir(`${root}/routes/a`, { recursive: true });
+  await symlink(`${root}/routes/a`, `${root}/routes/a/loop`);
+  await expect(publish(root)).rejects.toThrow(/Symlink cycle/);
+
+  // Dev live add, rename, delete
+  await fresh();
+  using server = dev(root, 0);
+  const get = (p: string) => fetch(new URL(p, server.url), { redirect: "manual" });
+  expect(await (await get("/")).text()).toContain("Home");
+  await write("routes/added/page.tsx", `export default () => <h1>Added</h1>;`);
+  expect(await (await get("/added/")).text()).toContain("<h1>Added</h1>");
+  expect(await Bun.file(`${root}/.bloodjet/routes.d.ts`).text()).toContain('"/added/"');
+  await rename(`${root}/routes/added`, `${root}/routes/renamed`);
+  expect((await get("/added/")).status).toBe(404);
+  expect(await (await get("/renamed/")).text()).toContain("<h1>Added</h1>");
+  await rm(`${root}/routes/renamed`, { recursive: true, force: true });
+  expect((await get("/renamed/")).status).toBe(404);
+});
+
+test("10,000 routes: startup and match latency", () => {
+  const entries: { path: string; value: number }[] = [];
+  for (let i = 0; i < 8000; i++) entries.push({ path: `/section-${i % 100}/page-${i}/`, value: i });
+  for (let i = 0; i < 1900; i++) entries.push({ path: `/dyn-${i}/[id]/`, value: 8000 + i });
+  for (let i = 0; i < 99; i++) entries.push({ path: `/opt-${i}/[[lang]]/view/`, value: 9900 + i });
+  entries.push({ path: "/catch/[...rest]/", value: 9999 });
+
+  const t0 = performance.now();
+  const matcher = createRouteMatcher(entries);
+  const buildMs = performance.now() - t0;
+
+  expect(matcher.match("/section-99/page-7999/")?.value).toBe(7999);
+  expect(matcher.match("/dyn-1899/hello/")?.params).toEqual({ id: "hello" });
+  expect(matcher.match("/opt-98/view/")?.value).toBe(9998);
+  expect(matcher.match("/opt-98/fr/view/")?.params).toEqual({ lang: "fr" });
+  expect(matcher.match("/catch/a/b%2Fc/")?.params).toEqual({ rest: ["a", "b/c"] });
+  expect(matcher.match("/catch/..%2fadmin/")).toBeUndefined();
+  expect(matcher.match("/missing/path/")).toBeUndefined();
+  expect(buildMs).toBeLessThan(100);
+});

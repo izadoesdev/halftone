@@ -10,6 +10,7 @@ export async function reportBuild(
   site: Site,
   publicPaths?: Set<string>,
   quality?: number,
+  modeReasons?: ReadonlyMap<string, string>,
 ) {
   const sizes = await prepare(root, files, quality);
   const external = new Set<string>();
@@ -89,7 +90,11 @@ export async function reportBuild(
     }
     let transfer = 0;
     for (const url of initial) transfer += sizes.get(url) ?? 0;
-    if (publicPaths) console.log(buildLine(displayPath, html.size, js, transfer));
+    if (publicPaths) {
+      const tag = modeReasons?.get(file);
+      const label = tag ? `${displayPath} [${tag}]` : displayPath;
+      console.log(buildLine(label, html.size, js, transfer));
+    }
     if (site.maxTransferBytes !== undefined && transfer > site.maxTransferBytes)
       throw new Error(
         `${displayPath} needs ${transfer} local transfer bytes, exceeding maxTransferBytes (${site.maxTransferBytes})`,

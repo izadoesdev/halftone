@@ -33,7 +33,7 @@ export async function prepareBloodIndex(root: string) {
   try {
     const resolved = resolveSiteEntry(root);
     srcDir = resolved.srcDir;
-    const { default: site }: { default: Site } = await import(resolved.entry);
+    const site: Site = resolved.entry ? (await import(resolved.entry)).default : {};
     if (site.middleware) throw new Error(MW_ERR);
     config = resolveConfig(site, resolved.root);
     rules = compileRules(site);
@@ -57,7 +57,12 @@ export async function prepareBloodIndex(root: string) {
     } catch {}
     if (mw) throw new Error(MW_ERR);
   }
-  if (hasLivePages || scanEndpoints(resolve(root), srcDir).length > 0)
+  let hasEndpoints = scanEndpoints(resolve(root), srcDir).length > 0;
+  if (!hasEndpoints) {
+    const { hasFileEndpoints } = await import("./routes");
+    hasEndpoints = hasFileEndpoints(resolve(root));
+  }
+  if (hasLivePages || hasEndpoints)
     throw new Error(
       "--engine blood serves static sites only. Use the default Bun engine for live pages and API endpoints.",
     );

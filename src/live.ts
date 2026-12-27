@@ -40,9 +40,11 @@ import {
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
 import type { ResolvedConfig } from "./rules";
 import { tellWorkers } from "./workers";
+import { createRouteMatcher, type RouteMatcher, type RouteParamsRecord } from "./route-match";
+import type { FileEndpoint } from "./routes";
 import { Defer, notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
-type Params = Record<string, string>;
+type Params = RouteParamsRecord;
 type RequestContext = { value: Context; send(response: Response): Response };
 type Handler = (request: Request, params?: Params, current?: RequestContext) => Response | Promise<Response>;
 /** A pattern with :name single-segment and *name catch-all segments, such as /shows/:city/ or /docs/*slug/. */
@@ -52,7 +54,7 @@ const noStore = { "Cache-Control": "no-store" };
 const emptyLocals: Record<string, unknown> = Object.freeze({});
 const emptyParams: Params = {};
 
-class ReqContext implements Context, RequestContext {
+class ReqContext implements RequestContext {
   params: Params;
   result?: unknown;
   private _req: Request;
@@ -63,7 +65,7 @@ class ReqContext implements Context, RequestContext {
     this.params = params;
   }
   get value(): Context {
-    return this;
+    return this as unknown as Context;
   }
   get locals(): Record<string, unknown> {
     return (this._locals ??= {});
@@ -196,7 +198,7 @@ function shared(
           return new Response(null, { status: 200, headers: h });
         }
         const ctx = passed?.value ?? new ReqContext(req, p);
-        const out = renderVisitor(req, ctx);
+        const out = renderVisitor(req, ctx as Context);
         const finish = async (doc: { html: string; parts?: Parts }) => {
           const cleaned = doc.html.includes("data-ai-only")
             ? { html: (await import("./markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
@@ -455,7 +457,7 @@ function pageRoute(
     if (isNoindex(resolved, prepared.errorPage, false)) return null;
     if (typeof page.markdown === "string") return page.markdown.endsWith("\n") ? page.markdown : page.markdown + "\n";
     if (typeof page.markdown === "function") {
-      const out = await page.markdown({ path: pagePath, html: rawHtml, params });
+      const out = await page.markdown({ path: pagePath, html: rawHtml, params: params as Record<string, string> });
       return out.endsWith("\n") ? out : out + "\n";
     }
     const { htmlToMarkdown } = await import("./markdown");
@@ -597,7 +599,7 @@ function pageRoute(
 
   // A shared page never sees the visitor, including when it shows the result of their form.
   const anonymous = (params: Params, result?: unknown): Context => ({
-    params,
+    params: params as Record<string, string>,
     locals: emptyLocals,
     result,
     get cookies(): never {
@@ -697,15 +699,36 @@ async function endpoints(root: string, srcDir: string) {
   });
 }
 
+function compileFileEndpoints(list: readonly FileEndpoint[]): Route[] {
+  return list.map((ep) => {
+    const methods: Route["methods"] = {};
+    for (const verb of verbs) {
+      const handler = ep.handlers[verb as keyof typeof ep.handlers];
+      methods[verb] = handler
+        ? (request, params = emptyParams, passed) => {
+            const current = passed ?? new ReqContext(request, params);
+            const res = handler(request, current.value);
+            if (res && typeof (res as PromiseLike<Response>).then === "function") {
+              return (res as Promise<Response>).then((r) => (passed ? r : current.send(r)));
+            }
+            return passed ? (res as Response) : current.send(res as Response);
+          }
+        : () => new Response(null, { status: 405, headers: { Allow: ep.allow } });
+    }
+    return { path: ep.path, methods, allow: ep.allow };
+  });
+}
+
 /** Everything that runs per request, most specific first. */
 export async function serverRoutes(root: string, files?: Files, dev = !!files) {
-  const { root: projectRoot, srcDir, site, config, middleware, mwMatches } = await loadSite(root);
+  const { root: projectRoot, srcDir, site, config, middleware, mwMatches, fileRoutes } = await loadSite(root);
   const distDir = resolve(projectRoot, config.distDir);
   const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
-  const [routes, toStatusResponse] = await Promise.all([
+  const [legacyEndpoints, toStatusResponse] = await Promise.all([
     endpoints(projectRoot, srcDir),
     loadStatusResponder(read, !!files),
   ]);
+  const routes = [...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints) : []), ...legacyEndpoints];
   const file = read(manifestPath);
 
   const manifestExists = file
@@ -721,7 +744,7 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
       if ((page.render || hasPersonal) && !errorPages.has(page.path)) {
         const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, dev, config);
         routes.push(pr);
-        if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[...")) {
+        if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[")) {
           const alias: Route = { path: toMarkdownPath(page.path), methods: { GET: pr.methods.GET } };
           mdAliases.add(alias);
           routes.push(alias);
@@ -734,12 +757,14 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
     route.path = route.path
       .replace(/\[\[\.\.\.(\w+)\]\]/g, "*$1?")
       .replace(/\[\.\.\.(\w+)\]/g, "*$1")
+      .replace(/\[\[(\w+)\]\]/g, ":$1?")
       .replace(/\[(\w+)\]/g, ":$1");
   const seen = new Map<string, string>();
   for (const { path } of routes) {
     const shape = path
       .replace(/\*\w+\?/g, "*?")
       .replace(/\*\w+/g, "*")
+      .replace(/:\w+\?/g, ":?")
       .replace(/:\w+/g, ":");
     if (seen.has(shape)) throw new Error(`${seen.get(shape)} and ${path} match the same addresses`);
     seen.set(shape, path);
@@ -772,80 +797,27 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
       }
     }
   }
-  // Fixed segments sort first, then :param (~), then *rest (\x7f), then *rest? (\u0080), ignoring parameter names.
+  // Fixed segments sort first, then :param (|), :opt? (~), *rest (\x7f), *rest? (\u0080).
   const rank = (path: string) =>
     path
       .replace(/\*\w+\?/g, "\u0080")
       .replace(/\*\w+\.md$/g, "\u007e")
       .replace(/\*\w+/g, "\x7f")
+      .replace(/:\w+\?/g, "~")
       .replace(/:\w+\.md$/g, "}")
-      .replace(/:\w+/g, "~");
+      .replace(/:\w+/g, "|");
   return routes.sort((a, b) => (rank(a.path) < rank(b.path) ? -1 : rank(a.path) > rank(b.path) ? 1 : 0));
 }
 
-/** Match like Bun's router, plus final *name catch-all and *name? optional catch-all segments, rejecting invalid percent-encoding. */
+const matcherCache = new WeakMap<Route[], RouteMatcher<Route>>();
+
+/** Match routes via cached O(1) static + O(depth) radix trie (supports :param, :opt?, *rest, *rest?, .md, NFC Unicode). */
 export function match(routes: Route[], pathname: string) {
-  const parts = pathname.split("/");
-  search: for (const route of routes) {
-    const pattern = route.path.split("/");
-    const trailing = route.path.endsWith("/");
-    const starIndex = pattern.length - (trailing ? 2 : 1);
-    const starSegment = starIndex >= 0 ? pattern[starIndex] : "";
-    const catchAll = starSegment.startsWith("*");
-    const optional = catchAll && starSegment.endsWith("?");
-    if (catchAll) {
-      const minParts = optional ? pattern.length - 1 : pattern.length;
-      if (parts.length < minParts) continue;
-      if (trailing && parts.at(-1) !== "") continue;
-    } else if (pattern.length !== parts.length) {
-      continue;
-    }
-    const params: Params = {};
-    const limit = catchAll ? starIndex : pattern.length;
-    for (let i = 0; i < limit; i++) {
-      const part = pattern[i];
-      if (!part.startsWith(":")) {
-        if (part !== parts[i]) continue search;
-        continue;
-      }
-      let seg = parts[i],
-        pName = part.slice(1);
-      if (pName.endsWith(".md")) {
-        if (!seg || !seg.endsWith(".md")) continue search;
-        seg = seg.slice(0, -3);
-        pName = pName.slice(0, -3);
-      }
-      if (!seg) continue search;
-      try {
-        params[pName] = decodeURIComponent(seg);
-      } catch {
-        continue search;
-      }
-    }
-    if (catchAll) {
-      const mdStar = !optional && starSegment.endsWith(".md");
-      const name = optional ? starSegment.slice(1, -1) : mdStar ? starSegment.slice(1, -3) : starSegment.slice(1);
-      if (optional && !trailing && starIndex === 1 && pathname === "/") params[name] = "";
-      else {
-        const rest = trailing ? parts.slice(starIndex, -1) : parts.slice(starIndex);
-        if (!rest.length && !optional) continue;
-        const decoded: string[] = [];
-        for (let r = 0; r < rest.length; r++) {
-          let seg = rest[r];
-          if (mdStar && r === rest.length - 1) {
-            if (!seg.endsWith(".md")) continue search;
-            seg = seg.slice(0, -3);
-          }
-          if (!seg) continue search;
-          try {
-            decoded.push(decodeURIComponent(seg));
-          } catch {
-            continue search;
-          }
-        }
-        params[name] = decoded.join("/");
-      }
-    }
-    return { route, params };
+  let matcher = matcherCache.get(routes);
+  if (!matcher) {
+    matcher = createRouteMatcher(routes.map((route) => ({ path: route.path, value: route })));
+    matcherCache.set(routes, matcher);
   }
+  const hit = matcher.match(pathname);
+  return hit ? { route: hit.value, params: hit.params } : undefined;
 }

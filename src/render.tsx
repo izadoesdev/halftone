@@ -1,5 +1,5 @@
 /** @jsxImportSource preact */
-import { statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
@@ -25,6 +25,8 @@ import {
   Deferred,
   IdScope,
   Islands,
+  islandRegistry,
+  pageSources,
   PersonalCtx,
   redactError,
   type DeferError,
@@ -32,6 +34,8 @@ import {
   type PersonalLoad,
   type PersonalSlot,
 } from "./internal";
+import { isValidRoutePath, type RouteManifest } from "./route-match";
+import type { CompiledFileRoutes } from "./routes";
 import { enableJsxPrecompile } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
 import {
@@ -74,16 +78,38 @@ export function resolveSiteRuntime(site: Partial<Site>, root: string): SiteRunti
   };
 }
 
-/** Auto-detect site.tsx or src/site.tsx inside directory, rejecting ambiguous or missing entries. */
-export function resolveSiteEntry(directory: string): { root: string; entry: string; srcDir: string } {
+function detectRoutesCandidate(root: string): { dir: string; srcDir: string } | undefined {
+  const rootDir = root + "/routes";
+  const srcDir = root + "/src/routes";
+  const hasRoot = !!lstatSync(rootDir, { throwIfNoEntry: false });
+  const hasSrc = !!lstatSync(srcDir, { throwIfNoEntry: false });
+  if (hasRoot && hasSrc)
+    throw new Error(`Found both routes/ and src/routes/ in ${root}. Keep only one routes directory.`);
+  if (hasRoot) return { dir: rootDir, srcDir: root };
+  if (hasSrc) return { dir: srcDir, srcDir: root + "/src" };
+  return undefined;
+}
+
+/** Auto-detect site.tsx / src/site.tsx and/or routes/ / src/routes/ inside directory. */
+export function resolveSiteEntry(directory: string): {
+  root: string;
+  entry: string;
+  srcDir: string;
+  routesDir?: string;
+} {
   const root = resolve(directory);
   const rootEntry = root + "/site.tsx";
   const srcEntry = root + "/src/site.tsx";
   const hasRoot = statSync(rootEntry, { throwIfNoEntry: false })?.isFile() ?? false;
   const hasSrc = statSync(srcEntry, { throwIfNoEntry: false })?.isFile() ?? false;
   if (hasRoot && hasSrc) throw new Error(`Found both site.tsx and src/site.tsx in ${root}. Keep only one site entry.`);
-  if (!hasRoot && !hasSrc) throw new Error(`Could not find site.tsx or src/site.tsx in ${root}`);
-  return hasSrc ? { root, entry: srcEntry, srcDir: root + "/src" } : { root, entry: rootEntry, srcDir: root };
+  const routes = detectRoutesCandidate(root);
+  if (!hasRoot && !hasSrc && !routes) {
+    throw new Error(`Could not find site.tsx or src/site.tsx (or routes/ / src/routes/) in ${root}`);
+  }
+  const entry = hasSrc ? srcEntry : hasRoot ? rootEntry : "";
+  const srcDir = hasSrc ? root + "/src" : routes ? routes.srcDir : root;
+  return { root, entry, srcDir, routesDir: routes?.dir };
 }
 
 const CLIENT_HOOKS: Record<number, string> = {
@@ -124,11 +150,12 @@ function ensureHookGuard() {
   };
 }
 
-export function assertValidSite(site: unknown, entry: string): asserts site is Site {
+export function assertValidSite(site: unknown, entry: string, allowOmittedPages = false): asserts site is Site {
   if (!site || typeof site !== "object") {
     throw new Error(`${entry} must have a default export (a Site object with a pages array)`);
   }
-  if (!Array.isArray((site as Site).pages)) {
+  const pages = (site as Site).pages;
+  if (allowOmittedPages ? pages !== undefined && !Array.isArray(pages) : !Array.isArray(pages)) {
     throw new Error(`Site.pages must be an array in ${entry}`);
   }
 }
@@ -137,26 +164,32 @@ export async function loadSite(directory: string) {
   enableJsxPrecompile();
   const resolved = resolveSiteEntry(directory);
   enableReactCompat(resolved.root);
-  const raw: unknown = (await import(resolved.entry)).default;
-  assertValidSite(raw, resolved.entry);
-  const site: Site = raw;
-  return { ...resolved, site, ...resolveSiteRuntime(site, resolved.root) };
+  let rawSite: Site = {};
+  if (resolved.entry) {
+    const raw: unknown = (await import(resolved.entry)).default;
+    assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
+    rawSite = raw;
+  }
+  const runtime = resolveSiteRuntime(rawSite, resolved.root);
+  let fileRoutes: CompiledFileRoutes | undefined;
+  let pages = rawSite.pages ?? [];
+  if (resolved.routesDir) {
+    const { compileFileRoutes } = await import("./routes");
+    fileRoutes = await compileFileRoutes(resolved.root, {
+      trailingSlash: runtime.config.trailingSlash,
+      basePath: runtime.config.basePath,
+    });
+    pages = [...fileRoutes.pages, ...pages];
+  }
+  const site: Site & { pages: Page[] } = { ...rawSite, pages };
+  const routeManifest: RouteManifest | undefined = fileRoutes?.manifest;
+  return { ...resolved, site, ...runtime, fileRoutes, routeManifest };
 }
 
-const routeRe =
-  /^(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\/?$/;
 export function filename(path: string) {
   if (path === "/") return "/index.html";
   if (errorPages.has(path)) return path + ".html";
-  const names = [...path.matchAll(/\[+(?:\.\.\.)?(\w+)\]+/g)].map((m) => m[1]);
-  if (
-    path.startsWith("/api/") ||
-    !routeRe.test(path) ||
-    (path.endsWith("/") && errorPages.has(path.slice(0, -1))) ||
-    new Set(names).size !== names.length
-  ) {
-    throw new Error(`Invalid route: ${path}`);
-  }
+  if (!isValidRoutePath(path)) throw new Error(`Invalid route: ${path}`);
   return path.replace(/\/?$/, "/index.html");
 }
 
@@ -605,6 +638,7 @@ export async function document(
     changed?: ReadonlySet<string>;
     publicPaths?: Set<string>;
     config?: ResolvedConfig;
+    scanCache?: Map<string, string[]>;
   },
   live?: Live,
 ): Promise<{
@@ -982,6 +1016,15 @@ export async function document(
       : { html: headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>" };
   }
 
+  if (build && page.render && islandRegistry.size > 0) {
+    const sources = pageSources.get(page);
+    if (sources && sources.length > 0) {
+      const { discoverIslands } = await import("./routes");
+      for (const discovered of discoverIslands(sources, root, (build.scanCache ??= new Map()))) {
+        registerId(discovered.path, discovered.mode, false, discovered.ref, discovered.name, discovered.suffix);
+      }
+    }
+  }
   let urls = route.urls;
   if (build) {
     if (hasPersonal) route.personal = true;

@@ -83,3 +83,12 @@ export function redactError(error: unknown): string {
   const text = error instanceof Error ? (error.stack ?? error.message) : String(error);
   return g ? g.redact(text) : text;
 }
+
+/** @internal Tracks islands/enhancements registered at module import time for import-graph discovery. */
+export const islandRegistry = new Map<
+  string,
+  { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }[]
+>();
+
+/** @internal Maps a live Page to its originating route/layout/boundary source files for island discovery. */
+export const pageSources = new WeakMap<object, readonly string[]>();

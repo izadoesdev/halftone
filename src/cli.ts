@@ -4,7 +4,7 @@ import { version } from "../package.json";
 import { checkBunVersion, cliFixFor, formatDevError } from "./dev-errors";
 import { serverLine } from "./terminal";
 
-const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow"] as const;
+const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow", "typegen"] as const;
 const redactCli = (msg: string) =>
   (globalThis as Record<symbol, { redact(s: string): string } | undefined>)[Symbol.for("bloodjet.secrets")]?.redact(
     msg,
@@ -162,7 +162,10 @@ async function main() {
 
   const needsCwd =
     !isWorker &&
-    (command === "build" || command === "dev" || (command === "start" && engine !== "blood")) &&
+    (command === "build" ||
+      command === "dev" ||
+      command === "typegen" ||
+      (command === "start" && engine !== "blood")) &&
     root !== process.cwd() &&
     (await Bun.file(root + "/tsconfig.json").exists()) &&
     !(await Bun.file(process.cwd() + "/tsconfig.json").exists());
@@ -195,7 +198,22 @@ async function main() {
   }
 
   try {
-    if (command === "init") {
+    if (command === "typegen") {
+      const [{ loadSite }, { writeRouteTypes }] = await Promise.all([import("./render"), import("./typegen")]);
+      const { site, config, fileRoutes } = await loadSite(root);
+      const paths = [
+        ...(fileRoutes?.manifest.routes
+          .filter((r) => r.kind !== "error")
+          .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
+        ...site.pages.map((p) => p.path),
+      ];
+      const outPath = await writeRouteTypes(root, paths, {
+        basePath: config.basePath,
+        trailingSlash: config.trailingSlash,
+      });
+      if (wantJson) console.log(JSON.stringify({ ok: true, outPath, routes: paths.length }));
+      else console.log(`Bloodjet wrote ${outPath} (${paths.length} routes)`);
+    } else if (command === "init") {
       await (await import("./init")).init(directory, { agentsOnly: agents, json: wantJson });
     } else if (command === "build") {
       await (await import("./build")).publish(root, { fast, json: wantJson });

@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { hash } from "./cache";
 import { createImageCache, media } from "./images";
 import type { Page } from "./index";
+import { routeShape } from "./route-match";
 import { toMarkdownPath } from "./negotiate";
 import { clientPropsDecoder } from "./props";
 import { reactCompatPlugin } from "./compat";
@@ -241,7 +242,7 @@ export async function compile(
     fast,
   }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
 ): Promise<Files> {
-  const { root, srcDir, site, config, preview, mwMatches } = await loadSite(directory);
+  const { root, srcDir, routesDir, site, config, preview, mwMatches, fileRoutes } = await loadSite(directory);
   scanEndpoints(root, srcDir);
   const toLocalKey = (url: string) =>
     url.startsWith(config.publicAssetPrefix)
@@ -334,6 +335,7 @@ export async function compile(
     next,
     changed,
     config,
+    scanCache: new Map<string, string[]>(),
     publicPaths: report ? new Set(files.keys()) : undefined,
     async links(clients: Client[], page: Page, hasPersonal?: boolean) {
       if (clients.length) await resolveClientExports(root, clients);
@@ -353,17 +355,19 @@ export async function compile(
   const manifest: Manifest = { routes: {}, assets: {} },
     paths = new Map<string, number>(),
     shapes = new Map<string, string>(),
+    ciShapes = new Map<string, string>(),
     patterns: Files = new Map();
   const validatedPages = site.pages.map((page) => {
     const output = filename(page.path);
-    const shape = output
-      .replace(/\[\[\.\.\.\w+\]\]/g, "[[...]]")
-      .replace(/\[\.\.\.\w+\]/g, "[...]")
-      .replace(/\[\w+\]/g, "[]");
+    const shape = routeShape(page.path);
     const twin = shapes.get(shape);
     if (twin === page.path) throw new Error(`Duplicate route: ${page.path}`);
     if (twin) throw new Error(`${twin} and ${page.path} match the same addresses`);
+    const low = shape.normalize("NFC").toLowerCase();
+    const ciTwin = ciShapes.get(low);
+    if (ciTwin) throw new Error(`Case-insensitive route clash: ${ciTwin} and ${page.path}`);
     shapes.set(shape, page.path);
+    ciShapes.set(low, page.path);
     if (page.revalidate !== undefined && !(page.render && page.revalidate > 0))
       throw new Error(`${page.path} needs render and a positive number of seconds to use revalidate`);
     if ((page.action || output.includes("[")) && !page.render)
@@ -384,6 +388,16 @@ export async function compile(
   });
 
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
+  if (routesDir) {
+    const { writeRouteTypes } = await import("./typegen");
+    const typePaths = [
+      ...(fileRoutes?.manifest.routes
+        .filter((r) => r.kind !== "error")
+        .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
+      ...site.pages.map((p) => p.path),
+    ];
+    await writeRouteTypes(root, typePaths, { basePath: config.basePath, trailingSlash: config.trailingSlash });
+  }
 
   if (site.markdown !== false) {
     const { htmlToMarkdown, stripAgentOnlyHtml } = await import("./markdown");
@@ -600,8 +614,24 @@ export async function compile(
     files.set(manifestPath, textBlob(JSON.stringify(manifest)));
   if (next)
     for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
+  const outputModes = fileRoutes
+    ? new Map(
+        validatedPages.map(({ page, output }) => [
+          output,
+          fileRoutes.modeReasons.get(page.path) ?? (page.render ? "live" : "static"),
+        ]),
+      )
+    : undefined;
   if (report || (!cache && site.maxTransferBytes !== undefined))
-    await reportBuild(root, new Map([...files, ...patterns]), paths, site, build.publicPaths, fast ? 9 : 11);
+    await reportBuild(
+      root,
+      new Map([...files, ...patterns]),
+      paths,
+      site,
+      build.publicPaths,
+      fast ? 9 : 11,
+      outputModes,
+    );
   if (!cache) await images.prune();
   const guard = secretGuard();
   if (guard) {

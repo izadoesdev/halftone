@@ -3,8 +3,8 @@ import { lstat, readdir } from "node:fs/promises";
 import { join, posix, relative, resolve } from "node:path";
 import { probeImageSize } from "./images";
 import type { Site } from "./index";
-import { resolveSiteEntry } from "./render";
-import { resolveConfig, resolveMiddleware } from "./rules";
+import { loadSite } from "./render";
+import { resolveMiddleware } from "./rules";
 
 export type CheckSeverity = "error" | "warning";
 
@@ -443,16 +443,14 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   let trailingSlash = true;
 
   try {
-    const resolved = resolveSiteEntry(root);
-    sourceFile = relative(root, resolved.entry) || "site.tsx";
-    site = (await import(resolved.entry)).default as Site;
-    const config = resolveConfig(site, root);
-    trailingSlash = config.trailingSlash;
-    distDir = resolve(root, config.distDir);
-  } catch (err) {
-    const fallbackDist = join(root, "dist");
-    if ((await lstat(fallbackDist).catch(() => null))?.isDirectory()) distDir = fallbackDist;
-    else if (!(err instanceof Error && err.message.startsWith("Could not find site.tsx"))) throw err;
+    const loaded = await loadSite(root);
+    sourceFile = loaded.entry ? relative(root, loaded.entry) || "site.tsx" : "routes";
+    site = loaded.site;
+    trailingSlash = loaded.config.trailingSlash;
+    distDir = resolve(root, loaded.config.distDir);
+  } catch {
+    const sub = join(root, "dist");
+    if ((await lstat(sub).catch(() => null))?.isDirectory()) distDir = sub;
   }
 
   if (!(await lstat(distDir).catch(() => null))?.isDirectory()) {
@@ -502,8 +500,19 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   let needsOriginHint = false;
   const dynamicRoutes = (site?.pages ?? [])
     .filter((pg) => pg.path.includes("["))
-    .map((pg) => compileDynamicRoute(pg.path));
-  const redirectFroms = new Set((site?.redirects ?? []).map((rule) => rule.from));
+    .map(
+      (pg) =>
+        new RegExp(
+          `^${pg.path
+            .replace(/\/+$/, "")
+            .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
+            .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
+            .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
+            .replace(/\[\.\.\.\w+\]/g, ".+")
+            .replace(/\[\w+\]/g, "[^/]+")}/?$`,
+        ),
+    );
+  const redirectFroms = new Set((site?.redirects ?? []).map((r) => r.from));
 
   for (const page of pages) {
     if (!ERROR_FILES.has(page.rel)) {

@@ -6,6 +6,7 @@ import {
   Deferred,
   IdScope,
   Islands,
+  islandRegistry,
   PersonalCtx,
   registeredClients,
   type DeferError,
@@ -35,6 +36,30 @@ export type {
   WebManifest,
 };
 export { withMeta } from "./seo";
+import { href as buildHref } from "./route-match";
+export type {
+  RouteManifest,
+  RouteManifestEntry,
+  RouteParamValue,
+  RouteSegment,
+  SegmentKind,
+} from "./route-match";
+
+declare global {
+  /** Augmented automatically by `.bloodjet/routes.d.ts` when routes are generated. */
+  interface BloodjetRegistry {}
+}
+type RegMap = BloodjetRegistry extends { routes: infer M }
+  ? M
+  : Record<string, Record<string, string | readonly string[] | undefined>>;
+type RegHref = BloodjetRegistry extends { href: infer H extends string } ? H : string;
+
+/** Build a percent-encoded URL from a route pattern and typed params (RFC 3986 §3.3). */
+export function href<P extends keyof RegMap & string>(
+  ...args: Record<never, never> extends RegMap[P] ? [path: P, params?: RegMap[P]] : [path: P, params: RegMap[P]]
+): RegHref {
+  return buildHref(args[0], args[1] as Record<string, string | readonly string[] | undefined> | undefined) as RegHref;
+}
 
 type SegmentParam<S extends string> = S extends `[[...${infer K}]]`
   ? { [P in K]?: string }
@@ -51,12 +76,12 @@ export type RouteParams<Path extends string> = { [K in keyof ExtractRouteParams<
 
 /** What a live page or endpoint knows about the current request. */
 export interface Context<
-  Params extends string = string,
+  Params extends string | Record<string, unknown> = string,
   Result = unknown,
   Locals extends Record<string, unknown> = Record<string, unknown>,
 > {
-  /** Decoded values for the [name], [...name], and [[...name]] segments of the path. */
-  params: Params extends `/${string}` ? RouteParams<Params> : Record<Params, string>;
+  /** Decoded values for the [name], [[name]], [...name], and [[...name]] segments of the path. */
+  params: Params extends `/${string}` ? RouteParams<Params> : Params extends string ? Record<Params, string> : Params;
   /** Changes are sent with the response. */
   cookies: Bun.CookieMap;
   /** Per-request values set by site middleware. */
@@ -104,7 +129,11 @@ export interface View {
 }
 
 /** Send the browser elsewhere. The default turns a form post into a GET. */
-export function redirect(location: string, status: 301 | 302 | 303 | 307 | 308 = 303, headers?: HeadersInit) {
+export function redirect(
+  location: RegHref | `http://${string}` | `https://${string}`,
+  status: 301 | 302 | 303 | 307 | 308 = 303,
+  headers?: HeadersInit,
+) {
   const out = new Headers(headers);
   out.set("Location", location);
   if (!out.has("Cache-Control")) out.set("Cache-Control", "no-store");
@@ -147,7 +176,8 @@ export interface Page {
 }
 
 export interface Site {
-  pages: Page[];
+  /** Programmatic pages. Optional when `routes/` or `src/routes/` defines file-based routes. */
+  pages?: Page[];
   meta?: Metadata;
   manifest?: WebManifest;
   preview?: boolean;
@@ -351,14 +381,16 @@ function interactive<P extends object>(
       </div>
     );
   }
-  if (!process.browser)
-    registeredClients.set(mode + ":" + path + suffix, {
-      path,
-      mode,
-      suffix,
-      ref: Island,
-      name: Component.name || undefined,
-    });
+  if (!process.browser) {
+    const entry = { path, mode, suffix, ref: Island, name: Component.name || undefined };
+    registeredClients.set(mode + ":" + path + suffix, entry);
+    const list = islandRegistry.get(path) ?? [];
+    const key = mode + ":" + suffix;
+    const prev = list.findIndex((e) => e.mode + ":" + (e.suffix ?? "") === key);
+    if (prev >= 0) list[prev] = entry;
+    else list.push(entry);
+    islandRegistry.set(path, list);
+  }
   return Island;
 }
 
@@ -369,10 +401,12 @@ export function island<P extends object>(
   when: Hydration = "load",
   fallback?: ComponentChildren,
 ) {
-  return process.browser ? Component : interactive(Component, meta.path, when, fallback);
+  if (process.browser) return Component;
+  return interactive(Component, meta.path, when, fallback);
 }
 
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */
 export function enhance<P extends object>(meta: ImportMeta, Component: ComponentType<P>, client: string) {
-  return interactive(Component, Bun.resolveSync(client, meta.dir), "enhance");
+  const clientPath = Bun.resolveSync(client, meta.dir);
+  return interactive(Component, clientPath, "enhance");
 }

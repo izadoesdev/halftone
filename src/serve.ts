@@ -1,14 +1,16 @@
 import { resolve } from "node:path";
 import { asset, fileHeaders, httpCache, uncached } from "./delivery";
 import { errorPage } from "./error-page";
+import type { Middleware, Site } from "./index";
 import { redactError } from "./internal";
-import type { Middleware } from "./index";
-import { match, serverRoutes, setPeer, type Route } from "./live";
+import { match, scanEndpoints, serverRoutes, setPeer, type Route } from "./live";
+import { decodePathname, hasDotTraversal } from "./route-match";
 import { canonicalMarkdownRedirect, htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import {
   assetPrefix,
   errorOutputs,
-  loadSite,
+  manifestPath,
+  resolveSiteEntry,
   loadStatusResponder,
   mapPool,
   mdHeaders,
@@ -16,7 +18,6 @@ import {
   outputToPath,
   resolveSiteRuntime,
   STATUS_PAGES,
-  manifestPath,
   type Files,
   type SiteRuntime,
   type StatusResponder,
@@ -251,13 +252,21 @@ export function mdRedirectPath(path: string, exists: (target: string) => boolean
   return target && exists(target) ? target : undefined;
 }
 
-export async function loadStartConfig(root: string): Promise<SiteRuntime & { hasSiteEntry: boolean }> {
+export async function loadStartConfig(
+  root: string,
+): Promise<SiteRuntime & { hasSiteEntry: boolean; srcDir: string; routesDir?: string }> {
   try {
-    const { config, rules, preview, origin, detector, middleware, mwMatches } = await loadSite(root);
-    return { config, rules, hasSiteEntry: true, preview, origin, detector, middleware, mwMatches };
+    const resolved = resolveSiteEntry(root);
+    const site: Site = resolved.entry ? (await import(resolved.entry)).default : {};
+    return {
+      ...resolveSiteRuntime(site, resolved.root),
+      hasSiteEntry: true,
+      srcDir: resolved.srcDir,
+      routesDir: resolved.routesDir,
+    };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("Could not find site.tsx"))
-      return { ...resolveSiteRuntime({}, root), hasSiteEntry: false };
+      return { ...resolveSiteRuntime({}, root), hasSiteEntry: false, srcDir: resolve(root) };
     throw error;
   }
 }
@@ -267,7 +276,8 @@ export const createFetch = (root: string, files?: Files) =>
 export const start = (root: string, port: number, reusePort = false) =>
   init(root, port, reusePort, false) as Promise<Bun.Server<undefined>>;
 async function init(root: string, port: number, reusePort: boolean, inMem: boolean, files?: Files) {
-  const { config, rules, hasSiteEntry, preview, origin, detector, middleware, mwMatches } = await loadStartConfig(root);
+  const { config, rules, hasSiteEntry, srcDir, routesDir, preview, origin, detector, middleware, mwMatches } =
+    await loadStartConfig(root);
   const dir = resolve(root, config.distDir);
   const blob = (p: string) => (files ? files.get(p) : Bun.file(dir + p));
   const has = async (b?: Blob) => (b ? (files ? true : await (b as Bun.BunFile).exists()) : false);
@@ -278,7 +288,34 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
     middleware,
     mwMatches,
   );
-  const useNativeRoutes = !inMem && !rules.hasAny && !config.basePath && config.trailingSlash;
+
+  // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
+  const mf = blob(manifestPath);
+  const hasLiveManifest = (await has(mf)) && (mf?.size ?? 0) > 0;
+  let needsServerRoutes = hasSiteEntry && (hasLiveManifest || scanEndpoints(resolve(root), srcDir).length > 0);
+  if (!needsServerRoutes && hasSiteEntry && routesDir) {
+    for (const name of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: routesDir })) {
+      if (!name.split("/").some((seg) => seg[0] === "." || seg[0] === "_")) {
+        needsServerRoutes = true;
+        break;
+      }
+    }
+  }
+  const allRoutes = needsServerRoutes ? await serverRoutes(root, files, false) : [];
+
+  const allDisk = new Set<string>(),
+    diskEntries: { name: string; path: string; page: boolean }[] = [];
+  for (const name of files ? [...files.keys()].map((k) => k.slice(1)) : new Bun.Glob("**/*").scanSync({ cwd: dir })) {
+    const nfcName = /[^\x00-\x7f]/.test(name) ? name.normalize("NFC") : name;
+    const key = "/" + nfcName;
+    if (key === manifestPath) continue;
+    allDisk.add(key);
+    if (errorOutputs.has(key)) continue;
+    const page = nfcName === "index.html" || nfcName.endsWith("/index.html");
+    diskEntries.push({ name, path: page ? outputToPath(key, config.trailingSlash) : key, page });
+  }
+  const useNativeRoutes =
+    !inMem && !rules.hasAny && !config.basePath && config.trailingSlash && allRoutes.length + diskEntries.length <= 256;
   type RouteFn = (req: Bun.BunRequest, s?: Bun.Server<unknown>) => Response | Promise<Response>;
   const routes: Record<string, Record<string, RouteFn>> = {};
   const allowedMethods: Record<string, string> = {};
@@ -293,68 +330,77 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
       return checked instanceof Response ? checked : fn(checked !== req ? setPeer(checked, req) : checked);
     };
   const setGet = (path: string, GET: (req: Request) => Response | Promise<Response>) => {
-    if (useNativeRoutes) routes[path] = { GET: withHostCheck(GET) };
-    else fixedMap.set(path, { methods: { GET } });
+    fixedMap.set(path, { methods: { GET } });
+    if (useNativeRoutes) routes[/[^\x00-\x7f]/.test(path) ? encodeURI(path) : path] = { GET: withHostCheck(GET) };
   };
-  const allRoutes = hasSiteEntry ? await serverRoutes(root, files, false) : [];
-  const hasCatchAll = allRoutes.some((r) => r.path.includes("*"));
+  const hasComplex = allRoutes.some((r) => r.path.includes("*") || r.path.includes("?"));
   const dynamic: Route[] = [];
 
   for (const route of allRoutes) {
     const { path, methods, allow } = route;
-    if (path.includes("*") || (path.includes(":") && (hasCatchAll || !useNativeRoutes || path.endsWith(".md")))) {
+    if (
+      path.includes("*") ||
+      path.includes("?") ||
+      (path.includes(":") && (hasComplex || !useNativeRoutes || path.endsWith(".md")))
+    ) {
       dynamic.push(route);
       continue;
     }
+    const wireKey = /[^\x00-\x7f]/.test(path) ? encodeURI(path) : path;
+    const wrapped: Record<string, (req: Request) => Response | Promise<Response>> = {};
+    for (const [method, handle] of Object.entries(methods)) wrapped[method] = (req) => handle(req);
+    fixedMap.set(path, { methods: wrapped, allow });
     if (useNativeRoutes) {
-      routes[path] = {};
-      if (allow !== undefined) allowedMethods[path] = allow;
+      routes[wireKey] = {};
+      if (allow !== undefined) allowedMethods[wireKey] = allow;
       for (const [method, handle] of Object.entries(methods))
-        routes[path][method] = (req, s) => {
+        routes[wireKey][method] = (req, s) => {
           if (s) setPeer(req, s);
           const checked = normalizeHostRequest(req, origin);
           if (checked instanceof Response) return checked;
           if (checked !== req) setPeer(checked, req);
+          if (path.includes(":")) {
+            for (const val of Object.values(req.params)) if (hasDotTraversal(val)) return fallback(checked);
+          }
           if (!path.includes(":") || !checked.url.includes("%")) return handle(checked, req.params);
-          const pathname = new URL(checked.url).pathname;
-          const found = match([route], pathname);
-          return found ? handle(checked, found.params) : guard.run(pathname, checked, () => fallback(checked));
+          const pn = new URL(checked.url).pathname;
+          const dec = decodePathname(pn);
+          if (!dec) return fallback(checked);
+          if (!dec.hasSlash) {
+            const st = fixedMap.get(dec.normalized);
+            if (st) {
+              const h = st.methods[checked.method === "HEAD" ? "GET" : checked.method];
+              return h ? h(checked) : methodNotAllowed(st.methods, st.allow);
+            }
+          }
+          const found = match([route], pn);
+          return found ? handle(checked, found.params) : guard.run(pn, checked, () => fallback(checked));
         };
       if (path !== "/" && path.endsWith("/")) {
         const checkedRedirect = withHostCheck(redirect);
-        routes[path.slice(0, -1)] = path.includes(":")
+        routes[wireKey.slice(0, -1)] = path.includes(":")
           ? {
               GET: withHostCheck((req) => {
-                const found = dynamic.length ? match(dynamic, new URL(req.url).pathname) : undefined;
+                const pn = new URL(req.url).pathname;
+                if (pn.includes("%") && !decodePathname(pn)) return fallback(req);
+                const found = dynamic.length ? match(dynamic, pn) : undefined;
                 const handle = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
                 return handle ? handle(req, found!.params) : redirect(req);
               }),
-              POST: checkedRedirect,
+              POST: withHostCheck((req) => {
+                const pn = new URL(req.url).pathname;
+                return pn.includes("%") && !decodePathname(pn) ? fallback(req) : redirect(req);
+              }),
             }
           : methods.POST
             ? { GET: checkedRedirect, POST: checkedRedirect }
             : { GET: checkedRedirect };
       }
-    } else {
-      const wrapped: Record<string, (req: Request) => Response | Promise<Response>> = {};
-      for (const [method, handle] of Object.entries(methods)) wrapped[method] = (req) => handle(req);
-      fixedMap.set(path, { methods: wrapped, allow });
     }
   }
 
   const cache = files ? uncached : httpCache(root);
-  const allDisk = new Set<string>();
-  const pending: { name: string; path: string; page: boolean }[] = [];
-  for (const name of files ? [...files.keys()].map((k) => k.slice(1)) : new Bun.Glob("**/*").scanSync({ cwd: dir })) {
-    const key = "/" + name;
-    if (key === manifestPath) continue;
-    allDisk.add(key);
-    if (errorOutputs.has(key)) continue;
-    const page = name === "index.html" || name.endsWith("/index.html");
-    const path = page ? outputToPath(key, config.trailingSlash) : key;
-    if (useNativeRoutes ? routes[path] : fixedMap.has(path)) continue;
-    pending.push({ name, path, page });
-  }
+  const pending = diskEntries.filter(({ path }) => !fixedMap.has(path));
   const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
   const varyToken = detector ? "Accept, User-Agent" : "Accept";
   const negMd = new Map<string, (req: Request) => Response>();
@@ -397,7 +443,9 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
         guard.wrap(path, pairedMd ? (req) => (wantsMarkdown(req, detector) ? pairedMd(req) : htmlH(req)) : htmlH),
       );
       if (useNativeRoutes && page && path !== "/") {
-        routes[path.slice(0, -1)] = { GET: withHostCheck(guard.wrap(path, redirect)) };
+        routes[(/[^\x00-\x7f]/.test(path) ? encodeURI(path) : path).slice(0, -1)] = {
+          GET: withHostCheck(guard.wrap(path, redirect)),
+        };
       }
     },
   );
@@ -431,7 +479,12 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
     if (prepared.kind === "response") return prepared.response;
     const { effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
 
-    const fixed = fixedMap.get(effectivePath);
+    const needsDec = effectivePath.includes("%") || /[^\x00-\x7f]/.test(effectivePath);
+    const decUnified = needsDec ? decodePathname(effectivePath) : null;
+    if (effectivePath.includes("%") && !decUnified) return finish(reads ? fallback(effectiveReq) : methodError.clone());
+    const normUnified = decUnified && !decUnified.hasSlash ? decUnified.normalized : effectivePath;
+    const fixed =
+      fixedMap.get(effectivePath) ?? (normUnified !== effectivePath ? fixedMap.get(normUnified) : undefined);
     if (fixed) {
       const handle = fixed.methods[req.method === "HEAD" ? "GET" : req.method];
       return finish(handle ? await handle(effectiveReq) : methodNotAllowed(fixed.methods, fixed.allow));
@@ -446,7 +499,8 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
       );
 
     const slashTarget = slashRedirectPath(effectivePath, config, (t) => {
-      const tf = fixedMap.get(t);
+      const dt = t.includes("%") || /[^\x00-\x7f]/.test(t) ? decodePathname(t) : null;
+      const tf = fixedMap.get(t) ?? (dt && !dt.hasSlash ? fixedMap.get(dt.normalized) : undefined);
       return Boolean(
         (tf && (reads || (req.method === "POST" && tf.methods.POST))) ||
           ((reads || req.method === "POST") && match(dynamic, t)),
@@ -494,18 +548,40 @@ async function init(root: string, port: number, reusePort: boolean, inMem: boole
       if (req instanceof Response) return req;
       if (req !== rawReq) setPeer(req, rawReq);
       if (!useNativeRoutes) return dispatchUnified(req);
+      const u = new URL(req.url),
+        pathname = u.pathname,
+        verb = req.method === "HEAD" ? "GET" : req.method;
+      if (pathname.includes("%")) {
+        const dec = decodePathname(pathname);
+        if (!dec) return isReadMethod(req.method) ? fallback(req) : methodError.clone();
+        if (!dec.hasSlash) {
+          const hit = fixedMap.get(dec.normalized);
+          if (hit) {
+            const handle = hit.methods[verb];
+            return handle ? handle(req) : methodNotAllowed(hit.methods, hit.allow);
+          }
+          if (
+            (isReadMethod(req.method) || req.method === "POST") &&
+            !dec.trailing &&
+            fixedMap.has(dec.normalized + "/")
+          ) {
+            return redirect(req);
+          }
+        }
+      }
+      if (Object.hasOwn(routes, pathname)) {
+        if (!routes[pathname][verb]) return methodNotAllowed(routes[pathname], allowedMethods[pathname]);
+        return fallback(req);
+      }
       if (dynamic.length) {
-        const pathname = new URL(req.url).pathname;
-        if (Object.hasOwn(routes, pathname)) return methodNotAllowed(routes[pathname], allowedMethods[pathname]);
         const dyn = dispatchDynamic(req, pathname);
         if (dyn) return dyn;
         if ((isReadMethod(req.method) || req.method === "POST") && match(dynamic, pathname + "/")) return redirect(req);
       }
       if (isReadMethod(req.method)) {
-        const u = new URL(req.url);
-        const canonMd = mdRedirectPath(u.pathname, (t) => Object.hasOwn(routes, t) || !!match(dynamic, t));
+        const canonMd = mdRedirectPath(pathname, (t) => Object.hasOwn(routes, t) || !!match(dynamic, t));
         if (canonMd) return guard.run(canonMd, req, () => redirectTo(canonMd + u.search));
-        return guard.run(u.pathname, req, () => fallback(req));
+        return guard.run(pathname, req, () => fallback(req));
       }
       return methodError.clone();
     },

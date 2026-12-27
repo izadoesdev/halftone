@@ -76,9 +76,9 @@ export function canonicalMarkdownRedirect(pathname: string): string | null {
 }
 
 export const htmlLinkHeader = (twinPath: string, basePath: string, llmsPath?: string) =>
-  `<${basePath}${twinPath}>; rel="alternate"; type="text/markdown"` +
+  `<${encodeURI(basePath + twinPath)}>; rel="alternate"; type="text/markdown"` +
   (llmsPath ? `, <${basePath}${llmsPath}>; rel="describedby"; type="text/plain"` : "");
 
 export const markdownLinkHeader = (canonicalUrl: string, basePath: string, llmsPath?: string) =>
-  `<${canonicalUrl}>; rel="canonical"` +
+  `<${encodeURI(canonicalUrl)}>; rel="canonical"` +
   (llmsPath ? `, <${basePath}${llmsPath}>; rel="describedby"; type="text/plain"` : "");

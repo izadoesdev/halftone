@@ -574,14 +574,14 @@ test("catch-all routes match multi-segment pages and endpoints with proper prece
   await onBothServers(async (get) => {
     expect(await (await get("/docs/intro/")).text()).toContain("Fixed intro");
     expect(await (await get("/docs/routing/")).text()).toContain("Section:routing");
-    expect(await (await get("/docs/guides/getting%20started/")).text()).toContain("Catch:guides/getting started");
+    expect(await (await get("/docs/guides/getting%20started/")).text()).toContain("Catch:guides,getting started");
     const moved = await get("/docs/a/b?x=1");
     expect(moved.status).toBe(308);
     expect(moved.headers.get("location")).toBe("/docs/a/b/?x=1");
     expect((await get("/docs/a//b/")).status).toBe(404);
     expect((await get("/docs/%E0%A4%A/b/")).status).toBe(404);
     expect((await get("/docs/a/b/", { method: "POST" })).status).toBe(405);
-    expect(await (await get("/api/files/a/b%20c/d.txt")).json()).toBe("a/b c/d.txt");
+    expect(await (await get("/api/files/a/b%20c/d.txt")).json()).toEqual(["a", "b c", "d.txt"]);
     expect(await (await get("/sitemap.xml")).text()).not.toContain("slug");
   });
   await write(

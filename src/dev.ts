@@ -5,6 +5,7 @@ import type { Middleware } from "./index";
 import { match, type Route } from "./live";
 import type { AgentDetector } from "./negotiate";
 import { assetPrefix, type Files } from "./render";
+import { decodePathname, type RouteManifest } from "./route-match";
 import type { CompiledRules, MiddlewareMatcher, ResolvedConfig } from "./rules";
 
 // Retain directory listings and check each known file without rescanning or sorting the tree.
@@ -55,10 +56,12 @@ export function inputChanges(root: string, getDistDir?: () => string) {
         const next = new Set<string>();
         for (const entry of isDir ? readdirSync(path, { withFileTypes: true }) : []) {
           const name = entry.name;
+
           if (
             name === "node_modules" ||
             name === ".git" ||
             name === ".DS_Store" ||
+            (path === root && (name === ".bloodjet" || name === "bloodjet-env.d.ts")) ||
             /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i.test(name)
           )
             continue;
@@ -102,6 +105,7 @@ export type Snapshot = {
   detector: AgentDetector | null;
   middleware?: Middleware;
   mwMatches: MiddlewareMatcher | null;
+  routeManifest?: RouteManifest;
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
@@ -138,8 +142,11 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         const { loadSite } = await graph.import<typeof import("./render")>(import.meta.dir + "/render.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
-        const runtime = await graph.run(loadSite, root);
-        distDir = runtime.config.distDir;
+        const { config, rules, preview, origin, detector, middleware, mwMatches, routeManifest } = await graph.run(
+          loadSite,
+          root,
+        );
+        distDir = config.distDir;
         const routes = await graph.run(serverRoutes, root, files);
         changed = poll();
         valid = true;
@@ -161,13 +168,14 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           routes,
           graph,
           rendering: 0,
-          config: runtime.config,
-          rules: runtime.rules,
-          preview: runtime.preview,
-          origin: runtime.origin,
-          detector: runtime.detector,
-          middleware: runtime.middleware,
-          mwMatches: runtime.mwMatches,
+          config,
+          rules,
+          preview,
+          origin,
+          detector,
+          middleware,
+          mwMatches,
+          routeManifest,
         };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
@@ -197,12 +205,17 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
     check: () => (pending ??= refresh(false).finally(() => (pending = undefined))),
     render(snapshot: Snapshot, path: string, req: Request) {
       const found = match(snapshot.routes, path);
-      const indexFile = snapshot.config.trailingSlash
-        ? path + "index.html"
-        : path === "/"
-          ? "/index.html"
-          : path + "/index.html";
-      const staticMatch = snapshot.files.has(path) || snapshot.files.has(indexFile);
+      const dec = path.includes("%") ? decodePathname(path) : null;
+      const cleanPath = dec && !dec.hasSlash ? dec.normalized : path;
+      const staticMatch =
+        snapshot.files.has(cleanPath) ||
+        snapshot.files.has(
+          snapshot.config.trailingSlash
+            ? cleanPath + "index.html"
+            : cleanPath === "/"
+              ? "/index.html"
+              : cleanPath + "/index.html",
+        );
       if ((found?.route.path.includes(":") || found?.route.path.includes("*")) && staticMatch) return;
       const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
       if (!handler) return;

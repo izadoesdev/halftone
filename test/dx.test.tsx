@@ -392,11 +392,11 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
         )),
     },
     {
-      name: "uppercase route /About/",
+      name: "malformed bracket route /bad[id/",
       setup: async (d) =>
         void (await Bun.write(
           d + "/site.tsx",
-          `export default { pages: [{ path: "/", body: "a" }, { path: "/About/", body: "b" }] };\n`,
+          `export default { pages: [{ path: "/", body: "a" }, { path: "/bad[id/", body: "b" }] };\n`,
         )),
     },
     {

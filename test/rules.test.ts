@@ -235,12 +235,12 @@ test("optional catch-all [[...slug]] matches empty & deep paths with strict spec
     // Fixed > [param] > [...slug] > [[...slug]]
     expect(await (await get("/docs/intro/")).text()).toContain("Fixed:intro");
     expect(await (await get("/docs/guide/")).text()).toContain("Param:guide");
-    expect(await (await get("/docs/a/b/")).text()).toContain("Catch:a/b");
+    expect(await (await get("/docs/a/b/")).text()).toContain("Catch:a,b");
     expect(await (await get("/docs/")).text()).toContain("Opt:[]");
 
     // Standalone [[...slug]] matches BOTH empty and deep paths
     expect(await (await get("/wiki/")).text()).toContain("Wiki:[]");
-    expect(await (await get("/wiki/a/b/c/")).text()).toContain("Wiki:[a/b/c]");
+    expect(await (await get("/wiki/a/b/c/")).text()).toContain("Wiki:[a,b,c]");
     const moved = await get("/wiki");
     expect(moved.status).toBe(308);
     expect(moved.headers.get("location")).toBe("/wiki/");
@@ -249,8 +249,8 @@ test("optional catch-all [[...slug]] matches empty & deep paths with strict spec
 
   // Root optional catch-all matching unit test for both trailingSlash: true and false
   const rootOptNoSlash = [{ path: "/*slug?", methods: {} }];
-  expect(match(rootOptNoSlash, "/")?.params).toEqual({ slug: "" });
-  expect(match(rootOptNoSlash, "/a/b")?.params).toEqual({ slug: "a/b" });
+  expect(match(rootOptNoSlash, "/")?.params).toEqual({ slug: [] });
+  expect(match(rootOptNoSlash, "/a/b")?.params).toEqual({ slug: ["a", "b"] });
   expect(match(rootOptNoSlash, "/a/b/")).toBeUndefined();
 
   // Duplicate [[...slug]] shapes are rejected cleanly
@@ -463,7 +463,7 @@ test("trailingSlash: false serves paths without trailing slash", async () => {
     expect(redirectSlash.headers.get("location")).toBe("/about?x=1");
 
     expect(await (await get("/docs")).text()).toContain("Docs:[]");
-    expect(await (await get("/docs/a/b")).text()).toContain("Docs:[a/b]");
+    expect(await (await get("/docs/a/b")).text()).toContain("Docs:[a,b]");
     const docsSlash = await get("/docs/a/b/");
     expect(docsSlash.status).toBe(308);
     expect(docsSlash.headers.get("location")).toBe("/docs/a/b");
@@ -637,8 +637,8 @@ test("basePath + trailingSlash: false, optional catch-all API, and Blood guard",
     expect((await get("/app/about")).status).toBe(200);
     expect((await get("/app/about/")).status).toBe(308);
 
-    expect(await (await get("/app/api/files")).json()).toEqual({ path: "" });
-    expect(await (await get("/app/api/files/a/b/c")).json()).toEqual({ path: "a/b/c" });
+    expect(await (await get("/app/api/files")).json()).toEqual({ path: [] });
+    expect(await (await get("/app/api/files/a/b/c")).json()).toEqual({ path: ["a", "b", "c"] });
   });
 
   // Blood engine rejects sites using basePath / non-default delivery options
