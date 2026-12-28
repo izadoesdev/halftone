@@ -168,6 +168,9 @@ export function enhanceForm<T = unknown>(
         const res = await callAction<ActionBrand<FormData, T>>(target, fd);
         if (res.ok && res.redirect) go(res.redirect);
         else if (!res.ok && typeof rollback === "function") rollback();
+        // Saved, so the next submit is a new one. After a lost reply the token stays, so a retry can't save twice.
+        const token = form.querySelector<HTMLInputElement>('input[name="_token"]');
+        if (res.ok && token) token.value = token.value.slice(0, 36) + performance.now();
         opts.onResult(res, form);
         if (!res.ok) focusError(form);
       } else {

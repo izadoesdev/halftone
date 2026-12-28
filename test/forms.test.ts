@@ -1206,6 +1206,96 @@ async function openCdp(port: number) {
 }
 
 describe("Real Chromium browser E2E (JavaScript OFF and JavaScript ON)", () => {
+  test("a failed form inside <Defer> keeps its values and shows its error", async () => {
+    const src = `${import.meta.dir}/../src`;
+    await write(
+      "site.tsx",
+      `import { Defer } from ${JSON.stringify(`${src}/index`)};
+      import { Form, fail, formAction } from ${JSON.stringify(`${src}/forms`)};
+      const Late = async () => {
+        await Bun.sleep(5);
+        return <Form><input name="item" /><input name="note" /></Form>;
+      };
+      export default { pages: [
+        { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
+        {
+          path: "/late/",
+          meta: { title: "Late" },
+          action: formAction(async () => fail({ item: "Needed" })),
+          render: () => ({ body: <main><Defer fallback={<p>wait</p>}>{Late}</Defer></main> }),
+        },
+      ] };`,
+    );
+    await publish(root);
+    const srv = await start(root, 0);
+    try {
+      const url = new URL("/late/", srv.url);
+      expect(await (await fetch(url)).text()).toContain("wait");
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { origin: srv.url.origin },
+        body: new URLSearchParams({ item: "", note: 'keep "me"' }),
+      });
+      const html = await res.text();
+      expect(res.status).toBe(422);
+      expect(html).toContain('value="keep &quot;me&quot;"');
+      expect(html).toContain("Needed");
+    } finally {
+      await srv.stop(true);
+    }
+  });
+
+  test("one page can save the same values twice, but a retry after a lost reply saves once", async () => {
+    if (skipIfNoChromium("forms repeat submit")) return;
+    const src = `${import.meta.dir}/../src`;
+    await write(
+      "add.ts",
+      `import { enhanceForm } from ${JSON.stringify(`${src}/forms-client.ts`)};
+      export default (el: HTMLElement) => enhanceForm(el, { onRedirect() {}, onResult: (r) => { document.title = "ok:" + r.ok; } });`,
+    );
+    await write(
+      "site.tsx",
+      `import { enhance } from ${JSON.stringify(`${src}/index`)};
+      import { Form, formAction } from ${JSON.stringify(`${src}/forms`)};
+      let saved = 0;
+      const Add = enhance(import.meta, () => <Form><input name="item" value="tea" /><button>Add</button></Form>, "./add.ts");
+      export default { pages: [{
+        path: "/",
+        meta: { title: "Add" },
+        action: formAction(async () => { saved++; }),
+        render: () => ({ body: <main><Add /><p id="count">{saved}</p></main> }),
+      }] };`,
+    );
+    await publish(root);
+    using server = await start(root, 0);
+    const cdp = await openCdp(9340 + (Math.floor(Math.random() * 400) | 0));
+    try {
+      await cdp.goto(server.url.href);
+      const add = async () => {
+        await cdp.evalJs(`document.title = ""; document.querySelector("button").click()`);
+        await Bun.sleep(400);
+        return cdp.evalJs<string>("document.title");
+      };
+      const saved = async () => {
+        const html = await (await fetch(server.url)).text();
+        return Number(/id="count">(\d+)/.exec(html)?.[1]);
+      };
+      expect(await add()).toBe("ok:true");
+      expect(await add()).toBe("ok:true");
+      expect(await saved()).toBe(2);
+
+      await cdp.evalJs(`(() => {
+        const real = window.fetch;
+        window.fetch = async (...a) => { await real(...a); window.fetch = real; throw new TypeError("lost"); };
+      })()`);
+      expect(await add()).toBe("ok:false");
+      expect(await add()).toBe("ok:true");
+      expect(await saved()).toBe(3);
+    } finally {
+      await cdp.close();
+    }
+  }, 30_000);
+
   test("real Chromium with JS OFF and JS ON: nested <Field /> components, quotes/<, password hidden, one-time PRG flash, double-click dedupe, and Back+edit creates new record", async () => {
     if (skipIfNoChromium("forms Chromium E2E")) return;
 

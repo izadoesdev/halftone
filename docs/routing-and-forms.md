@@ -176,7 +176,7 @@ export const notesPage: Page = {
 
 ### Double-submit protection (what is guaranteed with and without JavaScript)
 
-`<Form>` emits a per-view random `_token` on live POST forms. `formAction` hashes `path + action + _token + submitted content` (including uploaded `File` bytes) so the **same token + same content** is deduplicated as a replay, while pressing Back, changing a field or file, and submitting runs as a new submission (no data loss). When an initial attempt fails, only one waiting duplicate may continue.
+`<Form>` emits a per-view random `_token` on live POST forms. `formAction` hashes `path + action + _token + submitted content` (including uploaded `File` bytes) so the **same token + same content** is deduplicated as a replay, while pressing Back, changing a field or file, and submitting runs as a new submission (no data loss). When an initial attempt fails, only one waiting duplicate may continue. With `enhanceForm({ onResult })`, a saved form gets a new token, so sending the same values again saves again; after a lost reply the token stays, so a retry saves once.
 
 - **Guaranteed without JavaScript (0 B JS, single process, 10-minute window):** rapid double-clicks on `<Form>` (even on slow actions where the browser aborts the first POST), page refreshes after submit (`303` PRG), and unchanged Back-button resubmits run your handler at most once. Validation failures (`422`) do not consume the token.
 - **Not guaranteed without JavaScript:**

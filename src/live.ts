@@ -1035,7 +1035,8 @@ function pageRoute(
       const scope = getRequestScope();
       if (scope) scope.nonceStamped = true;
     }
-    const shouldStream = request.method !== "HEAD" && !page.revalidate && !nav?.isSoftNav(visitor);
+    // A failed form is sent whole, so values and errors also reach forms inside <Defer>.
+    const shouldStream = request.method !== "HEAD" && !statusOverride && !page.revalidate && !nav?.isSoftNav(visitor);
     let rendered: ReturnType<typeof html>;
     try {
       rendered = html(reply, request, shouldStream, { request: visitor, context: current.value }, nonce);
@@ -1096,7 +1097,7 @@ function pageRoute(
   ): Response | Promise<Response> {
     const explicitMd = explicitMdRequests.has(visitor);
     const negotiatedMd = !explicitMd && mdEnabled && wantsMarkdown(visitor, detector);
-    const canStream = request.method !== "HEAD" && !page.revalidate && !explicitMd && !negotiatedMd;
+    const canStream = request.method !== "HEAD" && !statusOverride && !page.revalidate && !explicitMd && !negotiatedMd;
     if (current.value.result === undefined && hasFormFlash(request)) {
       const flash = current.value.cookies.get("_bj_form");
       if (flash) {
