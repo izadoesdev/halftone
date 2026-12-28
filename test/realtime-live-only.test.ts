@@ -667,7 +667,10 @@ export default {
     const base = `http://127.0.0.1:${server.port}`;
     const page = await openBrowserPage(`${base}/plain/`);
     try {
-      await page.waitFor(() => page.evalJs<string>(`document.querySelector("#to-live")?.textContent ?? ""`), Boolean);
+      await page.waitFor(
+        () => page.evalJs<boolean>(`document.readyState === "complete" && Boolean(document.querySelector("#to-live"))`),
+        Boolean,
+      );
       await page.evalJs("window.__softNav = 99;");
       await page.evalJs(`document.querySelector("#to-live").click()`);
 
