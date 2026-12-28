@@ -919,8 +919,12 @@ export default {
     const oldSecret = "o".repeat(32);
     const newSecret = "n".repeat(32);
     type User = { id: string; room: string };
-    const oldSession = createSession<User>({ name: "sid", secrets: oldSecret });
-    const session = createSession<User>({ name: "sid", secrets: [newSecret, oldSecret] });
+    const oldSession = createSession<User>({ name: "sid", secrets: oldSecret, store: "cookie-only-unrevocable" });
+    const session = createSession<User>({
+      name: "sid",
+      secrets: [newSecret, oldSecret],
+      store: "cookie-only-unrevocable",
+    });
 
     const mintCookies = new Bun.CookieMap();
     await oldSession.set(
@@ -952,7 +956,7 @@ export default {
       expect(sseSetCookie).not.toMatch(/;\s*Secure\b/i);
       const rotatedPair = sseSetCookie.split(";")[0]!;
       // New cookie verifies with newSecret-only session
-      const newOnly = createSession<User>({ name: "sid", secrets: newSecret });
+      const newOnly = createSession<User>({ name: "sid", secrets: newSecret, store: "cookie-only-unrevocable" });
       expect(await newOnly.get(new Request("http://127.0.0.1/", { headers: { Cookie: rotatedPair } }))).toEqual({
         id: "u1",
         room: "lobby",

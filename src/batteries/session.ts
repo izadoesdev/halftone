@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 
 export type SameSite = "strict" | "lax" | "none";
 type MaybePromise<T> = T | Promise<T>;
@@ -46,11 +48,13 @@ export type CookieHelperOptions = {
   maxBytes?: number;
 };
 
+export type SessionStoreOption = SessionStore | "cookie-only-unrevocable" | (string & {});
+
 export type CreateSessionOptions = Omit<CookieHelperOptions, "name"> & {
   name?: string;
   absoluteMaxAge?: number;
   rolling?: boolean | number;
-  store?: SessionStore;
+  store: SessionStoreOption;
 };
 
 export type WriteSessionOptions = {
@@ -84,6 +88,11 @@ const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[?::1\]?|.*\.localhost)$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@.]+\.[^\s@]+$/;
+const COOKIE_ONLY_STORE = "cookie-only-unrevocable";
+const SQLITE_PATH_RE = /[/\\]|\.(?:sqlite3?|db3?)$/i;
+const STORE_FIX =
+  'pass a SQLite path (e.g. "./sessions.sqlite"), a SessionStore, or ' +
+  '"cookie-only-unrevocable" (sign-out cannot revoke cookies)';
 const WAIT_LOCK = new Int32Array(new SharedArrayBuffer(4));
 
 // Precomputed Argon2id dummy hash matching Bun.password default (m=65536, t=2, p=1) for login timing parity.
@@ -354,14 +363,33 @@ function makeCookieHelper<T>(
 export const signedCookie = <T = string>(options: CookieHelperOptions) => makeCookieHelper<T>(options, false);
 export const encryptedCookie = <T = unknown>(options: CookieHelperOptions) => makeCookieHelper<T>(options, true);
 
-export function createSession<T = JsonObject>(options: CreateSessionOptions = {}): SessionManager<T> {
+function resolveStore(raw: unknown): SessionStore | undefined {
+  if (raw == null) throw new Error(`createSession() requires \`store\`: ${STORE_FIX}`);
+  if (raw === COOKIE_ONLY_STORE) return undefined;
+  if (typeof raw === "string") {
+    const path = raw.trim();
+    if (path && (path === ":memory:" || SQLITE_PATH_RE.test(path))) return sqliteSessionStore(path);
+  } else if (typeof raw === "object") {
+    const candidate = raw as Partial<SessionStore>;
+    if (
+      typeof candidate.get === "function" &&
+      typeof candidate.set === "function" &&
+      typeof candidate.delete === "function"
+    ) {
+      return candidate as SessionStore;
+    }
+  }
+  throw new Error(`Invalid createSession() store ${typeof raw === "string" ? JSON.stringify(raw) : ""}: ${STORE_FIX}`);
+}
+
+export function createSession<T = JsonObject>(options: CreateSessionOptions): SessionManager<T> {
+  const store = resolveStore(options?.store);
   const keys = deriveKeys(resolveSecrets(options.secrets));
   const primary = keys[0]!;
   const config = resolveCookieConfig(options.name ?? "__bloodjet_session", options.cookie, options.maxBytes);
   const defaultAge = requirePositive(options.maxAge ?? 7 * DAY_SECONDS, "maxAge");
   const defaultAgeMs = defaultAge * 1000;
   const rollingOpt = options.rolling ?? true;
-  const store = options.store;
 
   let updateAgeMs: number;
   if (rollingOpt === false) {
@@ -393,8 +421,11 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions = {}
     "f1",
   );
 
-  function readSid(target: SessionTarget) {
-    const parts = readRawCookie(target, config.name, config.maxBytes)?.split(".");
+  function readSid(target: SessionTarget, fallback?: Request) {
+    const raw =
+      readRawCookie(target, config.name, config.maxBytes) ??
+      (fallback ? readRawCookie(fallback, config.name, config.maxBytes) : null);
+    const parts = raw?.split(".");
     if (!parts || parts.length !== 3 || parts[0] !== "s1" || !parts[1]) return null;
     const verified = macVerify(keys, sidAad, parts);
     if (!verified || fromBase64Url(verified.payload)?.length !== 32) return null;
@@ -435,7 +466,7 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions = {}
     const nowMs = Date.now();
     const ageMs = requirePositive(opts?.maxAge ?? defaultAge, "maxAge") * 1000;
     if (fresh && store) {
-      const prior = readSid(ctx);
+      const prior = readSid(ctx, opts?.request);
       if (prior) await store.delete(prior.key);
     }
     const current = fresh ? null : await loadSession(ctx, nowMs);
@@ -461,7 +492,13 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions = {}
     const token = current?.sid?.token ?? toBase64Url(randomBytes(32));
     const storeKey = current?.sid?.key ?? toBase64Url(sha256(token));
     const rawUserId = (data as { userId?: unknown })?.userId;
-    const userId = opts?.userId ?? (typeof rawUserId === "string" ? rawUserId : undefined);
+    const inferredUserId =
+      typeof rawUserId === "string"
+        ? rawUserId
+        : typeof rawUserId === "number" && Number.isFinite(rawUserId)
+          ? String(rawUserId)
+          : undefined;
+    const userId = opts?.userId ?? inferredUserId;
     await store.set(storeKey, {
       data: JSON.parse(toJson(data)),
       userId,
@@ -508,7 +545,7 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions = {}
 
     async clear(ctx, opts) {
       if (store) {
-        const prior = readSid(ctx);
+        const prior = readSid(ctx, opts?.request);
         if (prior) await store.delete(prior.key);
       }
       writeCookie(ctx, config, "", 0, opts?.request, true);
@@ -562,84 +599,98 @@ function rowToRecord(row: SqlRow): SessionRecord {
 }
 
 export function sqliteSessionStore(path = ":memory:"): SessionStore {
-  const db = new Database(path, { create: true });
-  execSqliteInit(
-    db,
-    `PRAGMA journal_mode = WAL;
-     PRAGMA synchronous = NORMAL;
-     CREATE TABLE IF NOT EXISTS sessions (
-       id TEXT PRIMARY KEY,
-       u TEXT,
-       d TEXT NOT NULL,
-       e INTEGER NOT NULL,
-       a INTEGER,
-       p INTEGER NOT NULL
-     ) STRICT;
-     CREATE INDEX IF NOT EXISTS s_u ON sessions (u);
-     CREATE INDEX IF NOT EXISTS s_e ON sessions (e);
-     CREATE INDEX IF NOT EXISTS s_a ON sessions (a);`,
-  );
-
-  const qGet = db.query("SELECT * FROM sessions WHERE id = ?");
-  const qTouch = db.query("UPDATE sessions SET e = ? WHERE id = ? AND e > ? AND (a IS NULL OR a > ?)");
-  const qSet = db.query("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?)");
-  const qDelete = db.query("DELETE FROM sessions WHERE id = ?");
-  const qDeleteUser = db.query("DELETE FROM sessions WHERE u = ? AND (? IS NULL OR id != ?)");
-  const qPruneAll = db.query("DELETE FROM sessions WHERE e <= ? OR a <= ?");
-  const qPruneBatch = db.query(
-    `DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE e <= ? OR a <= ? LIMIT ${PRUNE_BATCH_SIZE})`,
-  );
-
+  let db: Database | undefined;
   let writes = 0;
   let lastPrune = Date.now();
 
+  function open(): Database {
+    if (db) return db;
+    if (path !== ":memory:" && !path.startsWith("file:")) {
+      const dir = dirname(path);
+      if (dir && dir !== ".") mkdirSync(dir, { recursive: true });
+    }
+    const conn = new Database(path, { create: true });
+    execSqliteInit(
+      conn,
+      `PRAGMA journal_mode = WAL;
+       PRAGMA synchronous = NORMAL;
+       CREATE TABLE IF NOT EXISTS sessions (
+         id TEXT PRIMARY KEY,
+         u TEXT,
+         d TEXT NOT NULL,
+         e INTEGER NOT NULL,
+         a INTEGER,
+         p INTEGER NOT NULL
+       ) STRICT;
+       CREATE INDEX IF NOT EXISTS s_u ON sessions (u);
+       CREATE INDEX IF NOT EXISTS s_e ON sessions (e);
+       CREATE INDEX IF NOT EXISTS s_a ON sessions (a);`,
+    );
+    return (db = conn);
+  }
+
   return {
     get(id) {
-      const row = qGet.get(id) as SqlRow | null;
+      const conn = open();
+      const row = conn.query("SELECT * FROM sessions WHERE id = ?").get(id) as SqlRow | null;
       if (!row) return null;
       if (isExpired(Date.now(), Number(row.e), row.a === null ? undefined : Number(row.a))) {
-        qDelete.run(id);
+        conn.query("DELETE FROM sessions WHERE id = ?").run(id);
         return null;
       }
       try {
         return rowToRecord(row);
       } catch {
-        qDelete.run(id);
+        conn.query("DELETE FROM sessions WHERE id = ?").run(id);
         return null;
       }
     },
     set(id, record) {
+      const conn = open();
       const nowMs = Date.now();
-      qSet.run(
-        id,
-        record.userId ?? null,
-        toJson(record.data),
-        record.expiresAt,
-        record.absoluteExpiresAt ?? null,
-        record.ephemeral ? 1 : 0,
-      );
+      conn
+        .query("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?)")
+        .run(
+          id,
+          record.userId ?? null,
+          toJson(record.data),
+          record.expiresAt,
+          record.absoluteExpiresAt ?? null,
+          record.ephemeral ? 1 : 0,
+        );
       writes++;
       if (writes % PRUNE_EVERY_WRITES === 0 || nowMs - lastPrune >= PRUNE_INTERVAL_MS) {
         lastPrune = nowMs;
-        qPruneBatch.run(nowMs, nowMs);
+        const pruneSql =
+          "DELETE FROM sessions WHERE id IN " +
+          `(SELECT id FROM sessions WHERE e <= ? OR a <= ? LIMIT ${PRUNE_BATCH_SIZE})`;
+        conn.query(pruneSql).run(nowMs, nowMs);
       }
     },
     touch(id, expiresAt) {
       const nowMs = Date.now();
-      return qTouch.run(expiresAt, id, nowMs, nowMs).changes > 0;
+      return (
+        open()
+          .query("UPDATE sessions SET e = ? WHERE id = ? AND e > ? AND (a IS NULL OR a > ?)")
+          .run(expiresAt, id, nowMs, nowMs).changes > 0
+      );
     },
     delete(id) {
-      qDelete.run(id);
+      open().query("DELETE FROM sessions WHERE id = ?").run(id);
     },
     deleteByUser(userId, exceptId) {
-      qDeleteUser.run(userId, exceptId ?? null, exceptId ?? null);
+      open()
+        .query("DELETE FROM sessions WHERE u = ? AND (? IS NULL OR id != ?)")
+        .run(userId, exceptId ?? null, exceptId ?? null);
     },
     prune(nowMs = Date.now()) {
       lastPrune = nowMs;
-      qPruneAll.run(nowMs, nowMs);
+      open().query("DELETE FROM sessions WHERE e <= ? OR a <= ?").run(nowMs, nowMs);
     },
     close() {
+      if (!db) return;
       db.close();
+      db = undefined;
     },
   };
 }

@@ -49,45 +49,49 @@ afterEach(async () => {
 
 describe("Secret validation & fail-closed startup", () => {
   test("refuses to start with missing, empty, whitespace, or < 32-byte secrets", () => {
-    expect(() => createSession()).toThrow(/Missing secret/);
-    expect(() => createSession({ secrets: [] })).toThrow(/Missing secret/);
-    expect(() => createSession({ secrets: "" })).toThrow(/32 UTF-8 bytes/);
-    expect(() => createSession({ secrets: " ".repeat(40) })).toThrow(/32 UTF-8 bytes/);
-    expect(() => createSession({ secrets: "short-secret-only-31-bytes-1234" })).toThrow(/32 UTF-8 bytes/);
-    expect(() => createSession({ secrets: [S1, "too-short"] })).toThrow(/32 UTF-8 bytes/);
+    const store = "cookie-only-unrevocable" as const;
+    expect(() => createSession({ store })).toThrow(/Missing secret/);
+    expect(() => createSession({ secrets: [], store })).toThrow(/Missing secret/);
+    expect(() => createSession({ secrets: "", store })).toThrow(/32 UTF-8 bytes/);
+    expect(() => createSession({ secrets: " ".repeat(40), store })).toThrow(/32 UTF-8 bytes/);
+    expect(() => createSession({ secrets: "short-secret-only-31-bytes-1234", store })).toThrow(/32 UTF-8 bytes/);
+    expect(() => createSession({ secrets: [S1, "too-short"], store })).toThrow(/32 UTF-8 bytes/);
     expect(() => signedCookie({ name: "c" })).toThrow(/Missing secret/);
     expect(() => encryptedCookie({ name: "c", secrets: "tiny" })).toThrow(/32 UTF-8 bytes/);
     expect(() => draftMode.enable(mkCtx())).toThrow(/Missing secret/);
     expect(() => draftMode.verify(new Request("https://a.test/"))).toThrow(/Missing secret/);
 
     // Unicode secret: 8 emojis = 32 UTF-8 bytes (accepted); 7 emojis = 28 bytes (rejected)
-    expect(() => createSession({ secrets: "🔑".repeat(7) })).toThrow(/32 UTF-8 bytes/);
-    expect(() => createSession({ secrets: "🔑".repeat(8) })).not.toThrow();
+    expect(() => createSession({ secrets: "🔑".repeat(7), store })).toThrow(/32 UTF-8 bytes/);
+    expect(() => createSession({ secrets: "🔑".repeat(8), store })).not.toThrow();
 
     // Env var fallback works when >= 32 B and rejects weak env var
     Bun.env.BLOODJET_SESSION_SECRET = "too-short";
-    expect(() => createSession()).toThrow(/32 UTF-8 bytes/);
+    expect(() => createSession({ store })).toThrow(/32 UTF-8 bytes/);
     Bun.env.BLOODJET_SESSION_SECRET = S1;
-    expect(createSession().name).toBe("__bloodjet_session");
+    expect(createSession({ store }).name).toBe("__bloodjet_session");
   });
 
   test("rejects invalid cookie names and __Host- / __Secure- / SameSite=None / Partitioned invariants", () => {
-    expect(() => createSession({ secrets: S1, name: "bad name" })).toThrow(/Invalid cookie name/);
-    expect(() => createSession({ secrets: S1, name: "a;b" })).toThrow(/Invalid cookie name/);
-    expect(() => createSession({ secrets: S1, cookie: { hostPrefix: true, path: "/app" } })).toThrow(/__Host-/);
-    expect(() => createSession({ secrets: S1, cookie: { hostPrefix: true, domain: "example.com" } })).toThrow(
+    const store = "cookie-only-unrevocable" as const;
+    expect(() => createSession({ secrets: S1, store, name: "bad name" })).toThrow(/Invalid cookie name/);
+    expect(() => createSession({ secrets: S1, store, name: "a;b" })).toThrow(/Invalid cookie name/);
+    expect(() => createSession({ secrets: S1, store, cookie: { hostPrefix: true, path: "/app" } })).toThrow(/__Host-/);
+    expect(() => createSession({ secrets: S1, store, cookie: { hostPrefix: true, domain: "example.com" } })).toThrow(
       /__Host-/,
     );
-    expect(() => createSession({ secrets: S1, cookie: { hostPrefix: true, secure: false } })).toThrow(/__Host-/);
-    expect(() => createSession({ secrets: S1, name: "__Secure-s", cookie: { secure: false } })).toThrow(/secure/);
-    expect(() => createSession({ secrets: S1, cookie: { sameSite: "none", secure: false } })).toThrow(/secure/);
-    expect(() => createSession({ secrets: S1, cookie: { partitioned: true, secure: false } })).toThrow(/secure/);
+    expect(() => createSession({ secrets: S1, store, cookie: { hostPrefix: true, secure: false } })).toThrow(/__Host-/);
+    expect(() => createSession({ secrets: S1, store, name: "__Secure-s", cookie: { secure: false } })).toThrow(
+      /secure/,
+    );
+    expect(() => createSession({ secrets: S1, store, cookie: { sameSite: "none", secure: false } })).toThrow(/secure/);
+    expect(() => createSession({ secrets: S1, store, cookie: { partitioned: true, secure: false } })).toThrow(/secure/);
   });
 });
 
 describe("Proxy-aware Secure, SameSite, Host-only & __Host- attributes", () => {
   test("handles localhost dev, reverse proxies (X-Forwarded-Proto & Forwarded), spoofed downgrade, and NODE_ENV=production", async () => {
-    const s = createSession<{ u: string }>({ secrets: S1 });
+    const s = createSession<{ u: string }>({ secrets: S1, store: "cookie-only-unrevocable" });
 
     // 1. Plain http://localhost in dev -> no Secure, host-only (no Domain), HttpOnly, SameSite=Lax
     const c1 = mkCtx("", "http://localhost:3000/login");
@@ -126,6 +130,7 @@ describe("Proxy-aware Secure, SameSite, Host-only & __Host- attributes", () => {
     // 6. __Host- prefix forces Secure even on http://localhost
     const sh = createSession<{ u: string }>({
       secrets: S1,
+      store: "cookie-only-unrevocable",
       name: "sid",
       cookie: { hostPrefix: true, sameSite: "strict" },
     });
@@ -140,7 +145,11 @@ describe("Proxy-aware Secure, SameSite, Host-only & __Host- attributes", () => {
     expect(h6).not.toContain("Domain=");
 
     // 7. SameSite=None + Partitioned (CHIPS) forces Secure
-    const sp = createSession<{ u: string }>({ secrets: S1, cookie: { sameSite: "none", partitioned: true } });
+    const sp = createSession<{ u: string }>({
+      secrets: S1,
+      store: "cookie-only-unrevocable",
+      cookie: { sameSite: "none", partitioned: true },
+    });
     const c7 = mkCtx("", "http://localhost:3000/");
     await sp.set(c7, { u: "a" });
     const h7 = c7.cookies.toSetCookieHeaders()[0]!;
@@ -198,8 +207,8 @@ describe("OWASP Session Management: fixation, replay, tampering, AAD transplant,
   });
 
   test("rejects bit-flipped, truncated, non-canonical base64url, and cross-cookie AAD transplanted cookies", async () => {
-    const stateless = createSession<{ u: string }>({ secrets: S1, name: "sess_a" });
-    const statelessB = createSession<{ u: string }>({ secrets: S1, name: "sess_b" });
+    const stateless = createSession<{ u: string }>({ secrets: S1, store: "cookie-only-unrevocable", name: "sess_a" });
+    const statelessB = createSession<{ u: string }>({ secrets: S1, store: "cookie-only-unrevocable", name: "sess_b" });
     const store = sqliteSessionStore();
     const stored = createSession<{ u: string }>({ secrets: S1, name: "sid_a", store });
     const storedB = createSession<{ u: string }>({ secrets: S1, name: "sid_b", store });
@@ -241,7 +250,7 @@ describe("OWASP Session Management: fixation, replay, tampering, AAD transplant,
   });
 
   test("enforces 4096-byte full Set-Cookie limit on write and rejects oversized incoming cookies before crypto", async () => {
-    const s = createSession<{ blob: string }>({ secrets: S1 });
+    const s = createSession<{ blob: string }>({ secrets: S1, store: "cookie-only-unrevocable" });
     await expect(s.set(mkCtx(), { blob: "x".repeat(3500) })).rejects.toThrow(RangeError);
     expect(await s.get(mkCtx(`__bloodjet_session=${"A".repeat(100_000)}`))).toBeNull();
   });
@@ -257,7 +266,7 @@ describe("Rolling expiry, absoluteMaxAge, ephemeral (Remember me off), and clock
       const store = useStore ? sqliteSessionStore() : undefined;
       const s = createSession<{ userId: string }>({
         secrets: S1,
-        store,
+        store: store ?? "cookie-only-unrevocable",
         maxAge: 100,
         absoluteMaxAge: 160,
         rolling: true,
@@ -325,7 +334,12 @@ describe("Secret rotation & zero-downtime automatic upgrade", () => {
   test("rotates stateless, server-stored, signed, encrypted, and draftMode cookies cleanly", async () => {
     const store = sqliteSessionStore();
     const sOld = createSession<{ u: string }>({ secrets: [S3], store, rolling: false });
-    const sStatOld = createSession<{ u: string }>({ secrets: [S3], name: "st", rolling: false });
+    const sStatOld = createSession<{ u: string }>({
+      secrets: [S3],
+      store: "cookie-only-unrevocable",
+      name: "st",
+      rolling: false,
+    });
     const sigOld = signedCookie<string>({ name: "sig", secrets: [S3] });
 
     const c1 = mkCtx(),
@@ -339,7 +353,12 @@ describe("Secret rotation & zero-downtime automatic upgrade", () => {
     const ck3 = extractCookieHeader(c3.cookies);
 
     const sMid = createSession<{ u: string }>({ secrets: [S2, S3], store, rolling: false });
-    const sStatMid = createSession<{ u: string }>({ secrets: [S2, S3], name: "st", rolling: false });
+    const sStatMid = createSession<{ u: string }>({
+      secrets: [S2, S3],
+      store: "cookie-only-unrevocable",
+      name: "st",
+      rolling: false,
+    });
     const sigMid = signedCookie<string>({ name: "sig", secrets: [S2, S3] });
 
     const m1 = mkCtx(ck1),
@@ -356,7 +375,12 @@ describe("Secret rotation & zero-downtime automatic upgrade", () => {
     expect(up3).not.toBe(ck3);
 
     const sNew = createSession<{ u: string }>({ secrets: [S2], store, rolling: false });
-    const sStatNew = createSession<{ u: string }>({ secrets: [S2], name: "st", rolling: false });
+    const sStatNew = createSession<{ u: string }>({
+      secrets: [S2],
+      store: "cookie-only-unrevocable",
+      name: "st",
+      rolling: false,
+    });
     const sigNew = signedCookie<string>({ name: "sig", secrets: [S2] });
 
     expect(await sNew.get(mkCtx(up1))).toEqual({ u: "alice" });
@@ -454,7 +478,7 @@ describe("Two tabs at once, sign-out everywhere, flash isolation, and GHSA-fvxx-
     expect(await s.get(mkCtx(ck1))).toBeNull();
     expect(await s.get(mkCtx(ckOther))).toEqual({ userId: "u2", device: "other" });
 
-    const stateless = createSession({ secrets: S1 });
+    const stateless = createSession({ secrets: S1, store: "cookie-only-unrevocable" });
     await expect(stateless.revokeAll("u1")).rejects.toThrow(/deleteByUser/);
 
     const out = mkCtx(ckOther);

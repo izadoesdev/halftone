@@ -11,6 +11,7 @@ import { createSession } from "bloodjet/session";
 
 const sessions = createSession<{ userId: string }>({
   secrets: [crypto.getRandomValues(new Uint8Array(32)).toHex()],
+  store: ":memory:",
 });
 const cookies = new Bun.CookieMap();
 await sessions.regenerate(cookies, { userId: "ada" });
@@ -31,14 +32,14 @@ export type AppSession = { userId: string; email: string; authAt: number };
 // Server-stored sessions (SQLite WAL — instant revocation & sign-out everywhere)
 export const session = createSession<AppSession>({
   secrets: [Bun.env.BLOODJET_SESSION_SECRET!],
-  store: sqliteSessionStore("./data/sessions.db"),
+  store: "./data/sessions.sqlite", // or sqliteSessionStore("./data/sessions.sqlite")
   maxAge: 60 * 60 * 24 * 7,         // 7-day rolling idle timeout
   absoluteMaxAge: 60 * 60 * 24 * 30, // 30-day hard cap since login
   rolling: true,                     // refreshes after half of maxAge elapses
 });
 ```
 
-For multi-host Postgres, pass `store: sqlSessionStore(Bun.env.DATABASE_URL!)` (or an existing `Bun.SQL` pool). Both `sqliteSessionStore` and `sqlSessionStore` prune expired sessions automatically in cheap, bounded batches. Omit `store` for stateless AES-256-GCM encrypted cookie sessions (4 KB browser limit; cannot be revoked server-side before expiry).
+`store` is required so sessions cannot silently ship without revocation. Pass a SQLite file path (`"./data/sessions.sqlite"`, safe across multiple server processes on one machine), `sqliteSessionStore(...)`, or `sqlSessionStore(Bun.env.DATABASE_URL!)` for multi-host Postgres (both prune expired rows automatically in bounded batches). For stateless AES-256-GCM cookie sessions (4 KB browser limit; sign-out cannot revoke a captured cookie before expiry), pass `store: "cookie-only-unrevocable"` explicitly.
 
 ### Reading, writing, fixation defense, and sign-out
 
