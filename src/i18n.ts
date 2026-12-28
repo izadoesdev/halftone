@@ -99,7 +99,7 @@ export interface ResolvedLocale<L extends string> {
   locale: L;
   pathname: string;
   redirect?: string;
-  status?: 307 | 308;
+  status?: 204 | 307 | 308 | 425;
   setCookie?: boolean;
   vary?: boolean;
 }
@@ -119,6 +119,16 @@ const ACCEPT_RE =
 const UNSAFE_RE = /[\x00-\x1f\x7f\\]|%0[ad0]/i;
 const EXTERNAL_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const FILE_EXT_RE = /\/[^/]+\.[a-z0-9]{1,10}$/i;
+const PREFETCH_RE = /\b(?:prefetch|prerender)\b/i;
+function isPrefetchRequest(request: Request): boolean {
+  const h = request.headers;
+  return (
+    h.get("x-bloodjet-prefetch") === "1" ||
+    PREFETCH_RE.test(h.get("sec-purpose") ?? "") ||
+    /\bprefetch\b/i.test(h.get("purpose") ?? "") ||
+    (h.get("x-moz") ?? "").toLowerCase() === "prefetch"
+  );
+}
 const SKIP_RE = /^\/(?:_bloodjet|api)\/|\/[^/]+\.[a-z0-9]{1,10}$/i;
 const BAD_HOST_RE = /[\s\x00-\x1f\x7f@/\\?#,;'"<>]/;
 
@@ -461,10 +471,21 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
     if (EXTERNAL_RE.test(input) || input.startsWith("#")) return input;
     const sep = input.search(/[?#]/);
     const [rawPath, suffix] = sep === -1 ? [input, ""] : [input.slice(0, sep) || "/", input.slice(sep)];
+    const hashIdx = suffix.indexOf("#");
+    let query = hashIdx === -1 ? suffix : suffix.slice(0, hashIdx);
+    const hash = hashIdx === -1 ? "" : suffix.slice(hashIdx);
     const clean = normalizePath(extractLocale(rawPath, locales).pathname, trailingSlash);
     const domain = domainFor(locale);
-    const path = domain ? clean : localize(locale, clean, options?.switch);
-    return (domain ?? options?.origin?.replace(/\/+$/, "") ?? "") + withBase(path) + suffix;
+    const useDefaultPrefix = Boolean(
+      options?.switch && cookieName && !domain && prefix === "as-needed" && locale === defaultLocale,
+    );
+    const path = domain ? clean : localize(locale, clean, useDefaultPrefix);
+    if (options?.switch && cookieName && !useDefaultPrefix) {
+      const params = new URLSearchParams(query.startsWith("?") ? query.slice(1) : "");
+      params.set(cookieName, locale);
+      query = "?" + params.toString();
+    }
+    return (domain ?? options?.origin?.replace(/\/+$/, "") ?? "") + withBase(path) + query + hash;
   }
 
   function meta(locale: L, path: string, extra?: Metadata, subset: readonly L[] = locales): Metadata {
@@ -489,19 +510,44 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
     const pathname = stripped.replace(/\/{2,}/g, "/");
     if (SKIP_RE.test(pathname)) return { locale: defaultLocale, pathname };
 
+    const prefetch = isPrefetchRequest(request);
+    const prefetchStatus = request.headers.get("x-bloodjet-prefetch") === "1" ? 204 : 425;
+    let domainMatch: DomainEntry<L> | undefined;
     if (domains.length) {
       const rawHost = request.headers.get("host") ?? url.host;
       const host =
         rawHost.length <= 260 && !BAD_HOST_RE.test(rawHost) ? URL.parse("http://" + rawHost)?.hostname : null;
-      const match = host && domains.find((entry) => entry[0] === host);
-      if (match) return { locale: match[1], pathname };
+      domainMatch = host ? domains.find((entry) => entry[0] === host) : undefined;
     }
+
+    const { locale: pathLoc, pathname: rest } = extractLocale(pathname, locales);
+    const safeNorm = (raw: string) => (UNSAFE_RE.test(raw) ? "/" : normalizePath(raw, trailingSlash));
+    if (cookieName && url.searchParams.has(cookieName)) {
+      const rawSwitch = url.searchParams.get(cookieName) ?? "";
+      const switchLoc = locales.find((loc) => loc.toLowerCase() === rawSwitch.toLowerCase());
+      if (switchLoc && (!domainMatch || domainMatch[1] === switchLoc)) {
+        const subPath = safeNorm(pathLoc ? rest : pathname);
+        if (prefetch) return { locale: switchLoc, pathname: subPath, status: prefetchStatus };
+        const cleanParams = new URLSearchParams(url.searchParams);
+        cleanParams.delete(cookieName);
+        const cleanQuery = cleanParams.size ? "?" + cleanParams.toString() : "";
+        const safeQuery = UNSAFE_RE.test(cleanQuery) ? "" : cleanQuery;
+        const target = domainMatch ? subPath : localize(switchLoc, subPath);
+        return {
+          locale: switchLoc,
+          pathname: subPath,
+          redirect: withBase(target) + safeQuery,
+          status: 307,
+          setCookie: true,
+        };
+      }
+    }
+
+    if (domainMatch) return { locale: domainMatch[1], pathname };
 
     const search = UNSAFE_RE.test(url.search) ? "" : url.search;
     const rawCk = cookieName && new Bun.CookieMap(request.headers.get("cookie") ?? "").get(cookieName);
     const cookieLocale = rawCk ? locales.find((loc) => loc.toLowerCase() === rawCk.toLowerCase()) : undefined;
-    const { locale: pathLoc, pathname: rest } = extractLocale(pathname, locales);
-    const safeNorm = (raw: string) => (UNSAFE_RE.test(raw) ? "/" : normalizePath(raw, trailingSlash));
     const redir = (
       locale: L,
       target: string,
@@ -513,11 +559,15 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
 
     if (pathLoc) {
       const subPath = safeNorm(rest);
-      if (prefix === "as-needed" && pathLoc === defaultLocale) return redir(pathLoc, subPath, subPath, 307, true);
+      if (prefix === "as-needed" && pathLoc === defaultLocale) {
+        return prefetch
+          ? { locale: pathLoc, pathname: subPath, status: 204 }
+          : redir(pathLoc, subPath, subPath, 307, true);
+      }
       if (pathname.split("/")[1] !== pathLoc.toLowerCase()) {
         return redir(pathLoc, subPath, localize(pathLoc, subPath), 308);
       }
-      return { locale: pathLoc, pathname: subPath, setCookie: Boolean(cookieLocale && cookieLocale !== pathLoc) };
+      return { locale: pathLoc, pathname: subPath };
     }
 
     const detect = options?.detect ?? "root";
@@ -529,7 +579,7 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
     const picked = cookieLocale ?? (acceptLang ? negotiateLocale(acceptLang, locales, defaultLocale) : defaultLocale);
     const targetPath = safeNorm(pathname);
     if (prefix === "always" || picked !== defaultLocale) {
-      return redir(picked, targetPath, localize(picked, targetPath), 307, cookieLocale !== picked, true);
+      return redir(picked, targetPath, localize(picked, targetPath), 307, !prefetch && cookieLocale !== picked, true);
     }
     return { locale: defaultLocale, pathname: targetPath, vary: true };
   }
@@ -542,6 +592,12 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
       if (SKIP_RE.test(resolved.pathname)) return next();
 
       ctx.locals.locale = resolved.locale;
+      if (resolved.status === 204 || resolved.status === 425) {
+        return new Response(null, {
+          status: resolved.status,
+          headers: { "Cache-Control": "private, no-store", Vary: "Sec-Purpose, Purpose, X-Bloodjet-Prefetch" },
+        });
+      }
       if (resolved.setCookie && cookieName) {
         ctx.cookies.set(cookieName, resolved.locale, {
           path: "/",

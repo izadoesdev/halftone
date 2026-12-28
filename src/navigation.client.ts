@@ -812,7 +812,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     return a instanceof HTMLAnchorElement &&
       !a.hasAttribute("download") &&
       !isOptedOut(a) &&
-      !a.closest("[data-no-prefetch]") &&
+      !a.closest("[data-no-prefetch],[href*='bj_locale=']") &&
       (!a.target || a.target === "_self")
       ? a
       : null;

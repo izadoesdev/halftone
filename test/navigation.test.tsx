@@ -167,7 +167,7 @@ describe("0 B opt-in guarantee & client bundle budget", () => {
     const lazyRaw = new Uint8Array(await lazyOut.arrayBuffer());
     const lazyBr = brotliCompressSync(lazyRaw, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } });
     expect(stubBr.length).toBeLessThanOrEqual(900);
-    expect(lazyBr.length).toBeLessThanOrEqual(6220);
+    expect(lazyBr.length).toBeLessThanOrEqual(6230);
   });
 
   test("sites without Site.navigation ship 0 B navigation JS and never emit outlets or bloodjet-build", async () => {

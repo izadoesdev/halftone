@@ -443,6 +443,7 @@ const prefetchLinks = (site: Site, config: ResolvedConfig, endpointPaths?: reado
       : { href_matches: config.basePath + "/*" };
   const excludes: Record<string, unknown>[] = [
     { not: { href_matches: config.basePath + "/api/*" } },
+    { not: { href_matches: "/*\\?*bj_locale=*" } },
     { not: { selector_matches: "[download],[data-no-prefetch]" } },
   ];
   for (const ep of endpointPaths ?? []) {
