@@ -15,7 +15,7 @@ Requires Bun 1.5.0+. Every command is non-interactive, supports `--json`, and ex
 | --- | --- |
 | `bloodjet init [dir]` | Scaffold starter (`--agents` adds `AGENTS.md` and `CLAUDE.md` without overwriting). |
 | `bloodjet dev [dir]` | Live-reload server on `127.0.0.1:4381` (`PORT` / `--port`), dev MCP at `/_bloodjet/mcp`, browser error forwarding. |
-| `bloodjet check [dir]` | Build, type-check, and audit links, anchors, SEO, headings, canonicals, JSON-LD, and hreflang (`--fail-on error\|warning\|none`). |
+| `bloodjet check [dir]` | Type-check and audit links, SEO, headings, canonicals, JSON-LD, and hreflang without writing `dist/` (`--fail-on error\|warning\|none`). |
 | `bloodjet build [dir]` | Write `dist/` (`--target static\|server\|docker\|binary\|vercel`, `--fast`). |
 | `bloodjet start [dir]` | Serve `dist/` (`PORT`, `HOST`, `WORKERS=N\|max` on Linux, `--engine bun\|blood`). Never mounts `/_bloodjet/mcp`. |
 | `bloodjet typegen [dir]` | Write `.bloodjet/routes.d.ts` without building. |
