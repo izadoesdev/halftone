@@ -4,7 +4,8 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   const assetBase = devUrl.slice(0, -6);
   const [visit] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
   let current = failed ?? (visit?.serverTiming?.find(({ name }) => name === "bloodjet")?.description || undefined);
-  const parse = (html: string) => new DOMParser().parseFromString(html, "text/html").documentElement;
+  const domParser = typeof DOMParser === "function" ? new DOMParser() : null;
+  const parse = (html: string) => (domParser ?? new DOMParser()).parseFromString(html, "text/html").documentElement;
   const parsed = page.cloneNode(true) as HTMLElement;
   const activeTheme = (globalThis as { __bloodjetTheme?: { attr?: string } }).__bloodjetTheme;
   if (activeTheme) {
@@ -12,7 +13,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     parsed.removeAttribute("class");
     if (activeTheme.attr) parsed.removeAttribute(activeTheme.attr);
   }
-  let source = Promise.resolve(parsed);
+  let sourceElement: HTMLElement = parsed;
   type EnhEntry = { sig: string; tpl: HTMLElement; host: HTMLElement | null };
   const captureEnh = () =>
     [...document.body.querySelectorAll<HTMLElement>("template[data-e]")].map((tpl) => {
@@ -126,13 +127,8 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       .map((attr) => `${attr.name}=${attr.value}`)
       .sort()
       .join("\0");
-  const islandSig = (el: Element) => {
-    const id = el.getAttribute("data-island") ?? "";
-    const enh = el.getAttribute("data-e") ?? "";
-    const scope = el.getAttribute("data-scope") ?? "";
-    const props = el.getAttribute("data-props") ?? "";
-    return `${id}\0${enh}\0${scope}\0${props}`;
-  };
+  const islandSig = (element: Element) =>
+    ["data-island", "data-e", "data-scope", "data-props"].map((attr) => element.getAttribute(attr) ?? "").join("\0");
   let liveEnh: EnhEntry[] = document.body ? captureEnh() : [];
   const propsBagsSig = (root: Element) =>
     [...root.querySelectorAll("template[data-bj-p]")]
@@ -161,29 +157,37 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     return ranges;
   }
 
+  type SignatureKey = "outline" | "headOutline" | "attrSignature" | "propsBags";
+  const signatureCache = new WeakMap<HTMLElement, Partial<Record<SignatureKey, string>>>();
+  const cachedSignature = (root: HTMLElement, key: SignatureKey, compute: (el: HTMLElement) => string) => {
+    let entry = signatureCache.get(root);
+    if (!entry) {
+      entry = {};
+      signatureCache.set(root, entry);
+    }
+    return (entry[key] ??= compute(root));
+  };
+
+  function stripCommentIslands(root: HTMLElement) {
+    for (const { start, end } of topMarkerRanges(root)) {
+      while (start.nextSibling && start.nextSibling !== end) start.nextSibling.remove();
+    }
+  }
+
+  function clearElementContentAndAttrs(element: Element) {
+    element.textContent = "";
+    for (let i = element.attributes.length - 1; i >= 0; i--) {
+      element.removeAttribute(element.attributes[i].name);
+    }
+  }
+
   function outline(root: HTMLElement) {
     const copy = root.cloneNode(true) as HTMLElement;
-    copy.querySelector('[id="bloodjet-dev-panel"]')?.remove();
-    for (const el of copy.querySelectorAll("[data-island],[data-e],[data-bj-p],noscript")) {
-      el.textContent = "";
-    }
-    if (typeof document.createTreeWalker === "function") {
-      const walker = document.createTreeWalker(copy, 128);
-      const ranges: [Node, Node][] = [];
-      const stack: Node[] = [];
-      let node: Node | null;
-      while ((node = walker.nextNode())) {
-        const text = (node as Comment).data;
-        if (text.startsWith("$i:")) stack.push(node);
-        else if (text === "/$i" && stack.length) ranges.push([stack.pop()!, node]);
-      }
-      for (const [start, end] of ranges) {
-        while (start.nextSibling && start.nextSibling !== end) start.nextSibling.remove();
-      }
-    }
+    for (const el of copy.querySelectorAll('[id="bloodjet-dev-panel"],link[rel="modulepreload"]')) el.remove();
+    for (const el of copy.querySelectorAll("[data-island],[data-e],[data-bj-p],noscript")) el.textContent = "";
+    stripCommentIslands(copy);
     for (const el of styles(copy)) blankStyleNode(el);
     for (const el of copy.querySelectorAll(`[src^="${assetBase}"][type="module"]`)) el.removeAttribute("src");
-    for (const el of copy.querySelectorAll('link[rel="modulepreload"]')) el.remove();
     return copy.outerHTML;
   }
 
@@ -205,42 +209,40 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     return copy.outerHTML;
   }
 
-  function staticOutline(root: HTMLElement) {
+  function staticOutline(root: HTMLElement, hasMarkers = true, hasEnh = true) {
     const body = root.querySelector("body");
     if (!body) return "";
     const copy = body.cloneNode(true) as HTMLElement;
-    copy.querySelector("#bloodjet-error")?.remove();
-    for (const el of copy.querySelectorAll('[aria-live="polite"][role="status"]')) el.remove();
-    for (const el of copy.querySelectorAll("[data-bj-p]")) el.remove();
-    for (const tpl of copy.querySelectorAll("template[data-e]")) {
-      const host = tpl.nextElementSibling;
-      if (host) {
-        host.textContent = "";
-        for (const attr of [...host.attributes]) host.removeAttribute(attr.name);
-      }
-      tpl.remove();
+    for (const el of copy.querySelectorAll('#bloodjet-error,[aria-live="polite"][role="status"],[data-bj-p]')) {
+      el.remove();
     }
-    for (const el of copy.querySelectorAll("[data-bj-eh]")) {
-      el.textContent = "";
-      for (const attr of [...el.attributes]) el.removeAttribute(attr.name);
+    if (hasEnh) {
+      for (const tpl of copy.querySelectorAll("template[data-e]")) {
+        if (tpl.nextElementSibling) clearElementContentAndAttrs(tpl.nextElementSibling);
+        tpl.remove();
+      }
+      for (const el of copy.querySelectorAll("[data-bj-eh]")) clearElementContentAndAttrs(el);
     }
     for (const el of copy.querySelectorAll("[data-island],[data-e],noscript")) el.textContent = "";
     for (const el of copy.querySelectorAll("details,dialog")) el.removeAttribute("open");
-    if (typeof document.createTreeWalker === "function") {
-      const walker = document.createTreeWalker(copy, 128);
-      const ranges: [Node, Node][] = [];
-      const stack: Node[] = [];
-      let node: Node | null;
-      while ((node = walker.nextNode())) {
-        const text = (node as Comment).data;
-        if (text.startsWith("$i:")) stack.push(node);
-        else if (text === "/$i" && stack.length) ranges.push([stack.pop()!, node]);
-      }
-      for (const [start, end] of ranges) {
-        while (start.nextSibling && start.nextSibling !== end) start.nextSibling.remove();
+    if (hasMarkers) stripCommentIslands(copy);
+    return copy.outerHTML;
+  }
+
+  function syncStyles(liveStyles: HTMLElement[], nextStyles: HTMLElement[]): string | null {
+    for (let i = 0; i < liveStyles.length; i++) {
+      const currentStyle = liveStyles[i];
+      const nextStyle = nextStyles[i];
+      if (isInlinedStyle(currentStyle) && isInlinedStyle(nextStyle)) {
+        if (currentStyle.textContent !== nextStyle.textContent) currentStyle.textContent = nextStyle.textContent;
+        currentStyle.setAttribute("data-bloodjet-css", nextStyle.getAttribute("data-bloodjet-css") || "");
+      } else if (isInlinedStyle(currentStyle) !== isInlinedStyle(nextStyle)) {
+        return "stylesheet delivery mode changed";
+      } else {
+        swapLink(currentStyle, styleHref(nextStyle));
       }
     }
-    return copy.outerHTML;
+    return null;
   }
 
   function swapLink(link: HTMLElement, href: string, inlineCss?: string) {
@@ -269,8 +271,12 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   function patchBody(before: HTMLElement, after: HTMLElement): string | null {
     const nextBody = after.querySelector("body");
     if (!nextBody || !document.body) return "document body changed";
-    if (attrSignature(before) !== attrSignature(after)) return "html attributes changed";
-    if (headOutline(before) !== headOutline(after)) return "head elements changed";
+    if (
+      cachedSignature(before, "attrSignature", attrSignature) !== cachedSignature(after, "attrSignature", attrSignature)
+    )
+      return "html attributes changed";
+    if (cachedSignature(before, "headOutline", headOutline) !== cachedSignature(after, "headOutline", headOutline))
+      return "head elements changed";
     if (document.body.querySelector("script") || nextBody.querySelector("script")) {
       return "inline body script changed";
     }
@@ -279,13 +285,17 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     const liveIslands = [...document.body.querySelectorAll<HTMLElement>("[data-island]")];
     const nextIslands = [...nextBody.querySelectorAll<HTMLElement>("[data-island]")];
     if (liveIslands.length !== nextIslands.length) return "island count changed";
-    const liveBuckets = new Map<string, HTMLElement[]>();
-    for (const el of liveIslands) {
-      const sig = islandSig(el);
-      let list = liveBuckets.get(sig);
-      if (!list) liveBuckets.set(sig, (list = []));
-      list.push(el);
-    }
+    const bucketize = <T>(items: T[], keyOf: (item: T) => string) => {
+      const map = new Map<string, T[]>();
+      for (const item of items) {
+        const key = keyOf(item);
+        const list = map.get(key);
+        if (list) list.push(item);
+        else map.set(key, [item]);
+      }
+      return map;
+    };
+    const liveBuckets = bucketize(liveIslands, islandSig);
     const matchedEl = new Map<HTMLElement, HTMLElement>();
     for (const placeholder of nextIslands) {
       const list = liveBuckets.get(islandSig(placeholder));
@@ -293,36 +303,28 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       matchedEl.set(placeholder, list.shift()!);
     }
     const nextEnh = [...nextBody.querySelectorAll<HTMLElement>("template[data-e]")];
-    const activeEnh = liveEnh.filter((e) => e.tpl.isConnected || e.host?.isConnected);
+    const activeEnh = liveEnh.filter((entry) => entry.tpl.isConnected || entry.host?.isConnected);
     if (activeEnh.length !== nextEnh.length) return "island count changed";
-    const enhBuckets = new Map<string, EnhEntry[]>();
-    for (const e of activeEnh) {
-      let list = enhBuckets.get(e.sig);
-      if (!list) enhBuckets.set(e.sig, (list = []));
-      list.push(e);
-    }
+    const enhBuckets = bucketize(activeEnh, (entry) => entry.sig);
     const skipNextEnh = new Set<Element>();
     for (const placeholder of nextEnh) {
       const list = enhBuckets.get(islandSig(placeholder));
       if (!list?.length) return "island props or order changed";
-      const hit = list.shift()!;
-      if (hit.tpl.isConnected) matchedEl.set(placeholder, hit.tpl);
+      const match = list.shift()!;
+      if (match.tpl.isConnected) matchedEl.set(placeholder, match.tpl);
       else skipNextEnh.add(placeholder);
       const nextHost = placeholder.nextElementSibling as HTMLElement | null;
-      if (nextHost && hit.host) matchedEl.set(nextHost, hit.host);
+      if (nextHost && match.host) matchedEl.set(nextHost, match.host);
     }
 
     // 2. Match wrapperless comment-marker islands (<!--$i:...-->...<!--/$i-->) & props bags.
-    if (propsBagsSig(before) !== propsBagsSig(after)) return "island props or order changed";
+    if (cachedSignature(before, "propsBags", propsBagsSig) !== cachedSignature(after, "propsBags", propsBagsSig)) {
+      return "island props or order changed";
+    }
     const liveRanges = topMarkerRanges(document.body);
     const nextRanges = topMarkerRanges(nextBody);
     if (liveRanges.length !== nextRanges.length) return "island count changed";
-    const rangeBuckets = new Map<string, MarkerRange[]>();
-    for (const range of liveRanges) {
-      let list = rangeBuckets.get(range.key);
-      if (!list) rangeBuckets.set(range.key, (list = []));
-      list.push(range);
-    }
+    const rangeBuckets = bucketize(liveRanges, (range) => range.key);
     const matchedRange = new Map<Comment, { live: MarkerRange; nextEnd: Comment }>();
     for (const nextRange of nextRanges) {
       const list = rangeBuckets.get(nextRange.key);
@@ -348,14 +350,23 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         }
       }
     }
-    for (const attr of [...document.body.attributes]) {
-      if (!nextBody.hasAttribute(attr.name)) document.body.removeAttribute(attr.name);
-    }
-    for (const attr of [...nextBody.attributes]) {
-      if (document.body.getAttribute(attr.name) !== attr.value) {
-        document.body.setAttribute(attr.name, attr.value);
+    const syncAttrs = (liveElement: Element, nextElement: Element) => {
+      const liveAttrs = liveElement.attributes;
+      const nextAttrs = nextElement.attributes;
+      if (!liveAttrs.length && !nextAttrs.length) return;
+      const tag = liveElement.tagName.toLowerCase();
+      const keepOpen = tag === "details" || tag === "dialog";
+      for (let i = liveAttrs.length - 1; i >= 0; i--) {
+        const name = liveAttrs[i].name;
+        if (keepOpen && name === "open" && !nextElement.hasAttribute("open")) continue;
+        if (!nextElement.hasAttribute(name)) liveElement.removeAttribute(name);
       }
-    }
+      for (let i = 0; i < nextAttrs.length; i++) {
+        const attr = nextAttrs[i];
+        if (liveElement.getAttribute(attr.name) !== attr.value) liveElement.setAttribute(attr.name, attr.value);
+      }
+    };
+    syncAttrs(document.body, nextBody);
 
     // Snapshot live comment-marker slices before morphing.
     const liveSlices = new Map<Comment, Node[]>();
@@ -387,73 +398,94 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         : null;
     const winScroll: [number, number] =
       typeof window !== "undefined" ? [window.scrollX ?? 0, window.scrollY ?? 0] : [0, 0];
-    const openById = new Set<string>();
-    const formById = new Map<string, { val?: string; checked?: boolean; opts?: boolean[] }>();
-    const scrollById = new Map<string, [number, number]>();
+    type SavedElementState = {
+      open?: boolean;
+      value?: string;
+      checked?: boolean;
+      selectedOptions?: boolean[];
+      scroll?: [number, number];
+    };
+    const savedById = new Map<string, SavedElementState>();
     if (canMorph) {
-      for (const el of document.body.querySelectorAll<HTMLElement>("[id]")) {
-        const tag = el.tagName.toLowerCase();
-        if ((tag === "details" || tag === "dialog") && (el as HTMLDetailsElement).open) openById.add(el.id);
+      for (const element of document.body.querySelectorAll<HTMLElement>("[id]")) {
+        const tag = element.tagName.toLowerCase();
+        const savedState: SavedElementState = {};
+        if ((tag === "details" || tag === "dialog") && (element as HTMLDetailsElement).open) savedState.open = true;
         if (tag === "input") {
-          const inp = el as HTMLInputElement;
-          if (inp.type === "checkbox" || inp.type === "radio") formById.set(el.id, { checked: inp.checked });
-          else formById.set(el.id, { val: inp.value });
+          const input = element as HTMLInputElement;
+          if (input.type === "checkbox" || input.type === "radio") savedState.checked = input.checked;
+          else savedState.value = input.value;
         } else if (tag === "textarea") {
-          formById.set(el.id, { val: (el as HTMLTextAreaElement).value });
+          savedState.value = (element as HTMLTextAreaElement).value;
         } else if (tag === "select") {
-          const sel = el as HTMLSelectElement;
-          formById.set(el.id, { opts: [...sel.options].map((o) => o.selected) });
+          savedState.selectedOptions = [...(element as HTMLSelectElement).options].map((option) => option.selected);
         }
-        if (el.scrollTop || el.scrollLeft) scrollById.set(el.id, [el.scrollLeft, el.scrollTop]);
+        if (element.scrollTop || element.scrollLeft) savedState.scroll = [element.scrollLeft, element.scrollTop];
+        if (
+          savedState.open ||
+          savedState.value !== undefined ||
+          savedState.checked !== undefined ||
+          savedState.selectedOptions ||
+          savedState.scroll
+        ) {
+          savedById.set(element.id, savedState);
+        }
       }
     }
 
-    for (let i = 0; i < liveStyles.length; i++) {
-      const cur = liveStyles[i];
-      const target = nextStyles[i];
-      if (isInlinedStyle(cur) && isInlinedStyle(target)) {
-        if (cur.textContent !== target.textContent) cur.textContent = target.textContent;
-        cur.setAttribute("data-bloodjet-css", target.getAttribute("data-bloodjet-css") || "");
-      } else if (isInlinedStyle(cur) !== isInlinedStyle(target)) {
-        return "stylesheet delivery mode changed";
-      } else {
-        swapLink(cur, styleHref(target));
-      }
-    }
+    const styleError = syncStyles(liveStyles, nextStyles);
+    if (styleError) return styleError;
 
     const hasLiveIslands = matchedEl.size > 0 || matchedRange.size > 0;
-    const cloneChildren = (parent: Node, target: Element) => {
-      const kids = [...parent.childNodes];
-      for (let i = 0; i < kids.length; i++) {
-        const child = kids[i];
+
+    type Unit =
+      | { kind: "range"; start: Comment; nodes: Node[] }
+      | { kind: "island"; el: HTMLElement }
+      | { kind: "node"; node: ChildNode };
+
+    const toUnits = (parent: Node, isNext: boolean): Unit[] => {
+      const units: Unit[] = [];
+      const children = [...parent.childNodes];
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
         if (
           child.nodeType === 1 &&
-          (skipNextEnh.has(child as Element) ||
-            (child as Element).hasAttribute("data-bj-p") ||
-            ((child as Element).getAttribute("role") === "status" &&
-              (child as Element).getAttribute("aria-live") === "polite"))
+          ((child as Element).hasAttribute("data-bj-p") || (isNext && skipNextEnh.has(child as Element)))
         ) {
           continue;
         }
-        const rangeHit = child.nodeType === 8 ? matchedRange.get(child as Comment) : undefined;
-        if (rangeHit) {
-          for (const liveNode of liveSlices.get(rangeHit.live.start)!) target.append(liveNode);
-          while (i < kids.length && kids[i] !== rangeHit.nextEnd) i++;
+        if (child.nodeType === 8) {
+          if (isNext) {
+            const rangeMatch = matchedRange.get(child as Comment);
+            if (rangeMatch) {
+              units.push({
+                kind: "range",
+                start: rangeMatch.live.start,
+                nodes: liveSlices.get(rangeMatch.live.start)!,
+              });
+              while (i < children.length && children[i] !== rangeMatch.nextEnd) i++;
+              continue;
+            }
+          } else if (liveSliceStartSet.has(child)) {
+            const slice = liveSlices.get(child as Comment)!;
+            units.push({ kind: "range", start: child as Comment, nodes: slice });
+            const end = slice[slice.length - 1];
+            while (i < children.length && children[i] !== end) i++;
+            continue;
+          }
+        }
+        const liveIsland = isNext
+          ? matchedEl.get(child as HTMLElement)
+          : matchedLiveEls.has(child as HTMLElement)
+            ? (child as HTMLElement)
+            : undefined;
+        if (liveIsland) {
+          units.push({ kind: "island", el: liveIsland });
           continue;
         }
-        const liveEl = matchedEl.get(child as HTMLElement);
-        if (liveEl) {
-          target.append(liveEl);
-          continue;
-        }
-        if (!hasLiveIslands && typeof document.importNode === "function") {
-          target.append(document.importNode(child, true));
-          continue;
-        }
-        const copy = child.cloneNode(false);
-        if (child.childNodes?.length) cloneChildren(child, copy as Element);
-        target.append(copy);
+        units.push({ kind: "node", node: child });
       }
+      return units;
     };
 
     const cloneSingle = (child: ChildNode): Node => {
@@ -463,201 +495,151 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       return copy;
     };
 
-    type Unit =
-      | { kind: "range"; start: Comment; nodes: Node[] }
-      | { kind: "island"; el: HTMLElement }
-      | { kind: "node"; node: ChildNode };
-
-    const toUnits = (parent: Node, isNext: boolean): Unit[] => {
-      const out: Unit[] = [];
-      const kids = [...parent.childNodes];
-      for (let i = 0; i < kids.length; i++) {
-        const child = kids[i];
-        if (
-          child.nodeType === 1 &&
-          ((child as Element).hasAttribute("data-bj-p") || (isNext && skipNextEnh.has(child as Element)))
-        )
-          continue;
-        if (child.nodeType === 8) {
-          if (isNext) {
-            const hit = matchedRange.get(child as Comment);
-            if (hit) {
-              out.push({ kind: "range", start: hit.live.start, nodes: liveSlices.get(hit.live.start)! });
-              while (i < kids.length && kids[i] !== hit.nextEnd) i++;
-              continue;
-            }
-          } else if (liveSliceStartSet.has(child)) {
-            const slice = liveSlices.get(child as Comment)!;
-            out.push({ kind: "range", start: child as Comment, nodes: slice });
-            const end = slice[slice.length - 1];
-            while (i < kids.length && kids[i] !== end) i++;
-            continue;
-          }
+    const cloneChildren = (parent: Node, target: Element) => {
+      for (const unit of toUnits(parent, true)) {
+        if (unit.kind === "range") target.append(...unit.nodes);
+        else if (unit.kind === "island") target.append(unit.el);
+        else if (
+          (unit.node as Element).getAttribute?.("role") !== "status" ||
+          (unit.node as Element).getAttribute?.("aria-live") !== "polite"
+        ) {
+          target.append(cloneSingle(unit.node));
         }
-        if (child.nodeType === 1) {
-          if (isNext) {
-            const liveEl = matchedEl.get(child as HTMLElement);
-            if (liveEl) {
-              out.push({ kind: "island", el: liveEl });
-              continue;
-            }
-          } else if (matchedLiveEls.has(child as HTMLElement)) {
-            out.push({ kind: "island", el: child as HTMLElement });
-            continue;
-          }
-        }
-        out.push({ kind: "node", node: child });
-      }
-      return out;
-    };
-
-    const unitFirstNode = (u: Unit | undefined): Node | null =>
-      !u ? null : u.kind === "range" ? u.nodes[0] : u.kind === "island" ? u.el : u.node;
-
-    const removeUnit = (u: Unit) => {
-      if (u.kind === "node") (u.node as ChildNode).remove();
-    };
-
-    const syncAttrs = (liveEl: Element, nextEl: Element) => {
-      const tag = liveEl.tagName.toLowerCase();
-      const keepOpen = tag === "details" || tag === "dialog";
-      for (const attr of [...liveEl.attributes]) {
-        if (keepOpen && attr.name === "open" && !nextEl.hasAttribute("open")) continue;
-        if (!nextEl.hasAttribute(attr.name)) liveEl.removeAttribute(attr.name);
-      }
-      for (const attr of [...nextEl.attributes]) {
-        if (liveEl.getAttribute(attr.name) !== attr.value) liveEl.setAttribute(attr.name, attr.value);
       }
     };
 
-    const canMorphEl = (a: ChildNode, b: ChildNode): boolean => {
-      if (a.nodeType !== 1 || b.nodeType !== 1) return false;
-      const ea = a as Element;
-      const eb = b as Element;
-      if (ea.tagName !== eb.tagName) return false;
-      const ida = ea.getAttribute("id") ?? "";
-      const idb = eb.getAttribute("id") ?? "";
-      return ida === idb;
+    const unitFirstNode = (unit: Unit | undefined): Node | null =>
+      !unit ? null : unit.kind === "range" ? unit.nodes[0] : unit.kind === "island" ? unit.el : unit.node;
+
+    const removeUnit = (unit: Unit) => {
+      if (unit.kind === "node") (unit.node as ChildNode).remove();
+    };
+
+    const canMorphElement = (liveNode: ChildNode, nextNode: ChildNode): boolean => {
+      if (liveNode.nodeType !== 1 || nextNode.nodeType !== 1) return false;
+      const liveEl = liveNode as Element;
+      const nextEl = nextNode as Element;
+      return (
+        liveEl.tagName === nextEl.tagName && (liveEl.getAttribute("id") ?? "") === (nextEl.getAttribute("id") ?? "")
+      );
     };
 
     const morphChildren = (liveParent: Element, nextParent: Element) => {
+      const liveChildren = liveParent.childNodes;
+      const nextChildren = nextParent.childNodes;
+      if (!liveChildren.length && !nextChildren.length) return;
+      if (
+        liveChildren.length === 1 &&
+        nextChildren.length === 1 &&
+        liveChildren[0].nodeType === 3 &&
+        nextChildren[0].nodeType === 3
+      ) {
+        if (liveChildren[0].nodeValue !== nextChildren[0].nodeValue) {
+          liveChildren[0].nodeValue = nextChildren[0].nodeValue;
+        }
+        return;
+      }
       const liveUnits = toUnits(liveParent, false);
       const nextUnits = toUnits(nextParent, true);
-      let li = 0;
-      for (let ni = 0; ni < nextUnits.length; ni++) {
-        const nu = nextUnits[ni];
-        const lu = liveUnits[li];
-        const anchor = unitFirstNode(lu);
+      let liveIndex = 0;
+      for (let nextIndex = 0; nextIndex < nextUnits.length; nextIndex++) {
+        const nextUnit = nextUnits[nextIndex];
+        const liveUnit = liveUnits[liveIndex];
+        const anchor = unitFirstNode(liveUnit);
 
-        if (nu.kind === "range") {
-          if (lu?.kind === "range" && lu.start === nu.start) {
-            li++;
+        if (nextUnit.kind !== "node") {
+          const isSamePreservedUnit = (candidate: Unit | undefined) =>
+            candidate?.kind === nextUnit.kind &&
+            (nextUnit.kind === "range"
+              ? candidate.kind === "range" && candidate.start === nextUnit.start
+              : candidate.kind === "island" && candidate.el === nextUnit.el);
+          if (isSamePreservedUnit(liveUnit)) {
+            liveIndex++;
             continue;
           }
-          const idx = liveUnits.findIndex((u, k) => k > li && u.kind === "range" && u.start === nu.start);
-          if (idx !== -1) {
-            while (li < idx) {
-              if (liveUnits[li].kind === "node") removeUnit(liveUnits[li]);
-              li++;
-            }
-            li++;
+          const matchIndex = liveUnits.findIndex((candidate, idx) => idx > liveIndex && isSamePreservedUnit(candidate));
+          if (matchIndex !== -1) {
+            while (liveIndex < matchIndex) removeUnit(liveUnits[liveIndex++]);
+            liveIndex++;
             continue;
           }
-          for (const node of nu.nodes) liveParent.insertBefore(node, anchor);
-          continue;
-        }
-        if (nu.kind === "island") {
-          if (lu?.kind === "island" && lu.el === nu.el) {
-            li++;
-            continue;
+          if (nextUnit.kind === "range") {
+            for (const node of nextUnit.nodes) liveParent.insertBefore(node, anchor);
+          } else {
+            liveParent.insertBefore(nextUnit.el, anchor);
           }
-          const idx = liveUnits.findIndex((u, k) => k > li && u.kind === "island" && u.el === nu.el);
-          if (idx !== -1) {
-            while (li < idx) {
-              if (liveUnits[li].kind === "node") removeUnit(liveUnits[li]);
-              li++;
-            }
-            li++;
-            continue;
-          }
-          liveParent.insertBefore(nu.el, anchor);
           continue;
         }
 
         // Regular static node
-        if (lu?.kind === "node") {
-          if (lu.node.nodeType === nu.node.nodeType && (lu.node.nodeType === 3 || lu.node.nodeType === 8)) {
-            if (lu.node.nodeValue !== nu.node.nodeValue) lu.node.nodeValue = nu.node.nodeValue;
-            li++;
+        if (liveUnit?.kind === "node") {
+          if (
+            liveUnit.node.nodeType === nextUnit.node.nodeType &&
+            (liveUnit.node.nodeType === 3 || liveUnit.node.nodeType === 8)
+          ) {
+            if (liveUnit.node.nodeValue !== nextUnit.node.nodeValue) liveUnit.node.nodeValue = nextUnit.node.nodeValue;
+            liveIndex++;
             continue;
           }
-          if (canMorphEl(lu.node, nu.node)) {
-            const liveEl = lu.node as Element;
-            const nextEl = nu.node as Element;
+          if (canMorphElement(liveUnit.node, nextUnit.node)) {
+            const liveEl = liveUnit.node as Element;
+            const nextEl = nextUnit.node as Element;
             const tag = liveEl.tagName.toLowerCase();
             syncAttrs(liveEl, nextEl);
             if (tag === "textarea") {
-              const ta = liveEl as HTMLTextAreaElement;
-              if (ta.value === ta.defaultValue) {
+              const textarea = liveEl as HTMLTextAreaElement;
+              if (textarea.value === textarea.defaultValue) {
                 const nextText = nextEl.textContent ?? "";
-                if (ta.textContent !== nextText) ta.textContent = nextText;
+                if (textarea.textContent !== nextText) textarea.textContent = nextText;
               }
             } else {
               morphChildren(liveEl, nextEl);
             }
-            li++;
+            liveIndex++;
             continue;
           }
-          // Incompatible regular node: insert if lu matches the next desired unit, else replace lu in place.
-          const nextNu = nextUnits[ni + 1];
-          if (nextNu?.kind === "node" && canMorphEl(lu.node, nextNu.node)) {
-            liveParent.insertBefore(cloneSingle(nu.node), anchor);
+          // Incompatible regular node: insert if liveUnit matches the next desired unit, else replace liveUnit in place.
+          const lookaheadUnit = nextUnits[nextIndex + 1];
+          if (lookaheadUnit?.kind === "node" && canMorphElement(liveUnit.node, lookaheadUnit.node)) {
+            liveParent.insertBefore(cloneSingle(nextUnit.node), anchor);
           } else {
-            liveParent.insertBefore(cloneSingle(nu.node), anchor);
-            removeUnit(lu);
-            li++;
+            liveParent.insertBefore(cloneSingle(nextUnit.node), anchor);
+            removeUnit(liveUnit);
+            liveIndex++;
           }
           continue;
         }
-        // lu is an island or undefined: insert static node before anchor without touching the island!
-        liveParent.insertBefore(cloneSingle(nu.node), anchor);
+        // liveUnit is an island or undefined: insert static node before anchor without touching the island.
+        liveParent.insertBefore(cloneSingle(nextUnit.node), anchor);
       }
-      while (li < liveUnits.length) {
-        if (liveUnits[li].kind === "node") removeUnit(liveUnits[li]);
-        li++;
-      }
+      while (liveIndex < liveUnits.length) removeUnit(liveUnits[liveIndex++]);
     };
 
     if (canMorph) {
       morphChildren(document.body, nextBody);
       // Restore state if any keyed element was replaced during morph.
-      for (const id of openById) {
-        const el = document.getElementById(id) as HTMLDetailsElement | null;
-        if (el && !el.open) el.open = true;
-      }
-      for (const [id, st] of formById) {
-        const el = document.getElementById(id);
-        if (!el) continue;
-        const tag = el.tagName.toLowerCase();
-        if (tag === "input") {
-          const inp = el as HTMLInputElement;
-          if (st.checked !== undefined && inp.checked !== st.checked) inp.checked = st.checked;
-          if (st.val !== undefined && inp.value !== st.val) inp.value = st.val;
-        } else if (tag === "textarea" && st.val !== undefined) {
-          const ta = el as HTMLTextAreaElement;
-          if (ta.value !== st.val) ta.value = st.val;
-        } else if (tag === "select" && st.opts) {
-          const sel = el as HTMLSelectElement;
-          st.opts.forEach((selected, idx) => {
-            if (sel.options[idx] && sel.options[idx].selected !== selected) sel.options[idx].selected = selected;
+      for (const [id, savedState] of savedById) {
+        const element = document.getElementById(id);
+        if (!element) continue;
+        if (savedState.open && !(element as HTMLDetailsElement).open) (element as HTMLDetailsElement).open = true;
+        if (savedState.checked !== undefined && (element as HTMLInputElement).checked !== savedState.checked) {
+          (element as HTMLInputElement).checked = savedState.checked;
+        }
+        if (savedState.value !== undefined && (element as HTMLInputElement).value !== savedState.value) {
+          (element as HTMLInputElement).value = savedState.value;
+        }
+        if (savedState.selectedOptions) {
+          const options = (element as HTMLSelectElement).options;
+          savedState.selectedOptions.forEach((selected, index) => {
+            if (options[index] && options[index].selected !== selected) options[index].selected = selected;
           });
         }
-      }
-      for (const [id, [sx, sy]] of scrollById) {
-        const el = document.getElementById(id);
-        if (el && (el.scrollLeft !== sx || el.scrollTop !== sy)) {
-          el.scrollLeft = sx;
-          el.scrollTop = sy;
+        if (
+          savedState.scroll &&
+          (element.scrollLeft !== savedState.scroll[0] || element.scrollTop !== savedState.scroll[1])
+        ) {
+          element.scrollLeft = savedState.scroll[0];
+          element.scrollTop = savedState.scroll[1];
         }
       }
       if (activeSnap) {
@@ -687,7 +669,11 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       cloneChildren(nextBody, nextFragment);
       document.body.replaceChildren(...[...nextFragment.childNodes]);
     }
-    if (staticOutline(page) !== staticOutline(after)) return "static DOM verification mismatch";
+    const hasMarkers = liveRanges.length > 0 || nextRanges.length > 0;
+    const hasEnh = activeEnh.length > 0 || nextEnh.length > 0;
+    if (staticOutline(page, hasMarkers, hasEnh) !== staticOutline(after, hasMarkers, hasEnh)) {
+      return "static DOM verification mismatch";
+    }
     return null;
   }
 
@@ -699,17 +685,15 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   let pendingPush: { path: string; html: string } | null = null;
   type BloodjetGlobal = { $bloodjet?: { update(url: string): Promise<string | null> } };
 
+  const sendSocketMessage = (payload: Record<string, string>) => {
+    if (activeSocket?.readyState === 1) activeSocket.send(JSON.stringify(payload));
+  };
   function notifyAndReload(reason: string) {
-    if (activeSocket?.readyState === 1 && reason) {
-      activeSocket.send(JSON.stringify({ reloadReason: reason }));
-    }
+    if (reason) sendSocketMessage({ reloadReason: reason });
     location.reload();
   }
-
   function forwardClientError(text: string) {
-    if (activeSocket?.readyState === 1 && text) {
-      activeSocket.send(JSON.stringify({ clientError: text.slice(0, 800) }));
-    }
+    if (text) sendSocketMessage({ clientError: text.slice(0, 800) });
   }
   const notifyDevUpdate = () => {
     if (typeof dispatchEvent === "function") dispatchEvent(new Event("bloodjet:dev-update"));
@@ -718,7 +702,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     addEventListener("bloodjet:nav", (ev: Event) => {
       for (const el of page.querySelectorAll("style[data-bloodjet-live-css]")) el.remove();
       const html = (ev as CustomEvent<{ html?: string }>).detail?.html;
-      if (html) source = Promise.resolve(parse(html));
+      if (html) sourceElement = parse(html);
       liveEnh = captureEnh();
     });
     addEventListener("error", (event: ErrorEvent) => {
@@ -732,32 +716,28 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   }
 
   async function applyFastCss(pairs: [string, string, string?][]) {
-    let swapped = false;
-    const map = new Map(pairs.map(([oldHref, nextHref, inlineCss]) => [oldHref, { nextHref, inlineCss }]));
-    for (const link of styles(page)) {
-      const hit = map.get(styleHref(link));
-      if (!hit) continue;
-      if (isInlinedStyle(link) && hit.inlineCss !== undefined) {
-        link.textContent = hit.inlineCss;
-        link.setAttribute("data-bloodjet-css", hit.nextHref);
-      } else {
-        swapLink(link, hit.nextHref, hit.inlineCss);
-      }
-      swapped = true;
-    }
-    if (swapped) {
-      const prev = await source;
-      for (const link of styles(prev)) {
-        const hit = map.get(styleHref(link));
-        if (!hit) continue;
-        if (isInlinedStyle(link) && hit.inlineCss !== undefined) {
-          link.textContent = hit.inlineCss;
-          link.setAttribute("data-bloodjet-css", hit.nextHref);
+    const replacements = new Map(pairs.map(([oldHref, nextHref, inlineCss]) => [oldHref, { nextHref, inlineCss }]));
+    const applyToRoot = (root: HTMLElement, isLiveDocument: boolean) => {
+      let swappedAny = false;
+      for (const link of styles(root)) {
+        const replacement = replacements.get(styleHref(link));
+        if (!replacement) continue;
+        if (isInlinedStyle(link) && replacement.inlineCss !== undefined) {
+          link.textContent = replacement.inlineCss;
+          link.setAttribute("data-bloodjet-css", replacement.nextHref);
+        } else if (isLiveDocument) {
+          swapLink(link, replacement.nextHref, replacement.inlineCss);
         } else {
-          link.setAttribute("href", hit.nextHref);
+          link.setAttribute("href", replacement.nextHref);
         }
+        swappedAny = true;
       }
-      source = Promise.resolve(prev);
+      return swappedAny;
+    };
+    const swapped = applyToRoot(page, true);
+    if (swapped) {
+      applyToRoot(sourceElement, false);
+      signatureCache.delete(sourceElement);
       notifyDevUpdate();
     }
     return swapped;
@@ -765,7 +745,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
 
   async function applyFastHmr(pairs: [string, string][], cssPairs?: [string, string, string?][]) {
     if (cssPairs?.length) await applyFastCss(cssPairs);
-    const prev = await source;
+    const prev = sourceElement;
     const scriptNode = entryEl(page);
     const currentUrl = scriptNode?.getAttribute("src") ?? entry(prev);
     if (!currentUrl) return true;
@@ -777,7 +757,8 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     if (reason) return (notifyAndReload(reason), true);
     scriptNode?.setAttribute("src", nextUrl);
     entryEl(prev)?.setAttribute("src", nextUrl);
-    source = Promise.resolve(prev);
+    signatureCache.delete(prev);
+    sourceElement = prev;
     notifyDevUpdate();
     return true;
   }
@@ -795,7 +776,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         publicChanged = false;
         if (failed !== undefined) return notifyAndReload("recovered from error");
         if (reloadPublic && hasPublicStyle()) return notifyAndReload("public stylesheet changed");
-        const before = await source;
+        const before = sourceElement;
         const pushed = pendingPush;
         pendingPush = null;
         let nextHtml: string;
@@ -811,7 +792,11 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         const next = styles(after);
         if (next.length !== links.length) return notifyAndReload("stylesheet count changed");
         let patched = false;
-        if (outline(before) !== outline(after)) {
+        const hasBodyScript = Boolean(document.body?.querySelector("script") || after.querySelector("body script"));
+        if (
+          !hasBodyScript ||
+          cachedSignature(before, "outline", outline) !== cachedSignature(after, "outline", outline)
+        ) {
           const patchErr = patchBody(before, after);
           if (patchErr) return notifyAndReload(patchErr);
           patched = true;
@@ -844,20 +829,11 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
             }
           }
         }
-        source = Promise.resolve(after);
+        sourceElement = after;
         notifyDevUpdate();
         if (!patched) {
-          for (const [i, link] of links.entries()) {
-            const target = next[i];
-            if (isInlinedStyle(link) && isInlinedStyle(target)) {
-              if (link.textContent !== target.textContent) link.textContent = target.textContent;
-              link.setAttribute("data-bloodjet-css", target.getAttribute("data-bloodjet-css") || "");
-            } else if (isInlinedStyle(link) !== isInlinedStyle(target)) {
-              return notifyAndReload("stylesheet delivery mode changed");
-            } else {
-              swapLink(link, styleHref(target));
-            }
-          }
+          const styleError = syncStyles(links, next);
+          if (styleError) return notifyAndReload(styleError);
         }
       } while (queued);
     } finally {
@@ -866,13 +842,15 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   }
 
   let fastChain: Promise<void> = Promise.resolve();
+  let fastPending = 0;
   const enqueue = (task: () => Promise<void>) => {
-    fastChain = fastChain.then(task, task);
+    fastPending++;
+    fastChain = fastChain.then(task, task).finally(() => {
+      fastPending--;
+    });
   };
 
-  const sendPath = () => {
-    if (activeSocket?.readyState === 1) activeSocket.send(JSON.stringify({ path: location.pathname }));
-  };
+  const sendPath = () => sendSocketMessage({ path: location.pathname });
   if (typeof addEventListener === "function") addEventListener("bloodjet:nav", sendPath);
   function connect() {
     const socket = new WebSocket(new URL(devUrl, location.href));
@@ -915,7 +893,15 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
           return;
         }
       }
-      enqueue(() => update());
+      if (fastPending > 0 || running) {
+        enqueue(() => update());
+      } else {
+        // Start synchronously when idle to avoid a microtask hop, while chaining fastChain so subsequent HMR/CSS waits.
+        fastPending++;
+        fastChain = update().finally(() => {
+          fastPending--;
+        });
+      }
     };
     socket.onclose = () => {
       if (activeSocket === socket) activeSocket = undefined;
