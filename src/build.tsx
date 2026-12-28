@@ -1133,6 +1133,7 @@ export async function compile(
       : undefined;
   const manifest: Manifest = { routes: {}, assets: {}, ...(telemetry && { telemetry }) },
     paths = new Map<string, number>(),
+    prodJsSeeds = new Map<string, string[]>(),
     shapes = new Map<string, string>(),
     ciShapes = new Map<string, string>(),
     patterns: Files = new Map();
@@ -1175,9 +1176,9 @@ export async function compile(
     if (pending) {
       pending.inlineBytes = built.inlineBytes ?? 0;
     } else {
-      let js = built.inlineBytes ?? 0;
-      for (const u of built.urls ?? []) if (u.endsWith(".js")) js += files.get(toLocalKey(u))!.size;
-      paths.set(output, js);
+      paths.set(output, built.inlineBytes ?? 0);
+      const jsU = (built.urls ?? []).filter((u) => u.endsWith(".js")).map(toLocalKey);
+      if (jsU.length) prodJsSeeds.set(output, jsU);
     }
     (output.includes("[") ? patterns : files).set(output, built.blob);
   };
@@ -1279,9 +1280,8 @@ export async function compile(
         const idx = route.urls.indexOf(info.placeholder);
         if (idx !== -1) route.urls.splice(idx, 1, ...jsOnly);
       }
-      let js = info.inlineBytes;
-      for (const u of jsOnly) js += files.get(toLocalKey(u))!.size;
-      paths.set(output, js);
+      paths.set(output, info.inlineBytes);
+      if (jsOnly.length) prodJsSeeds.set(output, jsOnly.map(toLocalKey));
     }
   }
   for (const key of inlinedCssKeys) {
@@ -1397,8 +1397,12 @@ export async function compile(
     for (const [u, f] of builtNav.files) files.set(u, f);
     const navUrl = builtNav.urls.find((u) => u.endsWith(".js"))!;
     navBuild.navUrl = navUrl;
-    const navSize = files.get(toLocalKey(navUrl))!.size;
-    for (const [output, js] of paths) paths.set(output, js + navSize);
+    const navLocal = toLocalKey(navUrl);
+    for (const output of paths.keys()) {
+      const list = prodJsSeeds.get(output);
+      if (list) list.push(navLocal);
+      else prodJsSeeds.set(output, [navLocal]);
+    }
     const parts: string[] = [navUrl];
     for (const k of [...files.keys(), ...patterns.keys()].sort()) {
       const f = files.get(k) ?? patterns.get(k)!;
@@ -1685,20 +1689,17 @@ export async function compile(
   if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
   if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length)
     files.set(manifestPath, textBlob(JSON.stringify(manifest)));
-  const upToPages = new Map<string, number>();
+  const upToSeeds = new Map<string, string[]>();
   const isl = Object.entries(manifest.islands ?? {});
   for (const { page, output } of isl.length ? validatedPages : []) {
     const r = manifest.routes[output];
     if (!page.render && !r?.personal) continue;
     const tied = new Set(r?.clients);
-    const seen = new Set(r?.urls);
-    let extra = 0;
+    const seeds: string[] = [];
     for (const [k, urls] of isl) {
-      if (!tied.has(k))
-        for (const u of urls)
-          if (u.endsWith(".js") && !seen.has(u) && seen.add(u)) extra += files.get(toLocalKey(u))?.size ?? 0;
+      if (!tied.has(k)) for (const u of urls) if (u.endsWith(".js")) seeds.push(toLocalKey(u));
     }
-    if (extra) upToPages.set(output, (paths.get(output) ?? 0) + extra);
+    if (seeds.length) upToSeeds.set(output, seeds);
   }
   if (next)
     for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
@@ -1717,8 +1718,11 @@ export async function compile(
       build.publicPaths,
       fast ? 9 : 11,
       outputModes,
-      upToPages,
+      upToSeeds,
       config.localAssetPrefix,
+      outputToPathMap,
+      config.publicAssetPrefix,
+      prodJsSeeds,
     );
   if (!cache) await images.prune();
   const guard = secretGuard();

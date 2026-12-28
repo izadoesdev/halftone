@@ -3,6 +3,8 @@ import type { Files } from "./render";
 import { prepare } from "./delivery";
 import type { Site } from "./index";
 
+const jsScanner = new Bun.Transpiler({ loader: "js" });
+
 export async function reportBuild(
   root: string,
   files: Files,
@@ -11,14 +13,72 @@ export async function reportBuild(
   publicPaths?: Set<string>,
   quality?: number,
   modeReasons?: ReadonlyMap<string, string>,
-  upToPages?: ReadonlyMap<string, number>,
+  upToSeeds?: ReadonlyMap<string, readonly string[]>,
   assetPrefix = "/_bloodjet/",
+  displayPaths?: ReadonlyMap<string, string>,
+  publicAssetPrefix = assetPrefix,
+  prodJsSeeds?: ReadonlyMap<string, readonly string[]>,
 ) {
   const sizes = await prepare(root, files, quality);
   const external = new Set<string>();
 
   const origin = new URL(site.origin ?? "https://local.invalid").origin;
   const basePath = (site.basePath ?? "").replace(/\/$/, "");
+  const toLocal = (raw: string, base: string): string | null => {
+    if (publicAssetPrefix && raw.startsWith(publicAssetPrefix)) {
+      const k = assetPrefix + raw.slice(publicAssetPrefix.length).split(/[?#]/, 1)[0]!;
+      return files.has(k) ? k : null;
+    }
+    const url = URL.parse(raw, origin + base);
+    if (!url || !/^https?:$/.test(url.protocol) || url.origin !== origin) return null;
+    const p = basePath && url.pathname.startsWith(basePath + "/") ? url.pathname.slice(basePath.length) : url.pathname;
+    return files.has(p) ? p : null;
+  };
+
+  // Pre-scan all JS files once so transitive static + dynamic imports (chunks loaded by other chunks) are counted.
+  const jsDeps = new Map<string, string[]>();
+  const jsFiles = [...files.entries()].filter(([k]) => /\.m?js$/i.test(k));
+  await Promise.all(
+    jsFiles.map(async ([k, blob]) => {
+      const deps: string[] = [];
+      try {
+        for (const imp of jsScanner.scanImports(await blob.text())) {
+          if (!imp.path.startsWith(".") && !imp.path.startsWith("/") && !imp.path.startsWith(publicAssetPrefix))
+            continue;
+          const target = toLocal(imp.path, k);
+          if (target && target !== k) deps.push(target);
+        }
+      } catch {}
+      if (deps.length) jsDeps.set(k, deps);
+    }),
+  );
+
+  const sumTransitiveJs = (seeds: Iterable<string>) => {
+    const seen = new Set<string>();
+    const q: string[] = [];
+    let total = 0;
+    for (const s of seeds) {
+      if (files.has(s) && !seen.has(s)) {
+        seen.add(s);
+        q.push(s);
+      }
+    }
+    while (q.length) {
+      const cur = q.pop()!;
+      total += files.get(cur)?.size ?? 0;
+      const deps = jsDeps.get(cur);
+      if (deps) {
+        for (const d of deps) {
+          if (!seen.has(d)) {
+            seen.add(d);
+            q.push(d);
+          }
+        }
+      }
+    }
+    return total;
+  };
+
   if (publicPaths) {
     for (const name of [
       "/favicon.ico",
@@ -38,18 +98,19 @@ export async function reportBuild(
   const texts = await Promise.all(pageEntries.map(([file]) => files.get(file)!.text()));
 
   const tagRe = /<!--[^]*?-->|<(script|link)\b([^>]*)>/gi;
-  const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?/g;
 
   for (let i = 0; i < pageEntries.length; i++) {
-    const [file, baseJs] = pageEntries[i];
-    let js = baseJs;
+    const [file, inlineJs] = pageEntries[i];
     const path = file.replace(/index\.html$|\.html$/, "");
     const displayPath =
-      site.trailingSlash === false && path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+      displayPaths?.get(file) ??
+      (site.trailingSlash === false && path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path);
     const html = files.get(file)!;
     const text = texts[i];
     if (htmlTexts) htmlTexts.set(file, text);
     const initial = new Set([file]);
+    const scriptSeeds = new Set<string>(prodJsSeeds?.get(file));
     if (/<(?:script|link)\b/i.test(text)) {
       tagRe.lastIndex = 0;
       let m: RegExpExecArray | null;
@@ -75,51 +136,45 @@ export async function reportBuild(
           else if (name === "type") typeAttr = val.trim();
         }
         let target: string | undefined;
+        let isScriptRef = false;
         if (lowerTag === "script") {
           target = src;
+          isScriptRef = !typeAttr || /module|script$/i.test(typeAttr);
         } else if (rel !== undefined) {
           const relLower = rel.toLowerCase();
-          if (
-            relLower === "modulepreload" ||
-            (relLower === "preload" && asAttr?.toLowerCase() === "script") ||
-            relLower.split(/\s+/).includes("stylesheet")
-          ) {
+          if (relLower === "modulepreload" || (relLower === "preload" && asAttr?.toLowerCase() === "script")) {
+            target = href;
+            isScriptRef = true;
+          } else if (relLower.split(/\s+/).includes("stylesheet")) {
             target = href;
           }
         }
         if (!target) continue;
-        const url = URL.parse(target, origin + path);
-        if (!url || !/^https?:$/.test(url.protocol)) continue;
-        if (url.origin === origin) {
-          const p = url.pathname;
-          if (
-            !initial.has(p) &&
-            initial.add(p) &&
-            lowerTag === "script" &&
-            (!typeAttr || /module|script$/i.test(typeAttr))
-          ) {
-            const lp = basePath && p.startsWith(basePath + "/") ? p.slice(basePath.length) : p;
-            if (!lp.startsWith(assetPrefix)) js += files.get(lp)?.size ?? 0;
+        const localKey = toLocal(target, path);
+        if (localKey) {
+          initial.add(localKey);
+          if (isScriptRef && /\.m?js$/i.test(localKey) && (!prodJsSeeds || !localKey.startsWith(assetPrefix)))
+            scriptSeeds.add(localKey);
+        } else {
+          const url = URL.parse(target, origin + path);
+          if (url && /^https?:$/.test(url.protocol)) {
+            if (url.origin === origin) initial.add(url.pathname);
+            else if (lowerTag === "script") external.add(url.origin + url.pathname);
           }
-        } else if (lowerTag === "script") external.add(url.origin + url.pathname);
+        }
       }
     }
+    const js = inlineJs + sumTransitiveJs(scriptSeeds);
+    const extraSeeds = upToSeeds?.get(file);
+    const upTo =
+      extraSeeds && extraSeeds.length ? inlineJs + sumTransitiveJs([...scriptSeeds, ...extraSeeds]) : undefined;
     let transfer = 0;
     for (const url of initial) transfer += sizes.get(url) ?? 0;
     if (publicPaths) {
       const tag = modeReasons?.get(file);
       const label = tag ? `${displayPath} [${tag}]` : displayPath;
-      const up = upToPages?.get(file);
       console.log(
-        buildLine(
-          label,
-          html.size,
-          up === undefined ? js : up + js - baseJs,
-          transfer,
-          undefined,
-          undefined,
-          up !== undefined,
-        ),
+        buildLine(label, html.size, upTo === undefined ? js : upTo, transfer, undefined, undefined, upTo !== undefined),
       );
     }
     const cap = (n: number, max: number | undefined, k: string, opt: string) => {
