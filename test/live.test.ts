@@ -657,8 +657,43 @@ test("bloodjet init scaffolds a buildable site and refuses non-empty directories
   }
   using server = await start(target, 0);
   expect(await (await fetch(server.url)).text()).toContain("Hello from Bloodjet");
-  expect(await (await fetch(new URL("/about/", server.url))).text()).not.toContain('type="module"');
-  expect(await (await fetch(new URL("/hello/Ada/", server.url))).text()).toContain("Hello Ada");
+  const missing = await fetch(new URL("/missing/", server.url));
+  expect(missing.status).toBe(404);
+  expect(await missing.text()).not.toContain('type="module"');
+}, 25_000);
+
+test("starter passes bloodjet check after adding routes/blog/page.tsx, a form, and a computed redirect", async () => {
+  const { init } = await import("../src/init");
+  const { mkdir } = await import("node:fs/promises");
+  const { linkDir } = await import("./_platform");
+  const target = root + "/starter-ext";
+  await init(target);
+  await mkdir(target + "/node_modules", { recursive: true });
+  await linkDir(import.meta.dir + "/..", target + "/node_modules/bloodjet");
+  await linkDir(import.meta.dir + "/../node_modules/preact", target + "/node_modules/preact");
+  await mkdir(target + "/routes/blog", { recursive: true });
+  await Bun.write(
+    target + "/routes/blog/page.tsx",
+    `import { redirect, type Context } from "bloodjet";
+import { fail, Form, formAction, type FormResult } from "bloodjet/forms";
+export const meta = { title: "Blog" };
+export default function Blog(_req: Request, { result }: Context<string, FormResult>) {
+  return <main><h1>Blog</h1>{result?.ok && <p role="status">Saved</p>}<Form><input name="slug" /><button>Go</button></Form></main>;
+}
+export const action = formAction(
+  (d) => (String(d.slug ?? "").trim() ? { slug: String(d.slug).trim() } : fail({ slug: "Required" })),
+  ({ slug }) => { const dest: string = "/" + encodeURIComponent(slug) + "/"; return redirect(dest); },
+);
+`,
+  );
+  const res = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "check", target, "--json"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(res.exitCode, res.stdout.toString() + res.stderr.toString()).toBe(0);
+  const report = JSON.parse(res.stdout.toString());
+  expect(report.errors).toBe(0);
+  expect(report.warnings).toBe(0);
 }, 25_000);
 
 test("route precedence, fixed-route 405, middleware sync error catch and template literal default export", async () => {

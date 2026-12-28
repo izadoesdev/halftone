@@ -13,16 +13,17 @@ const DEPLOY_TARGETS = ["static", "server", "docker", "binary", "vercel"] as con
 
 const HELP = `Bloodjet ${version}
 
-Usage: bloodjet <command> [dir] [--port N] [--engine bun|blood] [--fast] [--json]
+Usage: bloodjet <command> [dir] [options]
 
-  init      Scaffold a starter site (--agents adds AGENTS.md safely)
-  dev       Live-reload dev server
-  build     Write site to dist/ (--fast uses Brotli Q9)
-  start     Serve dist/ (--engine blood for native static listener)
-  check     Audit dist/ for SEO, links, anchors, canonicals, JSON-LD, hreflang
-  indexnow  Submit URLs to IndexNow (opt-in)
+  init      Scaffold a starter site (--agents adds AGENTS.md only)
+  dev       Live-reload dev server (default 127.0.0.1:4381)
+  build     Write dist/ (--target static|server|docker|binary|vercel, --fast)
+  start     Serve dist/ (WORKERS=N|max on Linux, --engine bun|blood)
+  check     Build, type-check, and audit links, SEO, and headings
+  typegen   Generate .bloodjet/routes.d.ts without building
+  indexnow  Submit URLs to IndexNow (--key <key>)
 
-Directory defaults to ".". Override port with PORT or --port (4381); WORKERS=N|max on Linux.`;
+Options: --port N (or PORT), --json. Directory defaults to ".".`;
 
 function errorReason(message: string): string {
   if (/EADDRINUSE|Is port \d+ in use/i.test(message)) return "port_in_use";

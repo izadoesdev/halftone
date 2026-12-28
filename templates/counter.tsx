@@ -10,4 +10,4 @@ function Counter({ start = 0 }: { start?: number }) {
   );
 }
 
-export default island(import.meta, Counter, "idle");
+export default island(import.meta, Counter);

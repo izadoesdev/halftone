@@ -1,17 +1,17 @@
-# Bloodjet Project Instructions (bloodjet v{{VERSION}})
+# Bloodjet (v{{VERSION}})
 
-Read `node_modules/bloodjet/docs/index.md` (`routing-and-forms.md`, `seo-and-agents.md`, `cli-and-dev.md`) first.
+Commands: `bun run dev` (`127.0.0.1:4381`, MCP `POST /_bloodjet/mcp`), `bun run build`, `bun run start`, `bun run check` (`bloodjet check --json`: builds, type-checks, audits).
 
-## Commands
-- `bun run dev` — live-reload server (`http://127.0.0.1:4381`, dev MCP `POST /_bloodjet/mcp`)
-- `bun run build` — build `dist/` (HTML, `.md` twins, `llms.txt`, sitemaps; `--json` supported)
-- `bun run check` — `bun check`; `bunx bloodjet check --json` — SEO & link audit
+## Signatures
+- Entry: `site.tsx` (`{ pages } satisfies Site`), `routes/` (`page.tsx`, `layout.tsx`, `route.ts`), `api/*.ts` (`GET`, `POST`).
+- Pages: static `{ path: "/about/", meta: { title: "About" }, body: <h1>About</h1> }`; live adds `render(req, ctx)` and `action(req, ctx)`. Return or throw `redirect("/...")`, `notFound`, `unauthorized`, `forbidden`. Private: `meta: { robots: { index: false } }`.
+- Streaming: `<Defer fallback={<p>…</p>}>{async (signal) => <div />}</Defer>` (function child, not element).
+- Forms (`bloodjet/forms`): `<Form>`, `formAction(schema?, fn)`, `fail({ field: "msg" })`, `actions({ a, b })`.
+- Islands (`bloodjet`): own `.tsx` file, `export default island(import.meta, Comp)` (hooks in islands only).
+- Images: `<img src="./a.jpg" alt="" />` or `<Image src="./a.jpg" alt="" widths={[320, 640]} />`.
+- Sessions (`bloodjet/session`): `createSession({ secrets, store: "./sessions.sqlite" })`.
+- Realtime (`bloodjet/realtime`): `createRealtime().channel("room:[id]")`, `<Live channel={ch} params={{ id }} />`.
+- Uploads (`bloodjet/uploads`): `createUploader({ storage, maxBytes, accept, secret })`.
+- Env (`bloodjet/env`): `defineEnv({ server: { KEY: e.secret() }, public: { PUBLIC_X: e.string() } })`.
 
-## Conventions
-- Entry: `site.tsx` (or `src/site.tsx`), default-exporting `{ pages, ... } satisfies Site`.
-- Metadata: ONE `meta: Metadata` on `Site`, `Layout` (`withMeta`), `Page`, and `View` (never top-level `title`/`description`).
-- Routes: prefer lowercase and hyphens (`/about/`); other letters work unencoded (`/عن/`); dynamic `[id]`, `[...slug]`, `[[...slug]]` require `render`.
-- Control flow: return `redirect("/...")`, `notFound`, `unauthorized`, or `forbidden` (never throw).
-- Forms: `action(req, ctx)` on a live page; return validation data for `ctx.result`, `redirect(...)`, or `undefined` (303 PRG).
-- Islands: hook components live in their own `.tsx` file exporting `island(import.meta, Comp, "load"|"visible"|"idle"|"only")`; islands imported anywhere in the site are discovered automatically on live pages too.
-- SEO/Auth/MCP: JSON-LD in `bloodjet/seo`; `Site.middleware` wraps static/live pages, `.md` twins, `llms.txt`, and `api/*.ts` (scope with `{ match, handle }`, mark private routes `meta: { robots: { index: false } }`); app MCP in `bloodjet/mcp`.
+Docs: `node_modules/bloodjet/docs/index.md`
