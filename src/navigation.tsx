@@ -11,10 +11,11 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /** True when the request is a browser or Bloodjet prefetch/prerender (must never run side-effect handlers). */
 export function isPrefetchRequest(req: Request): boolean {
+  const h = req.headers;
   return (
-    req.headers.get("x-bloodjet-prefetch") === "1" ||
-    /\b(?:prefetch|prerender)\b/i.test(req.headers.get("sec-purpose") ?? "") ||
-    /\bprefetch\b/i.test(req.headers.get("purpose") ?? "")
+    h.get("x-bloodjet-prefetch") === "1" ||
+    /\b(?:prefetch|prerender)\b/i.test(h.get("sec-purpose") ?? "") ||
+    /\bprefetch\b/i.test(h.get("purpose") ?? "")
   );
 }
 
@@ -38,6 +39,73 @@ export function softNavRedirect(res: Response, req: Request): Response {
     headers.append("Set-Cookie", cookie);
   }
   return new Response(null, { status: 204, headers });
+}
+
+export const CSS_HEADER = "X-Bloodjet-Css";
+const INLINE_CSS_RX = /<style data-bloodjet-css="([^"]*)">[\s\S]*?<\/style>/g;
+
+/** Elide inline stylesheets already mounted in document.head on soft-nav requests. */
+export function slimSoftNavHtml(html: string, css: string): string {
+  if (!css) return html;
+  const have = new Set(css.split(","));
+  return html.replace(INLINE_CSS_RX, (m, u) => (have.has(u) ? `<style data-bloodjet-css="${u}"></style>` : m));
+}
+
+/** Wraps static HTML page handlers to elide already-loaded inline CSS on soft-nav requests. */
+export function createSoftNavStatic<C>(
+  assetFn: (c: C, b: Blob, h: Record<string, string>, s: number) => Promise<(r: Request) => Response>,
+  uncachedStore: C,
+) {
+  const lru = new Map<string, Promise<(r: Request) => Response>>();
+  return (path: string, file: Blob, hdrs: Record<string, string>, fullH: (r: Request) => Response) => {
+    let styles: string[] | undefined;
+    let isPublicStatic = false;
+    return (req: Request): Response | Promise<Response> => {
+      const css = isSoftNavRequest(req) ? req.headers.get("x-bloodjet-css") : null;
+      if (!css || css.length > 512) return fullH(req);
+      if (req.headers.get("if-none-match")) {
+        const res = fullH(req);
+        if (res.status === 304) return res;
+      }
+      const want = new Set(css.split(","));
+      const serveFor = (list: string[], raw?: string): Response | Promise<Response> => {
+        const matched = list.filter((u) => want.has(u));
+        if (!matched.length) return fullH(req);
+        const canon = matched.join(",");
+        const key = path + "\0" + canon;
+        let p = lru.get(key);
+        if (!p) {
+          if (lru.size >= 128) lru.delete(lru.keys().next().value!);
+          p = (raw !== undefined ? Promise.resolve(raw) : file.text()).then((html) => {
+            const slim = slimSoftNavHtml(html, canon);
+            if (slim.length >= html.length) return fullH;
+            const Vary = (hdrs.Vary ? hdrs.Vary + ", " : "") + "X-Bloodjet-Nav, X-Bloodjet-Css";
+            const sh: Record<string, string> = {
+              ...hdrs,
+              "Cache-Control": "private, no-store",
+              "CDN-Cache-Control": "no-store",
+              "Surrogate-Control": "no-store",
+              Vary,
+              ...(isPublicStatic && !/private|no-store/i.test(hdrs["Cache-Control"] ?? "")
+                ? { [CSS_HEADER]: "1" }
+                : {}),
+            };
+            return assetFn(uncachedStore, new Blob([slim], { type: "text/html;charset=utf-8" }), sh, 200);
+          });
+          lru.set(key, p);
+        }
+        return p.then((h) => h(req));
+      };
+      if (styles !== undefined) return serveFor(styles);
+      return file.text().then((raw) => {
+        const found: string[] = [];
+        for (const m of raw.matchAll(INLINE_CSS_RX)) if (m[1] && !found.includes(m[1])) found.push(m[1]);
+        styles = found;
+        isPublicStatic = raw.includes('data-cache="1"');
+        return serveFor(found, raw);
+      });
+    };
+  };
 }
 
 export interface Router {
@@ -71,32 +139,16 @@ function clientNav(): (Router & { basePath?: string }) | undefined {
   return isBrowser ? (window as NavWindow).__bloodjetNav : undefined;
 }
 
-function normalizeSearch(search?: string): string {
-  if (!search) return "";
-  return search.startsWith("?") ? search : `?${search}`;
-}
-
-function splitSegments(pathname: string): string[] {
-  const clean = pathname.split(/[?#]/, 1)[0] ?? "";
-  return clean.split("/").filter(Boolean);
-}
-
-function toResolvedState(value: NavigationState, router?: Router): ResolvedState {
-  const pathname = value.pathname || "/";
+function toResolvedState(v: NavigationState, router?: Router): ResolvedState {
+  const pathname = v.pathname || "/";
+  const s = v.search;
   return {
     pathname,
-    search: normalizeSearch(value.search),
-    params: value.params ?? {},
-    segments: value.segments ? [...value.segments] : splitSegments(pathname),
+    search: !s ? "" : s[0] === "?" ? s : "?" + s,
+    params: v.params ?? {},
+    segments: v.segments ? [...v.segments] : (pathname.split(/[?#]/, 1)[0] ?? "").split("/").filter(Boolean),
     router,
   };
-}
-
-function stripBasePath(pathname: string, basePath: string): string {
-  if (!basePath) return pathname;
-  if (pathname === basePath) return "/";
-  if (pathname.startsWith(basePath + "/")) return pathname.slice(basePath.length);
-  return pathname;
 }
 
 function readDomState(): ResolvedState {
@@ -109,45 +161,19 @@ function readDomState(): ResolvedState {
       params = JSON.parse(rawParams) as Record<string, string>;
     } catch {}
   }
-  return toResolvedState({
-    pathname: stripBasePath(location.pathname, basePath),
-    search: location.search,
-    params,
-  });
+  const p = location.pathname;
+  const pathname = !basePath ? p : p === basePath ? "/" : p.startsWith(basePath + "/") ? p.slice(basePath.length) : p;
+  return toResolvedState({ pathname, search: location.search, params });
 }
 
 const fallbackRouter: Router = {
-  push(href, opts) {
-    const nav = clientNav();
-    if (nav) return nav.push(href, opts);
-    if (isBrowser) location.assign(href);
-  },
-  replace(href, opts) {
-    const nav = clientNav();
-    if (nav) return nav.replace(href, opts);
-    if (isBrowser) location.replace(href);
-  },
-  back() {
-    const nav = clientNav();
-    if (nav) nav.back();
-    else if (isBrowser) history.back();
-  },
-  forward() {
-    const nav = clientNav();
-    if (nav) nav.forward();
-    else if (isBrowser) history.forward();
-  },
-  refresh() {
-    const nav = clientNav();
-    if (nav) return nav.refresh();
-    if (isBrowser) location.reload();
-  },
-  prefetch(href) {
-    return clientNav()?.prefetch(href);
-  },
-  invalidate() {
-    clientNav()?.invalidate();
-  },
+  push: (h, o) => clientNav()?.push(h, o) ?? (isBrowser ? location.assign(h) : undefined),
+  replace: (h, o) => clientNav()?.replace(h, o) ?? (isBrowser ? location.replace(h) : undefined),
+  back: () => (clientNav() ? clientNav()!.back() : isBrowser && history.back()),
+  forward: () => (clientNav() ? clientNav()!.forward() : isBrowser && history.forward()),
+  refresh: () => clientNav()?.refresh() ?? (isBrowser ? location.reload() : undefined),
+  prefetch: (h) => clientNav()?.prefetch(h),
+  invalidate: () => clientNav()?.invalidate(),
 };
 
 const navCtxKey = Symbol.for("bloodjet.NavigationContext");
@@ -277,51 +303,38 @@ export type FormProps = Omit<JSX.IntrinsicElements["form"], "action" | "method">
     method?: "get" | "post" | "GET" | "POST";
   };
 
-function navDataAttrs(opts: NavElementOptions, pending: boolean, ariaBusy: unknown) {
-  return {
-    "data-bj-replace": opts.replace ? "" : undefined,
-    "data-bj-scroll": opts.scroll === false ? "false" : undefined,
-    "data-bj-reload": opts.reload ? "" : undefined,
-    "aria-busy": pending ? "true" : (ariaBusy as "true" | "false" | undefined),
-  };
+function renderNavEl(
+  Tag: "a" | "form",
+  { replace, scroll = true, reload, children, ...rest }: NavElementOptions & Record<string, unknown>,
+  extra: Record<string, unknown>,
+) {
+  const ref = isBrowser ? useRef<HTMLElement>(null) : null;
+  const status = usePending(ref);
+  return (
+    <PendingContext.Provider value={status}>
+      <Tag
+        {...(rest as object)}
+        ref={ref as never}
+        {...extra}
+        data-bj-replace={replace ? "" : undefined}
+        data-bj-scroll={scroll === false ? "false" : undefined}
+        data-bj-reload={reload ? "" : undefined}
+        aria-busy={status.pending ? "true" : (rest["aria-busy"] as "true" | "false" | undefined)}
+      >
+        {children as ComponentChildren}
+      </Tag>
+    </PendingContext.Provider>
+  );
 }
 
 /** Progressive semantic `<a>`. Works with 0 B JS; upgrades when `Site.navigation` is enabled. */
-export function Link({ href, prefetch = "intent", replace, scroll = true, reload, children, ...rest }: LinkProps) {
-  const ref = isBrowser ? useRef<HTMLAnchorElement>(null) : null;
-  const status = usePending(ref);
-  return (
-    <PendingContext.Provider value={status}>
-      <a
-        {...rest}
-        ref={ref}
-        href={href}
-        data-no-prefetch={prefetch === false ? "" : undefined}
-        {...navDataAttrs({ replace, scroll, reload }, status.pending, rest["aria-busy"])}
-      >
-        {children}
-      </a>
-    </PendingContext.Provider>
-  );
+export function Link({ href, prefetch = "intent", ...rest }: LinkProps) {
+  return renderNavEl("a", rest, { href, "data-no-prefetch": prefetch === false ? "" : undefined });
 }
 
 /** Progressive semantic `<form>`. Works with 0 B JS; upgrades when `Site.navigation` is enabled. */
-export function Form({ action, method = "get", replace, scroll = true, reload, children, ...rest }: FormProps) {
-  const ref = isBrowser ? useRef<HTMLFormElement>(null) : null;
-  const status = usePending(ref);
-  return (
-    <PendingContext.Provider value={status}>
-      <form
-        {...rest}
-        ref={ref}
-        action={action}
-        method={method.toLowerCase() === "post" ? "post" : "get"}
-        {...navDataAttrs({ replace, scroll, reload }, status.pending, rest["aria-busy"])}
-      >
-        {children}
-      </form>
-    </PendingContext.Provider>
-  );
+export function Form({ action, method = "get", ...rest }: FormProps) {
+  return renderNavEl("form", rest, { action, method: method.toLowerCase() === "post" ? "post" : "get" });
 }
 
 type ProviderEntry = { host: unknown; wrap: (children: ComponentChildren) => ComponentChildren };

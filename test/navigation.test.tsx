@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 import { describe, expect, test } from "bun:test";
+import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
@@ -17,6 +18,7 @@ import {
   NAV_HEADER,
   NavigationProvider,
   REDIRECT_HEADER,
+  slimSoftNavHtml,
   softNavRedirect,
   useFormStatus,
   useLinkStatus,
@@ -689,4 +691,239 @@ test("NavigationContext never collides with Islands __cC0 inside Bun.ModuleGraph
     (inner.Islands as unknown as Record<string, unknown>).__c ??
     (inner.Islands as unknown as Record<string, unknown>)._id;
   expect(navId).not.toBe(islId);
+});
+
+describe("soft-nav CSS elision, CDN safety, made-up headers, and A->B->A CSS restore", () => {
+  test("CDN safety: Vary-ignoring shared cache never stores trimmed response and made-up headers bypass trim", async () => {
+    const sample =
+      '<html><head><style data-bloodjet-css="/_bloodjet/a.css">body{color:red}</style>' +
+      '<style data-bloodjet-css="/_bloodjet/b.css">h1{margin:0}</style></head><body>hi</body></html>';
+    const slim = slimSoftNavHtml(sample, "/_bloodjet/a.css");
+    expect(slim).toContain('<style data-bloodjet-css="/_bloodjet/a.css"></style>');
+    expect(slim).toContain('<style data-bloodjet-css="/_bloodjet/b.css">h1{margin:0}</style>');
+    expect(slimSoftNavHtml(sample, "")).toBe(sample);
+
+    const dir = tmpDir("slim-cdn");
+    let srv: Awaited<ReturnType<typeof start>> | undefined;
+    try {
+      writeFileSync(
+        dir + "/style.css",
+        "body{background:#fff;color:#111}" +
+          Array.from({ length: 80 }, (_, i) => `.pad-${i}{margin:${i}px;padding:${i}px}`).join(""),
+      );
+      writeFileSync(
+        dir + "/site.tsx",
+        `import type { Site } from "${repoRoot}/src/index";
+export default {
+  style: "./style.css",
+  navigation: true,
+  pages: [
+    { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+    { path: "/next/", meta: { title: "Next" }, body: <main><h1>Next</h1></main> },
+  ],
+} satisfies Site;
+`,
+      );
+      await publish(dir);
+      srv = await start(dir, 0);
+      const base = `http://127.0.0.1:${srv.port}`;
+      const probe = await (await fetch(base + "/next/")).text();
+      const cssUrl = probe.match(/data-bloodjet-css="([^"]+)"/)![1]!;
+
+      // Simulate a shared CDN cache that completely IGNORES Vary, obeying only Cache-Control / CDN-Cache-Control
+      const cdnCache = new Map<string, { status: number; body: string }>();
+      const cdnFetch = async (path: string, headers: Record<string, string> = {}) => {
+        const hit = cdnCache.get(path);
+        if (hit) return { ...hit, fromCdn: true };
+        const res = await fetch(base + path, { headers });
+        const body = await res.text();
+        const cc = (res.headers.get("cache-control") ?? "") + " " + (res.headers.get("cdn-cache-control") ?? "");
+        const storable = !/\b(?:private|no-store)\b/i.test(cc);
+        if (storable && res.status === 200) cdnCache.set(path, { status: res.status, body });
+        return { status: res.status, body, headers: res.headers, fromCdn: false };
+      };
+
+      // 1) Soft-nav request with matching CSS gets trimmed HTML marked private/no-store + CDN-Cache-Control: no-store
+      const soft = await cdnFetch("/next/", { [NAV_HEADER]: "1", "X-Bloodjet-Css": cssUrl });
+      expect(soft.status).toBe(200);
+      expect(soft.body.length).toBeLessThan(probe.length - 1000);
+      expect(soft.headers!.get("cache-control")).toContain("private");
+      expect(soft.headers!.get("cache-control")).toContain("no-store");
+      expect(soft.headers!.get("cdn-cache-control")).toBe("no-store");
+      expect(soft.headers!.get("surrogate-control")).toBe("no-store");
+      expect(soft.headers!.get("x-bloodjet-css")).toBe("1");
+      expect(cdnCache.has("/next/")).toBe(false);
+
+      // 2) Normal visitor behind the Vary-ignoring CDN receives FULL styled HTML (never unstyled!)
+      const normal = await cdnFetch("/next/");
+      expect(normal.body).toBe(probe);
+      expect(normal.body).toContain(".pad-79");
+
+      // 3) Made-up / oversized X-Bloodjet-Css headers bypass trimming completely (returning full HTML directly)
+      const fake = await fetch(base + "/next/", {
+        headers: { [NAV_HEADER]: "1", "X-Bloodjet-Css": "/_bloodjet/made-up-12345.css" },
+      });
+      expect(await fake.text()).toBe(probe);
+      const huge = await fetch(base + "/next/", {
+        headers: { [NAV_HEADER]: "1", "X-Bloodjet-Css": `${cssUrl},` + "x".repeat(600) },
+      });
+      expect(await huge.text()).toBe(probe);
+    } finally {
+      srv?.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("A->B->A with different per-page inline CSS and prefetch ON preserves shell state and restores A's styles without reload", async () => {
+    if (skipIfNoChromium("navigation A->B->A CSS restore")) return;
+    const dir = tmpDir("css-aba");
+    const userDataDir = `/tmp/bj-aba-chrome-${Bun.randomUUIDv7()}`;
+    let srv: Awaited<ReturnType<typeof start>> | undefined;
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      writeFileSync(
+        dir + "/a.css",
+        "#box-a{color:rgb(220, 38, 38)}" + Array.from({ length: 40 }, (_, i) => `.a${i}{margin:${i}px}`).join(""),
+      );
+      writeFileSync(
+        dir + "/b.css",
+        "#box-b{color:rgb(37, 99, 235)}" + Array.from({ length: 40 }, (_, i) => `.b${i}{padding:${i}px}`).join(""),
+      );
+      writeFileSync(
+        dir + "/shell.tsx",
+        `import { useState } from "preact/hooks";
+import { island } from "${repoRoot}/src/index";
+function Shell() {
+  const [n, setN] = useState(0);
+  return <header><button id="bump" onClick={() => setN((x) => x + 1)}>shell:{n}</button><a id="go-a" href="/">A</a><a id="go-b" href="/b/">B</a></header>;
+}
+export default island(import.meta, Shell, "load");
+`,
+      );
+      writeFileSync(
+        dir + "/site.tsx",
+        `import type { Site } from "${repoRoot}/src/index";
+import Shell from "./shell";
+export default {
+  navigation: { prefetch: true, viewTransitions: true },
+  layout: ({ children }) => <div><Shell /><main>{children}</main></div>,
+  pages: [
+    { path: "/", style: "./a.css", meta: { title: "Page A" }, body: <div id="box-a">Page A</div> },
+    { path: "/b/", style: "./b.css", meta: { title: "Page B" }, body: <div id="box-b">Page B</div> },
+  ],
+} satisfies Site;
+`,
+      );
+      await publish(dir);
+      srv = await start(dir, 0);
+      proc = Bun.spawn(
+        [
+          CHROMIUM_BIN!,
+          "--headless=new",
+          "--no-sandbox",
+          "--disable-gpu",
+          "--disable-dev-shm-usage",
+          "--disable-extensions",
+          "--no-first-run",
+          "--disable-background-networking",
+          `--user-data-dir=${userDataDir}`,
+          "--remote-debugging-port=0",
+          "about:blank",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let wsUrl = "";
+      while (!wsUrl) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value);
+        const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) wsUrl = m[1]!;
+      }
+      reader.releaseLock();
+      const cdpPort = new URL(wsUrl).port;
+      const tab = (await (
+        await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, { method: "PUT" })
+      ).json()) as {
+        webSocketDebuggerUrl: string;
+      };
+      const ws = new WebSocket(tab.webSocketDebuggerUrl);
+      await new Promise<void>((res, rej) => {
+        ws.onopen = () => res();
+        ws.onerror = rej;
+      });
+      let seq = 1;
+      const cdp = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const id = seq++;
+          const onMsg = (ev: MessageEvent) => {
+            const msg = JSON.parse(String(ev.data)) as {
+              id?: number;
+              result?: Record<string, unknown>;
+              error?: unknown;
+            };
+            if (msg.id !== id) return;
+            ws.removeEventListener("message", onMsg);
+            if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+            else resolve(msg.result ?? {});
+          };
+          ws.addEventListener("message", onMsg);
+          ws.send(JSON.stringify({ id, method, params }));
+        });
+      const evalJs = async <T,>(expression: string): Promise<T> => {
+        const r = (await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
+          result?: { value: T };
+        };
+        return r.result!.value;
+      };
+      await cdp("Page.enable");
+      await cdp("Page.navigate", { url: `http://127.0.0.1:${srv.port}/` });
+      for (let i = 0; i < 60; i++) {
+        if (await evalJs<boolean>('Boolean(document.getElementById("bump"))')) break;
+        await Bun.sleep(50);
+      }
+      // Wait so idle prefetch warms "/" with empty a.css in staticCache!
+      await Bun.sleep(400);
+      await evalJs(
+        'window.__soft = 1; document.getElementById("bump").click(); document.getElementById("bump").click();',
+      );
+      await Bun.sleep(50);
+      // A -> B (removes a.css, adds b.css)
+      await evalJs('document.getElementById("go-b").click()');
+      for (let i = 0; i < 60; i++) {
+        if ((await evalJs<string>("location.pathname")) === "/b/") break;
+        await Bun.sleep(50);
+      }
+      await Bun.sleep(100);
+      const onB = await evalJs<{ color: string; shell: string; soft: number }>(`({
+        color: getComputedStyle(document.getElementById("box-b")).color,
+        shell: document.getElementById("bump").textContent || "",
+        soft: window.__soft || 0,
+      })`);
+      expect(onB).toEqual({ color: "rgb(37, 99, 235)", shell: "shell:2", soft: 1 });
+
+      // B -> A (must restore a.css from seenCss WITHOUT full reload, keeping shell:2 and window.__soft!)
+      await evalJs('document.getElementById("go-a").click()');
+      for (let i = 0; i < 60; i++) {
+        if ((await evalJs<string>("location.pathname")) === "/") break;
+        await Bun.sleep(50);
+      }
+      await Bun.sleep(100);
+      const backA = await evalJs<{ color: string; shell: string; soft: number }>(`({
+        color: getComputedStyle(document.getElementById("box-a")).color,
+        shell: document.getElementById("bump").textContent || "",
+        soft: window.__soft || 0,
+      })`);
+      ws.close();
+      expect(backA).toEqual({ color: "rgb(220, 38, 38)", shell: "shell:2", soft: 1 });
+    } finally {
+      proc?.kill(9);
+      srv?.stop(true);
+      rmSafe(userDataDir);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

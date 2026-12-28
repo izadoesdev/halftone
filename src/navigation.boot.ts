@@ -1,7 +1,7 @@
 import type { NavigationClientOptions, NavigationController } from "./navigation.client";
 
 type BootableController = NavigationController & {
-  _handle?: (event: NavigateEvent) => Promise<void>;
+  _handle?: (event: NavigateEvent, fromIndex?: number) => Promise<void>;
 };
 
 /**
@@ -76,6 +76,7 @@ export function bootNavigation(opts: NavigationClientOptions = {}): void {
     if (source?.closest("[data-bj-reload]")) return;
     if (source instanceof HTMLAnchorElement && source.relList.contains("external")) return;
 
+    const fromIndex = nav.currentEntry?.index ?? 0;
     const mode = source?.getAttribute("data-bj-scroll") === "false" ? "manual" : "after-transition";
 
     navEvent.intercept({
@@ -83,7 +84,7 @@ export function bootNavigation(opts: NavigationClientOptions = {}): void {
       focusReset: mode,
       handler: async () => {
         const controller = await load();
-        await controller._handle?.(navEvent);
+        await controller._handle?.(navEvent, fromIndex);
       },
     });
   };
@@ -93,9 +94,7 @@ export function bootNavigation(opts: NavigationClientOptions = {}): void {
   document.addEventListener("pointerdown", onTouch);
   nav.addEventListener("navigate", onEarlyNavigate);
 
-  if ("requestIdleCallback" in window) {
-    requestIdleCallback(() => void load(), { timeout: 1500 });
-  } else {
-    setTimeout(() => void load(), 1500);
-  }
+  const kick = () => setTimeout(() => void load(), 0);
+  if (document.readyState === "complete") kick();
+  else window.addEventListener("load", kick, { once: true });
 }

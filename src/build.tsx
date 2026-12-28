@@ -265,7 +265,8 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
       `(await import(${lazySpec})).default(${lazyArgs})}catch(x){${lazyErr}}});` +
       `const all=()=>list.forEach(mount);`;
     if (mode === "idle") {
-      body += 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}}';
+      const ic = 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all)';
+      body += (nav ? "if(root!==document)all();else " : "") + ic + ";}}";
     } else if (mode.startsWith("media:")) {
       const mqStr = JSON.stringify(mode.slice(6));
       body +=

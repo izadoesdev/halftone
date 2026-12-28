@@ -8,7 +8,7 @@ import { organization, person, profilePage, ref, webSite } from "../src/jsonld";
 import { createMcpHandler, defineTool } from "../src/mcp";
 import { resolveMetadata } from "../src/seo";
 import { start } from "../src/serve";
-import { linkDirSync, rmSafe } from "./_platform";
+import { linkDirSync, rmSafe, CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
 
 const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
 const dirs: string[] = [];
@@ -421,7 +421,7 @@ test("bloodjet check: deliberate OG title/desc allowed, og:url mismatch/dangling
   expect(broken.some((d) => d.includes("/private-live.md"))).toBe(true);
 });
 
-test("Site.navigation emits head-syncing script only when enabled and syncs title, description, canonical, social, and JSON-LD", async () => {
+test("Site.navigation syncs title, description, canonical, social tags, and JSON-LD in a real browser after a page change", async () => {
   const dir = makeProject(
     "nav-head-sync",
     `
@@ -432,35 +432,140 @@ test("Site.navigation emits head-syncing script only when enabled and syncs titl
     export default {
       origin,
       navigation: true,
-      meta: { title: { default: "Nadia", template: "%s — Nadia" }, description: "Home desc." },
+      meta: {
+        title: { default: "Nadia", template: "%s — Nadia" },
+        description: "Home desc.",
+        twitter: { card: "summary", title: "Nadia Home" },
+      },
       pages: [
         {
           path: "/",
           meta: { jsonLd: webSite({ name: "Nadia", url: origin, author: ref(author) }) },
-          body: <main><h1>Home</h1><a href="/about/">About</a></main>,
+          body: <main><h1>Home</h1><a id="go-about" href="/about/">About</a></main>,
         },
         {
           path: "/about/",
-          meta: { title: "About", description: "About desc.", jsonLd: profilePage({ mainEntity: author }) },
-          body: <main><h1>About</h1><a href="/">Home</a></main>,
+          meta: {
+            title: "About",
+            description: "About desc.",
+            twitter: { card: "summary_large_image", title: "About Nadia" },
+            jsonLd: profilePage({ mainEntity: author }),
+          },
+          body: <main><h1>About</h1><a id="go-home" href="/">Home</a></main>,
         },
       ],
     } satisfies Site;
     `,
   );
-  const built = await compile(dir);
-  const jsBlobs = [...built.entries()].filter(([k]) => k.endsWith(".js")).map(([, b]) => b);
-  expect(jsBlobs.length).toBeGreaterThan(0);
-  const code = (await Promise.all(jsBlobs.map((b) => b.text()))).join("\n");
-  for (const token of [
-    "document.title=",
-    'meta[name="description"]',
-    'meta[name^="twitter:"]',
-    'meta[property^="og:"]',
-    'link[rel="canonical"]',
-    'script[type="application/ld+json"]',
-  ]) {
-    expect(code).toContain(token);
+  await publish(dir);
+  const srv = await start(dir, 0);
+  const userDataDir = `/tmp/bj-seo-chrome-${Bun.randomUUIDv7()}`;
+  let proc: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    if (skipIfNoChromium("profile-seo nav head sync")) return;
+    proc = Bun.spawn(
+      [
+        CHROMIUM_BIN!,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--no-first-run",
+        "--disable-background-networking",
+        `--user-data-dir=${userDataDir}`,
+        "--remote-debugging-port=0",
+        "about:blank",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let wsUrl = "";
+    while (!wsUrl) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value);
+      const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) wsUrl = m[1]!;
+    }
+    reader.releaseLock();
+    const cdpPort = new URL(wsUrl).port;
+    const tab = (await (await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, { method: "PUT" })).json()) as {
+      webSocketDebuggerUrl: string;
+    };
+    const ws = new WebSocket(tab.webSocketDebuggerUrl);
+    await new Promise<void>((res, rej) => {
+      ws.onopen = () => res();
+      ws.onerror = rej;
+    });
+    let seq = 1;
+    const cdp = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const id = seq++;
+        const onMsg = (ev: MessageEvent) => {
+          const msg = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: unknown };
+          if (msg.id !== id) return;
+          ws.removeEventListener("message", onMsg);
+          if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+          else resolve(msg.result ?? {});
+        };
+        ws.addEventListener("message", onMsg);
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    const evalJs = async <T>(expression: string): Promise<T> => {
+      const r = (await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
+        result?: { value: T };
+      };
+      return r.result!.value;
+    };
+    await cdp("Page.enable");
+    await cdp("Page.navigate", { url: `http://127.0.0.1:${srv.port}/` });
+    for (let i = 0; i < 60; i++) {
+      if (await evalJs<boolean>('Boolean(document.getElementById("go-about"))')) break;
+      await Bun.sleep(50);
+    }
+    await Bun.sleep(150);
+    await evalJs('window.__soft = 1; document.getElementById("go-about").click()');
+    for (let i = 0; i < 60; i++) {
+      if ((await evalJs<string>("location.pathname")) === "/about/") break;
+      await Bun.sleep(50);
+    }
+    await Bun.sleep(100);
+    const snap = await evalJs<{
+      soft: number;
+      title: string;
+      desc: string;
+      canon: string;
+      ogTitle: string;
+      twCard: string;
+      twTitle: string;
+      ld: string;
+    }>(`({
+      soft: window.__soft || 0,
+      title: document.title,
+      desc: document.querySelector('meta[name="description"]')?.getAttribute("content") || "",
+      canon: document.querySelector('link[rel="canonical"]')?.getAttribute("href") || "",
+      ogTitle: document.querySelector('meta[property="og:title"]')?.getAttribute("content") || "",
+      twCard: document.querySelector('meta[name="twitter:card"]')?.getAttribute("content") || "",
+      twTitle: document.querySelector('meta[name="twitter:title"]')?.getAttribute("content") || "",
+      ld: document.querySelector('script[type="application/ld+json"]')?.textContent || "",
+    })`);
+    ws.close();
+    expect(snap.soft).toBe(1);
+    expect(snap.title).toBe("About — Nadia");
+    expect(snap.desc).toBe("About desc.");
+    expect(snap.canon).toBe("https://nav.example/about/");
+    expect(snap.ogTitle).toBe("About — Nadia");
+    expect(snap.twCard).toBe("summary_large_image");
+    expect(snap.twTitle).toBe("About Nadia");
+    expect(snap.ld).toContain('"ProfilePage"');
+    expect(snap.ld).not.toContain('"WebSite"');
+  } finally {
+    proc?.kill(9);
+    srv.stop(true);
+    rmSafe(userDataDir);
   }
 });
 

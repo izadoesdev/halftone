@@ -425,7 +425,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
     shutdownTimeoutMs,
     navigation,
   } = rt;
-  const softRedir = navigation ? (await import("./navigation")).softNavRedirect : undefined;
+  const navMod = navigation ? await import("./navigation") : undefined;
+  const softRedir = navMod?.softNavRedirect,
+    slimStatic = navMod?.createSoftNavStatic(asset, uncached);
   const rtPath = realtime ? config.basePath + realtime.path : "";
   const files = options.files;
   const dir = root ? resolve(root, config.distDir) : undefined;
@@ -583,34 +585,25 @@ export async function createAppHandler(options: AppHandlerOptions) {
       if (path !== "/" && path.endsWith("/")) {
         const nativeRedirect = guard.native(path, redirect, origin);
         const guardedRedirect: RouteFn = (req, srv) => nativeRedirect(req, srv!);
-        routes[wireKey.slice(0, -1)] = path.includes(":")
-          ? {
-              GET: (rawReq, srv) => {
-                if (srv) setPeer(rawReq, srv);
-                const req = normalizeHostRequest(rawReq, origin);
-                if (req instanceof Response) return req;
-                if (req !== rawReq) setPeer(req, rawReq);
-                const ci = clientFor(req, rawReq, srv);
-                const pn = new URL(req.url).pathname;
-                if (pn.includes("%") && !decodePathname(pn)) return fallback(req);
-                const found = dynamic.length ? match(dynamic, pn) : undefined;
-                const handle = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
-                return handle
-                  ? handle(req, found!.params, undefined, ci)
-                  : guard.run(path, req, () => redirect(req), ci);
-              },
-              POST: (rawReq, srv) => {
-                if (srv) setPeer(rawReq, srv);
-                const req = normalizeHostRequest(rawReq, origin);
-                if (req instanceof Response) return req;
-                if (req !== rawReq) setPeer(req, rawReq);
-                const ci = clientFor(req, rawReq, srv);
-                const pn = new URL(req.url).pathname;
-                return pn.includes("%") && !decodePathname(pn)
-                  ? fallback(req)
-                  : guard.run(path, req, () => redirect(req), ci);
-              },
+        const paramRedir =
+          (checkDyn: boolean): RouteFn =>
+          (rawReq, srv) => {
+            if (srv) setPeer(rawReq, srv);
+            const req = normalizeHostRequest(rawReq, origin);
+            if (req instanceof Response) return req;
+            if (req !== rawReq) setPeer(req, rawReq);
+            const ci = clientFor(req, rawReq, srv);
+            const pn = new URL(req.url).pathname;
+            if (pn.includes("%") && !decodePathname(pn)) return fallback(req);
+            if (checkDyn) {
+              const found = dynamic.length ? match(dynamic, pn) : undefined;
+              const handle = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
+              if (handle) return handle(req, found!.params, undefined, ci);
             }
+            return guard.run(path, req, () => redirect(req), ci);
+          };
+        routes[wireKey.slice(0, -1)] = path.includes(":")
+          ? { GET: paramRedir(true), POST: paramRedir(false) }
           : methods.POST
             ? { GET: guardedRedirect, POST: guardedRedirect }
             : { GET: guardedRedirect };
@@ -658,7 +651,8 @@ export async function createAppHandler(options: AppHandlerOptions) {
       };
       const htmlFile = blob("/" + name)!;
       const htmlH = await asset(cache, htmlFile, hdrs, 200);
-      setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : htmlH(req)) : htmlH);
+      const pageH = slimStatic && page && name.endsWith(".html") ? slimStatic(path, htmlFile, hdrs, htmlH) : htmlH;
+      setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : pageH(req)) : pageH);
       if (useNativeRoutes && page && path !== "/") {
         const nativeRedir = guard.native(path, redirect, origin);
         routes[(/[^\x00-\x7f]/.test(path) ? encodeURI(path) : path).slice(0, -1)] = {

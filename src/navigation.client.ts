@@ -33,7 +33,7 @@ export interface NavigationController {
   destroy(): void;
 }
 
-type HtmlEntry = { html: string; url: string; status: number; plain?: boolean; staticCache?: boolean };
+type HtmlEntry = { html: string; url: string; status: number; plain?: boolean };
 type DocResult = HtmlEntry | { redirect: string } | { error: string };
 type CacheSlot = { promise: Promise<DocResult | null>; expiresAt: number; oneShot?: boolean; epoch?: number };
 type NavInfo = { scroll?: boolean; soft?: boolean; source?: Element | null; formData?: FormData };
@@ -55,19 +55,10 @@ const STYLE_TIMEOUT_MS = 3000;
 const HOVER_DELAY_MS = 100;
 const DEFAULT_PREFETCH_BUDGET = 200_000;
 
-const HEAD_SYNC_SELECTOR = [
-  'meta[name="description"]',
-  'meta[name="robots"]',
-  'meta[name="author"]',
-  'meta[name="keywords"]',
-  'meta[name="theme-color"]',
-  'meta[name^="twitter:"]',
-  'meta[property^="og:"]',
-  'meta[property^="article:"]',
-  'link[rel="canonical"]',
-  'link[rel="alternate"]',
-  'script[type="application/ld+json"]',
-].join(",");
+const HEAD_SYNC_SELECTOR =
+  'meta[name="description"],meta[name="robots"],meta[name="author"],meta[name="keywords"],' +
+  'meta[name="theme-color"],meta[name^="twitter:"],meta[property^="og:"],meta[property^="article:"],' +
+  'link[rel="canonical"],link[rel="alternate"],script[type="application/ld+json"]';
 
 const EXEC_SCRIPT_TYPE = /^(?:(?:text|application)\/(?:java|ecma)script|module)$/i;
 
@@ -77,81 +68,70 @@ const queryAll = <T extends Element = Element>(root: ParentNode, selector: strin
 ];
 const readAttr = (el: Element | null, name: string) => el?.getAttribute(name) ?? "";
 const readMeta = (doc: Document, name: string) => query<HTMLMetaElement>(doc, `meta[name=${name}]`)?.content ?? "";
+const parseUrl = (href: string) => URL.parse(href, location.href);
+const styleKey = (el: Element) => readAttr(el, "href") || readAttr(el, "data-bloodjet-css");
+const mk = <K extends keyof HTMLElementTagNameMap>(t: K, p: object) => Object.assign(document.createElement(t), p);
 
 function isOptedOut(el: Element | null): boolean {
   if (el?.closest("[data-bj-reload]")) return true;
   return el instanceof HTMLAnchorElement && el.relList.contains("external");
 }
 
-function isExecutableScript(el: HTMLScriptElement): boolean {
-  if (el.hasAttribute("data-bj-nav")) return false;
-  const type = el.type.trim();
-  return !type || EXEC_SCRIPT_TYPE.test(type);
-}
+const compileLivePattern = (p: string) =>
+  new RegExp(
+    `^${p
+      .replace(/[.+?^${}()|\\]/g, "\\$&")
+      .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
+      .replace(/\[\[\.\.\.\w+\]\]/g, ".*")
+      .replace(/\[\.\.\.\w+\]/g, ".+")
+      .replace(/\[\w+\]/g, "[^/]+")}$`,
+  );
 
-function compileLivePattern(pattern: string): RegExp {
-  const escaped = pattern
-    .replace(/[.+?^${}()|\\]/g, "\\$&")
-    .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
-    .replace(/\[\[\.\.\.\w+\]\]/g, ".*")
-    .replace(/\[\.\.\.\w+\]/g, ".+")
-    .replace(/\[\w+\]/g, "[^/]+");
-  return new RegExp(`^${escaped}$`);
-}
-
-function encodeFormBody(formData: FormData, source: Element | null): BodyInit {
-  const isMultipart = readAttr(source, "enctype").startsWith("multipart");
-  if (isMultipart || [...formData].some(([, val]) => typeof val !== "string")) return formData;
-  return new URLSearchParams(formData as unknown as Record<string, string>);
+function encodeFormBody(fd: FormData, source: Element | null): BodyInit {
+  return readAttr(source, "enctype").startsWith("multipart") || [...fd].some(([, v]) => typeof v !== "string")
+    ? fd
+    : new URLSearchParams(fd as unknown as Record<string, string>);
 }
 
 function unmountIslands(root: Node): void {
+  const run = (n: Unmountable) => typeof n._bjUnmount === "function" && n._bjUnmount();
   const walker = document.createTreeWalker(root, 128);
-  let node: Node | null;
-  while ((node = walker.nextNode())) {
-    const fn = (node as Comment & Unmountable)._bjUnmount;
-    if (typeof fn === "function") fn();
-  }
+  for (let node: Node | null; (node = walker.nextNode()); ) run(node as Comment & Unmountable);
   if (root instanceof Element || root instanceof Document) {
-    for (const el of queryAll<Element & Unmountable>(root, "[data-bj-e],[data-e]")) {
-      if (typeof el._bjUnmount === "function") el._bjUnmount();
-    }
+    queryAll<Element & Unmountable>(root, "[data-bj-e],[data-e]").forEach(run);
   }
 }
 
 function scrollAndFocusHash(hash: string): void {
-  if (!hash || hash === "#") return;
+  if (hash.length < 2) return;
   let id = hash.slice(1);
   try {
     id = decodeURIComponent(id);
   } catch {}
-  const target = document.getElementById(id) ?? (document.getElementsByName(id)[0] as HTMLElement | undefined);
-  if (!target) return;
-  target.scrollIntoView();
-  if (!target.hasAttribute("tabindex") && target.tabIndex < 0) {
-    target.setAttribute("tabindex", "-1");
-    target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
+  const t = document.getElementById(id) ?? (document.getElementsByName(id)[0] as HTMLElement | undefined);
+  if (!t) return;
+  t.scrollIntoView();
+  if (!t.hasAttribute("tabindex") && t.tabIndex < 0) {
+    t.setAttribute("tabindex", "-1");
+    t.addEventListener("blur", () => t.removeAttribute("tabindex"), { once: true });
   }
-  target.focus({ preventScroll: true });
+  t.focus({ preventScroll: true });
 }
 
 function captureFocus(): { focusId: string; focusTestId: string } {
-  const active = document.activeElement;
-  if (!(active instanceof HTMLElement) || active === document.body || active === document.documentElement) {
-    return { focusId: "", focusTestId: "" };
-  }
-  return { focusId: active.id || "", focusTestId: active.getAttribute("data-testid") || "" };
+  const a = document.activeElement;
+  return a instanceof HTMLElement && a !== document.body && a !== document.documentElement
+    ? { focusId: a.id, focusTestId: readAttr(a, "data-testid") }
+    : { focusId: "", focusTestId: "" };
 }
 
-function restoreFocus(state: EntryViewState): void {
-  const target = state.focusId
-    ? document.getElementById(state.focusId)
-    : state.focusTestId
-      ? query<HTMLElement>(document, `[data-testid="${CSS.escape(state.focusTestId)}"]`)
+function restoreFocus(s: EntryViewState): void {
+  const t = s.focusId
+    ? document.getElementById(s.focusId)
+    : s.focusTestId
+      ? query<HTMLElement>(document, `[data-testid="${CSS.escape(s.focusTestId)}"]`)
       : null;
-  if (target instanceof HTMLElement && document.contains(target)) {
-    target.focus({ preventScroll: true });
-  }
+  if (t && document.contains(t)) t.focus({ preventScroll: true });
 }
 
 /** Initialize Bloodjet's opt-in in-page navigation runtime. Zero bytes shipped unless enabled. */
@@ -166,11 +146,12 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
   }
 
   const win = window as NavWindow;
-  const rootEl = document.documentElement;
+  const doc = document;
+  const rootEl = doc.documentElement;
   win.__bloodjetNav?.destroy();
 
-  let buildId = opts.buildId ?? readMeta(document, "bloodjet-build");
-  const isDev = !!query(document.head, 'script[src$="/dev.js"]');
+  let buildId = opts.buildId ?? readMeta(doc, "bloodjet-build");
+  const isDev = !!query(doc.head, 'script[src$="/dev.js"]');
   const prefetchMode = opts.prefetch ?? true;
   const intentPrefetch = prefetchMode === true || prefetchMode === "intent";
   const viewportPrefetch = prefetchMode === true || prefetchMode === "viewport";
@@ -179,34 +160,37 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
   const viewTransitions = !!opts.viewTransitions;
   const routeManifest = opts.routes;
 
-  const liveExact = new Set<string>();
-  const liveRegexes: RegExp[] = [];
-  for (const pattern of routeManifest?.l ?? []) {
-    if (pattern.includes("[")) liveRegexes.push(compileLivePattern(pattern));
-    else liveExact.add(pattern);
-  }
+  const liveRegexes = (routeManifest?.l ?? []).map(compileLivePattern);
 
   const altPath = (pathname: string) =>
     pathname === "/" ? "/" : pathname.endsWith("/") ? pathname.slice(0, -1) : pathname + "/";
 
-  const isStaticOrSharedPage = (pathname: string): boolean =>
-    !!routeManifest && (Object.hasOwn(routeManifest.r, pathname) || Object.hasOwn(routeManifest.r, altPath(pathname)));
+  const routeIdx = (map: Record<string, number> | undefined, p: string) =>
+    map ? (Object.hasOwn(map, p) ? map[p] : Object.hasOwn(map, altPath(p)) ? map[altPath(p)] : undefined) : undefined;
+  const isStaticOrSharedPage = (pathname: string): boolean => routeIdx(routeManifest?.r, pathname) !== undefined;
 
   const isKnownLivePage = (pathname: string): boolean => {
     const alt = altPath(pathname);
-    return liveExact.has(pathname) || liveExact.has(alt) || liveRegexes.some((rx) => rx.test(pathname) || rx.test(alt));
+    return liveRegexes.some((rx) => rx.test(pathname) || rx.test(alt));
   };
+  const isKnownPage = (p: string) => isStaticOrSharedPage(p) || isKnownLivePage(p);
+  const sourceOf = (el: Element | null) => (el instanceof HTMLAnchorElement ? el : (el?.closest("form") ?? el));
 
   // Track only initial page-owned SEO head nodes & body attrs so script/extension-added tags stay untouched.
-  let managedHead = new Set<Element>(queryAll(document.head, HEAD_SYNC_SELECTOR));
+  let managedHead = new Set<Element>(queryAll(doc.head, HEAD_SYNC_SELECTOR));
   const managedHtmlAttrs = new Set<string>(["lang", "dir"].filter((a) => rootEl.hasAttribute(a)));
-  const managedBodyAttrs = new Set<string>([...document.body.attributes].map((a) => a.name));
+  const managedBodyAttrs = new Set<string>([...doc.body.attributes].map((a) => a.name));
 
   const cache = new Map<string, CacheSlot>();
   const staticCache = new Map<string, CacheSlot>();
+  const capSet = <V>(m: Map<string, V>, k: string, v: V, max: number) => {
+    if (!m.delete(k) && m.size >= max) m.delete(m.keys().next().value!);
+    m.set(k, v);
+  };
+  const seenCss = new Map<string, string>();
   const scriptImports = new Map<string, Promise<{ mod: IslandMod | null; failed: boolean }>>();
   const viewStates = new Map<string, EntryViewState>();
-  const idlePrefetched = new Set<string>([location.pathname]);
+  const idlePrefetched = new Set<string>();
   const cleanups: (() => void)[] = [];
   const listen = (target: EventTarget, event: string, handler: EventListener, capture?: boolean) => {
     target.addEventListener(event, handler, capture);
@@ -218,6 +202,9 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let viewportObserver: IntersectionObserver | null = null;
   let idlePrefetchedBytes = 0;
+  const pfQueue: URL[] = [];
+  let pfCtrl: AbortController | null = null;
+  let pfKey = "";
   let bypassNext = false;
   let destroyed = false;
   let privateEpoch = 0;
@@ -225,85 +212,70 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
   const clearPrivateCache = () => {
     privateEpoch++;
-    for (const [key, entry] of cache) {
-      if (entry.oneShot) cache.delete(key);
-    }
+    for (const [key, entry] of cache) if (entry.oneShot) cache.delete(key);
+  };
+  const clearAll = () => {
+    clearPrivateCache();
+    cache.clear();
+    staticCache.clear();
   };
 
-  const saveViewState = (key: string, state: EntryViewState) => {
-    if (viewStates.has(key)) viewStates.delete(key);
-    else if (viewStates.size >= MAX_VIEW_STATES) {
-      viewStates.delete(viewStates.keys().next().value!);
-    }
-    viewStates.set(key, state);
-  };
+  const saveViewState = (key: string, state: EntryViewState) => capSet(viewStates, key, state, MAX_VIEW_STATES);
 
-  const inScope = (url: URL): boolean => {
-    if (url.origin !== location.origin || !/^https?:$/.test(url.protocol)) return false;
-    if (basePath && url.pathname !== basePath && !url.pathname.startsWith(basePath + "/")) return false;
-    return !url.pathname.startsWith(basePath + "/api/");
-  };
+  const inScope = (u: URL) =>
+    u.origin === location.origin &&
+    /^https?:$/.test(u.protocol) &&
+    (!basePath || u.pathname === basePath || u.pathname.startsWith(basePath + "/")) &&
+    !u.pathname.startsWith(basePath + "/api/");
 
   const canNetworkPrefetch = (): boolean => {
-    if (destroyed || navigator.onLine === false) return false;
-    const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
-    return !conn?.saveData && !conn?.effectiveType?.endsWith("2g");
+    const c = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    return !destroyed && navigator.onLine !== false && !c?.saveData && !c?.effectiveType?.endsWith("2g");
   };
 
   const emit = (name: string, detail: unknown, cancelable = false) =>
     dispatchEvent(new CustomEvent(name, { detail, cancelable }));
+  const emitNav = (url: URL, status: number, title: string, params: Record<string, string>, html?: string) => {
+    const pathname = url.pathname.slice(basePath.length) || "/";
+    emit("bloodjet:nav", {
+      pathname,
+      search: url.search,
+      params,
+      segments: pathname.split("/").filter(Boolean),
+      title,
+      status,
+      ...(html !== undefined ? { html } : {}),
+    });
+  };
 
   const ensurePreloadLink = (href: string) => {
-    if (!href) return;
-    const existing = queryAll<HTMLLinkElement>(document.head, "link[rel=modulepreload]");
-    if (existing.some((link) => readAttr(link, "href") === href)) return;
-    const link = Object.assign(document.createElement("link"), { rel: "modulepreload", href });
-    document.head.appendChild(link);
+    if (href && !queryAll(doc.head, "link[rel=modulepreload]").some((l) => readAttr(l, "href") === href)) {
+      doc.head.appendChild(mk("link", { rel: "modulepreload", href }));
+    }
   };
 
   const importIslandModule = (src: string): Promise<{ mod: IslandMod | null; failed: boolean }> => {
-    const cached = scriptImports.get(src);
-    if (cached) return cached;
-    win.$bjSoft = Number(win.$bjSoft || 0) + 1;
-    const promise = import(/* @vite-ignore */ src)
+    let p = scriptImports.get(src);
+    if (p) return p;
+    win.$bjSoft = (+win.$bjSoft! || 0) + 1;
+    p = import(/* @vite-ignore */ src)
       .then((mod) => ({ mod: mod as IslandMod, failed: false }))
-      .catch((err) => {
-        console.error(err);
-        scriptImports.delete(src);
-        return { mod: null, failed: true };
-      })
-      .finally(() => {
-        win.$bjSoft = Math.max(0, Number(win.$bjSoft || 1) - 1);
-      });
-    scriptImports.set(src, promise);
-    return promise;
+      .catch((err) => (console.error(err), scriptImports.delete(src), { mod: null, failed: true }))
+      .finally(() => (win.$bjSoft = Math.max(0, (+win.$bjSoft! || 1) - 1)));
+    scriptImports.set(src, p);
+    return p;
   };
 
   const preloadRouteScripts = (pathname: string): PreloadedScript | null => {
-    if (!routeManifest) return null;
-    const alt = altPath(pathname);
-    const idx = Object.hasOwn(routeManifest.r, pathname)
-      ? routeManifest.r[pathname]
-      : Object.hasOwn(routeManifest.r, alt)
-        ? routeManifest.r[alt]
-        : routeManifest.ls && Object.hasOwn(routeManifest.ls, pathname)
-          ? routeManifest.ls[pathname]
-          : routeManifest.ls && Object.hasOwn(routeManifest.ls, alt)
-            ? routeManifest.ls[alt]
-            : -1;
-    if (idx === undefined || idx < 0) return null;
-    const urls = routeManifest.s[idx];
+    const idx = routeIdx(routeManifest?.r, pathname) ?? routeIdx(routeManifest?.ls, pathname) ?? -1;
+    const urls = idx >= 0 ? routeManifest?.s[idx] : undefined;
     if (!urls?.length) return null;
     for (let i = 1; i < urls.length; i++) ensurePreloadLink(urls[i]!);
-    const entrySrc = urls[0]!;
-    return { src: entrySrc, promise: importIslandModule(entrySrc) };
+    return { src: urls[0]!, promise: importIslandModule(urls[0]!) };
   };
 
-  const runNav = async (href: string, historyMode: "push" | "replace", info?: NavInfo) => {
-    try {
-      await nav.navigate(href, { history: historyMode, info }).finished;
-    } catch {}
-  };
+  const runNav = (href: string, history: "push" | "replace", info?: NavInfo) =>
+    nav.navigate(href, { history, info }).finished?.then(noop, noop) ?? noop();
 
   const hardNavigate = (href: string) => {
     clearPrivateCache();
@@ -313,104 +285,68 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     }, 0);
   };
 
+  const markBusy = (el: Element | null, attr: string, on: boolean) => {
+    if (!el) return;
+    if (on) el.setAttribute(attr, ""), el.setAttribute("aria-busy", "true");
+    else el.removeAttribute(attr), el.removeAttribute("aria-busy");
+  };
   const setPending = (source: Element | null, busy: boolean) => {
-    if (pendingEl && pendingEl !== source) {
-      pendingEl.removeAttribute("data-bj-pending");
-      pendingEl.removeAttribute("aria-busy");
-    }
+    if (pendingEl && pendingEl !== source) markBusy(pendingEl, "data-bj-pending", false);
     pendingEl = busy ? source : null;
-    if (busy) {
-      rootEl.setAttribute("data-bj-loading", "");
-      rootEl.setAttribute("aria-busy", "true");
-      if (source) {
-        source.setAttribute("data-bj-pending", "");
-        source.setAttribute("aria-busy", "true");
-      }
-    } else {
-      rootEl.removeAttribute("data-bj-loading");
-      rootEl.removeAttribute("aria-busy");
-      if (source) {
-        source.removeAttribute("data-bj-pending");
-        source.removeAttribute("aria-busy");
-      }
-    }
+    markBusy(rootEl, "data-bj-loading", busy);
+    markBusy(source, "data-bj-pending", busy);
   };
 
   const announcer =
-    query<HTMLElement>(document, "[data-bj-announcer]") ??
-    document.body.appendChild(
-      Object.assign(document.createElement("div"), {
+    query<HTMLElement>(doc, "[data-bj-announcer]") ??
+    doc.body.appendChild(
+      mk("div", {
         role: "status",
         ariaLive: "polite",
         ariaAtomic: "true",
-        style: "position:fixed;clip-path:inset(50%)",
+        style: "position:fixed;clip:rect(0,0,0,0)",
       }),
     );
   announcer.dataset.bjAnnouncer = "";
 
   const announce = (text: string) => {
-    if (announcer.textContent === text) {
+    if (announcer.textContent !== text) announcer.textContent = text;
+    else {
       announcer.textContent = "";
-      setTimeout(() => {
-        if (!destroyed) announcer.textContent = text;
-      }, 0);
-    } else {
-      announcer.textContent = text;
+      setTimeout(() => !destroyed && (announcer.textContent = text), 0);
     }
   };
 
-  const evictCache = (url: URL) => {
-    cache.delete(url.pathname + url.search);
-    staticCache.delete(url.pathname);
+  const evictCache = (url: URL) => (cache.delete(url.pathname + url.search), staticCache.delete(url.pathname));
+  const cancelIdlePrefetch = (keep = "") => {
+    pfQueue.length = 0;
+    if (pfCtrl && pfKey !== keep) pfCtrl.abort(), cache.delete(pfKey), (pfCtrl = null);
   };
 
   const syncDocumentHeadAndAttrs = (nextDoc: Document) => {
-    document.title = nextDoc.title;
+    doc.title = nextDoc.title;
 
     for (const attr of ["lang", "dir"]) {
       const nextVal = nextDoc.documentElement.getAttribute(attr);
-      if (nextVal !== null) {
-        rootEl.setAttribute(attr, nextVal);
-        managedHtmlAttrs.add(attr);
-      } else if (managedHtmlAttrs.has(attr)) {
-        rootEl.removeAttribute(attr);
-        managedHtmlAttrs.delete(attr);
-      }
+      if (nextVal !== null) rootEl.setAttribute(attr, nextVal), managedHtmlAttrs.add(attr);
+      else if (managedHtmlAttrs.delete(attr)) rootEl.removeAttribute(attr);
     }
-
     for (const name of [...managedBodyAttrs]) {
-      if (!nextDoc.body.hasAttribute(name)) {
-        document.body.removeAttribute(name);
-        managedBodyAttrs.delete(name);
-      }
+      if (!nextDoc.body.hasAttribute(name)) doc.body.removeAttribute(name), managedBodyAttrs.delete(name);
     }
     for (const attr of [...nextDoc.body.attributes]) {
-      document.body.setAttribute(attr.name, attr.value);
+      doc.body.setAttribute(attr.name, attr.value);
       managedBodyAttrs.add(attr.name);
     }
 
-    for (const oldNode of managedHead) oldNode.remove();
-    const nextManaged = new Set<Element>();
-    for (const node of queryAll(nextDoc.head, HEAD_SYNC_SELECTOR)) {
-      const adopted = document.head.appendChild(document.adoptNode(node));
-      nextManaged.add(adopted);
-    }
-    managedHead = nextManaged;
+    for (const n of managedHead) n.remove();
+    managedHead = new Set(queryAll(nextDoc.head, HEAD_SYNC_SELECTOR).map((n) => doc.head.appendChild(n)));
 
     const nextParams = readMeta(nextDoc, "bloodjet-params");
-    const paramsMeta = query<HTMLMetaElement>(document.head, "meta[name=bloodjet-params]");
-    if (nextParams) {
-      if (paramsMeta) paramsMeta.content = nextParams;
-      else {
-        const tag = Object.assign(document.createElement("meta"), {
-          name: "bloodjet-params",
-          content: nextParams,
-        });
-        document.head.append(tag);
-      }
-    } else {
-      paramsMeta?.remove();
-    }
+    const paramsMeta = query<HTMLMetaElement>(doc.head, "meta[name=bloodjet-params]");
+    if (!nextParams) paramsMeta?.remove();
+    else if (paramsMeta) paramsMeta.content = nextParams;
+    else doc.head.append(mk("meta", { name: "bloodjet-params", content: nextParams }));
   };
 
   const fetchDoc = (
@@ -420,7 +356,6 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     signal?: AbortSignal,
     isPrefetch?: boolean,
     forceFresh?: boolean,
-    isTraverse?: boolean,
   ): Promise<DocResult | null> => {
     const cacheKey = url.pathname + url.search;
     const canCache = method === "GET" && !forceFresh;
@@ -431,23 +366,21 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
     if (canCache) {
       const hit = cache.get(cacheKey);
-      if (hit && !hit.oneShot && hit.expiresAt > now) {
-        return hit.promise;
+      if (hit && hit.expiresAt > now) {
+        if (!hit.oneShot) return hit.promise;
+      } else if (hit) cache.delete(cacheKey);
+      const sHit = staticCache.get(url.pathname);
+      if (sHit && sHit.expiresAt > now) {
+        return sHit.promise.then((e) => (e && "html" in e ? { ...e, url: url.href } : e));
       }
-      if (hit && hit.expiresAt <= now) cache.delete(cacheKey);
-      const staticHit = staticCache.get(url.pathname);
-      if (staticHit && staticHit.expiresAt > now) {
-        return staticHit.promise.then((entry) => (entry && "html" in entry ? { ...entry, url: url.href } : entry));
-      }
-      if (staticHit && staticHit.expiresAt <= now) staticCache.delete(url.pathname);
+      if (sHit) staticCache.delete(url.pathname);
     }
 
-    const slot: CacheSlot = {
-      promise: Promise.resolve(null),
+    const slot = {
       expiresAt: now + (isPrefetch ? Math.max(staleTimeMs, ONE_SHOT_MS) : staleTimeMs),
-      oneShot: Boolean(isPrefetch),
+      oneShot: !!isPrefetch,
       epoch: startPrivateEpoch,
-    };
+    } as CacheSlot;
 
     const deleteSlot = () => {
       if (cache.get(cacheKey) === slot) cache.delete(cacheKey);
@@ -457,46 +390,42 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       try {
         const headers: Record<string, string> = { "X-Bloodjet-Nav": "1", Accept: "text/html" };
         if (isPrefetch) headers["X-Bloodjet-Prefetch"] = "1";
+        const css =
+          method === "GET"
+            ? queryAll(doc.head, "[data-bloodjet-css]")
+                .filter((e) => e.textContent)
+                .map(styleKey)
+                .join(",")
+            : "";
+        if (css) headers["X-Bloodjet-Css"] = css;
         const res = await fetch(url.href, {
           method,
           body,
           headers,
-          signal: isPrefetch ? undefined : signal,
-        });
+          signal,
+          priority: isPrefetch ? "low" : "high",
+        } as RequestInit);
         const header = (name: string) => res.headers.get(name) ?? "";
         const hasSetCookie = Boolean(header("set-cookie"));
         const redirectTarget = header("x-bloodjet-redirect");
-        if (redirectTarget) {
-          deleteSlot();
-          if (!isPrefetch) {
-            redirectEpoch++;
-            clearPrivateCache();
-            return { redirect: redirectTarget };
-          }
-          return null;
-        }
-        if (res.redirected && !isPrefetch) {
-          redirectEpoch++;
-          clearPrivateCache();
-        } else if (hasSetCookie && !isPrefetch) {
+        if (!isPrefetch && (redirectTarget || res.redirected || hasSetCookie)) {
+          if (redirectTarget || res.redirected) redirectEpoch++;
           clearPrivateCache();
         }
+        if (redirectTarget) return (deleteSlot(), isPrefetch ? null : { redirect: redirectTarget });
         if (isPrefetch && res.status === 204) {
           deleteSlot();
           return null;
         }
 
-        const finalHref = res.url || url.href;
-        const parsedFinal = URL.parse(finalHref, location.href);
-        const isAttachment = /^attachment/i.test(header("content-disposition").trim());
-        const contentType = header("content-type").toLowerCase();
-        const isHtml = contentType.includes("text/html");
-        const isPlainError = res.status >= 400 && contentType.startsWith("text/plain");
-
-        if (!parsedFinal || !inScope(parsedFinal) || isAttachment || (!isHtml && !isPlainError)) {
+        const parsedFinal = parseUrl(res.url || url.href);
+        const ct = header("content-type").toLowerCase();
+        const isPlainError = res.status >= 400 && ct.startsWith("text/plain");
+        const attach = /^attachment/i.test(header("content-disposition").trim());
+        if (!parsedFinal || !inScope(parsedFinal) || attach || (!ct.includes("text/html") && !isPlainError)) {
           deleteSlot();
-          if (method === "POST") return { error: "Unexpected response" };
-          if (!isPrefetch) hardNavigate(finalHref);
+          if (method === "POST") return { error: "Bad response" };
+          if (!isPrefetch) hardNavigate(res.url || url.href);
           return null;
         }
 
@@ -504,43 +433,30 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         const keep = canCache && res.ok && !res.redirected;
         const cc = header("cache-control");
         const vary = header("vary");
-        const isPrivate = /no-store|private/i.test(cc) || /\b(?:cookie|\*)\b/i.test(vary) || hasSetCookie;
+        const isPrivate =
+          (header("x-bloodjet-css") !== "1" && /no-store|private/i.test(cc)) ||
+          /\b(?:cookie|\*)\b/i.test(vary) ||
+          hasSetCookie;
         const isStaticPublic = keep && !isPrivate && html.includes('data-cache="1"');
 
-        if (!keep || (isPrivate ? !isPrefetch || startPrivateEpoch !== privateEpoch : staleTimeMs <= 0)) {
-          deleteSlot();
-        } else if (isPrivate) {
-          slot.oneShot = true;
-          slot.epoch = startPrivateEpoch;
-          slot.expiresAt = Date.now() + ONE_SHOT_MS;
-        } else {
+        if (!keep || (isPrivate ? !isPrefetch || startPrivateEpoch !== privateEpoch : staleTimeMs <= 0)) deleteSlot();
+        else if (isPrivate) slot.expiresAt = Date.now() + ONE_SHOT_MS;
+        else {
           slot.oneShot = false;
           if (isStaticPublic) staticCache.set(parsedFinal.pathname, slot);
         }
-        if (isPrivate && !isPrefetch && startRedirectEpoch !== redirectEpoch && !res.redirected) {
-          return null;
-        }
-        return { html, url: parsedFinal.href, status: res.status, plain: isPlainError, staticCache: isStaticPublic };
+        if (isPrivate && !isPrefetch && startRedirectEpoch !== redirectEpoch && !res.redirected) return null;
+        return { html, url: parsedFinal.href, status: res.status, plain: isPlainError };
       } catch (err) {
         deleteSlot();
         if ((err as Error)?.name === "AbortError") return null;
-        if (method === "POST") {
-          return { error: err instanceof Error && err.message ? err.message : "Network error" };
-        }
+        if (method === "POST") return { error: (err as Error)?.message || "Error" };
         if (!isPrefetch) hardNavigate(url.href);
         return null;
       }
     })();
 
-    if (canCache && (staleTimeMs > 0 || isPrefetch)) {
-      if (cache.size >= MAX_CACHE) {
-        for (const [key, entry] of cache) {
-          if (entry.expiresAt <= now) cache.delete(key);
-        }
-        if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value!);
-      }
-      cache.set(cacheKey, slot);
-    }
+    if (canCache && (staleTimeMs > 0 || isPrefetch)) capSet(cache, cacheKey, slot, MAX_CACHE);
     return slot.promise;
   };
 
@@ -557,22 +473,11 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     const strippedPath = finalUrl.pathname.slice(basePath.length) || "/";
 
     if (entry.plain) {
-      unmountIslands(document.body);
-      const pre = Object.assign(document.createElement("pre"), {
-        textContent: entry.html,
-        style: "word-wrap:break-word;white-space:pre-wrap",
-      });
-      document.body.replaceChildren(pre, announcer);
-      document.title = "";
+      unmountIslands(doc.body);
+      doc.body.replaceChildren(mk("pre", { textContent: entry.html, style: "white-space:pre-wrap" }), announcer);
+      doc.title = "";
       announce(entry.html.slice(0, 120) || strippedPath);
-      emit("bloodjet:nav", {
-        pathname: strippedPath,
-        search: finalUrl.search,
-        params: {},
-        segments: strippedPath.split("/").filter(Boolean),
-        title: "",
-        status: entry.status,
-      });
+      emitNav(finalUrl, entry.status, "", {});
       return true;
     }
 
@@ -584,11 +489,11 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       return false;
     }
 
-    let swapTarget: Element = document.body;
+    let swapTarget: Element = doc.body;
     let swapSource: Element = nextDoc.body;
     if (entry.status < 400 || (buildId && remoteBuild === buildId)) {
       for (let depth = 0; ; depth++) {
-        const cur = query(document, `[data-bj-outlet="${depth}"]`);
+        const cur = query(doc, `[data-bj-outlet="${depth}"]`);
         const next = query(nextDoc, `[data-bj-outlet="${depth}"]`);
         const layoutId = readAttr(cur, "data-bj-layout");
         if (!cur || !next || !layoutId || layoutId !== readAttr(next, "data-bj-layout")) break;
@@ -597,112 +502,110 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       }
     }
 
-    const islandScripts = queryAll<HTMLScriptElement>(
-      nextDoc,
-      'script[type=module][src]:not([data-bj-nav],[src$="/dev.js"])',
-    ).filter((el) => readAttr(el, "src").includes("/_bloodjet/"));
+    const islandSel = 'script[type=module][src]:not([data-bj-nav],[src$="/dev.js"])';
+    const islandScripts = queryAll<HTMLScriptElement>(nextDoc, islandSel).filter((el) =>
+      readAttr(el, "src").includes("/_bloodjet/"),
+    );
     const islandScriptSet = new Set(islandScripts);
-    const isPageScript = (el: HTMLScriptElement) =>
-      isExecutableScript(el) && !islandScriptSet.has(el) && !readAttr(el, "src").endsWith("/dev.js");
-    const curHeadScripts = new Set(
-      queryAll<HTMLScriptElement>(document.head, "script").map((el) => readAttr(el, "src") || el.textContent || ""),
-    );
-    const hasNewHeadScript = queryAll<HTMLScriptElement>(nextDoc.head, "script").some(
-      (el) => isPageScript(el) && !curHeadScripts.has(readAttr(el, "src") || el.textContent || ""),
-    );
-    // Pages with executable <script> tags perform a clean full load so inline, external, and module
-    // scripts run once in exact order with full CSP nonce and DOMContentLoaded semantics.
-    if (hasNewHeadScript || queryAll<HTMLScriptElement>(swapSource, "script").some(isPageScript)) {
+    const isExecutableScript = (el: HTMLScriptElement) => {
+      const t = el.type.trim();
+      return (
+        !el.hasAttribute("data-bj-nav") &&
+        (!t || EXEC_SCRIPT_TYPE.test(t)) &&
+        !islandScriptSet.has(el) &&
+        !readAttr(el, "src").endsWith("/dev.js")
+      );
+    };
+    const sk = (el: HTMLScriptElement) => readAttr(el, "src") || el.textContent || "";
+    const curHeadScripts = new Set(queryAll<HTMLScriptElement>(doc.head, "script").map(sk));
+    if (
+      queryAll<HTMLScriptElement>(nextDoc.head, "script").some(
+        (el) => isExecutableScript(el) && !curHeadScripts.has(sk(el)),
+      ) ||
+      queryAll<HTMLScriptElement>(swapSource, "script").some(isExecutableScript)
+    ) {
       hardNavigate(finalUrl.href);
       return false;
     }
 
     const styleSel = "link[rel=stylesheet],[data-bloodjet-css]";
-    const styleKey = (el: Element) => readAttr(el, "href") || readAttr(el, "data-bloodjet-css");
-    const currentStyles = queryAll<HTMLElement>(document.head, styleSel);
+    const currentStyles = queryAll<HTMLElement>(doc.head, styleSel);
     const nextStyles = queryAll<HTMLElement>(nextDoc, styleSel);
-    const hasStyle = (list: Element[], item: Element) => list.some((e) => styleKey(e) === styleKey(item));
-    const liveNonce = query<HTMLElement>(document.head, "[nonce]")?.nonce;
-    const addedStyles = nextStyles
-      .filter((el) => !hasStyle(currentStyles, el))
-      .map((el) => {
-        const node = document.adoptNode(el) as HTMLElement;
-        if (!readAttr(node, "href") && liveNonce) node.nonce = liveNonce;
-        return document.head.appendChild(node);
-      });
-
-    for (const link of queryAll<HTMLLinkElement>(nextDoc.head, "link[rel=modulepreload]")) {
-      ensurePreloadLink(readAttr(link, "href"));
+    const trackStyles = (list: Element[]) =>
+      new Set(
+        list.map((el) => {
+          const k = styleKey(el);
+          if (k && el.textContent) capSet(seenCss, k, el.textContent, 32);
+          return k;
+        }),
+      );
+    const curKeys = trackStyles(currentStyles);
+    const nextKeys = trackStyles(nextStyles);
+    const liveNonce = query<HTMLElement>(doc.head, "[nonce]")?.nonce;
+    const addedStyles: HTMLElement[] = [];
+    const styleWaits: Promise<unknown>[] = [];
+    for (const el of nextStyles) {
+      const k = styleKey(el);
+      if (curKeys.has(k)) continue;
+      if (!readAttr(el, "href")) {
+        if (!el.textContent) {
+          const saved = seenCss.get(k);
+          if (!saved) return (evictCache(finalUrl), hardNavigate(finalUrl.href), false);
+          el.textContent = saved;
+        }
+        if (liveNonce) el.nonce = liveNonce;
+      } else {
+        styleWaits.push(new Promise((res) => ((el.onload = el.onerror = res), setTimeout(res, STYLE_TIMEOUT_MS))));
+      }
+      addedStyles.push(doc.head.appendChild(el));
     }
+
+    for (const link of queryAll(nextDoc.head, "link[rel=modulepreload]")) ensurePreloadLink(readAttr(link, "href"));
 
     const scriptSrcs = [...new Set(islandScripts.map((el) => readAttr(el, "src")).filter(Boolean))];
-    const stylePromises = addedStyles.map(
-      (node) =>
-        readAttr(node, "href") &&
-        new Promise((resolve) => {
-          node.onload = node.onerror = resolve;
-          setTimeout(resolve, STYLE_TIMEOUT_MS);
-        }),
-    );
-
-    const islandPromises = scriptSrcs.map((src) =>
-      preloaded && preloaded.src === src ? preloaded.promise : importIslandModule(src),
-    );
-
-    const results = await Promise.all([Promise.all(islandPromises), ...stylePromises]);
-    const islandResults = results[0] as { mod: { default?: (root: ParentNode) => void } | null; failed: boolean }[];
-    if (signal.aborted) {
+    const [islandResults] = (await Promise.all([
+      Promise.all(scriptSrcs.map((src) => (preloaded?.src === src ? preloaded.promise : importIslandModule(src)))),
+      ...styleWaits,
+    ])) as [{ mod: IslandMod | null; failed: boolean }[], ...unknown[]];
+    if (signal.aborted || islandResults.some((r) => r.failed)) {
       addedStyles.forEach((link) => link.remove());
-      return false;
-    }
-    if (islandResults.some((r) => r.failed)) {
-      addedStyles.forEach((link) => link.remove());
-      evictCache(finalUrl);
-      hardNavigate(finalUrl.href);
+      if (!signal.aborted) {
+        evictCache(finalUrl);
+        hardNavigate(finalUrl.href);
+      }
       return false;
     }
 
     const extraPropsBags =
       swapSource === nextDoc.body
         ? []
-        : queryAll<HTMLTemplateElement>(nextDoc.body, "template[data-bj-p]").filter((el) => !swapSource.contains(el));
+        : queryAll(nextDoc.body, "template[data-bj-p]").filter((el) => !swapSource.contains(el));
 
     const swapDom = () => {
       unmountIslands(swapTarget);
-      const nextNodes: Node[] = [...swapSource.childNodes].map((node) => document.adoptNode(node));
-      for (const bag of extraPropsBags) nextNodes.push(document.adoptNode(bag));
-      if (swapTarget === document.body) nextNodes.push(announcer);
+      const nextNodes: Node[] = [...swapSource.childNodes, ...extraPropsBags];
+      if (swapTarget === doc.body) nextNodes.push(announcer);
       swapTarget.replaceChildren(...nextNodes);
       syncDocumentHeadAndAttrs(nextDoc);
-      for (const style of currentStyles) {
-        if (!hasStyle(nextStyles, style)) style.remove();
-      }
+      for (const style of currentStyles) if (!nextKeys.has(styleKey(style))) style.remove();
       if (scriptSrcs.length) {
-        const curScript = query<HTMLScriptElement>(
-          document.head,
-          'script[type=module][src]:not([data-bj-nav],[src$="/dev.js"])',
-        );
-        if (curScript) curScript.setAttribute("src", scriptSrcs[0]!);
+        query(doc.head, islandSel)?.setAttribute("src", scriptSrcs[0]!);
         for (const r of islandResults) r.mod?.default?.(swapTarget);
         if (islandResults.every((r) => !r.mod?.default)) win.$mount?.(swapTarget);
       }
     };
 
-    if (viewTransitions && document.startViewTransition && !matchMedia("(prefers-reduced-motion:reduce)").matches) {
+    const svt = viewTransitions && !matchMedia("(prefers-reduced-motion:reduce)").matches && doc.startViewTransition;
+    if (svt) {
       try {
-        const tr = (document.startViewTransition as (options: unknown) => ViewTransition)({
-          update: swapDom,
-          types: [direction],
-        });
+        const tr = (svt as (o: unknown) => ViewTransition).call(doc, { update: swapDom, types: [direction] });
         tr.ready.catch(noop);
         tr.finished.catch(noop);
         await tr.updateCallbackDone;
       } catch {
         swapDom();
       }
-    } else {
-      swapDom();
-    }
+    } else swapDom();
 
     if (isTraverse && restoreView) {
       if (restoreView.y > 0) {
@@ -718,24 +621,15 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       scrollAndFocusHash(finalUrl.hash);
     }
 
-    const announcement = document.title || query(swapTarget, "h1")?.textContent || strippedPath;
-    announce(announcement);
+    announce(doc.title || query(swapTarget, "h1")?.textContent || strippedPath);
 
     let params: Record<string, string> = {};
     try {
-      params = JSON.parse(readMeta(document, "bloodjet-params") || "{}") as Record<string, string>;
+      params = JSON.parse(readMeta(doc, "bloodjet-params") || "{}") as Record<string, string>;
     } catch {}
 
-    emit("bloodjet:nav", {
-      pathname: strippedPath,
-      search: finalUrl.search,
-      params,
-      segments: strippedPath.split("/").filter(Boolean),
-      title: document.title,
-      status: entry.status,
-      html: entry.html,
-    });
-    observeVisibleLinks();
+    emitNav(finalUrl, entry.status, doc.title, params, entry.html);
+    if (viewportPrefetch) setTimeout(observeVisibleLinks, 0);
     return true;
   };
 
@@ -746,11 +640,11 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     rawSource: Element | null,
     formData: FormData | null,
     info?: NavInfo,
+    fromIndex = 0,
   ) => {
     const isTraverse = navEvent.navigationType === "traverse";
     const restoreView = isTraverse ? viewStates.get(navEvent.destination.key) : undefined;
-    const isBack = isTraverse && navEvent.destination.index < (nav.currentEntry?.index ?? 0);
-    const direction = isBack ? "backwards" : "forwards";
+    const direction = isTraverse && navEvent.destination.index < fromIndex ? "backwards" : "forwards";
     const signal = navEvent.signal;
     activeSignal = signal;
     setPending(source, true);
@@ -764,10 +658,14 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     let ok = false;
     let navError: string | undefined;
     try {
-      const isKnownPage = isStaticOrSharedPage(destUrl.pathname) || isKnownLivePage(destUrl.pathname);
-      const isFormSubmit = Boolean(formData) || source instanceof HTMLFormElement;
-      const canUsePrivate = !isFormSubmit && !isTraverse && !info?.soft && isKnownPage;
+      const canUsePrivate =
+        !formData &&
+        !(source instanceof HTMLFormElement) &&
+        !isTraverse &&
+        !info?.soft &&
+        isKnownPage(destUrl.pathname);
       const directKey = destUrl.pathname + destUrl.search;
+      cancelIdlePrefetch(directKey);
       const directSlot = canUsePrivate ? cache.get(directKey) : undefined;
       const consumedPrivate =
         directSlot?.oneShot && directSlot.epoch === privateEpoch && directSlot.expiresAt > Date.now()
@@ -788,20 +686,17 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       let preloaded = method === "GET" ? preloadRouteScripts(targetUrl.pathname) : null;
       let result: DocResult | null = null;
       for (let hop = 0; hop < MAX_HOPS; hop++) {
-        const fresh = hop > 0 || !!info?.soft;
-        if (hop === 0 && consumedPrivate && consumedRedirectEpoch === redirectEpoch) {
-          result = await consumedPrivate;
-          if (!result || consumedRedirectEpoch !== redirectEpoch) {
-            result = await fetchDoc(targetUrl, method, body, signal, false, true, isTraverse);
-          }
-        } else {
-          result = await fetchDoc(targetUrl, method, body, signal, false, fresh, isTraverse);
+        result =
+          hop === 0 && consumedPrivate && consumedRedirectEpoch === redirectEpoch
+            ? await consumedPrivate
+            : await fetchDoc(targetUrl, method, body, signal, false, hop > 0 || !!info?.soft);
+        if (hop === 0 && consumedPrivate && (!result || consumedRedirectEpoch !== redirectEpoch)) {
+          result = await fetchDoc(targetUrl, method, body, signal, false, true);
         }
         if (!result || signal.aborted || !("redirect" in result)) break;
-        const nextUrl = URL.parse(result.redirect, location.href);
+        const nextUrl = parseUrl(result.redirect);
         if (!nextUrl || !inScope(nextUrl) || hop === MAX_HOPS - 1) {
-          hardNavigate(nextUrl ? nextUrl.href : result.redirect);
-          return;
+          return hardNavigate(nextUrl ? nextUrl.href : result.redirect);
         }
         redirectEpoch++;
         clearPrivateCache();
@@ -811,16 +706,15 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         preloaded = preloadRouteScripts(targetUrl.pathname);
       }
 
-      if (!result || signal.aborted) return;
+      if (!result || signal.aborted || "redirect" in result) return;
       if ("error" in result) {
         navError = result.error;
-        announce("Submission failed: " + navError);
+        announce("Failed: " + navError);
         emit("bloodjet:nav-error", { href: destUrl.href, method, source, error: navError });
         return;
       }
-      if ("redirect" in result) return;
 
-      const finalUrl = URL.parse(result.url, location.href) ?? targetUrl;
+      const finalUrl = parseUrl(result.url) ?? targetUrl;
       if (!finalUrl.hash && targetUrl.hash) finalUrl.hash = targetUrl.hash;
 
       ok = await applyDocument(result, finalUrl, navEvent, direction, isTraverse, preloaded, restoreView);
@@ -863,22 +757,19 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       bypassNext = false;
       return;
     }
-    if (
-      destroyed ||
-      !navEvent.canIntercept ||
-      navEvent.hashChange ||
-      navEvent.downloadRequest !== null ||
-      navType === "reload" ||
-      navigator.onLine === false
-    ) {
-      return;
-    }
-
-    const destUrl = URL.parse(navEvent.destination.url, location.href);
+    const destUrl =
+      !destroyed &&
+      navEvent.canIntercept &&
+      !navEvent.hashChange &&
+      navEvent.downloadRequest === null &&
+      navType !== "reload" &&
+      navigator.onLine !== false
+        ? parseUrl(navEvent.destination.url)
+        : null;
     if (!destUrl || !inScope(destUrl)) return;
 
     const rawSource = info?.source ?? navEvent.sourceElement;
-    const source = rawSource instanceof HTMLAnchorElement ? rawSource : (rawSource?.closest("form") ?? rawSource);
+    const source = sourceOf(rawSource);
     if (isOptedOut(source)) {
       clearPrivateCache();
       return;
@@ -897,168 +788,151 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       return;
     }
 
-    const fromKey = nav.currentEntry?.key;
-    if (fromKey) saveViewState(fromKey, { y: window.scrollY, ...captureFocus() });
+    const cur = nav.currentEntry,
+      fromIdx = cur?.index ?? 0;
+    if (cur) saveViewState(cur.key, { y: window.scrollY, ...captureFocus() });
     const scrollMode = keepScroll ? "manual" : "after-transition";
     const hasSavedFocus = navType === "traverse" && viewStates.has(navEvent.destination.key);
     navEvent.intercept({
       scroll: scrollMode,
       focusReset: hasSavedFocus ? "manual" : scrollMode,
-      handler: () => executeIntercepted(navEvent, destUrl, source, rawSource, formData, info),
+      handler: () => executeIntercepted(navEvent, destUrl, source, rawSource, formData, info, fromIdx),
     });
   });
 
-  // Intent & controller.prefetch(): static/shared or known live pages only; never route handlers or unknown URLs.
   const prefetch = async (href: string) => {
-    if (!canNetworkPrefetch() || href.startsWith("#")) return;
-    const url = URL.parse(href, location.href);
-    if (!url || !inScope(url)) return;
-    if (!isStaticOrSharedPage(url.pathname) && !isKnownLivePage(url.pathname)) return;
+    const url = canNetworkPrefetch() && href[0] !== "#" ? parseUrl(href) : null;
+    if (!url || !inScope(url) || !isKnownPage(url.pathname)) return;
     preloadRouteScripts(url.pathname);
     await fetchDoc(url, "GET", undefined, undefined, true);
   };
 
   const findLink = (target: EventTarget | null): HTMLAnchorElement | null => {
-    const anchor = (target as Element | null)?.closest?.("a[href]");
-    if (!(anchor instanceof HTMLAnchorElement)) return null;
-    if (anchor.hasAttribute("download") || isOptedOut(anchor) || anchor.closest("[data-no-prefetch]")) return null;
-    if (anchor.target && anchor.target !== "_self") return null;
-    return anchor;
+    const a = (target as Element | null)?.closest?.("a[href]");
+    return a instanceof HTMLAnchorElement &&
+      !a.hasAttribute("download") &&
+      !isOptedOut(a) &&
+      !a.closest("[data-no-prefetch]") &&
+      (!a.target || a.target === "_self")
+      ? a
+      : null;
   };
 
   if (intentPrefetch) {
-    const warmLink = (anchor: HTMLAnchorElement | null) => {
-      if (anchor) void prefetch(readAttr(anchor, "href"));
-    };
-
+    const warm = (a: HTMLAnchorElement | null) => a && void prefetch(readAttr(a, "href"));
     listen(
-      document,
+      doc,
       "pointerenter",
-      (event) => {
-        const ptr = event as PointerEvent;
-        if (ptr.pointerType === "touch") return;
-        const anchor = findLink(ptr.target);
-        if (!anchor) return;
-        clearTimeout(hoverTimer);
-        hoverTimer = setTimeout(() => warmLink(anchor), HOVER_DELAY_MS);
+      (e) => {
+        const p = e as PointerEvent,
+          a = p.pointerType !== "touch" ? findLink(p.target) : null;
+        if (a) clearTimeout(hoverTimer), (hoverTimer = setTimeout(() => warm(a), HOVER_DELAY_MS));
       },
       true,
     );
-    listen(document, "pointerleave", () => clearTimeout(hoverTimer), true);
-    listen(document, "pointerdown", (event) => {
+    listen(doc, "pointerleave", () => clearTimeout(hoverTimer), true);
+    listen(doc, "pointerdown", (e) => {
       clearTimeout(hoverTimer);
-      const ptr = event as PointerEvent;
-      if (ptr.pointerType === "touch") warmLink(findLink(ptr.target));
+      if ((e as PointerEvent).pointerType === "touch") warm(findLink(e.target));
     });
-    listen(document, "focusin", (event) => {
-      const anchor = findLink(event.target);
-      if (anchor?.matches(":focus-visible")) warmLink(anchor);
+    listen(doc, "focusin", (e) => {
+      const a = findLink(e.target);
+      if (a?.matches(":focus-visible")) warm(a);
     });
   }
 
-  // Viewport idle prefetch: static/shared public pages only (never live pages, route handlers, or unknown URLs).
-  const warmViewportLink = (anchor: HTMLAnchorElement) => {
-    if (!canNetworkPrefetch() || idlePrefetchedBytes >= prefetchBudget) return;
-    const href = readAttr(anchor, "href");
-    if (!href || href.startsWith("#")) return;
-    const url = URL.parse(href, location.href);
-    if (!url || !inScope(url) || idlePrefetched.has(url.pathname)) return;
-    if (!isStaticOrSharedPage(url.pathname)) return;
-    const idx = routeManifest!.r[url.pathname] ?? routeManifest!.r[altPath(url.pathname)] ?? -1;
-    const estBytes = (idx >= 0 ? routeManifest!.z[idx]! : 0) + 4096;
-    if (idlePrefetchedBytes + estBytes > prefetchBudget) return;
-    idlePrefetched.add(url.pathname);
-    idlePrefetchedBytes += estBytes;
-    preloadRouteScripts(url.pathname);
-    void fetchDoc(url, "GET", undefined, undefined, true);
+  const pumpPrefetch = () => {
+    if (activeSignal || pfCtrl || !canNetworkPrefetch()) return;
+    while (pfQueue.length && idlePrefetchedBytes < prefetchBudget) {
+      const url = pfQueue.pop()!;
+      const idx = routeIdx(routeManifest?.r, url.pathname);
+      const est = (idx! >= 0 ? routeManifest!.z[idx!]! : 0) + 4096;
+      if (idx === undefined || idlePrefetched.has(url.pathname) || idlePrefetchedBytes + est > prefetchBudget) continue;
+      idlePrefetched.add(url.pathname);
+      idlePrefetchedBytes += est;
+      preloadRouteScripts(url.pathname);
+      const ctrl = (pfCtrl = new AbortController());
+      pfKey = url.pathname + url.search;
+      void fetchDoc(url, "GET", undefined, ctrl.signal, true).finally(() => {
+        if (pfCtrl === ctrl) pfCtrl = null;
+        if (!activeSignal && pfQueue.length) setTimeout(pumpPrefetch, 0);
+      });
+      return;
+    }
   };
 
   function observeVisibleLinks() {
     if (!viewportPrefetch || !canNetworkPrefetch() || !("IntersectionObserver" in window)) return;
-    if (idlePrefetchedBytes >= prefetchBudget) return;
     viewportObserver?.disconnect();
     viewportObserver = new IntersectionObserver((entries) => {
-      for (const item of entries) {
-        if (!item.isIntersecting) continue;
-        viewportObserver?.unobserve(item.target);
-        if (item.target instanceof HTMLAnchorElement) warmViewportLink(item.target);
+      const main: URL[] = [];
+      for (const { isIntersecting, target } of entries) {
+        if (!isIntersecting || !(target instanceof HTMLAnchorElement)) continue;
+        viewportObserver?.unobserve(target);
+        const href = readAttr(target, "href");
+        const url = href && href[0] !== "#" ? parseUrl(href) : null;
+        if (url && inScope(url) && url.pathname !== location.pathname && pfQueue.length + main.length < 8) {
+          (target.closest("main") ? main : pfQueue).push(url);
+        }
       }
+      while (main.length) pfQueue.push(main.pop()!);
+      pumpPrefetch();
     });
-    for (const anchor of queryAll<HTMLAnchorElement>(document.body, "a[href]")) {
+    for (const anchor of queryAll(doc.body, "a[href]")) {
       if (findLink(anchor) === anchor) viewportObserver.observe(anchor);
     }
   }
 
-  const warmInitialStaticPage = () => {
-    if (staleTimeMs <= 0 || !canNetworkPrefetch()) return;
-    if (!query(document.head, 'meta[name="bloodjet-build"][data-cache="1"]')) return;
-    if (!isStaticOrSharedPage(location.pathname)) return;
-    const initUrl = URL.parse(location.pathname, location.href);
-    if (initUrl) void fetchDoc(initUrl, "GET", undefined, undefined, true);
+  const runIdle = () => {
+    if (destroyed || !canNetworkPrefetch()) return;
+    const u =
+      staleTimeMs > 0 &&
+      query(doc.head, 'meta[name="bloodjet-build"][data-cache="1"]') &&
+      isStaticOrSharedPage(location.pathname)
+        ? parseUrl(location.pathname)
+        : null;
+    if (u) viewportPrefetch ? pfQueue.push(u) : void fetchDoc(u, "GET", undefined, undefined, true);
+    if (viewportPrefetch) observeVisibleLinks();
   };
-
-  const scheduleIdleTasks = () => {
-    if (destroyed) return;
-    const run = () => {
-      if (destroyed) return;
-      warmInitialStaticPage();
-      if (viewportPrefetch) observeVisibleLinks();
-    };
-    if ("requestIdleCallback" in window) requestIdleCallback(run, { timeout: 1500 });
-    else setTimeout(run, 100);
-  };
-  if (document.readyState === "complete") scheduleIdleTasks();
-  else listen(window, "load", scheduleIdleTasks);
+  if (doc.readyState === "complete") runIdle();
+  else listen(window, "load", () => setTimeout(runIdle, 0));
 
   listen(window, "bloodjet:dev-update", () => {
-    const latest = readMeta(document, "bloodjet-build");
-    if (latest) buildId = latest;
-    clearPrivateCache();
-    cache.clear();
-    staticCache.clear();
+    buildId = readMeta(doc, "bloodjet-build") || buildId;
+    clearAll();
   });
 
   const cs = (window as Window & { cookieStore?: EventTarget }).cookieStore;
-  if (cs && typeof cs.addEventListener === "function") listen(cs, "change", clearPrivateCache);
-  listen(document, "visibilitychange", () => {
-    if (document.visibilityState === "hidden") clearPrivateCache();
-  });
-  listen(window, "pageshow", (event) => {
-    if ((event as PageTransitionEvent).persisted) clearPrivateCache();
-  });
+  if (cs) listen(cs, "change", clearPrivateCache);
+  listen(doc, "visibilitychange", () => doc.visibilityState === "hidden" && clearPrivateCache());
+  listen(window, "pageshow", (e) => (e as PageTransitionEvent).persisted && clearPrivateCache());
 
-  const controller: NavigationController & { _handle?: (event: NavigateEvent) => Promise<void> } = {
+  const controller: NavigationController & { _handle?: (event: NavigateEvent, fromIndex?: number) => Promise<void> } = {
     basePath,
-    push: (href, navOpts) => runNav(href, "push", { scroll: navOpts?.scroll }),
-    replace: (href, navOpts) => runNav(href, "replace", { scroll: navOpts?.scroll }),
+    push: (h, o) => runNav(h, "push", o),
+    replace: (h, o) => runNav(h, "replace", o),
     back: () => nav.back(),
     forward: () => nav.forward(),
     refresh: () => runNav(location.href, "replace", { scroll: false, soft: true }),
     prefetch,
-    invalidate: () => {
-      clearPrivateCache();
-      cache.clear();
-      staticCache.clear();
-    },
+    invalidate: clearAll,
     destroy() {
       destroyed = true;
       clearTimeout(hoverTimer);
+      cancelIdlePrefetch();
       viewportObserver?.disconnect();
       viewportObserver = null;
-      cache.clear();
-      staticCache.clear();
+      clearAll();
       viewStates.clear();
       setPending(null, false);
-      for (const fn of cleanups) fn();
-      cleanups.length = 0;
+      cleanups.splice(0).forEach((fn) => fn());
       if (win.__bloodjetNav === controller) delete win.__bloodjetNav;
     },
-    _handle(navEvent: NavigateEvent) {
-      const destUrl = URL.parse(navEvent.destination.url, location.href);
+    _handle(navEvent: NavigateEvent, fromIndex = 0) {
+      const destUrl = parseUrl(navEvent.destination.url);
       if (!destUrl || !inScope(destUrl)) return Promise.resolve();
-      const rawSource = navEvent.sourceElement;
-      const source = rawSource instanceof HTMLAnchorElement ? rawSource : (rawSource?.closest("form") ?? rawSource);
-      return executeIntercepted(navEvent, destUrl, source, rawSource, navEvent.formData ?? null);
+      const raw = navEvent.sourceElement;
+      return executeIntercepted(navEvent, destUrl, sourceOf(raw), raw, navEvent.formData ?? null, undefined, fromIndex);
     },
   };
 
