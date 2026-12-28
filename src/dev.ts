@@ -263,6 +263,22 @@ async function rewriteHtmlUrls(files: Files, swaps: [string, string, string?][])
 const ENV_FILES = [".env", ".env.local", ".env.development", ".env.development.local"];
 const ENV_FILE_RE = /(?:^|\/)\.env(?:\.(?:local|development(?:\.local)?))?$/;
 const NULL_CFG = process.platform === "win32" ? "NUL" : "/dev/null";
+const normEnvKey = (k: string) => (process.platform === "win32" ? k.toUpperCase() : k);
+
+function declaredDotEnvKeys(root: string): Set<string> {
+  const keys = new Set<string>();
+  for (const name of ENV_FILES) {
+    const file = join(root, name);
+    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+    try {
+      const text = readFileSync(file, "utf8");
+      for (const m of text.matchAll(/^\s*(?:export\s+)?([A-Za-z0-9_.-]+)\s*=/gm)) {
+        keys.add(normEnvKey(m[1]!));
+      }
+    } catch {}
+  }
+  return keys;
+}
 
 function hasAnyDotEnv(root: string): boolean {
   for (const name of ENV_FILES) {
@@ -305,18 +321,28 @@ export function devSite(
   let buildSeq = 0;
   const startupEnv: Record<string, string | undefined> = { ...process.env };
   const shellEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(startupEnv)) if (v !== undefined) shellEnv[k] = v;
+  const shellNorm = new Set<string>();
+  const startupNorm = new Map<string, string>();
+  for (const [k, v] of Object.entries(startupEnv)) {
+    if (v === undefined) continue;
+    shellEnv[k] = v;
+    const nk = normEnvKey(k);
+    shellNorm.add(nk);
+    startupNorm.set(nk, v);
+  }
   const managedEnv = new Set<string>();
   const origEnv = new Map<string, string | undefined>();
   const rememberOrig = (k: string) => {
-    if (!origEnv.has(k)) origEnv.set(k, startupEnv[k]);
+    if (!origEnv.has(k)) origEnv.set(k, startupNorm.get(normEnvKey(k)));
   };
   function syncDevEnv() {
-    const loaded = probeBunEnv(root, shellEnv);
+    const declared = declaredDotEnvKeys(root);
+    const loaded = declared.size ? probeBunEnv(root, shellEnv) : {};
     if (!loaded) return;
     const nextDotEnv = new Map<string, string>();
     for (const [k, v] of Object.entries(loaded)) {
-      if (!(k in shellEnv)) nextDotEnv.set(k, v);
+      const nk = normEnvKey(k);
+      if (declared.has(nk) && !shellNorm.has(nk)) nextDotEnv.set(k, v);
     }
     for (const k of [...managedEnv]) {
       if (!nextDotEnv.has(k)) {
@@ -334,16 +360,22 @@ export function devSite(
   if (hasAnyDotEnv(root)) {
     const sameCwd = resolve(process.cwd()) === resolve(root);
     if (sameCwd) {
-      const dotenvOnly = probeBunEnv(root, {});
+      const declared = declaredDotEnvKeys(root);
+      const dotenvOnly = declared.size ? probeBunEnv(root, {}) : undefined;
       if (dotenvOnly) {
-        const dotenvKeys = Object.keys(dotenvOnly);
+        const dotenvKeys = Object.keys(dotenvOnly).filter((k) => declared.has(normEnvKey(k)));
         if (dotenvKeys.length) {
-          const withoutDotenv: Record<string, string> = { ...shellEnv };
-          for (const k of dotenvKeys) delete withoutDotenv[k];
+          const dotenvNorm = new Set(dotenvKeys.map(normEnvKey));
+          const withoutDotenv: Record<string, string> = {};
+          for (const [k, v] of Object.entries(shellEnv)) {
+            if (!dotenvNorm.has(normEnvKey(k))) withoutDotenv[k] = v;
+          }
           const expanded = probeBunEnv(root, withoutDotenv) ?? dotenvOnly;
           for (const k of dotenvKeys) {
-            if (startupEnv[k] === undefined || startupEnv[k] === expanded[k]) {
-              delete shellEnv[k];
+            const nk = normEnvKey(k);
+            if (!startupNorm.has(nk) || startupNorm.get(nk) === expanded[k]) {
+              for (const sk of Object.keys(shellEnv)) if (normEnvKey(sk) === nk) delete shellEnv[sk];
+              shellNorm.delete(nk);
               managedEnv.add(k);
             }
           }
