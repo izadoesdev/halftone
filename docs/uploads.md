@@ -21,10 +21,28 @@ export const uploads = createUploader({
 Handle multipart uploads inside `<Form>` with `formAction`, turning `UploadError` into `fail()` so rejected files return `413`/`415`, show an inline error, and keep other fields:
 
 ```tsx
-import type { Context, Page } from "bloodjet";
+import { unauthorized, type Context, type Page } from "bloodjet";
 import { fail, Form, formAction, type FormResult } from "bloodjet/forms";
 import { UploadError } from "bloodjet/uploads";
 import { uploads } from "../lib/uploads";
+
+const saveUpload = formAction(
+  (d) => {
+    const title = String(d.title ?? "").trim();
+    const file = d.file instanceof File ? d.file : null;
+    if (!title || !file) return fail({ ...(!title && { title: "Required." }), ...(!file && { file: "Required." }) });
+    return { title, file };
+  },
+  async ({ file }) => {
+    try {
+      await uploads.upload(file);
+    } catch (err) {
+      if (err instanceof UploadError) return fail({ file: err.message }, { status: err.status });
+      throw err;
+    }
+  },
+  { maxBytes: 25 * 1024 * 1024 },
+);
 
 export const uploadPage: Page = {
   path: "/upload/",
@@ -39,25 +57,7 @@ export const uploadPage: Page = {
       </Form>
     </main>
   ),
-  action: formAction(
-    (d) => {
-      const title = String(d.title ?? "").trim();
-      const file = d.file instanceof File ? d.file : null;
-      if (!title || !file) return fail({ ...(!title && { title: "Required." }), ...(!file && { file: "Required." }) });
-      return { title, file };
-    },
-    async ({ file }, { request }) => {
-      const body = new FormData();
-      body.set("file", file);
-      try {
-        await uploads.upload(new Request(request.url, { method: "POST", body }));
-      } catch (err) {
-        if (err instanceof UploadError) return fail({ file: err.message }, { status: err.status });
-        throw err;
-      }
-    },
-    { maxBytes: 25 * 1024 * 1024 },
-  ),
+  action: (req, ctx) => (ctx.locals.user ? saveUpload(req, ctx) : unauthorized),
 };
 ```
 

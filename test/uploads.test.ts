@@ -18,6 +18,8 @@ import {
   validateKey,
 } from "../src/batteries/uploads";
 import { uploadDirect, uploadFile } from "../src/batteries/uploads.client";
+import { publish } from "../src/build";
+import { start } from "../src/serve";
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
 const PNG_V2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
@@ -935,5 +937,215 @@ describe.if(!!S3_ENDPOINT)("live S3-compatible server (RustFS): replacement, abo
     );
     expect(new Set(res.map((r) => r.key)).size).toBe(500);
     await Promise.all(res.map((r) => up.delete(r.key)));
+  });
+});
+
+describe("Direct File/Blob upload and <Form> + formAction integration", () => {
+  test("uploads.upload(File | Blob) enforces size, magic-byte MIME, ZIP bomb, staging, fixed-key overwrite, and keyGenerator size", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bj-up-file-"));
+    try {
+      let seenSize = -1;
+      const up = createUploader({
+        storage: localStorage(dir, { url: "/api/files", secret: SECRET }),
+        maxBytes: 1024,
+        accept: ["image/png", "application/zip"],
+        keyGenerator: ({ size, ext }) => {
+          seenSize = size;
+          return `avatars/u1${ext}`;
+        },
+      });
+
+      // Valid File: detects magic bytes, preserves sanitized filename, passes exact size to keyGenerator
+      const f1 = new File([PNG], "avatar.png", { type: "application/octet-stream" });
+      const ok = await up.upload(f1);
+      expect(ok.ok).toBe(true);
+      expect(ok.key).toBe("avatars/u1.png");
+      expect(ok.mime).toBe("image/png");
+      expect(ok.size).toBe(PNG.length);
+      expect(ok.filename).toBe("avatar.png");
+      expect(seenSize).toBe(PNG.length);
+
+      // Plain Blob (no .name) with explicit overwrite + filename option
+      const b2 = new Blob([PNG_V2]);
+      await expect(up.upload(b2)).rejects.toMatchObject({ status: 409, code: "KEY_EXISTS" });
+      const replaced = await up.upload(b2, { overwrite: true, filename: "v2.png" });
+      expect(replaced.filename).toBe("v2.png");
+      expect(new Uint8Array(await (await up.download("avatars/u1.png")).arrayBuffer())).toEqual(PNG_V2);
+
+      // Failed replacements (too big, fake PNG, empty, ZIP bomb) never delete the existing object
+      const big = new Uint8Array(2048);
+      big.set(PNG, 0);
+      await expect(
+        up.upload(new File([big], "big.png", { type: "image/png" }), { overwrite: true }),
+      ).rejects.toMatchObject({
+        status: 413,
+        code: "PAYLOAD_TOO_LARGE",
+      });
+      await expect(
+        up.upload(new File([HTML], "fake.png", { type: "image/png" }), { overwrite: true }),
+      ).rejects.toMatchObject({
+        status: 415,
+        code: "UNSUPPORTED_MEDIA_TYPE",
+      });
+      await expect(
+        up.upload(new File([], "empty.png", { type: "image/png" }), { overwrite: true }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "EMPTY_FILE",
+      });
+
+      const bombZip = buildZip([{ name: "a.txt", data: new Uint8Array(4 * 1024 * 1024), deflate: true }]);
+      const zipUp = createUploader({
+        storage: localStorage(dir, { url: "/api/files", secret: SECRET }),
+        maxBytes: 1024 * 1024,
+        accept: ["application/zip"],
+        zip: { maxUncompressedBytes: 64 * 1024 },
+        keyGenerator: () => "archives/latest.zip",
+      });
+      await expect(zipUp.upload(new File([bombZip], "bomb.zip", { type: "application/zip" }))).rejects.toMatchObject({
+        status: 400,
+        code: "UNSAFE_ARCHIVE",
+      });
+      expect(await zipUp.exists("archives/latest.zip")).toBe(false);
+      // Existing avatar is still intact with zero leftover _pending files
+      expect(new Uint8Array(await (await up.download("avatars/u1.png")).arrayBuffer())).toEqual(PNG_V2);
+      expect(await readdir(dir)).toEqual(["avatars"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("formAction + uploads.upload(file) with auth: valid PNG stores, fake PNG -> 415 keeping title, oversized -> 413 keeping title, signed-out -> 401 storing nothing", async () => {
+    const siteDir = await mkdtemp(join(tmpdir(), "bj-up-form-site-"));
+    const storeDir = join(siteDir, "uploads-data");
+    try {
+      const indexMod = JSON.stringify(`${import.meta.dir}/../src/index`);
+      const formsMod = JSON.stringify(`${import.meta.dir}/../src/forms`);
+      const uploadsMod = JSON.stringify(`${import.meta.dir}/../src/batteries/uploads`);
+
+      await Bun.write(
+        join(siteDir, "site.tsx"),
+        `import { unauthorized, type Context, type Page } from ${indexMod};
+        import { fail, Form, formAction, type FormResult } from ${formsMod};
+        import { createUploader, localStorage, UploadError } from ${uploadsMod};
+
+        const uploads = createUploader({
+          storage: localStorage(${JSON.stringify(storeDir)}, { url: "/api/files", secret: ${JSON.stringify(SECRET)} }),
+          prefix: "items/",
+          maxBytes: 1024,
+          accept: ["image/*"],
+          secret: ${JSON.stringify(SECRET)},
+        });
+
+        const saveUpload = formAction(
+          (d) => {
+            const title = String(d.title ?? "").trim();
+            const file = d.file instanceof File ? d.file : null;
+            if (!title || !file) return fail({ ...(!title && { title: "Required." }), ...(!file && { file: "Required." }) });
+            return { title, file };
+          },
+          async ({ file }) => {
+            try {
+              await uploads.upload(file);
+            } catch (err) {
+              if (err instanceof UploadError) return fail({ file: err.message }, { status: err.status });
+              throw err;
+            }
+          },
+          { maxBytes: 1024 * 1024 },
+        );
+
+        const uploadPage: Page = {
+          path: "/",
+          meta: { title: "Upload" },
+          render: (_: Request, { result }: Context<string, FormResult>) => (
+            <main>
+              {result?.ok && <p id="ok" role="status">Uploaded.</p>}
+              <Form encType="multipart/form-data">
+                <label>Title <input id="title" name="title" required /></label>
+                <label>File <input id="file" name="file" type="file" required /></label>
+                <button type="submit">Upload</button>
+              </Form>
+            </main>
+          ),
+          action: (req, ctx) => (ctx.locals.user ? saveUpload(req, ctx) : unauthorized),
+        };
+
+        export default {
+          middleware(_req: Request, ctx: Context, next: () => Promise<Response>) {
+            if (ctx.cookies.get("session") === "ok") ctx.locals.user = { id: "u1" };
+            return next();
+          },
+          pages: [uploadPage],
+        };`,
+      );
+
+      await publish(siteDir);
+      using server = await start(siteDir, 0);
+      const url = (p: string) => new URL(p, server.url).href;
+      const storedFiles = async () => {
+        try {
+          return await readdir(join(storeDir, "items"));
+        } catch {
+          return [];
+        }
+      };
+
+      // 1. Signed-out visitor is refused (401) and nothing is stored
+      const unauthFd = new FormData();
+      unauthFd.set("title", "Sneaky");
+      unauthFd.set("file", new File([PNG], "ok.png", { type: "image/png" }));
+      const unauthRes = await fetch(url("/"), {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "same-origin" },
+        body: unauthFd,
+      });
+      expect(unauthRes.status).toBe(401);
+      expect(await storedFiles()).toEqual([]);
+
+      const authed = { "Sec-Fetch-Site": "same-origin", Cookie: "session=ok" };
+
+      // 2. Fake PNG (HTML bytes named fake.png) -> 415 with title kept and nothing stored
+      const fakeFd = new FormData();
+      fakeFd.set("title", "Studio Poster");
+      fakeFd.set("file", new File([HTML], "fake.png", { type: "image/png" }));
+      const fakeRes = await fetch(url("/"), { method: "POST", headers: authed, body: fakeFd });
+      expect(fakeRes.status).toBe(415);
+      const fakeHtml = await fakeRes.text();
+      expect(fakeHtml).toContain(`value="Studio Poster"`);
+      expect(fakeHtml).toContain(`data-field-error="file"`);
+      expect(await storedFiles()).toEqual([]);
+
+      // 3. Oversized file (> 1024 B uploader limit) -> 413 with title kept and nothing stored
+      const bigBytes = new Uint8Array(2048);
+      bigBytes.set(PNG, 0);
+      const bigFd = new FormData();
+      bigFd.set("title", "Huge Banner");
+      bigFd.set("file", new File([bigBytes], "huge.png", { type: "image/png" }));
+      const bigRes = await fetch(url("/"), { method: "POST", headers: authed, body: bigFd });
+      expect(bigRes.status).toBe(413);
+      const bigHtml = await bigRes.text();
+      expect(bigHtml).toContain(`value="Huge Banner"`);
+      expect(bigHtml).toContain(`data-field-error="file"`);
+      expect(await storedFiles()).toEqual([]);
+
+      // 4. Valid PNG while signed in -> 303 PRG redirect, stored on disk, one-time flash shown
+      const okFd = new FormData();
+      okFd.set("title", "Album Cover");
+      okFd.set("file", new File([PNG], "cover.png", { type: "image/png" }));
+      const okRes = await fetch(url("/"), { method: "POST", redirect: "manual", headers: authed, body: okFd });
+      expect(okRes.status).toBe(303);
+      expect(okRes.headers.get("location")).toBe("/");
+      const files = await storedFiles();
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/\.png$/);
+      expect(new Uint8Array(await Bun.file(join(storeDir, "items", files[0]!)).arrayBuffer())).toEqual(PNG);
+
+      const flashCookie = (okRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const afterGet = await fetch(url("/"), { headers: { Cookie: `session=ok; ${flashCookie}` } });
+      expect(await afterGet.text()).toContain("Uploaded.");
+    } finally {
+      await rm(siteDir, { recursive: true, force: true });
+    }
   });
 });

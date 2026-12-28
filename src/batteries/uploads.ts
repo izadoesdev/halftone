@@ -125,20 +125,6 @@ export function createUploader(options: UploaderOptions) {
     );
   };
 
-  const toStream = (it: AsyncIterator<Uint8Array>) =>
-    new ReadableStream<Uint8Array>({
-      async pull(c) {
-        try {
-          const x = await it.next();
-          if (x.done) c.close();
-          else c.enqueue(x.value);
-        } catch (e) {
-          c.error(e);
-        }
-      },
-      cancel: () => it.return?.().then(() => {}),
-    });
-
   const resOf = (
     key: string,
     size: number,
@@ -202,16 +188,16 @@ export function createUploader(options: UploaderOptions) {
   }
 
   async function writeStream(
-    req: Request,
+    input: Request | Blob,
     max: number,
-    opts: { stageKey?: string; expMime?: string; overwrite?: boolean; useField?: boolean } = {},
+    opts: { stageKey?: string; expMime?: string; overwrite?: boolean; filename?: string; useField?: boolean } = {},
   ) {
-    if (req.method !== "POST" && req.method !== "PUT") {
-      await req.body?.cancel().catch(() => {});
+    if (!(input instanceof Blob) && input.method !== "POST" && input.method !== "PUT") {
+      await input.body?.cancel().catch(() => {});
       fail(405, "METHOD_NOT_ALLOWED", "Method not allowed");
     }
-    const ref: { size: number; filename?: string } = { size: 0 };
-    const gen = bodyChunks(req, max, opts.useField ? options.fieldName : undefined, ref);
+    const ref: { size: number; filename?: string } = { size: 0, filename: opts.filename };
+    const gen = bodyChunks(input, max, opts.useField ? options.fieldName : undefined, ref);
     let head: Uint8Array = new Uint8Array(0);
     let done = false;
     try {
@@ -250,7 +236,9 @@ export function createUploader(options: UploaderOptions) {
         yield head;
         if (!done) for await (const c of gen) yield c;
       })();
-      const bodyStream = toStream((mime === "text/plain" ? guardText(chunks) : chunks)[Symbol.asyncIterator]());
+      const bodyStream = (
+        ReadableStream as unknown as { from(src: AsyncIterable<Uint8Array>): ReadableStream<Uint8Array> }
+      ).from(mime === "text/plain" ? guardText(chunks) : chunks);
 
       let r: { key: string; size?: number; etag?: string; url?: string };
       try {
@@ -331,16 +319,14 @@ export function createUploader(options: UploaderOptions) {
     return new Response(isHead ? null : blob.stream(), { status: 200, headers: h });
   }
 
+  const upload = (input: Request | Blob, opts?: { overwrite?: boolean; filename?: string }) =>
+    writeStream(input, options.maxBytes, { overwrite: opts?.overwrite, filename: opts?.filename, useField: true });
+
   return {
-    upload: (req: Request, opts?: { overwrite?: boolean }) =>
-      writeStream(req, options.maxBytes, { overwrite: opts?.overwrite, useField: true }),
+    upload,
     async receive(req: Request, opts?: { overwrite?: boolean }) {
       try {
-        const res = await writeStream(req, options.maxBytes, {
-          overwrite: opts?.overwrite,
-          useField: true,
-        });
-        return Response.json(res, { headers: NO_STORE });
+        return Response.json(await upload(req, opts), { headers: NO_STORE });
       } catch (e) {
         if (e instanceof UploadError) return e.toResponse();
         throw e;

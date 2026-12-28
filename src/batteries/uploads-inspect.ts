@@ -216,24 +216,32 @@ const idxOf = (h: Uint8Array, n: Uint8Array) =>
 
 /** O(1)-memory streaming extractor for raw binary and RFC 7578 multipart/form-data bodies. */
 export async function* bodyChunks(
-  req: Request,
+  input: Request | Blob,
   max: number,
   field: string | undefined,
   ref: { size: number; filename?: string },
 ) {
-  const ct = req.headers.get("content-type") ?? "";
-  const isMp = /^multipart\/form-data\b/i.test(ct.trim());
+  const isBlob = input instanceof Blob;
+  const ct = isBlob ? "" : (input.headers.get("content-type") ?? "");
+  const isMp = !isBlob && /^multipart\/form-data\b/i.test(ct.trim());
   const lim = isMp ? max + 65536 : max;
-  const cl = req.headers.get("content-length");
+  const cl = isBlob ? null : input.headers.get("content-length");
   const big = (): never => fail(413, "PAYLOAD_TOO_LARGE", `Upload exceeds ${max} bytes`);
-  const decl =
-    cl === null ? null : /^\d+$/.test(cl.trim()) ? Number(cl) : fail(400, "INVALID_REQUEST", "Invalid Content-Length");
+  const decl = isBlob
+    ? input.size
+    : cl === null
+      ? null
+      : /^\d+$/.test(cl.trim())
+        ? Number(cl)
+        : fail(400, "INVALID_REQUEST", "Invalid Content-Length");
   if (decl !== null) {
     if (!decl) fail(400, "EMPTY_FILE", "Empty upload");
     if (!Number.isSafeInteger(decl) || decl > lim) big();
   }
-  if (!req.body) fail(400, "EMPTY_FILE", "Empty upload");
-  const reader = req.body.getReader();
+  if (isBlob && "name" in input && typeof input.name === "string" && input.name) ref.filename ??= input.name;
+  const body = isBlob ? input.stream() : input.body;
+  if (!body) fail(400, "EMPTY_FILE", "Empty upload");
+  const reader = body.getReader();
   const nextChunk = async () => {
     try {
       return await reader.read();
