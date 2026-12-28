@@ -42,6 +42,8 @@ const cleanLd = (value: unknown, nested = false): unknown =>
 export const hasLdType = (nodes: readonly JsonLdNode[], type: string): boolean =>
   nodes.some((n) => (Array.isArray(n["@type"]) ? n["@type"].includes(type) : n["@type"] === type));
 
+export const trimSlash = (s: string): string => s.replace(/\/+$/, "");
+
 export const humanizeSegment = (segment: string): string =>
   segment
     .replace(/[-_]+/g, " ")
@@ -49,8 +51,7 @@ export const humanizeSegment = (segment: string): string =>
 
 export const routePatternToRegex = (pattern: string) =>
   new RegExp(
-    `^${pattern
-      .replace(/\/+$/, "")
+    `^${trimSlash(pattern)
       .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
       .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
       .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
@@ -61,8 +62,8 @@ export const routePatternToRegex = (pattern: string) =>
 export function createSitePageChecker(paths: readonly string[]) {
   const exact = new Set<string>();
   const dyn: RegExp[] = [];
-  for (const p of paths) p.includes("[") ? dyn.push(routePatternToRegex(p)) : exact.add(p.replace(/\/+$/, "") || "/");
-  return (p: string) => exact.has(p.replace(/\/+$/, "") || "/") || dyn.some((r) => r.test(p));
+  for (const p of paths) p.includes("[") ? dyn.push(routePatternToRegex(p)) : exact.add(trimSlash(p) || "/");
+  return (p: string) => exact.has(trimSlash(p) || "/") || dyn.some((r) => r.test(p));
 }
 
 export function serializeJsonLd(input: JsonLdNode | readonly JsonLdNode[]): string {
@@ -146,8 +147,8 @@ export function breadcrumbsFromPath(
   hasPath?: (sitePath: string) => boolean,
 ): JsonLdNode {
   const trailingSlash = options?.trailingSlash ?? true;
-  const basePath = (options?.basePath ?? "").replace(/\/+$/, "");
-  const cleanOrigin = origin.replace(/\/+$/, "");
+  const basePath = trimSlash(options?.basePath ?? "");
+  const cleanOrigin = trimSlash(origin);
   const homePath = basePath ? (trailingSlash ? basePath + "/" : basePath) : "/";
   const segments = path.split(/[?#]/, 1)[0].split("/").filter(Boolean);
   const homeName = options?.homeLabel ?? options?.labels?.["/"] ?? localizedHomeLabel(options?.lang, options?.siteName);

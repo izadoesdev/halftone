@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
+import { decodeEntities } from "./markdown";
 
-export const DEFAULT_INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
-export const INDEXNOW_MAX_BATCH = 10_000;
+const DEFAULT_INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
+const INDEXNOW_MAX_BATCH = 10_000;
 const KEY_RE = /^[a-zA-Z0-9-]{8,128}$/;
 
 export type IndexNowOptions = {
@@ -23,7 +24,7 @@ export type IndexNowResult = {
   batches: { count: number; status: number }[];
 };
 
-export function validateIndexNowKey(key: string): string {
+function validateIndexNowKey(key: string): string {
   if (!KEY_RE.test(key)) throw new Error("Invalid IndexNow key. Must be 8-128 chars matching [a-zA-Z0-9-].");
   return key;
 }
@@ -77,15 +78,7 @@ export async function readUrlsFromBuiltSitemaps(distDir: string): Promise<string
   const dir = resolve(distDir);
   const rootFile = Bun.file(dir + "/sitemap.xml");
   if (!(await rootFile.exists())) throw new Error(`No sitemap.xml found in ${dir}. Run "bloodjet build" first.`);
-  const extract = (xml: string) =>
-    [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) =>
-      m[1]
-        .replaceAll("&amp;", "&")
-        .replaceAll("&lt;", "<")
-        .replaceAll("&gt;", ">")
-        .replaceAll("&quot;", '"')
-        .replaceAll("&apos;", "'"),
-    );
+  const extract = (xml: string) => [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => decodeEntities(m[1]));
   const rootXml = await rootFile.text();
   if (!rootXml.includes("<sitemapindex")) return extract(rootXml);
   const out: string[] = [];

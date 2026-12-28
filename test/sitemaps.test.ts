@@ -6,6 +6,8 @@ import { start } from "../src/server/serve";
 import {
   AI_SEARCH_BOTS,
   AI_TRAINING_BOTS,
+  escapeXml,
+  generateLlmsTxt,
   generateRobotsTxt,
   generateSitemaps,
   normalizeLastmod,
@@ -290,4 +292,40 @@ test("sites without feeds or indexnow never load src/feeds.ts or src/indexnow.ts
   const out = await new Response(proc.stdout).text();
   expect(await proc.exited).toBe(0);
   expect(JSON.parse(out.trim())).toEqual([]);
+});
+
+test("generateLlmsTxt trims trailing slashes on origin, order, and sections", () => {
+  const txt = generateLlmsTxt({
+    title: "Site",
+    origin: "https://x.test/",
+    basePath: "",
+    pages: [
+      { path: "/", title: "H", markdown: "# H", canonicalUrl: "https://x.test/" },
+      { path: "/b/", title: "B", markdown: "# B", canonicalUrl: "https://x.test/b/" },
+      { path: "/docs/a/", title: "A", markdown: "# A", canonicalUrl: "https://x.test/docs/a/" },
+    ],
+    config: { order: ["/docs/a", "/b"], sections: { "/docs/": "Guide" } },
+  });
+  expect(txt).toContain("Base URL: https://x.test/\n");
+  expect(txt).not.toContain("https://x.test//");
+  expect(txt).toContain("- [B](https://x.test/b.md)");
+  expect(txt.indexOf("- [B](https://x.test/b.md)")).toBeLessThan(txt.indexOf("- [H](https://x.test/index.md)"));
+  expect(txt).toContain("## Guide\n\n- [A](https://x.test/docs/a.md)");
+  expect(txt).not.toContain("## Docs");
+});
+
+test("readUrlsFromBuiltSitemaps decodes XML entities in a single pass including &amp;lt;", async () => {
+  const dir = root + "/indexnow-entities";
+  const rawUrls = [
+    "https://x.test/?a=1&b=2",
+    "https://x.test/?q=&lt;tag&gt;&apos;x&quot;",
+    "https://x.test/?x=<1>&y='2'&z=\"3\"",
+  ];
+  const xml =
+    '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    rawUrls.map((u) => `<url><loc>${escapeXml(u)}</loc></url>`).join("") +
+    "</urlset>";
+  expect(xml).toContain("&amp;lt;tag&amp;gt;");
+  await Bun.write(dir + "/sitemap.xml", xml);
+  expect(await readUrlsFromBuiltSitemaps(dir)).toEqual(rawUrls);
 });

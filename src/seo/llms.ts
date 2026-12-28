@@ -1,6 +1,7 @@
 /** llmstxt.org v2.1 `llms.txt` and `llms-full.txt` generators (enabled by default). */
 import { escapeMdText } from "./markdown";
 import { toMarkdownPath } from "../routing/negotiate";
+import { humanizeSegment, trimSlash } from "./structured-data";
 
 export type LlmsLink = { title: string; url: string; description?: string };
 export type LlmsConfig = {
@@ -30,7 +31,7 @@ function sectionFor(page: LlmsPageEntry, allPaths: readonly string[], custom?: R
     let bestLen = -1,
       bestName: string | undefined;
     for (const [pre, name] of Object.entries(custom)) {
-      const n = pre === "/" ? "/" : pre.replace(/\/+$/, "");
+      const n = pre === "/" ? "/" : trimSlash(pre);
       if (
         (n === "/" && page.path === "/") ||
         (n !== "/" && (page.path === n || page.path === n + "/" || page.path.startsWith(n + "/")))
@@ -46,9 +47,7 @@ function sectionFor(page: LlmsPageEntry, allPaths: readonly string[], custom?: R
   const segs = page.path.split("/").filter(Boolean);
   if (!segs.length || (segs.length === 1 && !allPaths.some((p) => p !== page.path && p.startsWith(`/${segs[0]}/`))))
     return "Pages";
-  return segs[0]
-    .replace(/[-_]+/g, " ")
-    .replace(/(^|\s)(\p{L})/gu, (_, sp: string, ch: string) => sp + ch.toUpperCase());
+  return humanizeSegment(segs[0]);
 }
 
 export function generateLlmsTxt(opts: {
@@ -60,11 +59,11 @@ export function generateLlmsTxt(opts: {
   config?: LlmsConfig;
 }): string {
   const { title, description, origin, basePath, config } = opts;
-  const prefix = origin ? origin.replace(/\/+$/, "") + basePath : basePath;
-  const orderMap = new Map((config?.order ?? []).map((p, i) => [p.replace(/\/+$/, "") || "/", i]));
+  const prefix = origin ? trimSlash(origin) + basePath : basePath;
+  const orderMap = new Map((config?.order ?? []).map((p, i) => [trimSlash(p) || "/", i]));
   const ordered = [...opts.pages].sort((a, b) => {
-    const ka = a.path.replace(/\/+$/, "") || "/",
-      kb = b.path.replace(/\/+$/, "") || "/";
+    const ka = trimSlash(a.path) || "/",
+      kb = trimSlash(b.path) || "/";
     const ia = orderMap.get(ka),
       ib = orderMap.get(kb);
     if (ia !== undefined && ib !== undefined) return ia - ib;
@@ -97,7 +96,7 @@ export function generateLlmsTxt(opts: {
 
   const lines = [`# ${escLine(title || "Site")}`];
   if (description) lines.push("", `> ${escLine(description)}`);
-  if (origin) lines.push("", `Base URL: ${origin.replace(/\/+$/, "")}${basePath}/`);
+  if (origin) lines.push("", `Base URL: ${trimSlash(origin)}${basePath}/`);
   if (config?.full !== false) lines.push("", `Every page in one file: [llms-full.txt](${prefix}/llms-full.txt)`);
   for (const sec of sections) {
     lines.push("", `## ${escLine(sec)}`, "");

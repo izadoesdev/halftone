@@ -1,5 +1,5 @@
 import type { ResolvedConfig } from "../routing/rules";
-import { buildCanonicalUrl, resolveMetaUrl } from "./seo";
+import { asList, buildCanonicalUrl, CONTROL_CHARS, resolveMetaUrl } from "./head";
 
 export const AI_SEARCH_BOTS = [
   "OAI-SearchBot",
@@ -61,9 +61,7 @@ export type RobotsConfig = {
   host?: string;
 };
 
-const CTRL = /[\x00-\x1f\x7f]/;
 const W3C_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
-const asList = (v?: string | readonly string[]) => (v === undefined ? [] : Array.isArray(v) ? [...v] : [v as string]);
 
 export const escapeXml = (v: string) =>
   v
@@ -137,7 +135,7 @@ export function generateSitemaps(
     let xhtml = false,
       img = false;
     for (const [hl, raw] of Object.entries(e.languages ?? {})) {
-      if (CTRL.test(hl)) throw new Error(`Invalid hreflang in sitemap: "${hl}"`);
+      if (CONTROL_CHARS.test(hl)) throw new Error(`Invalid hreflang in sitemap: "${hl}"`);
       parts.push(
         `<xhtml:link rel="alternate" hreflang="${escapeXml(hl)}" href="${escapeXml(resolveMetaUrl(raw, origin, { field: `sitemap.languages.${hl}` }))}"/>`,
       );
@@ -199,7 +197,7 @@ export function generateSitemaps(
 }
 
 const safeLine = (v: string, field: string) => {
-  if (CTRL.test(v)) throw new Error(`Invalid control character in robots.txt ${field}`);
+  if (CONTROL_CHARS.test(v)) throw new Error(`Invalid control character in robots.txt ${field}`);
   return v;
 };
 
