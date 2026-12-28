@@ -6,7 +6,7 @@ import type { Context, Site } from "../index";
 import { isPrefetchRequest, softNavRedirect } from "../render/navigation";
 import { parseEndpointPath, scanEndpoints } from "../routing/endpoints";
 import { checkOrigin, isPreflightFreeContentType, OWN_ORIGIN_CHECK } from "../routing/origin";
-import type { FileEndpoint } from "../routing/routes";
+import type { FileEndpoint } from "../routing/route-claims";
 import {
   type ClientResolver,
   ctrlFlow,

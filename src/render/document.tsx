@@ -298,7 +298,7 @@ export async function document(
   if (build && page.render && projectState().islandRegistry.size > 0) {
     const sources = pageSources.get(page);
     if (sources && sources.length > 0) {
-      const { discoverIslands } = await import("../routing/routes");
+      const { discoverIslands } = await import("../routing/route-scan");
       for (const discovered of discoverIslands(sources, root, (build.scanCache ??= new Map()))) {
         registerId(discovered.path, discovered.mode, false, discovered.ref, discovered.name, discovered.suffix);
       }

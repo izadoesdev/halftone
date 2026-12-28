@@ -82,7 +82,7 @@ export const createBuildCache = () => ({
   routeTypesKey: "",
   routeTypesFastKey: "",
   layoutTreeVersion: -1,
-  routeScan: undefined as import("../routing/routes").RouteTreeScan | undefined,
+  routeScan: undefined as import("../routing/route-scan").RouteTreeScan | undefined,
   prefetchCache: undefined as { key: string; rules: string } | undefined,
   assets: "",
   lastNav: undefined as { url: string; bundle: Bundle } | undefined,

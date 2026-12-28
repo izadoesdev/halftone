@@ -76,7 +76,7 @@ async function prepareBloodSite(root: string): Promise<{ indexPath: string; hybr
   }
   let hasEndpoints = scanEndpoints(resolve(root), srcDir).length > 0;
   if (!hasEndpoints) {
-    const { hasFileEndpoints } = await import("../routing/routes");
+    const { hasFileEndpoints } = await import("../routing/route-scan");
     hasEndpoints = hasFileEndpoints(resolve(root));
   }
   const hybrid = hasLivePages || hasEndpoints || hasRealtime;

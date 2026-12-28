@@ -169,7 +169,7 @@ export async function loadSite(
   directory: string,
   dev = false,
   priorityPaths?: ReadonlySet<string>,
-  routeScan?: import("../routing/routes").RouteTreeScan,
+  routeScan?: import("../routing/route-scan").RouteTreeScan,
   treeVersion?: number,
 ) {
   const resolved = resolveSiteEntry(directory);
