@@ -5,10 +5,10 @@ Fast [Bun](https://bun.com/) web framework. Ships static HTML (0 B JS by default
 ## Quick Start (Bun 1.5.0+)
 
 ```sh
-bunx github:izadoesdev/halftone#parity init my-site && cd my-site && bun install && bun run dev
+bunx bloodjet init my-site && cd my-site && bun install && bun run dev
 ```
 
-Existing Bun project: `bun add preact@11 github:izadoesdev/halftone#parity && bun add -d @types/bun` with `"jsx": "react-jsx"` and `"jsxImportSource": "preact"` in `tsconfig.json`.
+Existing Bun project: `bun add bloodjet preact && bun add -d @types/bun` with `"jsx": "react-jsx"` and `"jsxImportSource": "preact"` in `tsconfig.json`.
 
 ## First Site (`site.tsx`)
 
@@ -48,6 +48,6 @@ export default {
 | `bloodjet start [dir]` | Serve `dist/` (`PORT`, `HOST`, `WORKERS=N\|max` on Linux) |
 | `bloodjet check [dir]` | Build, type-check, and audit links, SEO, and headings |
 
-Docs: [Overview](docs/index.md) · [Routing & Forms](docs/routing-and-forms.md) · [SEO & Agents](docs/seo-and-agents.md) · [CLI](docs/cli-and-dev.md)
+Docs: [Overview](https://github.com/izadoesdev/halftone/blob/parity/docs/index.md) · [Routing & Forms](https://github.com/izadoesdev/halftone/blob/parity/docs/routing-and-forms.md) · [SEO & Agents](https://github.com/izadoesdev/halftone/blob/parity/docs/seo-and-agents.md) · [CLI](https://github.com/izadoesdev/halftone/blob/parity/docs/cli-and-dev.md)
 
-Dev: `git clone --branch parity https://github.com/izadoesdev/halftone.git && cd halftone && bun install --frozen-lockfile && bun check && bun test` — [MIT](LICENSE) © Issa Nassar
+Dev: `git clone --branch parity https://github.com/izadoesdev/halftone.git && cd halftone && bun install --frozen-lockfile && bun check && bun test` — [MIT](https://github.com/izadoesdev/halftone/blob/parity/LICENSE) © Issa Nassar

@@ -3,7 +3,7 @@
 Build Bun sites with static HTML (0 B JS by default), live pages, and interactive islands.
 
 ```sh
-bunx github:izadoesdev/halftone#parity init my-app && cd my-app && bun install && bun run dev
+bunx bloodjet init my-app && cd my-app && bun install && bun run dev
 ```
 
 Create an island (`counter.tsx`) and site (`site.tsx` or `src/site.tsx`):

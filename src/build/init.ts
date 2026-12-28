@@ -1,7 +1,6 @@
 import { basename, join, resolve } from "node:path";
 import { mkdir, readdir } from "node:fs/promises";
 import { version } from "../../package.json";
-import { resolveInstallSpec } from "../core/source";
 
 const TEMPLATES_DIR = resolve(import.meta.dir, "../../templates");
 const STARTER_FILES = ["site.tsx", "boost.ts", "engine.svg", "style.css", "mark.png"] as const;
@@ -89,7 +88,7 @@ export async function init(directory: string, options?: { agentsOnly?: boolean; 
     private: true,
     type: "module",
     scripts: { dev: "bloodjet dev", build: "bloodjet build", start: "bloodjet start", check: "bloodjet check" },
-    dependencies: { bloodjet: resolveInstallSpec(), preact: "^11.3.0" },
+    dependencies: { bloodjet: `^${version}`, preact: "^11.3.0" },
     devDependencies: { "@types/bun": "^1.5.0" },
   };
 

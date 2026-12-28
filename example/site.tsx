@@ -1,5 +1,4 @@
 import { redirect, type Site } from "bloodjet";
-import { installSpec, ref, repo } from "../src/core/source";
 import Install from "./copy";
 
 const [jet, copy] = await Promise.all([
@@ -7,7 +6,7 @@ const [jet, copy] = await Promise.all([
   Bun.file(import.meta.dir + "/copy.tsx").text(),
 ]);
 
-const source = `https://github.com/${repo}/tree/${ref}`;
+const source = "https://github.com/izadoesdev/halftone/tree/parity";
 const description = "Bloodjet uses Bun to render Preact as HTML at build time or on request.";
 
 function Header() {
@@ -40,7 +39,7 @@ function Home() {
             <h2>Run Bloodjet locally</h2>
             <p>Use Bun 1.4.5 or later. Bloodjet is not on npm yet.</p>
           </div>
-          <Install command={`bunx ${installSpec} init my-site
+          <Install command={`bunx bloodjet init my-site
 cd my-site
 bun install
 bun run dev`} />
@@ -94,7 +93,7 @@ export default {
     icons: { icon: { url: "/mark.svg", type: "image/svg+xml" }, apple: "/apple-touch-icon.png" },
     openGraph: {
       siteName: "Bloodjet",
-      images: [{ url: `https://raw.githubusercontent.com/${repo}/${ref}/example/public/bloodjet.png`, alt: "Bloodjet · Fast Bun web framework with zero JavaScript by default." }],
+      images: [{ url: "https://raw.githubusercontent.com/izadoesdev/halftone/parity/example/public/bloodjet.png", alt: "Bloodjet · Fast Bun web framework with zero JavaScript by default." }],
     },
   },
   head: <link rel="preload" as="font" href="/hanken.woff2" type="font/woff2" crossOrigin="anonymous" />,
