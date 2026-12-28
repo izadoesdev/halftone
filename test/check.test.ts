@@ -388,3 +388,43 @@ test("bloodjet check CLI without dist/ tells user to run bloodjet build first", 
   expect(out).toContain('Fix: Run "bloodjet build" first.');
   expect(out).not.toContain("highlighted line");
 });
+
+test("bloodjet check warns on missing-image-dimensions and oversized-image (>400 KB) without false positives on sized local images", async () => {
+  const { default: sharp } = await import("sharp");
+  // Build a >400 KB noisy PNG in public/
+  const noise = new Uint8Array(600 * 600 * 3);
+  for (let i = 0; i < noise.length; i++) noise[i] = (i * 1103515245 + 12345) & 255;
+  const bigPng = await sharp(noise, { raw: { width: 600, height: 600, channels: 3 } })
+    .png({ compressionLevel: 0 })
+    .toBuffer();
+  expect(bigPng.byteLength).toBeGreaterThan(400_000);
+  await write("public/huge.png", bigPng);
+  await write("small.png", tinyPng);
+
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://acme.example",
+      pages: [{
+        path: "/",
+        meta: { title: "Home", description: "Audit images" },
+        body: (
+          <main>
+            <h1>Images</h1>
+            <img src="./small.png" alt="Sized local" />
+            <img src="/huge.png" alt="Huge public" />
+            <img src="https://cdn.example.com/ext.jpg" alt="Unsized external" />
+          </main>
+        ),
+      }],
+    };`,
+  );
+  await publish(root);
+  const report = await auditSite(root);
+  const dimWarnings = report.issues.filter((i) => i.kind === "missing-image-dimensions");
+  const sizeWarnings = report.issues.filter((i) => i.kind === "oversized-image");
+  expect(dimWarnings).toHaveLength(1);
+  expect(dimWarnings[0]!.detail).toContain("https://cdn.example.com/ext.jpg");
+  expect(sizeWarnings).toHaveLength(1);
+  expect(sizeWarnings[0]!.detail).toContain("/huge.png");
+});

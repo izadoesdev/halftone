@@ -681,3 +681,85 @@ describe("End-to-end <Image>: multi-query URLs, quote-safe CDN loader, live SSR,
     expect(out.stdout.toString().trim()).toBe("0");
   });
 });
+
+describe("Plain <img> defaults, public/ dimensions, and probeImageFile size lookup", () => {
+  test("plain local ./ <img> with explicit width gets responsive srcset/sizes, public/ raster <img> fills missing dims without overwriting user attrs, and probeImageFile works on Blob & paths", async () => {
+    const root = join(import.meta.dir, ".site-plain-img-" + Bun.randomUUIDv7());
+    dirs.push(root);
+    const wide = await makePhoto(1200, 630, 80, 140, 200);
+    const rotated = new Uint8Array(
+      await sharp({ create: { width: 800, height: 400, channels: 3, background: "green" } })
+        .withMetadata({ orientation: 6 })
+        .jpeg()
+        .toBuffer(),
+    );
+    await Bun.write(join(root, "cover.png"), wide);
+    await Bun.write(join(root, "public/hero.png"), wide);
+    await Bun.write(join(root, "public/portrait.jpg"), rotated);
+    await Bun.write(join(root, "mark.svg"), '<svg viewBox="0 0 60 20"><rect width="60" height="20"/></svg>');
+
+    // probeImageFile on Blob & file path (for SEO owner reuse)
+    expect(await (await import("../src/images")).probeImageFile(join(root, "public/hero.png"))).toEqual({
+      width: 1200,
+      height: 630,
+      format: "png",
+    });
+    expect(await (await import("../src/images")).probeImageFile(join(root, "public/portrait.jpg"))).toEqual({
+      width: 400,
+      height: 800,
+      format: "jpeg",
+    });
+    expect(await (await import("../src/images")).probeImageFile(new Blob([wide]), "png")).toEqual({
+      width: 1200,
+      height: 630,
+      format: "png",
+    });
+    expect(await (await import("../src/images")).probeImageFile(join(root, "mark.svg"))).toEqual({
+      width: 60,
+      height: 20,
+      format: "svg",
+    });
+
+    await Bun.write(
+      join(root, "site.tsx"),
+      `export default {
+        pages: [{
+          path: "/",
+          meta: { title: "Plain Img", description: "Plain img defaults" },
+          body: (
+            <main>
+              <h1>Plain</h1>
+              <img src="./cover.png" width="1200" height="630" alt="Local cover" />
+              <img src="/hero.png" alt="Public auto" />
+              <img src="/portrait.jpg" width="200" alt="Public partial width" />
+              <img src="/hero.png" width="300" height="200" alt="Public explicit" />
+            </main>
+          ),
+        }],
+      };`,
+    );
+
+    await publish(root);
+    const html = await Bun.file(join(root, "dist/index.html")).text();
+    const tags = [...html.matchAll(/<img [^>]+>/g)].map((m) => m[0]);
+    expect(tags).toHaveLength(4);
+
+    // 1. Plain ./ <img> with width="1200" gets responsive srcset (480w, 768w, 1200w) & responsive sizes
+    expect(tags[0]).toContain(" 480w");
+    expect(tags[0]).toContain(" 768w");
+    expect(tags[0]).toContain(" 1200w");
+    expect(tags[0]).toContain('sizes="(max-width: 1200px) 100vw, 1200px"');
+
+    // 2. public/hero.png missing width/height -> filled with natural 1200x630
+    expect(tags[1]).toContain('width="1200"');
+    expect(tags[1]).toContain('height="630"');
+
+    // 3. public/portrait.jpg (EXIF 6 -> 400x800) with width="200" -> fills proportional height="400", keeps width="200"
+    expect(tags[2]).toContain('width="200"');
+    expect(tags[2]).toContain('height="400"');
+
+    // 4. public/hero.png with explicit width="300" height="200" -> NEVER overwritten!
+    expect(tags[3]).toContain('width="300"');
+    expect(tags[3]).toContain('height="200"');
+  });
+});

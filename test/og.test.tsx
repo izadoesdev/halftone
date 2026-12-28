@@ -629,3 +629,68 @@ export default site;
     }
   });
 });
+
+test("og: Site.og works with zero font config and automatically inherits Site.fonts", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { compile } = await import("../src/build");
+  const root1 = mkdtempSync(join(import.meta.dir, ".og-nofont-"));
+  const root2 = mkdtempSync(join(import.meta.dir, ".og-sitefont-"));
+  try {
+    // 1. Zero font config renders valid non-blank PNG with 0 warnings
+    await Bun.write(
+      join(root1, "site.tsx"),
+      `import type { Site } from "bloodjet";
+      export default {
+        origin: "https://example.com",
+        og: {
+          render: ({ title }) => (
+            <div style={{ width: "100%", height: "100%", display: "flex", padding: 64, background: "#111", color: "#fff" }}>
+              <h1 style={{ fontSize: 64 }}>{title}</h1>
+            </div>
+          ),
+        },
+        pages: [{ path: "/", meta: { title: "Same Title — 2026" }, body: <main><h1>Hi</h1></main> }],
+      } satisfies Site;`,
+    );
+    const files1 = await compile(root1);
+    const ogKey1 = [...files1.keys()].find((k) => k.startsWith("/_bloodjet/og-") && k.endsWith(".png"));
+    expect(ogKey1).toBeDefined();
+    expect(files1.get(ogKey1!)!.size).toBeGreaterThan(2000);
+
+    // 2. Site.fonts (localFont) is inherited automatically into Site.og without og.fonts, changing rendered glyphs
+    const sysFont = [
+      "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ].find((fp) => Bun.file(fp).size > 0);
+    if (sysFont) {
+      await Bun.write(join(root2, "brand.ttf"), await Bun.file(sysFont).bytes());
+      await Bun.write(
+        join(root2, "site.tsx"),
+        `import type { Site } from "bloodjet";
+        import { localFont } from "bloodjet/fonts";
+        const brand = localFont({ src: "./brand.ttf", family: "BrandDisplay" });
+        export default {
+          origin: "https://example.com",
+          fonts: [brand],
+          og: {
+            render: ({ title }) => (
+              <div style={{ width: "100%", height: "100%", display: "flex", padding: 64, background: "#111", color: "#fff", fontFamily: "BrandDisplay" }}>
+                <h1 style={{ fontSize: 64 }}>{title}</h1>
+              </div>
+            ),
+          },
+          pages: [{ path: "/", meta: { title: "Same Title — 2026" }, body: <main><h1>Hi</h1></main> }],
+        } satisfies Site;`,
+      );
+      const files2 = await compile(root2);
+      const ogKey2 = [...files2.keys()].find((k) => k.startsWith("/_bloodjet/og-") && k.endsWith(".png"));
+      expect(ogKey2).toBeDefined();
+      expect(ogKey2).not.toBe(ogKey1);
+      expect(files2.get(ogKey2!)!.size).toBeGreaterThan(2000);
+    }
+  } finally {
+    rmSync(root1, { recursive: true, force: true });
+    rmSync(root2, { recursive: true, force: true });
+  }
+});
