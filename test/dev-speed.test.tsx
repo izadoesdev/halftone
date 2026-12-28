@@ -262,7 +262,11 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
   }
 
   try {
-    await cdp.waitFor('document.querySelectorAll("[data-testid^=kpi-]").length >= 100');
+    await cdp.waitFor(
+      'document.querySelectorAll("[data-testid^=kpi-]").length >= 100 && ' +
+        '!!document.querySelector(\'[data-testid="kpi-btn-1"]\')?.__e && ' +
+        '!!document.querySelector(\'[data-testid="chart-zoom-3"]\')?.__e',
+    );
     await Bun.sleep(150);
 
     // Mutate state in 4 places: DashProvider context, KpiWidget1, memo(ChartPanel3), forwardRef(DialogBody1)
@@ -832,7 +836,7 @@ test("200 mixed edits match fresh build, live open page & flat memory", async ()
   try {
     await site.load();
     if (cdp) {
-      await cdp.waitFor('!!document.querySelector("#i1")');
+      await cdp.waitFor('!!document.querySelector("#i1")?.__e');
       await Bun.sleep(150);
     }
     Bun.gc(true);
@@ -1080,7 +1084,7 @@ test("Chromium: all island forms update in-place (state kept on match, remount o
   }
 
   try {
-    await cdp.waitFor('!!document.querySelector("#f7")');
+    await cdp.waitFor('!!document.querySelector("#f7")?.__e');
     await Bun.sleep(200);
     await cdp.evalJs(`(() => {
       window.__formsAlive = true;
@@ -1169,7 +1173,7 @@ test("Chromium: shared lib updates both sides, error recovery keeps state, rapid
   }
 
   try {
-    await cdp.waitFor('!!document.querySelector("#c")');
+    await cdp.waitFor('!!document.querySelector("#c")?.__e');
     await Bun.sleep(150);
     await cdp.evalJs(
       "(() => { window.__alive = true; " +
@@ -1264,7 +1268,7 @@ test("Chromium: open page matches fresh load across mixed CSS/static/island/shar
   }
 
   try {
-    await cdp.waitFor('!!document.querySelector("#w")');
+    await cdp.waitFor('!!document.querySelector("#w")?.__e');
     await Bun.sleep(150);
     await cdp.evalJs('document.querySelector("#w").click()');
 
@@ -1363,7 +1367,7 @@ test("Chromium: static edit morph preserves focus, selection, open details/dialo
   }
 
   try {
-    await cdp.waitFor('!!document.querySelector("#in")');
+    await cdp.waitFor('!!document.querySelector("#in")?.__e');
     await Bun.sleep(150);
     await cdp.evalJs(`(() => {
       window.__alive = true;
@@ -1525,14 +1529,14 @@ test("Chromium: Site.navigation keeps 0 reloads & state on edits after soft nav"
   }
 
   try {
-    await cdp.waitFor('!!document.querySelector("#sh")');
+    await cdp.waitFor('!!document.querySelector("#sh")?.__e');
     await Bun.sleep(200);
     await cdp.evalJs('(() => { window.__navAlive = true; document.querySelector("#sh").click(); })()');
     expect(await cdp.evalJs('document.querySelector("#sh")?.textContent')).toBe("sh1 1");
 
     // Client-side soft navigation from / -> /b/
     await cdp.evalJs('document.querySelector("#go-b").click()');
-    await cdp.waitFor('location.pathname === "/b/" && !!document.querySelector("#pb")');
+    await cdp.waitFor('location.pathname === "/b/" && !!document.querySelector("#pb")?.__e');
     await Bun.sleep(200);
     expect(await cdp.evalJs("window.__navAlive")).toBe(true);
 
