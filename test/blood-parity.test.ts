@@ -107,11 +107,34 @@ test.skipIf(!hasPinnedBlood())(
         ],
       }`,
     );
-    await publish(root, { json: true });
-
     const outBin = `${root}/packed-site`;
-    const packed = await packBloodSite(root, outBin, { json: true });
-    expect(packed.binaryBytes).toBeLessThan(2.2 * 1024 * 1024);
+    const cliBuild = Bun.spawnSync(
+      [
+        process.execPath,
+        cliPath,
+        "build",
+        root,
+        "--target",
+        "binary",
+        "--engine",
+        "blood",
+        "--outfile",
+        outBin,
+        "--json",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(cliBuild.exitCode, cliBuild.stderr.toString()).toBe(0);
+    const cliJson = JSON.parse(cliBuild.stdout.toString());
+    expect(cliJson.ok).toBe(true);
+    expect(cliJson.deploy?.target).toBe("binary");
+    expect(cliJson.deploy?.files).toEqual([outBin]);
+    expect(Bun.file(outBin).size).toBeLessThan(2.2 * 1024 * 1024);
+
+    // `bloodjet pack` no longer exists (one way in: `build --target binary --engine blood`).
+    const oldPack = Bun.spawnSync([process.execPath, cliPath, "pack", root], { stdout: "pipe", stderr: "pipe" });
+    expect(oldPack.exitCode).toBe(1);
+    expect(oldPack.stderr.toString()).toContain("Unknown command: pack");
 
     const html = await Bun.file(`${root}/dist/index.html`).text();
     const cssPath = html.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
@@ -265,17 +288,29 @@ test.skipIf(!hasPinnedBlood())(
     );
     await publish(root, { json: true });
 
-    // `bloodjet pack` must refuse and print concrete `needs Bun:` reasons derived from the table builder.
-    const packFail = Bun.spawnSync([process.execPath, cliPath, "pack", root, "-o", `${root}/nope`], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(packFail.exitCode).toBe(2);
+    // `bloodjet build --target binary --engine blood` must refuse and print plain-word `needs Bun:` reasons.
+    const packFail = Bun.spawnSync(
+      [
+        process.execPath,
+        cliPath,
+        "build",
+        root,
+        "--target",
+        "binary",
+        "--engine",
+        "blood",
+        "--outfile",
+        `${root}/nope`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(packFail.exitCode).toBe(1);
     const err = packFail.stderr.toString();
     expect(err).toContain("needs Bun:");
     expect(err).toContain("middleware");
     expect(err).toContain("api/ping.ts");
     expect(err).toContain("live render()");
+    expect(err).toContain("without --engine blood");
 
     using bunSrv = await start(root, 0);
     using bloodSrv = await startBlood(root, 0, "1");

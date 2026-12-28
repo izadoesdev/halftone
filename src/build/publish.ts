@@ -3,7 +3,9 @@ import { dirname, relative, resolve } from "node:path";
 import { errorOutputs, errorPages, manifestPath, type Files, type Manifest } from "../core/constants";
 import { filename } from "../routing/route-match";
 import { isPublicMiddleware } from "../routing/rules";
+import type { ResolvedConfig } from "../routing/rules";
 import { diffCreatedSqliteFiles, listSqliteFiles, type loadSite } from "../site/load";
+import type { DeployResult } from "./deploy";
 
 const STATIC_HOSTS = [
   ["BLOODJET_STATIC_HOST", "1"],
@@ -69,6 +71,7 @@ export async function publish(
     outfile?: string;
     cross?: string;
     allowStaticFallback?: boolean;
+    afterBuild?: (ctx: { root: string; distDir: string; config: ResolvedConfig }) => Promise<DeployResult | undefined>;
   },
 ) {
   const start = performance.now();
@@ -177,17 +180,19 @@ export async function publish(
   } finally {
     await removeQuietly(temp);
   }
-  const deploy = options?.target
-    ? await (await import("./deploy")).runDeployTarget({
-        ...options,
-        target: options.target,
-        root,
-        distDir: dist,
-        site,
-        config,
-        quiet: !!options.json,
-      })
-    : undefined;
+  const deploy = options?.afterBuild
+    ? await options.afterBuild({ root, distDir: dist, config })
+    : options?.target
+      ? await (await import("./deploy")).runDeployTarget({
+          ...options,
+          target: options.target,
+          root,
+          distDir: dist,
+          site,
+          config,
+          quiet: !!options.json,
+        })
+      : undefined;
   const pages = [...files.keys()].filter((p) => p.endsWith(".html") && !errorOutputs.has(p)).length;
   const assets = [...files.keys()].filter((p) => !p.endsWith(".html") && p !== manifestPath).length;
   const durationMs = Math.round(performance.now() - start);

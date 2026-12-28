@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { version } from "../package.json";
 import { checkBunVersion, cliFixFor, formatDevError } from "./dev/errors";
 import { serverLine } from "./core/terminal";
 
-const COMMANDS = ["init", "dev", "build", "start", "pack", "check", "indexnow", "typegen"] as const;
+const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow", "typegen"] as const;
 const redactCli = (msg: string) =>
   (globalThis as Record<symbol, { redact(s: string): string } | undefined>)[Symbol.for("bloodjet.secrets")]?.redact(
     msg,
@@ -17,9 +17,8 @@ Usage: bloodjet <command> [dir] [options]
 
   init      Scaffold a starter site (--agents adds AGENTS.md and CLAUDE.md)
   dev       Live-reload dev server (default 127.0.0.1:4381)
-  build     Write dist/ (--target static|server|docker|binary|vercel, --fast)
+  build     Write dist/ (--target static|server|docker|binary|vercel, --engine bun|blood, --fast)
   start     Serve dist/ (WORKERS=N|max on Linux, --engine bun|blood)
-  pack      Bundle a static dist/ into one native Blood executable (-o out)
   check     Type-check and audit links, SEO, and headings (--browser for live UI)
   typegen   Generate .bloodjet/routes.d.ts without building
   indexnow  Submit URLs to IndexNow (--key <key>)
@@ -64,21 +63,6 @@ async function main() {
   }
 
   const sub = argv[0];
-  if (sub === "pack") {
-    try {
-      await (await import("./blood/pack")).runPackCli(argv.slice(1));
-    } catch (err) {
-      emitError(
-        "bloodjet pack",
-        err,
-        errorReason(err instanceof Error ? err.message : String(err)),
-        cliFixFor(err),
-        undefined,
-        2,
-      );
-    }
-    process.exit(process.exitCode ?? 0);
-  }
   if ((sub === "check" || sub === "indexnow") && !argv.includes("--help") && !argv.includes("-h")) {
     try {
       if (sub === "check") await (await import("./check/check")).runCheckCli(argv.slice(1));
@@ -124,7 +108,7 @@ async function main() {
       portText = arg.includes("=") ? arg.slice(7) : (argv[++i] ?? "");
     } else if (arg === "--target" || arg.startsWith("--target=")) {
       target = arg.includes("=") ? arg.slice(9) : (argv[++i] ?? "");
-    } else if (arg === "--outfile" || arg.startsWith("--outfile=")) {
+    } else if (arg === "--outfile" || arg === "-o" || arg.startsWith("--outfile=")) {
       outfile = arg.includes("=") ? arg.slice(10) : (argv[++i] ?? "");
     } else if (arg === "--cross" || arg.startsWith("--cross=")) {
       cross = arg.includes("=") ? arg.slice(8) : (argv[++i] ?? "");
@@ -146,16 +130,20 @@ async function main() {
     const message = redactCli(rawMsg);
     const resolvedReason = reason ?? errorReason(message);
     const isBloodMsg =
-      message.includes("--engine blood") || message.startsWith("Blood ") || message.includes("BLOODJET_BLOOD_BIN");
+      message.includes("--engine blood") ||
+      message.startsWith("Blood ") ||
+      message.startsWith("Cannot build a Blood") ||
+      message.includes("BLOODJET_BLOOD_BIN");
     const resolvedFix =
       fix ??
-      (isBloodMsg && message.includes("Site.middleware")
-        ? 'Run plain "bloodjet start" with Bun, or remove Site.middleware.'
-        : isBloodMsg
-          ? 'Install clang/lld and Blood (native/setup.sh), set BLOODJET_BLOOD_BIN, or omit "--engine blood" to use Bun.'
-          : cliFixFor(error, command, Number.isFinite(port) ? port : 4381));
-    const isBloodErr =
-      message.includes("--engine blood") || message.startsWith("Blood ") || message.includes("BLOODJET_BLOOD_BIN");
+      (message.startsWith("Cannot build a Blood")
+        ? undefined
+        : isBloodMsg && message.includes("Site.middleware")
+          ? 'Run plain "bloodjet start" with Bun, or remove Site.middleware.'
+          : isBloodMsg
+            ? 'Install clang/lld and Blood (native/setup.sh), set BLOODJET_BLOOD_BIN, or omit "--engine blood" to use Bun.'
+            : cliFixFor(error, command, Number.isFinite(port) ? port : 4381));
+    const isBloodErr = isBloodMsg;
     const isBuildDiag =
       !wantJson &&
       error instanceof Error &&
@@ -273,16 +261,45 @@ async function main() {
         fail(`Unknown engine: ${engine} (expected "bun" or "blood")`, "Pass --engine bun or --engine blood.");
         return;
       }
-      await (await import("./build/build")).publish(root, {
-        fast,
-        json: wantJson,
-        target,
-        outfile,
-        cross,
-        allowStaticFallback,
-      });
-      if (engine === "blood") {
-        await (await import("./blood/compiler")).resolveBloodBinary(root);
+      if (engine === "blood" && target !== undefined) {
+        if (target !== "binary") {
+          fail(
+            `--engine blood supports --target binary (got "${target}").`,
+            `Omit --engine blood to run --target ${target} with Bun.`,
+          );
+          return;
+        }
+        if (cross) {
+          fail(
+            "--engine blood builds native binaries for the current host and does not support --cross.",
+            "Omit --engine blood to cross-compile a Bun binary with --cross.",
+          );
+          return;
+        }
+      }
+      const { publish } = await import("./build/build");
+      if (engine === "blood" && target === "binary") {
+        const { packBloodSite } = await import("./blood/pack");
+        await publish(root, {
+          fast,
+          json: wantJson,
+          afterBuild: async () => {
+            const packed = await packBloodSite(root, outfile ?? "dist-binary/bloodjet-app", { json: wantJson });
+            return { target: "binary", outDir: dirname(packed.out), files: [packed.out] };
+          },
+        });
+      } else {
+        await publish(root, {
+          fast,
+          json: wantJson,
+          target,
+          outfile,
+          cross,
+          allowStaticFallback,
+        });
+        if (engine === "blood") {
+          await (await import("./blood/compiler")).resolveBloodBinary(root);
+        }
       }
     } else if (command === "dev") {
       const server = (await import("./dev/server")).dev(root, port, { logBuilds: true });
