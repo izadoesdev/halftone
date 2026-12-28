@@ -2,13 +2,14 @@ import { isPrefetchRequest } from "./navigation";
 import { watch, type FSWatcher } from "node:fs";
 import { asset, fileHeaders } from "./delivery";
 import { devSite, liveReload } from "./dev";
+import { mountDevPanel } from "./dev-panel";
 import { formatDevError } from "./dev-errors";
 import { secretGuard } from "./internal";
 import type { ObservabilityRuntime } from "./batteries/observability";
 import { notFound, type RealtimeServer, type Site } from "./index";
 import { match, setPeer } from "./live";
 import { decodePathname } from "./route-match";
-import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
+import type { DevCacheEvent, DevErrorEntry, DevRequestLog, LastDevPage } from "./mcp-dev";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePath } from "./render";
 import { waterfall } from "./report";
@@ -84,6 +85,28 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
   const runtimeErrors: DevErrorEntry[] = [];
   const recentRequests: DevRequestLog[] = [];
   let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
+  let panelHidden = false;
+  const lastPages = new Map<string, LastDevPage>();
+  const mcpState = {
+    root,
+    get port() {
+      return boundPort;
+    },
+    getSnapshot: () =>
+      site.load(activeTabs()).then(
+        async (s) => {
+          lastBuildError = null;
+          if (s.complete) await s.complete();
+          return s;
+        },
+        (e) => (recordError("build", e), null),
+      ),
+    getBuildError: () => lastBuildError,
+    getRuntimeErrors: () => [...runtimeErrors],
+    getRecentRequests: () => [...recentRequests],
+    lastPages,
+    hidePanel: () => (panelHidden = true),
+  };
   const tabPaths = new Map<unknown, string>();
   const activeTabs = () => (tabPaths.size ? new Set(tabPaths.values()) : undefined);
   const runBg = (bgId: string, complete?: () => Promise<boolean>) => {
@@ -250,31 +273,16 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       if (checked instanceof Response) return checked;
       const req = checked !== rawReq ? setPeer(checked, rawReq) : setPeer(checked, srv);
       const reqStart = performance.now();
-      const urlPath = new URL(req.url).pathname;
-      if (urlPath === "/_bloodjet/cache") return (await import("./mcp-dev")).devCacheView(req);
-      if (urlPath === "/_bloodjet/mcp" || urlPath.endsWith("/_bloodjet/mcp")) {
-        const cfg = site.config();
-        if (urlPath === "/_bloodjet/mcp" || (cfg?.basePath && urlPath === cfg.basePath + "/_bloodjet/mcp")) {
-          devMcpPromise ??= import("./mcp-dev").then(({ createDevMcpHandler }) =>
-            createDevMcpHandler({
-              root,
-              port: boundPort,
-              getSnapshot: () =>
-                site.load().then(
-                  async (s) => {
-                    lastBuildError = null;
-                    if (s.complete) await s.complete();
-                    return s;
-                  },
-                  (e) => (recordError("build", e), null),
-                ),
-              getBuildError: () => lastBuildError,
-              getRuntimeErrors: () => [...runtimeErrors],
-              getRecentRequests: () => [...recentRequests],
-            }),
-          );
-          return (await devMcpPromise)(req);
-        }
+      const urlPath = new URL(req.url).pathname,
+        bp = site.config()?.basePath ?? "",
+        sub = bp && urlPath.startsWith(bp) ? urlPath.slice(bp.length) : urlPath;
+      if (urlPath === "/_bloodjet/cache" || sub === "/_bloodjet/panel") {
+        const m = await import("./mcp-dev");
+        return sub === "/_bloodjet/panel" ? m.devPanelResponse(req, mcpState) : m.devCacheView(req);
+      }
+      if (sub === "/_bloodjet/mcp") {
+        devMcpPromise ??= import("./mcp-dev").then(({ createDevMcpHandler }) => createDevMcpHandler(mcpState));
+        return (await devMcpPromise)(req);
       }
       const obs =
         devObs ??
@@ -284,6 +292,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
               () => undefined,
             )
           : undefined);
+      const cr = ((globalThis as Record<symbol, DevCacheEvent[]>)[Symbol.for("bloodjet.devCacheEvents")] ??= []),
+        r0 = cr.length,
+        e0 = runtimeErrors.length;
       const response =
         obs && req.headers.get("upgrade") !== "websocket"
           ? await obs.devFetch(req, urlPath, (r) => respond(r, srv.requestIP(rawReq)?.address), failed)
@@ -299,8 +310,20 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         });
         if (recentRequests.length > 50) recentRequests.shift();
       }
-      if (response?.headers.get("Content-Type")?.startsWith("text/html")) {
-        const headers = new Headers(response.headers);
+      const rh = response?.headers;
+      if (rh?.get("Content-Type")?.startsWith("text/html")) {
+        if (req.method === "GET") {
+          lastPages.delete(urlPath);
+          lastPages.set(urlPath, {
+            s: response.status,
+            raw: response.clone().arrayBuffer(),
+            enc: rh.get("content-encoding"),
+            ev: cr.slice(r0),
+            err: response.status >= 500 ? (runtimeErrors[e0] ?? lastBuildError) : null,
+          });
+          if (lastPages.size > 50) lastPages.delete(lastPages.keys().next().value!);
+        }
+        const headers = new Headers(rh);
         headers.append("Server-Timing", `bloodjet;desc="${builds.get(req) ?? ""}"`);
         return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
       }
@@ -325,9 +348,12 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
             )));
       if (path === devScript || (cfg?.basePath && path === cfg.basePath + devScript)) {
         if (req.headers.get("upgrade") !== "websocket")
-          return new Response(`(${liveReload})(${JSON.stringify(path)})`, {
-            headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
-          });
+          return new Response(
+            `(${liveReload})(${JSON.stringify(path)});${panelHidden ? "" : `(${mountDevPanel})(${JSON.stringify(cfg?.basePath ?? "")})`}`,
+            {
+              headers: { "Content-Type": "text/javascript", "Cache-Control": "no-store" },
+            },
+          );
         const wsCfg =
           cfg ??
           (await site.load().then(

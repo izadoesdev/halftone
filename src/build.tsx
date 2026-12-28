@@ -567,6 +567,7 @@ export const createBuildCache = () => ({
   llmsFullTxt: undefined as Blob | undefined,
   styleEntries: new Map<string, StyleEntryMeta>(),
   refreshEntries: new Map<string, RefreshEntryMeta>(),
+  pageMeta: new Map<string, { clients: Client[]; personal: boolean }>(),
   pageInputs: new Set<string>(),
   importScan: new Map<string, string[]>(),
   publicFiles: new Map<string, Blob>(),
@@ -968,6 +969,7 @@ export async function compile(
     publicPaths: report ? new Set(files.keys()) : undefined,
     publicFile: (path: string) => files.get(path),
     async links(clients: Client[], page: Page, hasPersonal?: boolean, layouts: Layout[] = [], bodyHtml = "") {
+      if (next) next.pageMeta.set(filename(page.path), { clients, personal: !!hasPersonal });
       if (clients.length) {
         const unresolved: Client[] = [];
         for (const c of clients) {
@@ -1884,6 +1886,7 @@ export async function compile(
         for (const [k, v] of next.styleEntries) cache.styleEntries.set(k, v);
         for (const [k, v] of next.refreshEntries) cache.refreshEntries.set(k, v);
         for (const [k, v] of next.pages) cache.pages.set(k, v);
+        for (const [k, v] of next.pageMeta) cache.pageMeta.set(k, v);
         for (const [k, v] of next.markdown) cache.markdown.set(k, v);
         if (next.refresh) cache.refresh = next.refresh;
         if (next.styles) cache.styles = next.styles;

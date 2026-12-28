@@ -89,6 +89,7 @@ test("dev-only /_bloodjet/mcp exposes routes, weights, requests, docs, errors, S
     "get_recent_requests",
     "lookup_docs",
     "run_seo_check",
+    "inspect_page",
   ]);
 
   const routesOut = JSON.parse(

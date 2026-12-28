@@ -1,8 +1,11 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { version } from "../package.json";
-import { auditSite } from "./check";
+import { auditSite, scanHtml } from "./check";
+import type { PagePanelData } from "./dev-panel";
+import { filename } from "./render";
 import type { Snapshot } from "./dev";
 import { createMcpHandler, defineTool } from "./mcp";
 
@@ -38,6 +41,25 @@ export interface DevMcpState {
   getBuildError: () => DevErrorEntry | null;
   getRuntimeErrors: () => DevErrorEntry[];
   getRecentRequests: () => DevRequestLog[];
+  lastPages?: Map<string, LastDevPage>;
+  hidePanel?: () => void;
+}
+export interface DevCacheEvent {
+  ts: string;
+  kind: string;
+  outcome: string;
+  key: string;
+  reason: string;
+  ageMs?: number;
+  ttlMs?: number;
+  tags?: string[];
+}
+export interface LastDevPage {
+  s: number;
+  raw: Promise<ArrayBuffer>;
+  enc: string | null;
+  ev: DevCacheEvent[];
+  err?: DevErrorEntry | null;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
@@ -93,6 +115,154 @@ async function readBundledDocs(topic?: string, query?: string) {
 }
 
 const EMPTY_OBJ = { type: "object" as const, additionalProperties: false };
+
+const buildGz = async (o: Parameters<typeof Bun.build>[0]) => {
+  const r = await Bun.build({ target: "browser", minify: true, ...o }).catch(() => null);
+  return r?.outputs[0] ? gzipSync(await r.outputs[0].arrayBuffer()).byteLength : 0;
+};
+let rtP: Promise<number> | undefined;
+const CMSG: Record<string, string> = {
+  hit: "Served from cache",
+  stale: "Served stale",
+  miss: "Rendered fresh",
+  static: "Prebuilt HTML",
+  shared: "Cached on visit",
+  live: "Each visit",
+  error: "Error",
+};
+
+async function inspectDevPage(state: DevMcpState, rawPath: string): Promise<PagePanelData> {
+  const path = rawPath.split("?")[0] || "/",
+    snap = await state.getSnapshot(),
+    last = state.lastPages?.get(path),
+    bp = snap?.config.basePath,
+    tr = (p: string) => p.replace(/\/+$/, "") || "/",
+    eff = bp && path.startsWith(bp) ? path.slice(bp.length) || "/" : path,
+    e0 = tr(eff),
+    site = snap?.site,
+    page = site?.pages?.find((p) => {
+      const a = tr(p.path);
+      return a === e0 || (a.includes("[") && RegExp("^" + a.replace(/\[.*?\]/g, "[^/]+") + "$").test(e0));
+    }),
+    out = filename(page?.path ?? e0);
+  if (snap?.ensure) await snap.ensure(eff);
+  const pm = snap?.pageMeta?.get(out),
+    fr = page && snap?.modeReasons?.get(page.path),
+    rFile = snap?.routeManifest?.routes.find((r) => r.id === page?.path)?.file,
+    errR = !snap
+      ? "Build error"
+      : last && last.s >= 400
+        ? last.err
+          ? "Runtime error"
+          : "HTTP " + last.s
+        : !page && !snap.files.has(out)
+          ? "Not found"
+          : "",
+    liveR = fr?.startsWith("live")
+      ? fr.slice(6)
+      : page?.render
+        ? "render()"
+        : pm?.personal
+          ? "<Personal>"
+          : snap?.middleware && snap.mwMatches?.(eff)
+            ? "middleware"
+            : "",
+    [mode, reason]: [PagePanelData["mode"], string] = errR
+      ? ["error", errR]
+      : page?.revalidate
+        ? ["shared", `Every ${page.revalidate} s`]
+        : liveR
+          ? ["live", liveR]
+          : ["static", ""],
+    error = last?.err ?? (!snap || (last && last.s >= 500) ? state.getBuildError() : null),
+    rel = (p: string) => relative(state.root, p).replace(/\\/g, "/"),
+    sf = error?.file ? rel(error.file) : (rFile ?? (snap?.entry ? rel(snap.entry) : "")),
+    sl =
+      error?.line ||
+      (sf && (rFile || page)
+        ? (
+            await Bun.file(join(state.root, sf))
+              .text()
+              .catch(() => "")
+          )
+            .split("\n")
+            .findIndex((l) => {
+              const p = page?.path ?? "";
+              return rFile
+                ? /revalidate|live|render|action|default|<Personal/.test(l)
+                : l.includes("path:") && (l.includes(`"${p}"`) || l.includes(`'${p}'`));
+            }) + 1 || undefined
+        : undefined),
+    evs = last?.ev ?? [],
+    pEv = evs.findLast((x) => x.kind === "page"),
+    data = evs.flatMap((x) =>
+      x.kind === "data"
+        ? [
+            `${x.key}: ${CMSG[x.outcome] ?? x.outcome}${x.ageMs != null && x.outcome !== "miss" ? `, ${Math.round(x.ageMs / 1e3)}s` : ""}`,
+          ]
+        : [],
+    ),
+    clients = pm?.clients ?? [],
+    items = await Promise.all(
+      clients.map(async (c) => {
+        const f = rel(c.path);
+        return {
+          name: c.name || f.split("/").pop()!,
+          file: f,
+          when: c.mode,
+          bytes: await buildGz({ entrypoints: [c.path], external: ["preact", "preact/*"] }),
+        };
+      }),
+    );
+  if (clients.some((c) => c.mode !== "enhance")) {
+    const f = join(state.root, ".bj.js");
+    items.push({
+      name: "Preact runtime",
+      file: "",
+      when: "shared",
+      bytes: await (rtP ??= buildGz({
+        entrypoints: [f],
+        files: { [f]: `export*from"preact";export*from"preact/hooks";export*from"preact/jsx-runtime"` },
+      })),
+    });
+  }
+  const ab = await (last ? last.raw : snap?.files.get(out)?.arrayBuffer()),
+    buf =
+      ab && (last?.enc === "br" ? brotliDecompressSync(ab) : last?.enc === "gzip" ? gunzipSync(ab) : Buffer.from(ab)),
+    status = !snap ? 500 : (last?.s ?? (mode === "error" ? 404 : 200)),
+    problems: PagePanelData["problems"] = [];
+  if (snap && buf?.length && status < 400) {
+    problems.push(
+      ...scanHtml(out.slice(1), buf, sf, 0, snap.config.trailingSlash, Boolean(page?.render), undefined, site?.origin)
+        .issues,
+    );
+  }
+  return {
+    path,
+    status,
+    mode,
+    reason,
+    source: sf ? sf + (sl ? ":" + sl : "") : undefined,
+    cache: {
+      outcome: pEv ? pEv.outcome[0]!.toUpperCase() + pEv.outcome.slice(1) : mode === "static" ? "Static" : "None",
+      reason: CMSG[pEv?.outcome ?? mode] ?? mode,
+      ttl: page?.revalidate ?? (pEv?.ttlMs && Math.round(pEv.ttlMs / 1e3)),
+      ageMs: pEv?.ageMs,
+      tags: [...new Set([...(page?.tags ?? []), ...(pEv?.tags ?? [])])],
+      data: data.length ? data : undefined,
+    },
+    js: { total: items.reduce((n, c) => n + c.bytes, 0), items },
+    problems,
+    error: error && { ...error, message: error.message.split("\n")[0]! },
+  };
+}
+
+export const devPanelResponse = async (req: Request, state: DevMcpState): Promise<Response> =>
+  !isLoopbackDevRequest(req, state.port)
+    ? new Response("Forbidden", { status: 403 })
+    : req.method === "POST"
+      ? (state.hidePanel?.(), new Response(null, { status: 204 }))
+      : Response.json(await inspectDevPage(state, new URL(req.url).searchParams.get("path") ?? "/"));
 
 export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promise<Response> {
   const mcp = createMcpHandler({
@@ -200,6 +370,12 @@ export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promi
             await rm(tmp, { recursive: true, force: true });
           }
         },
+      }),
+      defineTool({
+        name: "inspect_page",
+        description: "Inspect a page.",
+        inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+        handler: ({ path }: { path: string }) => inspectDevPage(state, path),
       }),
     ],
   });

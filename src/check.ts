@@ -227,7 +227,7 @@ function auditJsonLd(
   }
 }
 
-function scanHtml(
+export function scanHtml(
   rel: string,
   buf: Uint8Array,
   sourceFile: string,
@@ -235,6 +235,7 @@ function scanHtml(
   trailingSlash = true,
   isLive = false,
   ldIds = new Set<string>(),
+  origin?: string,
 ): PageScan {
   const page = pagePathOf(rel, trailingSlash);
   const isError = ERROR_FILES.has(rel);
@@ -421,6 +422,20 @@ function scanHtml(
   if (!skipSeoContent && h1Count === 0) add("missing-h1", "warning", 1, "No <h1> heading", `Add one <h1> on ${page}.`);
   if (!skipSeoContent && h1Count > 1)
     add("multiple-h1", "warning", 1, `${h1Count} <h1> headings`, "Keep one <h1> per page.");
+  if (origin && !canonicals.length && !noindex) {
+    add("missing-canonical", "warning", 1, "Missing canonical link", "Keep Site.origin set.");
+  }
+  for (const img of imgs) {
+    if (!img.hasWidth || !img.hasHeight) {
+      add(
+        "missing-image-dimensions",
+        "warning",
+        img.line,
+        `<img> missing width/height (${img.src || "inline"})`,
+        "Add width and height attributes or use a local ./ or public/ raster image.",
+      );
+    }
+  }
   if (canonicals.length > 1) {
     add(
       "bad-canonical",
@@ -881,17 +896,6 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     const MAX_IMG_BYTES = 400_000;
     const warnedLarge = new Set<string>();
     for (const img of page.imgs) {
-      if (!img.hasWidth || !img.hasHeight) {
-        push(
-          "missing-image-dimensions",
-          "warning",
-          page.page,
-          page.rel,
-          img.line,
-          `<img> missing width/height (${img.src || "inline"})`,
-          "Add width and height attributes or use a local ./ or public/ raster image.",
-        );
-      }
       const candidates = img.srcset.length ? img.srcset : img.src ? [img.src] : [];
       for (const raw of candidates) {
         if (!raw || raw.startsWith("data:") || /^(?:https?:)?\/\//i.test(raw)) continue;

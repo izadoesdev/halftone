@@ -208,6 +208,10 @@ export type Snapshot = {
   imageHandler?: (req: Request) => Promise<Response>;
   observability?: Site["observability"];
   navigation: boolean;
+  entry?: string;
+  site?: Site;
+  modeReasons?: Map<string, string>;
+  pageMeta?: Map<string, { clients: { name?: string; path: string; mode: string }[]; personal: boolean }>;
   css?: [string, string, string?][];
   hmr?: [string, string][];
   hasLlms?: boolean;
@@ -636,6 +640,9 @@ export function devSite(
           lazyOut,
         });
         const {
+          entry,
+          site,
+          fileRoutes,
           config,
           rules,
           preview,
@@ -696,6 +703,10 @@ export function devSite(
           observability,
           navigation,
           hasLlms: !preview && loadedOut.value?.site.markdown !== false && loadedOut.value?.site.llms !== false,
+          entry,
+          site,
+          modeReasons: fileRoutes?.modeReasons,
+          pageMeta: cache.pageMeta,
         };
         const lazy = lazyOut.value;
         if (lazy) {
@@ -1018,6 +1029,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
 
   function outline(root: HTMLElement) {
     const copy = root.cloneNode(true) as HTMLElement;
+    copy.querySelector('[id="bloodjet-dev-panel"]')?.remove();
     for (const el of copy.querySelectorAll("[data-island],[data-e],[data-bj-p],noscript")) {
       el.textContent = "";
     }
