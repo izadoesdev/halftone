@@ -501,3 +501,27 @@ test("bloodjet check skips orphan-page warnings when the site has live pages who
   expect(report.issues.filter((i) => i.kind === "orphan-page")).toEqual([]);
   expect(report.issues).toEqual([]);
 });
+
+test("bloodjet check accepts breadcrumbs to plain HTML files in public/ and still reports missing pages", async () => {
+  const dir = makeProject(
+    "public-breadcrumb",
+    `
+    import type { Site } from "bloodjet";
+    import { breadcrumbs } from "bloodjet/seo";
+    const page = (path: string, parent: string) => ({
+      path,
+      meta: { title: path, jsonLd: breadcrumbs([{ name: "Parent", url: "https://app.example" + parent }]) },
+      body: <main><h1>Page</h1></main>,
+    });
+    export default {
+      origin: "https://app.example",
+      pages: [{ path: "/", body: <h1>Home</h1> }, page("/a/", "/old/"), page("/b/", "/nope/")],
+    } satisfies Site;
+    `,
+  );
+  mkdirSync(resolve(dir, "public/old"), { recursive: true });
+  writeFileSync(resolve(dir, "public/old/index.html"), "<!doctype html><title>Old</title><h1>Old</h1>");
+  await publish(dir);
+  const report = await auditSite(dir);
+  expect(report.issues.filter((i) => i.kind === "broken-breadcrumb").map((i) => i.page)).toEqual(["/b/"]);
+});

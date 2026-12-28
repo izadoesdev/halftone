@@ -593,6 +593,8 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       (decoded.endsWith("/") && decoded !== "/" ? byUrl.get(decoded.slice(0, -1)) : byUrl.get(decoded + "/"))
     );
   };
+  const isFile = (p: string) =>
+    (files.has(p) && !p.endsWith("/index.html")) || files.has(`${p.replace(/\/$/, "")}/index.html`);
   const origin = site?.origin ? new URL(site.origin).origin : undefined;
   let needsOriginHint = false;
   const dynamicRoutes = [
@@ -693,12 +695,9 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       const targetPath = stripBase(resolved.path!);
       const target = isSamePageHash ? page : findPage(targetPath);
       const exactSize = files.get(targetPath);
-      const isDirectIndex = targetPath === "/index.html" || targetPath.endsWith("/index.html");
-      const indexPath = targetPath.endsWith("/") ? `${targetPath}index.html` : `${targetPath}/index.html`;
       const exists =
         !!target ||
-        (!isDirectIndex && exactSize !== undefined) ||
-        files.has(indexPath) ||
+        isFile(targetPath) ||
         (ref.kind === "link" &&
           (redirectFroms.has(targetPath) || hasLiveMd(targetPath) || dynamicRoutes.some((re) => re.test(targetPath))));
 
@@ -1022,7 +1021,12 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       const u = URL.parse(raw, origin);
       if (!u || !/^https?:$/.test(u.protocol) || (origin && u.origin !== origin)) continue;
       const target = stripBase(safeDecode(u.pathname));
-      if (!findPage(target) && !redirectFroms.has(target) && !dynamicRoutes.some((re) => re.test(target))) {
+      if (
+        !findPage(target) &&
+        !isFile(target) &&
+        !redirectFroms.has(target) &&
+        !dynamicRoutes.some((re) => re.test(target))
+      ) {
         push(
           "broken-breadcrumb",
           "error",
