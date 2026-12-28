@@ -18,23 +18,30 @@ const ENTRY_HAS_MD: u8 = 1u8
 const ENTRY_APPEND_QUERY: u8 = 2u8
 const ENTRY_POST_REDIRECT: u8 = 4u8
 
-pub struct Variant {
-    data: std.bytes.Bytes,
-    start: u64,
-    stamp: u64,
-    tag: str,
-    headers: str,
-    validators: str,
+@derive(Copy)
+pub struct ByteSpan {
+    off: u64 = 0,
+    len: u64 = 0,
 }
 
+@derive(Copy)
+pub struct Variant {
+    tag: ByteSpan,
+    headers: ByteSpan,
+    validators: ByteSpan,
+    body: ByteSpan,
+}
+
+@derive(Copy)
 pub struct Asset {
     status: u16 = 200u16,
     flags: u8 = 0u8,
     modified: Option<std.time.Timestamp>,
-    location: str = "",
-    reps: Vec<Variant>,
-    br: u64 = 0,
-    gz: u64 = 0,
+    location: ByteSpan,
+    rep_start: u32 = 0u32,
+    rep_count: u8 = 0u8,
+    br: u8 = 0u8,
+    gz: u8 = 0u8,
 }
 
 const EMPTY_SLOT: u64 = 0xffff_ffff_ffff_ffff
@@ -50,9 +57,9 @@ const FD_TOKEN_BASE: u64 = 16
 const MAX_IDLE_POOL: u64 = 128
 const IDLE_TIMEOUT_SECS: i64 = 8
 
-/// Zero-allocation open-addressed hash table keyed by raw `[u8]` path bytes.
+/// Zero-allocation open-addressed hash table keyed by `ByteSpan` slices inside `Site.blob`.
 pub struct RouteTable {
-    keys: Vec<std.bytes.Bytes>,
+    keys: Vec<ByteSpan>,
     values: Vec<Asset>,
     hashes: Vec<u64>,
     slots: Vec<u64>,
@@ -77,7 +84,7 @@ fn bytes_eq(a: [u8], b: [u8]) -> bool {
     true
 }
 
-fn RouteTable.build(move keys: Vec<std.bytes.Bytes>, move values: Vec<Asset>) -> RouteTable {
+fn RouteTable.build(blob: [u8], move keys: Vec<ByteSpan>, move values: Vec<Asset>) -> RouteTable {
     let cap: u64 = 16
     while cap < keys.len() * 2 + 4 {
         cap = cap * 2
@@ -92,7 +99,8 @@ fn RouteTable.build(move keys: Vec<std.bytes.Bytes>, move values: Vec<Asset>) ->
     let hashes: Vec<u64> = Vec.with_capacity(keys.len())
     let idx: u64 = 0
     while idx < keys.len() {
-        let h = hash_bytes(keys[idx].view_of())
+        let ks = keys[idx]
+        let h = hash_bytes(blob[ks.off..ks.off + ks.len])
         hashes.push(h)
         let pos = h & mask
         while slots[pos] != EMPTY_SLOT {
@@ -104,14 +112,15 @@ fn RouteTable.build(move keys: Vec<std.bytes.Bytes>, move values: Vec<Asset>) ->
     RouteTable { keys: move keys, values: move values, hashes: move hashes, slots: move slots, mask }
 }
 
-fn RouteTable.find(t: RouteTable, path: [u8]) -> u64 {
+fn RouteTable.find(t: RouteTable, blob: [u8], path: [u8]) -> u64 {
     if t.keys.is_empty() { return EMPTY_SLOT }
     let h = hash_bytes(path)
     let pos = h & t.mask
     loop {
         let slot = t.slots[pos]
         if slot == EMPTY_SLOT { return EMPTY_SLOT }
-        if t.hashes[slot] == h && bytes_eq(t.keys[slot].view_of(), path) { return slot }
+        let ks = t.keys[slot]
+        if t.hashes[slot] == h && bytes_eq(blob[ks.off..ks.off + ks.len], path) { return slot }
         pos = (pos + 1) & t.mask
     }
 }
@@ -121,6 +130,8 @@ pub struct Site {
     authored_404: bool = false,
     normalize_dots: bool = false,
     global_headers: str = "",
+    blob: std.bytes.Bytes,
+    variants: Vec<Variant>,
     table: RouteTable,
     errs: Vec<Asset>, // [0]=404 html, [1]=404 plain, [2]=405 html, [3]=405 plain
 }
@@ -169,50 +180,53 @@ fn read_lp_str(b: [u8], mut at: u64) -> str fails { std.Malformed } {
     s
 }
 
-fn decode_variants(b: [u8], mut at: u64, status: u16, count: u64) -> (Vec<Variant>, u64, u64) fails { std.Malformed } {
+fn read_lp_span(b: [u8], mut at: u64) -> ByteSpan fails { std.Malformed } {
+    if at + 4 > b.len() { fail std.Malformed { at } }
+    let len = read_u32_le(b, at).to_u64()
+    at = at + 4
+    if len > b.len() - at { fail std.Malformed { at } }
+    let off = at
+    at = at + len
+    ByteSpan { off, len }
+}
+
+fn decode_variants_into(b: [u8], mut at: u64, count: u64, mut all_variants: Vec<Variant>) -> (u32, u8, u8, u8) fails { std.Malformed } {
     if count > 3 { fail std.Malformed { at } }
-    let reps: Vec<Variant> = Vec.with_capacity(count)
-    let br_idx: u64 = 0
-    let gz_idx: u64 = 0
+    let rep_start = all_variants.len().to_u32()
+    let br_idx: u8 = 0u8
+    let gz_idx: u8 = 0u8
     let vi: u64 = 0
     while vi < count {
         if at + 1 > b.len() { fail std.Malformed { at } }
         let enc = b[at]
         at = at + 1
-        let tag = read_lp_str(b, mut at)?
-        let headers = read_lp_str(b, mut at)?
-        let validators = read_lp_str(b, mut at)?
+        let tag = read_lp_span(b, mut at)?
+        let headers = read_lp_span(b, mut at)?
+        let validators = read_lp_span(b, mut at)?
         if at + 8 > b.len() { fail std.Malformed { at } }
         let body_len = read_u64_le(b, at)
         at = at + 8
         if body_len > b.len() - at { fail std.Malformed { at } }
-        let raw = b[at..at + body_len]
+        let body = ByteSpan { off: at, len: body_len }
         at = at + body_len
-        let frame = std.bytes.Bytes.with_capacity(body_len + headers.len() + 128)
-        frame.push_str("HTTP/1.1 ${status_line(status)}\r\n")
-        let stamp = frame.len()
-        frame.push_str("Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n")
-        frame.push_str(headers)
-        frame.push_str("Content-Length: ${body_len}\r\n\r\n")
-        let start = frame.len()
-        frame.push_bytes(raw)
-        if enc == 1u8 { br_idx = reps.len() }
-        if enc == 2u8 { gz_idx = reps.len() }
-        reps.push(Variant { data: move frame, start, stamp, tag, headers, validators })
+        if enc == 1u8 { br_idx = vi.to_u8() }
+        if enc == 2u8 { gz_idx = vi.to_u8() }
+        all_variants.push(Variant { tag, headers, validators, body })
         vi = vi + 1
     }
-    (move reps, br_idx, gz_idx)
+    (rep_start, count.to_u8(), br_idx, gz_idx)
 }
 
-fn decode_error_asset(b: [u8], mut at: u64, status: u16) -> Asset fails { std.Malformed } {
+fn decode_error_asset(b: [u8], mut at: u64, status: u16, mut all_variants: Vec<Variant>) -> Asset fails { std.Malformed } {
     if at + 1 > b.len() { fail std.Malformed { at } }
     let count = b[at].to_u64()
     at = at + 1
-    let (reps, br, gz) = decode_variants(b, mut at, status, count)?
-    Asset { status, modified: .None, reps: move reps, br, gz }
+    let (rep_start, rep_count, br, gz) = decode_variants_into(b, mut at, count, mut all_variants)?
+    Asset { status, modified: .None, location: ByteSpan {}, rep_start, rep_count, br, gz }
 }
 
-pub fn decode_table(blob: [u8], expected_crc: u32) -> Site fails { std.Malformed } {
+pub fn decode_table(move payload: std.bytes.Bytes, expected_crc: u32) -> Site fails { std.Malformed } {
+    let blob = payload.view_of()
     if blob.len() < 16 || blob.len() > BJTB_MAX_BYTES || !has_magic_at(blob, 0) { fail std.Malformed { at: 0 } }
     if std.hash.crc32(blob) != expected_crc { fail std.Malformed { at: 0 } }
     let flags = read_u32_le(blob, 8)
@@ -220,38 +234,49 @@ pub fn decode_table(blob: [u8], expected_crc: u32) -> Site fails { std.Malformed
     if route_count > BJTB_MAX_ROUTES { fail std.Malformed { at: 12 } }
     let at: u64 = 16
     let global_headers = read_lp_str(blob, mut at)?
+    let all_variants: Vec<Variant> = Vec.with_capacity(route_count * 2 + 8)
     let errs: Vec<Asset> = Vec.with_capacity(4)
     for st in [404u16, 404u16, 405u16, 405u16] {
-        errs.push(decode_error_asset(blob, mut at, st)?)
+        errs.push(decode_error_asset(blob, mut at, st, mut all_variants)?)
     }
-    let keys: Vec<std.bytes.Bytes> = Vec.with_capacity(route_count)
+    let keys: Vec<ByteSpan> = Vec.with_capacity(route_count)
     let values: Vec<Asset> = Vec.with_capacity(route_count)
     let r: u64 = 0
     while r < route_count {
-        let path = read_lp_str(blob, mut at)?
+        let path_span = read_lp_span(blob, mut at)?
         if at + 3 > blob.len() { fail std.Malformed { at } }
         let status = read_u16_le(blob, at)
         let eflags = blob[at + 2]
         at = at + 3
         let modified_str = read_lp_str(blob, mut at)?
-        let location = read_lp_str(blob, mut at)?
+        let location = read_lp_span(blob, mut at)?
         if at + 1 > blob.len() { fail std.Malformed { at } }
         let vcount = blob[at].to_u64()
         at = at + 1
-        let (reps, br, gz) = decode_variants(blob, mut at, status, vcount)?
-        let kb = std.bytes.Bytes.with_capacity(path.len())
-        kb.push_str(path)
-        keys.push(move kb)
-        values.push(Asset { status, flags: eflags, modified: http.parse_date(modified_str), location, reps: move reps, br, gz })
+        let (rep_start, rep_count, br, gz) = decode_variants_into(blob, mut at, vcount, mut all_variants)?
+        keys.push(path_span)
+        values.push(Asset {
+            status,
+            flags: eflags,
+            modified: http.parse_date(modified_str),
+            location,
+            rep_start,
+            rep_count,
+            br,
+            gz,
+        })
         r = r + 1
     }
     if at != blob.len() { fail std.Malformed { at } }
+    let table = RouteTable.build(blob, move keys, move values)
     Site {
         has_navigation: (flags & FLAG_HAS_NAV) != 0u32,
         authored_404: (flags & FLAG_AUTHORED_404) != 0u32,
         normalize_dots: (flags & FLAG_NORMALIZE_DOTS) != 0u32,
         global_headers,
-        table: RouteTable.build(move keys, move values),
+        blob: move payload,
+        variants: move all_variants,
+        table: move table,
         errs: move errs,
     }
 }
@@ -312,7 +337,7 @@ fn read_table_from_path(path: str, allow_none: bool) -> Option<Site> needs { std
         if n == 0 { fail std.Malformed { at: read_total } }
         read_total = read_total + n
     }
-    .Some(decode_table(payload.view_of(), crc)?)
+    .Some(decode_table(move payload, crc)?)
 }
 
 fn has_bad_segments(path: [u8]) -> bool {
@@ -523,12 +548,12 @@ fn weighted(part: str) -> Weighted {
 pub fn choose(a: Asset, header: str) -> Option<u64> {
     if header.len() == 0 || header == "identity" { return .Some(0) }
     if header == "br, gzip" || header == "gzip, deflate, br" || header == "gzip, deflate, br, zstd" || header == "br" {
-        if a.br > 0 { return .Some(a.br) }
-        if a.gz > 0 { return .Some(a.gz) }
+        if a.br > 0u8 { return .Some(a.br.to_u64()) }
+        if a.gz > 0u8 { return .Some(a.gz.to_u64()) }
         return .Some(0)
     }
     if header == "gzip" || header == "gzip, deflate" {
-        if a.gz > 0 { return .Some(a.gz) }
+        if a.gz > 0u8 { return .Some(a.gz.to_u64()) }
         return .Some(0)
     }
 
@@ -554,13 +579,13 @@ pub fn choose(a: Asset, header: str) -> Option<u64> {
         else if name == "*" { star_q = q }
     }
 
-    let br_eff = if a.br > 0 { if br_q >= 0 { br_q } else if star_q >= 0 { star_q } else { 0 } } else { 0 }
-    let gz_eff = if a.gz > 0 { if gz_q >= 0 { gz_q } else if star_q >= 0 { star_q } else { 0 } } else { 0 }
+    let br_eff = if a.br > 0u8 { if br_q >= 0 { br_q } else if star_q >= 0 { star_q } else { 0 } } else { 0 }
+    let gz_eff = if a.gz > 0u8 { if gz_q >= 0 { gz_q } else if star_q >= 0 { star_q } else { 0 } } else { 0 }
     let id_eff = if id_q >= 0 { id_q } else if star_q >= 0 { star_q } else { -1 }
     let id_cmp = if id_eff < 0 { 0 } else { id_eff }
 
-    if br_eff > 0 && br_eff >= gz_eff && br_eff >= id_cmp { return .Some(a.br) }
-    if gz_eff > 0 && gz_eff >= id_cmp { return .Some(a.gz) }
+    if br_eff > 0 && br_eff >= gz_eff && br_eff >= id_cmp { return .Some(a.br.to_u64()) }
+    if gz_eff > 0 && gz_eff >= id_cmp { return .Some(a.gz.to_u64()) }
     if id_eff == 0 { .None } else { .Some(0) }
 }
 
@@ -692,21 +717,50 @@ fn error_html(header: str, authored: bool) -> bool {
     html > 0 && html >= plain && html >= md
 }
 
-fn reply_redirect(a: Asset, head: http.RequestHead, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+fn span_str(blob: [u8], s: ByteSpan) -> str {
+    if s.len == 0 { return "" }
+    http.text(blob, s.off, s.off + s.len) catch { _ => "" }
+}
+
+fn reply_redirect(a: Asset, blob: [u8], variants: Vec<Variant>, head: http.RequestHead, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
     let q = http.query_text(rx, head)
-    let suffix = if q.len() > 0 && (a.flags & ENTRY_APPEND_QUERY) != 0u8 { "?$q" } else { "" }
     begin(mut tx, status_line(a.status), date, close)
-    tx.push_str("Location: ${a.location}${suffix}\r\n")
-    if !a.reps.is_empty() { tx.push_str(a.reps[0].headers) }
+    tx.push_str("Location: ")
+    tx.push_bytes(blob[a.location.off..a.location.off + a.location.len])
+    if q.len() > 0 && (a.flags & ENTRY_APPEND_QUERY) != 0u8 {
+        tx.push_byte(63u8)
+        tx.push_str(q)
+    }
+    tx.push_str("\r\n")
+    if a.rep_count > 0u8 {
+        let rh = variants[a.rep_start.to_u64()].headers
+        tx.push_bytes(blob[rh.off..rh.off + rh.len])
+    }
     tx.push_str("Content-Length: 0\r\n\r\n")
 }
 
-fn reply_asset(a: Asset, extra_err_hdrs: str, head: http.RequestHead, scanned: ScannedHeaders, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-    if a.status >= 300u16 && a.status < 400u16 {
-        reply_redirect(a, head, rx, date, close, mut tx)
+fn push_u64_ascii(mut tx: std.bytes.Bytes, val: u64) {
+    if val == 0 {
+        tx.push_byte(48u8)
         return
     }
-    if a.reps.is_empty() { return }
+    let n = val
+    let buf: [u8; 20] = [0u8; 20]
+    let pos: u64 = 20
+    while n > 0 {
+        pos = pos - 1
+        buf[pos] = (48u64 + (n % 10u64)).to_u8()
+        n = n / 10u64
+    }
+    tx.push_bytes(buf[pos..20])
+}
+
+fn reply_asset(a: Asset, blob: [u8], variants: Vec<Variant>, extra_err_hdrs: str, head: http.RequestHead, scanned: ScannedHeaders, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    if a.status >= 300u16 && a.status < 400u16 {
+        reply_redirect(a, blob, variants, head, rx, date, close, mut tx)
+        return
+    }
+    if a.rep_count == 0u8 { return }
     let ae = if scanned.ae_multi {
         collect_header(rx, head.headers, "accept-encoding")
     } else if scanned.ae_len > 0 {
@@ -720,11 +774,17 @@ fn reply_asset(a: Asset, extra_err_hdrs: str, head: http.RequestHead, scanned: S
         return
     }
     let .Some(index) = choice else { return }
-    let v = a.reps[index]
+    let v = variants[a.rep_start.to_u64() + index]
     if a.status == 200u16 {
-        if scanned.has_cond && !v.tag.is_empty() {
-            match http.check_conditions(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, a.modified, .Some(v.tag.clone())) {
-                .NotModified => { empty(mut tx, "304 Not Modified", v.validators, date, close); return },
+        if scanned.has_cond && v.tag.len > 0 {
+            let tag_str = span_str(blob, v.tag)
+            match http.check_conditions(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, a.modified, .Some(tag_str)) {
+                .NotModified => {
+                    begin(mut tx, "304 Not Modified", date, close)
+                    tx.push_bytes(blob[v.validators.off..v.validators.off + v.validators.len])
+                    tx.push_str("\r\n")
+                    return
+                },
                 .PreconditionFailed => { empty(mut tx, "412 Precondition Failed", extra_err_hdrs, date, close); return },
                 .Proceed => (),
             }
@@ -732,15 +792,15 @@ fn reply_asset(a: Asset, extra_err_hdrs: str, head: http.RequestHead, scanned: S
         if index == 0 && head.method is .Get && scanned.range_len > 0 {
             let r = http.text(rx, scanned.range_off, scanned.range_off + scanned.range_len) catch { _ => "" }
             let allow = scanned.if_range_len == 0
-                || (http.text(rx, scanned.if_range_off, scanned.if_range_off + scanned.if_range_len) catch { _ => "" }) == v.tag
+                || bytes_eq(rx[scanned.if_range_off..scanned.if_range_off + scanned.if_range_len], blob[v.tag.off..v.tag.off + v.tag.len])
             if r.len() > 0 && allow {
-                let size = v.data.len() - v.start
+                let size = v.body.len
                 match http.parse_byte_range(r, size) {
                     .Satisfied(part) => {
                         begin(mut tx, "206 Partial Content", date, close)
-                        tx.push_str(v.headers)
+                        tx.push_bytes(blob[v.headers.off..v.headers.off + v.headers.len])
                         tx.push_str("Content-Range: bytes ${part.start}-${part.end - 1}/$size\r\nContent-Length: ${part.end - part.start}\r\n\r\n")
-                        tx.push_bytes(v.data.view_of()[v.start + part.start..v.start + part.end])
+                        tx.push_bytes(blob[v.body.off + part.start..v.body.off + part.end])
                         return
                     },
                     .Unsatisfiable => {
@@ -752,25 +812,22 @@ fn reply_asset(a: Asset, extra_err_hdrs: str, head: http.RequestHead, scanned: S
             }
         }
     }
-    let base = tx.len()
-    let end = if head.method is .Head { v.start } else { v.data.len() }
-    if close {
-        tx.push_bytes(v.data.view_of()[0..v.stamp])
-        tx.push_bytes(date)
-        tx.push_str("Connection: close\r\n")
-        tx.push_bytes(v.data.view_of()[v.stamp + 37..end])
-    } else {
-        tx.push_bytes(v.data.view_of()[0..end])
-        tx.copy_from_slice(base + v.stamp, date, 0, 37)
+    begin(mut tx, status_line(a.status), date, close)
+    tx.push_bytes(blob[v.headers.off..v.headers.off + v.headers.len])
+    tx.push_str("Content-Length: ")
+    push_u64_ascii(mut tx, v.body.len)
+    tx.push_str("\r\n\r\n")
+    if !(head.method is .Head) && v.body.len > 0 {
+        tx.push_bytes(blob[v.body.off..v.body.off + v.body.len])
     }
 }
 
-fn find_md_twin(table: RouteTable, key: [u8]) -> u64 {
+fn find_md_twin(table: RouteTable, blob: [u8], key: [u8]) -> u64 {
     let probe = std.bytes.Bytes.with_capacity(key.len() + 4)
     probe.push_byte(0u8)
     probe.push_str("md:")
     probe.push_bytes(key)
-    table.find(probe.view_of())
+    table.find(blob, probe.view_of())
 }
 
 fn is_unsupported_http_version(rx: [u8]) -> bool {
@@ -799,11 +856,12 @@ fn handle_site_head(mut h: Site, head: http.RequestHead, rx: [u8], date: [u8], c
         empty(mut tx, "505 HTTP Version Not Supported", "", date, true)
         return
     }
+    let blob = h.blob.view_of()
     let path = http.path_bytes(rx, head)
     let slot = if is_canonical_ascii_path(path) {
-        h.table.find(path)
+        h.table.find(blob, path)
     } else if decode_path_safe(path, h.normalize_dots) is .Some(dec) {
-        h.table.find(dec.view_of())
+        h.table.find(blob, dec.view_of())
     } else {
         EMPTY_SLOT
     }
@@ -812,28 +870,29 @@ fn handle_site_head(mut h: Site, head: http.RequestHead, rx: [u8], date: [u8], c
         if slot != EMPTY_SLOT {
             let a = h.table.values[slot]
             if a.status >= 300u16 && a.status < 400u16 && (a.flags & ENTRY_POST_REDIRECT) != 0u8 {
-                reply_redirect(a, head, rx, date, close, mut tx)
+                reply_redirect(a, blob, h.variants, head, rx, date, close, mut tx)
                 return
             }
         }
         let err_idx: u64 = if error_html(collect_header(rx, head.headers, "accept"), false) { 2 } else { 3 }
-        reply_asset(h.errs[err_idx], h.global_headers, head, scanned, rx, date, close, mut tx)
+        reply_asset(h.errs[err_idx], blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
         return
     }
     if slot != EMPTY_SLOT {
         let a = h.table.values[slot]
         if (a.flags & ENTRY_HAS_MD) != 0u8 && scanned.wants_md {
-            let md_slot = find_md_twin(h.table, h.table.keys[slot].view_of())
+            let ks = h.table.keys[slot]
+            let md_slot = find_md_twin(h.table, blob, blob[ks.off..ks.off + ks.len])
             if md_slot != EMPTY_SLOT {
-                reply_asset(h.table.values[md_slot], h.global_headers, head, scanned, rx, date, close, mut tx)
+                reply_asset(h.table.values[md_slot], blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
                 return
             }
         }
-        reply_asset(a, h.global_headers, head, scanned, rx, date, close, mut tx)
+        reply_asset(a, blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
         return
     }
     let err_idx: u64 = if error_html(collect_header(rx, head.headers, "accept"), h.authored_404) { 0 } else { 1 }
-    reply_asset(h.errs[err_idx], h.global_headers, head, scanned, rx, date, close, mut tx)
+    reply_asset(h.errs[err_idx], blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
 }
 
 impl http.Handler for Site {
@@ -1192,6 +1251,7 @@ fn rewrite_proxy_head(
     rx: [u8],
     head: http.RequestHead,
     peer_ip: str,
+    peer_hdr: str,
     keep_alive_up: bool,
     allow_upgrade: bool,
     unix_peer_mode: bool,
@@ -1199,6 +1259,26 @@ fn rewrite_proxy_head(
 ) {
     let pos = head.headers.off.to_u64()
     let h_end = pos + head.headers.len.to_u64()
+    if unix_peer_mode && !allow_upgrade {
+        // Fast path: scan once to check whether any header needs stripping; if not, bulk-copy rx[0..h_end].
+        let scan = pos
+        let needs_filter = false
+        while next_header_line(rx, mut scan, h_end) is .Some(hl) {
+            if (hl.nlen == 10 && eq_ci_bytes(rx, hl.lstart, 10, "connection"))
+                || (hl.nlen == 7 && eq_ci_bytes(rx, hl.lstart, 7, "upgrade"))
+                || (hl.nlen == 14 && eq_ci_bytes(rx, hl.lstart, 14, "http2-settings"))
+                || (hl.nlen == 15 && eq_ci_bytes(rx, hl.lstart, 15, "x-bloodjet-peer")) {
+                needs_filter = true
+                break
+            }
+        }
+        if !needs_filter {
+            out.push_bytes(rx[0..h_end])
+            out.push_str(peer_hdr)
+            out.push_str(if keep_alive_up { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+            return
+        }
+    }
     out.push_bytes(rx[0..pos])
     let has_xff = false
     while next_header_line(rx, mut pos, h_end) is .Some(hl) {
@@ -1230,7 +1310,7 @@ fn rewrite_proxy_head(
         out.push_str("\r\n")
     }
     if unix_peer_mode {
-        out.push_str("X-Bloodjet-Peer: $peer_ip\r\n")
+        out.push_str(peer_hdr)
     } else {
         if !has_xff { out.push_str("X-Forwarded-For: $peer_ip\r\n") }
         out.push_str("X-Real-IP: $peer_ip\r\n")
@@ -1258,6 +1338,7 @@ struct ProxyConn {
     client_fd: i32,
     upstream_fd: i32 = -1,
     peer_ip: str,
+    peer_hdr: str,
     mode: ProxyMode = .HttpIdle,
     c_interest: u8 = 1u8,
     u_interest: u8 = 0u8,
@@ -1403,11 +1484,32 @@ fn close_fd_polled(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.s
     std.sys.Net.close(move std.os.from_raw(fd)) ?? ()
 }
 
-fn close_conn(mut poll: std.sys.Poller, mut conns: Map<i32, ProxyConn>, mut up_to_client: Map<i32, i32>, client_fd: i32) needs { std.sys.Net, std.sys.Poll } {
+fn fd_get_i32(v: Vec<i32>, fd: i32) -> i32 {
+    if fd < 0 || fd.to_u64() >= v.len() { return -1i32 }
+    v[fd.to_u64()]
+}
+fn fd_set_i32(mut v: Vec<i32>, fd: i32, val: i32) {
+    if fd < 0 { return }
+    let idx = fd.to_u64()
+    while v.len() <= idx { v.push(-1i32) }
+    v[idx] = val
+}
+fn fd_get_i64(v: Vec<i64>, fd: i32) -> i64 {
+    if fd < 0 || fd.to_u64() >= v.len() { return -1i64 }
+    v[fd.to_u64()]
+}
+fn fd_set_i64(mut v: Vec<i64>, fd: i32, val: i64) {
+    if fd < 0 { return }
+    let idx = fd.to_u64()
+    while v.len() <= idx { v.push(-1i64) }
+    v[idx] = val
+}
+
+fn close_conn(mut poll: std.sys.Poller, mut conns: Map<i32, ProxyConn>, mut up_to_client: Vec<i32>, client_fd: i32) needs { std.sys.Net, std.sys.Poll } {
     if conns.remove(client_fd) is .Some(c) {
         close_fd_polled(mut poll, c.client_fd)
         if c.upstream_fd >= 0 {
-            up_to_client.remove(c.upstream_fd)
+            fd_set_i32(mut up_to_client, c.upstream_fd, -1i32)
             close_fd_polled(mut poll, c.upstream_fd)
         }
     }
@@ -1439,13 +1541,12 @@ fn raw_shutdown_write(raw: i32) needs { std.sys.Net } {
     std.sys.Net.shutdown_write(f) ?? ()
 }
 
-/// Non-blocking liveness probe before reusing an idle pooled socket.
+/// Non-blocking liveness probe before reusing an idle pooled socket (zero allocation).
 /// Returns `true` ONLY when `recv(1)` returns `WouldBlock` (socket is alive, open, and clean with 0 stray bytes).
-fn probe_idle_alive(fd: i32) -> bool needs { std.sys.Net } {
-    let probe = std.bytes.Bytes.with_capacity(1)
+fn probe_idle_alive(fd: i32, mut probe: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    probe.clear()
     let res: i32 = try {
         let _ = raw_recv(fd, mut probe, 1)?
-        // Either n == 0 (FIN/EOF) or n > 0 (unexpected trailing garbage on idle socket) => dead/poisoned!
         0i32
     } catch {
         err => if flow_is_wouldblock(err) { 1i32 } else { 0i32 },
@@ -1457,18 +1558,21 @@ fn probe_idle_alive(fd: i32) -> bool needs { std.sys.Net } {
 fn pool_take(
     mut poll: std.sys.Poller,
     mut idle_pool: Vec<i32>,
-    mut idle_since: Map<i32, i64>,
+    mut idle_since: Vec<i64>,
+    mut probe_buf: std.bytes.Bytes,
     wall_sec: i64,
 ) -> Option<i32> needs { std.sys.Net, std.sys.Poll } {
     while idle_pool.len() > 0 {
         let ufd = idle_pool.pop() ?? -1i32
         if ufd < 0 { break }
-        let .Some(since) = idle_since.remove(ufd) else { continue }
+        let since = fd_get_i64(idle_since, ufd)
+        if since < 0 { continue }
+        fd_set_i64(mut idle_since, ufd, -1i64)
         if wall_sec - since >= IDLE_TIMEOUT_SECS {
             close_fd_polled(mut poll, ufd)
             continue
         }
-        if !probe_idle_alive(ufd) {
+        if !probe_idle_alive(ufd, mut probe_buf) {
             close_fd_polled(mut poll, ufd)
             continue
         }
@@ -1477,16 +1581,16 @@ fn pool_take(
     .None
 }
 
-/// Return a clean, completed upstream socket to the idle pool (or close it if pool is full or socket isn't clean).
+/// Return a clean, completed upstream socket to the idle pool (or close it if pool is full).
 fn pool_put(
     mut poll: std.sys.Poller,
     mut idle_pool: Vec<i32>,
-    mut idle_since: Map<i32, i64>,
+    mut idle_since: Vec<i64>,
     ufd: i32,
     u_interest: u8,
     wall_sec: i64,
 ) needs { std.sys.Net, std.sys.Poll } {
-    if idle_since.len() >= MAX_IDLE_POOL || !probe_idle_alive(ufd) {
+    if idle_pool.len() >= MAX_IDLE_POOL {
         close_fd_polled(mut poll, ufd)
         return
     }
@@ -1500,23 +1604,23 @@ fn pool_put(
             return
         }
     }
-    idle_since.insert(ufd, wall_sec)
+    fd_set_i64(mut idle_since, ufd, wall_sec)
     idle_pool.push(ufd)
 }
 
 fn pool_sweep_expired(
     mut poll: std.sys.Poller,
     mut idle_pool: Vec<i32>,
-    mut idle_since: Map<i32, i64>,
+    mut idle_since: Vec<i64>,
     wall_sec: i64,
 ) needs { std.sys.Net, std.sys.Poll } {
     if idle_pool.len() == 0 { return }
     let kept: Vec<i32> = Vec.with_capacity(idle_pool.len())
     for ufd in idle_pool {
-        let since = idle_since.get(ufd) ?? -1i64
+        let since = fd_get_i64(idle_since, ufd)
         if since >= 0 {
             if wall_sec - since >= IDLE_TIMEOUT_SECS {
-                idle_since.remove(ufd)
+                fd_set_i64(mut idle_since, ufd, -1i64)
                 close_fd_polled(mut poll, ufd)
             } else {
                 kept.push(ufd)
@@ -1718,9 +1822,9 @@ fn process_resp_head(mut c: ProxyConn) {
 fn finish_proxy_exchange(
     mut poll: std.sys.Poller,
     mut c: ProxyConn,
-    mut up_to_client: Map<i32, i32>,
+    mut up_to_client: Vec<i32>,
     mut idle_pool: Vec<i32>,
-    mut idle_since: Map<i32, i64>,
+    mut idle_since: Vec<i64>,
     wall_sec: i64,
 ) needs { std.sys.Net, std.sys.Poll } {
     let can_pool = c.req_done
@@ -1733,7 +1837,7 @@ fn finish_proxy_exchange(
     if c.upstream_fd >= 0 {
         let ufd = c.upstream_fd
         let ui = c.u_interest
-        up_to_client.remove(ufd)
+        fd_set_i32(mut up_to_client, ufd, -1i32)
         c.upstream_fd = -1
         c.u_interest = 0u8
         if can_pool {
@@ -1754,7 +1858,7 @@ fn finish_proxy_exchange(
 fn dial_fresh_upstream(
     mut poll: std.sys.Poller,
     mut c: ProxyConn,
-    mut up_to_client: Map<i32, i32>,
+    mut up_to_client: Vec<i32>,
     up_addr: std.sys.SocketAddr,
     up_unix: str,
     date_bytes: [u8],
@@ -1807,7 +1911,7 @@ fn dial_fresh_upstream(
             c.u_interest = init_mask
             c.from_pool = false
             c.up_bytes_sent = 0
-            up_to_client.insert(ufd, c.client_fd)
+            fd_set_i32(mut up_to_client, ufd, c.client_fd)
             c.mode = if connected { .ProxyActive } else { .ProxyConnecting }
             true
         },
@@ -1819,11 +1923,11 @@ fn dial_fresh_upstream(
 fn fail_proxy_upstream(
     mut poll: std.sys.Poller,
     mut c: ProxyConn,
-    mut up_to_client: Map<i32, i32>,
+    mut up_to_client: Vec<i32>,
     date_bytes: [u8],
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     if c.upstream_fd >= 0 {
-        up_to_client.remove(c.upstream_fd)
+        fd_set_i32(mut up_to_client, c.upstream_fd, -1i32)
         close_fd_polled(mut poll, c.upstream_fd)
         c.upstream_fd = -1
         c.u_interest = 0u8
@@ -1927,9 +2031,10 @@ fn process_idle_requests(
     mut poll: std.sys.Poller,
     mut c: ProxyConn,
     mut site: Site,
-    mut up_to_client: Map<i32, i32>,
+    mut up_to_client: Vec<i32>,
     mut idle_pool: Vec<i32>,
-    mut idle_since: Map<i32, i64>,
+    mut idle_since: Vec<i64>,
+    mut probe_buf: std.bytes.Bytes,
     up_addr: std.sys.SocketAddr,
     up_port: u16,
     up_unix: str,
@@ -1978,7 +2083,7 @@ fn process_idle_requests(
                 let is_read = head.method is .Get | .Head
                 let path = http.path_bytes(c.rx.view_of(), head)
                 let slot = if is_read && !has_body && !head.is_upgrade() && is_canonical_ascii_path(path) {
-                    site.table.find(path)
+                    site.table.find(site.blob.view_of(), path)
                 } else {
                     EMPTY_SLOT
                 }
@@ -1993,7 +2098,7 @@ fn process_idle_requests(
                         false
                     } else {
                         let close = !head.keep_alive
-                        reply_asset(entry, site.global_headers, head, scanned, c.rx.view_of(), date_bytes, close, mut c.tx_client)
+                        reply_asset(entry, site.blob.view_of(), site.variants, site.global_headers, head, scanned, c.rx.view_of(), date_bytes, close, mut c.tx_client)
                         if close { c.close_after_flush = true }
                         true
                     }
@@ -2021,9 +2126,9 @@ fn process_idle_requests(
                     c.client_keep_alive = head.keep_alive
                     c.req_kind = .None
                     c.req_done = true
-                    c.tx_up = std.bytes.Bytes.with_capacity(end + 128)
+                    c.tx_up.clear()
                     c.tx_up_off = 0
-                    rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, false, true, !up_unix.is_empty(), mut c.tx_up)
+                    rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, c.peer_hdr, false, true, !up_unix.is_empty(), mut c.tx_up)
                     shift_bytes(mut c.rx, end)
                     c.last_scan = 0
                     if !dial_fresh_upstream(mut poll, mut c, mut up_to_client, up_addr, up_unix, date_bytes) {
@@ -2054,9 +2159,9 @@ fn process_idle_requests(
                     c.req_done = true
                 }
 
-                c.tx_up = std.bytes.Bytes.with_capacity(end + 128)
+                c.tx_up.clear()
                 c.tx_up_off = 0
-                rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, true, false, !up_unix.is_empty(), mut c.tx_up)
+                rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, c.peer_hdr, true, false, !up_unix.is_empty(), mut c.tx_up)
                 consume_req_body_from_rx(mut c, end)
                 if c.req_bad {
                     reset_proxy_exchange(mut c)
@@ -2067,19 +2172,19 @@ fn process_idle_requests(
 
                 // Try a verified-alive pooled upstream connection first!
                 let used_pool = false
-                if pool_take(mut poll, mut idle_pool, mut idle_since, wall_sec) is .Some(ufd) {
+                if pool_take(mut poll, mut idle_pool, mut idle_since, mut probe_buf, wall_sec) is .Some(ufd) {
                     c.upstream_fd = ufd
                     c.u_interest = 1u8
                     c.from_pool = true
                     c.up_bytes_sent = 0
                     c.mode = .ProxyActive
-                    up_to_client.insert(ufd, c.client_fd)
+                    fd_set_i32(mut up_to_client, ufd, c.client_fd)
 
                     if flush_upstream(mut c) {
                         used_pool = true
                     } else if c.up_bytes_sent == 0 {
                         // Zero bytes were accepted by the dead pooled socket -> safe to evict & dial fresh!
-                        up_to_client.remove(ufd)
+                        fd_set_i32(mut up_to_client, ufd, -1i32)
                         close_fd_polled(mut poll, ufd)
                         c.upstream_fd = -1
                         c.u_interest = 0u8
@@ -2131,9 +2236,10 @@ fn serve_hybrid(
     }
 
     let conns: Map<i32, ProxyConn> = Map.new()
-    let up_to_client: Map<i32, i32> = Map.new()
+    let up_to_client: Vec<i32> = Vec.with_capacity(256)
     let idle_pool: Vec<i32> = Vec.with_capacity(MAX_IDLE_POOL)
-    let idle_since: Map<i32, i64> = Map.new()
+    let idle_since: Vec<i64> = Vec.with_capacity(256)
+    let probe_buf = std.bytes.Bytes.with_capacity(1)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     let limits = http.ConnLimits { max_head: MAX_PROXY_HEAD, max_headers: MAX_PROXY_HEADERS }
     let up_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(up_ip), up_port)
@@ -2192,11 +2298,12 @@ fn serve_hybrid(
                     }
                     conns.insert(cfd, ProxyConn {
                         client_fd: cfd,
-                        peer_ip: peer,
+                        peer_ip: peer.clone(),
+                        peer_hdr: "X-Bloodjet-Peer: $peer\r\n",
                         rx: std.bytes.Bytes.with_capacity(4096),
                         tx_client: std.bytes.Bytes.with_capacity(4096),
-                        tx_up: std.bytes.Bytes.new(),
-                        up_head: std.bytes.Bytes.new(),
+                        tx_up: std.bytes.Bytes.with_capacity(1024),
+                        up_head: std.bytes.Bytes.with_capacity(1024),
                         req_chunk: chunk_scanner_new(),
                         resp_chunk: chunk_scanner_new(),
                         last_active_sec: wall_sec,
@@ -2208,13 +2315,15 @@ fn serve_hybrid(
             let fd = (tok - FD_TOKEN_BASE).to_i32()
 
             // Evict any idle pooled upstream socket that became readable/HUP/ERR (Bun restart or idle close)!
-            if idle_since.remove(fd) is .Some(_) {
+            if fd_get_i64(idle_since, fd) >= 0 {
+                fd_set_i64(mut idle_since, fd, -1i64)
                 close_fd_polled(mut poll, fd)
                 continue
             }
 
-            let is_upstream = up_to_client.contains(fd)
-            let client_fd = if is_upstream { up_to_client.get(fd) ?? -1 } else { fd }
+            let mapped = fd_get_i32(up_to_client, fd)
+            let is_upstream = mapped >= 0
+            let client_fd = if is_upstream { mapped } else { fd }
             if client_fd < 0 { continue }
             let .Some(c) = conns.remove(client_fd) else { continue }
             c.last_active_sec = wall_sec
@@ -2264,7 +2373,7 @@ fn serve_hybrid(
                         if !dead && c.mode is .HttpIdle && !c.close_after_flush && c.rx.len() > 0 {
                             dead = process_idle_requests(
                                 mut poll, mut c, mut site, mut up_to_client,
-                                mut idle_pool, mut idle_since, up_addr, up_port, up_unix, limits, date_bytes.view_of(), wall_sec,
+                                mut idle_pool, mut idle_since, mut probe_buf, up_addr, up_port, up_unix, limits, date_bytes.view_of(), wall_sec,
                             )
                             if !dead && !flush_client(mut c) { dead = true }
                             if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
@@ -2311,7 +2420,7 @@ fn serve_hybrid(
                     if !dead {
                         dead = process_idle_requests(
                             mut poll, mut c, mut site, mut up_to_client,
-                            mut idle_pool, mut idle_since, up_addr, up_port, up_unix, limits, date_bytes.view_of(), wall_sec,
+                            mut idle_pool, mut idle_since, mut probe_buf, up_addr, up_port, up_unix, limits, date_bytes.view_of(), wall_sec,
                         )
                     }
                     if !dead && !flush_client(mut c) { dead = true }
@@ -2355,7 +2464,7 @@ fn serve_hybrid(
                                             consume_req_body_from_rx(mut c, 0)
                                             if c.req_bad {
                                                 if c.upstream_fd >= 0 {
-                                                    up_to_client.remove(c.upstream_fd)
+                                                    fd_set_i32(mut up_to_client, c.upstream_fd, -1i32)
                                                     close_fd_polled(mut poll, c.upstream_fd)
                                                     c.upstream_fd = -1
                                                     c.u_interest = 0u8
@@ -2420,7 +2529,7 @@ fn serve_hybrid(
             if dead {
                 close_fd_polled(mut poll, c.client_fd)
                 if c.upstream_fd >= 0 {
-                    up_to_client.remove(c.upstream_fd)
+                    fd_set_i32(mut up_to_client, c.upstream_fd, -1i32)
                     close_fd_polled(mut poll, c.upstream_fd)
                 }
             } else {
@@ -2437,7 +2546,8 @@ fn serve_hybrid(
         close_conn(mut poll, mut conns, mut up_to_client, cf)
     }
     for ufd in idle_pool {
-        if idle_since.remove(ufd) is .Some(_) {
+        if fd_get_i64(idle_since, ufd) >= 0 {
+            fd_set_i64(mut idle_since, ufd, -1i64)
             close_fd_polled(mut poll, ufd)
         }
     }
@@ -2582,7 +2692,7 @@ pub fn main() -> u8 {
 }
 
 test "negotiates encodings with weights and exclusions" {
-    let a = Asset { modified: .None, reps: [], br: 1, gz: 2 }
+    let a = Asset { modified: .None, location: ByteSpan {}, br: 1u8, gz: 2u8 }
     assert choose(a, "") == .Some(0)
     assert choose(a, "gzip, br") == .Some(1)
     assert choose(a, "br;q=0.3, gzip;q=0.8") == .Some(2)

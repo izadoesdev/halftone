@@ -1086,3 +1086,120 @@ test.skipIf(!hasPinnedBlood())(
   },
   60_000,
 );
+
+test.skipIf(!hasPinnedBlood())(
+  "b37 parity: absolute links in static Markdown twins and saved-page in-memory Markdown (shared-page.ts)",
+  async () => {
+    // 1. Static site with Site.origin: Markdown twins must carry absolute links identically across Bun, Blood, and packed binary.
+    await write(
+      "site.tsx",
+      `export default {
+        origin: "https://example.com",
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1><p><a href="/work/">Work</a></p></main> },
+          { path: "/work/", meta: { title: "Work" }, body: "<main><h1>Work</h1></main>" },
+        ],
+      };`,
+    );
+    const outBin = `${root}/abs-md-bin`;
+    const built = Bun.spawnSync(
+      [
+        process.execPath,
+        cliPath,
+        "build",
+        root,
+        "--target",
+        "binary",
+        "--engine",
+        "blood",
+        "--outfile",
+        outBin,
+        "--json",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(built.exitCode, built.stderr.toString()).toBe(0);
+
+    using bunStatic = await start(root, 0);
+    using bloodStatic = await startBlood(root, 0, "1");
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const packPort = probe.port!;
+    await probe.stop(true);
+    const packProc = Bun.spawn([outBin, "--host", "127.0.0.1", "--port", String(packPort)], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const packUrl = new URL(`http://127.0.0.1:${packPort}/`);
+    try {
+      for (let i = 0; i < 80; i++) {
+        try {
+          if ((await fetch(packUrl, { keepalive: false })).status === 200) break;
+        } catch {}
+        await Bun.sleep(15);
+      }
+      for (const [p, init] of [
+        ["/index.md", { headers: { "Accept-Encoding": "identity" } }],
+        ["/", { headers: { Accept: "text/markdown", "Accept-Encoding": "identity" } }],
+        ["/", { headers: { Accept: "text/markdown", "Accept-Encoding": "br" } }],
+      ] as [string, BunFetchRequestInit][]) {
+        const ref = await fetchSnap(bunStatic.url, p, init);
+        expect(await fetchSnap(bloodStatic.url, p, init)).toEqual(ref);
+        expect(await fetchSnap(packUrl, p, init)).toEqual(ref);
+        if (init.headers && (init.headers as Record<string, string>)["Accept-Encoding"] === "identity") {
+          expect(new TextDecoder().decode(ref.body)).toContain("https://example.com/work/");
+        }
+      }
+    } finally {
+      packProc.kill("SIGTERM");
+      await packProc.exited;
+    }
+
+    // 2. Hybrid site with saved (revalidate) page: in-memory Markdown (plain, br, gzip) + .md twin match Bun byte-for-byte.
+    const hybRoot = `${root}/hyb`;
+    await mkdir(hybRoot, { recursive: true });
+    await Bun.write(
+      `${hybRoot}/site.tsx`,
+      `export default {
+        origin: "https://example.com",
+        basePath: "/docs",
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: "<main><h1>Docs</h1></main>" },
+          {
+            path: "/guide/",
+            meta: { title: "Guide" },
+            revalidate: 60,
+            render: () => <main><h1>Saved Guide</h1><p><a href="/docs/">Back</a></p></main>,
+          },
+        ],
+      };`,
+    );
+    await publish(hybRoot, { json: true });
+    using bunHyb = await start(hybRoot, 0);
+    using bloodHyb = await startBlood(hybRoot, 0, "1");
+
+    // Warm saved page & SecondBake in-memory Markdown slots across identity, br, gzip (2 passes each!)
+    const encodings = ["identity", "br", "gzip"] as const;
+    for (let pass = 0; pass < 2; pass++) {
+      for (const ae of encodings) {
+        const init: BunFetchRequestInit = { headers: { Accept: "text/markdown", "Accept-Encoding": ae } };
+        const ref = await fetchSnap(bunHyb.url, "/docs/guide/", init);
+        const bld = await fetchSnap(bloodHyb.url, "/docs/guide/", init);
+        expect(bld.status, `pass=${pass} ae=${ae}`).toBe(200);
+        expect(bld.status).toBe(ref.status);
+        expect(bld.headers["content-type"]).toBe(ref.headers["content-type"]);
+        expect(bld.headers["content-encoding"]).toBe(ref.headers["content-encoding"]);
+        expect(bld.body).toEqual(ref.body);
+        if (ae === "identity") {
+          expect(new TextDecoder().decode(bld.body)).toContain("https://example.com/docs/");
+        }
+      }
+    }
+    const mdRef = await fetchSnap(bunHyb.url, "/docs/guide.md", { headers: { "Accept-Encoding": "identity" } });
+    const mdBld = await fetchSnap(bloodHyb.url, "/docs/guide.md", { headers: { "Accept-Encoding": "identity" } });
+    expect(mdBld.status).toBe(200);
+    expect(mdBld.headers["content-type"]).toBe(mdRef.headers["content-type"]);
+    expect(mdBld.body).toEqual(mdRef.body);
+    expect(new TextDecoder().decode(mdBld.body)).toContain("https://example.com/docs/");
+  },
+  90_000,
+);
