@@ -33,7 +33,7 @@ export const staticParams = () => [{ slug: "hello" }, { slug: "café" }];
 export const dynamicParams = false; // default true renders unknown params on demand
 export const meta = ({ params }: { params: Record<string, string | string[]> }) => ({ title: `Post: ${params.slug}` });
 
-export default function Post(_req: Request, { params }: Context<"/posts/[slug]/">) {
+export default function Post({ params }: Context<"/posts/[slug]/">) {
   return <article><h1>{params.slug}</h1></article>;
 }
 ```
