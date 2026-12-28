@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
-import { passkey } from "@better-auth/passkey";
 
 function openSqlite(path: string): Database {
   const db = new Database(path, { create: true });
@@ -56,13 +55,6 @@ function createAuth() {
         clientSecret: process.env.GOOGLE_CLIENT_SECRET ?? "dev-google-secret",
       },
     },
-    plugins: [
-      passkey({
-        rpID: process.env.PASSKEY_RP_ID,
-        rpName: "Acme",
-        origin: process.env.PASSKEY_ORIGIN,
-      }),
-    ],
   });
 }
 

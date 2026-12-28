@@ -10,7 +10,6 @@
     "test": "bun test sign-in.ci.ts"
   },
   "dependencies": {
-    "@better-auth/passkey": "1.7.32",
     "better-auth": "1.7.32",
     "bloodjet": "file:../..",
     "preact": "^11.3.0"

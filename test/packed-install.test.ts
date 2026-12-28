@@ -436,7 +436,6 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
       'declare module "better-auth" { export function betterAuth(opts: any): any; }',
       'declare module "better-auth/db/migration" { ' +
         "export function getMigrations(o: any): Promise<{ runMigrations(): Promise<void> }>; }",
-      'declare module "@better-auth/passkey" { export function passkey(opts?: any): any; }',
       'declare module "@playwright/test" { ' +
         "export function test(n: string, fn: (a: { page: any }) => any): void; " +
         "export const expect: any; export function defineConfig(c: any): any; }",

@@ -88,7 +88,6 @@ jobs:
               db: { files: ["src/batteries/db.ts"], max: 3831 },
               "db-migrate": { files: ["src/batteries/db-migrate.ts"], max: 8614 },
               "db-test": { files: ["src/batteries/db-test.ts"], max: 1282 },
-              "passkey-client": { files: ["src/batteries/passkey.client.ts"], max: 3699 },
               csp: { files: ["src/csp.ts"], max: 2914 },
               origin: { files: ["src/origin.ts"], max: 1795 },
               proxy: { files: ["src/proxy.ts"], max: 5749 },
@@ -126,7 +125,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 704376;
+            const totalMax = 700677;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;

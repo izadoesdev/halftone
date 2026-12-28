@@ -46,7 +46,6 @@
     "./db": "./src/batteries/db.ts",
     "./db/migrate": "./src/batteries/db-migrate.ts",
     "./db/test": "./src/batteries/db-test.ts",
-    "./passkey/client": "./src/batteries/passkey.client.ts",
     "./forms": "./src/forms.ts",
     "./forms/client": "./src/forms-client.ts",
     "./forms/idempotency": "./src/forms-idempotency.ts",
