@@ -1155,3 +1155,87 @@ describe("Direct File/Blob upload and <Form> + formAction integration", () => {
     }
   });
 });
+
+test("F-04: checkZipBomb blocks spoofed bombs after 32 decoys & >256 KiB while accepting legitimate large CSV/log and 5,000-entry ZIPs", async () => {
+  const { deflateRawSync } = await import("node:zlib");
+  const { randomBytes } = await import("node:crypto");
+  const { checkZipBomb } = await import("../src/batteries/uploads");
+
+  const makeZip = (entries: Array<{ name: string; data: Uint8Array; un: number }>) => {
+    const locals: Uint8Array[] = [];
+    const cds: Uint8Array[] = [];
+    let offset = 0;
+    for (const e of entries) {
+      const nb = Buffer.from(e.name);
+      const lh = Buffer.alloc(30 + nb.length);
+      lh.writeUInt32LE(0x04034b50, 0);
+      lh.writeUInt16LE(20, 4);
+      lh.writeUInt16LE(8, 8);
+      lh.writeUInt32LE(e.data.length, 18);
+      lh.writeUInt32LE(e.un, 22);
+      lh.writeUInt16LE(nb.length, 26);
+      nb.copy(lh, 30);
+      locals.push(lh, e.data);
+
+      const cd = Buffer.alloc(46 + nb.length);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(8, 10);
+      cd.writeUInt32LE(e.data.length, 20);
+      cd.writeUInt32LE(e.un, 24);
+      cd.writeUInt16LE(nb.length, 28);
+      cd.writeUInt32LE(offset, 42);
+      nb.copy(cd, 46);
+      cds.push(cd);
+      offset += lh.length + e.data.length;
+    }
+    const cdBuf = Buffer.concat(cds);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, cdBuf, eocd]);
+  };
+
+  // 1. 32 1-byte decoys + 50 MiB spoofed bomb at entry #33 -> blocked
+  const decoys = Array.from({ length: 32 }, (_, i) => ({
+    name: `d${i}.txt`,
+    data: deflateRawSync(Buffer.from("x")),
+    un: 1,
+  }));
+  const bomb50 = deflateRawSync(Buffer.alloc(50 * 1024 * 1024));
+  const zip33 = makeZip([...decoys, { name: "bomb.txt", data: bomb50, un: 10 }]);
+  await expect(checkZipBomb(new Blob([zip33]), zip33.length)).rejects.toMatchObject({
+    status: 400,
+    code: "UNSAFE_ARCHIVE",
+  });
+
+  // 2. >256 KiB compressed bomb -> blocked
+  const bigPayload = Buffer.concat([randomBytes(280_000), Buffer.alloc(3 * 1024 * 1024)]);
+  const bigDeflated = deflateRawSync(bigPayload);
+  expect(bigDeflated.length).toBeGreaterThan(262_144);
+  const zipBig = makeZip([{ name: "big.bin", data: bigDeflated, un: 10 }]);
+  await expect(
+    checkZipBomb(new Blob([zipBig]), zipBig.length, { maxUncompressedBytes: 2 * 1024 * 1024 }),
+  ).rejects.toMatchObject({ status: 400, code: "UNSAFE_ARCHIVE" });
+
+  // 3. Legitimate highly-compressible 10 MiB CSV log ZIP -> accepted
+  const csv = Buffer.from(
+    Array.from({ length: 150_000 }, (_, i) => `2026-12-28T22:00:00Z,INFO,api,u_${i % 2000},/orders/${i},200,15\n`).join(
+      "",
+    ),
+  );
+  const csvZip = makeZip([{ name: "access.csv", data: deflateRawSync(csv), un: csv.length }]);
+  await expect(checkZipBomb(new Blob([csvZip]), csvZip.length)).resolves.toBeUndefined();
+
+  // 4. Legitimate 5,000-entry ZIP -> accepted
+  const smallEntries = Array.from({ length: 5_000 }, (_, i) => {
+    const b = Buffer.from(`{"id":${i},"ok":true}`);
+    return { name: `items/i-${i}.json`, data: deflateRawSync(b), un: b.length };
+  });
+  const smallZip = makeZip(smallEntries);
+  await expect(checkZipBomb(new Blob([smallZip]), smallZip.length)).resolves.toBeUndefined();
+});

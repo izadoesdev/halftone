@@ -1,4 +1,4 @@
-import { inflateRawSync } from "node:zlib";
+import { createInflateRaw, inflateRawSync } from "node:zlib";
 
 export const MIME_EXT = {
   "image/png": ".png",
@@ -144,6 +144,58 @@ export function isMimeAccepted(mime: string, accept: readonly string[]) {
 const u16 = (b: Uint8Array, o: number) => b[o]! | (b[o + 1]! << 8);
 const u32 = (b: Uint8Array, o: number) => (b[o]! | (b[o + 1]! << 8) | (b[o + 2]! << 16) | (b[o + 3]! << 24)) >>> 0;
 
+function inflateEntryBounded(compressed: Uint8Array, limit: number): Promise<{ bytes: number; nested?: Uint8Array }> {
+  if (compressed.byteLength <= 65536 && limit <= 262144) {
+    const d = inflateRawSync(compressed, { maxOutputLength: limit });
+    const nested = d.length >= 4 && u32(d, 0) === 0x04034b50 ? d : undefined;
+    return Promise.resolve({ bytes: d.byteLength, nested });
+  }
+  return new Promise((resolve, reject) => {
+    const inf = createInflateRaw({ chunkSize: 65536 });
+    let total = 0;
+    let isZip: boolean | undefined;
+    const head = new Uint8Array(4);
+    let headLen = 0;
+    let zipChunks: Uint8Array[] | undefined;
+    let done = false;
+    const abort = (err: unknown) => {
+      if (done) return;
+      done = true;
+      inf.destroy();
+      reject(err);
+    };
+    inf.on("data", (chunk: Buffer) => {
+      if (done) return;
+      total += chunk.byteLength;
+      if (total > limit) {
+        abort(new Error("LIMIT"));
+        return;
+      }
+      if (isZip === undefined) {
+        const take = Math.min(4 - headLen, chunk.byteLength);
+        head.set(chunk.subarray(0, take), headLen);
+        headLen += take;
+        if (headLen === 4) {
+          isZip = u32(head, 0) === 0x04034b50;
+          if (isZip) zipChunks = [new Uint8Array(head), new Uint8Array(chunk.subarray(take))];
+        }
+      } else if (isZip && zipChunks) {
+        zipChunks.push(new Uint8Array(chunk));
+      }
+    });
+    inf.on("error", abort);
+    inf.on("end", () => {
+      if (done) return;
+      done = true;
+      resolve({ bytes: total, nested: zipChunks ? Buffer.concat(zipChunks) : undefined });
+    });
+    for (let off = 0; off < compressed.byteLength && !done; off += 65536) {
+      inf.write(compressed.subarray(off, Math.min(off + 65536, compressed.byteLength)));
+    }
+    if (!done) inf.end();
+  });
+}
+
 /** Reject classic, ZIP64, overlapping (zbsm), spoofed-header, and nested (42.zip) bombs. */
 export async function checkZipBomb(blob: Blob, size: number, lim: ZipLimits = {}, depth = 0) {
   const maxU = lim.maxUncompressedBytes ?? 100 << 20;
@@ -169,7 +221,8 @@ export async function checkZipBomb(blob: Blob, size: number, lim: ZipLimits = {}
 
   const cd = await blob.slice(cdO, cdO + cdS).bytes();
   const spans: [number, number][] = [];
-  for (let i = 0, p = 0, totU = 0, n = 0, sb = 0; i < ents; i++) {
+  const totalCap = Math.min(maxU, Math.max(Math.floor(size * maxR), 65536));
+  for (let i = 0, p = 0, totU = 0, realU = 0; i < ents; i++) {
     if (p + 46 > cd.length || u32(cd, p) !== 0x02014b50) bad();
     const m = u16(cd, p + 10);
     const cp = u32(cd, p + 20);
@@ -180,29 +233,37 @@ export async function checkZipBomb(blob: Blob, size: number, lim: ZipLimits = {}
     const lo = u32(cd, p + 42);
     if (p + 46 + nl + el + cl > cd.length) bad();
     if (un === 0xffffffff || cp === 0xffffffff || lo === 0xffffffff) bad();
-    if ((totU += un) > maxU || (totU > 65536 && totU / Math.max(size, 1) > maxR)) bad();
-    spans.push([lo, lo + 30 + nl + cp]);
-    if (n < 32 && cp > 0 && cp <= 262144 && sb + cp <= 1048576 && (m === 8 || m === 0)) {
-      n++;
-      sb += cp;
-      if (lo + 30 > size) bad();
-      const lh = await blob.slice(lo, lo + 30).bytes();
-      if (u32(lh, 0) !== 0x04034b50) bad();
-      const st = lo + 30 + u16(lh, 26) + u16(lh, 28);
-      if (st + cp > size) bad();
-      let d = await blob.slice(st, st + cp).bytes();
+    if ((totU += un) > totalCap) bad();
+    if (lo + 30 > size) bad();
+    const lh = await blob.slice(lo, lo + 30).bytes();
+    if (u32(lh, 0) !== 0x04034b50) bad();
+    const st = lo + 30 + u16(lh, 26) + u16(lh, 28);
+    if (st + cp > size) bad();
+    spans.push([lo, st + cp]);
+    if (cp > 0) {
+      if (m !== 8 && m !== 0) bad();
+      const rawEntry = await blob.slice(st, st + cp).bytes();
+      let entryBytes = cp;
+      let nestedZip: Uint8Array | undefined;
       if (m === 8) {
-        const cap = Math.min(maxU, Math.max(cp * maxR, 65536));
+        const rem = totalCap - realU;
+        if (rem < 0) bad();
         try {
-          d = inflateRawSync(d, { maxOutputLength: cap });
+          const out = await inflateEntryBounded(rawEntry, rem);
+          entryBytes = out.bytes;
+          nestedZip = out.nested;
         } catch {
           bad();
         }
-        if (un > 0 && d.byteLength !== un) bad();
+        if (un > 0 && entryBytes !== un) bad();
+      } else {
+        if (un > 0 && cp !== un) bad();
+        if (rawEntry.length >= 4 && u32(rawEntry, 0) === 0x04034b50) nestedZip = rawEntry;
       }
-      if (d.length >= 4 && u32(d, 0) === 0x04034b50) {
+      if ((realU += entryBytes) > totalCap) bad();
+      if (nestedZip) {
         if (depth >= maxD) bad();
-        await checkZipBomb(new Blob([d]), d.byteLength, lim, depth + 1);
+        await checkZipBomb(new Blob([nestedZip as Uint8Array<ArrayBuffer>]), nestedZip.byteLength, lim, depth + 1);
       }
     }
     p += 46 + nl + el + cl;
