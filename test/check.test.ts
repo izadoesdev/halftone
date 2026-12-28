@@ -449,3 +449,20 @@ test("bloodjet check warns on missing-image-dimensions and oversized-image (>400
   expect(sizeWarnings).toHaveLength(1);
   expect(sizeWarnings[0]!.detail).toContain("/huge.png");
 });
+
+test("auditSite surfaces loadSite error when site.tsx is broken even if stale dist/ exists", async () => {
+  await write(
+    "site.tsx",
+    `export default { pages: [{ path: "/", meta: { title: "Ok", description: "Ok" }, body: <h1>Ok</h1> }] };`,
+  );
+  await publish(root);
+  // Break site.tsx after dist/ already exists
+  await write("site.tsx", `export default { brokenSyntax(`);
+  await expect(auditSite(root)).rejects.toThrow(/Expected identifier|end of file/i);
+
+  // When no project entry exists, a prebuilt dist/ directory is still audited directly
+  const distOnly = `${root}/dist`;
+  const report = await auditSite(distOnly);
+  expect(report.pages).toBe(1);
+  expect(report.errors).toBe(0);
+});

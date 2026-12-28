@@ -6,15 +6,17 @@ import type { Site } from "../index";
 import { scanEndpoints } from "../routing/endpoints";
 import { loadSite } from "../site/load";
 import { scanHtml } from "./html";
-import { type IssueAdder, runStaticSiteChecks } from "./rules";
+import { runStaticSiteChecks } from "./rules";
 import {
   type BrowserCheckSummary,
+  buildReport,
   type CheckFinding,
   type CheckOptions,
   type CheckReport,
   type CheckSeverity,
   compileToTempDist,
   dynImport,
+  type IssuePush,
   isProjectDir,
   pagePathOf,
 } from "./shared";
@@ -30,27 +32,55 @@ export {
   scanHtml,
 };
 
-async function walkDist(
-  dir: string,
-  base: string,
-  files: Map<string, number>,
-  htmls: string[],
-  push: IssueAdder,
-  maxAsset: number,
-  pubDir: string,
-) {
+interface CheckTarget {
+  distDir: string;
+  sourceFile: string;
+  site?: Site;
+  loadedSite?: Awaited<ReturnType<typeof loadSite>>;
+  endpointPatterns: string[];
+  trailingSlash: boolean;
+}
+
+interface WalkDistInput {
+  dir: string;
+  base: string;
+  files: Map<string, number>;
+  htmls: string[];
+  push: IssuePush;
+  maxAsset: number;
+  pubDir: string;
+}
+
+async function walkDist(input: WalkDistInput) {
+  const { dir, base, files, htmls, push, maxAsset, pubDir } = input;
   const entries = await readdir(dir, { withFileTypes: true });
   await Promise.all(
     entries.map(async (entry) => {
       const full = join(dir, entry.name);
       const rel = base ? `${base}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
-        push("symlink", "error", "/", rel, 1, "Symlink in dist/", `Replace "${rel}" with a regular file.`);
+        push({
+          kind: "symlink",
+          severity: "error",
+          page: "/",
+          file: rel,
+          line: 1,
+          detail: "Symlink in dist/",
+          fix: `Replace "${rel}" with a regular file.`,
+        });
         return;
       }
-      if (entry.isDirectory()) return walkDist(full, rel, files, htmls, push, maxAsset, pubDir);
+      if (entry.isDirectory()) return walkDist({ ...input, dir: full, base: rel });
       if (!entry.isFile()) {
-        push("non-regular-file", "error", "/", rel, 1, "Non-regular file in dist/", `Remove "${rel}".`);
+        push({
+          kind: "non-regular-file",
+          severity: "error",
+          page: "/",
+          file: rel,
+          line: 1,
+          detail: "Non-regular file in dist/",
+          fix: `Remove "${rel}".`,
+        });
         return;
       }
       const size = (await lstat(full)).size;
@@ -58,51 +88,44 @@ async function walkDist(
       if (entry.name.endsWith(".html")) {
         if (!existsSync(join(pubDir, rel))) htmls.push(rel);
       } else if (maxAsset > 0 && size > maxAsset) {
-        push(
-          "asset-budget",
-          "error",
-          "/",
-          rel,
-          1,
-          `${size} B exceeds ${maxAsset} B`,
-          `Compress "${rel}" or raise --max-asset-bytes.`,
-        );
+        push({
+          kind: "asset-budget",
+          severity: "error",
+          page: "/",
+          file: rel,
+          line: 1,
+          detail: `${size} B exceeds ${maxAsset} B`,
+          fix: `Compress "${rel}" or raise --max-asset-bytes.`,
+        });
       }
     }),
   );
 }
 
-async function resolveCheckTarget(root: string, options: CheckOptions) {
-  let distDir = root;
-  let sourceFile = "site.tsx";
-  let site: Site | undefined;
-  let loadedSite: Awaited<ReturnType<typeof loadSite>> | undefined;
-  let endpointPatterns: string[] = [];
-  let trailingSlash = true;
-
-  try {
-    const loaded = await loadSite(root);
-    loadedSite = loaded;
-    sourceFile = loaded.entry ? relative(root, loaded.entry) || "site.tsx" : "routes";
-    site = loaded.site;
-    trailingSlash = loaded.config.trailingSlash;
-    distDir = options.distDir ? resolve(options.distDir) : resolve(root, loaded.config.distDir);
-    endpointPatterns = [
+async function resolveCheckTarget(root: string, options: CheckOptions): Promise<CheckTarget> {
+  if (!isProjectDir(root)) {
+    const sub = join(root, "dist");
+    const hasDist =
+      existsSync(join(root, "package.json")) || Boolean((await lstat(sub).catch(() => null))?.isDirectory());
+    return {
+      distDir: options.distDir ? resolve(options.distDir) : hasDist ? sub : root,
+      sourceFile: "site.tsx",
+      endpointPatterns: [],
+      trailingSlash: true,
+    };
+  }
+  const loaded = await loadSite(root);
+  return {
+    distDir: options.distDir ? resolve(options.distDir) : resolve(root, loaded.config.distDir),
+    sourceFile: loaded.entry ? relative(root, loaded.entry) || "site.tsx" : "routes",
+    site: loaded.site,
+    loadedSite: loaded,
+    endpointPatterns: [
       ...(loaded.fileRoutes?.endpoints.map((ep) => ep.path) ?? []),
       ...scanEndpoints(loaded.root, loaded.srcDir).map((ep) => ep.routePath),
-    ];
-  } catch {
-    // Target may be a prebuilt dist/ directory with no site entry.
-    const sub = join(root, "dist");
-    if (
-      isProjectDir(root) ||
-      existsSync(join(root, "package.json")) ||
-      (await lstat(sub).catch(() => null))?.isDirectory()
-    ) {
-      distDir = sub;
-    }
-  }
-  return [distDir, sourceFile, site, loadedSite, endpointPatterns, trailingSlash] as const;
+    ],
+    trailingSlash: loaded.config.trailingSlash,
+  };
 }
 
 function mergeBrowserIssues(staticIssues: CheckFinding[], browserIssues: CheckFinding[]): CheckFinding[] {
@@ -127,39 +150,11 @@ function mergeBrowserIssues(staticIssues: CheckFinding[], browserIssues: CheckFi
   );
 }
 
-function buildReport(
-  root: string,
-  pages: number,
-  files: number,
-  issues: CheckFinding[],
-  started: number,
-  hints?: string[],
-  browser?: BrowserCheckSummary,
-): CheckReport {
-  const errors = issues.filter((i) => i.severity === "error").length;
-  return {
-    schema: 1,
-    tool: "bloodjet-check",
-    root,
-    pages,
-    files,
-    errors,
-    warnings: issues.length - errors,
-    issues_count: issues.length,
-    elapsed_ms: Number((performance.now() - started).toFixed(2)),
-    issues,
-    ...(hints ? { hints } : {}),
-    ...(browser ? { browser } : {}),
-  };
-}
-
 export async function auditSite(targetDir: string, options: CheckOptions = {}): Promise<CheckReport> {
   const started = performance.now();
   const root = resolve(targetDir);
-  let [distDir, sourceFile, site, loadedSite, endpointPatterns, trailingSlash] = await resolveCheckTarget(
-    root,
-    options,
-  );
+  const target = await resolveCheckTarget(root, options);
+  let distDir = target.distDir;
   let built: { distDir: string; files: Map<string, Blob>; cleanup: () => void } | undefined;
 
   if (!(await lstat(distDir).catch(() => null))?.isDirectory()) {
@@ -175,53 +170,59 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     const files = new Map<string, number>();
     const htmls: string[] = [];
     const issues: CheckFinding[] = [];
-    const push: IssueAdder = (kind, severity, page, file, line, detail, fix) =>
-      issues.push({ kind, severity, page, file, sourceFile, line, detail, fix });
+    const push: IssuePush = (issue) => issues.push({ sourceFile: target.sourceFile, ...issue });
 
-    await walkDist(distDir, "", files, htmls, push, options.maxAssetBytes ?? 0, join(root, "public"));
+    await walkDist({
+      dir: distDir,
+      base: "",
+      files,
+      htmls,
+      push,
+      maxAsset: options.maxAssetBytes ?? 0,
+      pubDir: join(root, "public"),
+    });
     htmls.sort();
 
-    const livePaths = new Set((site?.pages ?? []).filter((pg) => !!pg.render).map((pg) => pg.path));
+    const livePaths = new Set((target.site?.pages ?? []).filter((pg) => !!pg.render).map((pg) => pg.path));
     const definedLd = new Set<string>();
     const pages = await Promise.all(
       htmls.map(async (rel) => {
         const bytes = await Bun.file(join(distDir, rel)).bytes();
-        return scanHtml(
-          rel,
-          bytes,
-          sourceFile,
-          options.maxHtmlBytes ?? 0,
-          trailingSlash,
-          livePaths.has(pagePathOf(rel, trailingSlash)),
-          definedLd,
-        );
+        return scanHtml(rel, bytes, {
+          sourceFile: target.sourceFile,
+          maxHtml: options.maxHtmlBytes ?? 0,
+          trailingSlash: target.trailingSlash,
+          isLive: livePaths.has(pagePathOf(rel, target.trailingSlash)),
+          ldIds: definedLd,
+        });
       }),
     );
-    if (!pages.length)
-      push(
-        "empty-build",
-        "error",
-        "/",
-        ".",
-        1,
-        "No HTML pages in dist/",
-        'Run "bloodjet build" with at least a "/" page.',
-      );
+    if (!pages.length) {
+      push({
+        kind: "empty-build",
+        severity: "error",
+        page: "/",
+        file: ".",
+        line: 1,
+        detail: "No HTML pages in dist/",
+        fix: 'Run "bloodjet build" with at least a "/" page.',
+      });
+    }
     for (const page of pages) issues.push(...page.issues);
 
-    const needsOriginHint = await runStaticSiteChecks(
+    const needsOriginHint = await runStaticSiteChecks({
       distDir,
-      sourceFile,
-      site,
+      sourceFile: target.sourceFile,
+      site: target.site,
       files,
       pages,
       definedLd,
       livePaths,
-      endpointPatterns,
-      trailingSlash,
-      options.maxTransferBytes ?? 0,
+      endpointPatterns: target.endpointPatterns,
+      trailingSlash: target.trailingSlash,
+      maxTransferBytes: options.maxTransferBytes ?? 0,
       push,
-    );
+    });
 
     issues.sort(
       (a, b) =>
@@ -231,9 +232,11 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         a.detail.localeCompare(b.detail),
     );
     const hints = needsOriginHint
-      ? [`Set Site.origin in ${sourceFile} for absolute canonical, social, hreflang, and sitemap URLs.`]
+      ? [`Set Site.origin in ${target.sourceFile} for absolute canonical, social, hreflang, and sitemap URLs.`]
       : undefined;
-    if (!options.browser) return buildReport(distDir, pages.length, files.size, issues, started, hints);
+    if (!options.browser) {
+      return buildReport({ root: distDir, pages: pages.length, files: files.size, issues, started, hints });
+    }
 
     const { auditSiteBrowser } = await dynImport<typeof import("./check-browser")>("./check-browser");
     const browserReport = await auditSiteBrowser(targetDir, {
@@ -241,25 +244,32 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       shotsDir: options.shotsDir,
       distDir,
       files: options.files ?? built?.files,
-      loaded: loadedSite,
+      loaded: target.loadedSite,
       failOn: options.failOn,
     });
     const combined = mergeBrowserIssues(issues, browserReport.issues);
-    return buildReport(
-      distDir,
-      Math.max(pages.length, browserReport.pages),
-      files.size,
-      combined,
+    return buildReport({
+      root: distDir,
+      pages: Math.max(pages.length, browserReport.pages),
+      files: files.size,
+      issues: combined,
       started,
       hints,
-      browserReport.browser,
-    );
+      browser: browserReport.browser,
+    });
   } finally {
     built?.cleanup();
   }
 }
 
-function parseCheckCliArgs(rawArgs: string[]) {
+interface ParsedCheckArgs {
+  target: string;
+  json: boolean;
+  noColor: boolean;
+  options: CheckOptions;
+}
+
+function parseCheckCliArgs(rawArgs: string[]): ParsedCheckArgs {
   let target = ".",
     hasTarget = false,
     json = false,
@@ -291,7 +301,7 @@ function parseCheckCliArgs(rawArgs: string[]) {
     }
   }
   if (pages.length) options.pages = pages;
-  return [target, json, noColor, options] as const;
+  return { target, json, noColor, options };
 }
 
 function runProjectTypeCheck(absTarget: string): CheckFinding[] {
@@ -374,7 +384,7 @@ function printCheckReport(report: CheckReport, noColor: boolean) {
 }
 
 export async function runCheckCli(rawArgs: string[]) {
-  const [target, json, noColor, options] = parseCheckCliArgs(rawArgs);
+  const { target, json, noColor, options } = parseCheckCliArgs(rawArgs);
   const absTarget = resolve(target);
   const typeErrors: CheckFinding[] = [];
   let built: { distDir: string; files: Map<string, Blob>; cleanup: () => void } | undefined;

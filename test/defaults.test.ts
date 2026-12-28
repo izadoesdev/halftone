@@ -586,7 +586,7 @@ describe("Patch 0013: unified bloodjet check (typecheck + auto-build + never sca
       "package.json": `{"name":"broken"}`,
       "site.tsx": `export default { brokenSyntax(`,
     });
-    await expect(auditSite(broken)).rejects.toThrow(/does not exist/);
+    await expect(auditSite(broken)).rejects.toThrow(/Expected identifier|end of file/i);
   });
 });
 

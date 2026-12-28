@@ -29,10 +29,22 @@ export interface CheckFinding {
   width?: number;
   state?: string;
   element?: string;
+  pages?: string[];
   moved?: { from: [number, number, number, number]; to: [number, number, number, number] };
   shot?: string;
-  pages?: string[];
 }
+
+export interface IssueInput {
+  kind: string;
+  severity: CheckSeverity;
+  page: string;
+  file: string;
+  line: number;
+  detail: string;
+  fix: string;
+}
+
+export type IssuePush = (issue: IssueInput) => void;
 
 export interface CheckOptions {
   maxHtmlBytes?: number;
@@ -61,17 +73,51 @@ export interface CheckReport {
   browser?: BrowserCheckSummary;
 }
 
+export interface BuildReportInput {
+  root: string;
+  pages: number;
+  files: number;
+  issues: CheckFinding[];
+  started: number;
+  hints?: string[];
+  browser?: BrowserCheckSummary;
+}
+
 export const ERROR_FILES = new Set(["401.html", "403.html", "404.html", "500.html"]);
 export const BCP47_RE = /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|\d{3}))?$/;
+
+export const dynImport = <T>(specifier: string): Promise<T> => import(specifier);
+
+export const isProjectDir = (dir: string) =>
+  ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((entry) => existsSync(join(dir, entry)));
 
 export function safeDecode(value: string): string {
   if (!value.includes("%")) return value;
   try {
     return decodeURIComponent(value);
   } catch {
-    // Malformed percent-encoding in an authored URL: keep the raw string so link checks still report it.
+    // Malformed percent-encoding in an href; leave the raw value so broken-link checks still run.
     return value;
   }
+}
+
+export function buildReport(input: BuildReportInput): CheckReport {
+  const { root, pages, files, issues, started, hints, browser } = input;
+  const errors = issues.filter((item) => item.severity === "error").length;
+  return {
+    schema: 1,
+    tool: "bloodjet-check",
+    root,
+    pages,
+    files,
+    errors,
+    warnings: issues.length - errors,
+    issues_count: issues.length,
+    elapsed_ms: Number((performance.now() - started).toFixed(2)),
+    issues,
+    ...(hints ? { hints } : {}),
+    ...(browser ? { browser } : {}),
+  };
 }
 
 export function pagePathOf(rawRel: string, trailingSlash = true): string {
@@ -82,11 +128,6 @@ export function pagePathOf(rawRel: string, trailingSlash = true): string {
     return "/" + rel.slice(0, trailingSlash ? -"index.html".length : -"/index.html".length);
   return "/" + rel;
 }
-
-export const dynImport = <T>(specifier: string): Promise<T> => import(specifier);
-
-export const isProjectDir = (dir: string) =>
-  ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((entry) => existsSync(join(dir, entry)));
 
 export async function compileToTempDist(
   root: string,
