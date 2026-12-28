@@ -159,7 +159,11 @@ export function validateSiteKeys(site: unknown, entry: string, allowOmittedPages
       const h = nearestName(k, PAGE_KEYS, Math.min(2, Math.max(1, k.length - 2)));
       throw new Error(`Unknown Page option "${k}" on "${p.path}" in ${entry}${h ? `. Use "${h}".` : "."}`);
     }
+    if (typeof p.render === "function") validatePageFnSignature(p.render, "Page render", `${entry} (${p.path})`);
+    if (typeof p.action === "function") validateActionFnSignature(p.action, `${entry} (${p.path})`);
   }
+  const siteLayout = (site as Site).layout;
+  if (typeof siteLayout === "function") validatePageFnSignature(siteLayout, "Site layout", entry);
 }
 
 export function collectReachable(
@@ -400,4 +404,24 @@ export async function validateDefaultOnlyApiFiles(
       );
     }
   }
+}
+
+const PAGE_CTX_ONLY_KEYS = /\b(?:request|req|params|searchParams|cookies|locals|result)\b/;
+const ACTION_DESTRUCTURE_RE =
+  /^(?:async\s+)?(?:(?:function\s*\*?\s*)?[A-Za-z_$][\w$]*\s*|function\s*\*?\s*)?\(\s*\{([^}]+)\}/;
+
+export function validatePageFnSignature(fn: unknown, label: string, where: string): void {
+  if (typeof fn !== "function" || fn.length < 2) return;
+  throw new Error(
+    `${label} in "${where}" takes ${fn.length} arguments — Bloodjet pages, layouts, and meta take one object ({ params, searchParams, request, cookies, locals, result }).`,
+  );
+}
+
+export function validateActionFnSignature(fn: unknown, where: string): void {
+  if (typeof fn !== "function" || fn.length > 1) return;
+  const match = ACTION_DESTRUCTURE_RE.exec(Function.prototype.toString.call(fn).trim());
+  if (!match || !PAGE_CTX_ONLY_KEYS.test(match[1]!)) return;
+  throw new Error(
+    `Page action in "${where}" destructures a page context object ({${match[1]}}). Bloodjet actions take (request, ctx).`,
+  );
 }

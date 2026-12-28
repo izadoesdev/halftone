@@ -13,7 +13,12 @@ import {
   type View,
 } from "../index";
 import type { Metadata } from "../seo/head";
-import { assertEndpointMethodNames, validatePageExports } from "../site/validate";
+import {
+  assertEndpointMethodNames,
+  validateActionFnSignature,
+  validatePageExports,
+  validatePageFnSignature,
+} from "../site/validate";
 import {
   HTTP_METHODS,
   materializeStaticParam,
@@ -378,6 +383,11 @@ export async function compilePageNode(
   if (mod.default === undefined && mod.render === undefined) {
     throw new Error(`Page "${rel}" must export default or render`);
   }
+  if (typeof mod.default === "function") validatePageFnSignature(mod.default, "Page component", rel);
+  if (typeof mod.render === "function") validatePageFnSignature(mod.render, "Page render", rel);
+  if (typeof mod.meta === "function") validatePageFnSignature(mod.meta, "Page meta", rel);
+  if (typeof mod.head === "function") validatePageFnSignature(mod.head, "Page head", rel);
+  if (typeof mod.action === "function") validateActionFnSignature(mod.action, rel);
   const urlPath = formatRoutePath(node.segments, scan.trailingSlash);
   const resolvedLayout = resolvePageLayouts(mod.layout, scope.layouts, rel);
   const hasDynamic = node.segments.some((s) => s.kind !== "static");

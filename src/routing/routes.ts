@@ -3,7 +3,7 @@ import type { ComponentType } from "preact";
 import { importUserModule } from "../core/project-state";
 import type { Layout, Page } from "../index";
 import type { Metadata } from "../seo/head";
-import { validateLayoutExports } from "../site/validate";
+import { validateLayoutExports, validatePageFnSignature } from "../site/validate";
 import { setCssLoading } from "../styles/loaded-css";
 import {
   createRouteClaimer,
@@ -71,6 +71,7 @@ async function resolveNodeScope(
     const id = relPath(root, node.files.layout);
     validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
     if (typeof mod.default !== "function") throw new Error(`Layout "${id}" must default-export a component`);
+    validatePageFnSignature(mod.default, "Layout component", id);
     const component = mod.default as Layout;
     if (mod.meta) component.meta = mod.meta;
     layouts.push({
