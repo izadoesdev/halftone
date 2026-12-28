@@ -3,13 +3,10 @@ import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { hash } from "../core/cache";
 import { createImageCache, media } from "../images/optimize";
-import type { Layout, Page } from "../index";
-import { routeShape } from "../routing/route-match";
+import type { Page } from "../index";
 import { toMarkdownPath } from "../routing/negotiate";
-import { secretGuard } from "../core/internal";
-import { refreshBundle, refreshRuntime } from "./refresh";
+import type { refreshRuntime } from "./refresh";
 import {
-  assetPrefix,
   errorOutputs,
   errorPages,
   manifestPath,
@@ -22,30 +19,34 @@ import {
   type Manifest,
   type NavBuild,
 } from "../core/constants";
-import { document } from "../render/document";
 import { filename } from "../routing/route-match";
 import { hasLoadedCssForRoot } from "../styles/loaded-css";
 import { isExactLivePage, loadSite } from "../site/load";
 import { prefetchLinks, resolvePageMeta, siteLayoutIds, siteRelPath } from "../render/head";
-import { registeredClients } from "../core/internal";
+import { registeredClients, secretGuard } from "../core/internal";
 import { scanEndpoints } from "../routing/endpoints";
 import { reportBuild } from "./report";
 import { isPublicMiddleware } from "../routing/rules";
 import { isNoindex, resolveMetadata, serializeManifest } from "../seo/head";
-import { bootstrap, detectEnhanceWantsProps, resolveClientExports } from "./bootstrap";
+import { detectEnhanceWantsProps } from "./bootstrap";
 import {
-  buildAutoIslandEntries,
   bundle,
-  bundleMulti,
-  createCssBundleOpts,
+  createBundler,
   rebuildStyle,
   type Bundle,
-  type BundleOptions,
-  type CssPluginEnv,
-  type MultiEntry,
   type RefreshEntryMeta,
+  type SharedQueueItem,
   type StyleEntryMeta,
 } from "./bundle";
+import {
+  createInlineCss,
+  createPageLinks,
+  createPageOutputs,
+  createPageValidator,
+  patchPendingJs,
+  renderValidatedPage,
+  stampNavHtml,
+} from "./pages";
 import { checkPublicHtmlCollisions, collectGeneratedAssets, collectPublicFiles } from "./public-files";
 export { detectEnhanceWantsProps, rebuildStyle, type Bundle, type RefreshEntryMeta, type StyleEntryMeta };
 import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "../seo/sitemaps";
@@ -205,98 +206,7 @@ export async function compile(
     ["limits.js", site.limits?.js],
   ] as const)
     if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new Error(`${k} must be a non-negative integer`);
-  const budget = site.limits?.js;
-  const publicDefines = site.env?.publicDefines();
-  let stylesModulePromise: Promise<typeof import("../styles")> | undefined;
-  const loadStyles = () => (stylesModulePromise ??= import("../styles"));
-  let styleCache = before?.styles;
-  const getStyleCache = async () => {
-    if (!styleCache) styleCache = (await loadStyles()).createStyleCache();
-    if (next) next.styles = styleCache;
-    return styleCache;
-  };
-  const cssEnv: CssPluginEnv = {
-    root,
-    distDir: config.distDir,
-    assets,
-    darkMode: site.darkMode,
-    loadStyles,
-    getStyleCache,
-  };
-  const bundleOptions: BundleOptions = {
-    root,
-    publicAssetPrefix: config.publicAssetPrefix,
-    localAssetPrefix: config.localAssetPrefix,
-    define: publicDefines,
-    cssSourcemap: Boolean(next),
-  };
-  if (next) next.assets = hash(JSON.stringify([assets, bundleOptions, site.darkMode]));
-  const reusable =
-    before &&
-    before.assets === next?.assets &&
-    !updates.some(
-      (p) =>
-        /\/(?:[jt]sconfig\.json|package\.json|bunfig\.toml)$/.test(p) ||
-        statSync(p, { throwIfNoEntry: false })?.isDirectory(),
-    );
-  const bundles = new Map<string, Promise<string[]>>();
-  const devPlugins = new Map<string, Bun.BunPlugin[]>();
-  const link = (entry: string, clients?: Client[], live?: boolean, runtime?: { url: string; shared: string[] }) => {
-    const key = clients ? JSON.stringify([clients, live, runtime?.url]) : entry;
-    return bundles.getOrInsertComputed(key, async () => {
-      const old = reusable && before.bundles.get(key);
-      const staleTailwind = Boolean(old && old.tailwind && updates.length > 0);
-      const useDevRefresh = Boolean(clients && runtime);
-      const {
-        options: optsWithCss,
-        usedTailwind,
-        cssAssets,
-        plugins,
-      } = createCssBundleOpts(
-        bundleOptions,
-        cssEnv,
-        useDevRefresh ? assetPrefix : config.publicAssetPrefix,
-        useDevRefresh ? assetPrefix : config.localAssetPrefix,
-      );
-      const built =
-        old && !staleTailwind && !updates.some((path) => old.inputs.has(path))
-          ? old
-          : useDevRefresh
-            ? await refreshBundle(root, entry, assets, clients!, runtime!, publicDefines, plugins)
-            : await bundle(
-                entry,
-                assets,
-                clients && bootstrap(entry, clients, live, undefined, !!site.navigation),
-                false,
-                optsWithCss,
-                root,
-              );
-      if (built !== old) {
-        for (const [assetPath, blob] of cssAssets.files) built.files.set(assetPath, blob);
-        for (const inputPath of cssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
-        if (usedTailwind.value) {
-          built.tailwind = true;
-          for (const dep of usedTailwind.deps) built.inputs.add(dep.replaceAll("\\", "/"));
-        }
-      }
-      if (useDevRefresh) devPlugins.set(key, plugins);
-      if (next && !clients && entry.endsWith(".css") && !built.tailwind && !entry.endsWith(".module.css")) {
-        const cssUrl = built.urls.find((u) => u.endsWith(".css"));
-        if (cssUrl) {
-          next.styleEntries.set(entry, {
-            entry,
-            url: cssUrl,
-            inputs: built.inputs,
-            options: { ...bundleOptions, plugins },
-            assets,
-          });
-        }
-      }
-      next?.bundles.set(key, built);
-      for (const [u, f] of built.files) files.set(u, f);
-      return built.urls;
-    });
-  };
+  const bundler = createBundler(root, site, config, assets, files, updates, cache, before, next);
   const imageFiles =
     config.publicAssetPrefix === config.localAssetPrefix
       ? files
@@ -315,45 +225,7 @@ export async function compile(
     return hit;
   };
   const entrySource = siteEntry ? (assets[siteEntry] ?? (await Bun.file(siteEntry).text())) : "";
-  const inlineLimit =
-    site.inlineStyles === false || site.inlineStyles === 0
-      ? 0
-      : typeof site.inlineStyles === "number" && site.inlineStyles > 0
-        ? site.inlineStyles
-        : 8_192;
-  const inlinedCssKeys = new Set<string>();
-  const externalCssKeys = new Set<string>();
-  const cssSizeCache = new Map<string, { gz: number; css: string }>();
-  const inlineCssFor = async (urls: string[]) => {
-    if (!inlineLimit) return undefined;
-    let remaining = inlineLimit;
-    let inlined: Record<string, string> | undefined;
-    for (const url of urls) {
-      if (!url.endsWith(".css")) continue;
-      const localKey = toLocalKey(url);
-      const blob = files.get(localKey);
-      if (!blob) continue;
-      let entry = cssSizeCache.get(localKey);
-      if (!entry) {
-        const raw = await blob.text();
-        const css = raw
-          .replace(/\n?\/\*# sourceMappingURL=[^\n*]+\*\/\s*$/g, "")
-          .replace(/<\/(style)/gi, "<\\/$1")
-          .trimEnd();
-        entry = { gz: Bun.gzipSync(css, { level: 6 }).length, css };
-        cssSizeCache.set(localKey, entry);
-      }
-      if (entry.gz <= remaining) {
-        remaining -= entry.gz;
-        inlined ??= {};
-        inlined[url] = entry.css;
-        inlinedCssKeys.add(localKey);
-      } else {
-        externalCssKeys.add(localKey);
-      }
-    }
-    return inlined;
-  };
+  const { inlineCssFor, pruneInlinedCss } = createInlineCss(files, toLocalKey, site.inlineStyles);
   const needsPageStyles = Boolean(
     site.fonts?.length ||
       site.darkMode ||
@@ -366,8 +238,8 @@ export async function compile(
   const unmeasuredFonts = new Map<string, string>();
   let pageStyles: Awaited<ReturnType<typeof import("../styles").createPageStyles>> | null = null;
   const initPageStyles = async () => {
-    const styleCache = await getStyleCache();
-    return (await loadStyles()).createPageStyles({
+    const styleCache = await bundler.getStyleCache();
+    return (await bundler.loadStyles()).createPageStyles({
       root,
       srcDir,
       siteEntry,
@@ -377,11 +249,15 @@ export async function compile(
       toLocalKey,
       files,
       resolveStyle,
-      link: (target) => link(target),
+      link: (target) => bundler.link(target),
       getCache: () => styleCache,
     });
   };
   if (needsPageStyles) pageStyles = await initPageStyles();
+  const getPageStyles = async () => {
+    if (!pageStyles && hasLoadedCssForRoot(root)) pageStyles = await initPageStyles();
+    return pageStyles;
+  };
 
   const og =
     site.og || site.pages.some((p) => p.og)
@@ -398,26 +274,22 @@ export async function compile(
       Provider: NavigationProvider,
     };
   }
-  const sharedQueue = new Map<
-    string,
-    { id: number; clients: Client[]; live: boolean; placeholder: string; cssPlaceholder: string }
-  >();
-  const pendingJs = new Map<
-    string,
-    {
-      key: string;
-      placeholder: string;
-      cssPlaceholder: string;
-      inlineBytes: number;
-    }
-  >();
-  const routeJsUrls = new Map<string, string[]>();
+  const obs = site.observability;
+  const telemetry =
+    obs || existsSync(root + "/evlog.config.ts") || existsSync(srcDir + "/evlog.config.ts")
+      ? await (await import("../batteries/observability")).buildTelemetry(
+          root,
+          obs,
+          assets,
+          bundle,
+          bundler.options,
+          files,
+        )
+      : undefined;
+  const out = createPageOutputs(files, telemetry);
+  const { manifest, patterns, paths, prodJsSeeds, routeJsUrls, outputToPathMap } = out;
+  const sharedQueue = new Map<string, SharedQueueItem>();
   const siteHasLive = site.pages.some((p) => p.render);
-  // Pages that can receive late islands join that build, so visitors never download the runtime twice.
-  const shouldShare = (clients: Client[], late: boolean) =>
-    !cache &&
-    (!!site.navigation ||
-      clients.some((c) => c.mode === "load" || c.mode === "only" || (late && c.mode !== "enhance")));
   const scanCache = new Map<string, string[]>();
   if (before?.exports.size) {
     for (const [k, v] of before.exports) if (!updates.includes(k)) scanCache.set(k, v);
@@ -460,187 +332,30 @@ export async function compile(
     scanCache,
     publicPaths: report ? new Set(files.keys()) : undefined,
     publicFile: (path: string) => files.get(path),
-    async links(clients: Client[], page: Page, hasPersonal?: boolean, layouts: Layout[] = [], bodyHtml = "") {
-      if (next) next.pageMeta.set(filename(page.path), { clients, personal: !!hasPersonal });
-      if (clients.length) await resolveClientExports(root, clients, true);
-      const entry = root + "/.bloodjet.js";
-      if (!pageStyles && hasLoadedCssForRoot(root)) pageStyles = await initPageStyles();
-      const pageStyleState = pageStyles ? await pageStyles.forPage(page, layouts, bodyHtml) : null;
-      const [siteUrls, pageUrls] = pageStyleState
-        ? [[], []]
-        : await Promise.all([
-            site.style ? link(resolveStyle(site.style as string)) : [],
-            page.style ? link(resolveStyle(page.style as string)) : [],
-          ]);
-      const orderUrls = pageStyleState
-        ? pageStyleState.order
-        : (islandUrls: string[]) => [
-            ...new Set([
-              ...siteUrls,
-              ...islandUrls.filter((url) => url.endsWith(".css")),
-              ...pageUrls,
-              ...islandUrls.filter((url) => !url.endsWith(".css")),
-            ]),
-          ];
-      let fontHead = pageStyleState?.fontHead;
-      const css = orderUrls([]);
-      for (const u of css) {
-        if (!(await files.get(toLocalKey(u))?.text())?.includes("@font-face")) continue;
-        fontHead = await (await loadStyles()).enhancePageCssFonts(
-          css,
-          files,
-          toLocalKey,
-          page.meta?.lang ?? site.meta?.lang,
-          config.basePath,
-          fontHead,
-          unmeasuredFonts,
-          bodyHtml,
-        );
-        break;
-      }
-      const isLive = !!(page.render || hasPersonal);
-      if (clients.length && shouldShare(clients, isLive)) {
-        const key = JSON.stringify([clients, isLive]);
-        const queued = sharedQueue.getOrInsertComputed(key, () => {
-          const id = sharedQueue.size;
-          return {
-            id,
-            clients,
-            live: isLive,
-            placeholder: `${config.publicAssetPrefix}__bj_e${id}__.js`,
-            cssPlaceholder: `${config.publicAssetPrefix}__bj_c${id}__.css`,
-          };
-        });
-        pendingJs.set(filename(page.path), {
-          key,
-          placeholder: queued.placeholder,
-          cssPlaceholder: queued.cssPlaceholder,
-          inlineBytes: 0,
-        });
-        const urls = orderUrls([queued.cssPlaceholder, queued.placeholder]);
-        const inlineCss = await inlineCssFor(urls);
-        return {
-          urls,
-          darkHead: pageStyleState?.darkHead,
-          fontHead,
-          inlineCss,
-        };
-      }
-      const canRefresh =
-        !!next && config.publicAssetPrefix === assetPrefix && clients.some((c) => c.mode !== "enhance");
-      const buildDevRefresh = async () => {
-        next!.refresh ??= await (cache!.refresh ?? refreshRuntime(root));
-        files.set(next!.refresh.url, next!.refresh.file);
-        const devResult = await link(entry, clients, true, next!.refresh);
-        const devKey = JSON.stringify([clients, true, next!.refresh.url]);
-        const built = next!.bundles.get(devKey);
-        const jsUrl = devResult.find((u) => u.endsWith(".js"));
-        if (built && jsUrl && !built.tailwind) {
-          next!.refreshEntries.set(devKey, {
-            key: devKey,
-            entry,
-            clients,
-            url: jsUrl,
-            css: devResult.find((u) => u.endsWith(".css")),
-            inputs: built.inputs,
-            assets,
-            publicDefines,
-            plugins: devPlugins.get(devKey),
-          });
-        }
-        if (navBuild && devResult.length) {
-          routeJsUrls.set(
-            filename(page.path),
-            devResult.filter((u) => u.endsWith(".js")),
-          );
-        }
-        return devResult.length ? orderUrls(devResult) : undefined;
-      };
-      // Dev skips redundant minified prod bundles unless a client JS budget is configured.
-      let urls: string[];
-      let devUrls: string[] | undefined;
-      if (canRefresh && budget === undefined) {
-        devUrls = await buildDevRefresh();
-        urls = devUrls ?? orderUrls([]);
-      } else {
-        const clientUrls = clients.length ? await link(entry, clients, isLive) : [];
-        if (navBuild && clientUrls.length) {
-          routeJsUrls.set(
-            filename(page.path),
-            clientUrls.filter((u) => u.endsWith(".js")),
-          );
-        }
-        urls = orderUrls(clientUrls);
-        if (canRefresh) devUrls = await buildDevRefresh();
-      }
-      if (pageStyles) await pageStyles.verifyPageCss(page.path, bodyHtml ?? "", devUrls ?? urls);
-      const inlineCss = await inlineCssFor(devUrls ?? urls);
-      return {
-        urls,
-        dev: devUrls,
-        darkHead: pageStyleState?.darkHead,
-        fontHead,
-        inlineCss,
-      };
-    },
+    links: createPageLinks(
+      loadedSite,
+      out,
+      bundler,
+      resolveStyle,
+      toLocalKey,
+      inlineCssFor,
+      getPageStyles,
+      unmeasuredFonts,
+      sharedQueue,
+      Boolean(navBuild),
+      Boolean(cache),
+      next?.pageMeta,
+    ),
   };
-
-  const obs = site.observability;
-  const telemetry =
-    obs || existsSync(root + "/evlog.config.ts") || existsSync(srcDir + "/evlog.config.ts")
-      ? await (await import("../batteries/observability")).buildTelemetry(
-          root,
-          obs,
-          assets,
-          bundle,
-          bundleOptions,
-          files,
-        )
-      : undefined;
-  const manifest: Manifest = { routes: {}, assets: {}, ...(telemetry && { telemetry }) },
-    paths = new Map<string, number>(),
-    prodJsSeeds = new Map<string, string[]>(),
-    shapes = new Map<string, string>(),
-    ciShapes = new Map<string, string>(),
-    patterns: Files = new Map();
-  const registerPage = (page: Page) => {
-    const output = filename(page.path);
-    const shape = routeShape(page.path);
-    const twin = shapes.get(shape);
-    if (twin === page.path) throw new Error(`Duplicate route: ${page.path}`);
-    if (twin) throw new Error(`${twin} and ${page.path} match the same addresses`);
-    const low = shape.normalize("NFC").toLowerCase();
-    const ciTwin = ciShapes.get(low);
-    if (ciTwin) throw new Error(`Case-insensitive route clash: ${ciTwin} and ${page.path}`);
-    shapes.set(shape, page.path);
-    ciShapes.set(low, page.path);
-    if (page.revalidate !== undefined && !(page.render && page.revalidate > 0))
-      throw new Error(`${page.path} needs render and a positive number of seconds to use revalidate`);
-    if ((page.action || output.includes("[")) && !page.render)
-      throw new Error(`${page.path} needs render to use an action or a [name] segment`);
-    return { page, output };
-  };
+  const registerPage = createPageValidator();
   const validatedPages = site.pages.map(registerPage);
   const verifyPublicCollisions = () =>
     checkPublicHtmlCollisions(publicHtml, validatedPages, fileRoutes?.lazy?.discoveredPaths, build.endpointPaths);
   verifyPublicCollisions();
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
-  const outputToPathMap = new Map<string, string>();
-  const buildPage = async ({ page, output }: (typeof validatedPages)[number]) => {
-    const built = await document(root, site, page, manifest, build);
-    if (!built.blob) throw new Error("Missing static document");
-    outputToPathMap.set(output, page.path);
-    const pending = pendingJs.get(output);
-    if (pending) {
-      pending.inlineBytes = built.inlineBytes ?? 0;
-    } else {
-      paths.set(output, built.inlineBytes ?? 0);
-      const jsU = (built.urls ?? []).filter((u) => u.endsWith(".js")).map(toLocalKey);
-      if (jsU.length) prodJsSeeds.set(output, jsU);
-    }
-    (output.includes("[") ? patterns : files).set(output, built.blob);
-  };
+  const buildPage = (entry: (typeof validatedPages)[number]) =>
+    renderValidatedPage(entry, loadedSite, out, build, toLocalKey);
   const homeEntry = validatedPages.find((v) => v.output === "/index.html");
   let routeTypesDone = false;
   const emitRouteTypes = async () => {
@@ -689,67 +404,7 @@ export async function compile(
   };
   let partialNavId = "";
   let partialNavUrl = "";
-  const compileNavBundle = async (navRoutes: unknown) => {
-    const navCfg = typeof site.navigation === "object" ? site.navigation : {};
-    const navOpts = {
-      basePath: config.basePath || undefined,
-      prefetch: navCfg.prefetch,
-      prefetchBudgetBytes: navCfg.prefetchBudgetBytes,
-      staleTimeMs: navCfg.staleTimeMs,
-      viewTransitions: navCfg.viewTransitions ?? site.viewTransitions !== false,
-      routes: navRoutes,
-    };
-    const navEntry = root + "/.bloodjet-nav.js";
-    const navKey = "nav:" + JSON.stringify(navOpts);
-    const navBoot = resolve(import.meta.dir, "../client/navigation.boot.ts");
-    const oldNav = reusable && before.bundles.get(navKey);
-    const builtNav =
-      oldNav && !updates.some((p) => oldNav.inputs.has(p))
-        ? oldNav
-        : await bundle(
-            navEntry,
-            assets,
-            {
-              [navEntry]:
-                `import { bootNavigation } from ${JSON.stringify(navBoot)};` +
-                `bootNavigation(${JSON.stringify(navOpts)});`,
-            },
-            false,
-            bundleOptions,
-          );
-    next?.bundles.set(navKey, builtNav);
-    for (const [u, f] of builtNav.files) files.set(u, f);
-    const navUrl = builtNav.urls.find((u) => u.endsWith(".js"))!;
-    if (next) next.lastNav = { url: navUrl, bundle: builtNav };
-    if (cache) cache.lastNav = { url: navUrl, bundle: builtNav };
-    return navUrl;
-  };
-  const stampNavHtml = async (
-    maps: readonly Files[],
-    buildId: string,
-    navUrl: string,
-    prevId = "",
-    prevUrl = "",
-    onlyOutputs?: ReadonlySet<string>,
-  ) => {
-    for (const map of maps) {
-      for (const [k, f] of map) {
-        if (!k.endsWith(".html") || (onlyOutputs && !onlyOutputs.has(k))) continue;
-        const txt = await f.text();
-        if (
-          txt.includes(NAV_BUILD_TOKEN) ||
-          txt.includes(NAV_URL_TOKEN) ||
-          (prevId && prevId !== buildId && txt.includes(prevId)) ||
-          (prevUrl && prevUrl !== navUrl && txt.includes(prevUrl))
-        ) {
-          let nextTxt = txt.replaceAll(NAV_BUILD_TOKEN, buildId).replaceAll(NAV_URL_TOKEN, navUrl);
-          if (prevId && prevId !== buildId) nextTxt = nextTxt.replaceAll(prevId, buildId);
-          if (prevUrl && prevUrl !== navUrl) nextTxt = nextTxt.replaceAll(prevUrl, navUrl);
-          map.set(k, new Blob([nextTxt], { type: "text/html;charset=utf-8" }));
-        }
-      }
-    }
-  };
+  const compileNavBundle = bundler.compileNavBundle;
   const doneMd = new Map<string, { llms?: import("../seo/llms").LlmsPageEntry; dirty: boolean }>();
   let mdModPromise: Promise<typeof import("../seo/markdown")> | undefined;
   const getMdMod = () => (mdModPromise ??= import("../seo/markdown"));
@@ -826,98 +481,18 @@ export async function compile(
     const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
     const needsAuto =
       autoClients.length > 0 && (siteHasLive || site.pages.some((p) => Boolean(p.render)) || hasAnyPersonal);
-    if (sharedQueue.size > 0 || (!cache && needsAuto)) {
-      const nav = !!site.navigation;
-      const byKey = new Map<string, string[]>();
-      const { options: sharedOpts, cssAssets: sharedCssAssets } = createCssBundleOpts(
-        bundleOptions,
-        cssEnv,
-        config.publicAssetPrefix,
-        config.localAssetPrefix,
+    const byKey = await bundler.bundleSharedAndAuto(sharedQueue, autoClients, needsAuto, manifest);
+    if (byKey.size) {
+      await patchPendingJs(
+        out,
+        byKey,
+        Boolean(navBuild),
+        toLocalKey,
+        inlineCssFor,
+        pageStyles ? (p, h, u) => pageStyles!.verifyPageCss(p, h, u) : undefined,
       );
-      const entries: MultiEntry[] = [...sharedQueue.entries()].map(([key, item]) => {
-        const entry = `${root}/.bloodjet.${item.id}.js`;
-        return { key, entry, code: bootstrap(entry, item.clients, item.live, undefined, nav) };
-      });
-      const autoKeys: string[] = [];
-      if (!cache && needsAuto) {
-        const auto = await buildAutoIslandEntries(root, autoClients, nav, "isl:");
-        autoKeys.push(...auto.keys);
-        entries.push(...auto.entries);
-      }
-      if (entries.length === 1) {
-        const only = entries[0]!;
-        const built = await bundle(only.entry, assets, only.code, false, sharedOpts, root);
-        for (const [u, f] of built.files) files.set(u, f);
-        byKey.set(only.key, built.urls);
-      } else {
-        const built = await bundleMulti(entries, assets, false, sharedOpts, root);
-        for (const [u, f] of built.files) files.set(u, f);
-        for (const [k, urls] of built.byKey) byKey.set(k, urls);
-      }
-      if (autoKeys.length > 0) {
-        const islandMap: Record<string, string[]> = {};
-        for (const key of autoKeys) {
-          const urls = byKey.get("isl:" + key);
-          if (urls) islandMap[key] = urls;
-        }
-        manifest.islands = islandMap;
-      }
-      for (const [assetPath, blob] of sharedCssAssets.files) files.set(assetPath, blob);
-      for (const [output, info] of pendingJs) {
-        const realUrls = byKey.get(info.key)!;
-        const jsOnly = realUrls.filter((u) => u.endsWith(".js"));
-        if (navBuild && jsOnly.length) routeJsUrls.set(output, jsOnly);
-        const entryJs = jsOnly[0]!;
-        const cssOnly = realUrls.filter((u) => u.endsWith(".css"));
-        const inlinedCss = cssOnly.length ? await inlineCssFor(cssOnly) : undefined;
-        const cssTags = cssOnly
-          .map((u) =>
-            inlinedCss?.[u] !== undefined
-              ? `<style data-bloodjet-css="${u}">${inlinedCss[u]}</style>`
-              : `<link rel="stylesheet" href="${u}">`,
-          )
-          .join("");
-        const preloadTags = jsOnly
-          .filter((u) => u !== entryJs)
-          .map((u) => `<link rel="modulepreload" fetchpriority="low" href="${u}">`)
-          .join("");
-        const store = output.includes("[") ? patterns : files;
-        const blob = store.get(output);
-        if (blob) {
-          let html = await blob.text();
-          const ph = info.placeholder;
-          const scriptTag = `<script type="module" fetchpriority="low" src="${entryJs}"></script>${preloadTags}`;
-          const preloadTag = `<link rel="modulepreload" fetchpriority="low" href="${entryJs}">${preloadTags}`;
-          html = html
-            .replace(`<link rel="stylesheet" href="${info.cssPlaceholder}">`, () => cssTags)
-            .replace(`<script type="module" fetchpriority="low" src="${ph}"></script>`, () => scriptTag)
-            .replace(`<link rel="modulepreload" fetchpriority="low" href="${ph}">`, () => preloadTag)
-            .replaceAll(ph, entryJs);
-          store.set(output, new Blob([html], { type: "text/html;charset=utf-8" }));
-        }
-        const route = manifest.routes[output];
-        if (route) {
-          const cIdx = route.urls.indexOf(info.cssPlaceholder);
-          if (cIdx !== -1) route.urls.splice(cIdx, 1, ...cssOnly);
-          if (inlinedCss) route.inlineCss = { ...route.inlineCss, ...inlinedCss };
-          const idx = route.urls.indexOf(info.placeholder);
-          if (idx !== -1) route.urls.splice(idx, 1, ...jsOnly);
-        }
-        paths.set(output, info.inlineBytes);
-        if (jsOnly.length) prodJsSeeds.set(output, jsOnly.map(toLocalKey));
-        if (pageStyles && route && blob) {
-          const finalHtml = await (store.get(output)?.text() ?? "");
-          await pageStyles.verifyPageCss(output.replace(/\/index\.html$/, "/") || "/", finalHtml, route.urls);
-        }
-      }
     }
-    for (const key of inlinedCssKeys) {
-      if (!externalCssKeys.has(key)) {
-        files.delete(key);
-        files.delete(`${key}.map`);
-      }
-    }
+    pruneInlinedCss();
 
     if (!validatedPages.some((v) => v.output === "/index.html")) throw new Error("The site needs a home page at /");
 
@@ -1165,42 +740,7 @@ export async function compile(
         );
       }
     }
-    // In dev mode (where sharedQueue is unused), keep cached auto-discovered islands for live/late routes.
-    if (cache && needsAuto) {
-      const { entries: islandEntries } = await buildAutoIslandEntries(root, autoClients, !!site.navigation);
-      const cacheKey = "islands:" + JSON.stringify(islandEntries.map((e) => e.key).sort());
-      const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;
-      const staleIslandTw = Boolean(cachedIslands && cachedIslands.tailwind && updates.length > 0);
-      const islandsUnchanged = cachedIslands && !staleIslandTw && !updates.some((u) => cachedIslands.inputs.has(u));
-      if (islandsUnchanged && cachedIslands) {
-        for (const [url, file] of cachedIslands.files) files.set(url, file);
-        manifest.islands = JSON.parse(cachedIslands.urls[0]);
-        next?.bundles.set(cacheKey, cachedIslands);
-      } else {
-        const {
-          options: islandOpts,
-          usedTailwind: islandTw,
-          cssAssets: islandCssAssets,
-        } = createCssBundleOpts(bundleOptions, cssEnv, config.publicAssetPrefix, config.localAssetPrefix);
-        const built = await bundleMulti(islandEntries, assets, false, islandOpts, root);
-        const islandFiles: Files = new Map(built.files);
-        for (const [u, f] of built.files) files.set(u, f);
-        for (const [assetPath, blob] of islandCssAssets.files) {
-          islandFiles.set(assetPath, blob);
-          files.set(assetPath, blob);
-        }
-        const islandMap: Record<string, string[]> = Object.fromEntries(built.byKey);
-        for (const inputPath of islandCssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
-        for (const dep of islandTw.deps) built.inputs.add(dep.replaceAll("\\", "/"));
-        manifest.islands = islandMap;
-        next?.bundles.set(cacheKey, {
-          urls: [JSON.stringify(islandMap)],
-          files: islandFiles,
-          inputs: built.inputs,
-          tailwind: islandTw.value,
-        });
-      }
-    }
+    if (cache && needsAuto) await bundler.bundleDevAutoIslands(autoClients, manifest);
     if (site.middleware) manifest.middleware = true;
     if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
     if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length)
