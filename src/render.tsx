@@ -129,20 +129,16 @@ function detectRoutesCandidate(root: string): { dir: string; srcDir: string } | 
 
 function canonicalRoot(directory: string): string {
   const abs = resolve(directory);
-  let real: string;
   try {
-    real = realpathSync.native(abs);
-  } catch {
-    return abs;
-  }
-  try {
+    const real = realpathSync.native(abs);
     const realDir = realpathSync.native(import.meta.dir);
-    if (realDir !== import.meta.dir && realDir.startsWith(real + sep)) {
+    if (realDir.startsWith(real + sep)) {
       const suffix = realDir.slice(real.length);
       if (import.meta.dir.endsWith(suffix)) return import.meta.dir.slice(0, -suffix.length);
+      return real;
     }
   } catch {}
-  return real;
+  return abs;
 }
 
 /** Auto-detect site.tsx / src/site.tsx and/or routes/ / src/routes/ inside directory. */

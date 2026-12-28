@@ -107,6 +107,7 @@ Guarantees:
 ## Test Databases (`bloodjet/db/test`)
 
 ```ts
+import { test } from "bun:test";
 import { testDb } from "bloodjet/db/test";
 
 test("creates users", async () => {

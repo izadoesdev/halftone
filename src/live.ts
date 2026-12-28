@@ -1,6 +1,6 @@
 import { isPrefetchRequest, softNavRedirect } from "./navigation";
 import { redactError, secretGuard } from "./internal";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Fragment, h, isValidElement, type ComponentType } from "preact";
 import {
@@ -1460,8 +1460,17 @@ const endpointShape = (routePath: string) =>
     .replace(/\[\.\.\.\w+\]/g, "*")
     .replace(/\[\w+\]/g, ":");
 
+const sameDir = (a: string, b: string) => {
+  if (a === b) return true;
+  try {
+    return realpathSync.native(a) === realpathSync.native(b);
+  } catch {
+    return false;
+  }
+};
+
 export function scanEndpoints(root: string, srcDir: string) {
-  const dirs = srcDir !== root ? [root, srcDir] : [root];
+  const dirs = sameDir(root, srcDir) ? [srcDir] : [root, srcDir];
   const found: { dir: string; name: string; routePath: string }[] = [];
   const seen = new Map<string, string>();
   for (const dir of dirs) {
