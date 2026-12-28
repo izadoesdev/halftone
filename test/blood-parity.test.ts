@@ -854,86 +854,95 @@ test.skipIf(!hasPinnedBlood() || process.platform === "win32")(
   120_000,
 );
 
-test("CLI --engine blood warns with clang install hint and falls back to Bun when clang is missing, but stops on genuine compile errors", async () => {
-  await write(
-    "site.tsx",
-    'export default { pages: [{ path: "/", meta: { title: "Clang" }, body: "<main><h1>Clang Fallback OK</h1></main>" }] };',
-  );
-  await publish(root, { json: true });
+test.skipIf(process.platform === "win32")(
+  "CLI --engine blood warns with clang install hint and falls back to Bun when clang is missing, but stops on genuine compile errors",
+  async () => {
+    await write(
+      "site.tsx",
+      'export default { pages: [{ path: "/", meta: { title: "Clang" }, body: "<main><h1>Clang Fallback OK</h1></main>" }] };',
+    );
+    await publish(root, { json: true });
 
-  const fakeBinDir = `${root}/fake-bin`;
-  await mkdir(fakeBinDir, { recursive: true });
-  const fakeBlood = `${fakeBinDir}/blood`;
-  await writeFile(
-    fakeBlood,
-    `#!/bin/sh
+    const fakeBinDir = `${root}/fake-bin`;
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeBlood = `${fakeBinDir}/blood`;
+    await writeFile(
+      fakeBlood,
+      `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "blood ${bloodVersion} (test)"; exit 0; fi
 if [ "$1" = "pkg" ]; then exit 0; fi
 echo "error: type Foo not found" >&2
 exit 1
 `,
-  );
-  await chmod(fakeBlood, 0o755);
+    );
+    await chmod(fakeBlood, 0o755);
 
-  // 1) Missing clang (empty PATH, shell-builtin fake blood): warns with clang install hint and falls back to Bun.
-  const probe1 = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port1 = probe1.port!;
-  await probe1.stop(true);
-  const noClang = Bun.spawn([process.execPath, cliPath, "start", root, "--engine", "blood", "--port", String(port1)], {
-    env: {
-      HOME: Bun.env.HOME ?? "/tmp",
-      PATH: "",
-      HOST: "127.0.0.1",
-      BLOODJET_BLOOD: fakeBlood,
-      BLOODJET_BLOOD_CACHE: `${root}/cache-no-clang`,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  try {
-    let body = "";
-    for (let i = 0; i < 120; i++) {
-      if (noClang.exitCode !== null) break;
-      try {
-        const r = await fetch(`http://127.0.0.1:${port1}/`, { keepalive: false });
-        if (r.status === 200) {
-          body = await r.text();
-          break;
-        }
-      } catch {}
-      await Bun.sleep(25);
+    // 1) Missing clang (empty PATH, shell-builtin fake blood): warns with clang install hint and falls back to Bun.
+    const probe1 = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port1 = probe1.port!;
+    await probe1.stop(true);
+    const noClang = Bun.spawn(
+      [process.execPath, cliPath, "start", root, "--engine", "blood", "--port", String(port1)],
+      {
+        env: {
+          HOME: Bun.env.HOME ?? "/tmp",
+          PATH: "",
+          HOST: "127.0.0.1",
+          BLOODJET_BLOOD: fakeBlood,
+          BLOODJET_BLOOD_CACHE: `${root}/cache-no-clang`,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    try {
+      let body = "";
+      for (let i = 0; i < 120; i++) {
+        if (noClang.exitCode !== null) break;
+        try {
+          const r = await fetch(`http://127.0.0.1:${port1}/`, { keepalive: false });
+          if (r.status === 200) {
+            body = await r.text();
+            break;
+          }
+        } catch {}
+        await Bun.sleep(25);
+      }
+      expect(body).toContain("Clang Fallback OK");
+    } finally {
+      noClang.kill("SIGTERM");
+      await noClang.exited;
     }
-    expect(body).toContain("Clang Fallback OK");
-  } finally {
-    noClang.kill("SIGTERM");
-    await noClang.exited;
-  }
-  const warn = await new Response(noClang.stderr).text();
-  expect(warn).toMatch(/requires clang/i);
-  expect(warn).toMatch(/xcode-select|apt install clang/i);
-  expect(warn).toMatch(/falling back to .*Bun/i);
+    const warn = await new Response(noClang.stderr).text();
+    expect(warn).toMatch(/requires clang/i);
+    expect(warn).toMatch(/xcode-select|apt install clang/i);
+    expect(warn).toMatch(/falling back to .*Bun/i);
 
-  // 2) Genuine compile error (clang IS present on PATH, blood build fails with a real error): must stop non-zero!
-  const fakeClang = `${fakeBinDir}/clang`;
-  await writeFile(fakeClang, "#!/bin/sh\nexit 0\n");
-  await chmod(fakeClang, 0o755);
-  const probe2 = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port2 = probe2.port!;
-  await probe2.stop(true);
-  const realErr = Bun.spawn([process.execPath, cliPath, "start", root, "--engine", "blood", "--port", String(port2)], {
-    env: {
-      HOME: Bun.env.HOME ?? "/tmp",
-      PATH: `${fakeBinDir}:/bin:/usr/bin`,
-      HOST: "127.0.0.1",
-      BLOODJET_BLOOD: fakeBlood,
-      BLOODJET_BLOOD_CACHE: `${root}/cache-real-err`,
-    },
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-  const errText = await new Response(realErr.stderr).text();
-  expect(await realErr.exited).toBe(1);
-  expect(errText).toContain("Blood build failed");
-  expect(errText).toContain("type Foo not found");
-  expect(errText).not.toMatch(/falling back/i);
-});
+    // 2) Genuine compile error (clang IS present on PATH, blood build fails with a real error): must stop non-zero!
+    const fakeClang = `${fakeBinDir}/clang`;
+    await writeFile(fakeClang, "#!/bin/sh\nexit 0\n");
+    await chmod(fakeClang, 0o755);
+    const probe2 = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port2 = probe2.port!;
+    await probe2.stop(true);
+    const realErr = Bun.spawn(
+      [process.execPath, cliPath, "start", root, "--engine", "blood", "--port", String(port2)],
+      {
+        env: {
+          HOME: Bun.env.HOME ?? "/tmp",
+          PATH: `${fakeBinDir}:/bin:/usr/bin`,
+          HOST: "127.0.0.1",
+          BLOODJET_BLOOD: fakeBlood,
+          BLOODJET_BLOOD_CACHE: `${root}/cache-real-err`,
+        },
+        stdout: "ignore",
+        stderr: "pipe",
+      },
+    );
+    const errText = await new Response(realErr.stderr).text();
+    expect(await realErr.exited).toBe(1);
+    expect(errText).toContain("Blood build failed");
+    expect(errText).toContain("type Foo not found");
+    expect(errText).not.toMatch(/falling back/i);
+  },
+);
