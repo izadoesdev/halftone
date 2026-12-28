@@ -1,16 +1,8 @@
 import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { hash } from "../core/cache";
-import {
-  createLimiter,
-  DEFAULT_MAX_PIXELS,
-  encodeImage,
-  probeImage,
-  type ImageFormat,
-  type ImageLayout,
-  type RasterFormat,
-} from "./optimize";
 import { timingSafeEqual } from "../core/crypto";
+import { decodeEntities } from "../core/markdown";
 import {
   fetchPublicUrl,
   isPrivateIp,
@@ -20,7 +12,17 @@ import {
   type DnsLookupRecord,
   type FetchLike,
   type RemotePattern,
+  type SafeFetchOptions,
 } from "../core/ssrf";
+import {
+  createLimiter,
+  DEFAULT_MAX_PIXELS,
+  encodeImage,
+  probeImage,
+  type ImageFormat,
+  type ImageLayout,
+  type RasterFormat,
+} from "./optimize";
 
 export { isPrivateIp, matchesRemotePattern, type DnsLookupRecord, type FetchLike, type RemotePattern };
 
@@ -63,15 +65,6 @@ const MIME_TYPES: Record<RasterFormat, string> = {
   gif: "image/gif",
 };
 const IMAGE_ACCEPT = "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
-const ENTITIES: Record<string, string> = { "&amp;": "&", "&quot;": '"', "&lt;": "<", "&gt;": ">", "&apos;": "'" };
-
-function decodeEntities(text: string): string {
-  return text.replace(/&(?:#(\d+)|#x([0-9a-f]+)|amp|quot|lt|gt|apos);/gi, (match, dec, hex) => {
-    if (dec) return String.fromCodePoint(Number(dec));
-    if (hex) return String.fromCodePoint(Number.parseInt(hex, 16));
-    return ENTITIES[match.toLowerCase()] ?? match;
-  });
-}
 
 function hmacDigest(params: ImageSignParams, secret: string): Buffer {
   if (secret.length < 16) throw new Error("Image secret must be at least 16 characters");
@@ -113,13 +106,9 @@ export function verifyImageSignature(
   if (secret.length < 16) throw new Error("Image secret must be at least 16 characters");
   let params: (ImageSignParams & { sig: string }) | null;
   if (typeof input === "string" || input instanceof URL) {
-    try {
-      const url = typeof input === "string" ? new URL(input, "http://localhost") : input;
-      const parsed = parseParams(url.searchParams);
-      params = parsed?.sig ? { ...parsed, sig: parsed.sig } : null;
-    } catch {
-      return false;
-    }
+    const url = typeof input === "string" ? URL.parse(input, "http://localhost") : input;
+    const parsed = url ? parseParams(url.searchParams) : null;
+    params = parsed?.sig ? { ...parsed, sig: parsed.sig } : null;
   } else {
     params = input;
   }
@@ -127,6 +116,7 @@ export function verifyImageSignature(
   try {
     return timingSafeEqual(Buffer.from(params.sig, "base64url"), hmacDigest(params, secret));
   } catch {
+    // Reject invalid params or malformed signature bytes without throwing.
     return false;
   }
 }
@@ -146,8 +136,8 @@ export function rewriteRemoteImage(
   }
   const extra = el.getAttribute("data-widths") ?? "";
   const layout = el.getAttribute("data-layout") as ImageLayout | null;
-  const qAttr = el.getAttribute("data-quality");
-  const quality = qAttr ? Number(qAttr) : undefined;
+  const qualityAttr = el.getAttribute("data-quality");
+  const quality = qualityAttr ? Number(qualityAttr) : undefined;
   for (const attr of ["data-remote", "data-widths", "data-layout", "data-placeholder", "data-quality"]) {
     el.removeAttribute(attr);
   }
@@ -194,7 +184,7 @@ export function rewriteRemoteImage(
   }
 }
 
-type CacheEntry = { bytes: Uint8Array; type: string; etag: string; ttl: number; exp: number; priv?: boolean };
+type CacheEntry = { bytes: Uint8Array; type: string; etag: string; ttl: number; exp: number; isPrivate?: boolean };
 
 function createByteLru<T>(maxBytes: number, sizeOf: (value: T) => number) {
   const map = new Map<string, T>();
@@ -246,8 +236,51 @@ function isLiveTemp(name: string, activeTemps: ReadonlySet<string>): boolean {
   try {
     process.kill(pid, 0);
     return true;
+  } catch (error) {
+    // EPERM means the process is alive under another user; ESRCH means the writer exited.
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+}
+
+async function readDiskEntry(dir: string, key: string, now: number): Promise<CacheEntry | null> {
+  try {
+    const raw = await Bun.file(join(dir, key)).bytes();
+    const nl = raw.indexOf(10);
+    if (nl < 4) return null;
+    const [type, etag, ttlStr, expStr] = new TextDecoder().decode(raw.subarray(0, nl)).split("\t");
+    const bytes = raw.subarray(nl + 1);
+    const exp = Number(expStr);
+    if (!type || !etag || now > exp || hash(bytes) !== etag) return null;
+    return { bytes, type, etag, ttl: Number(ttlStr), exp };
   } catch {
-    return false;
+    // Cache miss or unreadable disk entry: fall through to origin fetch.
+    return null;
+  }
+}
+
+const removeQuietly = (path: string) => rm(path, { force: true }).catch(() => {});
+
+async function initDiskCache(
+  dir: string,
+  disk: ReturnType<typeof createByteLru<number>>,
+  activeTemps: ReadonlySet<string>,
+) {
+  await mkdir(dir, { recursive: true });
+  const names = await readdir(dir).catch(() => [] as string[]);
+  const found: { name: string; size: number; mtime: number }[] = [];
+  for (const name of names) {
+    const full = join(dir, name);
+    if (name.endsWith(".tmp")) {
+      if (!isLiveTemp(name, activeTemps)) await removeQuietly(full);
+      else disk.addExternal((await stat(full).catch(() => null))?.size ?? 0);
+      continue;
+    }
+    const info = await stat(full).catch(() => null);
+    if (info) found.push({ name, size: info.size, mtime: info.mtimeMs });
+  }
+  found.sort((a, b) => a.mtime - b.mtime);
+  for (const item of found) {
+    for (const evicted of disk.set(item.name, item.size, true)) await removeQuietly(join(dir, evicted));
   }
 }
 
@@ -258,34 +291,11 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
   let diskReady: Promise<void> | null = null;
   let warnedDisk = false;
 
-  function ensureDiskReady(): Promise<void> {
-    if (diskReady) return diskReady;
-    diskReady = (async () => {
-      await mkdir(dir!, { recursive: true });
-      const names = await readdir(dir!).catch(() => [] as string[]);
-      const found: { name: string; size: number; mtime: number }[] = [];
-      for (const name of names) {
-        const full = join(dir!, name);
-        if (name.endsWith(".tmp")) {
-          if (!isLiveTemp(name, activeTemps)) await rm(full, { force: true }).catch(() => {});
-          else disk.addExternal((await stat(full).catch(() => null))?.size ?? 0);
-          continue;
-        }
-        const info = await stat(full).catch(() => null);
-        if (info) found.push({ name, size: info.size, mtime: info.mtimeMs });
-      }
-      found.sort((a, b) => a.mtime - b.mtime);
-      for (const item of found) {
-        for (const evicted of disk.set(item.name, item.size, true)) {
-          await rm(join(dir!, evicted), { force: true }).catch(() => {});
-        }
-      }
-    })().catch((error) => {
+  const ensureDiskReady = () =>
+    (diskReady ??= initDiskCache(dir!, disk, activeTemps).catch((error) => {
       diskReady = null;
       throw error;
-    });
-    return diskReady;
-  }
+    }));
 
   return {
     async get(key: string): Promise<CacheEntry | null> {
@@ -296,25 +306,16 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
         mem.delete(key);
       }
       if (!dir || maxDiskBytes <= 0) return null;
-      try {
-        const raw = await Bun.file(join(dir, key)).bytes();
-        const nl = raw.indexOf(10);
-        if (nl < 4) return null;
-        const [type, etag, ttlStr, expStr] = new TextDecoder().decode(raw.subarray(0, nl)).split("\t");
-        const bytes = raw.subarray(nl + 1);
-        const exp = Number(expStr);
-        if (!type || !etag || now > exp || hash(bytes) !== etag) return null;
-        const entry: CacheEntry = { bytes, type, etag, ttl: Number(ttlStr), exp };
+      const entry = await readDiskEntry(dir, key, now);
+      if (entry) {
         mem.set(key, entry);
         disk.get(key);
-        return entry;
-      } catch {
-        return null;
       }
+      return entry;
     },
 
     async set(key: string, entry: CacheEntry) {
-      if (entry.priv) return;
+      if (entry.isPrivate) return;
       mem.set(key, entry);
       if (!dir || maxDiskBytes <= 0 || entry.bytes.byteLength > maxDiskBytes) return;
       const tmpName = `${key}.p${process.pid}.${Bun.randomUUIDv7()}.tmp`;
@@ -326,11 +327,9 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
         const out = Buffer.concat([head, entry.bytes]);
         await Bun.write(tmpPath, out);
         await rename(tmpPath, join(dir, key));
-        for (const evicted of disk.set(key, out.byteLength, true)) {
-          await rm(join(dir, evicted), { force: true }).catch(() => {});
-        }
+        for (const evicted of disk.set(key, out.byteLength, true)) await removeQuietly(join(dir, evicted));
       } catch (error) {
-        await rm(tmpPath, { force: true }).catch(() => {});
+        await removeQuietly(tmpPath);
         if (!warnedDisk) {
           warnedDisk = true;
           const detail = error instanceof Error ? error.message : String(error);
@@ -372,6 +371,82 @@ function overloadResponse(req: Request, target: URL): Response {
   return errorResponse(503, "Image optimizer busy", { "Retry-After": "2" });
 }
 
+function respondImage(req: Request, entry: CacheEntry, state: "HIT" | "MISS", negotiated: boolean): Response {
+  const tag = `"${entry.etag}"`;
+  const cacheControl = entry.isPrivate
+    ? "private, no-store"
+    : `public, max-age=${entry.ttl}, stale-while-revalidate=604800`;
+  const headers: Record<string, string> = {
+    "Content-Type": entry.type,
+    "Cache-Control": cacheControl,
+    "Content-Disposition": "inline",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "X-Content-Type-Options": "nosniff",
+    ETag: tag,
+    "X-Bloodjet-Image-Cache": state,
+  };
+  if (negotiated) headers.Vary = "Accept";
+  const ifNoneMatch = req.headers.get("if-none-match");
+  if (
+    ifNoneMatch &&
+    (ifNoneMatch === "*" || ifNoneMatch.split(",").some((t) => t.trim() === tag || t.trim() === `W/${tag}`))
+  ) {
+    return new Response(null, { status: 304, headers });
+  }
+  headers["Content-Length"] = String(entry.bytes.byteLength);
+  return new Response(req.method === "HEAD" ? null : new Uint8Array(entry.bytes), { status: 200, headers });
+}
+
+async function optimizeRemoteImage(
+  target: URL,
+  fetchOpts: SafeFetchOptions,
+  records: readonly DnsLookupRecord[] | null,
+  width: number,
+  wanted: ImageFormat,
+  explicitQuality: number | undefined,
+  negotiated: boolean,
+  maxPixels: number,
+  minTtl: number,
+): Promise<CacheEntry> {
+  const { bytes: sourceBytes, cacheControl } = await fetchPublicUrl(target, fetchOpts, records);
+  if (!sourceBytes.byteLength) throw new SsrfError(415, "Empty image");
+  let outBytes: Uint8Array;
+  let outFmt: RasterFormat = wanted;
+  try {
+    const info = probeImage(sourceBytes, maxPixels);
+    if (!info) throw new SsrfError(415, "Unsupported media type");
+    if (info.animated) {
+      outBytes = sourceBytes;
+      outFmt = info.format;
+    } else {
+      const quality = explicitQuality ?? (wanted === "avif" ? 50 : 75);
+      let encoded = await encodeImage(sourceBytes, { width, format: wanted, quality, maxPixels });
+      if (!encoded && wanted === "avif" && negotiated) {
+        outFmt = "webp";
+        encoded = await encodeImage(sourceBytes, { width, format: "webp", quality: explicitQuality ?? 75, maxPixels });
+      }
+      if (!encoded) throw new SsrfError(501, "Encoder unavailable");
+      outBytes = encoded;
+    }
+  } catch (error: unknown) {
+    if (error instanceof SsrfError) throw error;
+    const tooBig = error instanceof Error && "code" in error && error.code === "ERR_IMAGE_TOO_MANY_PIXELS";
+    throw new SsrfError(tooBig ? 413 : 422, "Invalid image");
+  }
+  const lowerCacheControl = cacheControl?.toLowerCase() ?? "";
+  const isPrivate = lowerCacheControl.includes("no-store") || lowerCacheControl.includes("private");
+  const maxAge = Number(/(?:s-maxage|max-age)\s*=\s*(\d+)/.exec(lowerCacheControl)?.[1] ?? 0);
+  const ttl = isPrivate ? 0 : Math.max(minTtl, maxAge);
+  return {
+    bytes: outBytes,
+    type: MIME_TYPES[outFmt],
+    etag: hash(outBytes),
+    ttl,
+    exp: Date.now() + ttl * 1000,
+    isPrivate,
+  };
+}
+
 export function createImageRoute(opts: ImageRouteOptions): (request: Request) => Promise<Response> {
   if (!opts.remotePatterns?.length) throw new Error("createImageRoute requires remotePatterns");
   if (opts.secret !== undefined && opts.secret.length < 16) {
@@ -397,7 +472,7 @@ export function createImageRoute(opts: ImageRouteOptions): (request: Request) =>
     opts.maxDiskCacheBytes ?? 128 * 1024 * 1024,
   );
   const inflight = new Map<string, Promise<CacheEntry>>();
-  const fetchOpts = {
+  const fetchOpts: SafeFetchOptions = {
     remotePatterns: opts.remotePatterns,
     maxBytes: opts.maxInputBytes ?? 10 * 1024 * 1024,
     maxRedirects: opts.maxRedirects ?? 3,
@@ -424,12 +499,8 @@ export function createImageRoute(opts: ImageRouteOptions): (request: Request) =>
     }
     if (allowedW && !allowedW.has(parsed.w)) return errorResponse(400, "Disallowed width");
 
-    let target: URL;
-    try {
-      target = new URL(parsed.src);
-    } catch {
-      return errorResponse(400, "Invalid src URL");
-    }
+    const target = URL.parse(parsed.src);
+    if (!target) return errorResponse(400, "Invalid src URL");
     let records: readonly DnsLookupRecord[] | null;
     try {
       records = await validateRemoteUrl(target, fetchOpts);
@@ -441,32 +512,11 @@ export function createImageRoute(opts: ImageRouteOptions): (request: Request) =>
     const acceptsAvif =
       allowAvif && parsed.w <= MAX_AVIF_WIDTH && !!req.headers.get("accept")?.toLowerCase().includes("image/avif");
     const wanted: ImageFormat = explicitFmt ?? (acceptsAvif ? "avif" : "webp");
-    const effQ = parsed.q ?? (wanted === "avif" ? 50 : 75);
-    const cacheKey = hash(`${target}:${parsed.w}:${effQ}:${wanted}`);
-
-    const respond = (entry: CacheEntry, state: "HIT" | "MISS") => {
-      const tag = `"${entry.etag}"`;
-      const cc = entry.priv ? "private, no-store" : `public, max-age=${entry.ttl}, stale-while-revalidate=604800`;
-      const headers: Record<string, string> = {
-        "Content-Type": entry.type,
-        "Cache-Control": cc,
-        "Content-Disposition": "inline",
-        "Content-Security-Policy": "default-src 'none'; sandbox",
-        "X-Content-Type-Options": "nosniff",
-        ETag: tag,
-        "X-Bloodjet-Image-Cache": state,
-      };
-      if (negotiated) headers.Vary = "Accept";
-      const inm = req.headers.get("if-none-match");
-      if (inm && (inm === "*" || inm.split(",").some((t) => t.trim() === tag || t.trim() === `W/${tag}`))) {
-        return new Response(null, { status: 304, headers });
-      }
-      headers["Content-Length"] = String(entry.bytes.byteLength);
-      return new Response(req.method === "HEAD" ? null : new Uint8Array(entry.bytes), { status: 200, headers });
-    };
+    const quality = parsed.q ?? (wanted === "avif" ? 50 : 75);
+    const cacheKey = hash(`${target}:${parsed.w}:${quality}:${wanted}`);
 
     const cached = await cache.get(cacheKey);
-    if (cached) return respond(cached, "HIT");
+    if (cached) return respondImage(req, cached, "HIT", negotiated);
 
     try {
       const existing = inflight.get(cacheKey);
@@ -474,52 +524,28 @@ export function createImageRoute(opts: ImageRouteOptions): (request: Request) =>
         inflight.getOrInsertComputed(cacheKey, () =>
           runBounded(
             async () => {
-              const { bytes: raw, cacheControl } = await fetchPublicUrl(target, fetchOpts, records);
-              if (!raw.byteLength) throw new SsrfError(415, "Empty image");
-              let outBytes: Uint8Array;
-              let outFmt: RasterFormat = wanted;
-              try {
-                const info = probeImage(raw, maxPixels);
-                if (!info) throw new SsrfError(415, "Unsupported media type");
-                if (info.animated) {
-                  outBytes = raw;
-                  outFmt = info.format;
-                } else {
-                  let encoded = await encodeImage(raw, { width: parsed.w, format: wanted, quality: effQ, maxPixels });
-                  if (!encoded && wanted === "avif" && negotiated) {
-                    outFmt = "webp";
-                    const webpQ = parsed.q ?? 75;
-                    encoded = await encodeImage(raw, { width: parsed.w, format: "webp", quality: webpQ, maxPixels });
-                  }
-                  if (!encoded) throw new SsrfError(501, "Encoder unavailable");
-                  outBytes = encoded;
-                }
-              } catch (error: unknown) {
-                if (error instanceof SsrfError) throw error;
-                const tooBig = (error as { code?: string })?.code === "ERR_IMAGE_TOO_MANY_PIXELS";
-                throw new SsrfError(tooBig ? 413 : 422, "Invalid image");
-              }
-              const ccLower = cacheControl?.toLowerCase() ?? "";
-              const priv = ccLower.includes("no-store") || ccLower.includes("private");
-              const maxAge = Number(/(?:s-maxage|max-age)\s*=\s*(\d+)/.exec(ccLower)?.[1] ?? 0);
-              const ttl = priv ? 0 : Math.max(minTtl, maxAge);
-              const built: CacheEntry = {
-                bytes: outBytes,
-                type: MIME_TYPES[outFmt],
-                etag: hash(outBytes),
-                ttl,
-                exp: Date.now() + ttl * 1000,
-                priv,
-              };
+              const built = await optimizeRemoteImage(
+                target,
+                fetchOpts,
+                records,
+                parsed.w,
+                wanted,
+                parsed.q,
+                negotiated,
+                maxPixels,
+                minTtl,
+              );
               await cache.set(cacheKey, built);
               return built;
             },
             { signal: req.signal, timeoutMs: queueTimeoutMs },
           ).finally(() => inflight.delete(cacheKey)),
         ));
-      return respond(entry, "MISS");
+      return respondImage(req, entry, "MISS", negotiated);
     } catch (error) {
-      if ((error as { code?: string })?.code === "ABORT") return errorResponse(499, "Client closed request");
+      if (error instanceof Error && "code" in error && error.code === "ABORT") {
+        return errorResponse(499, "Client closed request");
+      }
       if (error instanceof SsrfError) {
         return error.status === 503 ? overloadResponse(req, target) : errorResponse(error.status, error.message);
       }
