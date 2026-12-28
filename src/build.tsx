@@ -598,9 +598,10 @@ export async function compile(
       : url;
   const next = cache && createBuildCache();
   const updates = changed ? [...changed].map((p) => p.replaceAll("\\", "/")) : [];
-  const allChanged = ssrChanged
-    ? new Set([...updates, ...[...ssrChanged].map((p) => p.replaceAll("\\", "/"))])
-    : changed;
+  const allChanged =
+    changed || ssrChanged
+      ? new Set([...updates, ...(ssrChanged ? [...ssrChanged].map((p) => p.replaceAll("\\", "/")) : [])])
+      : undefined;
   const before = changed && cache;
   const normRoot = root.replaceAll("\\", "/");
   const reusePublic =
@@ -884,7 +885,7 @@ export async function compile(
     optimize: images.optimize,
     before,
     next,
-    changed: allChanged ? new Set([...allChanged]) : undefined,
+    changed: allChanged,
     config,
     nav: navBuild,
     mwMatches,
