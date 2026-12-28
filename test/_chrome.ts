@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rmSafe } from "./_platform";
@@ -66,31 +66,47 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
   let stderrBuf = "";
   let wsUrl = "";
   const deadline = Date.now() + startupTimeoutMs;
+  const activePortFile = join(userDataDir, "DevToolsActivePort");
+
+  // Drain stderr continuously in the background so Chrome never blocks on a full pipe buffer,
+  // and capture DevTools URL from stderr if it arrives before DevToolsActivePort.
+  let stderrDone = false;
+  void (async () => {
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        if (!wsUrl) {
+          stderrBuf += dec.decode(chunk.value);
+          const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+          if (match) wsUrl = match[1]!;
+        }
+      }
+    } catch {
+    } finally {
+      stderrDone = true;
+    }
+  })();
 
   try {
     while (!wsUrl) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new Error(`Chrome did not emit DevTools URL within ${startupTimeoutMs}ms.\nStderr:\n${stderrBuf}`);
+      if (existsSync(activePortFile)) {
+        try {
+          const lines = readFileSync(activePortFile, "utf8").trim().split(/\r?\n/);
+          if (lines[0] && /^\d+$/.test(lines[0]) && lines[1]?.startsWith("/")) {
+            wsUrl = `ws://127.0.0.1:${lines[0]}${lines[1]}`;
+            break;
+          }
+        } catch {}
       }
-      const chunk = await Promise.race([reader.read(), Bun.sleep(remaining).then(() => "timeout" as const)]);
-      if (chunk === "timeout") {
-        throw new Error(`Chrome did not emit DevTools URL within ${startupTimeoutMs}ms.\nStderr:\n${stderrBuf}`);
-      }
-      if (chunk.done) {
+      if (proc.exitCode !== null && stderrDone) {
         throw new Error(`Chrome exited before DevTools was ready (code ${proc.exitCode}).\nStderr:\n${stderrBuf}`);
       }
-      stderrBuf += dec.decode(chunk.value);
-      const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) wsUrl = match[1]!;
+      if (Date.now() >= deadline) {
+        throw new Error(`Chrome did not emit DevTools URL within ${startupTimeoutMs}ms.\nStderr:\n${stderrBuf}`);
+      }
+      await Bun.sleep(40);
     }
-
-    // Drain stderr in the background so Chrome never blocks on a full pipe buffer.
-    void (async () => {
-      try {
-        while (!(await reader.read()).done) {}
-      } catch {}
-    })();
 
     const port = new URL(wsUrl).port;
     const httpBase = `http://127.0.0.1:${port}`;
@@ -156,7 +172,7 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
 export async function launchChrome(opts?: { bin?: string; startupTimeoutMs?: number }): Promise<ChromeInstance> {
   const bin = opts?.bin ?? findChrome();
   if (!bin) throw new Error("Could not find Chrome/Chromium binary");
-  const startupTimeoutMs = opts?.startupTimeoutMs ?? 25_000;
+  const startupTimeoutMs = opts?.startupTimeoutMs ?? 15_000;
   try {
     return await startOnce(bin, startupTimeoutMs);
   } catch (firstErr) {
