@@ -205,7 +205,7 @@ export async function readPayload(req: Request, opts?: ActionOptions): Promise<P
       meta: Record<string, string> = {};
     const redact = opts?.redactFields ?? isSecretField;
     for (const [k, v] of fd.entries()) {
-      if (typeof v === "string" && (k === "_action" || k === "_csrf" || k === "_idempotency")) meta[k] = v;
+      if (typeof v === "string" && (k === "_action" || k === "_csrf")) meta[k] = v;
       else {
         entries.push([k, v]);
         if (typeof v === "string" && !BAD.has(k) && !redact(k))

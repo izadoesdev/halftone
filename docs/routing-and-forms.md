@@ -114,7 +114,7 @@ export default {
 
 Submit the form to open `/signed/`.
 
-Plain `<form method="post">` works with **0 B of JavaScript**. Import helpers from `bloodjet/forms` (server), `bloodjet/forms/client` (optional browser enhancement and typed island calls), and `bloodjet/forms/idempotency` (optional atomic double-submit protection).
+Plain `<form method="post">` works with **0 B of JavaScript**. Import helpers from `bloodjet/forms` (server) and `bloodjet/forms/client` (optional browser enhancement and typed island calls).
 
 ### Plain page forms (`Page.action`)
 
@@ -197,30 +197,6 @@ Same-origin CSRF protection (`Sec-Fetch-Site`, `Origin`, `Referer`, via the shar
 
 - Behind a reverse proxy, set `Site.origin`, configure `Site.trustProxy`, or list explicit cross-origin callers in `Site.allowedOrigins`.
 - For cryptographic tokens via `Bun.CSRF`, emit `<input type="hidden" name="_csrf" value={csrfToken(SECRET, { sessionId })} />` and pass `csrf: { secret: SECRET, sessionId: (_, ctx) => ... }`.
-
-### Double-submit protection (`bloodjet/forms/idempotency`)
-
-Wrap any `formAction`, `actions`, or `defineAction` with `idempotent(handler, { store })` and include `<input type="hidden" name="_idempotency" value={submissionId()} />` or send the `Idempotency-Key` header (max 255 chars).
-
-- **Per-visitor keys only:** `submissionId()` refuses to render inside static pages, `revalidate` pages, `cached()`, or the public shell around `<Personal>` (and any key baked into static HTML is rejected with `400`) so two visitors never share one key. Place idempotent forms on a live page (without `revalidate`) or inside `<Personal>`.
-- **Session-aware scoping & lease renewal:** Keys are scoped by the session/auth cookie (or `sessionCookie` / `scope`) + `Authorization` — ignoring changing analytics/consent cookies — and fall back to verified `client.ip` + `User-Agent` when unauthenticated. `Set-Cookie` is never replayed, parsed fields + file bytes are hashed to return `422` on parameter reuse, and `memoryAtomicStore` / `sqliteAtomicStore` / `redisAtomicStore` renew in-flight locks automatically while the action runs and release them after a crash.
-- **Crash-after-side-effect window (important for payments):** If the server crashes *after* your action finishes an external side effect (such as charging a card) and *before* the idempotency store saves the outcome, a retry after the lease expires will run your handler again. Pass the same key on to your payment provider or database unique constraint using `idempotencyKey(request)`:
-
-```tsx
-import { formAction } from "bloodjet/forms";
-import { idempotent, idempotencyKey, sqliteAtomicStore } from "bloodjet/forms/idempotency";
-
-const checkout = idempotent(
-  formAction(schema, async (input, { request }) => {
-    const charge = await stripe.paymentIntents.create(
-      { amount: input.amount, currency: "usd" },
-      { idempotencyKey: idempotencyKey(request) },
-    );
-    return { chargeId: charge.id };
-  }),
-  { store: sqliteAtomicStore("./idempotency.db") },
-);
-```
 
 ### Progressive enhancement & typed island calls
 

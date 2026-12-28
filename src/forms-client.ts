@@ -15,7 +15,6 @@ export type ActionCallResult<T = unknown> =
 
 export interface CallActionOptions {
   csrfToken?: string;
-  idempotencyKey?: string;
   headers?: HeadersInit;
   signal?: AbortSignal;
 }
@@ -57,7 +56,6 @@ export async function callAction<A>(
   headers.set("Accept", "application/json");
   headers.set("X-Bloodjet-Form", "1");
   if (opts?.csrfToken) headers.set("X-CSRF-Token", opts.csrfToken);
-  if (opts?.idempotencyKey) headers.set("Idempotency-Key", opts.idempotencyKey);
 
   let body: BodyInit;
   if (input instanceof FormData) body = input;
@@ -153,7 +151,6 @@ function applyAriaAndFocus(form: HTMLFormElement, errors: Record<string, string[
 /** Progressively enhance a plain HTML `<form method="post">` with pending state, optimistic rollback, ARIA error focus, and double-submit protection. */
 export function enhanceForm<T = unknown>(form: HTMLFormElement, opts?: EnhanceFormOptions<T>): () => void {
   let busy = false;
-  let autoKey = crypto.randomUUID();
 
   const onSubmit = async (e: SubmitEvent) => {
     if (e.defaultPrevented || busy) {
@@ -164,7 +161,6 @@ export function enhanceForm<T = unknown>(form: HTMLFormElement, opts?: EnhanceFo
     busy = true;
     const sub = e.submitter instanceof HTMLElement ? e.submitter : null;
     const fd = new FormData(form, sub);
-    const idemp = form.querySelector<HTMLInputElement>('input[name="_idempotency"]');
     const btns = [
       ...form.querySelectorAll<HTMLButtonElement | HTMLInputElement>(
         'button:not([type]),button[type="submit"],input[type="submit"]',
@@ -179,10 +175,8 @@ export function enhanceForm<T = unknown>(form: HTMLFormElement, opts?: EnhanceFo
     const rollback = opts?.onOptimistic?.(fd, sub);
     try {
       const target = sub?.getAttribute("formaction") || form.getAttribute("action") || location.href;
-      const res = await callAction<ActionBrand<FormData, T>>(target, fd, { idempotencyKey: idemp?.value || autoKey });
+      const res = await callAction<ActionBrand<FormData, T>>(target, fd);
       if (res.ok) {
-        autoKey = crypto.randomUUID();
-        if (idemp) idemp.value = autoKey;
         if (opts?.resetOnSuccess) form.reset();
         if (res.redirect) (opts?.onRedirect ?? ((u) => location.assign(u)))(res.redirect);
       } else if (typeof rollback === "function") {

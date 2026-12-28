@@ -44,7 +44,7 @@ import {
   type MiddlewareMatcher,
   type ResolvedConfig,
 } from "./rules";
-import { runRequestScope, type ClientInfo, registerBakedIdempotencyKeys } from "./shared/request-scope";
+import { runRequestScope, type ClientInfo } from "./shared/request-scope";
 
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 export const hasObs = (r: string) =>
@@ -657,7 +657,6 @@ export async function createAppHandler(options: AppHandlerOptions) {
         ...(paired && twin ? { Vary: varyToken, Link: htmlLinkHeader(twin, config.basePath, llmsPath) } : {}),
       };
       const htmlFile = blob("/" + name)!;
-      if (name.endsWith(".html")) registerBakedIdempotencyKeys(await htmlFile.text());
       const htmlH = await asset(cache, htmlFile, hdrs, 200);
       setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : htmlH(req)) : htmlH);
       if (useNativeRoutes && page && path !== "/") {

@@ -2,7 +2,6 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { hash } from "./cache";
-import { extractBakedIdempotencyKeys } from "./shared/request-scope";
 import { createImageCache, media } from "./images";
 import type { Layout, Page } from "./index";
 import { routeShape } from "./route-match";
@@ -1107,11 +1106,6 @@ export async function compile(
   await mapPool(validatedPages, maxConcurrency, async ({ page, output }) => {
     const built = await document(root, site, page, manifest, build);
     if (!built.blob) throw new Error("Missing static document");
-    if (!page.render && extractBakedIdempotencyKeys(await built.blob.text()).length > 0) {
-      throw new Error(
-        `Static page ${page.path} embeds a fixed _idempotency key in shared HTML — every visitor would share it and lose submissions. Move the form to a live page (without revalidate) or wrap it in <Personal>.`,
-      );
-    }
     outputToPathMap.set(output, page.path);
     const pending = pendingJs.get(output);
     if (pending) {

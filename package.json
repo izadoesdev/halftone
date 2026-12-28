@@ -45,7 +45,6 @@
     "./realtime/client": "./src/batteries/realtime.client.ts",
     "./forms": "./src/forms.ts",
     "./forms/client": "./src/forms-client.ts",
-    "./forms/idempotency": "./src/forms-idempotency.ts",
     "./session": "./src/batteries/session.ts",
     "./draft": "./src/batteries/draft.ts",
     "./deploy": "./src/deploy.ts",
