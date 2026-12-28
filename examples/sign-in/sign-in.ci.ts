@@ -392,9 +392,9 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
               path: "/account/",
               meta: { title: "Account", robots: { index: false } },
               body: null,
-              async render(req: Request) {
+              async render({ request }: { request: Request }) {
                 await ready();
-                const s = await auth.api.getSession({ headers: req.headers });
+                const s = await auth.api.getSession({ headers: request.headers });
                 if (!s) return unauthorized;
                 return <p>${ver}:{s.user.email}</p>;
               },
@@ -469,9 +469,9 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
               path: "/account/",
               meta: { title: "Account", robots: { index: false } },
               body: null,
-              async render(req: Request) {
+              async render({ request }: { request: Request }) {
                 await ready();
-                const s = await auth.api.getSession({ headers: req.headers });
+                const s = await auth.api.getSession({ headers: request.headers });
                 if (!s) return unauthorized;
                 return <p>PG:{s.user.email}</p>;
               },
