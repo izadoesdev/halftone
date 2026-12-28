@@ -520,13 +520,13 @@ function renderFresh(
 }
 
 const anonymousCtx = (env: PageEnv, request: Request, params: Params, result?: unknown): Context =>
-  new PageContext(
+  new PageContext({
     request,
-    params as Record<string, string | string[]>,
-    env.page.path,
-    env.obs ? () => env.obs!.getLogger() : undefined,
+    params: params as Record<string, string | string[]>,
+    sharedPath: env.page.path,
+    logFn: env.obs ? () => env.obs!.getLogger() : undefined,
     result,
-  );
+  });
 
 const jsonRes = (body: unknown, status = 200) => Response.json(body, { status, headers: NO_STORE });
 

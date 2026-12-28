@@ -55,14 +55,7 @@ function isViewObject(value: unknown): value is View {
 }
 
 const buildContextFor = (path: string, params?: Record<string, string | string[]>): PageContext =>
-  new PageContext(
-    new Request("http://bloodjet.local" + encodeURI(path)),
-    params,
-    undefined,
-    undefined,
-    undefined,
-    path,
-  );
+  new PageContext({ request: new Request("http://bloodjet.local" + encodeURI(path)), params, buildPath: path });
 
 function makeStatusView(component: BoundaryComponent, status: number, context: Context): View {
   return {

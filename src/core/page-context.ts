@@ -38,6 +38,15 @@ function parseSearchParams(url: string): Record<string, string | string[]> {
   return out;
 }
 
+export interface PageContextOptions {
+  request: Request;
+  params?: Record<string, string | string[]>;
+  sharedPath?: string;
+  logFn?: () => RequestLogger;
+  result?: unknown;
+  buildPath?: string;
+}
+
 /** Public context passed to visitor, shared (revalidate), and build-time page renders. */
 export class PageContext implements Context {
   declare request: Request;
@@ -51,14 +60,8 @@ export class PageContext implements Context {
   #cookies?: Bun.CookieMap;
   #locals?: Record<string, unknown>;
 
-  constructor(
-    request: Request,
-    params: Record<string, string | string[]> = EMPTY_PARAMS,
-    sharedPath?: string,
-    logFn?: () => RequestLogger,
-    result?: unknown,
-    buildPath?: string,
-  ) {
+  constructor(options: PageContextOptions) {
+    const { request, params = EMPTY_PARAMS, sharedPath, logFn, result, buildPath } = options;
     this.request = request;
     this.params = params as Record<string, string>;
     this.searchParams = resolveDevSearchParams(request, parseSearchParams) ?? parseSearchParams(request.url);

@@ -124,7 +124,7 @@ class LivePageContext extends PageContext {
   #scope: ReqScope;
 
   constructor(request: Request, params: Params, scope: ReqScope) {
-    super(request, params as Record<string, string | string[]>);
+    super({ request, params: params as Record<string, string | string[]> });
     this.#scope = scope;
   }
 

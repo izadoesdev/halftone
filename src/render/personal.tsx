@@ -5,7 +5,7 @@ class PersonalPageContext extends PageContext {
   #cookies?: Bun.CookieMap;
 
   constructor(request: Request, visitor: Context) {
-    super(request, visitor.params, undefined, undefined, visitor.result);
+    super({ request, params: visitor.params, result: visitor.result });
     if (visitor.draft !== undefined) this.draft = visitor.draft;
     this.#visitor = visitor;
   }
