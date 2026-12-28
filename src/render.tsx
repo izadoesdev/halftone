@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 import { lstatSync, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { Fragment, options, type ComponentChildren, type VNode } from "preact";
+import { options, type ComponentChildren, type VNode } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
 import { ASYNC_BAIL, renderServer } from "./ssr";
 import { hash } from "./cache";
@@ -46,7 +46,7 @@ import { isValidRoutePath, type RouteManifest } from "./route-match";
 import type { CompiledFileRoutes } from "./routes";
 import type { PersonalRenderer } from "./personal";
 export type { PersonalRenderer };
-import { enableJsxPrecompile } from "./jsx-precompile";
+import { enableJsxPrecompile, getTplNode } from "./jsx-precompile";
 import { createAgentDetector, markdownLinkHeader, toMarkdownPath, type AgentDetector } from "./negotiate";
 import {
   assetPrefix,
@@ -486,8 +486,9 @@ export function renderVNode(vnode: VNode, context?: object): string | Promise<st
 export function isStaticNode(node: unknown): boolean {
   if (node == null || typeof node !== "object") return true;
   if (Array.isArray(node)) return node.every(isStaticNode);
-  const vnode = node as { type?: unknown; props?: { children?: unknown; tpl?: unknown; exprs?: unknown } };
-  if (vnode.type === Fragment && vnode.props && "tpl" in vnode.props) return isStaticNode(vnode.props.exprs);
+  const template = getTplNode(node);
+  if (template) return isStaticNode(template._e);
+  const vnode = node as { type?: unknown; props?: { children?: unknown } };
   return typeof vnode.type !== "function" && isStaticNode(vnode.props?.children);
 }
 
