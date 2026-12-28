@@ -1,6 +1,6 @@
 import { link, lstat, mkdir, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
-import { randomId, timingSafeEqual } from "../core/crypto";
+import { randomId, timingSafeEqual, toBase64Url } from "../core/crypto";
 import { fail, UploadError } from "./uploads-inspect";
 
 export type Acl = Bun.S3Options["acl"];
@@ -119,7 +119,7 @@ export function resolveSigningSecret(explicit?: string): string {
 }
 
 export const sealToken = (o: TokenPayload, secret: string) => {
-  const p = Buffer.from(JSON.stringify(o)).toString("base64url");
+  const p = toBase64Url(Buffer.from(JSON.stringify(o)));
   return `${p}.${sha(secret, p).digest("base64url")}`;
 };
 
@@ -239,7 +239,8 @@ export function s3Storage(
       try {
         const s = await client.stat(validateKey(key));
         return { size: s.size, etag: s.etag };
-      } catch (e: any) {
+      } catch (err) {
+        const e = err as { code?: string; message?: string } | null;
         const msg = String(e?.message);
         if (e?.code === "NoSuchKey" || e?.code === "ERR_S3_NOT_FOUND" || /404|NoSuchKey/i.test(msg)) {
           return null;
@@ -249,7 +250,12 @@ export function s3Storage(
     },
     read: async (k) => client.file(validateKey(k)),
     delete: async (k) => {
-      await client.delete(validateKey(k)).catch(() => {});
+      await client.delete(validateKey(k)).catch((err: unknown) => {
+        const e = err as { code?: string; message?: string } | null;
+        if (e?.code !== "NoSuchKey" && e?.code !== "ERR_S3_NOT_FOUND" && !/404|NoSuchKey/i.test(String(e?.message))) {
+          console.error("[bloodjet/uploads] s3 delete failed:", err);
+        }
+      });
     },
     ...(cfg
       ? {
@@ -331,7 +337,9 @@ export function localStorage(
       } catch (e) {
         try {
           await w.end();
-        } catch {}
+        } catch {
+          // Sink may already be closed after write error.
+        }
         await rm(tmp, { force: true }).catch(() => {});
         if (e instanceof UploadError) throw e;
         fail(502, "STORAGE_ERROR", "Storage write failed");
@@ -347,7 +355,8 @@ export function localStorage(
       } else {
         try {
           await link(srcPath, dstPath);
-        } catch (e: any) {
+        } catch (err) {
+          const e = err as { code?: string } | null;
           if (e?.code === "EEXIST") {
             keyExists(dst);
           }

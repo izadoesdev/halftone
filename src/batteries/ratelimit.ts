@@ -1,23 +1,23 @@
-import { enablePeers, requestIp } from "../server/live";
 import {
   memoryAtomicStore,
-  sqliteAtomicStore,
   redisAtomicStore,
+  sqliteAtomicStore,
   type AtomicStore,
   type GcraHit,
   type GcraItem,
   type RecordMode,
 } from "../core/atomic-store";
 import type { Middleware } from "../index";
+import { enablePeers, requestIp } from "../server/live";
 
 enablePeers();
 
-export { memoryAtomicStore, sqliteAtomicStore, redisAtomicStore };
+export { memoryAtomicStore, redisAtomicStore, sqliteAtomicStore };
 export type { AtomicStore, GcraHit, GcraItem, RecordMode };
 
-type M<T> = T | Promise<T>;
-type Tgt = Request | string;
-type OnErr = "open" | "closed" | ((e: unknown, r?: Request) => M<boolean | Response>);
+type MaybePromise<T> = T | Promise<T>;
+type RateLimitTarget = Request | string;
+type OnErrorPolicy = "open" | "closed" | ((err: unknown, req?: Request) => MaybePromise<boolean | Response>);
 export type RateLimitContext = { cookies?: Bun.CookieMap; locals?: Record<string, unknown> };
 export type ClientIpOptions = { trustProxy?: boolean | number | string; ipv6Prefix?: number | false };
 export type CheckOptions = { cost?: number; limit?: number; burst?: number; record?: RecordMode };
@@ -30,112 +30,127 @@ export type RateLimitResult = GcraHit & {
 };
 export type RateLimitStore = Pick<AtomicStore, "gcra" | "reset" | "close">;
 export type RateLimitOptions = ClientIpOptions & {
-  limit: number | ((r?: Request, c?: RateLimitContext) => M<number>);
+  limit: number | ((req?: Request, ctx?: RateLimitContext) => MaybePromise<number>);
   window: number | string;
   name?: string;
-  burst?: number | ((r?: Request, c?: RateLimitContext, l?: number) => M<number>);
-  key?: (r: Request, c?: RateLimitContext) => M<string | null | undefined>;
+  burst?: number | ((req?: Request, ctx?: RateLimitContext, limit?: number) => MaybePromise<number>);
+  key?: (req: Request, ctx?: RateLimitContext) => MaybePromise<string | null | undefined>;
   store?: RateLimitStore;
-  onError?: OnErr;
-  onLimited?: (r: Request | undefined, res: RateLimitResult) => M<Response>;
+  onError?: OnErrorPolicy;
+  onLimited?: (req: Request | undefined, res: RateLimitResult) => MaybePromise<Response>;
 };
 export interface RateLimiter extends Middleware {
-  (r: Request, c: Required<RateLimitContext>, next: () => M<Response>): Promise<Response>;
-  (t: Tgt, c?: RateLimitContext, o?: number | CheckOptions): Promise<Response | null>;
-  check(t: Tgt, c?: RateLimitContext, o?: number | CheckOptions): Promise<RateLimitResult>;
-  reset(t: Tgt, c?: RateLimitContext): Promise<void>;
+  (req: Request, ctx: Required<RateLimitContext>, next: () => MaybePromise<Response>): Promise<Response>;
+  (target: RateLimitTarget, ctx?: RateLimitContext, opts?: number | CheckOptions): Promise<Response | null>;
+  check(target: RateLimitTarget, ctx?: RateLimitContext, opts?: number | CheckOptions): Promise<RateLimitResult>;
+  reset(target: RateLimitTarget, ctx?: RateLimitContext): Promise<void>;
   readonly store: RateLimitStore;
 }
 
-const { max, min, ceil } = Math;
-const V4 = /^(?:(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?!$)|$)){4}$/;
-const SF = /^[A-Za-z*][A-Za-z0-9!#$%&'*+\-.^_`|~:/]*$/;
-const FWD = ["x-forwarded-for", "forwarded", "cf-connecting-ip", "fly-client-ip"];
-const UNITS: Record<string, number> = { ms: 1, s: 1e3, m: 6e4, h: 36e5, d: 864e5 };
-
-const isFn = (v: unknown): v is (...a: any[]) => any => typeof v === "function";
-const isNum = (v: unknown): v is number => typeof v === "number";
-const iMin = (v: number, m: number, k: string) => {
-  if (!Number.isInteger(v) || v < m) throw new RangeError(`${k} must be an integer >= ${m}`);
-  return v;
+type Spec = {
+  item: GcraItem | null;
+  policyId: string;
+  rawKey: string;
+  onLimited?: RateLimitOptions["onLimited"];
+  onError: OnErrorPolicy;
 };
-const parseWin = (w: number | string) => {
-  const m = typeof w === "string" ? /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)$/i.exec(w.trim()) : null;
-  const ms = isNum(w) ? w : m ? +m[1] * UNITS[m[2].toLowerCase()] : NaN;
+
+const { max, min, ceil } = Math;
+const IPV4_RE = /^(?:(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?!$)|$)){4}$/;
+const SAFE_TOKEN_RE = /^[A-Za-z*][A-Za-z0-9!#$%&'*+\-.^_`|~:/]*$/;
+const FORWARD_HEADERS = ["x-forwarded-for", "forwarded", "cf-connecting-ip", "fly-client-ip"];
+const WINDOW_UNITS: Record<string, number> = { ms: 1, s: 1e3, m: 6e4, h: 36e5, d: 864e5 };
+
+const isFn = (value: unknown): value is (...args: never[]) => unknown => typeof value === "function";
+const isNum = (value: unknown): value is number => typeof value === "number";
+const requireIntMin = (value: number, minimum: number, label: string) => {
+  if (!Number.isInteger(value) || value < minimum) throw new RangeError(`${label} must be an integer >= ${minimum}`);
+  return value;
+};
+const parseWindowMs = (window: number | string) => {
+  const match = typeof window === "string" ? /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)$/i.exec(window.trim()) : null;
+  const ms = isNum(window) ? window : match ? +match[1]! * WINDOW_UNITS[match[2]!.toLowerCase()]! : NaN;
   if (!Number.isFinite(ms) || ms <= 0) {
-    throw new RangeError(`Invalid window "${w}". Use ms or "10s", "1m", "1h", "1d".`);
+    throw new RangeError(`Invalid window "${window}". Use ms or "10s", "1m", "1h", "1d".`);
   }
   return ceil(ms);
 };
-const chkPfx = (p: number | false = 64) => {
-  if (p !== false && (!Number.isInteger(p) || p < 1 || p > 128)) {
+const checkIpv6Prefix = (prefix: number | false = 64) => {
+  if (prefix !== false && (!Number.isInteger(prefix) || prefix < 1 || prefix > 128)) {
     throw new RangeError("ipv6Prefix must be 1..128 or false");
   }
-  return p;
+  return prefix;
 };
 
-function normIp(raw: string, pfx: number | false): string | null {
-  let s = raw
+function normalizeIp(raw: string, prefix: number | false): string | null {
+  let addr = raw
     .trim()
     .replace(/^"(.*)"$/, "$1")
     .trim();
-  const br =
-    s[0] === "["
-      ? /^\[([^\]]+)\](?::\d{1,5})?$/.exec(s)
-      : s.includes(":") && s.indexOf(":") === s.lastIndexOf(":")
-        ? /^([^:]+):\d{1,5}$/.exec(s)
+  const bracketed =
+    addr[0] === "["
+      ? /^\[([^\]]+)\](?::\d{1,5})?$/.exec(addr)
+      : addr.includes(":") && addr.indexOf(":") === addr.lastIndexOf(":")
+        ? /^([^:]+):\d{1,5}$/.exec(addr)
         : undefined;
-  if (br === null) return null;
-  s = (br ? br[1] : s).split("%", 1)[0];
-  if (V4.test(s)) return s;
-  if (!s.includes(":") || /[^0-9a-f:.]/i.test(s)) return null;
-  const h = URL.parse(`http://[${s}]`)?.hostname.slice(1, -1);
-  if (!h) return null;
-  const [l, r] = h.split("::").map((p) => (p ? p.split(":").map((x) => parseInt(x, 16)) : []));
-  const g = r ? [...l, ...Array(8 - l.length - r.length).fill(0), ...r] : l;
-  if (!(g[0] | g[1] | g[2] | g[3] | g[4]) && g[5] === 0xffff) {
-    return `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
+  if (bracketed === null) return null;
+  addr = (bracketed ? bracketed[1]! : addr).split("%", 1)[0]!;
+  if (IPV4_RE.test(addr)) return addr;
+  if (!addr.includes(":") || /[^0-9a-f:.]/i.test(addr)) return null;
+  const host = URL.parse(`http://[${addr}]`)?.hostname.slice(1, -1);
+  if (!host) return null;
+  const [left, right] = host.split("::").map((part) => (part ? part.split(":").map((hex) => parseInt(hex, 16)) : []));
+  const groups = right ? [...left!, ...Array(8 - left!.length - right.length).fill(0), ...right] : left!;
+  if (!(groups[0]! | groups[1]! | groups[2]! | groups[3]! | groups[4]!) && groups[5] === 0xffff) {
+    return `${groups[6]! >> 8}.${groups[6]! & 255}.${groups[7]! >> 8}.${groups[7]! & 255}`;
   }
-  if (pfx === false || pfx === 128) return h;
-  const masked = g.map((n, i) => {
-    const b = max(0, min(16, pfx - i * 16));
-    return (b ? n & ((0xffff << (16 - b)) & 0xffff) : 0).toString(16);
+  if (prefix === false || prefix === 128) return host;
+  const masked = groups.map((group, idx) => {
+    const bits = max(0, min(16, prefix - idx * 16));
+    return (bits ? group & ((0xffff << (16 - bits)) & 0xffff) : 0).toString(16);
   });
-  return `${masked.join(":")}/${pfx}`;
+  return `${masked.join(":")}/${prefix}`;
 }
 
 export function clientIp(req: Request, opts?: ClientIpOptions): string {
-  const pfx = chkPfx(opts?.ipv6Prefix),
-    tp = opts?.trustProxy ?? false;
-  const raw =
-    typeof tp === "string"
-      ? [req.headers.get(tp) ?? ""]
-      : tp
+  const prefix = checkIpv6Prefix(opts?.ipv6Prefix);
+  const trustProxy = opts?.trustProxy ?? false;
+  const rawList =
+    typeof trustProxy === "string"
+      ? [req.headers.get(trustProxy) ?? ""]
+      : trustProxy
         ? (req.headers.get("x-forwarded-for")?.split(",") ??
           req.headers
             .get("forwarded")
             ?.split(",")
-            .map((s) => /(?:^|;)\s*for=("[^"]*"|[^;\s,]+)/i.exec(s)?.[1] ?? ""))
+            .map((part) => /(?:^|;)\s*for=("[^"]*"|[^;\s,]+)/i.exec(part)?.[1] ?? ""))
         : null;
-  const hops = typeof tp === "string" || tp === true ? 1 : tp ? iMin(tp, 1, "trustProxy") : 0;
-  const picked = raw && raw.length >= hops ? normIp(raw[raw.length - hops], pfx) : null;
-  return picked ?? normIp(requestIp(req) ?? "", pfx) ?? "unknown";
+  const hops =
+    typeof trustProxy === "string" || trustProxy === true
+      ? 1
+      : trustProxy
+        ? requireIntMin(trustProxy, 1, "trustProxy")
+        : 0;
+  const picked = rawList && rawList.length >= hops ? normalizeIp(rawList[rawList.length - hops]!, prefix) : null;
+  return picked ?? normalizeIp(requestIp(req) ?? "", prefix) ?? "unknown";
 }
 
-type Spec = [GcraItem | null, string, string, RateLimitOptions["onLimited"], OnErr];
-const specOf = new WeakMap<RateLimiter, (t: Tgt, c?: RateLimitContext, o?: number | CheckOptions) => Promise<Spec>>();
-const asReq = (t: Tgt) => (typeof t === "string" ? undefined : t);
-const withH = (r: Response, x: Headers) => {
-  const h = new Headers(r.headers);
-  x.forEach((v, k) => (k.startsWith("ratelimit") ? h.append(k, v) : h.set(k, v)));
-  return new Response(r.body, { status: r.status, statusText: r.statusText, headers: h });
+const specOf = new WeakMap<
+  RateLimiter,
+  (target: RateLimitTarget, ctx?: RateLimitContext, opts?: number | CheckOptions) => Promise<Spec>
+>();
+const asRequest = (target: RateLimitTarget) => (typeof target === "string" ? undefined : target);
+const withHeaders = (res: Response, extra: Headers) => {
+  const headers = new Headers(res.headers);
+  extra.forEach((value, key) => (key.startsWith("ratelimit") ? headers.append(key, value) : headers.set(key, value)));
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 };
-const plain = (b: string, status: number, x?: Record<string, string>) =>
-  new Response(b, {
+const plainResponse = (body: string, status: number, extra?: Record<string, string>) =>
+  new Response(body, {
     status,
-    headers: { "Cache-Control": "no-store", "Content-Type": "text/plain;charset=utf-8", ...x },
+    headers: { "Cache-Control": "no-store", "Content-Type": "text/plain;charset=utf-8", ...extra },
   });
-const skipR = (key: string, limit: number): RateLimitResult => ({
+const skippedResult = (key: string, limit: number): RateLimitResult => ({
   allowed: true,
   key,
   limit,
@@ -150,155 +165,184 @@ async function runSpecs(
   store: RateLimitStore,
   specs: Spec[],
   req: Request | undefined,
-  dLim = 0,
+  defaultLimit = 0,
 ): Promise<RateLimitResult> {
-  const act = specs.filter((s) => s[0]);
-  if (!act.length) return skipR("", dLim);
-  const items = act.map((s) => s[0]!),
-    k0 = act[0][2];
+  const active = specs.filter((spec) => spec.item);
+  if (!active.length) return skippedResult("", defaultLimit);
+  const items = active.map((spec) => spec.item!);
+  const primaryKey = active[0]!.rawKey;
   let hits: GcraHit[];
   try {
     hits = await store.gcra(items);
   } catch (err) {
-    const oe = act.some((s) => s[4] === "closed") ? "closed" : act[0][4];
-    const dec = isFn(oe) ? await oe(err, req) : oe === "open",
-      lim = items[0].limit;
-    if (dec === true) return skipR(k0, lim);
-    const r = dec instanceof Response ? dec : plain("Service Unavailable", 503, { "Retry-After": "5" });
+    const policy = active.some((spec) => spec.onError === "closed") ? "closed" : active[0]!.onError;
+    const decision = isFn(policy) ? await policy(err, req) : policy === "open";
+    const firstLimit = items[0]!.limit;
+    if (decision === true) return skippedResult(primaryKey, firstLimit);
+    const res =
+      decision instanceof Response ? decision : plainResponse("Service Unavailable", 503, { "Retry-After": "5" });
     return {
       allowed: false,
-      key: k0,
-      limit: lim,
+      key: primaryKey,
+      limit: firstLimit,
       remaining: 0,
       retryAfterMs: 5e3,
       resetMs: 5e3,
       skipped: false,
-      headers: new Headers(r.headers),
-      response: r,
+      headers: new Headers(res.headers),
+      response: res,
     };
   }
-  const h = new Headers();
-  let ok = true,
-    mL = Infinity,
-    mR = Infinity,
-    xRty = 0,
-    xRst = 0,
-    xSec = 0;
-  let onLim: RateLimitOptions["onLimited"];
-  act.forEach((s, i) => {
-    const x = hits[i],
-      it = items[i],
-      r = max(1, ceil(x.retryAfterMs / 1e3));
-    mL = min(mL, it.limit);
-    mR = min(mR, x.remaining);
-    xRst = max(xRst, x.resetMs);
-    h.append("RateLimit-Policy", `${s[1]};q=${it.limit};w=${max(1, ceil(it.windowMs / 1e3))}`);
-    const rl = x.allowed ? `${s[1]};a=${x.remaining};w=${max(0, ceil(x.resetMs / 1e3))}` : `${s[1]};a=0;w=${r}`;
-    h.append("RateLimit", rl);
-    if (!x.allowed) {
-      ok = false;
-      onLim ??= s[3];
-      xRty = max(xRty, x.retryAfterMs);
-      xSec = max(xSec, r);
+  const headers = new Headers();
+  let allowed = true;
+  let minLimit = Infinity;
+  let minRemaining = Infinity;
+  let maxRetryMs = 0;
+  let maxResetMs = 0;
+  let maxRetrySec = 0;
+  let onLimited: RateLimitOptions["onLimited"];
+  active.forEach((spec, idx) => {
+    const hit = hits[idx]!;
+    const item = items[idx]!;
+    const retrySec = max(1, ceil(hit.retryAfterMs / 1e3));
+    minLimit = min(minLimit, item.limit);
+    minRemaining = min(minRemaining, hit.remaining);
+    maxResetMs = max(maxResetMs, hit.resetMs);
+    headers.append("RateLimit-Policy", `${spec.policyId};q=${item.limit};w=${max(1, ceil(item.windowMs / 1e3))}`);
+    const rl = hit.allowed
+      ? `${spec.policyId};a=${hit.remaining};w=${max(0, ceil(hit.resetMs / 1e3))}`
+      : `${spec.policyId};a=0;w=${retrySec}`;
+    headers.append("RateLimit", rl);
+    if (!hit.allowed) {
+      allowed = false;
+      onLimited ??= spec.onLimited;
+      maxRetryMs = max(maxRetryMs, hit.retryAfterMs);
+      maxRetrySec = max(maxRetrySec, retrySec);
     }
   });
-  if (!ok) h.set("Retry-After", String(max(1, xSec)));
-  const res: RateLimitResult = {
-    allowed: ok,
-    key: k0,
-    limit: mL,
-    remaining: mR,
-    retryAfterMs: ok ? 0 : xRty,
-    resetMs: xRst,
+  if (!allowed) headers.set("Retry-After", String(max(1, maxRetrySec)));
+  const result: RateLimitResult = {
+    allowed,
+    key: primaryKey,
+    limit: minLimit,
+    remaining: minRemaining,
+    retryAfterMs: allowed ? 0 : maxRetryMs,
+    resetMs: maxResetMs,
     skipped: false,
-    headers: h,
+    headers,
   };
-  if (!ok) res.response = withH(onLim ? await onLim(req, res) : plain("Too Many Requests", 429), h);
-  return res;
+  if (!allowed) {
+    result.response = withHeaders(
+      onLimited ? await onLimited(req, result) : plainResponse("Too Many Requests", 429),
+      headers,
+    );
+  }
+  return result;
 }
 
-const mkLim = (check: RateLimiter["check"], reset: RateLimiter["reset"], store: RateLimitStore) =>
+const makeLimiter = (check: RateLimiter["check"], reset: RateLimiter["reset"], store: RateLimitStore) =>
   Object.assign(
-    async (t: Tgt, c?: RateLimitContext, x?: (() => M<Response>) | number | CheckOptions): Promise<Response | null> => {
-      if (!isFn(x)) {
-        const r = await check(t, c, x);
-        return r.allowed ? null : r.response!;
+    async (
+      target: RateLimitTarget,
+      ctx?: RateLimitContext,
+      nextOrOpts?: (() => MaybePromise<Response>) | number | CheckOptions,
+    ): Promise<Response | null> => {
+      if (!isFn(nextOrOpts)) {
+        const res = await check(target, ctx, nextOrOpts);
+        return res.allowed ? null : res.response!;
       }
-      const r = await check(t, c);
-      if (!r.allowed) return r.response!;
-      const reply = await x();
-      return r.skipped || (reply.status >= 300 && reply.status < 400) ? reply : withH(reply, r.headers);
+      const res = await check(target, ctx);
+      if (!res.allowed) return res.response!;
+      const reply = await nextOrOpts();
+      return res.skipped || (reply.status >= 300 && reply.status < 400) ? reply : withHeaders(reply, res.headers);
     },
     { check, reset, store },
   ) as RateLimiter;
 
 export function rateLimit(opts: RateLimitOptions): RateLimiter {
-  const nL = isNum(opts.limit) ? iMin(opts.limit, 1, "limit") : 0;
-  const win = parseWin(opts.window),
-    pfx = chkPfx(opts.ipv6Prefix),
-    oe = opts.onError ?? "open";
-  if (isNum(opts.burst)) iMin(opts.burst, 1, "burst");
-  if (isNum(opts.trustProxy)) iMin(opts.trustProxy, 1, "trustProxy");
-  const nm = (opts.store ? (opts.name ?? "") : (opts.name ?? "default")).trim();
-  if (!nm) throw new RangeError("rateLimit requires a non-empty name when passing a shared store");
-  const pid = SF.test(nm) ? nm : `"${nm.replace(/["\\]/g, "\\$&")}"`,
-    ns = `${nm.length}:${nm}:`;
+  const fixedLimit = isNum(opts.limit) ? requireIntMin(opts.limit, 1, "limit") : 0;
+  const windowMs = parseWindowMs(opts.window);
+  const ipv6Prefix = checkIpv6Prefix(opts.ipv6Prefix);
+  const onError = opts.onError ?? "open";
+  if (isNum(opts.burst)) requireIntMin(opts.burst, 1, "burst");
+  if (isNum(opts.trustProxy)) requireIntMin(opts.trustProxy, 1, "trustProxy");
+  const name = (opts.store ? (opts.name ?? "") : (opts.name ?? "default")).trim();
+  if (!name) throw new RangeError("rateLimit requires a non-empty name when passing a shared store");
+  const policyId = SAFE_TOKEN_RE.test(name) ? name : `"${name.replace(/["\\]/g, "\\$&")}"`;
+  const namespace = `${name.length}:${name}:`;
   const store =
     opts.store ?? memoryAtomicStore({ maxCounters: 100_000, onFull: "evict", now: () => performance.now() });
-  let warned = false;
+  let warnedProxy = false;
 
-  const keyOf = async (t: Tgt, c?: RateLimitContext) => {
-    if (typeof t === "string") return t;
-    if (opts.key) return opts.key(t, c);
-    if (opts.trustProxy === undefined && !warned && FWD.some((x) => t.headers.has(x))) {
-      warned = true;
+  const resolveKey = async (target: RateLimitTarget, ctx?: RateLimitContext) => {
+    if (typeof target === "string") return target;
+    if (opts.key) return opts.key(target, ctx);
+    if (opts.trustProxy === undefined && !warnedProxy && FORWARD_HEADERS.some((h) => target.headers.has(h))) {
+      warnedProxy = true;
       console.warn(
         "[bloodjet/ratelimit] Forwarding header seen with trustProxy unset; " +
           "proxied visitors share one IP. Set trustProxy: 1 (or header name) or trustProxy: false.",
       );
     }
-    return clientIp(t, { trustProxy: opts.trustProxy, ipv6Prefix: pfx });
+    return clientIp(target, { trustProxy: opts.trustProxy, ipv6Prefix });
   };
 
-  const sp = async (t: Tgt, c?: RateLimitContext, o?: number | CheckOptions): Promise<Spec> => {
-    const co: CheckOptions = isNum(o) ? { cost: o } : (o ?? {});
-    const cost = iMin(co.cost ?? 1, 0, "cost"),
-      req = asReq(t),
-      rk = (await keyOf(t, c)) ?? "";
-    if (!rk) return [null, pid, "", opts.onLimited, oe];
-    const limFn = opts.limit as (r?: Request, c?: RateLimitContext) => M<number>;
-    const limit = iMin(co.limit ?? (nL || (await limFn(req, c))), 1, "limit");
-    const burst = iMin(
-      co.burst ?? (isFn(opts.burst) ? await opts.burst(req, c, limit) : (opts.burst ?? limit)),
+  const buildSpec = async (
+    target: RateLimitTarget,
+    ctx?: RateLimitContext,
+    checkArg?: number | CheckOptions,
+  ): Promise<Spec> => {
+    const checkOpts: CheckOptions = isNum(checkArg) ? { cost: checkArg } : (checkArg ?? {});
+    const cost = requireIntMin(checkOpts.cost ?? 1, 0, "cost");
+    const req = asRequest(target);
+    const rawKey = (await resolveKey(target, ctx)) ?? "";
+    if (!rawKey) return { item: null, policyId, rawKey: "", onLimited: opts.onLimited, onError };
+    const limitFn = opts.limit as (req?: Request, ctx?: RateLimitContext) => MaybePromise<number>;
+    const limit = requireIntMin(checkOpts.limit ?? (fixedLimit || (await limitFn(req, ctx))), 1, "limit");
+    const burst = requireIntMin(
+      checkOpts.burst ?? (isFn(opts.burst) ? await opts.burst(req, ctx, limit) : (opts.burst ?? limit)),
       1,
       "burst",
     );
-    const item: GcraItem = { key: ns + rk, limit, windowMs: win, burst, cost, record: co.record ?? "if-allowed" };
-    return [item, pid, rk, opts.onLimited, oe];
+    const item: GcraItem = {
+      key: namespace + rawKey,
+      limit,
+      windowMs,
+      burst,
+      cost,
+      record: checkOpts.record ?? "if-allowed",
+    };
+    return { item, policyId, rawKey, onLimited: opts.onLimited, onError };
   };
 
-  const lim = mkLim(
-    async (t, c, o) => runSpecs(store, [await sp(t, c, o)], asReq(t), nL),
-    async (t, c) => {
-      const k = await keyOf(t, c);
-      if (k) await store.reset(ns + k);
+  const limiter = makeLimiter(
+    async (target, ctx, checkArg) =>
+      runSpecs(store, [await buildSpec(target, ctx, checkArg)], asRequest(target), fixedLimit),
+    async (target, ctx) => {
+      const rawKey = await resolveKey(target, ctx);
+      if (rawKey) await store.reset(namespace + rawKey);
     },
     store,
   );
-  specOf.set(lim, sp);
-  return lim;
+  specOf.set(limiter, buildSpec);
+  return limiter;
 }
 
-export function rateLimitAll(...ls: RateLimiter[]): RateLimiter {
-  const st = ls[0]?.store;
-  if (!st || ls.some((l) => l.store !== st || !specOf.has(l))) {
+export function rateLimitAll(...limiters: RateLimiter[]): RateLimiter {
+  const store = limiters[0]?.store;
+  if (!store || limiters.some((limiter) => limiter.store !== store || !specOf.has(limiter))) {
     throw new RangeError("rateLimitAll requires >= 1 limiter sharing one AtomicStore");
   }
-  return mkLim(
-    async (t, c, o) => runSpecs(st, await Promise.all(ls.map((l) => specOf.get(l)!(t, c, o))), asReq(t)),
-    async (t, c) => {
-      await Promise.all(ls.map((l) => l.reset(t, c)));
+  return makeLimiter(
+    async (target, ctx, checkArg) =>
+      runSpecs(
+        store,
+        await Promise.all(limiters.map((limiter) => specOf.get(limiter)!(target, ctx, checkArg))),
+        asRequest(target),
+      ),
+    async (target, ctx) => {
+      await Promise.all(limiters.map((limiter) => limiter.reset(target, ctx)));
     },
-    st,
+    store,
   );
 }

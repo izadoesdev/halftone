@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { randomId, timingSafeEqual, toBase64Url } from "../core/crypto";
 
 export type SameSite = "strict" | "lax" | "none";
 type MaybePromise<T> = T | Promise<T>;
@@ -103,12 +104,10 @@ const DUMMY_HASH =
 
 const byteLength = Buffer.byteLength;
 const utf8 = (value: string) => Buffer.from(value, "utf8");
-const toBase64Url = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url");
-
 function fromBase64Url(value: string): Buffer | null {
   if (!value || !BASE64URL_RE.test(value)) return null;
   const decoded = Buffer.from(value, "base64url");
-  return decoded.toString("base64url") === value ? decoded : null;
+  return toBase64Url(decoded) === value ? decoded : null;
 }
 
 const sha256 = (message: string, key?: Uint8Array) => new Bun.CryptoHasher("sha256", key).update(message).digest();
@@ -310,7 +309,9 @@ function openEnvelope<T>(
         const decipher = createDecipheriv("aes-256-gcm", keys[i]!.enc, iv).setAAD(aadBuf).setAuthTag(authTag);
         json = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
         keyIndex = i;
-      } catch {}
+      } catch {
+        // Key ring rotation: try the next secret when AES-GCM auth tag fails.
+      }
     }
   }
 
@@ -483,13 +484,13 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
         exp,
         abs,
         eph: ephemeral ? 1 : undefined,
-        jti: fresh ? toBase64Url(randomBytes(12)) : undefined,
+        jti: fresh ? randomId(12) : undefined,
       };
       writeCookie(ctx, config, sealStateless(env), cookieAge, opts?.request);
       return;
     }
 
-    const token = current?.sid?.token ?? toBase64Url(randomBytes(32));
+    const token = current?.sid?.token ?? randomId(32);
     const storeKey = current?.sid?.key ?? toBase64Url(sha256(token));
     const rawUserId = (data as { userId?: unknown })?.userId;
     const inferredUserId =
@@ -855,7 +856,9 @@ export async function verifyPassword(
   if (validInput) {
     try {
       return await Bun.password.verify(password, hash);
-    } catch {}
+    } catch {
+      // Malformed stored hash falls through to dummy verify for constant-time response.
+    }
   }
   await Bun.password.verify("bloodjet-timing-pad", dummyHash).catch(() => {});
   return false;

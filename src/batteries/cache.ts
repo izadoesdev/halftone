@@ -418,10 +418,13 @@ export function cacheFetch<T>(
 
     const startedAt = performance.now();
     const promise: Promise<FlightOut> = (async () => {
-      const baseGens = tags.length ? await Promise.resolve(store.getTagGens?.(tags)).catch(() => undefined) : undefined;
+      const warnStore = (op: string, err: unknown) => console.warn(`[bloodjet/cache] ${op} failed:`, err);
+      const baseGens = tags.length
+        ? await Promise.resolve(store.getTagGens?.(tags)).catch((err) => (warnStore("getTagGens", err), undefined))
+        : undefined;
       const loaded = await load(hasStale);
       if (loaded.raw === undefined) {
-        await Promise.resolve(store.delete(key)).catch(() => {});
+        await Promise.resolve(store.delete(key)).catch((err) => warnStore("delete", err));
         const why = loaded.bypass ?? "bypass";
         if (!background) recordCacheEvent(kind, label, "bypass", why, { tags: extractUserTags(loaded.tags ?? tags) });
         return { value: loaded.value, outcome: "bypass" as const, reason: why, ttlMs: 0 };
@@ -528,7 +531,10 @@ export async function cached<T>(key: CacheKey, load: () => MaybePromise<T>, opti
     outerScope.collect.minTtl =
       outerScope.collect.minTtl === undefined ? ttl : Math.min(outerScope.collect.minTtl, ttl);
     if (internalTags.length && store.getTagGens) {
-      const gens = await Promise.resolve(store.getTagGens(internalTags)).catch(() => undefined);
+      const gens = await Promise.resolve(store.getTagGens(internalTags)).catch((err) => {
+        console.warn("[bloodjet/cache] getTagGens failed:", err);
+        return undefined;
+      });
       if (gens) {
         for (const [tag, gen] of gens) {
           if (!outerScope.collect.gens.has(tag)) outerScope.collect.gens.set(tag, gen);

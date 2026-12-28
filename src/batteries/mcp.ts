@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "../core/crypto";
 import { resolve } from "node:path";
 import { toMarkdownPath } from "../routing/negotiate";
 import { checkOrigin, OWN_ORIGIN_CHECK } from "../routing/origin";
@@ -29,6 +29,13 @@ export interface McpTool<Input = Record<string, unknown>, Auth = unknown> {
   validate?: (input: unknown) => { ok: true; value: Input } | { ok: false; error: string };
   handler: (input: Input, context: { request: Request; auth: Auth }) => unknown | Promise<unknown>;
 }
+type AnyMcpTool<Auth = unknown> = {
+  name: string;
+  description: string;
+  inputSchema: JsonSchema;
+  validate?: (input: unknown) => { ok: true; value: unknown } | { ok: false; error: string };
+  handler: (input: never, context: { request: Request; auth: Auth }) => unknown | Promise<unknown>;
+};
 export interface McpResource<Auth = unknown> {
   uri: string;
   name: string;
@@ -48,7 +55,7 @@ export interface McpServerConfig<Auth = unknown> {
       ) => Auth | Response | false | null | undefined | Promise<Auth | Response | false | null | undefined>);
   allowedOrigins?: readonly string[];
   maxBodyBytes?: number;
-  tools?: readonly McpTool<any, Auth>[];
+  tools?: readonly AnyMcpTool<Auth>[];
   resources?: readonly McpResource<Auth>[];
   exposeErrors?: boolean;
 }
@@ -213,7 +220,7 @@ export function createMcpHandler<Auth = unknown>(
     if (typeof config.token !== "string" || !config.token.trim()) {
       throw new Error('bloodjet/mcp: "token" must be a non-empty string (check your environment variable).');
     }
-    const sha256 = (value: string) => createHash("sha256").update(value).digest();
+    const sha256 = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest();
     const expected = sha256(`Bearer ${config.token}`);
     checkAuth = (request) => {
       const header = request.headers.get("authorization");
@@ -227,10 +234,10 @@ export function createMcpHandler<Auth = unknown>(
     );
   }
   const maxBodyBytes = config.maxBodyBytes ?? 1_048_576;
-  const toolMap = new Map<string, McpTool<any, Auth>>(),
+  const toolMap = new Map<string, AnyMcpTool<Auth>>(),
     resourceMap = new Map<string, McpResource<Auth>>();
   for (const t of config.tools ?? []) {
-    defineTool(t);
+    if (!TOOL_NAME_RE.test(t.name)) throw new Error(`Invalid MCP tool name: "${t.name}"`);
     if (toolMap.has(t.name)) throw new Error(`Duplicate MCP tool: "${t.name}"`);
     toolMap.set(t.name, t);
   }
@@ -267,7 +274,7 @@ export function createMcpHandler<Auth = unknown>(
     const rawBytes = await readBoundedBody(request, maxBodyBytes);
     if (!rawBytes) return rpcErr(413, null, -32600, `Request body exceeds ${maxBodyBytes} bytes`);
 
-    let msg: any;
+    let msg: { jsonrpc?: unknown; id?: string | number | null; method?: unknown; params?: Record<string, unknown> };
     try {
       msg = JSON.parse(new TextDecoder().decode(rawBytes));
     } catch {
@@ -357,7 +364,10 @@ export function createMcpHandler<Auth = unknown>(
         parsedArgs = res.value;
       }
       try {
-        const out = await tool.handler(parsedArgs, { request, auth: authVal });
+        const out = await (tool.handler as (input: unknown, ctx: { request: Request; auth: Auth }) => unknown)(
+          parsedArgs,
+          { request, auth: authVal },
+        );
         return rpcOk(
           id,
           {

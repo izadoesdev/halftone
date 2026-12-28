@@ -354,7 +354,9 @@ export async function* bodyChunks(
     await reader.cancel().catch(() => {});
     try {
       reader.releaseLock();
-    } catch {}
+    } catch {
+      // Lock may already be released after stream cancel.
+    }
   }
 }
 

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomBytes } from "node:crypto";
+import { randomId } from "../core/crypto";
 import { getRequestScope } from "../core/request-scope";
 import { expireCookie, resolveSecrets, signedCookie, type CookieOptions, type SessionContext } from "./session";
 
@@ -22,7 +22,7 @@ export type DraftModeEnableOptions = DraftModeOptions &
 const draftScope = new AsyncLocalStorage<{ enabled: boolean }>();
 let devSecret: string | undefined;
 
-const devFallback = () => (devSecret ??= randomBytes(32).toString("base64url"));
+const devFallback = () => (devSecret ??= randomId(32));
 
 function cookieOpts(options?: DraftCookieOptions): CookieOptions {
   return {

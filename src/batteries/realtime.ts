@@ -148,11 +148,13 @@ function sendWsError(ws: ServerWS, code: string, channel?: string) {
   ws.send(JSON.stringify(channel ? { t: "e", c: channel, code } : { t: "e", code }));
 }
 
+const logRealtimeError = (op: string, err: unknown) => console.error(`[bloodjet/realtime] ${op} failed:`, err);
+
 function runHook<T>(label: string, fn: ((arg: T) => unknown) | undefined, arg: T) {
   if (!fn) return;
   void Promise.resolve()
     .then(() => fn(arg))
-    .catch((err) => console.error(`[bloodjet/realtime] ${label} failed:`, err));
+    .catch((err) => logRealtimeError(label, err));
 }
 
 function extractUserId(auth: unknown): string | undefined {
@@ -581,7 +583,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
           sendWsError(ws, result.code, channel);
         })
         .catch((err) => {
-          console.error("[bloodjet/realtime] join failed:", err);
+          logRealtimeError("join", err);
           if (conn.open) sendWsError(ws, "error", channel);
         });
     } else if (frame.t === "l") {
@@ -605,7 +607,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       void Promise.resolve()
         .then(() => def.opts.onMessage!({ auth: conn.auth, params, data: frame.d, connId: conn.id, reply }))
         .catch((err) => {
-          console.error("[bloodjet/realtime] onMessage failed:", err);
+          logRealtimeError("onMessage", err);
           if (conn.open) sendWsError(ws, "error", channel);
         })
         .finally(() => {
@@ -688,7 +690,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
 
     attach(server) {
       serverRef = server;
-      void getRedis()?.catch((error) => console.error("[bloodjet/realtime] redis connect failed:", error));
+      void getRedis()?.catch((error) => logRealtimeError("redis connect", error));
       if (opts.recheckMs && opts.recheckMs > 0 && !recheckTimer) {
         recheckTimer = setInterval(() => {
           for (const conn of [...connections]) {
@@ -699,7 +701,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
                 .then((allowed) => {
                   if (!allowed && conn.open) leaveChannel(conn, topic, true);
                 })
-                .catch((err) => console.error("[bloodjet/realtime] authorize recheck failed:", err));
+                .catch((err) => logRealtimeError("recheck", err));
             }
           }
         }, opts.recheckMs);
