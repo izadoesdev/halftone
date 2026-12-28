@@ -164,7 +164,7 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
       ],
       pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
-        { path: "/target/[name]/", meta: { title: "Target" }, body: null, render: (req, { params }) => "Hit:" + params.name + new URL(req.url).search },
+        { path: "/target/[name]/", meta: { title: "Target" }, body: null, render: ({ request: req, params }) => "Hit:" + params.name + new URL(req.url).search },
         { path: "/secret/", meta: { title: "Secret" }, body: "Secret" },
       ],
     };`,
@@ -223,10 +223,10 @@ test("optional catch-all [[...slug]] matches empty & deep paths with strict spec
       pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
         { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed:intro" },
-        { path: "/docs/[section]/", meta: { title: "Section" }, body: null, render: (_, { params }) => "Param:" + params.section },
-        { path: "/docs/[...rest]/", meta: { title: "CatchAll" }, body: null, render: (_, { params }) => "Catch:" + params.rest },
-        { path: "/docs/[[...slug]]/", meta: { title: "OptCatchAll" }, body: null, render: (_, { params }) => "Opt:[" + params.slug + "]" },
-        { path: "/wiki/[[...slug]]/", meta: { title: "Wiki" }, body: null, render: (_, { params }) => "Wiki:[" + params.slug + "]" },
+        { path: "/docs/[section]/", meta: { title: "Section" }, body: null, render: ({ params }) => "Param:" + params.section },
+        { path: "/docs/[...rest]/", meta: { title: "CatchAll" }, body: null, render: ({ params }) => "Catch:" + params.rest },
+        { path: "/docs/[[...slug]]/", meta: { title: "OptCatchAll" }, body: null, render: ({ params }) => "Opt:[" + params.slug + "]" },
+        { path: "/wiki/[[...slug]]/", meta: { title: "Wiki" }, body: null, render: ({ params }) => "Wiki:[" + params.slug + "]" },
       ],
     };`,
   );
@@ -292,7 +292,7 @@ test("unauthorized (401) and forbidden (403) symbols work in render, action, and
         { path: "/mw-401/", meta: { title: "MW401" }, body: null, render: () => "ok" },
         { path: "/mw-403/", meta: { title: "MW403" }, body: null, render: () => "ok" },
         { path: "/page-auth/", meta: { title: "Auth" }, body: null,
-          render(req) {
+          render({ request: req }) {
             const q = new URL(req.url).searchParams.get("mode");
             if (q === "401") return unauthorized;
             if (q === "403") return forbidden;
@@ -446,7 +446,7 @@ test("trailingSlash: false serves paths without trailing slash", async () => {
       pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
         { path: "/about/", meta: { title: "About" }, body: "About Page" },
-        { path: "/docs/[[...slug]]/", meta: { title: "Docs" }, body: null, render: (_, { params }) => "Docs:[" + params.slug + "]" },
+        { path: "/docs/[[...slug]]/", meta: { title: "Docs" }, body: null, render: ({ params }) => "Docs:[" + params.slug + "]" },
       ],
     };`,
   );

@@ -13,7 +13,7 @@ const catalogPage: Page = {
   swr: 3600,
   tags: ["catalog"],
   cacheQuery: ["sort"],
-  async render(req) {
+  async render({ request: req }) {
     const sort = new URL(req.url).searchParams.get("sort") ?? "popular";
     const items = await cached(["catalog", sort], () => loadItems(sort), { ttl: "minutes", tags: ["items"] });
     return <main>{items.map((i) => <p key={i.id}>{i.name}</p>)}</main>;

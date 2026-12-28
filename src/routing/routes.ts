@@ -1,3 +1,4 @@
+import { PageContext, renderView, pageContexts } from "../core/page-context";
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { h, isValidElement, type ComponentChildren, type ComponentType } from "preact";
@@ -105,8 +106,8 @@ type PageModule = Partial<Omit<Page, "path" | "body" | "meta" | "head">> & {
   default?: unknown;
   body?: ComponentChildren;
   live?: boolean;
-  meta?: Metadata | ((params: Record<string, string | string[]>) => Metadata);
-  head?: ComponentChildren | ((params: Record<string, string | string[]>) => ComponentChildren);
+  meta?: Metadata | ((context: Context) => Metadata);
+  head?: ComponentChildren | ((context: Context) => ComponentChildren);
   staticParams?: () => unknown;
   dynamicParams?: boolean;
 };
@@ -375,12 +376,15 @@ function rankSegments(segments: readonly RouteSegment[]): string {
     .join("\0");
 }
 
-function makeStatusView(component: AnyComponent, status: number, url: string): View {
+const buildContextFor = (path: string, params?: Record<string, string | string[]>) =>
+  new PageContext(new Request("http://bloodjet.local" + encodeURI(path)), params) as unknown as Context;
+
+function makeStatusView(component: AnyComponent, status: number, context: Context): View {
   return {
     status,
     headers: { "Cache-Control": "no-store" },
     meta: { robots: { index: false } },
-    body: h(component, { path: URL.parse(url)?.pathname ?? "/" }),
+    body: renderView(component, context, URL.parse(context.request.url)?.pathname ?? "/"),
   };
 }
 
@@ -493,13 +497,13 @@ function createStaticPage(
   path: string,
   mod: PageModule,
   reply: unknown,
-  params: Record<string, string | string[]>,
+  context: Context,
   layout: Page["layout"],
   sourceFiles?: readonly string[],
 ): Page {
   const view = isViewObject(reply) ? reply : undefined;
-  const metaVal = typeof mod.meta === "function" ? mod.meta(params) : mod.meta;
-  const headVal = typeof mod.head === "function" ? mod.head(params) : mod.head;
+  const metaVal = typeof mod.meta === "function" ? mod.meta(context) : mod.meta;
+  const headVal = typeof mod.head === "function" ? mod.head(context) : mod.head;
   const page: Page = {
     path,
     style: mod.style,
@@ -512,46 +516,52 @@ function createStaticPage(
     body: view ? view.body : (reply as ComponentChildren),
   };
   if (sourceFiles) pageSources.set(page, sourceFiles);
+  pageContexts.set(page, context as unknown as PageContext);
   return page;
 }
 
 function createLivePage(
   urlPath: string,
   mod: PageModule,
-  invoke: (req: Request, ctx: Context) => unknown,
+  invoke: (context: Context) => unknown,
   scope: InheritedScope,
   layout: Page["layout"],
   sourceFiles: readonly string[],
 ): Page {
   const defaultFn = typeof mod.default === "function" ? (mod.default as () => ComponentChildren) : undefined;
-  const render: NonNullable<Page["render"]> = (req, ctx) => {
-    const rawParams = ctx.params as Record<string, string | string[]>;
-    const dynMeta = typeof mod.meta === "function" ? mod.meta(rawParams) : undefined;
-    const dynHead = typeof mod.head === "function" ? mod.head(rawParams) : undefined;
-
-    const finalize = (reply: unknown): ComponentChildren | View | Response | StatusSymbol => {
-      if (reply === notFound) return scope.notFound ? makeStatusView(scope.notFound.component, 404, req.url) : notFound;
-      if (reply === unauthorized) {
-        return scope.unauthorized ? makeStatusView(scope.unauthorized.component, 401, req.url) : unauthorized;
-      }
-      if (reply === forbidden) {
-        return scope.forbidden ? makeStatusView(scope.forbidden.component, 403, req.url) : forbidden;
-      }
-      if (reply instanceof Response) return reply;
-      if (isViewObject(reply)) {
-        return { ...reply, meta: dynMeta ? { ...dynMeta, ...reply.meta } : reply.meta, head: reply.head ?? dynHead };
-      }
-      if (dynMeta || dynHead !== undefined) {
-        return { body: reply as ComponentChildren, meta: dynMeta, head: dynHead };
-      }
-      return reply as ComponentChildren;
-    };
-
-    const result = invoke(req, ctx);
-    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-      return (result as Promise<unknown>).then(finalize);
+  const metaFn = typeof mod.meta === "function" ? mod.meta : undefined;
+  const headFn = typeof mod.head === "function" ? mod.head : undefined;
+  const finalize = (
+    reply: unknown,
+    context: Context,
+    dynMeta?: Metadata,
+    dynHead?: ComponentChildren,
+  ): ComponentChildren | View | Response | StatusSymbol => {
+    const statusCode = reply === notFound ? 404 : reply === unauthorized ? 401 : reply === forbidden ? 403 : 0;
+    if (statusCode) {
+      const boundary = statusCode === 404 ? scope.notFound : statusCode === 401 ? scope.unauthorized : scope.forbidden;
+      return boundary ? makeStatusView(boundary.component, statusCode, context) : (reply as StatusSymbol);
     }
-    return finalize(result);
+    if (reply instanceof Response) return reply;
+    if (isViewObject(reply)) {
+      if (!dynMeta && !dynHead) return reply;
+      return {
+        ...reply,
+        meta: dynMeta ? { ...dynMeta, ...reply.meta } : reply.meta,
+        head: dynHead && reply.head ? [dynHead, reply.head] : (reply.head ?? dynHead),
+      };
+    }
+    return dynMeta || dynHead
+      ? { body: reply as ComponentChildren, meta: dynMeta, head: dynHead }
+      : (reply as ComponentChildren);
+  };
+  const render: NonNullable<Page["render"]> = (context) => {
+    const dynMeta = metaFn?.(context);
+    const dynHead = headFn?.(context);
+    const result = invoke(context);
+    return result && typeof (result as PromiseLike<unknown>).then === "function"
+      ? (result as Promise<unknown>).then((r) => finalize(r, context, dynMeta, dynHead))
+      : finalize(result, context, dynMeta, dynHead);
   };
 
   let fallbackBody: ComponentChildren = mod.body ?? null;
@@ -559,8 +569,7 @@ function createLivePage(
     fallbackBody = defaultFn ? defaultFn() : (mod.default as ComponentChildren);
   }
 
-  const errorBoundary: Page["error"] =
-    mod.error ?? (scope.error ? ({ error }) => h(scope.error!.component, { error, path: urlPath }) : undefined);
+  const errorBoundary: Page["error"] = mod.error ?? scope.error?.component;
 
   const page: Page = {
     path: urlPath,
@@ -774,12 +783,17 @@ export async function compileFileRoutes(
     if (mod.default === undefined) {
       throw new Error(`Error page "${rel}" must have a default export`);
     }
+    const errorContext = buildContextFor(`/${code}`);
     const body =
       typeof mod.default === "function"
-        ? h(mod.default as AnyComponent, {
-            ...(code === "500" ? { error: new Error("Internal Server Error") } : {}),
-            path: `/${code}`,
-          })
+        ? renderView(
+            mod.default,
+            errorContext,
+            `/${code}`,
+            undefined,
+            undefined,
+            bareByDefault ? new Error(defaultTitle) : undefined,
+          )
         : (mod.default as ComponentChildren);
     const resolvedLayout =
       bareByDefault && mod.layout === undefined
@@ -789,7 +803,10 @@ export async function compileFileRoutes(
     const errSub = code === "500" ? 0 : code === "404" ? 1 : code === "401" ? 2 : 3;
     recordClaim(0, errSub, `/${code}`, rel);
     errorPages[code] = rel;
-    const page = createStaticPage(`/${code}`, mod, body, {}, resolvedLayout.layout, [file, ...resolvedLayout.files]);
+    const page = createStaticPage(`/${code}`, mod, body, errorContext, resolvedLayout.layout, [
+      file,
+      ...resolvedLayout.files,
+    ]);
     page.meta = typeof mod.meta === "object" && mod.meta ? mod.meta : { title: defaultTitle };
     orderedPages.push({ order: 0, sub: errSub, page });
     recordManifest(
@@ -920,8 +937,8 @@ export async function compileFileRoutes(
           const defaultFn =
             typeof mod.default === "function" ? (mod.default as (...a: unknown[]) => unknown) : undefined;
           const hasRender = typeof mod.render === "function";
-          const invoke = (req: Request, ctx: Context) =>
-            hasRender ? mod.render!(req, ctx) : defaultFn ? defaultFn(req, ctx) : mod.default;
+          const invoke = (context: Context) =>
+            hasRender ? mod.render!(context) : defaultFn ? defaultFn(context) : mod.default;
 
           const sourceFiles = [
             pageFile,
@@ -960,16 +977,15 @@ export async function compileFileRoutes(
               const sIdx = sub++;
               recordClaim(ord, sIdx, concretePath, rel);
               staticPaths.push(concretePath);
-              const req = new Request("http://bloodjet.local" + encodeURI(concretePath));
-              const ctx = { params, cookies: new Bun.CookieMap(), locals: {} } as unknown as Context;
-              const reply = await invoke(req, ctx);
+              const buildContext = buildContextFor(concretePath, params);
+              const reply = await invoke(buildContext);
               if (reply instanceof Response || typeof reply === "symbol") {
                 throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
               }
               pushPage({
                 order: ord,
                 sub: sIdx,
-                page: createStaticPage(concretePath, mod, reply, params, resolvedLayout.layout, sourceFiles),
+                page: createStaticPage(concretePath, mod, reply, buildContext, resolvedLayout.layout, sourceFiles),
               });
               modeReasons.set(concretePath, "static: staticParams");
             }
@@ -1000,11 +1016,12 @@ export async function compileFileRoutes(
                 page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
               });
             } else {
-              const reply = defaultFn ? defaultFn() : mod.default;
+              const buildContext = buildContextFor(urlPath);
+              const reply = defaultFn ? defaultFn(buildContext) : mod.default;
               pushPage({
                 order: ord,
                 sub: sIdx,
-                page: createStaticPage(urlPath, mod, reply, {}, resolvedLayout.layout, sourceFiles),
+                page: createStaticPage(urlPath, mod, reply, buildContext, resolvedLayout.layout, sourceFiles),
               });
             }
             modeReasons.set(urlPath, modeReason);

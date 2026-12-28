@@ -735,7 +735,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
               meta: { title: "News" },
               body: null,
               revalidate: 60,
-              render(req) { return <main>n={st.incPlain()} q={new URL(req.url).search}</main>; },
+              render({ request: req }) { return <main>n={st.incPlain()} q={new URL(req.url).search}</main>; },
             },
             {
               path: "/search/",
@@ -743,7 +743,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
               body: null,
               revalidate: 60,
               cacheQuery: ["page", "sort"],
-              render(req) { return <main>s={st.incSearch()} q={new URL(req.url).search}</main>; },
+              render({ request: req }) { return <main>s={st.incSearch()} q={new URL(req.url).search}</main>; },
             },
           ],
         };`,
@@ -816,7 +816,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
               path: "/leak-cookie/",
               meta: { title: "LeakCookie" },
               body: null,
-              async render(_, ctx) {
+              async render(ctx) {
                 const v = await cached("bad-cookie", () => ctx.cookies.get("u") ?? "none");
                 return <p>{v}</p>;
               },
@@ -825,7 +825,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
               path: "/leak-locals/",
               meta: { title: "LeakLocals" },
               body: null,
-              async render(_, ctx) {
+              async render(ctx) {
                 const v = await cached("bad-locals", () => String(ctx.locals.user));
                 return <p>{v}</p>;
               },
@@ -834,7 +834,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
               path: "/dedupe-iso/",
               meta: { title: "DedupeIso" },
               body: null,
-              async render(_, ctx) {
+              async render(ctx) {
                 let dCalls = 0;
                 const u1 = await dedupe("me", () => { dCalls++; return String(ctx.locals.user); });
                 const u2 = await dedupe("me", () => { dCalls++; return "SHOULD-NOT-RUN"; });
@@ -962,7 +962,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
             swr: 3600,
             tags: ["catalog", "has space", "ok-tag"],
             cacheQuery: ["p"],
-            render(req) { return <p>origin={new URL(req.url).origin} q={new URL(req.url).search}</p>; },
+            render({ request: req }) { return <p>origin={new URL(req.url).origin} q={new URL(req.url).search}</p>; },
           },
           {
             path: "/vary-star/",

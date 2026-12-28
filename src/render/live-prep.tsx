@@ -152,6 +152,7 @@ export type Live = {
   signal?: AbortSignal;
   /** Visitor request + context when rendering a live page (omitted during anonymous shared shell capture). */
   visitor?: { request: Request; context: Context };
+  context?: Context;
   prepared?: PreparedLive;
   nonce?: string;
   runDefer?: <T>(fn: () => T) => T;
@@ -181,6 +182,8 @@ export function renderLiveSync(
     locale,
     view.body,
     prep.nav && { ...prep.nav, search: live.search, params: live.params },
+    live.visitor?.context ?? live.context,
+    live.params,
   );
   let bodyHtml: string;
   const counts = prep.counts;

@@ -637,7 +637,7 @@ describe("Full-stack integration & lazy-loading", () => {
             path: "/",
             meta: { title: "Workspace" },
             body: null,
-            render: (_, { result }: any) => (
+            render: ({ result }) => (
               <main>
                 <form method="post">
                   <input type="hidden" name="_action" value="add" />
@@ -670,7 +670,7 @@ describe("Full-stack integration & lazy-loading", () => {
             path: "/admin/",
             meta: { title: "Admin", robots: { index: false } },
             body: null,
-            render: (_, { locals }: any) => <p data-user={locals.user}>{Bun.CSRF.generate(SECRET, { sessionId: String(locals.user) })}</p>,
+            render: ({ locals }) => <p data-user={locals.user}>{Bun.CSRF.generate(SECRET, { sessionId: String(locals.user) })}</p>,
             action: formAction(
               (d) => ({ msg: String(d.msg ?? "") }),
               ({ msg }, { locals }) => { secretActionRuns++; void msg; void locals.user; },
@@ -682,7 +682,7 @@ describe("Full-stack integration & lazy-loading", () => {
             meta: { title: "Shared" },
             body: null,
             revalidate: 60,
-            render: (_, { result }: any) => <p>R{++sharedRenders}:{result?.errors?.name?.[0] ?? "ok"}</p>,
+            render: ({ result }) => <p>R{++sharedRenders}:{result?.errors?.name?.[0] ?? "ok"}</p>,
             action: formAction((d) => (d.name ? { name: String(d.name) } : fail({ name: "Name needed" })), () => undefined),
           },
         ],
@@ -940,7 +940,7 @@ describe("Shortest-path <Form>, PRG flash, content-hashed _token, single-flight 
           {
             path: "/",
             meta: { title: "Create" },
-            render: (_: Request, { result }: Context<string, FormResult>) => (
+            render: ({ result }) => (
               <main>
                 {result?.ok && <p id="flash">Saved:{result.action ?? "default"}</p>}
                 <Form encType="multipart/form-data">
@@ -992,7 +992,7 @@ describe("Shortest-path <Form>, PRG flash, content-hashed _token, single-flight 
           {
             path: "/multi/",
             meta: { title: "Multi" },
-            render: (_: Request, { result }: Context<string, FormResult>) => (
+            render: ({ result }) => (
               <main>
                 {result?.ok && <p id="flash">Done:{result.action}</p>}
                 <Form>
@@ -1017,7 +1017,7 @@ describe("Shortest-path <Form>, PRG flash, content-hashed _token, single-flight 
             path: "/cached/",
             meta: { title: "Cached" },
             revalidate: 60,
-            render: (_: Request, { result }: Context<string, FormResult>) => (
+            render: ({ result }) => (
               <main>
                 {result?.ok && <p id="flash">CachedSaved</p>}
                 <Form><input name="q" /><button>Go</button></Form>
@@ -1337,7 +1337,7 @@ describe("Real Chromium browser E2E (JavaScript OFF and JavaScript ON)", () => {
           {
             path: "/",
             meta: { title: "Bookings" },
-            render: (_: Request, { result }: Context<string, FormResult>) => (
+            render: ({ result }) => (
               <main>
                 <script dangerouslySetInnerHTML={{ __html: "window.__pageScriptRan = true;" }} />
                 {result?.ok && <p id="flash">Thanks, booking saved!</p>}

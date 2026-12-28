@@ -375,7 +375,7 @@ const site: Site = {
     { path: "/", body: <main><h1>Home</h1></main> },
     {
       path: "/posts/[slug]/",
-      render: (_req, ctx) => ({
+      render: (ctx) => ({
         meta: { title: "Post " + ctx.params.slug, description: "x".repeat(2000) },
         body: <main><h1>{ctx.params.slug}</h1></main>,
       }),
@@ -383,7 +383,7 @@ const site: Site = {
     {
       path: "/cached/[id]/",
       revalidate: 60,
-      render: (_req, ctx) => ({
+      render: (ctx) => ({
         meta: { title: "Cached " + ctx.params.id },
         body: <main><h1>{ctx.params.id}</h1></main>,
       }),
@@ -583,7 +583,7 @@ const site: Site = {
     { path: "/ja/", meta: { title: "こんにちは世界" }, body: <main><h1>JA</h1></main> },
     {
       path: "/posts/[slug]/",
-      render: (_req, ctx) => ({
+      render: (ctx) => ({
         meta: { title: "مرحبا " + ctx.params.slug },
         body: <main><h1>{ctx.params.slug}</h1></main>,
       }),

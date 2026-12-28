@@ -41,7 +41,7 @@ export function staticParams() {
   return list.map((slug) => ({ slug }));
 }
 export const meta = ({ slug }: any) => ({ title: "Post " + slug });
-export default function Post(_req: Request, ctx: any) { return <h1>Post:{ctx.params.slug}</h1>; }\n`,
+export default function Post(ctx: any) { return <h1>Post:{ctx.params.slug}</h1>; }\n`,
     );
     for (let i = 0; i < 30; i++) {
       mkdirSync(join(dir, `routes/p${i}`), { recursive: true });

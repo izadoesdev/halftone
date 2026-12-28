@@ -80,7 +80,7 @@ test("sitemaps emit true lastmod, dynamic params, images, hreflang, omit noindex
             ],
           },
           body: null,
-          render: (_, { params }) => <h1>{params.slug}</h1>,
+          render: ({ params }) => <h1>{params.slug}</h1>,
         },
         {
           path: "/secret/",

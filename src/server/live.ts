@@ -1,3 +1,4 @@
+import { PageContext, renderView } from "../core/page-context";
 import { resolve } from "node:path";
 import { type ComponentType, Fragment, h, isValidElement } from "preact";
 import {
@@ -85,7 +86,6 @@ export { enablePeers, type Route, requestIp, setPeer } from "./request-context";
 
 const NS = "X-Content-Type-Options";
 const NOINDEX = "noindex, nofollow";
-const emptyLocals: Record<string, unknown> = Object.freeze({});
 const emptyParams: Params = {};
 type NavHooks = {
   Provider: NavProvider;
@@ -203,9 +203,9 @@ function createStreamingLoadingView(
 const resolvePagePath = (page: Page, config: ResolvedConfig, url: string) =>
   page.path.includes("[") ? stripBasePath(pathnameOf(url), config.basePath) : page.path;
 
-const errorViewOf = (env: PageEnv, err: unknown): View => ({
+const errorViewOf = (env: PageEnv, err: unknown, context?: Context): View => ({
   status: 500,
-  body: h(env.page.error!, { error: redactErrorForView(err) }),
+  body: renderView(env.page.error!, context, env.page.path, undefined, undefined, redactErrorForView(err)),
 });
 
 const reportErr = (env: PageEnv, src: "page" | "action" | "revalidate", err: unknown, req?: Request) =>
@@ -238,6 +238,7 @@ function renderHtml(
   visitor?: { request: Request; context: Context },
   nonce?: string,
   params?: Params,
+  layoutContext?: Context,
 ): PageDoc | Promise<PageDoc> {
   const path = resolvePagePath(env.page, env.config, req.url);
   const qIdx = env.nav ? req.url.indexOf("?") : -1;
@@ -251,6 +252,7 @@ function renderHtml(
     stream,
     signal: req.signal,
     visitor,
+    context: layoutContext,
     prepared: env.prepared,
     nonce,
     ...(env.nav ? { search: qIdx === -1 ? "" : req.url.slice(qIdx) } : undefined),
@@ -270,7 +272,15 @@ function renderHtml(
     if (ctrlFlow(err, toStatus)) throw err;
     reportErr(env, "page", err, req);
     console.error(redactError(err));
-    const fb: Live = { view: errorViewOf(env, err), path, keys, ids, dev, stream: false, prepared };
+    const fb: Live = {
+      view: errorViewOf(env, err, visitor?.context ?? layoutContext),
+      path,
+      keys,
+      ids,
+      dev,
+      stream: false,
+      prepared,
+    };
     return document(root, site, page, manifest, undefined, fb).then(({ html }) => check({ html: html!, status: 500 }));
   };
   try {
@@ -299,13 +309,13 @@ function runRender(
     reportErr(env, errorSource, err, req);
     if (page.error) {
       console.error(redactError(err));
-      return errorViewOf(env, err);
+      return errorViewOf(env, err, value);
     }
     throw err;
   };
   let reply: unknown;
   try {
-    reply = page.render!(req, value);
+    reply = page.render!(value);
   } catch (err) {
     return onErr(err);
   }
@@ -507,17 +517,14 @@ function renderFresh(
     : sendReply(env, reply, req, cur, flush, visitor, statusOverride, explicitMd, negotiatedMd);
 }
 
-const anonymousCtx = (env: PageEnv, params: Params, result?: unknown): Context => ({
-  params: params as Record<string, string>,
-  locals: emptyLocals,
-  result,
-  get log() {
-    return env.obs?.getLogger() ?? noLog;
-  },
-  get cookies(): never {
-    throw new Error(`${env.page.path} is shared between visitors by revalidate and cannot use cookies`);
-  },
-});
+const anonymousCtx = (env: PageEnv, request: Request, params: Params, result?: unknown): Context =>
+  new PageContext(
+    request,
+    params as Record<string, string | string[]>,
+    env.page.path,
+    env.obs ? () => env.obs!.getLogger() : undefined,
+    result,
+  ) as unknown as Context;
 
 const jsonRes = (body: unknown, status = 200) => Response.json(body, { status, headers: NO_STORE });
 
@@ -572,10 +579,11 @@ function createFormAction(env: PageEnv, action: NonNullable<Page["action"]>): Ha
         }
         if (json) return finish(jsonRes(result, failStatus ?? 200));
         if (page.revalidate && !cur.value.draft) {
+          const anonymousRequest = new Request(req.url);
           return renderFresh(
             env,
-            new Request(req.url),
-            { value: anonymousCtx(env, params, result), send: (r) => cur.send(r) },
+            anonymousRequest,
+            { value: anonymousCtx(env, anonymousRequest, params, result), send: (r) => cur.send(r) },
             !passed,
             req,
             failStatus,
@@ -653,9 +661,21 @@ function pageRoute(
             Promise.resolve(
               staticPersonal
                 ? { body: page.body }
-                : runRender(env, req, anonymousCtx(env, params), false, "revalidate"),
+                : runRender(env, req, anonymousCtx(env, req, params ?? emptyParams), false, "revalidate"),
             ),
-          (view, req, params) => Promise.resolve(renderHtml(env, view, req, false, undefined, undefined, params)),
+          (view, req, params) =>
+            Promise.resolve(
+              renderHtml(
+                env,
+                view,
+                req,
+                false,
+                undefined,
+                undefined,
+                params,
+                anonymousCtx(env, req, params ?? emptyParams),
+              ),
+            ),
           config,
           {
             ...env,

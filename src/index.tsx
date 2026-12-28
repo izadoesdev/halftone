@@ -115,8 +115,12 @@ export interface Context<
   Result = unknown,
   Locals extends Record<string, unknown> = Record<string, unknown>,
 > {
+  /** The incoming HTTP Request. */
+  request: Request;
   /** Decoded values for the [name], [[name]], [...name], and [[...name]] segments of the path. */
   params: ContextParams<Params>;
+  /** Query string parameters as a plain object (repeated keys as string[]). */
+  searchParams: Record<string, string | string[] | undefined>;
   /** Changes are sent with the response. */
   cookies: Bun.CookieMap;
   /** Per-request values set by site middleware. */
@@ -131,7 +135,17 @@ export interface Context<
 }
 
 /** Shared wrapper around a page's body. */
-export type Layout = ComponentType<{ path: string; locale: string; children: ComponentChildren }> & {
+export type Layout = ComponentType<{
+  path: string;
+  locale: string;
+  params: Record<string, string | string[]>;
+  searchParams?: Record<string, string | string[] | undefined>;
+  request?: Request;
+  cookies?: Bun.CookieMap;
+  locals?: Record<string, unknown>;
+  result?: unknown;
+  children: ComponentChildren;
+}> & {
   meta?: Metadata;
   style?: StyleInput;
 };
@@ -231,7 +245,7 @@ export interface Page {
   /** Static HTML, also the fallback for a live route (optional on live pages). */
   body?: ComponentChildren;
   /** Server rendering on Bun, private to each request unless revalidate is set. */
-  render?(request: Request, context: Context): Reply | Promise<Reply>;
+  render?(context: Context): Reply | Promise<Reply>;
   /** Handle a form posted to this page. Return data to render it, or nothing to reload the page. */
   action?(request: Request, context: Context): unknown;
   /** Share one rendered page between visitors and refresh it in the background after this many seconds. */

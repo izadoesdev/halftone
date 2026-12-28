@@ -189,7 +189,7 @@ export default () => <p class={s.otherOnly}>Other</p>;\n`,
     `import s from "./item.module.css";
 import { SharedCard } from "../../../ui/c";
 export const meta = { title: "Item" };
-export function render(_req: Request, ctx: any) {
+export function render(ctx: any) {
   return <article><h2 id="item-banner" class={s.banner}>Item {ctx.params.id}</h2><SharedCard label="Live Item" /></article>;
 }\n`,
   );
@@ -200,7 +200,7 @@ export function render(_req: Request, ctx: any) {
     join(dir, "routes/docs/[...slug]/page.tsx"),
     `import s from "./docs.module.css";
 export const meta = { title: "Docs" };
-export function render(_req: Request, ctx: any) {
+export function render(ctx: any) {
   return <div id="doc-body" class={s.docBody}>Docs {ctx.params.slug}</div>;
 }\n`,
   );
@@ -712,7 +712,7 @@ export default ({ children }: any) => <main id="shell" class={s.k}>{children}</m
     writeFileSync(
       join(dir, "routes/e/[id]/page.tsx"),
       `import s from "../e.module.css";
-export default (_: Request, { params }: any) => <h1 class={s.k}>{params.id}</h1>;\n`,
+export default ({ params }: any) => <h1 class={s.k}>{params.id}</h1>;\n`,
     );
 
     // /dyn/[id]/ loads CSS via request-time computed import() -> dev must warn once naming the file & fix
@@ -723,7 +723,7 @@ export default (_: Request, { params }: any) => <h1 class={s.k}>{params.id}</h1>
     );
     writeFileSync(
       join(dir, "routes/dyn/[id]/page.tsx"),
-      `export default async function Dyn(_: Request, { params }: any) {
+      `export default async function Dyn({ params }: any) {
   const m = await import(["..", "..", "..", "ui", params.id + ".tsx"].join("/"));
   return <m.Late />;
 }\n`,
@@ -814,7 +814,7 @@ export default (_: Request, { params }: any) => <h1 class={s.k}>{params.id}</h1>
     writeFileSync(join(dir, "routes/live-p/live.css"), ".live-plain { margin: 24.125px; }\n");
     writeFileSync(
       join(dir, "routes/live-p/[id]/page.tsx"),
-      `import "../live.css"; export default (_: Request, { params }: any) => <p class="live-plain">{params.id}</p>;\n`,
+      `import "../live.css"; export default ({ params }: any) => <p class="live-plain">{params.id}</p>;\n`,
     );
 
     writeFileSync(join(dir, "routes/nf-plain.css"), ".nf-plain { margin: 25.125px; }\n");
@@ -975,7 +975,7 @@ export default { origin: "https://sp.test", pages: [{ path: "/", meta: { title: 
       writeFileSync(join(dir, "routes/e/e.module.css"), ".e { color: rgb(15, 160, 220); }\n");
       writeFileSync(
         join(dir, "routes/e/[id]/page.tsx"),
-        `import s from "../e.module.css"; export default (_: Request, { params }: any) => <div id="e-box" class={s.e + " only-b"}>{params.id}</div>;\n`,
+        `import s from "../e.module.css"; export default ({ params }: any) => <div id="e-box" class={s.e + " only-b"}>{params.id}</div>;\n`,
       );
 
       await publish(dir);

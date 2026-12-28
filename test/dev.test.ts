@@ -121,7 +121,7 @@ test("dev retries edits during compilation and lets an in-flight render finish o
       const value = await Bun.file(import.meta.dir + "/data.txt").text();
       gates.building.resolve();
       await gates.resume.promise;
-      export default { pages: [{ path: "/", meta: { title: "Test" }, body: value, async render(req) {
+      export default { pages: [{ path: "/", meta: { title: "Test" }, body: value, async render({ request: req }) {
         if (new URL(req.url).search) {
           gates.rendering.resolve();
           await gates.finish.promise;
@@ -186,7 +186,7 @@ test("dev and production reject request-only assets without leaking a private re
   await write("private.txt", "Only on the server");
   await write(
     "site.tsx",
-    `export default { pages: [{ path: "/", meta: { title: "Test" }, body: "Fallback", render(request) {
+    `export default { pages: [{ path: "/", meta: { title: "Test" }, body: "Fallback", render({ request }) {
       return new URL(request.url).search ? <a download href="./private.txt"/> : "Personal";
     }}] }`,
   );

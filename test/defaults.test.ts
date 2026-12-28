@@ -947,7 +947,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
             {
               path: "/posts/[slug]",
               meta: { title: "Post", description: "Post" },
-              render: (_req, { params }) => <h1>Post {params.slug}</h1>,
+              render: ({ params }) => <h1>Post {params.slug}</h1>,
             },
           ],
         } satisfies Site;`,

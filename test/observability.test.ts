@@ -163,7 +163,7 @@ test("request IDs, health & readiness, ctx.log/useLogger across Defer/after, Evl
           {
             path: "/page-boom/",
             body: <main>Fallback</main>,
-            render(_req, ctx) { ctx.log.set({ userId: "u_9" }); throw new CustomAppError("page-boom"); },
+            render(ctx) { ctx.log.set({ userId: "u_9" }); throw new CustomAppError("page-boom"); },
           },
           {
             path: "/prim-boom/",
@@ -367,7 +367,7 @@ test("errors inside onError (sync, async, recursive, slow, concurrent) never cra
         observability: { silent: true, onError: (e) => (globalThis as any).__hookStress(e) },
         pages: [
           { path: "/", body: <main>Ok</main> },
-          { path: "/fail/", body: <main>Fail</main>, render(req) { throw new Error(new URL(req.url).searchParams.get("k") ?? "err"); } },
+          { path: "/fail/", body: <main>Fail</main>, render({ request: req }) { throw new Error(new URL(req.url).searchParams.get("k") ?? "err"); } },
         ],
       } satisfies Site;
     `,
@@ -918,7 +918,7 @@ test("real evlog integration runs in CI (optional peer + devDep): wide events, r
           { path: "/", body: <main>static home</main> },
           {
             path: "/live/",
-            render: async (_p, ctx) => {
+            render: async (ctx) => {
               ctx.log.set({ section: "dashboard" });
               return <main>live</main>;
             },

@@ -168,7 +168,7 @@ export default {
     {
       path: "/cond",
       meta: { title: "Conditional" },
-      render: (req: Request) => {
+      render: ({ request: req }) => {
         const on = new URL(req.url).searchParams.get("live") === "1";
         return (
           <main>

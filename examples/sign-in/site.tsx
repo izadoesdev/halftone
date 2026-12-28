@@ -21,7 +21,7 @@ export default {
       path: "/login/",
       meta: { title: "Sign in" },
       body: null,
-      render: (_request: Request, { result }: Context<string, { error?: string }>) => {
+      render: ({ result }: Context<string, { error?: string }>) => {
         return (
           <main>
             <h1>Sign in</h1>
@@ -79,7 +79,7 @@ export default {
       path: "/account/",
       meta: { title: "Account", robots: { index: false } },
       body: null,
-      async render(request: Request) {
+      async render({ request }: Context) {
         const auth = await getAuth();
         const session = await auth.api.getSession({ headers: request.headers });
         if (!session) return unauthorized;

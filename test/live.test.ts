@@ -30,12 +30,12 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     export default { origin: "https://example.org", layout: ({path, children}) => <main data-path={path}>{children}</main>, pages: [
       { path: "/", meta: { title: "Home" }, body: "Home" },
       { path: "/shows/new/", meta: { title: "New" }, body: "Add a show" },
-      { path: "/shows/[city]/", meta: { title: "Show" }, body: null, render(request, { params }) {
+      { path: "/shows/[city]/", meta: { title: "Show" }, body: null, render({ request, params }) {
         if (params.city === "nowhere") return notFound;
         return { meta: { title: params.city + " & co", description: "In " + params.city }, status: 203,
           headers: [["X-City", "yes"], ["Vary", "Cookie"], ["Set-Cookie", "a=1"], ["Set-Cookie", "b=2"]], body: <h1>{params.city}</h1> };
       }},
-      { path: "/[team]/new/", meta: { title: "Team" }, body: null, render: (request, { params }) => params.team },
+      { path: "/[team]/new/", meta: { title: "Team" }, body: null, render: ({ request, params }) => params.team },
       { path: "/404", meta: { title: "Missing" }, body: "Nothing here" },
     ]}`,
   );
@@ -72,7 +72,7 @@ test("forms work without JavaScript, keep errors on the page and reject other si
     "site.tsx",
     `import { redirect } from "bloodjet";
     export default { pages: [{ path: "/", meta: { title: "Guests" }, body: null,
-      render: (request, { cookies, result }) => <p>{result?.error ?? "Hello " + (cookies.get("name") ?? "stranger")}</p>,
+      render: ({ request, cookies, result }) => <p>{result?.error ?? "Hello " + (cookies.get("name") ?? "stranger")}</p>,
       async action(request, { cookies }) {
         const name = (await request.formData()).get("name");
         if (name === "away") return redirect("/elsewhere/");
@@ -114,14 +114,14 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     await write(
       "site.tsx",
       `const state = globalThis[import.meta.dir];
-      export default { pages: [{ path: "/", meta: { title: "News" }, body: null, revalidate: 0.15, cacheQuery: ["q"], async render(request, context) {
+      export default { pages: [{ path: "/", meta: { title: "News" }, body: null, revalidate: 0.15, cacheQuery: ["q"], async render(context) { const { request } = context;
         const count = ++state.renders;
         state.headers += request.headers.get("cookie") ?? "";
         await Bun.sleep(5);
         if (state.fail) throw Error("Feed is down");
         return { status: state.status, body: "Render " + count + new URL(request.url).search + (context.result ?? "") };
       }, action: async request => (await request.text()) || undefined },
-      { path: "/private/", meta: { title: "" }, body: null, revalidate: 1, render: (request, { cookies }) => cookies.get("a") },
+      { path: "/private/", meta: { title: "" }, body: null, revalidate: 1, render: ({ request, cookies }) => cookies.get("a") },
       { path: "/cookie-hdr/", meta: { title: "" }, body: null, revalidate: 1, render: () => ({ headers: { "Set-Cookie": "leak=1" }, body: "bad" }) }]}`,
     );
     await publish(root);
@@ -282,7 +282,7 @@ test("a slow part streams after the page, brings its islands and waits its turn 
     const Tag = enhance(import.meta, ({ name }) => <b>{name}</b>, "./tag.ts");
     const Theme = createContext("light");
     const Themed = () => <i>{useContext(Theme)}</i>;
-    const slow = (request) => <Theme.Provider value="dark"><h1>Shell</h1>
+    const slow = ({ request } = {}) => <Theme.Provider value="dark"><h1>Shell</h1>
       <Defer fallback={<p>Loading</p>}>{async () => {
         await Bun.sleep(120);
         return <><Tag name="<Slow>"/><Themed/><Defer fallback="Inner">{async () => <em>Nested</em>}</Defer></>;
@@ -502,9 +502,9 @@ test("middleware guards live pages and endpoints, passes locals, sets cookies an
       pages: [
         { path: "/", meta: { title: "Home" }, body: "Static" },
         { path: "/login/", meta: { title: "Login" }, body: "Please sign in" },
-        { path: "/app/", meta: { title: "App" }, body: null, render: (_, { locals }) => "User:" + locals.user },
+        { path: "/app/", meta: { title: "App" }, body: null, render: ({ locals }) => "User:" + locals.user },
         { path: "/hidden/", meta: { title: "Hidden" }, body: null, render: () => "Secret" },
-        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: (_, { locals }) => "Shared:" + String(locals.user) },
+        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: ({ locals }) => "Shared:" + String(locals.user) },
         { path: "/404", meta: { title: "Missing" }, body: "Custom 404" },
       ],
     };`,
@@ -571,8 +571,8 @@ test("catch-all routes match multi-segment pages and endpoints with proper prece
       pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
         { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed intro" },
-        { path: "/docs/[section]/", meta: { title: "Section" }, body: null, render: (_, { params }) => "Section:" + params.section },
-        { path: "/docs/[...slug]/", meta: { title: "Docs" }, body: null, render: (_, { params }) => "Catch:" + params.slug },
+        { path: "/docs/[section]/", meta: { title: "Section" }, body: null, render: ({ params }) => "Section:" + params.section },
+        { path: "/docs/[...slug]/", meta: { title: "Docs" }, body: null, render: ({ params }) => "Catch:" + params.slug },
         { path: "/404", meta: { title: "404" }, body: "Not here" },
       ],
     };`,
@@ -677,7 +677,7 @@ test("starter passes bloodjet check after adding routes/blog/page.tsx, a form, a
     `import { redirect, type Context } from "bloodjet";
 import { fail, Form, formAction, type FormResult } from "bloodjet/forms";
 export const meta = { title: "Blog" };
-export default function Blog(_req: Request, { result }: Context<string, FormResult>) {
+export default function Blog({ result }: Context<string, FormResult>) {
   return <main><h1>Blog</h1>{result?.ok && <p role="status">Saved</p>}<Form><input name="slug" /><button>Go</button></Form></main>;
 }
 export const action = formAction(
@@ -724,11 +724,11 @@ export default function Fake() {}
       pages: [
         { path: "/", meta: { title: "Home" }, body: <Wrapped /> },
         { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed" },
-        { path: "/docs/[section]/[item]/", meta: { title: "Item" }, body: null, render: (_, { params }) => "Param:" + params.section + "/" + params.item },
-        { path: "/docs/reference/[...slug]/", meta: { title: "Ref" }, body: null, render: (_, { params }) => "Ref:" + params.slug, action: () => "act" },
-        { path: "/docs/[...slug]/", meta: { title: "Any" }, body: null, render: (_, { params }) => "Any:" + params.slug, action: () => "any-act" },
-        { path: "/[city]/[...path]/", meta: { title: "City" }, body: null, render: (_, { params }) => "City:" + params.city + "/" + params.path },
-        { path: "/[team]/new/[...rest]/", meta: { title: "TeamNew" }, body: null, render: (_, { params }) => "TeamNew:" + params.team + "/" + params.rest },
+        { path: "/docs/[section]/[item]/", meta: { title: "Item" }, body: null, render: ({ params }) => "Param:" + params.section + "/" + params.item },
+        { path: "/docs/reference/[...slug]/", meta: { title: "Ref" }, body: null, render: ({ params }) => "Ref:" + params.slug, action: () => "act" },
+        { path: "/docs/[...slug]/", meta: { title: "Any" }, body: null, render: ({ params }) => "Any:" + params.slug, action: () => "any-act" },
+        { path: "/[city]/[...path]/", meta: { title: "City" }, body: null, render: ({ params }) => "City:" + params.city + "/" + params.path },
+        { path: "/[team]/new/[...rest]/", meta: { title: "TeamNew" }, body: null, render: ({ params }) => "TeamNew:" + params.team + "/" + params.rest },
         { path: "/sync-throw/", meta: { title: "Throw" }, body: null, render() { throw new Error("sync"); } },
       ],
     };`,
@@ -811,7 +811,7 @@ test("production fault isolation: a throwing render never breaks subsequent live
             path: "/live/",
             meta: { title: "Live" },
             body: null,
-            render: (req) => <p>Live:{new URL(req.url).searchParams.get("v") ?? "ok"}</p>,
+            render: ({ request: req }) => <p>Live:{new URL(req.url).searchParams.get("v") ?? "ok"}</p>,
           },
           {
             path: "/async/",

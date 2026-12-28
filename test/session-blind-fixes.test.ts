@@ -289,7 +289,7 @@ export default {
       path: "/dashboard/",
       meta: { robots: { index: false } },
       body: null,
-      async render(req: Request, ctx: Context) {
+      async render(ctx: Context) {
         const user = await session.get(ctx);
         if (!user) return redirect("/login/");
         return (

@@ -80,7 +80,7 @@ test("auto-generated types work with bun check without manual typegen, type catc
   await write(
     "routes/posts/[slug]/page.tsx",
     `import { href, redirect } from "bloodjet";
-     export default function Post(_req: Request, ctx: PageContext<"/posts/[slug]/">) {
+     export default function Post(ctx: PageContext<"/posts/[slug]/">) {
        const slug: string = ctx.params.slug;
        const link: Href = href("/posts/[slug]/", { slug });
        if (slug === "old") return redirect("/about/");
@@ -90,7 +90,7 @@ test("auto-generated types work with bun check without manual typegen, type catc
   await write(
     "routes/docs/[...path]/page.tsx",
     `import { href } from "bloodjet";
-     export default function Docs(_req: Request, ctx: PageContext<"/docs/[...path]/">) {
+     export default function Docs(ctx: PageContext<"/docs/[...path]/">) {
        const parts: string[] = ctx.params.path;
        const link: Href = href("/docs/[...path]/", { path: parts });
        return <a href={link}>{parts.join("/")}</a>;
@@ -149,7 +149,7 @@ test("auto-generated types work with bun check without manual typegen, type catc
 
 test("bloodjet typegen CLI works with --json", async () => {
   await write("routes/page.tsx", `export default () => "Home";`);
-  await write("routes/blog/[id]/page.tsx", `export default (_r: Request, { params }: any) => params.id;`);
+  await write("routes/blog/[id]/page.tsx", `export default ({ params }: any) => params.id;`);
   const res = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "typegen", root, "--json"], {
     stdout: "pipe",
     stderr: "pipe",

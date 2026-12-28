@@ -595,7 +595,7 @@ test("public/*.html wins over root catch-all /[...slug]/ across trailingSlash tr
         pages: [
           { path: "/", body: <main><h1>Home</h1><a href="${cfg.basePath}${aboutPath}">About</a></main> },
           { path: "${aboutPath}", meta: { title: "About", description: "About description." }, body: <main><h1>About</h1><a href="${cfg.basePath ? (cfg.trailingSlash ? cfg.basePath + "/" : cfg.basePath) : "/"}">Home</a></main> },
-          { path: "${catchAllPath}", render: (_req, { params }) => ({ meta: { title: String(params.slug) }, body: <main><h1>CMS {String(params.slug)}</h1></main> }) },
+          { path: "${catchAllPath}", render: ({ params }) => ({ meta: { title: String(params.slug) }, body: <main><h1>CMS {String(params.slug)}</h1></main> }) },
         ],
       } satisfies Site;
       `,

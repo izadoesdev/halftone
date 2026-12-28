@@ -1058,7 +1058,7 @@ describe("Direct File/Blob upload and <Form> + formAction integration", () => {
         const uploadPage: Page = {
           path: "/",
           meta: { title: "Upload" },
-          render: (_: Request, { result }: Context<string, FormResult>) => (
+          render: ({ result }) => (
             <main>
               {result?.ok && <p id="ok" role="status">Uploaded.</p>}
               <Form encType="multipart/form-data">

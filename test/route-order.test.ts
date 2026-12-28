@@ -53,7 +53,7 @@ test("routes/ production builds are 100% byte-identical across 10 consecutive bu
       join(dir, "routes/blog/[slug]/page.tsx"),
       `export function staticParams() { return [{ slug: "zeta" }, { slug: "alpha" }, { slug: "mid" }]; }
 export const meta = ({ slug }: any) => ({ title: "Post " + slug });
-export default function Post(_req: Request, ctx: any) { return <h1>Post {ctx.params.slug}</h1>; }\n`,
+export default function Post(ctx: any) { return <h1>Post {ctx.params.slug}</h1>; }\n`,
     );
     writeFileSync(join(dir, "routes/api/ping/route.ts"), `export const GET = () => Response.json({ ok: true });\n`);
 

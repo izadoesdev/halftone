@@ -26,7 +26,7 @@ export default {
     {
       path: "/contact/",
       meta: { title: "Contact" },
-      render: (_, { result }: Context<string, FormResult>) => (
+      render: ({ result }: Context<string, FormResult>) => (
         <Form>{result?.ok && <p role="status">Sent.</p>}<input name="name" required /><button>Send</button></Form>
       ),
       action: formAction(

@@ -170,8 +170,8 @@ test("advisories: Next.js, Astro, h3, Rack, Nitro, Express + internal rewrites i
         { path: "/login/", meta: { title: "Login" }, body: "Login" },
         { path: "/members/", meta: { title: "Members" }, body: <main>STATIC_SECRET</main> },
         { path: "/account/", meta: { title: "Account" }, body: null, render: () => <main>LIVE_SECRET</main> },
-        { path: "/u/[id]/", meta: { title: "User" }, body: null, render: (_r, { params }) => <main>USER:{params.id}</main> },
-        { path: "/catch/[...slug]/", meta: { title: "Catch" }, body: null, render: (_r, { params }) => <main>CATCH:{params.slug}</main> },
+        { path: "/u/[id]/", meta: { title: "User" }, body: null, render: ({ params }) => <main>USER:{params.id}</main> },
+        { path: "/catch/[...slug]/", meta: { title: "Catch" }, body: null, render: ({ params }) => <main>CATCH:{params.slug}</main> },
       ],
     } satisfies Site;`,
   );
@@ -364,7 +364,7 @@ test("shared src/origin.ts: api/ endpoints block cross-site browser mutations, a
   );
   await write(
     "site.tsx",
-    `import type { Site } from "bloodjet"; export default { origin: "https://shop.example", trustProxy: ["127.0.0.1"], pages: [{ path: "/", meta: { title: "Shop" }, body: "Shop" }, { path: "/checkout/", meta: { title: "Checkout" }, body: null, render: (_r, { result }) => <main>{String(result ?? "ready")}</main>, action: () => "ordered" }] } satisfies Site;`,
+    `import type { Site } from "bloodjet"; export default { origin: "https://shop.example", trustProxy: ["127.0.0.1"], pages: [{ path: "/", meta: { title: "Shop" }, body: "Shop" }, { path: "/checkout/", meta: { title: "Checkout" }, body: null, render: ({ result }) => <main>{String(result ?? "ready")}</main>, action: () => "ordered" }] } satisfies Site;`,
   );
 
   await publish(root, { json: true });
@@ -1284,7 +1284,7 @@ test("0006 middleware.public: zero-Proxy escape proof, late public-vs-private st
       pages: [
         { path: "/", meta: { title: "Home", description: "Home EN" }, body: <h1>Home EN</h1> },
         { path: "/ar/", meta: { title: "Home AR", description: "Home AR" }, body: <h1>Home AR</h1> },
-        { path: "/live/", meta: { title: "Live", description: "Live" }, body: null, render: (_: any, c: any) => <p>{c.cookies.get("u")}</p> },
+        { path: "/live/", meta: { title: "Live", description: "Live" }, body: null, render: (c: any) => <p>{c.cookies.get("u")}</p> },
         { path: "/shared/", meta: { title: "Shared", description: "Shared" }, revalidate: 60, body: null, render: () => <p>shared</p> },
       ],
     } satisfies Site;`,

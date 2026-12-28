@@ -69,7 +69,7 @@ test("api/** and routes/**/route.ts block preflight-free cross-site mutations, a
       allowedOrigins: ["https://trusted.example"],
       pages: [
         { path: "/", meta: { title: "Shop" }, body: <h1>Shop</h1> },
-        { path: "/checkout/", meta: { title: "Checkout" }, body: null, render: (_r, { result }) => <main>{String(result ?? "ok")}</main>, action: () => "done" },
+        { path: "/checkout/", meta: { title: "Checkout" }, body: null, render: ({ result }) => <main>{String(result ?? "ok")}</main>, action: () => "done" },
       ],
     } satisfies Site;`,
   );

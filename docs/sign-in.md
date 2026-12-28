@@ -67,7 +67,7 @@ export default {
     {
       path: "/login/",
       meta: { title: "Sign in" },
-      render: (_, { result }: Context<string, { error?: string }>) => (
+      render: ({ result }: Context<string, { error?: string }>) => (
         <main>
           {result?.error && <p role="alert">{result.error}</p>}
           <form method="post">
@@ -97,7 +97,7 @@ export default {
     {
       path: "/account/",
       meta: { title: "Account", robots: { index: false } },
-      async render(req) {
+      async render({ request: req }) {
         const session = await (await getAuth()).api.getSession({ headers: req.headers });
         if (!session) return unauthorized;
         return <main><h1>{session.user.email}</h1><form method="post"><button>Sign out</button></form></main>;

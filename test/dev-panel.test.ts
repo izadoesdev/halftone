@@ -128,7 +128,7 @@ export default {
     {
       path: "/p/[id]/",
       meta: { title: "Dynamic", description: "Many paths" },
-      render: (_req, { params }) => <main><h1>Page {params.id}</h1><img src="/dot.svg" /></main>,
+      render: ({ params }) => <main><h1>Page {params.id}</h1><img src="/dot.svg" /></main>,
     },
   ],
 } satisfies Site;

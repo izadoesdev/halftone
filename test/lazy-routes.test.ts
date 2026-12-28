@@ -191,11 +191,11 @@ test("lazy routes/: unloaded pages, API routes, dynamic/catch-all, nested layout
     );
     writeFileSync(
       join(dir, "routes/items/[id]/page.tsx"),
-      `export default (_req: Request, ctx: any) => <h1>Item:{ctx.params.id}</h1>;\n`,
+      `export default (ctx: any) => <h1>Item:{ctx.params.id}</h1>;\n`,
     );
     writeFileSync(
       join(dir, "routes/docs/[...rest]/page.tsx"),
-      `export default (_req: Request, ctx: any) => <h1>Docs:{ctx.params.rest.join("/")}</h1>;\n`,
+      `export default (ctx: any) => <h1>Docs:{ctx.params.rest.join("/")}</h1>;\n`,
     );
     writeFileSync(
       join(dir, "routes/es/about/page.tsx"),

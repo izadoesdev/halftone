@@ -261,7 +261,7 @@ test("private live pages never leak via .md or Accept: text/markdown, Defer awai
           path: "/app/",
           meta: { title: "Dashboard" },
           body: null,
-          render: (_, { locals }) => (
+          render: ({ locals }) => (
             <main>
               <h1>Dashboard for {String(locals.user)}</h1>
               <Defer fallback={<p>Loading secrets...</p>}>
@@ -277,7 +277,7 @@ test("private live pages never leak via .md or Accept: text/markdown, Defer awai
           path: "/shows/[city]/",
           meta: { title: "Show" },
           body: null,
-          render: (_, { params }) => ({
+          render: ({ params }) => ({
             meta: { title: "Show in " + params.city },
             body: <main><h1>Show in {params.city}</h1></main>,
           }),

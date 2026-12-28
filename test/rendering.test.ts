@@ -198,7 +198,7 @@ test("ErrorBoundary, Page.error, and Page.loading handle sync/async/SSR failures
         { path: "/sync-err/", meta: { title: "SyncErr" }, body: null, error: RouteErr, render() { throw new Error("sync-boom"); } },
         { path: "/async-err/", meta: { title: "AsyncErr" }, body: null, error: RouteErr, async render() { await Bun.sleep(5); throw new Error("async-boom"); } },
         { path: "/ssr-err/", meta: { title: "SsrErr" }, body: null, error: RouteErr, render: () => <Boom msg="ssr-boom" /> },
-        { path: "/loading-ok/", meta: { title: "Load" }, body: null, loading: Loading, error: RouteErr, async render(req) {
+        { path: "/loading-ok/", meta: { title: "Load" }, body: null, loading: Loading, error: RouteErr, async render({ request: req }) {
           const q = new URL(req.url).searchParams.get("mode");
           await Bun.sleep(40);
           if (q === "fail") throw new Error("stream-boom");
@@ -588,8 +588,8 @@ test("memory stays bounded over thousands of live, revalidate, and streamed rend
     export default {
       pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
-        { path: "/live/", meta: { title: "Live" }, body: null, render: (req) => <div style={{ color: "red" }}>Live {new URL(req.url).search}</div> },
-        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: (req) => <p>{req.url}</p> },
+        { path: "/live/", meta: { title: "Live" }, body: null, render: ({ request: req }) => <div style={{ color: "red" }}>Live {new URL(req.url).search}</div> },
+        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: ({ request: req }) => <p>{req.url}</p> },
         { path: "/stream/", meta: { title: "Stream" }, body: null, render: () => <Defer fallback="...">{async () => <p>ok</p>}</Defer> },
       ],
     };`,
@@ -754,7 +754,7 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
             meta: { title: "Shop" },
             revalidate: 60,
             body: <main><Badge count={0} /></main>,
-            render: async (_req, ctx) => {
+            render: async (ctx) => {
               stats.shellRenders++;
               if (ctx.locals.member) stats.shellSawMember = true;
               return (
@@ -984,7 +984,7 @@ test("rendering guards: class props, Defer inside island, request abort & stream
             meta: { title: "LR" },
             loading: <p>LOADING_SHELL</p>,
             body: null,
-            async render(req) {
+            async render({ request: req }) {
               await Bun.sleep(5);
               const q = new URL(req.url).searchParams.get("to");
               if (q === "js") return new Response(null, { status: 303, headers: { Location: "javascript:alert(1)" } });
@@ -1070,7 +1070,7 @@ test.skipIf(!CHROMIUM)(
             meta: { title: "Redir" },
             body: null,
             loading: Loading,
-            async render(req) {
+            async render({ request: req }) {
               await Bun.sleep(10);
               const kind = new URL(req.url).searchParams.get("k");
               if (kind === "xss") return new Response(null, { status: 303, headers: { Location: '/dest/?q=</script><script>window.__xss=1</script><!-- -->' } });
@@ -1205,7 +1205,7 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
           meta: { title: "Ctrl" },
           body: null,
           error: RouteErr,
-          render: (_req, { params }) => (
+          render: ({ params }) => (
             <ErrorBoundary fallback={() => <b>WRONG-EB</b>}>
               <AsyncControl kind={params.kind} />
             </ErrorBoundary>
@@ -1576,7 +1576,7 @@ test("useId is deterministic across concurrent async renders and preserves sync-
           path: "/",
           meta: { title: "Det" },
           body: <main><Alpha tag="seed" /><Beta tag="seed" /></main>,
-          render: (req) => {
+          render: ({ request: req }) => {
             const flip = new URL(req.url).searchParams.get("flip") === "1";
             return <main><SlowA flip={flip} /><SlowB flip={flip} /></main>;
           },

@@ -309,7 +309,7 @@ test("editor types infer RouteParams, route-pattern Context, Handler, and option
   const site = {
     pages: [
       { path: "/", body: <h1>Home</h1> },
-      { path: "/posts/[slug]/", render: (_: Request, { params }: Context<"/posts/[slug]/">) => <p>{params.slug}</p> },
+      { path: "/posts/[slug]/", render: ({ params }: Context<"/posts/[slug]/">) => <p>{params.slug}</p> },
     ],
   } satisfies Site;
   expect(p1.slug).toBe("hello");

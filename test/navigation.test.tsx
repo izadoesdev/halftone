@@ -237,7 +237,7 @@ export default {
       path: "/items/[slug]/",
       meta: { title: "Item" },
       body: <main>fallback</main>,
-      render: (_, { params }) => <main><PathView /><h1>{params.slug}</h1></main>,
+      render: ({ params }) => <main><PathView /><h1>{params.slug}</h1></main>,
     },
     {
       path: "/account/",

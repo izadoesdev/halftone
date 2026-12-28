@@ -136,7 +136,7 @@ export default {
     {
       path: "/live/",
       meta: { title: "Live" },
-      render: (req) => <main><p>live-ok:{new URL(req.url).searchParams.get("v") ?? "none"}</p></main>,
+      render: ({ request: req }) => <main><p>live-ok:{new URL(req.url).searchParams.get("v") ?? "none"}</p></main>,
     },
   ],
 } satisfies Site;

@@ -1,3 +1,4 @@
+import { PageContext } from "../core/page-context";
 /** @jsxImportSource preact */
 import type { ComponentChildren, VNode } from "preact";
 import type { Parts } from "../http/delivery";
@@ -129,15 +130,18 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
     const isSoftNav = request.headers.get("x-bloodjet-nav") === "1";
     const visitorSeen = new Set<string>(shellUrls);
 
-    const safeContext: Context = {
-      params: visitorCtx.params,
-      locals: visitorCtx.locals,
-      result: visitorCtx.result,
-      log: visitorCtx.log,
-      get cookies() {
-        return createReadOnlyCookies(visitorCtx.cookies);
-      },
-    };
+    const personalBase = Object.create(PageContext.prototype) as Record<string, unknown>;
+    personalBase.request = request;
+    personalBase.params = visitorCtx.params;
+    personalBase.searchParams = visitorCtx.searchParams;
+    if (visitorCtx.result !== undefined) personalBase.result = visitorCtx.result;
+    if (visitorCtx.draft !== undefined) personalBase.draft = visitorCtx.draft;
+    const safeContext = Object.defineProperties(personalBase, {
+      cookies: { get: () => createReadOnlyCookies(visitorCtx.cookies) },
+      locals: { get: () => visitorCtx.locals },
+      log: { get: () => visitorCtx.log },
+      client: { get: () => visitorCtx.client },
+    }) as unknown as Context;
 
     const runSlot = (slot: PersonalSlot): LatePart | Promise<LatePart> => {
       const bagId = `P${slot.id}`;

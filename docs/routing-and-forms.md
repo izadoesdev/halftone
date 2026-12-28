@@ -15,7 +15,7 @@ export default {
     { path: "/", meta: { title: { absolute: "Shows" } }, body: <a href={href("/shows/[city]/", { city: "Amman" })}>Amman</a> },
     {
       path: "/shows/[city]/",
-      render: (_, { params }: Context<"/shows/[city]/">) =>
+      render: ({ params }: Context<"/shows/[city]/">) =>
         params.city === "none" ? notFound : { meta: { title: params.city }, body: <h1>{params.city}</h1> },
     },
   ],
@@ -31,7 +31,7 @@ import type { Context } from "bloodjet";
 
 export const staticParams = () => [{ slug: "hello" }, { slug: "café" }];
 export const dynamicParams = false; // default true renders unknown params on demand
-export const meta = (p: Record<string, string | string[]>) => ({ title: `Post: ${p.slug}` });
+export const meta = ({ params }: { params: Record<string, string | string[]> }) => ({ title: `Post: ${params.slug}` });
 
 export default function Post(_req: Request, { params }: Context<"/posts/[slug]/">) {
   return <article><h1>{params.slug}</h1></article>;
@@ -43,7 +43,7 @@ export default function Post(_req: Request, { params }: Context<"/posts/[slug]/"
 | Segments | Static (Unicode ok: `/عن/`), `[id]` (`string`), `[[opt]]` (`string \| undefined`), `[...path]` / `[[...path]]` (`string[]`). Dynamic routes need `render`. Precedence: static > `[id]` > `[[opt]]` > `[...rest]` > `[[...rest]]`. |
 | `routes/` files | `page.tsx` (static unless `live = true`, `render`, `action`, `revalidate`, async default, or dynamic), `layout.tsx` (optional `meta`), `route.ts` (`GET`/`POST`/...), `not-found.tsx`, `error.tsx`, `unauthorized.tsx`, `forbidden.tsx`. `(group)/` omits segment; `_private/` ignored. |
 | Trailing slashes | Static and file routes default to trailing slash (`trailingSlash: false` omits). Live `Site.pages` serve at their exact authored path and `308`-redirect the other form. |
-| `render(req, ctx)` | Return JSX, `View` (`{ body, meta?, head?, status?, headers? }`), `Response`, or return/throw `redirect(url, status = 303)`, `notFound`, `unauthorized`, `forbidden`. `body` is optional on live pages; islands auto-discover. |
+| `render(ctx)` | Return JSX, `View` (`{ body, meta?, head?, status?, headers? }`), `Response`, or return/throw `redirect(url, status = 303)`, `notFound`, `unauthorized`, `forbidden`. `body` is optional on live pages; islands auto-discover. |
 | Layouts & errors | `Layout` receives `{ path, locale, children }`. Set `layout: L`, `[Outer, Inner]`, or `false`. Metadata merges `Site -> Layout -> Page -> View`. Optional `/401`, `/403`, `/404`, `/500` override built-ins. |
 | Typed routes | `dev`, `build`, and `check` maintain `.bloodjet/routes.d.ts` (`bloodjet typegen` standalone). Globals: `PageContext<P>`, `RouteContext<P>`, `RouteParams<P>`, `RoutePath`, `Href`. `href()`, `redirect()`, and `<Link>` check literal paths and accept runtime strings. |
 
@@ -60,7 +60,7 @@ const inbox: { email: string; message: string }[] = [];
 export const contactPage: Page = {
   path: "/contact/",
   meta: { title: "Contact" },
-  render: (_, { result }: Context<string, FormResult>) => (
+  render: ({ result }: Context<string, FormResult>) => (
     <main>
       {result?.ok && <p role="status">Thanks, message sent.</p>}
       <Form>

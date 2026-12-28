@@ -1,6 +1,7 @@
 /** @jsxImportSource preact */
 import { realpathSync } from "node:fs";
 import { relative, resolve } from "node:path";
+import { renderView } from "../core/page-context";
 import type { ComponentChildren, VNode } from "preact";
 import { hash } from "../core/cache";
 import {
@@ -14,7 +15,7 @@ import {
 } from "../core/constants";
 import { getTplNode } from "../core/jsx-runtime";
 import { escapeJsonForScript, type Mode } from "../core/internal";
-import type { BodyAttrs, Layout, Page, Site } from "../index";
+import type { Context, BodyAttrs, Layout, Page, Site } from "../index";
 import { markdownLinkHeader, toMarkdownPath } from "../routing/negotiate";
 import type { ResolvedConfig } from "../routing/rules";
 import {
@@ -222,6 +223,8 @@ export function wrapLayouts(
   locale: string,
   body: ComponentChildren,
   nav?: NavBuild & { search?: string; params?: Record<string, string | string[]> },
+  context?: object,
+  fallbackParams?: Record<string, string | string[]>,
 ) {
   let content = body;
   for (let i = layouts.length - 1; i >= 0; i--) {
@@ -234,11 +237,7 @@ export function wrapLayouts(
         </div>
       );
     }
-    content = (
-      <Wrap path={path} locale={locale}>
-        {content}
-      </Wrap>
-    );
+    content = renderView(Wrap, context, path, locale, content, undefined, fallbackParams);
   }
   if (nav) {
     const NavProviderComp = nav.Provider;

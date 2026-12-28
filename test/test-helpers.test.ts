@@ -81,7 +81,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
           path: "/login/",
           meta: { title: "Sign in" },
           body: null,
-          render: (_, { result }: Context<string, { error?: string }>) => (
+          render: ({ result }) => (
             <main>{result?.error && <p role="alert">{result.error}</p>}<form method="post"><input name="email" /></form></main>
           ),
           async action(req, { cookies }) {
@@ -107,7 +107,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
           path: "/account/",
           meta: { title: "Account", robots: { index: false } },
           body: null,
-          render: (_, { locals }) => (
+          render: ({ locals }) => (
             <main>
               <h1>Account: {String(locals.user)}</h1>
               <Defer fallback={<p>Loading...</p>}>{async () => <p>Streamed for {String(locals.user)}</p>}</Defer>
@@ -118,7 +118,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
           path: "/upload/",
           meta: { title: "Upload" },
           body: null,
-          render: (_, { result }: Context<string, { summary?: string; error?: string }>) => (
+          render: ({ result }) => (
             <main>{result?.error ?? result?.summary ?? "Ready"}</main>
           ),
           async action(req) {
@@ -411,10 +411,10 @@ export const POST = async (r: Request) => new Response(await r.text(), { status:
         pages: [
           { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
           { path: "/members/", meta: { title: "M" }, body: <main>STATICSECRET</main> },
-          { path: "/live/", body: null, render: (r: Request) => <main>{new URL(r.url).search}</main> },
-          { path: "/u/[id]/", body: null, render: (_: any, c: any) => { if (c.params.id === "boom") throw new Error("internal-msg"); return <main>{c.params.id}</main>; } },
+          { path: "/live/", body: null, render: ({ request: r }) => <main>{new URL(r.url).search}</main> },
+          { path: "/u/[id]/", body: null, render: (c: any) => { if (c.params.id === "boom") throw new Error("internal-msg"); return <main>{c.params.id}</main>; } },
           { path: "/shared/", body: null, revalidate: 60, render: () => <main>shared</main> },
-          { path: "/form/", body: null, render: (_: any, c: any) => <main>{c.result?.v}</main>, action: async (r: Request, c: any) => { c.cookies.set("a", "b"); return { v: String((await r.formData()).get("x")) }; } },
+          { path: "/form/", body: null, render: (c: any) => <main>{c.result?.v}</main>, action: async (r: Request, c: any) => { c.cookies.set("a", "b"); return { v: String((await r.formData()).get("x")) }; } },
           { path: "/404", meta: { title: "nf" }, body: <main>nope</main> },
         ],
       } satisfies Site;`,

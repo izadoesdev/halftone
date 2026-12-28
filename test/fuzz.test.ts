@@ -275,7 +275,7 @@ test("fuzz: form bodies and CSRF Origin / Sec-Fetch-Site enforcement", () =>
           path: "/",
           meta: { title: "Form" },
           body: null,
-          render: (_req, { result }) => "ok:" + String(result ?? ""),
+          render: ({ result }) => "ok:" + String(result ?? ""),
           async action(req) {
             try {
               const fd = await req.formData();

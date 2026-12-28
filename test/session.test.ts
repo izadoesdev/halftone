@@ -710,7 +710,7 @@ export default {
     {
       path: "/login/",
       body: null,
-      render: (_req, ctx) => {
+      render: (ctx) => {
         const flash = session.consumeFlash<{ notice?: string; error?: string }>(ctx);
         return <main><h1>Login</h1>{flash?.notice && <p id="notice">{flash.notice}</p>}{flash?.error && <p id="error">{flash.error}</p>}</main>;
       },
@@ -733,7 +733,7 @@ export default {
     {
       path: "/dashboard/",
       body: null,
-      render: async (_req, ctx) => {
+      render: async (ctx) => {
         const me = await session.get(ctx);
         if (!me) return redirect("/login/");
         const flash = session.consumeFlash<{ notice?: string }>(ctx);
@@ -751,7 +751,7 @@ export default {
       path: "/post",
       revalidate: 60,
       body: null,
-      render: (_req, ctx) => (
+      render: (ctx) => (
         <main>
           <h1>{readArticle()}</h1>
           <p>draft={String(!!ctx.draft)}</p>

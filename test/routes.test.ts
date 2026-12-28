@@ -250,10 +250,10 @@ test("GET dot-segments never 405, malformed % never 401, catch-alls return strin
   await write("routes/page.tsx", `export default () => <h1>home</h1>;`);
   await write("routes/not-found.tsx", `export default () => <p>NOTFOUND</p>;`);
   await write("routes/admin/page.tsx", `export default () => <p>ADMINSECRET</p>;`);
-  await write("routes/items/[id]/page.tsx", `export default (_r: Request, c: any) => <p>item={c.params.id}</p>;`);
+  await write("routes/items/[id]/page.tsx", `export default (c: any) => <p>item={c.params.id}</p>;`);
   await write(
     "routes/docs/[...path]/page.tsx",
-    `export default (_r: Request, c: any) => <p>path={JSON.stringify(c.params.path)}</p>;`,
+    `export default (c: any) => <p>path={JSON.stringify(c.params.path)}</p>;`,
   );
   await write(
     "routes/boom/page.tsx",
@@ -324,13 +324,13 @@ test("staticParams accepts spaces ('b c'), Unicode, and special pchar values, re
     "routes/posts/[slug]/page.tsx",
     `export const staticParams = () => [{ slug: "first" }, { slug: "b c" }, { slug: "café" }, { slug: "@iza" }];
      export const dynamicParams = false;
-     export const meta = (p: Record<string, string>) => ({ title: "Post " + p.slug });
-     export default (_r: Request, { params }: any) => <h1>Post:{params.slug}</h1>;`,
+     export const meta = ({ params: p }: { params: Record<string, string> }) => ({ title: "Post " + p.slug });
+     export default ({ params }: any) => <h1>Post:{params.slug}</h1>;`,
   );
   await write(
     "routes/wiki/[[...path]]/page.tsx",
     `export const staticParams = () => [{}, { path: ["guide", "b c"] }];
-     export default (_r: Request, { params }: any) => <p>Wiki:{JSON.stringify(params.path)}</p>;`,
+     export default ({ params }: any) => <p>Wiki:{JSON.stringify(params.path)}</p>;`,
   );
 
   await onBothServers(async (get) => {
@@ -387,50 +387,41 @@ test("precedence, optional segments, route groups, scoped boundaries, and coloca
   await write("routes/layout.tsx", `export default ({ children }: any) => <div data-l="root">{children}</div>;`);
   await write("routes/page.tsx", `export default () => "Home";`);
   await write("routes/docs/intro/page.tsx", `export default () => "Static:intro";`);
-  await write("routes/docs/[slug]/page.tsx", `export default (_r: Request, { params }: any) => "Dyn:" + params.slug;`);
+  await write("routes/docs/[slug]/page.tsx", `export default ({ params }: any) => "Dyn:" + params.slug;`);
   await write(
     "routes/docs/[...rest]/page.tsx",
-    `export default (_r: Request, { params }: any) => "Catch:" + params.rest.join("|");`,
+    `export default ({ params }: any) => "Catch:" + params.rest.join("|");`,
   );
   await write(
     "routes/docs/[[...all]]/page.tsx",
-    `export default (_r: Request, { params }: any) => "OptCatch:" + JSON.stringify(params.all);`,
+    `export default ({ params }: any) => "OptCatch:" + JSON.stringify(params.all);`,
   );
   await write(
     "routes/[[lang]]/about/page.tsx",
-    `export default (_r: Request, { params }: any) => "OptLang:" + (params.lang ?? "default");`,
+    `export default ({ params }: any) => "OptLang:" + (params.lang ?? "default");`,
   );
-  await write("routes/[top]/page.tsx", `export default (_r: Request, { params }: any) => "Top:" + params.top;`);
+  await write("routes/[top]/page.tsx", `export default ({ params }: any) => "Top:" + params.top;`);
   await write(
     "routes/shop/layout.tsx",
     `export default ({ children }: any) => <section data-l="shop">{children}</section>;`,
   );
-  await write(
-    "routes/shop/[[cat]]/page.tsx",
-    `export default (_r: Request, { params }: any) => "Shop:" + (params.cat ?? "all");`,
-  );
+  await write("routes/shop/[[cat]]/page.tsx", `export default ({ params }: any) => "Shop:" + (params.cat ?? "all");`);
   await write(
     "routes/profile/[...rest]/page.tsx",
-    `export default (_r: Request, { params }: any) => "Profile:" + params.rest.join("|");`,
+    `export default ({ params }: any) => "Profile:" + params.rest.join("|");`,
   );
   await write(
     "routes/[a]/[b]/[c]/page.tsx",
-    `export default (_r: Request, { params }: any) => "Three:" + params.a + "/" + params.b + "/" + params.c;`,
+    `export default ({ params }: any) => "Three:" + params.a + "/" + params.b + "/" + params.c;`,
   );
-  await write(
-    "routes/users/[userId]/posts/page.tsx",
-    `export default (_r: Request, { params }: any) => "UP:" + params.userId;`,
-  );
-  await write(
-    "routes/users/[id]/settings/page.tsx",
-    `export default (_r: Request, { params }: any) => "US:" + params.id;`,
-  );
+  await write("routes/users/[userId]/posts/page.tsx", `export default ({ params }: any) => "UP:" + params.userId;`);
+  await write("routes/users/[id]/settings/page.tsx", `export default ({ params }: any) => "US:" + params.id;`);
   await write("routes/admin/not-found.tsx", `export default ({ path }: any) => <h2>Admin404:{path}</h2>;`);
   await write("routes/admin/error.tsx", `export default ({ error }: any) => <h2>Admin500:{error.message}</h2>;`);
   await write(
     "routes/admin/t/[mode]/page.tsx",
     `import { notFound } from "bloodjet";
-     export default (_r: Request, { params }: any) => {
+     export default ({ params }: any) => {
        if (params.mode === "nf") return notFound;
        throw new Error("admin-fail");
      };`,
@@ -489,8 +480,8 @@ test("encoded & Unicode paths across basePath and trailingSlash on/off", async (
     await write("routes/about/page.tsx", `export default () => "AboutStatic";`);
     await write("routes/café/page.tsx", `export default () => "CafeStatic";`);
     await write("routes/日本語/page.tsx", `export default () => "JapaneseStatic";`);
-    await write("routes/items/[id]/page.tsx", `export default (_r: Request, { params }: any) => "Item:" + params.id;`);
-    await write("routes/[slug]/page.tsx", `export default (_r: Request, { params }: any) => "Slug:" + params.slug;`);
+    await write("routes/items/[id]/page.tsx", `export default ({ params }: any) => "Item:" + params.id;`);
+    await write("routes/[slug]/page.tsx", `export default ({ params }: any) => "Slug:" + params.slug;`);
 
     const bp = cfg.basePath;
     const sl = cfg.trailingSlash ? "/" : "";

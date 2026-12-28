@@ -47,7 +47,7 @@ const saveUpload = formAction(
 export const uploadPage: Page = {
   path: "/upload/",
   meta: { title: "Upload" },
-  render: (_, { result }: Context<string, FormResult>) => (
+  render: ({ result }: Context<string, FormResult>) => (
     <main>
       {result?.ok && <p role="status">Uploaded.</p>}
       <Form encType="multipart/form-data">

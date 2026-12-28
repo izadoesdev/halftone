@@ -133,7 +133,7 @@ export default {
       path: "/hello/[name]/",
       meta: { title: "Hello" },
       body: null,
-      render: (_, { params, result }) => ({
+      render: ({ params, result }) => ({
         meta: { title: `Hello ${params.name}` },
         status: result ? 422 : 200,
         body: (

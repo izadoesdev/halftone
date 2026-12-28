@@ -362,7 +362,7 @@ export default {
       path: "/live/",
       meta: { title: "Live" },
       body: <p>Fallback</p>,
-      render(req: Request) {
+      render({ request: req }) {
         return <main><p data-xff={req.headers.get("x-forwarded-for") ?? ""} data-xrip={req.headers.get("x-real-ip") ?? ""} data-big={String((req.headers.get("x-big-header") ?? "").length)}>Live OK</p></main>;
       },
     },

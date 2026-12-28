@@ -171,6 +171,8 @@ export async function document(
               layoutLocale,
               view.body,
               navRender && { ...navRender, search: live?.search, params: live?.params },
+              live?.visitor?.context ?? live?.context ?? page,
+              live?.params,
             )}
           </PersonalCtx.Provider>
         </Deferred.Provider>

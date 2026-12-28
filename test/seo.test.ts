@@ -119,7 +119,7 @@ test("metadata inherits Site -> Layout -> Page -> View with title templates and 
           path: "/stream/[slug]/",
           meta: { title: "Stream Fallback" },
           body: <main><h1>Fallback</h1></main>,
-          render: (_, { params }) => ({
+          render: ({ params }) => ({
             meta: {
               title: "Live " + params.slug,
               description: "Live description for " + params.slug,

@@ -203,7 +203,7 @@ test("renders private requests independently, reuses build assets and ships a st
       layout: ({children}) => <main>{children}</main>,
       pages: [
         { path:"/", meta: { title: "Home" }, body: "Home" },
-        { path:"/hello", meta: { title: "Hello" }, body: view("Visitor"), render: async request => {
+        { path:"/hello", meta: { title: "Hello" }, body: view("Visitor"), render: async ({ request }) => {
           const user = new URL(request.url).searchParams.get("name") ?? "Guest";
           await Bun.sleep(user === "Fast" ? 1 : 10);
           return view(user);
