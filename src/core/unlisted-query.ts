@@ -4,7 +4,7 @@ type UnlistedQueryInfo = {
   unlisted: ReadonlySet<string>;
 };
 
-let hasDevUnlisted = false;
+export let hasDevUnlisted = false;
 const devUnlistedQueries = new WeakMap<Request, UnlistedQueryInfo>();
 const warnedKeys = new Set<string>();
 

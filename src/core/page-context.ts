@@ -2,7 +2,7 @@ import { jsx } from "preact/jsx-runtime";
 import type { Context } from "../index";
 import { noLog, type RequestLogger } from "./constants";
 import type { ClientInfo } from "./request-scope";
-import { resolveDevSearchParams } from "./unlisted-query";
+import { hasDevUnlisted, resolveDevSearchParams } from "./unlisted-query";
 
 export const pageContexts = new WeakMap<object, PageContext>();
 export const EMPTY_PARAMS: Record<string, never> = Object.freeze(Object.create(null));
@@ -41,6 +41,7 @@ function parseSearchParams(url: string): Record<string, string | string[]> {
 export interface PageContextOptions {
   request: Request;
   params?: Record<string, string | string[]>;
+  searchParams?: Record<string, string | string[] | undefined>;
   sharedPath?: string;
   logFn?: () => RequestLogger;
   result?: unknown;
@@ -61,10 +62,13 @@ export class PageContext implements Context {
   #locals?: Record<string, unknown>;
 
   constructor(options: PageContextOptions) {
-    const { request, params = EMPTY_PARAMS, sharedPath, logFn, result, buildPath } = options;
+    const { request, params = EMPTY_PARAMS, searchParams, sharedPath, logFn, result, buildPath } = options;
     this.request = request;
     this.params = params as Record<string, string>;
-    this.searchParams = resolveDevSearchParams(request, parseSearchParams) ?? parseSearchParams(request.url);
+    this.searchParams =
+      searchParams ??
+      (hasDevUnlisted ? resolveDevSearchParams(request, parseSearchParams) : undefined) ??
+      parseSearchParams(request.url);
     if (result !== undefined) this.result = result;
     this.#sharedPath = sharedPath;
     this.#buildPath = buildPath;

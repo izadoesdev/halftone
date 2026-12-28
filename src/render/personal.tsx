@@ -1,11 +1,25 @@
+/** @jsxImportSource preact */
+import type { ComponentChildren, VNode } from "preact";
+import type { Parts } from "../http/delivery";
 import { PageContext } from "../core/page-context";
+import type { Context } from "../index";
+import {
+  IdScope,
+  Islands,
+  noAssets,
+  propsTag,
+  reorderPropsBag,
+  type IslandRegister,
+  type LatePart,
+  type PersonalSlot,
+} from "../core/internal";
 
 class PersonalPageContext extends PageContext {
   #visitor: Context;
   #cookies?: Bun.CookieMap;
 
   constructor(request: Request, visitor: Context) {
-    super({ request, params: visitor.params, result: visitor.result });
+    super({ request, params: visitor.params, searchParams: visitor.searchParams, result: visitor.result });
     if (visitor.draft !== undefined) this.draft = visitor.draft;
     this.#visitor = visitor;
   }
@@ -26,20 +40,6 @@ class PersonalPageContext extends PageContext {
     return this.#visitor.client!;
   }
 }
-/** @jsxImportSource preact */
-import type { ComponentChildren, VNode } from "preact";
-import type { Parts } from "../http/delivery";
-import type { Context } from "../index";
-import {
-  IdScope,
-  Islands,
-  noAssets,
-  propsTag,
-  reorderPropsBag,
-  type IslandRegister,
-  type LatePart,
-  type PersonalSlot,
-} from "../core/internal";
 
 export type PersonalRenderer = (
   request: Request,
