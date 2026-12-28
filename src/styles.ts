@@ -293,7 +293,7 @@ export function extractCandidates(text: string): string[] {
   return [...candidates];
 }
 
-function resolveCssImport(specifier: string, baseDir: string): string {
+export async function resolveCssImport(specifier: string, baseDir: string): Promise<string> {
   if (specifier === "tailwindcss") return Bun.resolveSync("tailwindcss/index.css", baseDir);
   if (specifier.startsWith("tailwindcss/")) {
     const target = specifier.endsWith(".css") ? specifier : `${specifier}.css`;
@@ -309,8 +309,29 @@ function resolveCssImport(specifier: string, baseDir: string): string {
   }
   try {
     return Bun.resolveSync(specifier.endsWith(".css") ? specifier : `${specifier}/index.css`, baseDir);
-  } catch {
-    return Bun.resolveSync(specifier, baseDir);
+  } catch {}
+  const [, name, subpath] = /^((?:@[^/]+\/)?[^/]+)(.*)$/.exec(specifier) ?? [];
+  for (let dir = baseDir; name; dir = dirname(dir)) {
+    const root = join(dir, "node_modules", name);
+    const manifest = Bun.file(join(root, "package.json"));
+    if (await manifest.exists()) {
+      const { exports, style } = await manifest.json();
+      const target = findStyle(exports?.["." + subpath]) ?? (subpath ? undefined : findStyle([exports?.style, style]));
+      if (target) return Bun.resolveSync(join(root, target), dir);
+      throw new Error(`Could not find CSS for "${specifier}" in the installed package`);
+    }
+    if (dir === dirname(dir)) break;
+  }
+  return Bun.resolveSync(specifier, baseDir);
+}
+
+/** Bun.resolveSync ignores the `style` export condition, so pick it from the package's own exports. */
+function findStyle(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry.endsWith(".css") ? entry : undefined;
+  if (!entry || typeof entry !== "object") return;
+  for (const value of [(entry as { style?: unknown }).style, ...Object.values(entry)]) {
+    const found = findStyle(value);
+    if (found) return found;
   }
 }
 
@@ -494,7 +515,7 @@ export async function processCssFile(
         base: dirname(filePath),
         from: filePath,
         async loadStylesheet(id: string, base: string) {
-          const resolvedPath = resolveCssImport(id, base);
+          const resolvedPath = await resolveCssImport(id, base);
           const entryDir = dirname(filePath);
           const sheetDir = dirname(resolvedPath);
           deps.push(resolvedPath);

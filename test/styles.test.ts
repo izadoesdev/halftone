@@ -1,8 +1,17 @@
 import { CHROMIUM_BIN, linkDirSync, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { compile, publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { extractFontMetrics, googleFont, localFont, resolveFont } from "../src/fonts";
@@ -1170,3 +1179,44 @@ test("first-paint defaults: inline <=16KB CSS, fetchpriority=low, CSP & soft-nav
     }
   }
 }, 30000);
+
+test("Tailwind stylesheets import package CSS through the style condition, style field, subpaths and linked packages", async () => {
+  const { resolveCssImport } = await import("../src/styles");
+  const root = join(import.meta.dir, ".css-pkg-" + Bun.randomUUIDv7());
+  const pkg = async (dir: string, manifest: object, ...files: string[]) => {
+    await Bun.write(join(root, dir, "package.json"), JSON.stringify(manifest));
+    for (const file of files) await Bun.write(join(root, dir, file), "a{color:red}");
+  };
+  try {
+    await pkg(
+      "node_modules/animate",
+      { exports: { ".": { style: "./a.css" }, "./p": { style: "./p.css" } } },
+      "a.css",
+      "p.css",
+    );
+    await pkg(
+      "node_modules/@scope/dot",
+      { exports: { ".": { import: { default: "./d.js", style: "./d.css" } } } },
+      "d.css",
+    );
+    await pkg("node_modules/field", { main: "x.js", style: "f.css" }, "f.css", "x.js");
+    await pkg("node_modules/plain", { main: "x.js" }, "index.css", "x.js");
+    await pkg("node_modules/scripts", { main: "x.js" }, "x.js");
+    await pkg("packages/linked", { exports: { ".": { style: "./l.css" } } }, "l.css");
+    linkDirSync(join(root, "packages/linked"), join(root, "node_modules/linked"));
+    const from = join(root, "src/styles");
+    const find = async (id: string) =>
+      relative(realpathSync(root), realpathSync(await resolveCssImport(id, from))).replaceAll("\\", "/");
+
+    expect(await find("animate")).toBe("node_modules/animate/a.css");
+    expect(await find("animate/p")).toBe("node_modules/animate/p.css");
+    expect(await find("@scope/dot")).toBe("node_modules/@scope/dot/d.css");
+    expect(await find("field")).toBe("node_modules/field/f.css");
+    expect(await find("plain")).toBe("node_modules/plain/index.css");
+    expect(await find("linked")).toBe("packages/linked/l.css");
+    await expect(find("scripts")).rejects.toThrow('Could not find CSS for "scripts" in the installed package');
+    await expect(find("missing")).rejects.toThrow("Cannot find");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
