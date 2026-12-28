@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { registeredClients } from "../core/internal";
+import { importUserModule, listRegisteredClients } from "../core/project-state";
 import { getCssLog, normDir } from "./loaded-css";
 
 export const IN_NODE_MODULES = /[\\/]node_modules[\\/]/;
@@ -91,7 +91,7 @@ export function getRuntimeLoadedCss(root?: string) {
 
 function getIslandFileSet(): Set<string> {
   const out = new Set<string>();
-  for (const c of registeredClients.values()) {
+  for (const c of listRegisteredClients()) {
     if (c.path) out.add(c.path.replaceAll("\\", "/"));
     if (c.owner) out.add(c.owner.replaceAll("\\", "/"));
   }
@@ -100,7 +100,7 @@ function getIslandFileSet(): Set<string> {
 
 export async function readModuleClassTokens(modPath: string): Promise<string[]> {
   try {
-    const mod = (await import(modPath)) as { default?: Record<string, string> };
+    const mod = await importUserModule<{ default?: Record<string, string> }>(modPath);
     const tokens = new Set<string>();
     for (const val of Object.values(mod.default ?? mod)) {
       if (typeof val !== "string" || !val) continue;

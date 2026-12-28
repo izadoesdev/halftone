@@ -1,3 +1,4 @@
+import { resolveSharedFramework } from "../core/project-state";
 import { resolve } from "node:path";
 
 export const REACT_SPECIFIER = new RegExp(
@@ -114,10 +115,11 @@ export function enableReactCompat(root?: string) {
         checkIncompatiblePackage(path);
         return undefined;
       });
-      build.onResolve({ filter: REACT_SPECIFIER }, ({ path }) => {
+      build.onResolve({ filter: REACT_SPECIFIER }, ({ path, importer, resolveDir }) => {
         const mapped = REACT_COMPAT_MAP[path];
         if (!mapped) return;
-        return { path: resolveFrom(mapped, import.meta.dir, activeRoot) };
+        const resolved = resolveFrom(mapped, import.meta.dir, activeRoot);
+        return importer && importer !== resolveDir ? resolveSharedFramework(resolved, mapped) : { path: resolved };
       });
     },
   });

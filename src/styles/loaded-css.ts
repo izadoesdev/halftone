@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { manifestPath, type Manifest } from "../core/constants";
+import { projectState } from "../core/project-state";
 
 const CSS_LOG_KEY = Symbol.for("bloodjet.loadedCss");
 const CSS_PLUGIN_KEY = Symbol.for("bloodjet.cssPlugin");
 const CSS_ROOT_KEY = Symbol.for("bloodjet.cssRoot");
-const CSS_GRAPH_ID = Symbol("bloodjet.cssGraph");
 
 type CssModuleMap = Record<string, Record<string, string>>;
 export type LoadedCssEntry = { importers: Set<string>; roots: Set<string> };
@@ -41,8 +41,9 @@ export function clearLoadedCssForRoot(root: string): void {
   const norm = normDir(root);
   (globalThis as Record<symbol, unknown>)[CSS_ROOT_KEY] = norm;
   const log = getCssLog();
-  if (log.graphs.get(norm) === CSS_GRAPH_ID) return;
-  log.graphs.set(norm, CSS_GRAPH_ID);
+  const graphId = projectState().cssGraphId;
+  if (log.graphs.get(norm) === graphId) return;
+  log.graphs.set(norm, graphId);
   for (const map of [log.modules, log.plain]) {
     for (const [filePath, entry] of map) {
       entry.roots.delete(norm);

@@ -9,7 +9,8 @@ import { loadClientResolver } from "../routing/rules";
 import { createDevEnvSync, ENV_FILE_RE } from "./env-sync";
 import { rewriteHtmlUrls, tryCssFastPath, tryIslandFastPath, type CssSwap } from "./fast-rebuild";
 import { createFileWatch, DB_FILE_RE, isIgnoredDevPath } from "./file-watch";
-import { attachLazyLifecycle, createProjectGraph, renderSnapshot, type ProjectGraph, type Snapshot } from "./snapshot";
+import { createProjectGraph, type ProjectGraph } from "./project-graph";
+import { attachLazyLifecycle, renderSnapshot, type Snapshot } from "./snapshot";
 
 export type { Snapshot } from "./snapshot";
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };

@@ -28,21 +28,6 @@ export type IslandRegister = (
   propsJson?: string,
   asyncScope?: string,
 ) => [number | string, [string, number], number, string];
-export const registeredClients = /* @__PURE__ */ new Map<
-  string,
-  {
-    path: string;
-    mode: Mode;
-    suffix?: string;
-    exportName?: string;
-    wantsProps?: boolean;
-    ref?: unknown;
-    name?: string;
-    owner?: string;
-    builtin?: string;
-  }
->();
-
 export const ISLAND_OUTSIDE_PAGE_ERROR = "An island must be rendered inside a page";
 
 /** @internal One registry per document, including concurrent server renders. */
@@ -100,12 +85,6 @@ export function redactError(error: unknown): string {
   );
   return g ? g.redact(t) : t;
 }
-
-/** @internal Tracks islands/enhancements registered at module import time for import-graph discovery. */
-export const islandRegistry = /* @__PURE__ */ new Map<
-  string,
-  { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }[]
->();
 
 /** @internal Maps a live Page to its originating route/layout/boundary source files for island discovery. */
 export const pageSources = /* @__PURE__ */ new WeakMap<object, readonly string[]>();

@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 /// <reference path="./assets.d.ts" />
+import { projectState } from "./core/project-state";
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
 import type { ObservabilityConfig, RequestLogger } from "./batteries/observability";
@@ -9,9 +10,7 @@ import {
   IdScope,
   ISLAND_OUTSIDE_PAGE_ERROR,
   Islands,
-  islandRegistry,
   PersonalCtx,
-  registeredClients,
   type DeferError,
   type Mode,
   type PersonalLoad,
@@ -515,8 +514,6 @@ export function Personal(
   );
 }
 
-const ordinals = /* @__PURE__ */ new Map<string, number>();
-
 function claimAsyncScope(component: unknown): string | undefined {
   let node = (component as { __v?: Record<string, unknown> } | undefined)?.__v;
   while (node) {
@@ -545,8 +542,9 @@ function interactive<P extends object>(
         `Load async data in a server component, <Defer>, or <Personal> and pass serializable props.`,
     );
   }
-  const slot = mode === "enhance" ? 0 : (ordinals.get(path) ?? 0);
-  if (mode !== "enhance") ordinals.set(path, slot + 1);
+  const state = projectState();
+  const slot = mode === "enhance" ? 0 : (state.ordinals.get(path) ?? 0);
+  if (mode !== "enhance") state.ordinals.set(path, slot + 1);
   const suffix = slot ? "#" + slot : "";
   function Island(this: unknown, props: P) {
     const register = useContext(Islands);
@@ -584,13 +582,13 @@ function interactive<P extends object>(
   }
   if (!process.browser) {
     const entry = { path, mode, suffix, ref: Island, name: Component.name || undefined, ...(owner ? { owner } : {}) };
-    registeredClients.set(mode + ":" + path + suffix, entry);
-    const list = islandRegistry.get(path) ?? [];
+    state.registeredClients.set(mode + ":" + path + suffix, entry);
+    const list = state.islandRegistry.get(path) ?? [];
     const key = mode + ":" + suffix;
     const prev = list.findIndex((e) => e.mode + ":" + (e.suffix ?? "") === key);
     if (prev >= 0) list[prev] = entry;
     else list.push(entry);
-    islandRegistry.set(path, list);
+    state.islandRegistry.set(path, list);
   }
   return Island;
 }

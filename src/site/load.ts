@@ -1,3 +1,4 @@
+import { importUserModule } from "../core/project-state";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { errorPages } from "../core/constants";
@@ -127,26 +128,40 @@ export function assertValidSite(site: unknown, entry: string, allowOmittedPages 
   }
 }
 
+const BUILD_CTX_KEY = Symbol.for("bloodjet.build");
+const BUILD_CTX_STACK_KEY = Symbol.for("bloodjet.buildStack");
+
+function pushBuildContext(ctx: { root: string; dev: boolean }) {
+  const g = globalThis as Record<symbol, unknown>;
+  const stack = (g[BUILD_CTX_STACK_KEY] ??= []) as { root: string; dev: boolean }[];
+  stack.push(ctx);
+  g[BUILD_CTX_KEY] = ctx;
+  return () => {
+    const idx = stack.lastIndexOf(ctx);
+    if (idx >= 0) stack.splice(idx, 1);
+    g[BUILD_CTX_KEY] = stack.at(-1);
+  };
+}
+
 /** Resolve and import user site code with JSX precompilation and React compat enabled in one shared place. */
 export async function importSiteEntry(directory: string, validate = false) {
   const resolved = resolveSiteEntry(directory);
   enableJsxPrecompile();
   enableReactCompat(resolved.root);
   enableCssModuleTracking(resolved.root);
-  const key = Symbol.for("bloodjet.build");
   const g = globalThis as Record<symbol, unknown>;
-  const prev = g[key] as { root?: string; dev?: boolean } | undefined;
-  g[key] = { root: resolved.root, dev: Boolean(prev?.dev) };
+  const prev = g[BUILD_CTX_KEY] as { root?: string; dev?: boolean } | undefined;
+  const popBuildContext = pushBuildContext({ root: resolved.root, dev: Boolean(prev?.dev) });
   try {
     let site: Site = {};
     if (resolved.entry) {
-      const raw: unknown = (await import(resolved.entry)).default;
+      const raw: unknown = (await importUserModule<{ default?: unknown }>(resolved.entry)).default;
       if (validate) assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
       site = (raw ?? {}) as Site;
     }
     return { ...resolved, site };
   } finally {
-    g[key] = prev;
+    popBuildContext();
   }
 }
 
@@ -161,9 +176,7 @@ export async function loadSite(
   clearLoadedCssForRoot(resolved.root);
   enableCssModuleTracking(resolved.root);
   if (dev) getCssLog().devRoots.add(normDir(resolved.root));
-  const key = Symbol.for("bloodjet.build");
-  const prev = (globalThis as Record<symbol, unknown>)[key];
-  (globalThis as Record<symbol, unknown>)[key] = { root: resolved.root, dev };
+  const popBuildContext = pushBuildContext({ root: resolved.root, dev });
   try {
     const { site: rawSite } = await importSiteEntry(directory, true);
     const runtime = resolveSiteRuntime(rawSite, resolved.root);
@@ -193,8 +206,8 @@ export async function loadSite(
     const site: Site & { pages: Page[] } = { ...rawSite, origin: runtime.origin, pages };
     const routeManifest: RouteManifest | undefined = fileRoutes?.manifest;
     const rawSitePages = pages.slice(fileRoutes ? fileRoutes.pages.length : 0);
-    return { ...resolved, site, rawSitePages, ...runtime, fileRoutes, routeManifest };
+    return { ...resolved, rawSite, site, rawSitePages, ...runtime, fileRoutes, routeManifest };
   } finally {
-    (globalThis as Record<symbol, unknown>)[key] = prev;
+    popBuildContext();
   }
 }

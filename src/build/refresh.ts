@@ -1,3 +1,4 @@
+import { probeModuleExports } from "../core/project-state";
 import { dirname, relative, resolve } from "node:path";
 import { checkIncompatiblePackage, INCOMPATIBLE_SPECIFIER, REACT_COMPAT_MAP, REACT_SPECIFIER } from "../site/compat";
 import { assetPrefix, type Bundle, type Client } from "../core/constants";
@@ -274,12 +275,7 @@ export async function refreshBundle(
             const resolved = Bun.resolveSync(path, root);
             let names = sharedExportNames.get(resolved);
             if (!names) {
-              const probe = new Bun.ModuleGraph();
-              try {
-                names = Object.keys(await probe.import(resolved));
-              } finally {
-                probe.dispose();
-              }
+              names = await probeModuleExports(resolved);
               sharedExportNames.set(resolved, names);
             }
             const lines = names.map((name) =>

@@ -12,7 +12,7 @@ import {
   type Files,
   type NavBuild,
 } from "../core/constants";
-import { registeredClients } from "../core/internal";
+import { listRegisteredClients } from "../core/project-state";
 import { createImageCache, media } from "../images/optimize";
 import type { Page } from "../index";
 import { prefetchLinks, siteLayoutIds, siteRelPath } from "../render/head";
@@ -112,7 +112,7 @@ async function validateProject(
 ) {
   const { root, entry: siteEntry, srcDir, routesDir, site, fileRoutes } = loadedSite;
   const valMod = await import("../site/validate");
-  if (siteEntry) valMod.validateSiteKeys((await import(siteEntry)).default, siteEntry, Boolean(routesDir));
+  if (siteEntry) valMod.validateSiteKeys(loadedSite.rawSite, siteEntry, Boolean(routesDir));
   const defaultOnlyApi: { abs: string; name: string }[] = [];
   const legacyEps = scanEndpoints(root, srcDir, (names, file, abs) => {
     valMod.assertEndpointMethodNames(names, file);
@@ -382,7 +382,7 @@ async function createLazyBuild(
     hasPendingRoutes: lazyRoutes ? () => lazyRoutes.remainingCount() > 0 : undefined,
     routesVersion: lazyRoutes ? () => routesVer : undefined,
     liveOutputs,
-    hasAutoIslands: () => registeredClients.size > 0,
+    hasAutoIslands: () => listRegisteredClients().length > 0,
     isLiveOutput: (outKey: string) => liveOutputs.has(outKey) || Boolean(manifest.routes[outKey]?.personal),
     awaitPage: (outKey: string) => pageTasks.get(outKey),
     ensurePath,
@@ -624,7 +624,7 @@ export async function compile(
   // Step 4: Shared tail step (used by both full build and lazy dev finish)
   const finishTail = async (partialNavId = "", partialNavUrl = "") => {
     verifyPublicCollisions();
-    const autoClients = [...registeredClients.values()].filter(
+    const autoClients = listRegisteredClients().filter(
       (c) =>
         siteRelPath(root, c.path) !== null ||
         (c.owner !== undefined && siteRelPath(root, c.owner) !== null) ||

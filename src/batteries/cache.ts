@@ -1,3 +1,4 @@
+import { projectState } from "../core/project-state";
 import { memoryCacheStore, type CacheEntry, type CacheStore, type MemoryCacheStoreOptions } from "../core/cache-store";
 import {
   after,
@@ -80,7 +81,6 @@ const ISOLATED_REQUEST = new Request("http://localhost/");
 const warnStore = (op: string, err: unknown) => console.warn(`[bloodjet/cache] ${op} failed:`, err);
 
 let activeStore: CacheStore = memoryCacheStore();
-let traceEnabled = false;
 
 function devEventRing(): CacheEvent[] {
   const store = globalThis as Record<symbol, CacheEvent[]>;
@@ -98,11 +98,11 @@ function extractUserTags(internalTags?: string[]): string[] | undefined {
 }
 
 export function setCacheTrace(enabled: boolean): void {
-  traceEnabled = enabled;
+  projectState().cacheTrace = enabled;
 }
 
 export function isCacheTraceOn(): boolean {
-  return traceEnabled;
+  return projectState().cacheTrace;
 }
 
 export function getCacheEvents(): CacheEvent[] {
@@ -133,7 +133,7 @@ function recordCacheEvent(
   reason: string,
   extra?: Partial<CacheEvent>,
 ): void {
-  if (!traceEnabled) return;
+  if (!isCacheTraceOn()) return;
   const event: CacheEvent = { ts: new Date().toISOString(), kind, key, outcome, reason, ...extra };
   const ring = devEventRing();
   ring.push(event);

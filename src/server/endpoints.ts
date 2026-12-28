@@ -1,5 +1,6 @@
 import { EMPTY_PARAMS } from "../core/page-context";
 import type { ObservabilityRuntime } from "../batteries/observability";
+import { importUserModule } from "../core/project-state";
 import { runScope } from "../core/request-scope";
 import type { Context, Site } from "../index";
 import { isPrefetchRequest, softNavRedirect } from "../render/navigation";
@@ -166,7 +167,7 @@ export function buildEndpointRoutes(rt: EndpointRuntime, items: PreloadedEndpoin
 
 export async function loadApiEndpoints(rt: EndpointRuntime, root: string, srcDir: string): Promise<Route[]> {
   const found = scanEndpoints(root, srcDir);
-  const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
+  const modules = await Promise.all(found.map(({ dir, name }) => importUserModule<Endpoint>(`${dir}/${name}`)));
   return buildEndpointRoutes(
     rt,
     found.map(({ name, routePath }, i) => ({ name, routePath, module: modules[i] })),

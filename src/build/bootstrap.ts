@@ -1,3 +1,4 @@
+import { importUserModule } from "../core/project-state";
 import type { Client } from "../core/constants";
 import { scanNonPunct } from "../core/jsx-precompile";
 import { clientPropsDecoder } from "../core/props";
@@ -269,7 +270,7 @@ export async function resolveClientExports(root: string, clients: Client[], useC
       client.exportName = "default";
       client.wantsProps = detectEnhanceWantsProps(loader === "tsx" || loader === "jsx" ? tr.transformSync(src) : src);
     } else {
-      const mod = (await import(client.path)) as Record<string, unknown>;
+      const mod = await importUserModule<Record<string, unknown>>(client.path);
       const named =
         mod.default === client.ref
           ? ["default"]

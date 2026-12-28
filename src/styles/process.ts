@@ -1,3 +1,4 @@
+import { importUserModule } from "../core/project-state";
 import { statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { hash } from "../core/cache";
@@ -521,7 +522,7 @@ export async function processCssFile(
           const resolvedPath = Bun.resolveSync(id, base);
           deps.push(resolvedPath);
           options.usedTailwind.deps.add(resolvedPath);
-          const mod = await import(resolvedPath);
+          const mod = await importUserModule(resolvedPath);
           return { path: resolvedPath, base: dirname(resolvedPath), module: mod.default ?? mod };
         },
       });

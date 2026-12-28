@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import type { LazyBuild } from "../build/build";
 import { manifestPath, type Files } from "../core/constants";
@@ -9,6 +8,7 @@ import { decodePathname, filename, type RouteManifest } from "../routing/route-m
 import type { CompiledRules, MiddlewareMatcher, ResolvedConfig } from "../routing/rules";
 import { match, type Route } from "../server/live";
 import type { loadSite } from "../site/load";
+import type { ProjectGraph } from "./project-graph";
 
 export type BuildPhase = "current" | "building" | "stale" | "closed";
 
@@ -46,38 +46,6 @@ export type Snapshot = {
 };
 
 export type LoadedSite = Awaited<ReturnType<typeof loadSite>>;
-
-/** Seam owned by dev/project-graph.ts (snapshot.ts is its sole caller). */
-export interface ProjectGraph {
-  readonly graph: Bun.ModuleGraph;
-  run<T>(fn: () => Promise<T>): Promise<T>;
-  compile(options: Parameters<typeof import("../build/build").compile>[1]): Promise<Files>;
-  loadSite(): Promise<LoadedSite>;
-  serverRoutes(files: Files, obs?: ObservabilityRuntime, loaded?: LoadedSite): Promise<Route[]>;
-  dispose(): void;
-}
-
-export async function createProjectGraph(session: Bun.ModuleGraph, root: string): Promise<ProjectGraph> {
-  const graph = session.run(() => new Bun.ModuleGraph());
-  try {
-    const [{ compile }, { loadSite: loadSiteFn }, { serverRoutes }] = await Promise.all([
-      graph.import<typeof import("../build/build")>(resolve(import.meta.dir, "../build/build.tsx")),
-      graph.import<typeof import("../site/load")>(resolve(import.meta.dir, "../site/load.ts")),
-      graph.import<typeof import("../server/live")>(resolve(import.meta.dir, "../server/live.ts")),
-    ]);
-    return {
-      graph,
-      run: (fn) => graph.run(fn),
-      compile: (options) => graph.run(compile, root, options),
-      loadSite: () => graph.run(loadSiteFn, root),
-      serverRoutes: (files, obs, loaded) => graph.run(serverRoutes, root, files, true, undefined, obs, loaded),
-      dispose: () => graph.dispose(),
-    };
-  } catch (error) {
-    graph.dispose();
-    throw error;
-  }
-}
 
 type GraphRun<T> = { ok: true; value: T } | { ok: false };
 

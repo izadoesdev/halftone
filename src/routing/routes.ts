@@ -12,7 +12,8 @@ import {
   type StatusSymbol,
   type View,
 } from "../index";
-import { islandRegistry, pageSources, type Mode } from "../core/internal";
+import { pageSources, type Mode } from "../core/internal";
+import { importUserModule, projectState } from "../core/project-state";
 import { setCssLoading } from "../styles/loaded-css";
 import {
   isValidStaticSegment,
@@ -130,6 +131,7 @@ export function discoverIslands(
   root: string,
   scanCache: Map<string, string[]> = new Map(),
 ): { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }[] {
+  const { islandRegistry } = projectState();
   if (islandRegistry.size === 0 || entryFiles.length === 0) return [];
   const absRoot = resolve(root);
   const visited = new Set<string>();
@@ -847,7 +849,7 @@ function matchScanNodes(
 }
 
 async function loadComponent<T = BoundaryComponent>(absRoot: string, file: string, label: string): Promise<T> {
-  const mod = (await import(file)) as { default?: unknown };
+  const mod = await importUserModule<{ default?: unknown }>(file);
   if (typeof mod.default !== "function") {
     throw new Error(`${label} "${relPath(absRoot, file)}" must default-export a component`);
   }
@@ -861,7 +863,7 @@ async function compileRootErrorPage(
   inheritedLayouts: readonly { id: string; file: string; component: Layout }[],
 ): Promise<void> {
   const { file, code, defaultTitle, bareByDefault } = spec;
-  const mod = (await import(file)) as PageModule;
+  const mod = await importUserModule<PageModule>(file);
   const rel = relPath(scan.root, file);
   if (mod.default === undefined) throw new Error(`Error page "${rel}" must have a default export`);
   const errorContext = buildContextFor(`/${code}`);
@@ -914,7 +916,7 @@ async function compilePageNode(
   const order = scan.nodeOrder.get(node)!;
   const pageFile = node.files.page!;
   const rel = relPath(scan.root, pageFile);
-  const mod = (await import(pageFile)) as PageModule;
+  const mod = await importUserModule<PageModule>(pageFile);
   validatePageExports(mod as Record<string, unknown>, rel, HTTP_METHODS);
   if (mod.default === undefined && mod.render === undefined) {
     throw new Error(`Page "${rel}" must export default or render`);
@@ -1029,7 +1031,7 @@ async function compileEndpointNode(
   const order = scan.nodeOrder.get(node)!;
   const routeFile = node.files.route!;
   const rel = relPath(scan.root, routeFile);
-  const mod = (await import(routeFile)) as Record<string, unknown>;
+  const mod = await importUserModule<Record<string, unknown>>(routeFile);
   assertEndpointMethodNames(Object.keys(mod), rel, typeof mod.default === "function");
   const handlers: FileEndpoint["handlers"] = {};
   const allowed: string[] = [];
@@ -1081,7 +1083,7 @@ function createNodeCompiler(scan: RouteTreeScan, out: CompileBuckets): NodeCompi
       const prevLen = pages.length;
       let currentLayouts = parent.layouts;
       if (node.files.layout) {
-        const mod = (await import(node.files.layout)) as { default?: unknown; meta?: Metadata };
+        const mod = await importUserModule<{ default?: unknown; meta?: Metadata }>(node.files.layout);
         const id = relPath(root, node.files.layout);
         validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
         if (typeof mod.default !== "function") throw new Error(`Layout "${id}" must default-export a component`);

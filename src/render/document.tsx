@@ -1,3 +1,4 @@
+import { projectState } from "../core/project-state";
 /** @jsxImportSource preact */
 import { options } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
@@ -13,7 +14,6 @@ import {
 import {
   Deferred,
   Islands,
-  islandRegistry,
   pageSources,
   PersonalCtx,
   propsTag,
@@ -295,7 +295,7 @@ export async function document(
     );
   }
 
-  if (build && page.render && islandRegistry.size > 0) {
+  if (build && page.render && projectState().islandRegistry.size > 0) {
     const sources = pageSources.get(page);
     if (sources && sources.length > 0) {
       const { discoverIslands } = await import("../routing/routes");

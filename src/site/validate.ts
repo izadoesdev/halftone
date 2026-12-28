@@ -1,3 +1,4 @@
+import { importUserModule } from "../core/project-state";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Page, Site } from "../index";
@@ -381,7 +382,7 @@ export async function validateDefaultOnlyApiFiles(
     if (SKIP_NON_ROUTE.test(name) || /(?:^|\/)_/.test(name) || seen.has(resolve(abs))) continue;
     let mod: Record<string, unknown>;
     try {
-      mod = (await import(abs)) as Record<string, unknown>;
+      mod = await importUserModule<Record<string, unknown>>(abs);
     } catch {
       continue;
     }

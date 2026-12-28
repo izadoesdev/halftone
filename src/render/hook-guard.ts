@@ -1,3 +1,4 @@
+import { projectState } from "../core/project-state";
 import { options } from "preact";
 import { Islands } from "../core/internal";
 import type { Page } from "../index";
@@ -20,7 +21,6 @@ type HookComponent =
 const hooksOpt = options as { __h?: (comp: HookComponent, idx: number, type: number) => void; __bjHookGuard?: boolean };
 let syncGuard = false,
   syncErr: Error | null = null;
-const loggedIssues = new Set<string>();
 export type ServerRenderIssueKind = "server-hook" | "form-missing-method";
 let issueListener: ((kind: ServerRenderIssueKind, page: string, error: Error) => void) | null = null;
 
@@ -32,7 +32,8 @@ export function reportIssue(kind: ServerRenderIssueKind, path: string, err: Erro
   issueListener?.(kind, path, err);
   if (fatal) throw err;
   const k = kind + path;
-  if (!loggedIssues.has(k) && loggedIssues.add(k)) console.error(`[bloodjet] ${path}: ${err.message}`);
+  const logged = projectState().loggedIssues;
+  if (!logged.has(k) && logged.add(k)) console.error(`[bloodjet] ${path}: ${err.message}`);
 }
 
 export function afterRender(page: Page, html: string, err: Error | null, fatal: boolean) {
@@ -45,7 +46,8 @@ export function afterRender(page: Page, html: string, err: Error | null, fatal: 
     forms.some((t) => !/\b(?:method|action)\s*=/i.test(t) && !/\brole\s*=\s*["']?search\b/i.test(t))
   ) {
     const k = "f:" + page.path;
-    if (!loggedIssues.has(k) && loggedIssues.add(k))
+    const logged = projectState().loggedIssues;
+    if (!logged.has(k) && logged.add(k))
       console.warn(
         `[bloodjet] Page "${page.path}" has action() but <form> lacks method="post". Add method="post" or use <Form>.`,
       );
