@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { publish } from "../src/build/build";
-import { bloodVersion } from "../src/blood/compiler";
+import { bloodSupportsHost, bloodVersion } from "../src/blood/compiler";
 import { packBloodSite } from "../src/blood/pack";
 import { startBlood } from "../src/blood/start";
 import { start } from "../src/server/serve";
@@ -854,7 +854,7 @@ test.skipIf(!hasPinnedBlood() || process.platform === "win32")(
   120_000,
 );
 
-test.skipIf(process.platform === "win32")(
+test.skipIf(!bloodSupportsHost)(
   "CLI --engine blood warns with clang install hint and falls back to Bun when clang is missing, but stops on genuine compile errors",
   async () => {
     await write(

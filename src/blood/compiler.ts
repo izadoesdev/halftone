@@ -21,7 +21,8 @@ export const bloodVersion = (
     .catch(() => "0.0.25")
 ).trim();
 
-const supportedTarget =
+/** Blood ships compilers for Linux (x64, arm64) and Apple silicon. */
+export const bloodSupportsHost =
   (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||
   (process.platform === "darwin" && process.arch === "arm64");
 
@@ -86,7 +87,7 @@ export async function resolveBloodBinary(root: string, options?: { onCompile?: (
     if (!(await Bun.file(resolved).exists())) throw new Error(`BLOODJET_BLOOD_BIN does not exist: ${override}`);
     return resolved;
   }
-  if (!supportedTarget)
+  if (!bloodSupportsHost)
     throw new BloodUnavailableError(
       `--engine blood has no pinned Blood ${bloodVersion} target for ${process.platform}/${process.arch}. ${FALLBACK_HINT}`,
     );
