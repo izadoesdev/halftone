@@ -392,9 +392,10 @@ export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=d
 const stampTags = (html: string, nonce?: string) =>
   nonce ? html.replace(/<(script|style)(?=[\s>])/g, `<$1 nonce="${nonce}"`) : html;
 
-const deferredTail = (entry: string | undefined, nonce?: string) => {
+const deferredTail = (entries: string | Iterable<string> | undefined, nonce?: string) => {
   const na = nonce ? ` nonce="${nonce}"` : "";
-  const start = entry ? `<script${na} type="module" async src="${entry}"></script>` : "";
+  const list = typeof entries === "string" ? [entries] : entries ? [...entries] : [];
+  const start = list.map((u) => `<script${na} type="module" async src="${u}"></script>`).join("");
   return start + (na ? swap.replace("<script>", `<script${na}>`) : swap);
 };
 
@@ -1141,12 +1142,12 @@ export async function document(
     for (const slot of personalSlots) if (slot.marker) out = out.replace(`<!--${slot.marker}-->`, "");
     return out;
   };
-  const buildPersonal = async (shellHtml: string, entryUrl: string | undefined) => {
+  const buildPersonal = async (shellHtml: string, entryUrls: string | Iterable<string> | undefined) => {
     const { makePersonalRenderer } = await import("./personal");
     return makePersonalRenderer({
       shellHtml,
       personalSlots,
-      deferredTailHtml: deferredTail(entryUrl, nonce),
+      deferredTailHtml: deferredTail(entryUrls, nonce),
       createScope,
       renderNode: renderVNode,
       localize,
@@ -1451,7 +1452,7 @@ export async function document(
 
   const result = await localize(html, tags);
   if (hasPersonal && live && (!streams || !jobs.length)) {
-    const personal = await buildPersonal(finish(result), entry);
+    const personal = await buildPersonal(finish(result), entries);
     if (live.visitor) return personal(live.visitor.request, live.visitor.context);
     return { html: stripPersonalMarkers(finish(result)), personal };
   }

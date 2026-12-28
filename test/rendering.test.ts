@@ -2145,3 +2145,54 @@ test.skipIf(!CHROMIUM)(
     }
   },
 );
+
+test("Personal in layout preserves all auto-discovered live island entry scripts on dynamic pages", async () => {
+  const dir = import.meta.dir + "/.pers-island-" + Bun.randomUUIDv7();
+  try {
+    await Bun.write(
+      dir + "/badge.tsx",
+      `import { island } from "bloodjet";
+      function Badge({ n = 0 }: { n?: number }) { return <span data-badge>{n}</span>; }
+      export default island(import.meta, Badge);`,
+    );
+    await Bun.write(
+      dir + "/picker.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function Picker() {
+        const [v, setV] = useState("a");
+        return <button data-picker onClick={() => setV("b")}>{v}</button>;
+      }
+      export default island(import.meta, Picker);`,
+    );
+    await Bun.write(
+      dir + "/site.tsx",
+      `import { Personal, type Layout, type Site } from "bloodjet";
+      import Badge from "./badge";
+      import Picker from "./picker";
+      const Shell: Layout = ({ children }) => (
+        <>
+          <header><Personal fallback={<Badge n={0} />}>{() => <Badge n={3} />}</Personal></header>
+          <main>{children}</main>
+        </>
+      );
+      export default {
+        layout: Shell,
+        pages: [
+          { path: "/", body: <h1>Home</h1> },
+          { path: "/item/[id]/", render: () => <Picker /> },
+        ],
+      } satisfies Site;`,
+    );
+    await publish(dir);
+    using srv = await start(dir, 0);
+    const html = await (await fetch(srv.url.origin + "/item/1/")).text();
+    const scripts = [...html.matchAll(/<script[^>]*type="module"[^>]*src="([^"]+)"/g)].map((m) => m[1]);
+    expect(scripts.length).toBeGreaterThanOrEqual(2);
+    const allJs = (await Promise.all(scripts.map((u) => fetch(srv.url.origin + u).then((r) => r.text())))).join("\n");
+    expect(allJs).toContain("data-picker");
+    expect(allJs).toContain("data-badge");
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
