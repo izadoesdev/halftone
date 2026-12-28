@@ -562,7 +562,21 @@ const toStringList = (val: string | string[] | undefined) => (val == null ? [] :
 const renderSummary = (msgs: string[]) =>
   `<div role="alert" data-error-summary>${msgs.map((msg) => `<p>${escHtml(msg)}</p>`).join("")}</div>`;
 
-type FormMeta = { post: boolean; act: Set<string>; slots: Set<string>; summary: boolean; opts: string[] };
+type FormMeta = {
+  post: boolean;
+  actionPath: string;
+  act: Set<string>;
+  slots: Set<string>;
+  summary: boolean;
+  opts: string[];
+};
+
+const normFormPath = (raw: string | null) => {
+  const p = (raw ?? "").split(/[?#]/)[0]!.trim();
+  return p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p;
+};
+const isSameFormTarget = (actionPath: string, currentPath?: string) =>
+  !actionPath || (!!currentPath && actionPath === normFormPath(currentPath));
 
 function scanForms(html: string): FormMeta[] {
   const metas: FormMeta[] = [];
@@ -574,6 +588,7 @@ function scanForms(html: string): FormMeta[] {
         const queryAction = new URLSearchParams(getAttr(el, "action")?.split("?")[1] ?? "").get("_action");
         current = {
           post: (getAttr(el, "method") ?? "get").toLowerCase() === "post",
+          actionPath: normFormPath(getAttr(el, "action")),
           act: new Set(queryAction ? [queryAction] : []),
           slots: new Set(),
           summary: false,
@@ -610,10 +625,11 @@ function scanForms(html: string): FormMeta[] {
 }
 
 /** @internal Restore non-secret values and inject inline errors into rendered HTML after a failed POST. */
-export function fillFailedForms(html: string, failure: FormFailure): string {
+export function fillFailedForms(html: string, failure: FormFailure, currentPath?: string): string {
   if (!html.includes("<form")) return html;
   const metas = scanForms(html);
   const hasExplicitAction = !!failure.action && metas.some((meta) => meta.post && meta.act.has(failure.action!));
+  const hasSameTarget = metas.some((meta) => meta.post && isSameFormTarget(meta.actionPath, currentPath));
   let formIdx = 0;
   let usedDefault = false;
   let activeForm: FormMeta | null = null;
@@ -627,9 +643,14 @@ export function fillFailedForms(html: string, failure: FormFailure): string {
     .on("form", {
       element(el) {
         const meta = metas[formIdx++];
+        const targetOk = !hasSameTarget || isSameFormTarget(meta?.actionPath ?? "", currentPath);
         const matches =
           !!meta?.post &&
-          (failure.action ? (meta.act.size ? meta.act.has(failure.action) : !hasExplicitAction) : !usedDefault);
+          (failure.action
+            ? meta.act.size
+              ? meta.act.has(failure.action)
+              : !hasExplicitAction && targetOk
+            : !usedDefault && targetOk);
         if (!matches) {
           activeForm = null;
           return;

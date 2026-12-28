@@ -468,7 +468,7 @@ function sendReply(
 
   const sendHtml = async (doc: PageDoc) => {
     let body = await stripAgentOnly(doc.html);
-    if (failForm) body = (await import("../batteries/forms")).fillFailedForms(body, failForm as never);
+    if (failForm) body = (await import("../batteries/forms")).fillFailedForms(body, failForm as never, pagePath);
     return out(
       privatePage(
         visitor,

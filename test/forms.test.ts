@@ -1531,4 +1531,29 @@ describe("Real Chromium browser E2E (JavaScript OFF and JavaScript ON)", () => {
       await cdp.close();
     }
   }, 30_000);
+
+  test("fillFailedForms skips cross-route POST forms (e.g. sidebar /logout) when a same-page POST form exists", async () => {
+    const { fillFailedForms } = await import("../src/batteries/forms");
+    const html = [
+      '<aside><form method="post" action="/logout"><button type="submit">Sign Out</button></form></aside>',
+      '<main><form method="post"><input name="amount" value="" /><button type="submit">Create</button></form></main>',
+    ].join("");
+    const out = fillFailedForms(
+      html,
+      {
+        ok: false,
+        status: 422,
+        errors: { amount: ["Enter an amount"] },
+        formErrors: ["Missing fields"],
+        values: { amount: "0" },
+      },
+      "/dashboard/invoices/create",
+    );
+    const aside = out.slice(0, out.indexOf("</aside>"));
+    const main = out.slice(out.indexOf("<main>"));
+    expect(aside).not.toContain("Missing fields");
+    expect(aside).not.toContain("Enter an amount");
+    expect(main).toContain("Missing fields");
+    expect(main).toContain("Enter an amount");
+  });
 });
