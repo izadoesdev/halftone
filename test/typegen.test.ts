@@ -108,7 +108,7 @@ test("auto-generated types work with bun check without manual typegen, type catc
   const dtsPath = `${root}/.bloodjet/routes.d.ts`;
   const mtime1 = (await stat(dtsPath)).mtimeMs;
 
-  const ok = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const ok = Bun.spawnSync([process.execPath, "check", "--no-pretty"], { cwd: root, stdout: "pipe", stderr: "pipe" });
   expect(ok.exitCode).toBe(0);
 
   await Bun.sleep(15);
@@ -140,7 +140,7 @@ test("auto-generated types work with bun check without manual typegen, type catc
      export const c = href("/posts/[slug]/", { wrong: "x" });
      export const d = redirect("/typo/");`,
   );
-  const bad = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const bad = Bun.spawnSync([process.execPath, "check", "--no-pretty"], { cwd: root, stdout: "pipe", stderr: "pipe" });
   expect(bad.exitCode).not.toBe(0);
   const out = bad.stdout.toString() + bad.stderr.toString();
   expect(out).toContain("/does-not-exist/");
@@ -194,7 +194,7 @@ test("Context<...> and RouteParams<...> type catch-alls as string[], optional as
      export function h(p: RouteParams<"/[[lang]]/docs/[...path]/">): [string | undefined, string[]] { return [p.lang, p.path]; }
      export function i(ctx: Context<string, { ok: boolean }>): string { return ctx.params.any; }`,
   );
-  const ok = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const ok = Bun.spawnSync([process.execPath, "check", "--no-pretty"], { cwd: root, stdout: "pipe", stderr: "pipe" });
   expect(ok.exitCode).toBe(0);
 
   await write(
@@ -204,7 +204,7 @@ test("Context<...> and RouteParams<...> type catch-alls as string[], optional as
      export function broken1(ctx: Context<"[...key]">) { needString(ctx.params.key); }
      export function broken2(ctx: Context<"/api/download/[...key]">) { needString(ctx.params.key); }`,
   );
-  const bad = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const bad = Bun.spawnSync([process.execPath, "check", "--no-pretty"], { cwd: root, stdout: "pipe", stderr: "pipe" });
   expect(bad.exitCode).not.toBe(0);
   const out = bad.stdout.toString() + bad.stderr.toString();
   expect(out).toContain("bad.ts(3,");

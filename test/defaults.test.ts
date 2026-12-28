@@ -573,6 +573,7 @@ describe("Patch 0013: unified bloodjet check (typecheck + auto-build + never sca
         },
       }),
       "site.tsx": `const x: number = "oops"; export default { pages: [{ path: "/", meta: { title: String(x), description: "d" }, body: <h1>H</h1> }] };`,
+      "parts/(shop)/price list.ts": `export const price: number = "free";`,
     });
     const res = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "check", badTs, "--json"], {
       stdout: "pipe",
@@ -580,7 +581,8 @@ describe("Patch 0013: unified bloodjet check (typecheck + auto-build + never sca
     });
     expect(res.exitCode).toBe(1);
     const parsed = JSON.parse(res.stdout.toString());
-    expect(parsed.issues.some((i: any) => i.kind === "type-error" && i.file === "site.tsx")).toBe(true);
+    const typeErrorFiles = parsed.issues.filter((i: any) => i.kind === "type-error").map((i: any) => i.file);
+    expect(typeErrorFiles.sort()).toEqual(["parts/(shop)/price list.ts", "site.tsx"]);
 
     const broken = makeSite({
       "package.json": `{"name":"broken"}`,

@@ -341,7 +341,7 @@ function runProjectTypeCheck(absTarget: string): CheckFinding[] {
   const addTypeError = (file: string, line: number, detail: string, fix = "Fix the TypeScript error.") =>
     findings.push({ kind: "type-error", severity: "error", page: "/", file, sourceFile: file, line, detail, fix });
   for (const row of text.split("\n")) {
-    const match = /^([^\s(]+)\((\d+),\d+\):\s*error\s+(TS\d+:\s*.+)$/.exec(row.trim());
+    const match = /^(.+)\((\d+),\d+\):\s*error\s+(TS\d+:\s*.+)$/.exec(row.trim());
     if (!match) continue;
     addTypeError(
       match[1],
