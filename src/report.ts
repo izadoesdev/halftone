@@ -126,8 +126,8 @@ export async function reportBuild(
       if (max !== undefined && n > max)
         throw new Error(`${displayPath} needs ${n} ${k} bytes, exceeding ${opt} (${max})`);
     };
-    cap(js, site.maxClientBytes, "initial JS", "maxClientBytes");
-    cap(transfer, site.maxTransferBytes, "local transfer", "maxTransferBytes");
+    cap(js, site.limits?.js, "initial JS", "limits.js");
+    cap(transfer, site.limits?.transfer, "local transfer", "limits.transfer");
   }
   if (!publicPaths) return;
   for (const src of external) console.log("  External script", src);

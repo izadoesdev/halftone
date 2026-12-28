@@ -30,7 +30,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     export default { origin: "https://example.org", layout: ({path, children}) => <main data-path={path}>{children}</main>, pages: [
       { path: "/", meta: { title: "Home" }, body: "Home" },
       { path: "/shows/new/", meta: { title: "New" }, body: "Add a show" },
-      { path: "/shows/[city]", meta: { title: "Show" }, body: null, render(request, { params }) {
+      { path: "/shows/[city]/", meta: { title: "Show" }, body: null, render(request, { params }) {
         if (params.city === "nowhere") return notFound;
         return { meta: { title: params.city + " & co", description: "In " + params.city }, status: 203,
           headers: [["X-City", "yes"], ["Vary", "Cookie"], ["Set-Cookie", "a=1"], ["Set-Cookie", "b=2"]], body: <h1>{params.city}</h1> };
@@ -216,7 +216,7 @@ test("rejects routes that could never work before replacing the published site",
 test("navigation hints ship no executable script", async () => {
   await write(
     "site.tsx",
-    `export default { prefetch: true, viewTransitions: true, maxClientBytes: 0,
+    `export default { prefetch: true, viewTransitions: true, limits: { js: 0 },
       pages: [{ path: "/", meta: { title: "Home" }, body: "Home" }] }`,
   );
   await publish(root);
@@ -345,7 +345,7 @@ test("dev islands get a bundle that keeps state, and production does not", async
   );
   await write(
     "counter.tsx",
-    'import { island } from "bloodjet"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter);',
+    'import { island } from "bloodjet"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter, "load");',
   );
   await write(
     "lazy.tsx",
@@ -353,7 +353,7 @@ test("dev islands get a bundle that keeps state, and production does not", async
   );
   await write(
     "site.tsx",
-    'import C from "./counter"; import L from "./lazy"; export default { maxClientBytes: 20000, pages: [{ path: "/", meta: { title: "" }, body: <><C/><L/></> }] }',
+    'import C from "./counter"; import L from "./lazy"; export default { limits: { js: 20000 }, pages: [{ path: "/", meta: { title: "" }, body: <><C/><L/></> }] }',
   );
   await publish(root);
   using server = dev(root, 0);

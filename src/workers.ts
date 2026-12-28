@@ -124,7 +124,7 @@ export async function runWorkers(setting: string, port: number) {
         for (const child of children) child.kill("SIGKILL");
         process.exit(0);
       },
-      Math.max(0, Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 15_000)) || 15_000,
+      (Math.max(0, Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 10_000)) || 10_000) + 5_000,
     );
     forceTimer.unref();
     void Promise.allSettled([...children].map((c) => c.exited)).then(() => {

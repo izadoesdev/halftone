@@ -294,9 +294,15 @@ export default function start(modules: Record<string, unknown>) {
           for (let node = marker.start.nextSibling; node && node !== marker.end; node = node.nextSibling) {
             if (node.nodeType === 1) targets.push(node as Element);
           }
-          if (targets.length === 0 && marker.start.parentElement) targets.push(marker.start.parentElement);
-          if (targets.length === 0) {
-            void mount(id, marker, soft);
+          if (
+            !targets.some((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 || r.height > 0;
+            })
+          ) {
+            const run = () => void mount(id, marker, soft);
+            if ("requestIdleCallback" in window) requestIdleCallback(run, { timeout: 1500 });
+            else setTimeout(run);
             continue;
           }
           const observer = new IntersectionObserver(

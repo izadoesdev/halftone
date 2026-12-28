@@ -210,7 +210,11 @@ test("request IDs, health & readiness, ctx.log/useLogger across Defer/after, Evl
   });
 
   await publish(dir, { json: true });
+  const prevDrain = Bun.env.SHUTDOWN_TIMEOUT_MS;
+  Bun.env.SHUTDOWN_TIMEOUT_MS = "400";
   const server = await start(dir, 0);
+  if (prevDrain === undefined) delete Bun.env.SHUTDOWN_TIMEOUT_MS;
+  else Bun.env.SHUTDOWN_TIMEOUT_MS = prevDrain;
   try {
     const rOk = await fetch(server.url, { headers: { "x-request-id": "req_valid-123" } });
     expect(rOk.status).toBe(200);
@@ -408,7 +412,6 @@ test("graceful shutdown flips /readyz to 503, drains open streams, closes keep-a
       import { Defer, type Site } from ${bjImport};
       export default {
         meta: { title: "Shutdown" },
-        shutdownTimeoutMs: 400,
         observability: { silent: true, shutdown: () => (globalThis as any).__sd.onShutdown() },
         pages: [
           { path: "/", body: <main>Home</main> },
@@ -456,7 +459,6 @@ test("graceful shutdown flips /readyz to 503, drains open streams, closes keep-a
       import { Defer, type Site } from ${bjImport};
       export default {
         meta: { title: "Stall" },
-        shutdownTimeoutMs: 150,
         observability: { silent: true, shutdown: () => (globalThis as any).__sdForce() },
         pages: [
           { path: "/", body: <main>Home</main> },
@@ -466,7 +468,11 @@ test("graceful shutdown flips /readyz to 503, drains open streams, closes keep-a
     `,
   });
   await publish(dir2, { json: true });
+  const prevDrain2 = Bun.env.SHUTDOWN_TIMEOUT_MS;
+  Bun.env.SHUTDOWN_TIMEOUT_MS = "150";
   const s2 = await start(dir2, 0);
+  if (prevDrain2 === undefined) delete Bun.env.SHUTDOWN_TIMEOUT_MS;
+  else Bun.env.SHUTDOWN_TIMEOUT_MS = prevDrain2;
   const ac = new AbortController();
   const hangP = fetch(s2.url + "hang/", { signal: ac.signal })
     .then((r) => r.text())
@@ -912,7 +918,6 @@ test("real evlog integration runs in CI (optional peer + devDep): wide events, r
           { path: "/", body: <main>static home</main> },
           {
             path: "/live/",
-            mode: "live",
             render: async (_p, ctx) => {
               ctx.log.set({ section: "dashboard" });
               return <main>live</main>;
@@ -976,19 +981,22 @@ test("real evlog integration runs in CI (optional peer + devDep): wide events, r
       import type { Site } from ${bjImport};
       export default {
         meta: { title: "Slow Drain" },
-        shutdownTimeoutMs: 250,
         observability: {
           pretty: false,
           drain: () => new Promise(() => {}),
         },
-        pages: [{ path: "/", mode: "live", render: () => <main>fast</main> }],
+        pages: [{ path: "/", render: () => <main>fast</main> }],
       } satisfies Site;
     `,
   });
   await mkdir(join(dirSlow, "node_modules"), { recursive: true });
   await symlink(evlogPkgDir, join(dirSlow, "node_modules/evlog"), "junction");
   await publish(dirSlow);
+  const prevDrain3 = Bun.env.SHUTDOWN_TIMEOUT_MS;
+  Bun.env.SHUTDOWN_TIMEOUT_MS = "250";
   const srvSlow = await start(dirSlow, 0);
+  if (prevDrain3 === undefined) delete Bun.env.SHUTDOWN_TIMEOUT_MS;
+  else Bun.env.SHUTDOWN_TIMEOUT_MS = prevDrain3;
   try {
     const t0 = performance.now();
     const res = await fetch(srvSlow.url);

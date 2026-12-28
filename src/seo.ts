@@ -462,7 +462,7 @@ export function resolveMetadata(opts: {
   };
 }
 
-export function buildCanonicalUrl(pagePath: string, origin: string, config: ResolvedConfig): string {
+export function buildCanonicalUrl(pagePath: string, origin: string, config: ResolvedConfig, exact = false): string {
   const full =
     pagePath === "/"
       ? config.basePath
@@ -470,7 +470,14 @@ export function buildCanonicalUrl(pagePath: string, origin: string, config: Reso
           ? config.basePath + "/"
           : config.basePath
         : "/"
-      : config.basePath + (config.trailingSlash ? pagePath : pagePath.replace(/\/+$/, ""));
+      : config.basePath +
+        (exact
+          ? pagePath
+          : config.trailingSlash
+            ? pagePath.endsWith("/")
+              ? pagePath
+              : pagePath + "/"
+            : pagePath.replace(/\/+$/, ""));
   return new URL(full, origin).href;
 }
 
@@ -532,6 +539,7 @@ export function renderSeoHead(opts: {
   markdownAlternate?: string;
   defaultSocialImage?: SocialImage;
   hasPagePath?: (sitePath: string) => boolean;
+  exactSlash?: boolean;
 }): string {
   const {
     resolved: r,
@@ -543,6 +551,7 @@ export function renderSeoHead(opts: {
     markdownAlternate,
     defaultSocialImage,
     hasPagePath,
+    exactSlash,
   } = opts;
   const dirAttr = r.dir === "ltr" || r.dir === "rtl" || r.dir === "auto" ? ` dir="${r.dir}"` : "";
   const out = [`<!doctype html><html lang="${esc(r.lang)}"${dirAttr}><head><meta charset="utf-8"/>`];
@@ -564,7 +573,7 @@ export function renderSeoHead(opts: {
       ? typeof r.canonical === "string"
         ? resolveMetaUrl(r.canonical, origin, { field: "canonical" })
         : origin
-          ? buildCanonicalUrl(pagePath, origin, config)
+          ? buildCanonicalUrl(pagePath, origin, config, exactSlash)
           : undefined
       : undefined;
   if (canonicalHref) out.push(`<link rel="canonical" href="${esc(canonicalHref)}"/>`);

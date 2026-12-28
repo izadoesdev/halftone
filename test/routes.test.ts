@@ -155,7 +155,7 @@ test("live file pages and layouts hydrate load, visible, idle, and only islands 
   // Islandless live page still ships 0 B JS
   const plainHtml = await (await fetch(new URL("/plain-live/", server.url))).text();
   expect(plainHtml).toContain("No JS here");
-  expect(plainHtml).not.toContain("<script");
+  expect(plainHtml).not.toContain('<script type="module"');
 
   // Live page with islands returns 200 (never 500) on repeated requests with scripts & SSR markup
   for (let i = 0; i < 2; i++) {

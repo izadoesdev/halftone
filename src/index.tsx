@@ -1,4 +1,5 @@
 /** @jsxImportSource preact */
+/// <reference path="./assets.d.ts" />
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
 import type { ObservabilityConfig, RequestLogger } from "./batteries/observability";
@@ -127,7 +128,7 @@ export interface Context<
 }
 
 /** Shared wrapper around a page's body. */
-export type Layout = ComponentType<{ path: string; children: ComponentChildren }> & {
+export type Layout = ComponentType<{ path: string; locale: string; children: ComponentChildren }> & {
   meta?: Metadata;
   style?: StyleInput;
 };
@@ -300,18 +301,16 @@ export interface Site {
   inlineStyles?: boolean | number;
   /** Zero-flash dark mode (`true`, `"class"`, `"attribute"`, or config object). */
   darkMode?: DarkModeOption;
-  /** Fail the build when a page exceeds this many initial bundled and inline JS bytes before compression. */
-  maxClientBytes?: number;
-  /** Brotli bytes for initial local HTML, styles and scripts in a production build. */
-  maxTransferBytes?: number;
+  /** Byte budgets for initial page JS, Brotli initial transfer, and HTTP request bodies. */
+  limits?: { js?: number; transfer?: number; body?: number };
   /** Generated file contents keyed by site-relative import path. */
   assets?: Record<string, string>;
   head?: ComponentChildren;
   /** Attributes rendered on `<body>` for all pages (overridable per page or view). */
   bodyAttrs?: BodyAttrs;
-  /** Load a page when a visitor is about to open its link. "prerender" also runs its scripts. */
+  /** Load a page when a visitor is about to open its link (default true; false disables, "prerender" also runs scripts). */
   prefetch?: boolean | "prerender";
-  /** Cross-fade between pages in browsers that support it. */
+  /** Cross-fade between pages in browsers that support it (default true; false disables). */
   viewTransitions?: boolean;
   /** Opt into in-page navigation that preserves shared layouts and island state. Off by default (0 B JS). */
   navigation?: boolean | NavigationConfig;
@@ -328,12 +327,8 @@ export interface Site {
   distDir?: string;
   /** Whether page routes end with a trailing slash (default true). */
   trailingSlash?: boolean;
-  /** Additional origins permitted to connect to the dev live-reload WebSocket. */
-  allowedDevOrigins?: string[];
-  /** Additional origins trusted for cross-site form actions and API mutations. */
+  /** Additional origins trusted for cross-site mutations and the dev live-reload WebSocket. */
   allowedOrigins?: readonly string[];
-  /** Maximum HTTP request body size in bytes passed to Bun.serve. */
-  maxRequestBodySize?: number;
   /** Declarative HTTP redirects evaluated before route dispatch. */
   redirects?: RedirectRule[];
   /** Declarative internal or external proxy rewrites evaluated before route dispatch. */
@@ -346,20 +341,18 @@ export interface Site {
   cache?: CacheStore;
   /** Opt-in realtime hub created with createRealtime() from "bloodjet/realtime". */
   realtime?: RealtimeServer;
-  /** Additional origins allowed for cross-origin form and API mutations. */
   /** Reverse proxy trust policy (off by default): hop count, header name, CIDRs, or { cidrs, header }. */
   trustProxy?: TrustProxyConfig;
   /** On-demand remote image optimization (/_bloodjet/image) or external CDN loader. */
   images?: ImageRouteOptions;
   /** Runs once during graceful shutdown (SIGTERM/SIGINT/server.stop) after HTTP drain and after() tasks. */
   onShutdown?: () => void | Promise<void>;
-  /** Max milliseconds to drain active connections before force-closing on shutdown (default 10000). */
-  shutdownTimeoutMs?: number;
 }
 
 type BaseImageProps = JSX.IntrinsicElements["img"] & {
   srcset?: never;
   srcSet?: never;
+  fill?: never;
   alt: string;
   widths?: readonly number[];
   priority?: boolean;
@@ -368,7 +361,7 @@ type BaseImageProps = JSX.IntrinsicElements["img"] & {
   quality?: number;
 };
 type ImageProps =
-  | (BaseImageProps & { src: `./${string}` })
+  | (BaseImageProps & { src: `./${string}` | `/${string}` })
   | (BaseImageProps & {
       src: `http://${string}` | `https://${string}`;
       width: number | string;
@@ -377,6 +370,8 @@ type ImageProps =
 
 /** Responsive image (local build-time or remote on-demand/CDN). Use priority for the LCP image. */
 export function Image({ src, alt, priority, widths, layout, placeholder, quality, ...props }: ImageProps) {
+  if ((props as any).fill !== undefined) throw new Error('<Image>: use layout="full-width"');
+  if (src[0] === "/" && src[1] !== "/") src = `./public${src}` as typeof src;
   const remote = !src.startsWith("./");
   return (
     <img
@@ -462,7 +457,7 @@ export function Defer(
 ) {
   const start = useContext(Deferred);
   const islands = useContext(Islands);
-  if (!start || !islands || islands === "nested") throw new Error("Use Defer inside a page and outside islands");
+  if (!start || typeof islands !== "function") throw new Error("Use Defer inside a page and outside islands");
   return (
     <div data-defer={start(children, error, context)} style="display:contents">
       {start.streams ? fallback : null}
@@ -490,7 +485,7 @@ export function Personal(
 ) {
   const start = useContext(PersonalCtx);
   const islands = useContext(Islands);
-  if (!start || !islands || islands === "nested") {
+  if (!start || typeof islands !== "function") {
     throw new Error("Use Personal inside a page and outside islands");
   }
   const hasFallback = fallback !== undefined;
@@ -523,6 +518,9 @@ function interactive<P extends object>(
   fallback?: ComponentChildren,
   owner?: string,
 ): ComponentType<P> {
+  if (typeof path !== "string") throw new TypeError("island() needs import.meta");
+  if (!/^(?:load|visible|idle|only|enhance|media:.+)$/.test(String(mode)))
+    throw new TypeError(`Unknown hydration mode "${mode}" in ${path}`);
   if (mode !== "enhance" && Component.constructor?.name === "AsyncFunction") {
     const name = Component.name || "anonymous";
     throw new TypeError(
@@ -536,7 +534,7 @@ function interactive<P extends object>(
   function Island(this: unknown, props: P) {
     const register = useContext(Islands);
     if (register === "nested" && mode !== "enhance") return <Component {...props} />;
-    if (!register || register === "nested") throw new Error(ISLAND_OUTSIDE_PAGE_ERROR);
+    if (typeof register !== "function") throw new Error(ISLAND_OUTSIDE_PAGE_ERROR);
     const { data, typed, value } = encodeProps(props, path);
     const asyncScope = claimAsyncScope(this);
     const [id, mask, propIdx, bagId] = register(path, mode, typed, Island, Component.name, suffix, data, asyncScope);
@@ -547,7 +545,11 @@ function interactive<P extends object>(
       return (
         <Fragment>
           <template data-e={id} data-props={data === "{}" ? undefined : data} />
-          <Islands.Provider value={null}>{inner}</Islands.Provider>
+          <Islands.Provider
+            value={{ __bjGuard: (register as { __bjGuard?: unknown }).__bjGuard, __bjEnhance: 1 } as never}
+          >
+            {inner}
+          </Islands.Provider>
         </Fragment>
       );
     }
@@ -580,14 +582,15 @@ function interactive<P extends object>(
 export function island<P extends object>(
   meta: ImportMeta,
   Component: ComponentType<P>,
-  when: Hydration = "load",
+  when?: Hydration,
   fallback?: ComponentChildren,
 ) {
-  return process.browser ? Component : interactive(Component, meta.path, when, fallback);
+  return process.browser ? Component : interactive(Component, meta?.path, when ?? "visible", fallback);
 }
 
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */
 export function enhance<P extends object>(meta: ImportMeta, Component: ComponentType<P>, client: string) {
+  if (!meta?.dir) throw new TypeError("enhance() needs import.meta");
   const target = client.startsWith("/") ? client : Bun.resolveSync(client, meta.dir);
   return interactive(Component, target, "enhance", undefined, meta.path);
 }

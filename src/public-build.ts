@@ -1,3 +1,4 @@
+/// <reference path="./assets.d.ts" />
 export { cacheJSON } from "./cache";
 export type { Files } from "./render";
 

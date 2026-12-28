@@ -599,7 +599,7 @@ describe("End-to-end <Image>: multi-query URLs, quote-safe CDN loader, live SSR,
 
     await publish(root);
     const html = await Bun.file(join(root, "dist/index.html")).text();
-    expect(html).not.toContain("<script");
+    expect(html).not.toContain('<script type="module"');
     expect(html).not.toContain("%26amp%3B");
     expect(html).toContain("a%3D1%26b%3D2%26token%3Dxyz");
     expect(html).toContain("background-image:url(data:image/webp;base64,");

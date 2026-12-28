@@ -305,7 +305,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
             (s) => s.config,
             () => undefined,
           ));
-        return isAllowedDevOrigin(req.headers.get("origin"), host, wsCfg?.allowedDevOrigins) && server.upgrade(req)
+        return isAllowedDevOrigin(req.headers.get("origin"), host, wsCfg?.allowedOrigins) && server.upgrade(req)
           ? undefined
           : new Response(null, { status: 403 });
       }
@@ -359,9 +359,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
 
     const inspect = req.method === "GET" && searchParams.has("__bloodjet");
     if (inspect) effectiveReq.headers.set("accept-encoding", "identity");
-    const isPagePath = config.trailingSlash
-      ? effectivePath.endsWith("/")
-      : effectivePath === "/" || !effectivePath.endsWith("/");
+    const isPagePath =
+      Boolean(match(snapshot.routes, effectivePath)?.route.page) ||
+      (config.trailingSlash ? effectivePath.endsWith("/") : effectivePath === "/" || !effectivePath.endsWith("/"));
     const live = site.render(snapshot, effectivePath, effectiveReq, client);
     if (live && !(inspect && isPagePath)) return finish(await live);
 
@@ -388,14 +388,19 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       snapshot.files.has(normDevPath);
     const slashTarget = exactStatic
       ? undefined
-      : slashRedirectPath(effectivePath, config, (t) => {
-          const dt = t.includes("%") || /[^\x00-\x7f]/.test(t) ? decodePathname(t) : null;
-          const nt = dt && !dt.hasSlash ? dt.normalized : t;
-          return (
-            ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
-            (reads && snapshot.files.has(config.trailingSlash ? nt + "index.html" : nt + "/index.html"))
-          );
-        });
+      : slashRedirectPath(
+          effectivePath,
+          config,
+          (t) => {
+            const dt = t.includes("%") || /[^\x00-\x7f]/.test(t) ? decodePathname(t) : null;
+            const nt = dt && !dt.hasSlash ? dt.normalized : t;
+            return (
+              ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
+              (reads && snapshot.files.has(config.trailingSlash ? nt + "index.html" : nt + "/index.html"))
+            );
+          },
+          (t) => (reads || req.method === "POST") && Boolean(match(snapshot.routes, t)?.route.page),
+        );
     if (slashTarget) return send(() => redirectTo(config.basePath + slashTarget + effectiveUrl.search));
     if (!reads) return finish(methodError.clone());
 

@@ -7,7 +7,7 @@ export interface RouteTypegenOptions {
   trailingSlash?: boolean;
 }
 
-export type TypegenRouteInput = string | { path: string; kind?: "page" | "endpoint" };
+export type TypegenRouteInput = string | { path: string; kind?: "page" | "endpoint"; slash?: boolean };
 
 const ERROR_PAGE_RE = /^\/(?:401|403|404|500)\/?$/;
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
@@ -88,7 +88,7 @@ export function generateRouteTypes(entries: readonly TypegenRouteInput[], option
   for (const item of entries) {
     const raw = typeof item === "string" ? item : item.path;
     if (ERROR_PAGE_RE.test(raw)) continue;
-    const slash = typeof item === "object" && item.kind === "endpoint" ? false : pageSlash;
+    const slash = typeof item === "object" ? (item.slash ?? (item.kind === "endpoint" ? false : pageSlash)) : pageSlash;
     routeTrailing.set(normalizeRoutePath(raw, basePath, slash), slash);
   }
 
@@ -133,6 +133,8 @@ export function generateRouteTypes(entries: readonly TypegenRouteInput[], option
     "    href: Href;",
     "  }",
     "}",
+    'declare module "*.module.css" { const s: Record<string, string>; export default s; }',
+    'declare module "*.css";',
     'declare module "bloodjet/navigation" {',
     '  export interface TypedLinkProps extends Omit<JSX.IntrinsicElements["a"], "href"> {',
     "    href: Href;",

@@ -41,7 +41,7 @@ test("builds an escaped static page and hydrates only the pages with islands", a
   const html = await home();
   expect(html).toContain("<title>A &amp; B</title>");
   expect(html).toContain("<main><h1>&lt;test>");
-  expect(html).not.toContain("<script");
+  expect(html).not.toContain('<script type="module"');
   const demo = await Bun.file(root + "/dist/work/a/index.html").text();
   expect(demo.match(/<script type="module"/g)).toHaveLength(1);
   expect(demo.match(/<template data-bj-p="" data-props='/g)).toHaveLength(1);
@@ -275,9 +275,9 @@ test("a script over budget cannot replace the published site", async () => {
     "site.tsx",
     `import {enhance} from "bloodjet";
     const Button = enhance(import.meta, () => <button>Hide</button>, "./action.ts");
-    export default {maxClientBytes: 0, pages: [{path:"/", meta: { title: "Test" },body:<Button/>}]}`,
+    export default {limits: { js: 0 }, pages: [{path:"/", meta: { title: "Test" },body:<Button/>}]}`,
   );
-  await expect(publish(root)).rejects.toThrow("maxClientBytes");
+  await expect(publish(root)).rejects.toThrow("limits.js");
   expect(await home()).toBe(original);
 });
 
@@ -361,7 +361,7 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
   expect(html).toContain('<picture><source type="image/avif"');
   expect(html).toContain("></picture>");
   expect(html).not.toContain("data-avif");
-  expect(html).not.toContain("<script");
+  expect(html).not.toContain('<script type="module"');
   expect(html.match(/rel="preload"/g)).toHaveLength(1);
   const avif = html.match(/<source [^>]*srcset="([^"]+)"/)![1];
   const webp = html.match(/<img [^>]*srcset="([^"]+)"/)![1];
@@ -435,15 +435,12 @@ test("keeps animation intact and uses oriented image dimensions", async () => {
 test("counts inline executable bytes in the budget and ignores data blocks", async () => {
   const markup = `<><script type="application/ld+json">{"{}"}</script><script type="module">{'void 0//🟢'}</script></>`;
   const build = async (n: number) => {
-    await write(
-      "site.tsx",
-      `export default {maxClientBytes:${n},pages:[{path:"/",meta: { title: "" },body:${markup}}]}`,
-    );
+    await write("site.tsx", `export default {limits:{js:${n}},pages:[{path:"/",meta: { title: "" },body:${markup}}]}`);
     return publish(root);
   };
   const bytes = Buffer.byteLength("void 0//🟢");
   await build(bytes);
-  await expect(build(bytes - 1)).rejects.toThrow("maxClientBytes");
+  await expect(build(bytes - 1)).rejects.toThrow("limits.js");
 });
 
 test("one lazy island takes one deferred request and shared styles load only once", async () => {

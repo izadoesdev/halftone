@@ -1,3 +1,4 @@
+/// <reference path="./assets.d.ts" />
 import type { CacheStore, MemoryCacheStoreOptions } from "./shared/cache-store";
 import type { RedisStoreOptions } from "./batteries/cache-redis";
 

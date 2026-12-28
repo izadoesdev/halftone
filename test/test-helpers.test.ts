@@ -237,7 +237,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
   const { default: Counter } = await import(root + "/counter.tsx");
   const stamp = new Date("2026-12-28T00:00:00.000Z");
   const rendered = await renderIsland(Counter, { start: 5, label: "Score <1>", at: stamp });
-  expect(rendered.mode).toBe("load");
+  expect(rendered.mode).toBe("visible");
   expect(rendered.props.at).toBeInstanceOf(Date);
   expect(rendered.props.at?.toISOString()).toBe(stamp.toISOString());
   expect(rendered.path.replaceAll("\\", "/")).toEndWith("/counter.tsx");

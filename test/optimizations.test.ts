@@ -89,7 +89,7 @@ test("production accounts for compressed resources once and never replaces a goo
   const site = (limit: number) =>
     write(
       "site.tsx",
-      `export default {style:"style.css",inlineStyles:false,maxTransferBytes:${limit},pages:[{
+      `export default {style:"style.css",inlineStyles:false,limits:{transfer:${limit}},pages:[{
     path:"/",meta: { title: "test" },body:<><script src="/x.js"/><link rel="modulepreload" href="/x.js"/><script src="https://cdn.example.com/file.js?private=123"/></>
   }]}`,
     );
@@ -119,7 +119,7 @@ test("production accounts for compressed resources once and never replaces a goo
   await site(bytes);
   await publish(root);
   await site(bytes - 1);
-  await assert.rejects(publish(root), /exceeding maxTransferBytes/);
+  await assert.rejects(publish(root), /exceeding limits\.transfer/);
   expect(await Bun.file(root + "/dist/index.html").text()).toBe(home);
   await site(-1);
   await assert.rejects(publish(root), /non-negative/);
@@ -128,7 +128,7 @@ test("production accounts for compressed resources once and never replaces a goo
 test("the opt-in dev waterfall works for static and live HTML without entering production", async () => {
   await write(
     "site.tsx",
-    `export default {pages:[{path:"/",meta: { title: "test" },body:"static"},{path:"/live",meta: { title: "" },body:"static",render:()=>"live".repeat(256)}]}`,
+    `export default {pages:[{path:"/",meta: { title: "test" },body:"static"},{path:"/live/",meta: { title: "" },body:"static",render:()=>"live".repeat(256)}]}`,
   );
   using server = dev(root, 0);
   for (const path of ["", "live/"]) {

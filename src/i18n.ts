@@ -417,7 +417,7 @@ export interface I18nInstance<L extends string, M extends Catalog = Catalog> {
   t(locale: L): Translator<L, M>;
   load(locale: L): Promise<Translator<L, M>>;
   resolve(request: Request, options?: { detect?: "all" | "root" | false }): ResolvedLocale<L>;
-  middleware(): PublicMiddleware;
+  middleware(options?: { detect?: "root" | "all" | false }): PublicMiddleware;
   pages(specs: LocalizedPage<L, M>[]): Page[];
   rewrites(paths: readonly string[]): RewriteRule[];
 }

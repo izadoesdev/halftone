@@ -32,10 +32,12 @@ export const serverOnlyPlugin = (root = process.cwd()): Bun.BunPlugin => ({
       const p = norm(path);
       if (EXP.test(p) || OWN.test(p) || (!norm(importer).includes("/node_modules/") && conv(p, root)))
         deny(path, importer);
+      return undefined;
     });
     b.onLoad({ filter: /server|src[\\/]env\.ts$/ }, ({ path }) => {
       const p = norm(path);
       if (OWN.test(p) || conv(p, root)) deny(OWN.test(p) ? path : rel(p, root));
+      return undefined;
     });
   },
 });

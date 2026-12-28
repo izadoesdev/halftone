@@ -82,7 +82,7 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
       headers: { "x-tier": "gold", Cookie: "member=yes", Host: "vip.example.test:4381" },
     });
     expect(matched.status).toBe(302);
-    expect(matched.headers.get("location")).toBe("/vip-lounge/");
+    expect(matched.headers.get("location")).toBe("/vip-lounge/?invite=1");
 
     // Runtime open-redirect & CRLF/scheme injection rejection via param interpolation
     const protoRelative = await get("/go//evil.com");
@@ -531,8 +531,8 @@ test("assetPrefix, allowedDevOrigins, maxRequestBodySize, and zero production so
     import Btn from "./btn";
     export default {
       style: "style.css",
-      allowedDevOrigins: ["https://trusted.example"],
-      maxRequestBodySize: 64,
+      allowedOrigins: ["https://trusted.example"],
+      limits: { body: 64 },
       pages: [
         { path: "/", meta: { title: "Home" }, body: <><p>${"x".repeat(600)}</p><Btn /></> },
         { path: "/live/", meta: { title: "Live" }, body: null, render: () => "${"y".repeat(600)}" },

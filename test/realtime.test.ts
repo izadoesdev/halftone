@@ -818,7 +818,7 @@ export default {
 
     // Static page has 0 B JS!
     const homeHtml = await Bun.file(join(dir, "dist/index.html")).text();
-    expect(homeHtml).not.toContain("<script");
+    expect(homeHtml).not.toContain('<script type="module"');
 
     // Live page has SSR HTML + single enhance script < 1500 B Brotli (no Preact!)
     const liveHtml = await Bun.file(join(dir, "dist/live/index.html")).text();

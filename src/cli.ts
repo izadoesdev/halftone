@@ -24,29 +24,6 @@ Usage: bloodjet <command> [dir] [--port N] [--engine bun|blood] [--fast] [--json
 
 Directory defaults to ".". Override port with PORT or --port (4381); WORKERS=N|max on Linux.`;
 
-function suggestCommand(input: string): string | undefined {
-  const target = input.toLowerCase();
-  let best: string | undefined;
-  let bestDist = 3;
-  for (const cmd of COMMANDS) {
-    const dp = Array.from({ length: cmd.length + 1 }, (_, j) => j);
-    for (let i = 1; i <= target.length; i++) {
-      let prev = dp[0];
-      dp[0] = i;
-      for (let j = 1; j <= cmd.length; j++) {
-        const saved = dp[j];
-        dp[j] = target[i - 1] === cmd[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
-        prev = saved;
-      }
-    }
-    if (dp[cmd.length] < bestDist) {
-      bestDist = dp[cmd.length];
-      best = cmd;
-    }
-  }
-  return best;
-}
-
 function errorReason(message: string): string {
   if (/EADDRINUSE|Is port \d+ in use/i.test(message)) return "port_in_use";
   if (/Build the site first/.test(message)) return "build_missing";
@@ -230,13 +207,22 @@ async function main() {
 
   try {
     if (command === "typegen") {
-      const [{ loadSite }, { writeRouteTypes }] = await Promise.all([import("./render"), import("./typegen")]);
-      const { site, config, fileRoutes } = await loadSite(root);
+      const [{ isExactLivePage, loadSite }, { writeRouteTypes }, { scanEndpoints }] = await Promise.all([
+        import("./render"),
+        import("./typegen"),
+        import("./live"),
+      ]);
+      const { site, config, fileRoutes, srcDir } = await loadSite(root);
       const paths = [
         ...(fileRoutes?.manifest.routes
           .filter((r) => r.kind !== "error")
           .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
-        ...site.pages.map((p) => p.path),
+        ...scanEndpoints(root, srcDir).map((e) => ({ path: e.routePath, kind: "endpoint" as const })),
+        ...site.pages.map((p) => ({
+          path: p.path,
+          kind: "page" as const,
+          slash: isExactLivePage(site, p) ? p.path.endsWith("/") : config.trailingSlash,
+        })),
       ];
       const outPath = await writeRouteTypes(root, paths, {
         basePath: config.basePath,
@@ -291,7 +277,7 @@ async function main() {
         (await import("./shutdown")).installSignalHandlers(server);
       }
     } else {
-      const hint = suggestCommand(command);
+      const hint: string | undefined = undefined;
       const fix = hint
         ? `Did you mean "${hint}"? Run "bloodjet --help" for usage.`
         : 'Run "bloodjet --help" for available commands.';

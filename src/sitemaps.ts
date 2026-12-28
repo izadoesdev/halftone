@@ -29,6 +29,7 @@ export type SitemapEntry = {
   lastmod?: string | Date;
   images?: readonly string[];
   languages?: Record<string, string>;
+  exact?: boolean;
 };
 type SitemapParamRow = Record<string, string> & { lastmod?: string | Date; images?: readonly string[] };
 export type PageSitemapConfig = {
@@ -126,7 +127,7 @@ export function generateSitemaps(
     if (excludes.some((p) => e.path === p || e.path.startsWith(p.endsWith("/") ? p : p + "/"))) continue;
     const loc = /^https?:\/\//i.test(e.path)
       ? resolveMetaUrl(e.path, origin, { field: "sitemap.path" })
-      : buildCanonicalUrl(e.path, origin, config);
+      : buildCanonicalUrl(e.path, origin, config, e.exact);
     if (seenLocs.has(loc)) continue;
     seenLocs.add(loc);
 

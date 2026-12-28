@@ -721,7 +721,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         ? "Use the same tag name on both sides of this element."
         : /cannot find|could not resolve|module not found/i.test(message)
           ? "Check the import path and filename casing. For a package, check package.json and run bun install."
-          : /maxClientBytes|maxTransferBytes/.test(message)
+          : /limits\.(?:js|transfer)/.test(message)
             ? "Check the page sizes in the build report. Move optional code into a deferred island."
             : /syntax|expected|unexpected|unterminated/i.test(message)
               ? "Check the marked expression and the line above it for an unclosed tag, quote or bracket."

@@ -555,7 +555,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
           const check = () => [process.env.STRIPE_SECRET, process.env.UNDECLARED_SECRET];
           return <button data-app={process.env.PUBLIC_APP_NAME} data-api={import.meta.env.PUBLIC_API_URL} onClick={check}>{label}</button>;
         }
-        export default island(import.meta, Widget);
+        export default island(import.meta, Widget, "load");
       `,
       "api/status.ts": `import { env } from "../env"; import { status } from "../db.server"; import vault from "../server/vault.json"; export function GET() { return Response.json({ ok: status() === "ok" && env.STRIPE_SECRET.length > 0 && vault.key.length > 0, app: env.PUBLIC_APP_NAME }); }`,
       "site.tsx": `

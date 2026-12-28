@@ -7,6 +7,7 @@ import {
   document,
   errorPages,
   filename,
+  isExactLivePage,
   loadSite,
   loadStatusResponder,
   manifestPath,
@@ -101,9 +102,10 @@ type Handler = (
   rawReq?: Request,
 ) => Response | Promise<Response>;
 /** A pattern with :name single-segment and *name catch-all segments, such as /shows/:city/ or /docs/*slug/. */
-export type Route = { path: string; methods: Record<string, Handler>; allow?: string };
+export type Route = { path: string; methods: Record<string, Handler>; allow?: string; page?: boolean };
 
 const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+const ctrlFlow = (v: unknown, s?: StatusResponder) => (v instanceof Response ? v : s?.(v));
 const emptyLocals: Record<string, unknown> = Object.freeze({});
 const emptyParams: Params = {};
 const DRAFT_COOKIE = "__bloodjet_draft";
@@ -724,7 +726,9 @@ function pageRoute(
   obs?: ObservabilityRuntime,
   nav?: NavHooks,
 ): Route {
-  const routePattern = outputToPath(filename(page.path), config.trailingSlash);
+  const routePattern = isExactLivePage(site, page)
+    ? page.path
+    : outputToPath(filename(page.path), config.trailingSlash);
   const reportPageError = obs
     ? (source: "page" | "action" | "revalidate", err: unknown, request?: Request) =>
         obs.report(err, { source, route: routePattern, request })
@@ -1227,15 +1231,15 @@ function pageRoute(
         const runPost = async () => {
           if (obs) obs.setMeta({ route: routePattern, render: "live" });
           let result: unknown;
-          if (reportPageError) {
-            try {
-              result = await action.call(page, request, current.value);
-            } catch (e) {
-              reportPageError("action", e, request);
+          try {
+            result = await action.call(page, request, current.value);
+          } catch (e) {
+            const ctrl = toControlFlow(e);
+            if (ctrl) result = ctrl;
+            else {
+              reportPageError?.("action", e, request);
               throw e;
             }
-          } else {
-            result = await action.call(page, request, current.value);
           }
           const failStatus = actionFailureStatus(result);
           if (!current.value.draft && !failStatus && !(result instanceof Response && result.status >= 400)) {
@@ -1281,7 +1285,7 @@ function pageRoute(
         return mod ? mod.runWithDraft(true, runPost) : runPost();
       });
     };
-  return { path: routePattern, methods };
+  return { path: routePattern, methods, page: true };
 }
 
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
@@ -1310,6 +1314,7 @@ function buildEndpointMethods(
   clientResolver: ClientResolver = directClientInfo,
   endpointPath?: string,
   obs?: ObservabilityRuntime,
+  toStatus?: StatusResponder,
 ): Route["methods"] {
   const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
   const prefetchNoContent = () =>
@@ -1325,15 +1330,25 @@ function buildEndpointMethods(
     const hasNav = !!site.navigation;
     const invoke = handler
       ? (request: Request, cur: RequestContext, flush: boolean) => {
-          const fin = (r: Response) => {
-            const sent = flush ? cur.send(r) : r;
+          const fin = (r: unknown) => {
+            const sent = flush
+              ? cur.send((ctrlFlow(r, toStatus) ?? r) as Response)
+              : ((ctrlFlow(r, toStatus) ?? r) as Response);
             return hasNav ? softNavRedirect(sent, request) : sent;
           };
-          const res = handler(request, cur.value);
-          if (res && typeof (res as PromiseLike<Response>).then === "function") {
-            return (res as Promise<Response>).then(fin);
+          const onErr = (e: unknown) => {
+            const c = ctrlFlow(e, toStatus);
+            if (c) return fin(c);
+            throw e;
+          };
+          try {
+            const res = handler(request, cur.value);
+            return res && typeof (res as PromiseLike<Response>).then === "function"
+              ? (res as Promise<Response>).then(fin, onErr)
+              : fin(res);
+          } catch (e) {
+            return onErr(e);
           }
-          return fin(res as Response);
         }
       : undefined;
     methods[verb] = handler
@@ -1527,6 +1542,7 @@ function buildEndpointRoutes(
   dev: boolean,
   clientResolver: ClientResolver = directClientInfo,
   obs?: ObservabilityRuntime,
+  toStatus?: StatusResponder,
 ): Route[] {
   return items.map(({ name, routePath, module: ep }): Route => {
     const originOpt = parseOriginCheck(ep.originCheck, `/${name}`, site.allowedOrigins);
@@ -1538,7 +1554,7 @@ function buildEndpointRoutes(
     const endpointPath = routePath ?? parseEndpointPath(name);
     return {
       path: endpointPath,
-      methods: buildEndpointMethods(handlers, allow, site, dev, originOpt, clientResolver, endpointPath, obs),
+      methods: buildEndpointMethods(handlers, allow, site, dev, originOpt, clientResolver, endpointPath, obs, toStatus),
       allow,
     };
   });
@@ -1551,6 +1567,7 @@ async function endpoints(
   dev: boolean,
   clientResolver: ClientResolver = directClientInfo,
   obs?: ObservabilityRuntime,
+  toStatus?: StatusResponder,
 ) {
   const found = scanEndpoints(root, srcDir);
   const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
@@ -1560,6 +1577,7 @@ async function endpoints(
     dev,
     clientResolver,
     obs,
+    toStatus,
   );
 }
 
@@ -1569,6 +1587,7 @@ function compileFileEndpoints(
   dev: boolean,
   clientResolver: ClientResolver = directClientInfo,
   obs?: ObservabilityRuntime,
+  toStatus?: StatusResponder,
 ): Route[] {
   return list.map((ep) => {
     const originOpt = parseOriginCheck(ep.originCheck, ep.sourceFile, site.allowedOrigins);
@@ -1583,6 +1602,7 @@ function compileFileEndpoints(
         clientResolver,
         ep.path,
         obs,
+        toStatus,
       ),
       allow: ep.allow,
     };
@@ -1615,14 +1635,14 @@ export async function serverRoutes(
   const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
   if (site.draftSecret !== undefined) (await loadDraft()).validateDraftSecret(site.draftSecret);
   const clientResolver = await loadClientResolver(config.trustProxy);
-  const [legacyEndpoints, toStatusResponse] = await Promise.all([
-    preloaded
-      ? buildEndpointRoutes(preloaded.endpoints ?? [], site, isDev, clientResolver, obs)
-      : endpoints(projectRoot, srcDir, site, isDev, clientResolver, obs),
-    loadStatusResponder(read, !!files),
-  ]);
+  const toStatusResponse = await loadStatusResponder(read, !!files);
+  const legacyEndpoints = preloaded
+    ? buildEndpointRoutes(preloaded.endpoints ?? [], site, isDev, clientResolver, obs, toStatusResponse)
+    : await endpoints(projectRoot, srcDir, site, isDev, clientResolver, obs, toStatusResponse);
   const routes = [
-    ...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints, site, isDev, clientResolver, obs) : []),
+    ...(fileRoutes
+      ? compileFileEndpoints(fileRoutes.endpoints, site, isDev, clientResolver, obs, toStatusResponse)
+      : []),
     ...legacyEndpoints,
   ];
   const file = read(manifestPath);
@@ -1728,13 +1748,23 @@ export async function serverRoutes(
                     return handle(req, params, cur, undefined, srv, rawReq);
                   });
                 } catch (e) {
-                  if (!inNext) obs.report(e, { source: "middleware", request: req, route: route.path });
-                  throw e;
+                  const ctrl = ctrlFlow(e, toStatusResponse);
+                  if (ctrl) reply = ctrl;
+                  else {
+                    if (!inNext) obs.report(e, { source: "middleware", request: req, route: route.path });
+                    throw e;
+                  }
                 }
               } else {
-                reply = await middleware(mwReq, cur.value, async () =>
-                  handle(req, params, cur, undefined, srv, rawReq),
-                );
+                try {
+                  reply = await middleware(mwReq, cur.value, async () =>
+                    handle(req, params, cur, undefined, srv, rawReq),
+                  );
+                } catch (e) {
+                  const ctrl = ctrlFlow(e, toStatusResponse);
+                  if (ctrl) reply = ctrl;
+                  else throw e;
+                }
               }
               const res = toStatusResponse(reply) ?? (reply as Response);
               const out = finalizeMiddlewareResponse(

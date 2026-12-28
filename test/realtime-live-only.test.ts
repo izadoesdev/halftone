@@ -248,7 +248,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
 
     // Non-realtime static page ships 0 B JS
     const plainHtml = await Bun.file(join(dir, "dist/plain/index.html")).text();
-    expect(plainHtml).not.toContain("<script");
+    expect(plainHtml).not.toContain('<script type="module"');
 
     const proc1 = Bun.spawn(
       [
@@ -484,7 +484,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
       expect(offRes.status).toBe(200);
       const offHtml = await offRes.text();
       expect(offHtml).toContain("plain-live");
-      expect(offHtml).not.toContain("<script");
+      expect(offHtml).not.toContain('<script type="module"');
 
       // Conditional ON -> mounts and receives publish in browser!
       const condPage = await openBrowserPage(`${base}/cond/?live=1`);

@@ -53,7 +53,6 @@ test.skipIf(skipIfNoUnixSignals("SIGTERM drain"))(
       await Bun.write("${root}/order.txt", prev + "hook-2\\n");
     });
     export default {
-      shutdownTimeoutMs: 400,
       pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }],
       async onShutdown() {
         const prev = await Bun.file("${root}/order.txt").text().catch(() => "");
@@ -84,6 +83,7 @@ test.skipIf(skipIfNoUnixSignals("SIGTERM drain"))(
     await publish(root);
 
     const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
+      env: { ...process.env, SHUTDOWN_TIMEOUT_MS: "400" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -114,7 +114,6 @@ test.skipIf(skipIfNoUnixSignals("SIGINT double-signal"))(
       "site.tsx",
       `import type { Site } from "bloodjet";
     export default {
-      shutdownTimeoutMs: 10_000,
       pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }],
     } satisfies Site;`,
     );
@@ -171,7 +170,7 @@ test("server.stop() followed by server.stop(true) escalates immediately and runs
     await Bun.write(
       r + "/site.tsx",
       `import type { Site } from "bloodjet";
-      export default { shutdownTimeoutMs: 10_000, pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }] } satisfies Site;`,
+      export default { pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }] } satisfies Site;`,
     );
     await Bun.write(
       r + "/api/stream.ts",
@@ -232,7 +231,6 @@ test.skipIf(skipIfNoUnixSignals("WORKERS SIGTERM drain"))(
       `import type { Site } from "bloodjet";
     import { appendFileSync } from "node:fs";
     export default {
-      shutdownTimeoutMs: 400,
       pages: [{ path: "/", meta: { title: "W" }, body: <h1>W</h1> }],
       onShutdown() {
         appendFileSync("${root}/workers-closed.txt", String(process.pid) + "\\n");
@@ -258,7 +256,7 @@ test.skipIf(skipIfNoUnixSignals("WORKERS SIGTERM drain"))(
     const proc = Bun.spawn(
       [process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", String(port)],
       {
-        env: { ...process.env, WORKERS: "2" },
+        env: { ...process.env, WORKERS: "2", SHUTDOWN_TIMEOUT_MS: "400" },
         stdout: "pipe",
         stderr: "pipe",
       },

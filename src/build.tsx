@@ -18,6 +18,7 @@ import {
   errorOutputs,
   errorPages,
   filename,
+  isExactLivePage,
   loadSite,
   manifestPath,
   mapPool,
@@ -163,6 +164,9 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
 
   const seenHelper = multi && (hasPreact || nav) ? "const $h=new WeakSet();" : "";
   const hasLazyPreact = clients.some((c) => c.mode !== "enhance" && c.mode !== "load" && c.mode !== "only");
+  const idleHelper = clients.some((c) => c.mode === "idle" || c.mode === "visible")
+    ? "const $i=f=>window.requestIdleCallback?requestIdleCallback(f,{timeout:1500}):setTimeout(f);"
+    : "";
   const runHelper =
     !hasPreact || (!multi && !hasLazyPreact)
       ? ""
@@ -198,6 +202,7 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
     bagsHelper +
     seenHelper +
     runHelper +
+    idleHelper +
     enhancePropsHelper;
 
   const rootArg = multi ? "root" : "document";
@@ -265,8 +270,7 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
       `(await import(${lazySpec})).default(${lazyArgs})}catch(x){${lazyErr}}});` +
       `const all=()=>list.forEach(mount);`;
     if (mode === "idle") {
-      const ic = 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all)';
-      body += (nav ? "if(root!==document)all();else " : "") + ic + ";}}";
+      body += (nav ? "if(root!==document)all();else " : "") + "$i(all);}}";
     } else if (mode.startsWith("media:")) {
       const mqStr = JSON.stringify(mode.slice(6));
       body +=
@@ -276,7 +280,7 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
       body +=
         'if("IntersectionObserver"in window){for(const m of list){const t=[];' +
         "for(let n=m[0].nextSibling;n&&n!==m[1];n=n.nextSibling)if(n.nodeType===1)t.push(n);" +
-        "if(!t.length&&m[0].parentElement)t.push(m[0].parentElement);if(!t.length){mount(m);continue}" +
+        "if(!t.some(x=>(x=x.getBoundingClientRect(),x.width||x.height))){$i(()=>mount(m));continue}" +
         "const io=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting)){io.disconnect();mount(m)}}," +
         '{rootMargin:"200px"});t.forEach(x=>io.observe(x))}}else all();}}';
     }
@@ -662,11 +666,11 @@ export async function compile(
     if (srcDir !== root) assets[srcDir + "/" + name] = data;
   }
   for (const [k, v] of [
-    ["maxTransferBytes", site.maxTransferBytes],
-    ["maxClientBytes", site.maxClientBytes],
+    ["limits.transfer", site.limits?.transfer],
+    ["limits.js", site.limits?.js],
   ] as const)
     if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new Error(`${k} must be a non-negative integer`);
-  const budget = site.maxClientBytes;
+  const budget = site.limits?.js;
   const publicDefines = site.env?.publicDefines();
   let stylesModulePromise: Promise<typeof import("./styles")> | undefined;
   const loadStyles = () => (stylesModulePromise ??= import("./styles"));
@@ -1271,13 +1275,18 @@ export async function compile(
   }
 
   if (!validatedPages.some((v) => v.output === "/index.html")) throw new Error("The site needs a home page at /");
-  if (routesDir) {
+  if (routesDir || legacyEps.length > 0) {
     const { writeRouteTypes } = await import("./typegen");
     const typePaths = [
       ...(fileRoutes?.manifest.routes
         .filter((r) => r.kind !== "error")
         .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
-      ...site.pages.map((p) => p.path),
+      ...legacyEps.map((e) => ({ path: e.routePath, kind: "endpoint" as const })),
+      ...site.pages.map((p) => ({
+        path: p.path,
+        kind: "page" as const,
+        slash: isExactLivePage(site, p) ? p.path.endsWith("/") : config.trailingSlash,
+      })),
     ];
     const typesKey = JSON.stringify([typePaths, config.basePath, config.trailingSlash]);
     if (!before || before.routeTypesKey !== typesKey) {
@@ -1346,7 +1355,7 @@ export async function compile(
       prefetch: navCfg.prefetch,
       prefetchBudgetBytes: navCfg.prefetchBudgetBytes,
       staleTimeMs: navCfg.staleTimeMs,
-      viewTransitions: navCfg.viewTransitions ?? site.viewTransitions,
+      viewTransitions: navCfg.viewTransitions ?? site.viewTransitions !== false,
       routes: navRoutes,
     };
     const navEntry = root + "/.bloodjet-nav.js";
@@ -1532,6 +1541,7 @@ export async function compile(
                 lastmod: row.lastmod ?? page.sitemap.lastmod,
                 images: row.images ? [...imgs, ...row.images] : imgs.length ? imgs : undefined,
                 languages,
+                exact: isExactLivePage(site, page),
               });
             }
           }
@@ -1542,6 +1552,7 @@ export async function compile(
           lastmod: page.sitemap?.lastmod,
           images: imgs.length ? imgs : undefined,
           languages,
+          exact: isExactLivePage(site, page),
         });
       }
       if (site.sitemap && site.sitemap.extra)
@@ -1595,8 +1606,16 @@ export async function compile(
         }
       }
     }
-  } else if ((preview || site.robots) && !files.has("/robots.txt")) {
-    files.set("/robots.txt", textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })));
+  } else {
+    if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
+      throw new Error("Site.feeds requires Site.origin (or BLOODJET_ORIGIN / SITE_URL) so feed URLs are absolute.");
+    }
+    if ((preview || site.robots) && !files.has("/robots.txt")) {
+      files.set(
+        "/robots.txt",
+        textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })),
+      );
+    }
   }
   // In dev mode (where sharedQueue is unused), keep cached auto-discovered islands for live/late routes.
   if (cache && needsAuto) {
@@ -1672,7 +1691,7 @@ export async function compile(
       fileRoutes?.modeReasons.get(page.path) ?? (page.render ? "live" : "static"),
     ]),
   );
-  if (report || site.maxClientBytes !== undefined || (!cache && site.maxTransferBytes !== undefined))
+  if (report || site.limits?.js !== undefined || (!cache && site.limits?.transfer !== undefined))
     await reportBuild(
       root,
       new Map([...files, ...patterns]),

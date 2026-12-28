@@ -1496,7 +1496,7 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     // Enforces maxClientBytes on public/ scripts
     writeFileSync(
       join(pubDir, "site.tsx"),
-      `export default { maxClientBytes: ${pubBytes - 10}, pages: [{ path: "/", meta: { title: "Big" }, head: <script src="/site.js" />, body: <main>Hi</main> }] };`,
+      `export default { limits: { js: ${pubBytes - 10} }, pages: [{ path: "/", meta: { title: "Big" }, head: <script src="/site.js" />, body: <main>Hi</main> }] };`,
     );
     let err = "";
     try {
@@ -1504,7 +1504,7 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     } catch (e) {
       err = e instanceof Error ? e.message : String(e);
     }
-    expect(err).toContain("exceeding maxClientBytes");
+    expect(err).toContain("exceeding limits.js");
 
     // Live page with untied island prints "initial JS up to X B" where X = known + untied islands
     const liveDir = makeSiteDir("bj-live-js-");
@@ -1514,7 +1514,7 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
         'import { island } from "bloodjet";',
         'import { useState } from "preact/hooks";',
         "function Counter() { const [n, setN] = useState(0); return <button onClick={() => setN(n + 1)}>{n}</button>; }",
-        "export default island(import.meta, Counter);",
+        'export default island(import.meta, Counter, "load");',
       ].join("\n"),
     );
     writeFileSync(

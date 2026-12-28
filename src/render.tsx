@@ -102,13 +102,27 @@ export type SiteRuntime = {
   navigation: boolean;
 };
 
+export const inferOrigin = (x?: string): string | undefined => {
+  const e = Bun.env,
+    v = e.VERCEL_ENV === "production" && e.VERCEL_PROJECT_PRODUCTION_URL;
+  const r =
+    x ||
+    e.BLOODJET_ORIGIN ||
+    e.SITE_URL ||
+    e.PUBLIC_SITE_URL ||
+    (v && "https://" + v.replace(/^https?:\/\//, "")) ||
+    (e.NETLIFY && e.CONTEXT === "production" && e.URL);
+  const u = r && URL.parse(r.trim());
+  return u && /^https?:$/.test(u.protocol) && (!x || u.origin + "/" === u.href) ? u.origin : x;
+};
+
 export function resolveSiteRuntime(site: Partial<Site>, root?: string): SiteRuntime {
   const mw = resolveMiddleware(site.middleware);
   return {
     config: resolveConfig(site, root),
     rules: compileRules(site),
     preview: isPreviewDeployment(site),
-    origin: site.origin,
+    origin: inferOrigin(site.origin),
     detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
     middleware: mw?.handle,
     mwMatches: mw?.matches ?? null,
@@ -189,21 +203,19 @@ function ensureHookGuard() {
     const provider = islandsCtxKey ? comp?.context?.[islandsCtxKey] : undefined;
     const reg = provider?.props?.value;
     // Never throw inside options.__h: preact/hooks resets currentHook AFTER __h returns.
-    const guardBox =
-      typeof reg === "function" ? (reg as { __bjGuard?: { violation: Error | null } }).__bjGuard : undefined;
-    if (guardBox) {
-      if (!guardBox.violation) {
-        const name = comp?.__v?.type?.displayName || comp?.__v?.type?.name || "Component";
-        guardBox.violation = new Error(`Cannot use ${hookName} in server component <${name}>`);
-      }
-      return;
-    }
-    if (!provider && activeSyncGuard && !activeSyncGuard.violation) {
-      const name = comp?.__v?.type?.displayName || comp?.__v?.type?.name || "Component";
-      activeSyncGuard.violation = new Error(`Cannot use ${hookName} in server component <${name}>`);
+    const box = reg as { __bjGuard?: { violation: Error | null }; __bjEnhance?: number } | null | undefined;
+    const target = box?.__bjGuard ?? (!provider ? activeSyncGuard : null);
+    if (target && !target.violation) {
+      const n = comp?.__v?.type?.displayName || comp?.__v?.type?.name || "Component";
+      target.violation = new Error(
+        `Cannot use ${hookName} in ${box?.__bjEnhance ? "enhance()" : "server"} component <${n}>. Move it to its own file with island(import.meta, ${n}).`,
+      );
     }
   };
 }
+
+export const isExactLivePage = (s: Partial<Site>, p: Page) =>
+  !!(p.render && !pageSources.has(p) && s.trailingSlash !== false && p.path !== "/" && !errorPages.has(p.path));
 
 export function assertValidSite(site: unknown, entry: string, allowOmittedPages = false): asserts site is Site {
   if (!site || typeof site !== "object") {
@@ -238,16 +250,23 @@ export async function loadSite(directory: string, dev = false) {
     const { site: rawSite } = await importSiteEntry(directory, true);
     const runtime = resolveSiteRuntime(rawSite, resolved.root);
     let fileRoutes: CompiledFileRoutes | undefined;
-    let pages = rawSite.pages ?? [];
+    const sl = runtime.config.trailingSlash;
+    let pages = (rawSite.pages ?? []).map((p) => {
+      const s = p.path;
+      const np =
+        s === "/" || errorPages.has(s) || !isValidRoutePath(s) || (p.render && rawSite.trailingSlash !== false)
+          ? s
+          : sl
+            ? s.replace(/\/?$/, "/")
+            : s.replace(/\/+$/, "");
+      return np === s ? p : { ...p, path: np };
+    });
     if (resolved.routesDir) {
       const { compileFileRoutes } = await import("./routes");
-      fileRoutes = await compileFileRoutes(resolved.root, {
-        trailingSlash: runtime.config.trailingSlash,
-        basePath: runtime.config.basePath,
-      });
+      fileRoutes = await compileFileRoutes(resolved.root, { trailingSlash: sl, basePath: runtime.config.basePath });
       pages = [...fileRoutes.pages, ...pages];
     }
-    const site: Site & { pages: Page[] } = { ...rawSite, pages };
+    const site: Site & { pages: Page[] } = { ...rawSite, origin: runtime.origin, pages };
     const routeManifest: RouteManifest | undefined = fileRoutes?.manifest;
     return { ...resolved, site, ...runtime, fileRoutes, routeManifest };
   } finally {
@@ -379,21 +398,12 @@ export async function mdHeaders(
 }
 
 const transitions = "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
-const toSpecPattern = (basePath: string, path: string, trailingSlash: boolean) => {
-  const norm = path === "/" ? "/" : trailingSlash ? (path.endsWith("/") ? path : path + "/") : path.replace(/\/$/, "");
-  return (
-    basePath +
-    norm
-      .replace(/\[\[\.\.\.\w+\]\]/g, "*")
-      .replace(/\[\.\.\.\w+\]/g, "*")
-      .replace(/\[\w+\]/g, "*")
-  );
-};
+const toSpecPattern = (basePath: string, path: string) => basePath + path.replace(/\[\[?\.\.\.\w+\]?\]|\[\w+\]/g, "*");
 
 const prefetchLinks = (site: Site, config: ResolvedConfig, endpointPaths?: readonly string[]) => {
   const pages = (site.pages ?? []).filter((p) => !errorPages.has(p.path));
-  if (!pages.length) return "[]";
-  const patterns = [...new Set(pages.map((p) => toSpecPattern(config.basePath, p.path, config.trailingSlash)))];
+  if (!pages.length || (site.prefetch === undefined && pages.length < 2 && !pages[0].path.includes("["))) return "";
+  const patterns = [...new Set(pages.map((p) => toSpecPattern(config.basePath, p.path)))];
   const include =
     patterns.length <= 256
       ? { or: patterns.map((href_matches) => ({ href_matches })) }
@@ -404,7 +414,7 @@ const prefetchLinks = (site: Site, config: ResolvedConfig, endpointPaths?: reado
   ];
   for (const ep of endpointPaths ?? []) {
     const raw = ep.startsWith("/") ? ep : "/" + ep;
-    const base = toSpecPattern(config.basePath, raw, false).replace(/\/$/, "");
+    const base = toSpecPattern(config.basePath, raw).replace(/\/$/, "");
     excludes.push({ not: { href_matches: base || "/" } });
     if (base) excludes.push({ not: { href_matches: base + "/" } });
   }
@@ -506,6 +516,7 @@ function renderPageSeo(
     markdownAlternate: mdAlternateHref(site, page, pagePath, config),
     defaultSocialImage,
     hasPagePath: getSitePageChecker(site),
+    exactSlash: isExactLivePage(site, page),
   });
 }
 
@@ -539,6 +550,7 @@ export function siteLayoutIds(site: Site): Map<Layout, string> {
 function wrapLayouts(
   layouts: Layout[],
   path: string,
+  locale: string,
   body: ComponentChildren,
   nav?: NavBuild & { search?: string; params?: Record<string, string | string[]> },
 ) {
@@ -553,7 +565,11 @@ function wrapLayouts(
         </div>
       );
     }
-    content = <Wrap path={path}>{content}</Wrap>;
+    content = (
+      <Wrap path={path} locale={locale}>
+        {content}
+      </Wrap>
+    );
   }
   if (nav) {
     const NavProviderComp = nav.Provider;
@@ -638,10 +654,13 @@ export function headTags(
   }
   if (hasExternalCss) tags.push(...styleTags, ...jsTags);
   else tags.push(...jsTags, ...styleTags);
-  if (site.viewTransitions) tags.push(transitions);
-  if (site.prefetch) {
-    const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
-    tags.push(`<script type="speculationrules">{"${kind}":${prefetchLinks(site, config, endpointPaths)}}</script>`);
+  if (site.viewTransitions !== false) tags.push(transitions);
+  if (site.prefetch !== false) {
+    const rules = prefetchLinks(site, config, endpointPaths);
+    if (rules)
+      tags.push(
+        `<script type="speculationrules">{"${site.prefetch === "prerender" ? "prerender" : "prefetch"}":${rules}}</script>`,
+      );
   }
   if (nav) {
     const cacheAttr = nav.cacheable ? ' data-cache="1"' : "";
@@ -676,6 +695,7 @@ export type PreparedLive = {
   defaultPrefix: string | null;
   defaultDeferredPrefix: string | null;
   socialImage?: SocialImage;
+  defaultLocale: string;
   hasDefer: boolean;
   counts?: Uint32Array;
   nav?: NavBuild;
@@ -745,15 +765,15 @@ export function prepareLive(
   let defaultHeadBase: string | null = null;
   let defaultPrefix: string | null = null;
   let defaultDeferredPrefix: string | null = null;
+  const baseMeta = resolvePageMeta(site, page, cfg, layouts, undefined, siteManifestPath, feedAlternates);
   if (
     !page.path.includes("[") &&
     !(page.og !== false && (page.og || site.og)) &&
     siteHeadHtml !== null &&
     pageHeadHtml !== null
   ) {
-    const resolved = resolvePageMeta(site, page, cfg, layouts, undefined, siteManifestPath, feedAlternates);
     const base =
-      renderPageSeo(site, page, page.path, resolved, cfg, errorPage, preview, manifest.socialImage) +
+      renderPageSeo(site, page, page.path, baseMeta, cfg, errorPage, preview, manifest.socialImage) +
       siteHeadHtml +
       pageHeadHtml;
     if (!base.includes("./")) {
@@ -780,6 +800,7 @@ export function prepareLive(
     defaultPrefix,
     defaultDeferredPrefix,
     socialImage: manifest.socialImage,
+    defaultLocale: baseMeta.lang,
     hasDefer: false,
     counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
     nav,
@@ -818,9 +839,12 @@ export function renderLiveSync(
   const view = live.view;
   if (view.head !== undefined || prep.siteHeadHtml === null || prep.pageHeadHtml === null) return null;
   const path = live.path;
+  const vl = live.visitor?.context.locals.locale;
+  const locale = typeof vl === "string" ? vl : (view.meta?.lang ?? prep.defaultLocale);
   const content = wrapLayouts(
     prep.layouts,
     path,
+    locale,
     view.body,
     prep.nav && { ...prep.nav, search: live.search, params: live.params },
   );
@@ -969,6 +993,7 @@ export async function document(
     nav?: NavBuild;
     mwMatches?: MiddlewareMatcher | null;
     endpointPaths?: readonly string[];
+    checkDocTags?: (bodyHtml: string, pagePath: string) => void;
   },
   live?: Live,
 ): Promise<{
@@ -1141,6 +1166,12 @@ export async function document(
   const path = live?.path ?? page.path;
   const layouts = prep ? prep.layouts : pageLayouts(site, page);
   const navRender = prep?.nav ?? build?.nav;
+  const vl = layouts.length ? live?.visitor?.context.locals.locale : undefined;
+  const layoutLocale = layouts.length
+    ? typeof vl === "string"
+      ? vl
+      : (view.meta?.lang ?? prep?.defaultLocale ?? resolvePageMeta(site, page, config, layouts, view.meta).lang)
+    : "";
   const renderTree = () =>
     renderVNode(
       <Islands.Provider value={register}>
@@ -1149,6 +1180,7 @@ export async function document(
             {wrapLayouts(
               layouts,
               path,
+              layoutLocale,
               view.body,
               navRender && { ...navRender, search: live?.search, params: live?.params },
             )}
@@ -1403,6 +1435,7 @@ export async function document(
     if (built.inlineCss) route.inlineCss = built.inlineCss;
     if (page.render || hasPersonal) manifest.routes[output] = route;
   }
+  build?.checkDocTags?.(bodyHtml, page.path);
   const html = headBase + "</head>" + bodyTag + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
   const contentSig = build?.next ? Bun.hash(html).toString(36) : "";

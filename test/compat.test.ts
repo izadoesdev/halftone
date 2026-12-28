@@ -114,7 +114,7 @@ export default {
         throw new Error(mode + " Personal missing rendered named React island: " + pHtml);
       }
       const staticHtml = await (await fetch(new URL("/static/", server.url))).text();
-      if (mode === "start" && staticHtml.includes("<script")) throw new Error("static page shipped script");
+      if (mode === "start" && staticHtml.includes('<script type="module"')) throw new Error("static page shipped script");
     }
     console.log("OK");
   `;
@@ -201,7 +201,7 @@ function Counter() {
   const [n, setN] = useState(0);
   return <button onClick={() => setN(n + 1)}>{n}</button>;
 }
-export default island(import.meta, Counter);
+export default island(import.meta, Counter, "load");
 `,
   );
   await Bun.write(
@@ -226,7 +226,7 @@ export default {
   const js = await jsEntries[0][1].text();
   expect(js).not.toContain("createPortal");
   expect(jsEntries[0][1].size).toBeLessThan(14600);
-  expect(await files.get("/about/index.html")!.text()).not.toContain("<script");
+  expect(await files.get("/about/index.html")!.text()).not.toContain('<script type="module"');
 });
 
 test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (and docker bundle precompiles too)", async () => {

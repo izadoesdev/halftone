@@ -74,9 +74,9 @@ export function redirectTo(location: string): Response {
   });
 }
 
-const redirect = (req: Request) => {
+const redirect = (req: Request, strip = false) => {
   const u = new URL(req.url);
-  return redirectTo(u.pathname + "/" + u.search);
+  return redirectTo((strip ? u.pathname.slice(0, -1) : u.pathname + "/") + u.search);
 };
 const methodNotAllowed = (methods: Record<string, unknown>, allow?: string) =>
   new Response(null, {
@@ -214,19 +214,19 @@ async function runStaticMiddleware(
     },
     async (scope) => {
       let reply: unknown;
-      if (obs) {
-        let inNext = false;
-        try {
-          reply = await middleware(mapped, ctx, async () => {
-            inNext = true;
-            return await next();
-          });
-        } catch (e) {
-          if (!inNext) obs.report(e, { source: "middleware", request: req });
+      let inNext = false;
+      try {
+        reply = await middleware(mapped, ctx, async () => {
+          inNext = true;
+          return await next();
+        });
+      } catch (e) {
+        const ctrl = statusRes(e) ?? (e instanceof Response ? e : null);
+        if (ctrl) reply = ctrl;
+        else {
+          if (obs && !inNext) obs.report(e, { source: "middleware", request: req });
           throw e;
         }
-      } else {
-        reply = await middleware(mapped, ctx, async () => await next());
       }
       const res = statusRes(reply) ?? (reply as Response);
       const setCookies = cookies ? cookies.toSetCookieHeaders() : [];
@@ -329,15 +329,12 @@ export function slashRedirectPath(
   path: string,
   config: ResolvedConfig,
   matches: (target: string) => boolean,
+  matchesExact?: (target: string) => boolean,
 ): string | undefined {
-  const target = config.trailingSlash
-    ? !path.endsWith("/")
-      ? path + "/"
-      : undefined
-    : path !== "/" && path.endsWith("/")
-      ? path.slice(0, -1)
-      : undefined;
-  return target && matches(target) ? target : undefined;
+  if (path === "/") return undefined;
+  const end = path.endsWith("/"),
+    toggled = end ? path.slice(0, -1) : path + "/";
+  return matchesExact?.(toggled) || (config.trailingSlash !== end && matches(toggled)) ? toggled : undefined;
 }
 
 export function mdRedirectPath(path: string, exists: (target: string) => boolean): string | undefined {
@@ -351,7 +348,6 @@ export async function loadStartConfig(root: string): Promise<
     srcDir: string;
     routesDir?: string;
     onShutdown?: ShutdownHook;
-    shutdownTimeoutMs?: number;
   }
 > {
   try {
@@ -363,7 +359,6 @@ export async function loadStartConfig(root: string): Promise<
       srcDir: resolved.srcDir,
       routesDir: resolved.routesDir,
       onShutdown: site.onShutdown,
-      shutdownTimeoutMs: site.shutdownTimeoutMs,
     };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("Could not find site.tsx"))
@@ -399,7 +394,6 @@ export async function createAppHandler(options: AppHandlerOptions) {
           srcDir: root ?? "",
           routesDir: undefined,
           onShutdown: options.site.onShutdown,
-          shutdownTimeoutMs: options.site.shutdownTimeoutMs,
         }
       : root
         ? await loadStartConfig(root)
@@ -422,7 +416,6 @@ export async function createAppHandler(options: AppHandlerOptions) {
     images,
     observability,
     onShutdown: siteShutdown,
-    shutdownTimeoutMs,
     navigation,
   } = rt;
   const navMod = navigation ? await import("./navigation") : undefined;
@@ -445,7 +438,8 @@ export async function createAppHandler(options: AppHandlerOptions) {
           resolveClient,
         )
       : undefined;
-  if (obs) hooks.add(() => obs.shutdown(shutdownTimeoutMs));
+  if (obs)
+    hooks.add(() => obs.shutdown(+Bun.env.SHUTDOWN_TIMEOUT_MS! >= 0 ? +Bun.env.SHUTDOWN_TIMEOUT_MS! : undefined));
   const clientFor = (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) =>
     resolveClient(srv ? setPeer(req, srv) : req, srv?.requestIP(rawReq)?.address);
   const globalMw = Boolean(middleware && mwMatches?.("/"));
@@ -512,7 +506,11 @@ export async function createAppHandler(options: AppHandlerOptions) {
   const allowedMethods: Record<string, string> = {};
   const fixedMap = new Map<
     string,
-    { methods: Record<string, (req: Request, ci?: ClientInfo) => Response | Promise<Response>>; allow?: string }
+    {
+      methods: Record<string, (req: Request, ci?: ClientInfo) => Response | Promise<Response>>;
+      allow?: string;
+      page?: boolean;
+    }
   >();
   if (images && !images.loader) {
     const { createImageRoute } = await import("./image-route");
@@ -552,7 +550,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
     const wrapped: Record<string, (req: Request, ci?: ClientInfo) => Response | Promise<Response>> = {};
     for (const [method, handle] of Object.entries(methods))
       wrapped[method] = (req, ci) => handle(req, undefined, undefined, ci);
-    fixedMap.set(path, { methods: wrapped, allow });
+    fixedMap.set(path, { methods: wrapped, allow, page: route.page });
     if (useNativeRoutes) {
       routes[wireKey] = {};
       if (allow !== undefined) allowedMethods[wireKey] = allow;
@@ -582,7 +580,11 @@ export async function createAppHandler(options: AppHandlerOptions) {
             : guard.run(pn, checked, () => fallback(checked), clientFor(checked, rawReq, s));
         };
       }
-      if (path !== "/" && path.endsWith("/")) {
+      if (path !== "/" && route.page && !path.endsWith("/")) {
+        const g = guard.native(path, (r) => redirect(r, true), origin),
+          fn: RouteFn = (r, s) => g(r, s!);
+        routes[wireKey + "/"] = methods.POST ? { GET: fn, POST: fn } : { GET: fn };
+      } else if (path !== "/" && path.endsWith("/")) {
         const nativeRedirect = guard.native(path, redirect, origin);
         const guardedRedirect: RouteFn = (req, srv) => nativeRedirect(req, srv!);
         const paramRedir =
@@ -612,7 +614,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
   }
 
   const cache = files || !root ? uncached : httpCache(root);
-  const pending = diskEntries.filter(({ path }) => !fixedMap.has(path));
+  const pending = diskEntries.filter(
+    ({ path, page }) => !fixedMap.has(path) && !(page && path !== "/" && fixedMap.get(path.slice(0, -1))?.page),
+  );
   const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
   const varyToken = detector ? "Accept, User-Agent" : "Accept";
   const negMd = new Map<string, (req: Request) => Response>();
@@ -744,14 +748,20 @@ export async function createAppHandler(options: AppHandlerOptions) {
       return finish(await guard.run(canonMd, effectiveReq, () => redirectTo(target), ci));
     }
 
-    const slashTarget = slashRedirectPath(effectivePath, config, (t) => {
-      const dt = t.includes("%") || /[^\x00-\x7f]/.test(t) ? decodePathname(t) : null;
+    const canSlash = (t: string, liveOnly = false) => {
+      const post = req.method === "POST",
+        dt = /[%\x80-\uffff]/.test(t) ? decodePathname(t) : null;
       const tf = fixedMap.get(t) ?? (dt && !dt.hasSlash ? fixedMap.get(dt.normalized) : undefined);
-      return Boolean(
-        (tf && (reads || (req.method === "POST" && tf.methods.POST))) ||
-          ((reads || req.method === "POST") && match(dynamic, t)),
-      );
-    });
+      if (tf && (!liveOnly || tf.page) && (reads || (post && tf.methods.POST))) return true;
+      const dh = reads || post ? match(dynamic, t) : null;
+      return Boolean(dh && (!liveOnly || dh.route.page));
+    };
+    const slashTarget = slashRedirectPath(
+      effectivePath,
+      config,
+      (t) => canSlash(t),
+      (t) => canSlash(t, true),
+    );
     if (slashTarget) {
       return finish(
         await guard.run(
@@ -763,8 +773,13 @@ export async function createAppHandler(options: AppHandlerOptions) {
       );
     }
     if (!reads) {
-      const alt = slashRedirectPath(effectivePath, config, (t) => fixedMap.has(t));
-      const tf = alt ? fixedMap.get(alt) : undefined;
+      const alt = slashRedirectPath(
+        effectivePath,
+        config,
+        (t) => fixedMap.has(t),
+        (t) => !!fixedMap.get(t)?.page,
+      );
+      const tf = alt && fixedMap.get(alt);
       return finish(tf ? methodNotAllowed(tf.methods, tf.allow) : methodError.clone());
     }
     const prev = await tryPrev(effectiveReq, effectivePath);
@@ -811,8 +826,11 @@ export async function createAppHandler(options: AppHandlerOptions) {
     if (dynamic.length) {
       const dyn = dispatchDynamic(req, pathname, ci);
       if (dyn) return dyn;
-      if ((isReadMethod(req.method) || req.method === "POST") && match(dynamic, pathname + "/")) {
-        return guard.run(pathname + "/", req, () => redirect(req), ci);
+      if (isReadMethod(req.method) || req.method === "POST") {
+        const alt = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname + "/";
+        const hit = alt && match(dynamic, alt);
+        if (hit && (alt.endsWith("/") || hit.route.page))
+          return guard.run(alt, req, () => redirectTo(alt + u.search), ci);
       }
     }
     if (isReadMethod(req.method)) {
@@ -840,7 +858,6 @@ export async function createAppHandler(options: AppHandlerOptions) {
     origin,
     hooks,
     siteShutdown,
-    shutdownTimeoutMs,
   };
 }
 
@@ -903,7 +920,6 @@ export async function start(
   attachShutdown(server, {
     hooks: app.hooks,
     siteHook: app.siteShutdown,
-    drainTimeoutMs: app.shutdownTimeoutMs,
     beforeStop: realtime ? () => realtime.detach?.(server) : undefined,
   });
   return server;

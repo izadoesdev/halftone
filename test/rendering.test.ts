@@ -868,7 +868,7 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
     const nojsHtml = await nojsA.text();
     expect(nojsA.headers.get("cache-control")).toBe("private, no-store");
     expect(nojsHtml).toContain("Bag (17)");
-    expect(nojsHtml).not.toMatch(/<script(?![^>]*ld\+json)/);
+    expect(nojsHtml).not.toMatch(/<script(?![^>]*(?:ld\+json|speculationrules))/);
     expect(nojsHtml).not.toContain("<template");
 
     // 5. Static page /about/ (no render()) using Site.layout's Personal personalizes per visitor!
@@ -2119,7 +2119,7 @@ test("Personal in layout preserves all auto-discovered live island entry scripts
       dir + "/badge.tsx",
       `import { island } from "bloodjet";
       function Badge({ n = 0 }: { n?: number }) { return <span data-badge>{n}</span>; }
-      export default island(import.meta, Badge);`,
+      export default island(import.meta, Badge, "load");`,
     );
     await Bun.write(
       dir + "/picker.tsx",
@@ -2129,7 +2129,7 @@ test("Personal in layout preserves all auto-discovered live island entry scripts
         const [v, setV] = useState("a");
         return <button data-picker onClick={() => setV("b")}>{v}</button>;
       }
-      export default island(import.meta, Picker);`,
+      export default island(import.meta, Picker, "load");`,
     );
     await Bun.write(
       dir + "/site.tsx",

@@ -708,7 +708,7 @@ export default {
   pages: [
     { path: "/", body: <main><h1>Home</h1></main> },
     {
-      path: "/login",
+      path: "/login/",
       body: null,
       render: (_req, ctx) => {
         const flash = session.consumeFlash<{ notice?: string; error?: string }>(ctx);
@@ -731,7 +731,7 @@ export default {
       },
     },
     {
-      path: "/dashboard",
+      path: "/dashboard/",
       body: null,
       render: async (_req, ctx) => {
         const me = await session.get(ctx);

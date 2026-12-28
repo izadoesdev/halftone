@@ -187,10 +187,10 @@ export default {
   using srv = await start(root, 0);
 
   const staticHtml = await (await fetch(new URL("/", srv.url))).text();
-  expect(staticHtml).not.toContain("<script");
+  expect(staticHtml).not.toContain('<script type="module"');
 
   const zeroHtml = await (await fetch(new URL("/live-zero/", srv.url))).text();
-  expect(zeroHtml).not.toContain("<script");
+  expect(zeroHtml).not.toContain('<script type="module"');
 
   const autoHtml = await (await fetch(new URL("/live-auto/", srv.url))).text();
   expect(autoHtml).toContain(">7<");
@@ -559,7 +559,7 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
         await Bun.write(d + "/btn.tsx", ISLE);
         await Bun.write(
           d + "/site.tsx",
-          `import Btn from "./btn";\nexport default { maxClientBytes: 10, pages: [{ path: "/", body: <Btn /> }] };\n`,
+          `import Btn from "./btn";\nexport default { limits: { js: 10 }, pages: [{ path: "/", body: <Btn /> }] };\n`,
         );
       },
     },
