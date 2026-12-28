@@ -277,7 +277,7 @@ async function main() {
         (await import("./shutdown")).installSignalHandlers(server);
       }
     } else {
-      const hint: string | undefined = undefined;
+      const hint = (await import("./validate")).nearestName(command, COMMANDS);
       const fix = hint
         ? `Did you mean "${hint}"? Run "bloodjet --help" for usage.`
         : 'Run "bloodjet --help" for available commands.';

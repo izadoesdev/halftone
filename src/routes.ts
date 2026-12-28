@@ -23,6 +23,12 @@ import {
   type RouteManifestEntry,
   type RouteSegment,
 } from "./route-match";
+import {
+  validatePageExports,
+  validateSpecialRouteName,
+  validateUnusedRouteFiles,
+  type CandidateRouteFile,
+} from "./validate";
 import type { Metadata } from "./seo";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] as const;
@@ -201,6 +207,8 @@ function scanDirectory(
   isRoot: boolean,
   segments: RouteSegment[],
   ancestors: Set<string>,
+  candidates: CandidateRouteFile[],
+  specials: string[],
 ): DirectoryNode {
   if (ancestors.has(realPath)) {
     throw new Error(`Symlink cycle detected at "${absPath}"`);
@@ -241,6 +249,10 @@ function scanDirectory(
             throw new Error(`Duplicate ${key} file in ${absPath}: "${node.files[key]}" and "${fullPath}"`);
           }
           node.files[key] = fullPath;
+          specials.push(fullPath);
+        } else if (name[0] !== "_" && /^\.[tj]sx?$/.test(lowExt)) {
+          validateSpecialRouteName(fullPath, lowStem, lowExt);
+          if (/^\.[tj]sx$/.test(lowExt) && /^[a-z]/.test(stem)) candidates.push({ fullPath, stem, lowExt });
         }
         continue;
       }
@@ -273,7 +285,9 @@ function scanDirectory(
         if (!ROUTE_GROUP_RE.test(name)) {
           throw new Error(`Invalid route group "${name}" in ${absPath}`);
         }
-        node.children.push(scanDirectory(fullPath, childReal, realRoot, false, segments, ancestors));
+        node.children.push(
+          scanDirectory(fullPath, childReal, realRoot, false, segments, ancestors, candidates, specials),
+        );
         continue;
       }
 
@@ -284,7 +298,9 @@ function scanDirectory(
       if (segment.kind !== "static" && segments.some((s) => s.kind !== "static" && s.value === segment.value)) {
         throw new Error(`Duplicate route parameter "${segment.value}" in ${fullPath}`);
       }
-      node.children.push(scanDirectory(fullPath, childReal, realRoot, false, [...segments, segment], ancestors));
+      node.children.push(
+        scanDirectory(fullPath, childReal, realRoot, false, [...segments, segment], ancestors, candidates, specials),
+      );
     }
   } finally {
     ancestors.delete(realPath);
@@ -559,7 +575,19 @@ export async function compileFileRoutes(
     };
   }
 
-  const rootNode = scanDirectory(found.dir, realpathSync(found.dir), realpathSync(absRoot), true, [], new Set());
+  const candidates: CandidateRouteFile[] = [];
+  const specials: string[] = [];
+  const rootNode = scanDirectory(
+    found.dir,
+    realpathSync(found.dir),
+    realpathSync(absRoot),
+    true,
+    [],
+    new Set(),
+    candidates,
+    specials,
+  );
+  validateUnusedRouteFiles(candidates, specials, absRoot);
   const relPath = (abs: string) => relative(absRoot, abs).replaceAll("\\", "/");
   const claimedShapes = new Map<string, { path: string; file: string }>();
   const claimedCaseInsensitive = new Map<string, { path: string; file: string }>();
@@ -718,6 +746,7 @@ export async function compileFileRoutes(
       const pageFile = node.files.page;
       const rel = relPath(pageFile);
       const mod = (await import(pageFile)) as PageModule;
+      validatePageExports(mod as Record<string, unknown>, rel, HTTP_METHODS);
       if (mod.default === undefined && mod.render === undefined) {
         throw new Error(`Page "${rel}" must export default or render`);
       }

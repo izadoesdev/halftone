@@ -606,6 +606,9 @@ export async function compile(
     mwMatches,
     fileRoutes,
   } = await loadSite(directory, !!cache);
+  const valMod = await import("./validate");
+  if (siteEntry) valMod.validateSiteKeys((await import(siteEntry)).default, siteEntry, Boolean(routesDir));
+  valMod.validateProjectLayout(root, site, Boolean(routesDir));
   const mwProtects = Boolean(site.middleware && !isPublicMiddleware(site.middleware));
   const legacyEps = scanEndpoints(root, srcDir);
   const toLocalKey = (url: string) =>
@@ -942,6 +945,7 @@ export async function compile(
     nav: navBuild,
     mwMatches,
     endpointPaths: [...(fileRoutes?.endpoints.map((e) => e.path) ?? []), ...legacyEps.map((e) => e.routePath)],
+    checkDocTags: valMod.checkNestedDocTags,
     scanCache,
     publicPaths: report ? new Set(files.keys()) : undefined,
     publicFile: (path: string) => files.get(path),
