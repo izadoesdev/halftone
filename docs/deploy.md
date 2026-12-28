@@ -23,6 +23,7 @@ docker run -p 4381:4381 my-app
 | `static` | Deploy `dist/` to any static host/CDN. Fails naming routes that need a server (pass `--allow-static-fallback` for non-middleware routes). Supports `public/_headers`, `public/_redirects`, `public/.well-known/*`. |
 | `docker` | Emits `.bloodjet/docker/Dockerfile`, `.dockerignore`, and bundled `server.js` (non-root `bun`, `HOST=0.0.0.0`, `HEALTHCHECK` on `<basePath>/_bloodjet/health`, `--read-only --tmpfs /tmp` safe). |
 | `binary` | Single self-contained executable (`--outfile dist-binary/bloodjet-app`, optional `--cross bun-linux-x64-musl \| bun-linux-arm64`). Bare Alpine needs `libstdc++` and `libgcc`. |
+| `docker` or `binary` with `--engine blood` | For fully static sites: the [Blood](https://github.com/anomalyco/blood) server and your pages in one file, on an empty image (3.24 MB for a 52-page site, instead of 378 MB with Bun). The build stops and lists what needs Bun if the site has live pages, actions, or middleware. Linux and Apple silicon; no `--cross`. |
 | `vercel` | Emits `.vercel/output/` (Build Output API v3, `bun1.x`). Static pages and hashed assets serve from Edge CDN; live, `revalidate`, action, `<Personal>`, and middleware pages run on `index.func`. |
 
 ## Production Operations
