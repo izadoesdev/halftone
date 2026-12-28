@@ -386,45 +386,59 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
 
     const reqTabs = activeTabs();
     const loadPriority = new Set([path, ...(reqTabs ?? [])]);
-    const snapshot = await site.load(loadPriority);
-    runBg(snapshot.id, snapshot.complete);
-    lastBuildError = null;
-    if (snapshot.id !== loggedBuild) {
-      logged = "";
-      loggedBuild = snapshot.id;
-    }
-    builds.set(req, snapshot.id);
-    const { config, rules } = snapshot;
-    const bodyLimit = options?.maxRequestBodySize ?? config.maxRequestBodySize ?? 128 * 1024 * 1024;
-    const contentLen = Number(req.headers.get("content-length"));
-    if (Number.isFinite(contentLen) && contentLen > bodyLimit) {
-      return new Response("Payload Too Large", { status: 413 });
-    }
-    const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
-    const client = snapshot.resolveClient(req, peerIp);
-    const prepared = await prepareRequest(req, url, config, rules, client.host);
-    if (prepared.kind === "miss") {
-      if (snapshot.ensure) await snapshot.ensure("/404");
-      return statusRes(notFound)!;
-    }
-    const softRedir = snapshot.navigation ? (await import("../render/navigation")).softNavRedirect : undefined;
-    if (prepared.kind === "response") return softRedir ? softRedir(prepared.response, req) : prepared.response;
-    const { originalPath, effectivePath, effectiveReq, effectiveUrl } = prepared;
-    const finish = (r: Response) => (softRedir ? softRedir(prepared.finish(r), req) : prepared.finish(r));
-    syncRt(snapshot.realtime);
-    if (snapshot.realtime && effectivePath === snapshot.realtime.path) {
-      return snapshot.realtime.handle(effectiveReq, server);
-    }
-    if (originalPath === manifestPath) return missing.clone();
-    if (effectivePath === manifestPath) return finish(missing.clone());
-    if (effectivePath === "/_bloodjet/image" && snapshot.imageHandler) {
-      return finish(await snapshot.imageHandler(effectiveReq));
-    }
-    const assetAfterLoad = site.asset(effectivePath);
-    if (assetAfterLoad)
-      return finish(reads ? await serve(effectiveReq, effectivePath, assetAfterLoad, config) : methodError.clone());
+    let snapshot!: Awaited<ReturnType<typeof site.load>>;
+    let config!: ResolvedConfig;
+    let statusRes!: ReturnType<typeof buildStatusResponder>;
+    let client!: ReturnType<typeof snapshot.resolveClient>;
+    let softRedir: typeof import("../render/navigation").softNavRedirect | undefined;
+    let originalPath = "";
+    let effectivePath = "";
+    let effectiveReq!: Request;
+    let effectiveUrl!: URL;
+    let finish!: (r: Response) => Response;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      snapshot = await site.load(loadPriority);
+      runBg(snapshot.id, snapshot.complete);
+      lastBuildError = null;
+      if (snapshot.id !== loggedBuild) {
+        logged = "";
+        loggedBuild = snapshot.id;
+      }
+      builds.set(req, snapshot.id);
+      config = snapshot.config;
+      const { rules } = snapshot;
+      const bodyLimit = options?.maxRequestBodySize ?? config.maxRequestBodySize ?? 128 * 1024 * 1024;
+      const contentLen = Number(req.headers.get("content-length"));
+      if (Number.isFinite(contentLen) && contentLen > bodyLimit) {
+        return new Response("Payload Too Large", { status: 413 });
+      }
+      statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
+      client = snapshot.resolveClient(req, peerIp);
+      const prepared = await prepareRequest(req, url, config, rules, client.host);
+      if (prepared.kind === "miss") {
+        if (snapshot.ensure && !(await snapshot.ensure("/404")) && attempt < 3) continue;
+        return statusRes(notFound)!;
+      }
+      softRedir = snapshot.navigation ? (await import("../render/navigation")).softNavRedirect : undefined;
+      if (prepared.kind === "response") return softRedir ? softRedir(prepared.response, req) : prepared.response;
+      ({ originalPath, effectivePath, effectiveReq, effectiveUrl } = prepared);
+      finish = (r: Response) => (softRedir ? softRedir(prepared.finish(r), req) : prepared.finish(r));
+      syncRt(snapshot.realtime);
+      if (snapshot.realtime && effectivePath === snapshot.realtime.path) {
+        return snapshot.realtime.handle(effectiveReq, server);
+      }
+      if (originalPath === manifestPath) return missing.clone();
+      if (effectivePath === manifestPath) return finish(missing.clone());
+      if (effectivePath === "/_bloodjet/image" && snapshot.imageHandler) {
+        return finish(await snapshot.imageHandler(effectiveReq));
+      }
+      const assetAfterLoad = site.asset(effectivePath);
+      if (assetAfterLoad)
+        return finish(reads ? await serve(effectiveReq, effectivePath, assetAfterLoad, config) : methodError.clone());
 
-    if (snapshot.ensure) await snapshot.ensure(effectivePath, effectiveReq);
+      if (snapshot.ensure && !(await snapshot.ensure(effectivePath, effectiveReq)) && attempt < 3) continue;
+      break;
+    }
     const inspect = req.method === "GET" && searchParams.has("__bloodjet");
     if (inspect) effectiveReq.headers.set("accept-encoding", "identity");
     const isPagePath =

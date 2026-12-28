@@ -60,7 +60,11 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
     const resolved = resolve(root, raw).replaceAll("\\", "/");
     return resolved.startsWith(rootPrefix) ? resolved.slice(rootPrefix.length) : raw;
   };
-  const inputs = new Map<string, { stat?: BigIntStats; hash?: bigint | number; children?: Set<string> }>();
+  const RACY_WINDOW_NS = 2_000_000_000n;
+  const inputs = new Map<
+    string,
+    { stat?: BigIntStats; hash?: bigint | number; racy?: boolean; children?: Set<string> }
+  >();
   const extra = new Set<string>();
   inputs.set(root, { children: new Set() });
 
@@ -72,9 +76,24 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
     inputs.delete(path);
     changed.add(path);
   };
-  const fileHash = (path: string) => {
+  const sameStat = (a?: BigIntStats, b?: BigIntStats) =>
+    a?.ino === b?.ino &&
+    a?.size === b?.size &&
+    a?.nlink === b?.nlink &&
+    a?.mode === b?.mode &&
+    a?.mtimeNs === b?.mtimeNs &&
+    a?.ctimeNs === b?.ctimeNs;
+  const fileHash = (path: string, expected?: BigIntStats, verifyAfter = false) => {
     try {
-      return Bun.hash(readFileSync(path));
+      const buf = readFileSync(path);
+      if (expected) {
+        if (BigInt(buf.byteLength) !== expected.size) return undefined;
+        if (verifyAfter) {
+          const after = statSync(path, { bigint: true, throwIfNoEntry: false });
+          if (!after || !sameStat(expected, after)) return undefined;
+        }
+      }
+      return Bun.hash(buf);
     } catch {
       return undefined;
     }
@@ -99,27 +118,26 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
     for (const p of hinted) changed.add(p);
     hinted.clear();
     const distRel = currentDist();
+    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
     for (const [path, input] of inputs) {
       const current = statSync(path, { bigint: true, throwIfNoEntry: false }),
         old = input.stat;
       const isDir = !!current?.isDirectory();
-      const statSame =
-        old?.ino === current?.ino &&
-        old?.size === current?.size &&
-        old?.nlink === current?.nlink &&
-        old?.mode === current?.mode &&
-        old?.mtimeNs === current?.mtimeNs &&
-        old?.ctimeNs === current?.ctimeNs;
+      const statSame = sameStat(old, current);
       if (statSame) {
-        if (!isWin) continue;
         if (!isDir) {
-          if (!current) continue;
-          const h = fileHash(path);
-          if (h === input.hash) continue;
-          input.hash = h;
+          if (!current || (!isWin && !input.racy)) continue;
+          const h = fileHash(path, current, false);
+          if (h !== undefined && h === input.hash) {
+            if (!isWin && current.mtimeNs < racyCutoffNs) input.racy = false;
+            continue;
+          }
+          input.hash = h === undefined ? undefined : fileHash(path, current, true);
+          input.racy = isWin || current.mtimeNs >= racyCutoffNs;
           changed.add(path);
           continue;
         }
+        if (!isWin) continue;
       }
       if ((!input.children && isDir) || (input.children && current && !isDir)) {
         treeVersion++;
@@ -158,7 +176,16 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
         input.children = next;
       } else {
         changed.add(path);
-        if (isWin && current) input.hash = fileHash(path);
+        if (current) {
+          const racy =
+            isWin ||
+            ((old !== undefined || current.mtimeNs % 1_000_000_000n === 0n) && current.mtimeNs >= racyCutoffNs);
+          input.racy = racy;
+          input.hash = racy ? fileHash(path, current, true) : undefined;
+        } else {
+          input.hash = undefined;
+          input.racy = false;
+        }
       }
       input.stat = current;
     }
@@ -181,47 +208,55 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
         inputs.delete(p);
       }
     }
+    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
     for (const p of next) {
       extra.add(p);
       if (!inputs.has(p)) {
         const stat = statSync(p, { bigint: true, throwIfNoEntry: false });
-        inputs.set(p, { stat, hash: isWin && stat ? fileHash(p) : undefined });
+        const racy = Boolean(stat && (isWin || stat.mtimeNs >= racyCutoffNs));
+        inputs.set(p, { stat, racy, hash: racy && stat ? fileHash(p, stat, true) : undefined });
       }
     }
   };
+  poll.requeue = (paths: Iterable<string>) => {
+    for (const p of paths) changed.add(p);
+  };
   poll.treeVersion = () => treeVersion;
-  poll.hasHinted = () => hinted.size > 0;
+  poll.hasHinted = () => hinted.size > 0 || changed.size > 0;
   poll.fastHinted = (): Set<string> | null => {
     if (!hinted.size || inputs.size <= 1) return null;
-    const targets: [string, { stat?: BigIntStats; hash?: bigint | number; children?: Set<string> }][] = [];
+    const targets: [
+      string,
+      { stat?: BigIntStats; hash?: bigint | number; racy?: boolean; children?: Set<string> },
+      BigIntStats,
+    ][] = [];
     for (const p of hinted) {
       const inp = inputs.get(p);
       if (!inp || inp.children) return null;
-      targets.push([p, inp]);
-    }
-    const updates = new Set<string>();
-    for (const [path, input] of targets) {
-      const current = statSync(path, { bigint: true, throwIfNoEntry: false });
+      const current = statSync(p, { bigint: true, throwIfNoEntry: false });
       if (!current || current.isDirectory()) return null;
-      const old = input.stat;
-      const statSame =
-        old?.ino === current.ino &&
-        old?.size === current.size &&
-        old?.nlink === current.nlink &&
-        old?.mode === current.mode &&
-        old?.mtimeNs === current.mtimeNs &&
-        old?.ctimeNs === current.ctimeNs;
+      targets.push([p, inp, current]);
+    }
+    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
+    const updates = new Set<string>();
+    for (const [path, input, current] of targets) {
+      const statSame = sameStat(input.stat, current);
       input.stat = current;
+      const racy = isWin || current.mtimeNs >= racyCutoffNs;
       if (!statSame) {
-        if (isWin) input.hash = fileHash(path);
+        input.racy = racy;
+        input.hash = racy ? fileHash(path, current, true) : undefined;
         updates.add(path);
       } else if (isWin) {
-        const h = fileHash(path);
-        if (h !== input.hash) {
-          input.hash = h;
+        const h = fileHash(path, current, false);
+        if (h === undefined || h !== input.hash) {
+          input.hash = h === undefined ? undefined : fileHash(path, current, true);
+          input.racy = true;
           updates.add(path);
         }
       } else {
+        input.racy = true;
+        input.hash = fileHash(path, current, true);
         updates.add(path);
       }
     }
@@ -231,29 +266,28 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
     return updates;
   };
   poll.recheck = (paths: Iterable<string>): Set<string> => {
+    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
     const updates = new Set<string>();
     for (const path of paths) {
       const input = inputs.get(path);
       if (!input || input.children) return poll();
       const current = statSync(path, { bigint: true, throwIfNoEntry: false });
       if (!current || current.isDirectory()) return poll();
-      const old = input.stat;
-      const statSame =
-        old?.ino === current.ino &&
-        old?.size === current.size &&
-        old?.nlink === current.nlink &&
-        old?.mode === current.mode &&
-        old?.mtimeNs === current.mtimeNs &&
-        old?.ctimeNs === current.ctimeNs;
+      const statSame = sameStat(input.stat, current);
       input.stat = current;
       if (!statSame) {
-        if (isWin) input.hash = fileHash(path);
+        const racy = isWin || current.mtimeNs >= racyCutoffNs;
+        input.racy = racy;
+        input.hash = racy ? fileHash(path, current, true) : undefined;
         updates.add(path);
-      } else if (isWin) {
-        const h = fileHash(path);
-        if (h !== input.hash) {
-          input.hash = h;
+      } else if (isWin || input.racy) {
+        const h = fileHash(path, current, false);
+        if (h === undefined || h !== input.hash) {
+          input.hash = h === undefined ? undefined : fileHash(path, current, true);
+          input.racy = isWin || current.mtimeNs >= racyCutoffNs;
           updates.add(path);
+        } else if (!isWin && current.mtimeNs < racyCutoffNs) {
+          input.racy = false;
         }
       }
     }
@@ -293,7 +327,7 @@ export type Snapshot = {
   hmr?: [string, string][];
   hasLlms?: boolean;
   liveOutputs?: ReadonlySet<string>;
-  ensure?: (path: string, req?: Request) => Promise<void>;
+  ensure?: (path: string, req?: Request) => Promise<boolean>;
   complete?: () => Promise<boolean>;
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
@@ -881,7 +915,7 @@ export function devSite(
                   if (checkCancel()) return false;
                   const newer = poll();
                   if (newer.size) {
-                    for (const p of newer) poll.touch(p);
+                    poll.requeue(newer);
                     return false;
                   }
                   valid = false;
@@ -901,10 +935,10 @@ export function devSite(
           snap.liveOutputs = lazy.liveOutputs;
           snap.complete = () => complete(true);
           snap.ensure = async (effPath: string, req?: Request) => {
-            if (finished) return;
+            if (finished) return true;
             if (isDerived(effPath, req)) {
               await finishFg();
-              return;
+              return !isStale();
             }
             let decodedEff = effPath;
             try {
@@ -914,65 +948,75 @@ export function devSite(
             try {
               out = filename(decodedEff);
             } catch {}
-            if (isStale()) return;
+            if (isStale()) return false;
             const ensureLiveMounted = async () => {
               if (!out || !lazy.isLiveOutput?.(out)) return true;
               const pendingTask = lazy.awaitPage?.(out);
               if (pendingTask) await pendingTask;
-              if (isStale()) return true;
+              if (isStale()) return false;
               if (!match(snap.routes, effPath)) await syncRoutes(true);
               return Boolean(match(snap.routes, effPath));
             };
             if (lazy.ensurePath && lazy.hasPendingRoutes?.()) {
               const res = await withGraph(() => lazy.ensurePath!(effPath));
-              if (isStale()) return;
+              if (isStale()) return false;
               if (out) {
                 const pendingTask = lazy.awaitPage?.(out);
                 if (pendingTask) await pendingTask;
               }
-              if (isStale()) return;
+              if (isStale()) return false;
               await syncRoutes(res.routesChanged);
+              if (isStale()) return false;
               if (out && lazy.remaining.has(out)) {
                 const prevMan = files.get(manifestPath);
                 await withGraph(() => lazy.ensurePage(out));
-                if (!isStale() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
+                if (isStale()) return false;
+                if (files.get(manifestPath) !== prevMan) await syncRoutes(true);
               }
               if (!(await ensureLiveMounted())) {
+                if (isStale()) return false;
                 await finishFg();
-                return;
+                return !isStale();
               }
               const isLive = Boolean(out && lazy.isLiveOutput?.(out));
               const matchedRoute = match(snap.routes, effPath);
               if (matchedRoute?.route.page && lazy.hasAutoIslands?.()) {
                 await finishFg();
-                return;
+                return !isStale();
               }
-              if (res.matched && (matchedRoute || (!isLive && out && files.has(out)))) return;
+              if (res.matched && (matchedRoute || (!isLive && out && files.has(out)))) return !isStale();
               await finishFg();
-              return;
+              return !isStale();
             }
             if (out) {
               const pendingTask = lazy.awaitPage?.(out);
               if (pendingTask) await pendingTask;
             }
-            if (isStale()) return;
+            if (isStale()) return false;
             await syncRoutes(false);
-            if (isStale()) return;
+            if (isStale()) return false;
             if (out && lazy.remaining.has(out)) {
               const prevMan = files.get(manifestPath);
               await withGraph(() => lazy.ensurePage(out));
-              if (!isStale() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
-              if (!(await ensureLiveMounted())) await finishFg();
-              return;
+              if (isStale()) return false;
+              if (files.get(manifestPath) !== prevMan) await syncRoutes(true);
+              if (!(await ensureLiveMounted())) {
+                if (isStale()) return false;
+                await finishFg();
+                return !isStale();
+              }
+              return !isStale();
             }
             if (!(await ensureLiveMounted())) {
+              if (isStale()) return false;
               await finishFg();
-              return;
+              return !isStale();
             }
             const matchedRoute = match(snap.routes, effPath);
-            if (out && files.has(out) && !lazy.isLiveOutput?.(out) && !matchedRoute) return;
-            if (matchedRoute && !(matchedRoute.route.page && lazy.hasAutoIslands?.())) return;
+            if (out && files.has(out) && !lazy.isLiveOutput?.(out) && !matchedRoute) return !isStale();
+            if (matchedRoute && !(matchedRoute.route.page && lazy.hasAutoIslands?.())) return !isStale();
             await finishFg();
+            return !isStale();
           };
         }
         current = snap;
@@ -1008,8 +1052,8 @@ export function devSite(
     },
     build: () => (failure ? "" : (current?.id ?? "")),
     load: async (priority?: ReadonlySet<string>) => {
-      if (pending) await pending.catch(() => {});
-      return (pending ??= refresh(true, false, priority).finally(() => (pending = undefined)));
+      while (pending) await pending.catch(() => {});
+      return (pending = refresh(true, false, priority).finally(() => (pending = undefined)));
     },
     isIgnored: (path: string) => isIgnoredDevPath(path, distDir, false, isImported),
     touch: (path: string) => {
@@ -1021,7 +1065,8 @@ export function devSite(
     sweep() {
       const missed = poll();
       if (!missed.size) return false;
-      for (const p of missed) poll.touch(p);
+      bgGen++;
+      poll.requeue(missed);
       return true;
     },
     render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
