@@ -1001,3 +1001,235 @@ store.close?.();
     await sharedSql.close();
   });
 });
+
+describe("Session set() safety: userId preservation, rotation on userId change, stale-cookie logins, and revoke-wins concurrency", () => {
+  test("set() preserves userId/absoluteMaxAge/ephemeral, rotates SID on cart->login and userA->userB, and logs in cleanly over dead/expired/revoked/tampered/other-secret cookies across all stores", async () => {
+    const base = new Date("2026-08-01T00:00:00Z").getTime();
+    setSystemTime(base);
+
+    const dir = await mkdtemp(join(tmpdir(), "bj-sess-v2-"));
+    cleanupDirs.push(dir);
+    const diskPath = join(dir, "disk.sqlite");
+
+    // Custom store WITHOUT update() to verify fallback behavior too
+    const makeCustomNoUpdate = (): SessionStore => {
+      const m = new Map<string, any>();
+      return {
+        get: (id) => m.get(id) ?? null,
+        set: (id, rec) => {
+          m.set(id, rec);
+        },
+        delete: (id) => {
+          m.delete(id);
+        },
+        deleteByUser: (uid, except) => {
+          for (const [k, v] of m) if (v.userId === uid && k !== except) m.delete(k);
+        },
+      };
+    };
+
+    const stores: Array<{ label: string; store: SessionStore }> = [
+      { label: "sqlite-memory", store: sqliteSessionStore(":memory:") },
+      { label: "sqlite-disk", store: sqliteSessionStore(diskPath) },
+      { label: "bun-sql-sqlite", store: sqlSessionStore("sqlite://:memory:") },
+      { label: "custom-no-update", store: makeCustomNoUpdate() },
+    ];
+    if (Bun.env.TEST_PG_URL) {
+      stores.push({ label: "bun-sql-postgres", store: sqlSessionStore(Bun.env.TEST_PG_URL) });
+    }
+
+    for (const { store } of stores) {
+      setSystemTime(base);
+      const s = createSession<{ userId?: string; role?: string; cart?: string[]; theme?: string }>({
+        secrets: S1,
+        store,
+        maxAge: 100,
+        absoluteMaxAge: 150,
+      });
+
+      // 1. set() without repeating userId preserves userId, absoluteMaxAge, and ephemeral -> revokeAll() still revokes
+      const c1 = mkCtx();
+      await s.regenerate(c1, { role: "member" }, { userId: "u_alice", ephemeral: true });
+      const ck1 = extractCookieHeader(c1.cookies);
+
+      setSystemTime(base + 40_000);
+      const c2 = mkCtx(ck1);
+      await s.set(c2, { role: "admin", theme: "dark" });
+      const ck2 = extractCookieHeader(c2.cookies);
+      expect(ck2).toBe(ck1);
+      expect(c2.cookies.toSetCookieHeaders()[0]).not.toContain("Max-Age=");
+      expect(await s.get(mkCtx(ck2))).toEqual({ role: "admin", theme: "dark" });
+
+      setSystemTime(base + 151_000);
+      expect(await s.get(mkCtx(ck2))).toBeNull();
+
+      setSystemTime(base);
+      const c3 = mkCtx();
+      await s.regenerate(c3, { role: "member" }, { userId: "u_alice" });
+      const ck3 = extractCookieHeader(c3.cookies);
+      const c4 = mkCtx(ck3);
+      await s.set(c4, { role: "editor" });
+      await s.revokeAll("u_alice");
+      expect(await s.get(mkCtx(extractCookieHeader(c4.cookies)))).toBeNull();
+
+      // 2. Cart (anonymous) -> login via set() rotates SID cleanly (old anon SID invalidated)
+      const cCart = mkCtx();
+      await s.set(cCart, { cart: ["mug"] });
+      const ckCart = extractCookieHeader(cCart.cookies);
+      const cLogin = mkCtx(ckCart);
+      await s.set(cLogin, { userId: "u_alice", cart: ["mug"] });
+      const ckAlice = extractCookieHeader(cLogin.cookies);
+      expect(ckAlice).not.toBe(ckCart);
+      expect(await s.get(mkCtx(ckCart))).toBeNull();
+      expect(await s.get(mkCtx(ckAlice))).toEqual({ userId: "u_alice", cart: ["mug"] });
+
+      // 3. User A -> User B via set() rotates SID cleanly (old user A SID invalidated)
+      const cSwap = mkCtx(ckAlice);
+      await s.set(cSwap, { userId: "u_bob", role: "member" });
+      const ckBob = extractCookieHeader(cSwap.cookies);
+      expect(ckBob).not.toBe(ckAlice);
+      expect(await s.get(mkCtx(ckAlice))).toBeNull();
+      expect(await s.get(mkCtx(ckBob))).toEqual({ userId: "u_bob", role: "member" });
+      await s.revokeAll("u_bob");
+      expect(await s.get(mkCtx(ckBob))).toBeNull();
+
+      // 4. Login via set() over dead (:memory: restart), expired, revoked, tampered, and other-secret cookies
+      // 4a. Revoked cookie (ckBob was just revoked above) -> fresh request calling set() succeeds on 1st try with NEW id
+      const cOverRevoked = mkCtx(ckBob);
+      await s.set(cOverRevoked, { userId: "u_carol", role: "member" });
+      const ckCarol = extractCookieHeader(cOverRevoked.cookies);
+      expect(ckCarol).not.toBe(ckBob);
+      expect(await s.get(mkCtx(ckCarol))).toEqual({ userId: "u_carol", role: "member" });
+
+      // 4b. Dead cookie from another restarted :memory: store (same secret, unknown SID)
+      const restarted = createSession<{ userId: string }>({ secrets: S1, store: ":memory:" });
+      const cDeadSrc = mkCtx();
+      await restarted.set(cDeadSrc, { userId: "u_old" });
+      const ckDead = extractCookieHeader(cDeadSrc.cookies);
+      const cOverDead = mkCtx(ckDead);
+      await s.set(cOverDead, { userId: "u_dave" });
+      const ckDave = extractCookieHeader(cOverDead.cookies);
+      expect(ckDave).not.toBe(ckDead);
+      expect(await s.get(mkCtx(ckDave))).toEqual({ userId: "u_dave" });
+
+      // 4c. Expired cookie -> fresh request calling set() succeeds on 1st try with NEW id
+      setSystemTime(base + 200_000);
+      const cOverExp = mkCtx(ckDave);
+      await s.set(cOverExp, { userId: "u_erin" });
+      const ckErin = extractCookieHeader(cOverExp.cookies);
+      expect(ckErin).not.toBe(ckDave);
+      expect(await s.get(mkCtx(ckErin))).toEqual({ userId: "u_erin" });
+
+      // 4d. Tampered cookie -> succeeds on 1st try with NEW id
+      const cOverTamper = mkCtx(flipChar(ckErin, ckErin.length - 3));
+      await s.set(cOverTamper, { userId: "u_frank" });
+      expect(await s.get(mkCtx(extractCookieHeader(cOverTamper.cookies)))).toEqual({ userId: "u_frank" });
+
+      // 4e. Other-secret cookie -> succeeds on 1st try with NEW id
+      const otherSecretSess = createSession<{ userId: string }>({ secrets: S3, store: ":memory:" });
+      const cOther = mkCtx();
+      await otherSecretSess.set(cOther, { userId: "u_other" });
+      const ckOther = extractCookieHeader(cOther.cookies);
+      const cOverOther = mkCtx(ckOther);
+      await s.set(cOverOther, { userId: "u_grace" });
+      expect(await s.get(mkCtx(extractCookieHeader(cOverOther.cookies)))).toEqual({ userId: "u_grace" });
+
+      await store.close?.();
+    }
+
+    // 5. Stateless cookie-only mode: cart -> login and user A -> user B rotate jti cleanly without throwing
+    setSystemTime(base);
+    const stateless = createSession<{ userId?: string; cart?: string[] }>({
+      secrets: S1,
+      store: "cookie-only-unrevocable",
+      maxAge: 100,
+      absoluteMaxAge: 150,
+    });
+    const cs1 = mkCtx();
+    await stateless.set(cs1, { cart: ["mug"] });
+    const cks1 = extractCookieHeader(cs1.cookies);
+    const cs2 = mkCtx(cks1);
+    await stateless.set(cs2, { userId: "u_alice", cart: ["mug"] });
+    const cks2 = extractCookieHeader(cs2.cookies);
+    expect(cks2).not.toBe(cks1);
+    expect(await stateless.get(mkCtx(cks2))).toEqual({ userId: "u_alice", cart: ["mug"] });
+    const cs3 = mkCtx(cks2);
+    await stateless.set(cs3, { userId: "u_bob" });
+    expect(await stateless.get(mkCtx(extractCookieHeader(cs3.cookies)))).toEqual({ userId: "u_bob" });
+  });
+
+  test("concurrent two-tab set() racing with revokeAll() in both orders NEVER resurrects the revoked session", async () => {
+    const base = new Date("2026-08-01T00:00:00Z").getTime();
+    setSystemTime(base);
+
+    const backing = sqliteSessionStore(":memory:");
+    let enteredUpdate!: () => void;
+    let releaseUpdate!: () => void;
+    const updateEntered = new Promise<void>((r) => (enteredUpdate = r));
+    const updateGate = new Promise<void>((r) => (releaseUpdate = r));
+    let pauseNextUpdate = false;
+
+    const racingStore: SessionStore = {
+      get: (id) => backing.get(id),
+      set: (id, r) => backing.set(id, r),
+      delete: (id) => backing.delete(id),
+      deleteByUser: (u, ex) => backing.deleteByUser?.(u, ex),
+      touch: (id, exp) => backing.touch!(id, exp),
+      async update(id, r) {
+        if (pauseNextUpdate) {
+          pauseNextUpdate = false;
+          enteredUpdate();
+          await updateGate;
+        }
+        return backing.update!(id, r);
+      },
+    };
+
+    const s = createSession<{ userId?: string; theme: string }>({ secrets: S1, store: racingStore });
+
+    // Order 1: Tab A enters set() and is paused right before update() -> Tab B calls revokeAll() -> Tab A resumes
+    const login1 = mkCtx();
+    await s.regenerate(login1, { userId: "u1", theme: "light" });
+    const ck1 = extractCookieHeader(login1.cookies);
+
+    pauseNextUpdate = true;
+    const tabA1 = mkCtx(ck1);
+    const pTabA1 = s.set(tabA1, { theme: "dark" });
+    await updateEntered;
+    await s.revokeAll("u1");
+    releaseUpdate();
+    await pTabA1;
+
+    expect(await s.get(mkCtx(ck1))).toBeNull();
+    expect(tabA1.cookies.toSetCookieHeaders()[0] ?? "").toContain("Max-Age=0");
+    expect(extractCookieHeader(tabA1.cookies)).toBe("");
+
+    // Order 2: Tab A calls get() (sees live session) -> Tab B calls revokeAll() -> Tab A calls set() (same user OR no userId)
+    for (const payload of [{ userId: "u2", theme: "dark" }, { theme: "dark" }]) {
+      const login2 = mkCtx();
+      await s.regenerate(login2, { userId: "u2", theme: "light" });
+      const ck2 = extractCookieHeader(login2.cookies);
+      const tabA2 = mkCtx(ck2);
+      expect(await s.get(tabA2)).toEqual({ userId: "u2", theme: "light" });
+      await s.revokeAll("u2");
+      await s.set(tabA2, payload);
+      expect(await s.get(mkCtx(ck2))).toBeNull();
+      expect(tabA2.cookies.toSetCookieHeaders().at(-1) ?? "").toContain("Max-Age=0");
+      expect(extractCookieHeader(tabA2.cookies)).toBe("");
+    }
+
+    // Order 2b: Same request read live u2, u2 was revoked, then request explicitly logs in as DIFFERENT user u3 -> succeeds with NEW id
+    const login3 = mkCtx();
+    await s.regenerate(login3, { userId: "u2", theme: "light" });
+    const ck3 = extractCookieHeader(login3.cookies);
+    const tabA3 = mkCtx(ck3);
+    expect(await s.get(tabA3)).toEqual({ userId: "u2", theme: "light" });
+    await s.revokeAll("u2");
+    await s.set(tabA3, { userId: "u3", theme: "dark" });
+    const ckNewU3 = extractCookieHeader(tabA3.cookies);
+    expect(ckNewU3).not.toBe(ck3);
+    expect(await s.get(mkCtx(ckNewU3))).toEqual({ userId: "u3", theme: "dark" });
+
+    backing.close?.();
+  });
+});

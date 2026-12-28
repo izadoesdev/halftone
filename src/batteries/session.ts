@@ -33,6 +33,8 @@ export type SessionRecord<T = unknown> = {
 export type SessionStore = {
   get(id: string): MaybePromise<SessionRecord | null | undefined>;
   set(id: string, record: SessionRecord): MaybePromise<void>;
+  /** Update-only write; must return false if deleted or expired. Omitting this falls back to get()+set(), which can lose a concurrent revoke race. */
+  update?(id: string, record: SessionRecord): MaybePromise<boolean>;
   /** Update-only expiry extension; must return false if the session was deleted or expired. */
   touch?(id: string, expiresAt: number): MaybePromise<boolean>;
   delete(id: string): MaybePromise<void>;
@@ -434,13 +436,47 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
     return { token, key: toBase64Url(sha256(token)), keyIndex: verified.keyIndex };
   }
 
-  async function loadSession(target: SessionTarget, nowMs: number) {
+  const seenLive = new WeakMap<object, { key: string; userId?: string }>();
+  const inferUserId = (value: unknown): string | undefined => {
+    const raw = (value as { userId?: unknown } | null)?.userId;
+    return typeof raw === "string" ? raw : typeof raw === "number" && Number.isFinite(raw) ? String(raw) : undefined;
+  };
+  const markSeen = (target: SessionTarget, info: { key: string; userId?: string }, extra?: CookieMapLike) => {
+    seenLive.set(target, info);
+    if ("cookies" in target) {
+      seenLive.set(target.cookies, info);
+      if (target.request) seenLive.set(target.request, info);
+    }
+    if (extra) seenLive.set(extra, info);
+  };
+  const getSeen = (ctx: SessionContext, req?: Request) =>
+    seenLive.get(ctx) ??
+    ("cookies" in ctx
+      ? (seenLive.get(ctx.cookies) ?? (ctx.request ? seenLive.get(ctx.request) : undefined))
+      : undefined) ??
+    (req ? seenLive.get(req) : undefined);
+  const clearSeen = (ctx: SessionContext, req?: Request) => {
+    seenLive.delete(ctx);
+    if ("cookies" in ctx) {
+      seenLive.delete(ctx.cookies);
+      if (ctx.request) seenLive.delete(ctx.request);
+    }
+    if (req) seenLive.delete(req);
+  };
+
+  async function loadSession(target: SessionTarget, nowMs: number, fallback?: Request) {
     if (!store) {
       const opened = openEnvelope<T>(keys, true, statelessAad, config, target, nowMs);
       if (!opened) return null;
-      return { ...opened.env, ephemeral: !!opened.env.eph, keyIndex: opened.keyIndex, sid: undefined };
+      return {
+        ...opened.env,
+        userId: inferUserId(opened.env.d),
+        ephemeral: !!opened.env.eph,
+        keyIndex: opened.keyIndex,
+        sid: undefined,
+      };
     }
-    const sid = readSid(target);
+    const sid = readSid(target, fallback);
     if (!sid) return null;
     const record = await store.get(sid.key);
     if (!record) return null;
@@ -450,6 +486,7 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
     }
     return {
       d: record.data as T,
+      userId: record.userId,
       exp: record.expiresAt,
       abs: record.absoluteExpiresAt,
       ephemeral: !!record.ephemeral,
@@ -466,11 +503,24 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
   ): Promise<void> {
     const nowMs = Date.now();
     const ageMs = requirePositive(opts?.maxAge ?? defaultAge, "maxAge") * 1000;
-    if (fresh && store) {
-      const prior = readSid(ctx, opts?.request);
-      if (prior) await store.delete(prior.key);
+    const prior = store ? readSid(ctx, opts?.request) : null;
+    if (fresh) {
+      clearSeen(ctx, opts?.request);
+      if (store && prior) await store.delete(prior.key);
     }
-    const current = fresh ? null : await loadSession(ctx, nowMs);
+    const current = fresh ? null : await loadSession(ctx, nowMs, opts?.request);
+    const explicitUserId = opts?.userId ?? inferUserId(data);
+    if (!fresh && store && prior && !current) {
+      const wasLive = getSeen(ctx, opts?.request);
+      if (wasLive?.key === prior.key && (explicitUserId === undefined || explicitUserId === wasLive.userId)) {
+        clearSeen(ctx, opts?.request);
+        writeCookie(ctx, config, "", 0, opts?.request, true);
+        return;
+      }
+    }
+    if (!fresh && current && explicitUserId !== undefined && explicitUserId !== current.userId) {
+      return saveSession(ctx, data, opts, true);
+    }
     const baseAbsolute = current?.abs ?? (absoluteAgeMs ? nowMs + absoluteAgeMs : Infinity);
     const cappedAbsolute = ageMs < defaultAgeMs ? Math.min(baseAbsolute, nowMs + ageMs) : baseAbsolute;
     const abs = Number.isFinite(cappedAbsolute) ? cappedAbsolute : undefined;
@@ -492,22 +542,28 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
 
     const token = current?.sid?.token ?? randomId(32);
     const storeKey = current?.sid?.key ?? toBase64Url(sha256(token));
-    const rawUserId = (data as { userId?: unknown })?.userId;
-    const inferredUserId =
-      typeof rawUserId === "string"
-        ? rawUserId
-        : typeof rawUserId === "number" && Number.isFinite(rawUserId)
-          ? String(rawUserId)
-          : undefined;
-    const userId = opts?.userId ?? inferredUserId;
-    await store.set(storeKey, {
+    const userId = explicitUserId ?? current?.userId;
+    const record: SessionRecord = {
       data: JSON.parse(toJson(data)),
       userId,
       expiresAt: exp,
       absoluteExpiresAt: abs,
       ephemeral: ephemeral || undefined,
-    });
+    };
+    if (current?.sid) {
+      const ok = store.update
+        ? await store.update(storeKey, record)
+        : (await store.get(storeKey)) != null && (await store.set(storeKey, record), true);
+      if (!ok) {
+        clearSeen(ctx, opts?.request);
+        writeCookie(ctx, config, "", 0, opts?.request, true);
+        return;
+      }
+    } else {
+      await store.set(storeKey, record);
+    }
     writeCookie(ctx, config, signSid(token), cookieAge, opts?.request);
+    markSeen(ctx, { key: storeKey, userId });
   }
 
   return {
@@ -531,6 +587,8 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
         }
       }
 
+      if (sid) markSeen(target, { key: sid.key, userId: current.userId }, cookies);
+
       if ((shouldRoll || keyIndex > 0) && !(effective instanceof Request)) {
         const effExp = shouldRoll ? nextExp : exp;
         const cookieVal = sid
@@ -545,6 +603,7 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
     regenerate: (ctx, data, opts) => saveSession(ctx, data, opts, true),
 
     async clear(ctx, opts) {
+      clearSeen(ctx, opts?.request);
       if (store) {
         const prior = readSid(ctx, opts?.request);
         if (prior) await store.delete(prior.key);
@@ -681,6 +740,25 @@ export function sqliteSessionStore(path = ":memory:"): SessionStore {
         conn.query(pruneSql).run(nowMs, nowMs);
       }
     },
+    update(id, record) {
+      const nowMs = Date.now();
+      return (
+        open()
+          .query(
+            "UPDATE sessions SET u = ?, d = ?, e = ?, a = ?, p = ? WHERE id = ? AND e > ? AND (a IS NULL OR a > ?)",
+          )
+          .run(
+            record.userId ?? null,
+            toJson(record.data),
+            record.expiresAt,
+            record.absoluteExpiresAt ?? null,
+            record.ephemeral ? 1 : 0,
+            id,
+            nowMs,
+            nowMs,
+          ).changes > 0
+      );
+    },
     touch(id, expiresAt) {
       const nowMs = Date.now();
       return (
@@ -783,6 +861,20 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
           pruning = false;
         }
       }
+    },
+
+    async update(id, record) {
+      await ensureTable();
+      const nowMs = Date.now();
+      const dataJson = toJson(record.data);
+      const userId = record.userId ?? null;
+      const abs = record.absoluteExpiresAt ?? null;
+      const eph = record.ephemeral ? 1 : 0;
+      const updated =
+        (await db`UPDATE sessions SET u = ${userId}, d = ${dataJson}, e = ${record.expiresAt}, a = ${abs}, p = ${eph}
+        WHERE id = ${id} AND e > ${nowMs} AND (a IS NULL OR a > ${nowMs})
+        RETURNING id`) as { id: string }[];
+      return updated.length > 0;
     },
 
     async touch(id, expiresAt) {

@@ -45,7 +45,7 @@ export function GET(_req: Request, ctx: Context) {
 | API | Behavior |
 | --- | --- |
 | `store` (required) | Pass a SQLite path (`"./data/sessions.sqlite"`, multi-process safe on one host), `":memory:"`, `sqliteSessionStore()`, `sqlSessionStore(DATABASE_URL)` for Postgres, or explicit `"cookie-only-unrevocable"` (stateless 4 KB encrypted cookie; cannot revoke before expiry). |
-| `get` / `set` / `regenerate` | Call `regenerate(ctx, data, { ephemeral? })` on login or privilege change to prevent session fixation. |
+| `get` / `set` / `regenerate` | `set()` preserves `userId`, `absoluteMaxAge`, and `ephemeral`, rotates the session ID when `userId` changes, and never resurrects a revoked session. Call `regenerate(ctx, data, { ephemeral? })` on login or privilege change. |
 | `clear` / `revokeAll` | `clear(ctx)` signs out this browser. `revokeAll(userId, { except?: ctx })` revokes all devices on server stores. |
 | `flash` / `consumeFlash` | One-time AES-256-GCM flash cookie for Post/Redirect/Get notices. |
 | `signedCookie` / `encryptedCookie` | Standalone typed cookies: `signedCookie<"light" \| "dark">({ name, secrets, maxAge? })`. |
