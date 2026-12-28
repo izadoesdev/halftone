@@ -1,3 +1,4 @@
+import { CHROME_FLAGS, findChrome } from "./_chrome";
 import { skipIfNoSymlinks } from "./_platform";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -834,7 +835,7 @@ describe.if(!!S3_ENDPOINT)("live S3-compatible server (RustFS): replacement, abo
   });
 
   test("real headless Chromium uploads cross-origin directly to RustFS S3 with progress events", async () => {
-    const chromePath = Bun.which("chromium") ?? Bun.which("google-chrome");
+    const chromePath = findChrome();
     if (!chromePath) return;
 
     const clientBuild = await Bun.build({
@@ -893,15 +894,7 @@ describe.if(!!S3_ENDPOINT)("live S3-compatible server (RustFS): replacement, abo
     let uploadedKey = "";
     try {
       const proc = Bun.spawn(
-        [
-          chromePath,
-          "--headless=new",
-          "--no-sandbox",
-          "--disable-gpu",
-          "--virtual-time-budget=5000",
-          "--dump-dom",
-          `${app.url.origin}/`,
-        ],
+        [chromePath, ...CHROME_FLAGS, "--virtual-time-budget=5000", "--dump-dom", `${app.url.origin}/`],
         { stdout: "pipe", stderr: "pipe" },
       );
       const dom = await new Response(proc.stdout).text();

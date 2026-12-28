@@ -13,6 +13,7 @@ import { resolve } from "node:path";
 import { compile } from "../src/build";
 import { devSite, liveReload } from "../src/dev";
 import { dev } from "../src/dev-server";
+import { launchChrome } from "./_chrome";
 import { createDashboardFixture } from "./fixtures/dashboard-200";
 
 const tmpDirs: string[] = [];
@@ -38,44 +39,8 @@ function findChromium(): string | null {
 async function openCdp(url: string) {
   const bin = findChromium();
   if (!bin) return null;
-  const userData = makeTmp("cdp-prof");
-  const proc = Bun.spawn(
-    [
-      bin,
-      "--headless=new",
-      "--no-sandbox",
-      "--disable-gpu",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${userData}`,
-      "about:blank",
-    ],
-    { stdout: "ignore", stderr: "pipe" },
-  );
-  const reader = proc.stderr.getReader();
-  let buf = "";
-  let wsUrl = "";
-  while (!wsUrl) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += new TextDecoder().decode(value);
-    const match = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (match) wsUrl = match[1];
-  }
-  void (async () => {
-    try {
-      while (!(await reader.read()).done) {}
-    } catch {}
-  })();
-  const listUrl = wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*/, "/json/list");
-  let pageTarget: { webSocketDebuggerUrl: string } | undefined;
-  for (let i = 0; i < 40 && !pageTarget; i++) {
-    const targets = (await (await fetch(listUrl)).json()) as { type?: string; webSocketDebuggerUrl?: string }[];
-    pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl) as
-      | { webSocketDebuggerUrl: string }
-      | undefined;
-    if (!pageTarget) await Bun.sleep(25);
-  }
-  const ws = new WebSocket(pageTarget!.webSocketDebuggerUrl);
+  const chrome = await launchChrome({ bin });
+  const ws = new WebSocket(await chrome.firstPageWsUrl());
   await new Promise((r) => (ws.onopen = r));
   let seq = 1;
   const pending = new Map<number, (v: { result?: { result?: { value?: unknown } } }) => void>();
@@ -113,8 +78,7 @@ async function openCdp(url: string) {
     waitFor,
     async close() {
       ws.close();
-      proc.kill();
-      await proc.exited;
+      await chrome.close();
     },
   };
 }

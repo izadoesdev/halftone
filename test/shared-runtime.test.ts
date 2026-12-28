@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import sharp from "sharp";
 import { publish } from "../src/build";
 import { start } from "../src/serve";
+import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
 
 async function makePng(r: number, g: number, b: number) {
@@ -150,33 +151,9 @@ export default {
     for (const s of scripts) expect(await (await fetch(new URL(s, srv.url))).text()).toContain(runtimeUrl);
 
     if (!skipIfNoChromium("normal+late single runtime check")) {
-      const proc = Bun.spawn(
-        [
-          CHROMIUM_BIN!,
-          "--headless=new",
-          "--no-sandbox",
-          "--disable-gpu",
-          "--disable-dev-shm-usage",
-          `--user-data-dir=${userDataDir}`,
-          "--remote-debugging-port=0",
-          "about:blank",
-        ],
-        { stdout: "pipe", stderr: "pipe" },
-      );
+      const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
       try {
-        const reader = proc.stderr.getReader();
-        let buf = "",
-          wsUrl = "";
-        while (!wsUrl) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += new TextDecoder().decode(value);
-          wsUrl = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/)?.[1] ?? "";
-        }
-        reader.releaseLock();
-        const tab = (await (
-          await fetch(`http://127.0.0.1:${new URL(wsUrl).port}/json/new?about:blank`, { method: "PUT" })
-        ).json()) as { webSocketDebuggerUrl: string };
+        const tab = await chrome.newTab();
         const ws = new WebSocket(tab.webSocketDebuggerUrl);
         await new Promise<void>((res, rej) => ((ws.onopen = () => res()), (ws.onerror = rej)));
         let nextId = 1;
@@ -225,8 +202,7 @@ export default {
         expect(errors).toEqual([]);
         ws.close();
       } finally {
-        proc.kill();
-        await proc.exited;
+        await chrome.close();
       }
     }
   } finally {

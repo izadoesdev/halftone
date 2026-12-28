@@ -1,3 +1,4 @@
+import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, linkDirSync, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
@@ -602,28 +603,10 @@ if (CHROMIUM) {
     );
 
     using srv = dev(dir, 0);
-    const port = 9500 + Math.floor(Math.random() * 300);
-    const proc = Bun.spawn(
-      [CHROMIUM, "--headless=new", "--no-sandbox", "--disable-gpu", `--remote-debugging-port=${port}`, "about:blank"],
-      { stdout: "ignore", stderr: "ignore" },
-    );
+    const chrome = await launchChrome({ bin: CHROMIUM });
     let ws: WebSocket | undefined;
     try {
-      let wsUrl = "";
-      for (let i = 0; i < 40; i++) {
-        try {
-          const list = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as {
-            type: string;
-            webSocketDebuggerUrl?: string;
-          }[];
-          const page = list.find((t) => t.type === "page");
-          if (page?.webSocketDebuggerUrl) {
-            wsUrl = page.webSocketDebuggerUrl;
-            break;
-          }
-        } catch {}
-        await Bun.sleep(100);
-      }
+      const wsUrl = await chrome.firstPageWsUrl();
       ws = new WebSocket(wsUrl);
       await new Promise<void>((resolveOpen) => {
         ws!.onopen = () => resolveOpen();
@@ -704,7 +687,7 @@ if (CHROMIUM) {
       expect(await evalJs("window.__alive")).toBe(99);
     } finally {
       ws?.close();
-      proc.kill();
+      await chrome.close();
     }
   }, 25_000);
 }
@@ -868,35 +851,10 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
           reqs: { url: string; status?: number; cc?: string }[];
         }) => Promise<void>,
       ) => {
-        const port = 9650 + Math.floor(Math.random() * 250);
-        const proc = Bun.spawn(
-          [
-            CHROMIUM,
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            `--remote-debugging-port=${port}`,
-            "about:blank",
-          ],
-          { stdout: "ignore", stderr: "ignore" },
-        );
+        const chrome = await launchChrome({ bin: CHROMIUM });
         let ws: WebSocket | undefined;
         try {
-          let wsUrl = "";
-          for (let i = 0; i < 40; i++) {
-            try {
-              const list = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as {
-                type: string;
-                webSocketDebuggerUrl?: string;
-              }[];
-              const page = list.find((t) => t.type === "page");
-              if (page?.webSocketDebuggerUrl) {
-                wsUrl = page.webSocketDebuggerUrl;
-                break;
-              }
-            } catch {}
-            await Bun.sleep(100);
-          }
+          const wsUrl = await chrome.firstPageWsUrl();
           ws = new WebSocket(wsUrl);
           await new Promise<void>((r) => {
             ws!.onopen = () => r();
@@ -959,7 +917,7 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
           await fn({ evalJs, reqs });
         } finally {
           ws?.close();
-          proc.kill();
+          await chrome.close();
         }
       };
 
@@ -1101,28 +1059,10 @@ test("first-paint defaults: inline <=16KB CSS, fetchpriority=low, CSP & soft-nav
   using hashServer = await start(hashDir, 0);
 
   if (CHROMIUM) {
-    const port = 9500 + Math.floor(Math.random() * 300);
-    const proc = Bun.spawn(
-      [CHROMIUM, "--headless=new", "--no-sandbox", "--disable-gpu", `--remote-debugging-port=${port}`, "about:blank"],
-      { stdout: "ignore", stderr: "ignore" },
-    );
+    const chrome = await launchChrome({ bin: CHROMIUM });
     let ws: WebSocket | undefined;
     try {
-      let wsUrl = "";
-      for (let i = 0; i < 40; i++) {
-        try {
-          const list = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as {
-            type: string;
-            webSocketDebuggerUrl?: string;
-          }[];
-          const page = list.find((t) => t.type === "page");
-          if (page?.webSocketDebuggerUrl) {
-            wsUrl = page.webSocketDebuggerUrl;
-            break;
-          }
-        } catch {}
-        await Bun.sleep(100);
-      }
+      const wsUrl = await chrome.firstPageWsUrl();
       ws = new WebSocket(wsUrl);
       await new Promise<void>((r) => {
         ws!.onopen = () => r();
@@ -1174,8 +1114,7 @@ test("first-paint defaults: inline <=16KB CSS, fetchpriority=low, CSP & soft-nav
       expect(violations).toEqual([]);
     } finally {
       ws?.close();
-      proc.kill();
-      await proc.exited;
+      await chrome.close();
     }
   }
 }, 30000);

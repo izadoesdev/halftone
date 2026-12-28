@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
@@ -793,46 +794,9 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
 
   const chromeBin = !skipIfNoChromium("CSP Chromium E2E") ? CHROMIUM_BIN : undefined;
   if (chromeBin) {
-    const chrome = Bun.spawn(
-      [
-        chromeBin,
-        "--headless=new",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        `--user-data-dir=${root}/.cdp-${Bun.randomUUIDv7()}`,
-        "--remote-debugging-port=0",
-        "about:blank",
-      ],
-      { stdout: "ignore", stderr: "pipe" },
-    );
+    const chrome = await launchChrome({ bin: chromeBin });
     try {
-      let cdpPort = "";
-      let stderrBuf = "";
-      const reader = chrome.stderr.getReader();
-      const dec = new TextDecoder();
-      const deadline = Date.now() + 15_000;
-      while (!cdpPort && Date.now() < deadline) {
-        const read = await Promise.race([
-          reader.read(),
-          Bun.sleep(Math.max(1, deadline - Date.now())).then(() => null),
-        ]);
-        if (!read || read.done) break;
-        stderrBuf += dec.decode(read.value);
-        const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-        if (m) cdpPort = m[1]!;
-      }
-      reader.releaseLock();
-      if (!cdpPort) throw new Error(`Chromium did not emit DevTools port: ${stderrBuf}`);
-      let wsUrl = "";
-      for (let i = 0; i < 60 && !wsUrl; i++) {
-        try {
-          const list = (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()) as any[];
-          wsUrl = list.find((t) => t.type === "page")?.webSocketDebuggerUrl ?? "";
-        } catch {}
-        if (!wsUrl) await Bun.sleep(50);
-      }
+      const wsUrl = await chrome.firstPageWsUrl();
       expect(wsUrl).toBeTruthy();
       const ws = new WebSocket(wsUrl);
       await new Promise((r) => (ws.onopen = r));
@@ -884,7 +848,7 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
       expect(stLive.v).toContain("script-src-attr");
       ws.close();
     } finally {
-      chrome.kill();
+      await chrome.close();
     }
   }
 }, 25_000);

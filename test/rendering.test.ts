@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
@@ -23,42 +24,11 @@ type BrowserHandle = {
 };
 
 async function launchBrowser(): Promise<BrowserHandle> {
-  const userDataDir = `/tmp/bj-chrome-${Bun.randomUUIDv7()}`;
-  const proc = Bun.spawn(
-    [
-      CHROMIUM!,
-      "--headless=new",
-      "--no-sandbox",
-      "--disable-gpu",
-      "--disable-dev-shm-usage",
-      "--disable-extensions",
-      "--no-first-run",
-      "--disable-background-networking",
-      `--user-data-dir=${userDataDir}`,
-      "--remote-debugging-port=0",
-      "about:blank",
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const reader = proc.stderr.getReader();
-  const dec = new TextDecoder();
-  let buf = "",
-    wsUrl = "";
-  while (!wsUrl) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value);
-    const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (m) wsUrl = m[1];
-  }
-  reader.releaseLock();
-  const port = new URL(wsUrl).port;
+  const chrome = await launchChrome({ bin: CHROMIUM! });
+  const port = chrome.port;
 
   async function openPage(url: string, opts?: { width?: number; height?: number }) {
-    const tab = (await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json()) as {
-      id: string;
-      webSocketDebuggerUrl: string;
-    };
+    const tab = await chrome.newTab();
     const ws = new WebSocket(tab.webSocketDebuggerUrl);
     await new Promise<void>((res, rej) => {
       ws.onopen = () => res();
@@ -121,11 +91,7 @@ async function launchBrowser(): Promise<BrowserHandle> {
 
   return {
     openPage,
-    async close() {
-      proc.kill();
-      await proc.exited;
-      await rm(userDataDir, { recursive: true, force: true });
-    },
+    close: () => chrome.close(),
   };
 }
 

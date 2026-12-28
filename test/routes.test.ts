@@ -6,6 +6,7 @@ import { dev } from "../src/dev-server";
 import { createRouteMatcher, href } from "../src/route-match";
 import { compileFileRoutes } from "../src/routes";
 import { start } from "../src/serve";
+import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoSymlinks } from "./_platform";
 
 const CHROMIUM = CHROMIUM_BIN;
@@ -171,37 +172,9 @@ test("live file pages and layouts hydrate load, visible, idle, and only islands 
 
   // Real Chromium hydration test in production for load, visible, idle, only, AND layout islands
   if (CHROMIUM) {
-    const proc = Bun.spawn(
-      [
-        CHROMIUM,
-        "--headless=new",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        `--user-data-dir=${root}/.cdp-${Bun.randomUUIDv7()}`,
-        "--remote-debugging-port=0",
-        "about:blank",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
+    const chrome = await launchChrome({ bin: CHROMIUM });
     try {
-      const reader = proc.stderr.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      let wsUrl = "";
-      while (!wsUrl) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value);
-        const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (m) wsUrl = m[1];
-      }
-      reader.releaseLock();
-      const port = new URL(wsUrl).port;
-      const tab = (await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json()) as {
-        webSocketDebuggerUrl: string;
-      };
+      const tab = await chrome.newTab();
       const ws = new WebSocket(tab.webSocketDebuggerUrl);
       await new Promise<void>((res, rej) => {
         ws.onopen = () => res();
@@ -257,8 +230,7 @@ test("live file pages and layouts hydrate load, visible, idle, and only islands 
         only: "only:5",
       });
     } finally {
-      proc.kill();
-      await proc.exited;
+      await chrome.close();
     }
   }
 }, 25_000);
