@@ -1070,3 +1070,109 @@ test("every package export type-checks in a project with strict: false", async (
     rmSafe(dir);
   }
 });
+
+test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailingSlash: false, scoped private middleware, i18n, and unknown prefetch 204 vs 404", async () => {
+  // 1. GET route.ts next to pages + basePath + trailingSlash: false + unknown URL 204 vs 404
+  const dir = makeSite({
+    "routes/page.tsx": `export const meta = { title: "Home" }; export default () => <main><h1>Home</h1></main>;`,
+    "routes/articles/page.tsx": `export const meta = { title: "Articles" }; export default () => <main><h1>Articles</h1></main>;`,
+    "routes/articles/export/route.ts": `import { writeFileSync } from "node:fs"; export function GET() { writeFileSync("__HIT__", "1"); return new Response("csv"); }`,
+    "routes/articles/one/page.tsx": `export const meta = { title: "One" }; export default () => <main><h1>One</h1></main>;`,
+    "site.tsx": `import type { Site } from "bloodjet";
+      export default { origin: "https://pf.example", basePath: "/app", trailingSlash: false } satisfies Site;`,
+  });
+  const hitFile = join(dir, "export-hit.txt");
+  const epFile = join(dir, "routes/articles/export/route.ts");
+  await Bun.write(epFile, (await Bun.file(epFile).text()).replace("__HIT__", hitFile));
+
+  await publish(dir, { json: true });
+  const html = await Bun.file(join(dir, "dist/index.html")).text();
+  const spec = JSON.parse(html.match(/<script type="speculationrules">([^<]+)<\/script>/)![1]!);
+  const and = spec.prefetch[0].where.and;
+  const incPats = (and[0].or ?? [and[0]]).map(
+    (x: { href_matches: string }) => new URLPattern({ pathname: x.href_matches }),
+  );
+  const excPats = and
+    .slice(1)
+    .map((x: { not?: { href_matches?: string } }) => x.not?.href_matches)
+    .filter(Boolean)
+    .map((pat: string) => new URLPattern({ pathname: pat }));
+  const allowed = (pathname: string) =>
+    incPats.some((p: URLPattern) => p.test({ pathname })) && !excPats.some((p: URLPattern) => p.test({ pathname }));
+
+  expect(allowed("/app")).toBe(true);
+  expect(allowed("/app/articles")).toBe(true);
+  expect(allowed("/app/articles/one")).toBe(true);
+  expect(allowed("/app/articles/export")).toBe(false);
+  expect(allowed("/app/articles/export/")).toBe(false);
+  expect(allowed("/app/api/ping")).toBe(false);
+
+  using srv = await start(dir, 0);
+  expect(
+    (await fetch(srv.url.origin + "/app/articles/export", { headers: { "Sec-Purpose": "prefetch" } })).status,
+  ).toBe(204);
+  expect(await Bun.file(hitFile).exists()).toBe(false);
+  const pfUnknown = await fetch(srv.url.origin + "/app/articles/does-not-exist", {
+    headers: { "Sec-Purpose": "prefetch" },
+  });
+  expect(pfUnknown.status).toBe(204);
+  expect(pfUnknown.headers.get("cache-control")).toContain("no-store");
+  expect((await fetch(srv.url.origin + "/app/articles/does-not-exist")).status).toBe(404);
+  expect((await fetch(srv.url.origin + "/app/articles/export")).status).toBe(200);
+  expect(await Bun.file(hitFile).exists()).toBe(true);
+
+  // 2. Scoped private middleware excludes protected paths, trailingSlash: true skips files like .pdf/.md
+  const dirMw = makeSite({
+    "site.tsx": `import { unauthorized, type Site } from "bloodjet";
+      export default {
+        origin: "https://mw-pf.example",
+        middleware: { match: ["/admin/*", "/secret/"], handle: () => unauthorized },
+        pages: [
+          { path: "/", body: <p>Home</p> },
+          { path: "/docs/a/", body: <p>A</p> },
+          { path: "/admin/panel/", body: <p>Admin</p> },
+          { path: "/secret/", body: <p>Secret</p> },
+        ],
+      } satisfies Site;`,
+  });
+  await publish(dirMw, { json: true });
+  const mwSpec = JSON.parse(
+    (await Bun.file(join(dirMw, "dist/index.html")).text()).match(
+      /<script type="speculationrules">([^<]+)<\/script>/,
+    )![1]!,
+  );
+  const mwAnd = mwSpec.prefetch[0].where.and;
+  const mwInc = mwAnd[0].or.map((x: { href_matches: string }) => new URLPattern({ pathname: x.href_matches }));
+  const mwExc = mwAnd
+    .slice(1)
+    .map((x: { not?: { href_matches?: string } }) => x.not?.href_matches)
+    .filter(Boolean)
+    .map((pat: string) => new URLPattern({ pathname: pat }));
+  const mwAllowed = (pathname: string) =>
+    mwInc.some((p: URLPattern) => p.test({ pathname })) && !mwExc.some((p: URLPattern) => p.test({ pathname }));
+  expect(mwAllowed("/")).toBe(true);
+  expect(mwAllowed("/docs/a/")).toBe(true);
+  expect(mwAllowed("/report.pdf")).toBe(false);
+  expect(mwAllowed("/docs/a.md")).toBe(false);
+  expect(mwAllowed("/admin/panel/")).toBe(false);
+  expect(mwAllowed("/secret/")).toBe(false);
+
+  // 3. i18n routes covered while ?bj_locale= switchers stay excluded
+  const dirI18n = makeSite({
+    "site.tsx": `import type { Site } from "bloodjet";
+      export default {
+        origin: "https://i18n-pf.example",
+        pages: [
+          { path: "/", body: <p>Root</p> },
+          { path: "/en/pricing/", body: <p>EN</p> },
+          { path: "/ar/pricing/", body: <p>AR</p> },
+        ],
+      } satisfies Site;`,
+  });
+  await publish(dirI18n, { json: true });
+  const i18nSpecStr = (await Bun.file(join(dirI18n, "dist/index.html")).text()).match(
+    /<script type="speculationrules">([^<]+)<\/script>/,
+  )![1]!;
+  expect(i18nSpecStr).toContain("bj_locale=");
+  expect(i18nSpecStr).toContain("/*/");
+});

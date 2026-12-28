@@ -548,11 +548,14 @@ export default { navigation: true, prefetch: "prefetch" } satisfies Site;
       expect(specMatch).toBeTruthy();
       const spec = JSON.parse(specMatch![1]!);
       const andClause = spec.prefetch[0].where.and;
-      const includeHrefs = andClause[0].or.map((x: { href_matches: string }) => x.href_matches);
-      expect(includeHrefs).toContain("/");
-      expect(includeHrefs).toContain("/live/");
-      expect(includeHrefs).toContain("/items/*/");
-      expect(includeHrefs).not.toContain("/logout");
+      const includePats = andClause[0].or.map(
+        (x: { href_matches: string }) => new URLPattern({ pathname: x.href_matches }),
+      );
+      const matchesAny = (pathname: string) => includePats.some((p: URLPattern) => p.test({ pathname }));
+      expect(matchesAny("/")).toBe(true);
+      expect(matchesAny("/live/")).toBe(true);
+      expect(matchesAny("/items/42/")).toBe(true);
+      expect(matchesAny("/logout")).toBe(false);
       expect(JSON.stringify(andClause)).toContain("/logout");
       expect(JSON.stringify(andClause)).toContain("/api/*");
 
@@ -613,7 +616,7 @@ export default { navigation: true, prefetch: "prefetch" } satisfies Site;
       const specMatch = html.match(/<script type="speculationrules">([^<]+)<\/script>/);
       expect(specMatch).toBeTruthy();
       const spec = JSON.parse(specMatch![1]!);
-      expect(spec.prerender[0].where.and[0].or).toEqual([{ href_matches: "/" }]);
+      expect(spec.prerender[0].where.and[0].or).toEqual([{ href_matches: "/" }, { href_matches: "/*/" }]);
       expect(JSON.stringify(spec.prerender[0].where.and)).toContain("/signout");
     } finally {
       rmSync(dir, { recursive: true, force: true });

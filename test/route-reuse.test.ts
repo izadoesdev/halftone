@@ -94,7 +94,7 @@ export default function Post(ctx: any) { return <h1>Post:{ctx.params.slug}</h1>;
       `export const meta = { title: "Fresh" }; export default () => <h1>FreshPage</h1>;\n`,
     );
     await waitHtml("/fresh/", "FreshPage");
-    expect(await waitHtml("/p0/", "/fresh/")).toContain("/fresh/");
+    expect(await waitHtml("/sitemap.xml", "/fresh/")).toContain("/fresh/");
     expect(readFileSync(join(dir, ".bloodjet/routes.d.ts"), "utf8")).toContain('"/fresh/"');
 
     renameSync(join(dir, "routes/fresh"), join(dir, "routes/renamed"));

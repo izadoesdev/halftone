@@ -210,17 +210,13 @@ export default function A${i}() {
       await checkState();
     }
 
-    mkdirSync(join(dir, "routes/articles/added"), { recursive: true });
-    writeFileSync(join(dir, "routes/articles/added/page.tsx"), artSrc(99, 1));
-    await waitJs(
-      `(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/articles/added/")`,
-    );
+    mkdirSync(join(dir, "routes/added"), { recursive: true });
+    writeFileSync(join(dir, "routes/added/route.ts"), `export const GET = () => new Response("ok");\n`);
+    await waitJs(`(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/added/")`);
     await checkState();
 
-    rmSync(join(dir, "routes/articles/added"), { recursive: true, force: true });
-    await waitJs(
-      `!(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/articles/added/")`,
-    );
+    rmSync(join(dir, "routes/added"), { recursive: true, force: true });
+    await waitJs(`!(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/added/")`);
     await checkState();
   } finally {
     try {

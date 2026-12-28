@@ -448,7 +448,12 @@ function createUnifiedDispatcher(
       return finish(tf ? methodNotAllowed(req, tf.methods, tf.allow) : methodNotAllowed(req));
     }
     const prev = await tryPrev(effectiveReq, effectivePath);
-    return finish(prev ?? (await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq), ci)));
+    if (prev) return finish(prev);
+    const miss = () =>
+      isPrefetchRequest(effectiveReq)
+        ? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
+        : fallback(effectiveReq);
+    return finish(await guard.run(effectivePath, effectiveReq, miss, ci));
   };
 }
 
@@ -544,8 +549,15 @@ function createHttpDispatcher(
       if (prevDir && pathname.startsWith(config.localAssetPrefix)) {
         return tryPrev(req, pathname).then((prev) => prev ?? guard.run(pathname, req, () => fallback(req), ci));
       }
-      if (isPrefetchRequest(req)) return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
-      return guard.run(pathname, req, () => fallback(req), ci);
+      return guard.run(
+        pathname,
+        req,
+        () =>
+          isPrefetchRequest(req)
+            ? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
+            : fallback(req),
+        ci,
+      );
     }
     return methodNotAllowed(req);
   };

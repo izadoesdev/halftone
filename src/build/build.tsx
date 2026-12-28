@@ -84,7 +84,6 @@ export const createBuildCache = () => ({
   routeTypesFastKey: "",
   layoutTreeVersion: -1,
   routeScan: undefined as import("../routing/route-scan").RouteTreeScan | undefined,
-  prefetchCache: undefined as { key: string; rules: string } | undefined,
   assets: "",
   lastNav: undefined as { url: string; bundle: Bundle } | undefined,
 });
@@ -152,32 +151,14 @@ async function validateProject(
   return { valMod, legacyEps, mwProtects: Boolean(site.middleware && !isPublicMiddleware(site.middleware)) };
 }
 
-function resolvePrefetchRules(
-  loadedSite: LoadedSite,
-  legacyEps: readonly { routePath: string }[],
-  cache: BuildCache | undefined,
-  next: BuildCache | undefined,
-): string | undefined {
-  const { site, config, fileRoutes, rawSitePages } = loadedSite;
+function resolvePrefetchRules(loadedSite: LoadedSite, legacyEps: readonly { routePath: string }[]): string {
+  const { site, config, fileRoutes } = loadedSite;
   if (site.prefetch === false) return "";
-  const scan = fileRoutes?.scan;
   const eps = [
     ...(fileRoutes?.lazy ? fileRoutes.lazy.discoveredEndpoints : (fileRoutes?.endpoints.map((e) => e.path) ?? [])),
     ...legacyEps.map((e) => e.routePath),
   ];
-  if (scan && scan.treeVersion > 0 && !rawSitePages.length && !legacyEps.length) {
-    const key = `${scan.treeVersion}:${config.basePath}:${config.trailingSlash}:${String(site.prefetch ?? "")}`;
-    if (cache?.prefetchCache?.key === key) {
-      if (next) next.prefetchCache = cache.prefetchCache;
-      return cache.prefetchCache.rules;
-    }
-    const rec = { key, rules: prefetchLinks(site, config, eps, scan.discoveredPaths) };
-    if (cache) cache.prefetchCache = rec;
-    if (next) next.prefetchCache = rec;
-    return rec.rules;
-  }
-  if (fileRoutes?.lazy) return undefined;
-  return prefetchLinks(site, config, eps, undefined);
+  return prefetchLinks(site, config, eps, fileRoutes?.scan?.discoveredPaths);
 }
 
 const PARTIAL_MAP_KEYS = ["bundles", "styleEntries", "refreshEntries", "pages", "pageMeta", "markdown"] as const;
@@ -192,7 +173,6 @@ function syncPartialCache(cache: BuildCache, next: BuildCache | undefined): void
   if (next.refresh) cache.refresh = next.refresh;
   if (next.styles) cache.styles = next.styles;
   if (next.routeScan) cache.routeScan = next.routeScan;
-  if (next.prefetchCache) cache.prefetchCache = next.prefetchCache;
   if (next.routeTypesFastKey) cache.routeTypesFastKey = next.routeTypesFastKey;
   if (next.layoutTreeVersion > 0) cache.layoutTreeVersion = next.layoutTreeVersion;
 }
@@ -582,7 +562,7 @@ export async function compile(
       ...legacyEps.map((e) => e.routePath),
     ],
     discoveredPaths: fileRoutes?.lazy?.discoveredPaths,
-    prefetchRules: resolvePrefetchRules(loadedSite, legacyEps, cache, next),
+    prefetchRules: resolvePrefetchRules(loadedSite, legacyEps),
     checkDocTags: valMod.checkNestedDocTags,
     scanCache,
     publicPaths: report ? new Set(files.keys()) : undefined,

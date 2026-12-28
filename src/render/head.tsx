@@ -17,7 +17,7 @@ import { getTplNode } from "../core/jsx-runtime";
 import { escapeJsonForScript, type Mode } from "../core/internal";
 import type { Context, BodyAttrs, Layout, Page, Site } from "../index";
 import { markdownLinkHeader, toMarkdownPath } from "../routing/negotiate";
-import type { ResolvedConfig } from "../routing/rules";
+import { isPublicMiddleware, resolveMiddleware, type ResolvedConfig } from "../routing/rules";
 import {
   buildCanonicalUrl,
   type Metadata,
@@ -59,7 +59,8 @@ export async function mdHeaders(
 }
 
 const transitions = "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
-const toSpecPattern = (basePath: string, path: string) => basePath + path.replace(/\[\[?\.\.\.\w+\]?\]|\[\w+\]/g, "*");
+const toSpecPattern = (basePath: string, path: string) =>
+  basePath + path.replace(/\[\[?\.\.\.\w+\]?\]|\[\w+\]|:[a-zA-Z_]\w*/g, "*");
 
 export const prefetchLinks = (
   site: Site,
@@ -67,27 +68,41 @@ export const prefetchLinks = (
   endpointPaths?: readonly string[],
   discoveredPaths?: readonly string[],
 ) => {
-  const rawPaths = discoveredPaths?.length
+  const mw = resolveMiddleware(site.middleware);
+  const scopedMw = mw?.hasMatch && !isPublicMiddleware(site.middleware) ? mw : undefined;
+  const raw = discoveredPaths?.length
     ? [...discoveredPaths, ...(site.pages ?? []).map((p) => p.path)]
     : (site.pages ?? []).map((p) => p.path);
-  const paths = rawPaths.filter((p) => !errorPages.has(p));
+  const paths = raw.filter((p) => !errorPages.has(p) && !scopedMw?.matches(p));
   if (!paths.length || (site.prefetch === undefined && paths.length < 2 && !paths[0]!.includes("["))) return "";
-  const patterns = [...new Set(paths.map((p) => toSpecPattern(config.basePath, p)))];
-  const include =
-    patterns.length <= 256
-      ? { or: patterns.map((href_matches) => ({ href_matches })) }
-      : { href_matches: config.basePath + "/*" };
+  const bp = config.basePath;
+  const include = config.trailingSlash
+    ? { or: [{ href_matches: bp + "/" }, { href_matches: bp + "/*/" }] }
+    : bp
+      ? { or: [{ href_matches: bp }, { href_matches: bp + "/*" }] }
+      : { href_matches: "/*" };
+  const seen = new Set<string>([bp + "/api/*"]);
   const excludes: Record<string, unknown>[] = [
-    { not: { href_matches: config.basePath + "/api/*" } },
+    { not: { href_matches: bp + "/api/*" } },
     { not: { href_matches: "/*\\?*bj_locale=*" } },
     { not: { selector_matches: "[download],[data-no-prefetch]" } },
   ];
-  for (const ep of endpointPaths ?? []) {
-    const raw = ep.startsWith("/") ? ep : "/" + ep;
-    const base = toSpecPattern(config.basePath, raw).replace(/\/$/, "");
-    excludes.push({ not: { href_matches: base || "/" } });
-    if (base) excludes.push({ not: { href_matches: base + "/" } });
-  }
+  const add = (pat: string) => {
+    if (!seen.has(pat)) seen.add(pat), excludes.push({ not: { href_matches: pat } });
+  };
+  const addRule = (pattern: string) => {
+    const clean = toSpecPattern(bp, pattern.startsWith("/") ? pattern : "/" + pattern);
+    if (clean.endsWith("/*")) {
+      const base = clean.slice(0, -2);
+      if (base) add(base);
+      return add(clean);
+    }
+    const base = clean.replace(/\/$/, "");
+    add(base || "/");
+    if (base) add(base + "/");
+  };
+  for (const ep of endpointPaths ?? []) addRule(ep);
+  if (scopedMw && typeof site.middleware === "object") for (const m of site.middleware.match ?? []) addRule(m.trim());
   return escapeJsonForScript(JSON.stringify([{ where: { and: [include, ...excludes] }, eagerness: "moderate" }]));
 };
 
