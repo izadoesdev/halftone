@@ -14,7 +14,7 @@ const ENTRIES = [
   "src/app.tsx",
 ];
 
-type Hint = { message?: string; fix: string; file?: string; needles?: (string | RegExp)[] };
+type Hint = { message?: string; fix?: string; file?: string; needles?: (string | RegExp)[] };
 type Frame = { fn?: string; file: string; line: number; col: number };
 
 const PKG_HINTS: [RegExp, string][] = [
@@ -55,7 +55,7 @@ const HINTS: [RegExp, string, (string | RegExp)[]?][] = [
   [/Found both site\.tsx/, "Delete site.tsx or src/site.tsx to keep one entry."],
   [/Duplicate route:|match the same addresses/, "Make every route pattern in Site.pages unique."],
   [/needs a home page/, 'Add `{ path: "/", body: <h1>Home</h1> }` to Site.pages.', ["pages:"]],
-  [/needs render/, "Add render(request, ctx) (and positive revalidate if set).", ["revalidate", "render"]],
+  [/needs render/, "Add render(ctx) (and positive revalidate if set).", ["revalidate", "render"]],
   [/HTTP\(S\) origin|Invalid URL/, 'Set Site.origin to a full origin like "https://example.com".', ["origin:"]],
   [
     /Unable to connect|ConnectionRefused|ECONNREFUSED|fetch failed|FailedToOpenSocket/i,
@@ -124,10 +124,19 @@ function findNeedle(lines: string[], needles: (string | RegExp)[]) {
 function formatSnippet(lines: string[], line: number, col: number, len: number): string {
   const index = Math.max(0, Math.min(lines.length - 1, line - 1));
   const source = lines[index] ?? "";
-  const prefix = `${index + 1} | `;
-  const start = Math.max(1, Math.min(source.length + 1, col));
-  const width = Math.max(1, Math.min(len, Math.max(1, source.length - start + 1)));
-  return `${prefix}${source}\n${" ".repeat(prefix.length + start - 1)}${"^".repeat(width)}`;
+  const first = Math.max(0, index - 3);
+  const end = Math.min(lines.length, index + 4);
+  const digits = String(end).length;
+  const start = Math.max(0, Math.min(source.length, col - 1));
+  const width = Math.max(1, Math.min(len, source.length - start));
+  const rows = [];
+  for (let i = first; i < end; i++) {
+    const prefix = (i === index ? "> " : "  ") + String(i + 1).padStart(digits) + " | ";
+    rows.push(prefix + lines[i]);
+    if (i === index)
+      rows.push(" ".repeat(prefix.length) + source.slice(0, start).replace(/[^\t]/g, " ") + "^".repeat(width));
+  }
+  return rows.join("\n");
 }
 
 function resolveHint(msg: string, root?: string): Hint {
@@ -187,7 +196,7 @@ function resolveHint(msg: string, root?: string): Hint {
   for (const [pattern, fix, needles] of HINTS) {
     if (pattern.test(msg)) return { fix, needles };
   }
-  return { fix: "Fix the error at the highlighted line and save." };
+  return {};
 }
 
 function formatOne(item: unknown, root?: string): string {
@@ -201,20 +210,6 @@ function formatOne(item: unknown, root?: string): string {
   const display = hint.message ?? raw;
   const heading = /^\s*(?:\w*Error|error):/i.test(display) ? display : `Error: ${display}`;
   const frame = findUserFrame(inspected, root);
-
-  if (!(item instanceof Error) && /^\s*\^+/m.test(inspected) && frame) {
-    const rows = inspected.trimEnd().split("\n");
-    const caret = rows.findIndex((row) => /^\s*\^+/.test(row));
-    const caretBlock = caret > 0 ? rows.slice(caret - 1, caret + 1).join("\n") : "";
-    return [
-      heading,
-      `    at ${frame.file.replaceAll("\\", "/")}:${frame.line}:${frame.col}`,
-      caretBlock,
-      `Fix: ${hint.fix}`,
-    ]
-      .filter(Boolean)
-      .join("\n");
-  }
 
   const normR = root?.replaceAll("\\", "/");
   const rootPrefix = normR ? (normR.endsWith("/") ? normR : normR + "/") : undefined;
@@ -245,6 +240,15 @@ function formatOne(item: unknown, root?: string): string {
   let len = 1;
 
   if (fileLines) {
+    // JSX lowering can move a throw. A unique literal in the original source is more precise.
+    if (userFrame && clean && !fileLines[line - 1]?.includes(clean)) {
+      const matches = fileLines.filter((row) => /\bthrow\s/.test(row) && row.includes(clean));
+      if (matches.length === 1) {
+        line = fileLines.indexOf(matches[0]) + 1;
+        col = matches[0].indexOf("throw") + 1;
+        len = 5;
+      }
+    }
     const routeToken = /(?:^|\s)(\/[^\s"']+)/.exec(clean)?.[1];
     const needles: (string | RegExp)[] = [
       ...(hint.needles ?? []),
@@ -276,8 +280,9 @@ function formatOne(item: unknown, root?: string): string {
     out.push(`    at ${file.replaceAll("\\", "/")}:${line}:${col}`);
     if (fileLines) out.push(formatSnippet(fileLines, line, col, len));
   }
-  out.push(`Fix: ${hint.fix}`);
-  return out.join("\n");
+  if (hint.fix) out.push(`Fix: ${hint.fix}`);
+  const text = out.join("\n");
+  return rootPrefix ? text.replaceAll(rootPrefix, "") : text;
 }
 
 export function formatDevError(error: unknown, root?: string): string {
@@ -285,7 +290,7 @@ export function formatDevError(error: unknown, root?: string): string {
   return items.map((item) => formatOne(item, root)).join("\n\n");
 }
 
-export function cliFixFor(error: unknown, command?: string, port?: number): string {
+export function cliFixFor(error: unknown, command?: string, port?: number): string | undefined {
   const msg = error instanceof Error ? error.message : String(error);
   if (/EADDRINUSE|Is port \d+ in use/i.test(msg)) {
     const used = port ?? Number(/port (\d+)/i.exec(msg)?.[1] ?? 4381);

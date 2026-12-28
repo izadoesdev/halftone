@@ -398,7 +398,7 @@ test("editor types infer RouteParams, route-pattern Context, Handler, and option
 });
 
 test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live island routes keep working afterwards", async () => {
-  // Part A: 30 build-time mistakes tested in dev (file:line + Fix: + once + recover) AND verified failing build without breaking a prior prod build
+  // Part A: 30 build-time mistakes tested in dev (file:line + once + recovery) AND verified failing build without breaking a prior prod build
   const buildCases: { name: string; setup: (d: string) => Promise<void> }[] = [
     {
       name: "bad local import",
@@ -651,7 +651,7 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
     },
   ];
 
-  // Verify every build-time mistake in dev (file:line, Fix:, logged once, recovers) AND prod build fails safely
+  // Verify every build-time mistake in dev (file:line, logged once, recovers) AND prod build fails safely
   for (const item of buildCases) {
     const dir = root + "/b-" + Bun.randomUUIDv7();
     await setupDir(dir);
@@ -665,7 +665,16 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
     expect(r1.status, `dev ${item.name}`).toBe(500);
     expect(logs, `dev once ${item.name}`).toHaveLength(1);
     expect(logs[0], `dev file:line ${item.name}`).toMatch(/:\d+:\d+/);
-    expect(logs[0], `dev fix ${item.name}`).toContain("Fix:");
+    if (item.name === "TS syntax error in imported file") {
+      const html = await r1.text();
+      for (const message of [html, logs[0]]) {
+        expect(message).toContain("card.tsx:2:");
+        expect(message).toContain("1 | export function Card()");
+        expect(message).toContain("3 | }");
+        expect(message).not.toContain(dir);
+        expect(message).not.toContain("Fix:");
+      }
+    }
     await Bun.write(dir + "/site.tsx", GOOD);
     await rm(dir + "/src", { recursive: true, force: true });
     await rm(dir + "/api", { recursive: true, force: true });
@@ -720,11 +729,11 @@ export default {
     expect(pHealthy.status, `prod healthy after ${m.path}`).toBe(200);
     expect(await pHealthy.text(), `prod island after ${m.path}`).toContain(">7<");
 
-    // Dev: mistake returns 500 with file:line + Fix: AND /healthy/ stays 200 with >7<
+    // Dev: mistake returns 500 with file:line AND /healthy/ stays 200 with >7<
     const dr = await fetch(new URL(m.path, devSrv.url), { method: m.method ?? "GET", body: m.body });
     expect(dr.status, `dev ${m.path}`).toBe(500);
     const devErrHtml = await dr.text();
-    expect(devErrHtml, `dev fix ${m.path}`).toContain("Fix:");
+    expect(devErrHtml, `dev file and line ${m.path}`).toMatch(/(?:site\.tsx|api\/boom\.ts|isle\.tsx):\d+:\d+/);
     const dHealthy = await fetch(new URL("/healthy/", devSrv.url));
     expect(dHealthy.status, `dev healthy after ${m.path}`).toBe(200);
     expect(await dHealthy.text(), `dev island after ${m.path}`).toContain(">7<");

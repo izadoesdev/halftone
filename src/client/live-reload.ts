@@ -23,67 +23,137 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     });
 
   function styleError(box: HTMLElement) {
-    box.style.cssText =
-      "all:initial;position:fixed;inset:0;z-index:2147483647;margin:0;padding:clamp(22px,6vw,96px);overflow:auto;" +
-      "scrollbar-color:#ff6983 #170d14;background:#170d14;color:#fffaf3;border-top:5px solid #bd002c;" +
-      "font:15px/1.7 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:start";
-    box.tabIndex = 0;
-    box.role = "alert";
     const raw = (box.textContent ?? "").trimEnd();
+    const host = document.createElement("div");
+    if (!host.attachShadow) return;
+    const root = host.attachShadow({ mode: "open" });
+    box.replaceChildren(host);
+    box.style.cssText =
+      "all:initial;position:fixed;inset:0;z-index:2147483647;overflow:auto;overscroll-behavior:contain";
+    box.role = "alert";
+    root.innerHTML = `<style>
+:host{all:initial;display:block;box-sizing:border-box;min-height:100%;padding:0 6vw 64px;overflow-wrap:anywhere;
+color-scheme:light dark;background:light-dark(#edf1f1,#0d1114);color:light-dark(#141d23,#f3f4f1);
+--accent:light-dark(#971329,#bf122b);--rule:1px solid light-dark(#bfc9cc,#394347);--muted:light-dark(#48565d,#bcc6cc);
+--mono:ui-monospace,SFMono-Regular,Consolas,monospace;font:16px/1.5 system-ui;text-align:start}
+main{max-width:1120px;margin:auto}
+header,footer,strong{display:flex;align-items:center;gap:12px}
+header,footer{justify-content:space-between;padding:clamp(16px,3.5vh,36px) 0}
+header{border-bottom:var(--rule)}
+strong{font-size:21px;letter-spacing:-.04em}
+svg{color:var(--accent)}
+button{display:inline-flex;align-items:center;gap:.65em;font:600 15px system-ui;cursor:pointer;color:inherit;border:none;border-radius:7px;padding:12px 0;background:none}
+header button{background:light-dark(#1c272d,#edf1f1);color:light-dark(white,#12181b);padding:12px 18px}
+button:hover{opacity:.8}button:focus-visible,pre:focus-visible{outline:2px solid;outline-offset:4px}
+h1{font-size:clamp(31px,4.4vw,72px);line-height:1.07;letter-spacing:-.04em;font-weight:550;margin:clamp(32px,7vh,84px) 0 clamp(32px,6vh,76px);text-wrap:balance}
+h1.long{font-size:clamp(24px,2.6vw,42px);line-height:1.21;text-wrap:pretty}
+code{font:600 clamp(14px,1.25vw,19px)/1.6 var(--mono)}
+pre{font:clamp(13px,1.35vw,21px)/1.85 var(--mono);tab-size:2;margin:14px 0 0;border-block:var(--rule);padding:20px 0;overflow:auto;background:light-dark(#f8faf9,#171d21)}
+section{width:max-content;min-width:100%}
+section>span{display:block;padding-inline-end:1.4em}
+i{display:inline-block;box-sizing:border-box;text-align:end;padding:0 1.3em;color:var(--muted);user-select:none;font-style:normal}
+.mark{box-shadow:inset 4px 0 var(--accent);background:light-dark(#f9e5e6,#3c1820)}
+.mark i{color:inherit;font-weight:bold}
+u{text-decoration:underline wavy var(--accent);text-underline-offset:.24em}
+.string{color:light-dark(#775016,#dfbe84)}
+.keyword{color:light-dark(#225699,#91c4ec)}
+p{font-size:clamp(16px,1.35vw,21px);margin:0;text-wrap:pretty}
+footer button{flex-shrink:0}
+footer button:before{content:"+";font:20px var(--mono)}
+footer [aria-expanded=true]:before{content:"−"}
+#trace{white-space:pre-wrap;font:14px/1.75 var(--mono);color:var(--muted)}
+@media(max-width:650px){footer{align-items:start;flex-direction:column}header button{font-size:14px;padding:11px 13px}i{padding:0 1em}pre{margin-inline:-6vw}strong{gap:7px;font-size:18px}}
+@media(prefers-reduced-motion:no-preference){button{transition:opacity .2s}}
+</style><main>
+<header><strong><svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="9" stroke="currentColor" stroke-width="13" stroke-dasharray="1.5 .86" fill="none"/></svg>Bloodjet</strong><button>Copy error</button></header>
+<h1></h1><code></code><pre tabindex="0" aria-label="Source code"><section></section></pre>
+<footer><p></p><button aria-controls="trace" aria-expanded="false">Full error</button></footer>
+<div id="trace" hidden></div></main>`;
+
     const lines = raw.split(/\n\s*\n/)[0].split("\n");
-    const message = lines.find((line) => /^\s*(?:\w*Error|error):/i.test(line)) ?? lines[0];
-    const locationText = lines.find((line) => /:\d+:\d+\)?\s*$/.test(line))?.trim();
-    const caret = lines.findIndex((line) => /^\s*\^+/.test(line));
-    const sourceLine = caret > 0 ? lines.slice(caret - 1, caret + 1).join("\n") : "";
-    const explicitFix = lines.find((line) => /^Fix:\s*/i.test(line))?.replace(/^Fix:\s*/i, "");
-    const fix =
-      explicitFix ??
-      (/closing.*tag/i.test(message)
-        ? "Use the same tag name on both sides of this element."
-        : /cannot find|could not resolve|module not found/i.test(message)
-          ? "Check the import path and filename casing. For a package, check package.json and run bun install."
-          : /limits\.(?:js|transfer)/.test(message)
-            ? "Check the page sizes in the build report. Move optional code into a deferred island."
-            : /syntax|expected|unexpected|unterminated/i.test(message)
-              ? "Check the marked expression and the line above it for an unclosed tag, quote or bracket."
-              : /is not defined|can't find variable/i.test(message)
-                ? "Check the name and its import in this file."
-                : "Start at the first frame in your project. Save your changes to rebuild.");
-    box.textContent = "";
-    function row(text: string, css: string) {
-      const node = document.createElement("span");
-      node.style.cssText = "display:block;max-width:75rem;margin:0 auto 18px;" + css;
-      node.textContent = text;
-      box.append(node);
-      return node;
-    }
-    row("Bloodjet  /  Development error", "color:#ff6983;font-weight:700");
-    row(message.trim(), "font:750 clamp(24px,3vw,44px)/1.15 system-ui;letter-spacing:-.04em");
-    if (locationText) row(locationText, "color:#ffb4c1");
-    if (sourceLine) {
-      const block = row(
-        sourceLine,
-        "padding:16px;box-sizing:border-box;border-inline-start:3px solid #ff6983;" +
-          "background:#2c1822;overflow:auto;white-space:pre",
-      );
-      block.tabIndex = 0;
-      if (typeof requestAnimationFrame === "function") {
-        requestAnimationFrame(() => {
-          const marker = document.createRange();
-          marker.selectNodeContents(block);
-          marker.setStart(block.firstChild!, sourceLine.indexOf("^", sourceLine.indexOf("\n")));
-          block.scrollLeft =
-            marker.getBoundingClientRect().left - block.getBoundingClientRect().left - block.clientWidth / 2;
-        });
+    const title = root.querySelector("h1")!;
+    const message = lines.find((line) => /^\s*\w*Error:/i.test(line)) ?? lines[0];
+    title.textContent = message.replace(/^(?:Error: )?(?:(?:Build|Resolve)Message: )?/, "");
+    if (message.length > 96) title.className = "long";
+    root.querySelector("code")!.textContent =
+      lines
+        .find((line) => /^\s+at /.test(line))
+        ?.trim()
+        .slice(3) ?? "";
+    root.querySelector("p")!.textContent = lines.find((line) => /^Fix: /.test(line))?.slice(5) ?? "";
+
+    const block = root.querySelector("pre")!;
+    const section = root.querySelector("section")!;
+    const indent = Math.min(
+      ...lines.flatMap((line) => {
+        const match = /^(?:>| ) +\d+ \| (\s*)\S/.exec(line);
+        return match ? [match[1].length] : [];
+      }),
+    );
+    for (const [index, line] of lines.entries()) {
+      const match = /^([> ]) ( *\d+) \| (.*)$/.exec(line);
+      if (!match) continue;
+      const row = document.createElement("span");
+      const number = document.createElement("i");
+      number.textContent = match[2];
+      row.append(number);
+      const marked = match[1] === ">";
+      if (marked) row.className = "mark";
+      const caret = marked ? lines[index + 1]?.indexOf("^") - (line.length - match[3].length) - indent : -1;
+      const tokens = match[3]
+        .slice(indent)
+        .split(
+          /("[^"]*"|'[^']*'|\b(?:async|await|const|export|default|from|function|import|let|new|return|throw|type)\b|<\/?[\w.]+)/g,
+        );
+      let offset = 0;
+      for (const [i, token] of tokens.entries()) {
+        const node = document.createElement("span");
+        if (i % 2) node.className = /^["']/.test(token) ? "string" : "keyword";
+        const pos = caret - offset;
+        if (pos >= 0 && pos < token.length) {
+          const at = document.createElement("u");
+          at.textContent = token[pos];
+          node.append(token.slice(0, pos), at, token.slice(pos + 1));
+        } else node.textContent = token;
+        offset += token.length;
+        row.append(node);
       }
+      section.append(row);
     }
-    row(fix, "font:17px/1.55 system-ui");
-    row(raw, "border-top:1px solid #ffffff30;padding-top:22px;color:#cec1c5;overflow:auto;white-space:pre").tabIndex =
-      0;
+    block.hidden = !section.childElementCount;
+    requestAnimationFrame(() => {
+      const at = block.querySelector("u");
+      if (at)
+        block.scrollLeft = Math.max(0, at.getBoundingClientRect().left - block.getBoundingClientRect().right + 56);
+    });
+    const [copy, toggle] = root.querySelectorAll("button");
+    const trace = root.getElementById("trace")!;
+    trace.textContent = raw;
+    toggle.onclick = () => {
+      trace.hidden = !trace.hidden;
+      toggle.ariaExpanded = String(!trace.hidden);
+    };
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(raw);
+        copy.textContent = "Copied";
+      } catch {
+        trace.hidden = false;
+        toggle.ariaExpanded = "true";
+        getSelection()?.selectAllChildren(trace);
+        copy.textContent = "Select and copy";
+      }
+      setTimeout(() => {
+        copy.textContent = "Copy error";
+      }, 2000);
+    };
   }
 
   function overlay(error?: string) {
+    if (!error && failed !== undefined) return;
     document.getElementById("bloodjet-error")?.remove();
+    const inspector = document.getElementById("bloodjet-dev-panel");
+    if (inspector) inspector.style.display = error ? "none" : "";
     if (!error) return;
     const box = document.createElement("pre");
     box.id = "bloodjet-error";

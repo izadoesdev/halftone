@@ -36,14 +36,21 @@ async function main() {
   const argv = Bun.argv.slice(2);
   const wantJson = argv.includes("--json");
   const isPlain = (m: string) => m.startsWith("Site.middleware covers static") || m.includes("Run: bun add evlog");
-  const emitError = (label: string, error: unknown, reason: string, fix: string, where?: string, code = 1) => {
+  const emitError = (
+    label: string,
+    error: unknown,
+    reason: string,
+    fix: string | undefined,
+    where?: string,
+    code = 1,
+  ) => {
     const message = error instanceof Error ? error.message : String(error);
     if (wantJson) {
       console.log(JSON.stringify({ ok: false, reason, error: message, ...(where ? { where } : {}), fix }));
     } else if (isPlain(message)) {
       console.error(message);
     } else {
-      console.error(`${label}: ${message}${where ? `\n  Where: ${where}` : ""}\n  Fix: ${fix}`);
+      console.error(`${label}: ${message}${where ? `\n  Where: ${where}` : ""}${fix ? `\n  Fix: ${fix}` : ""}`);
     }
     process.exitCode = code;
   };

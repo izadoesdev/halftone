@@ -53,16 +53,17 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
           ))
       : undefined);
 
+  let rebuildMs: number | undefined;
   const site = devSite(
     root,
-    options?.logBuilds
-      ? ({ ms, changed, initial }) => {
-          if (!initial)
-            console.log(
-              `  rebuilt in ${ms} ms  (${changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site")})`,
-            );
-        }
-      : undefined,
+    ({ ms, changed, initial }) => {
+      if (initial) return;
+      rebuildMs = ms;
+      if (options?.logBuilds)
+        console.log(
+          `  rebuilt in ${ms} ms  (${changed.length > 1 ? `${changed[0]} +${changed.length - 1} more` : (changed[0] ?? "site")})`,
+        );
+    },
     getObs,
   );
 
@@ -120,7 +121,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       if (urlPath === "/_bloodjet/cache" || subPath === "/_bloodjet/panel") {
         const mcpModule = await import("./mcp");
         return subPath === "/_bloodjet/panel"
-          ? mcpModule.devPanelResponse(req, state.mcp)
+          ? mcpModule.devPanelResponse(req, state.mcp, rebuildMs)
           : mcpModule.devCacheView(req);
       }
       if (subPath === "/_bloodjet/mcp") {
@@ -382,7 +383,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const formatted = state.log(error, site.build() ? "runtime" : "build");
     const devPath = (site.config()?.basePath ?? "") + devScript;
     return new Response(
-      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML((devObs?.devErrPrefix(error) ?? "") + formatted)}</pre><script type="module" src="${devPath}"></script>`,
+      `<!doctype html><html lang="en" data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title>
+<style>:root{color-scheme:light dark;background:light-dark(#edf1f1,#0d1114);color:light-dark(#141d23,#f3f4f1)}body{margin:0}pre{max-width:1120px;margin:auto;padding:6vw;font:15px/1.7 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}</style><pre id="bloodjet-error" role="alert">${Bun.escapeHTML((devObs?.devErrPrefix(error) ?? "") + formatted)}</pre><script type="module" src="${devPath}"></script>`,
       {
         status: 500,
         headers: {

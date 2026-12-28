@@ -1,6 +1,8 @@
 export interface PagePanelData {
   path: string;
   status: number;
+  rebuildMs?: number;
+  initialJsBytes?: number;
   mode: "static" | "live" | "shared" | "error";
   reason: string;
   source?: string;
@@ -39,7 +41,7 @@ b~code,b~b{margin-top:9px;font-weight:550}
 button:hover{color:var(--ink)}
 button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 
-</style><button id=t aria-expanded=false aria-controls=p><svg width=24 viewBox="-16 -16 32 32">${Array.from({ length: 24 }, (_, i) => `<path transform="rotate(${i * 15})" d="M0-3Q-4-10 0-16H3Q-2-10 0-3"/>`).join("")}<circle r="3"/></svg><span aria-live=polite>…</span></button><section id=p aria-label=Bloodjet hidden><header><button>Hide</button>Bloodjet &nbsp; <strong></strong></header><div></div></section>`;
+</style><button id=t aria-label="Bloodjet inspector" aria-expanded=false aria-controls=p><svg width=24 viewBox="-16 -16 32 32">${Array.from({ length: 24 }, (_, i) => `<path transform="rotate(${i * 15})" d="M0-3Q-4-10 0-16H3Q-2-10 0-3"/>`).join("")}<circle r="3"/></svg><span aria-live=polite>…</span></button><section id=p aria-label=Bloodjet hidden><header><button>Hide</button>Bloodjet &nbsp; <strong></strong></header><div></div></section>`;
   const [, toggle, panel] = root.children as unknown as [Element, HTMLButtonElement, HTMLElement];
   const [header, body] = panel.children as unknown as [HTMLElement, HTMLElement];
   const [hideButton, title] = header.children as unknown as [HTMLButtonElement, HTMLElement];
@@ -54,6 +56,7 @@ button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
     if (!host.isConnected) return;
     const id = ++requestSeq;
     const path = location.pathname + location.search;
+    const stats = document.querySelector<HTMLElement>("[data-bloodjet-stats]");
     const includeDetails = !panel.hidden;
     loadedDetails = includeDetails;
 
@@ -71,6 +74,8 @@ button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
         problems,
         error,
         status,
+        rebuildMs,
+        initialJsBytes,
       } = (await res.json()) as PagePanelData;
       if (id !== requestSeq) return;
 
@@ -83,7 +88,13 @@ button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
             : "No problems";
       badge.textContent = mode === "error" ? "!" : problemCount ? String(problemCount) : "✓";
       badge.className = problemCount || mode === "error" ? "warn" : "";
-      toggle.ariaLabel = "Bloodjet · " + summaryText;
+      toggle.ariaLabel = "Bloodjet inspector · " + summaryText;
+      if (stats) {
+        stats.textContent = joinParts(
+          mode !== "error" && initialJsBytes != null && formatBytes(initialJsBytes) + " of JavaScript on this page",
+          rebuildMs != null && "Rebuilt in " + rebuildMs + "\u00a0ms",
+        );
+      }
       body.replaceChildren();
       if (!includeDetails) return;
 
@@ -129,6 +140,7 @@ button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
       }
     } catch {
       if (requestSeq === id) {
+        if (stats) stats.textContent = "";
         title.textContent = path;
         body.textContent = toggle.ariaLabel = "Inspector unavailable";
         badge.textContent = "?";

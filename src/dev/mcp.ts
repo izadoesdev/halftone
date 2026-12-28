@@ -131,6 +131,18 @@ const CACHE_LABELS: Record<string, string> = {
 
 const stripTrailingSlash = (path: string) => path.replace(/\/+$/, "") || "/";
 
+function initialJsBytes(snap: Snapshot, html: string) {
+  let bytes = 0;
+  for (const m of html.matchAll(/<script[^>]+src="([^"]+\.js)"/g)) {
+    const local = m[1].replace(snap.config.publicAssetPrefix, snap.config.localAssetPrefix);
+    if (local.endsWith("/dev.js")) continue;
+    const file = snap.files.get(local);
+    if (!file) return;
+    bytes += file.size;
+  }
+  return bytes;
+}
+
 async function inspectDevPage(state: DevMcpState, rawPath: string, summary = false): Promise<PagePanelData> {
   const path = rawPath.split("?")[0] || "/";
   const snap = await state.getSnapshot(false, new Set([path]));
@@ -270,13 +282,14 @@ async function inspectDevPage(state: DevMcpState, rawPath: string, summary = fal
       tags: [...new Set([...(page?.tags ?? []), ...(pageEvent?.tags ?? [])])],
       data: dataEvents.length ? dataEvents : undefined,
     },
+    initialJsBytes: snap && htmlBytes && !snap.htmlStale ? initialJsBytes(snap, htmlBytes.toString()) : undefined,
     js: { total: items.reduce((sum, item) => sum + item.bytes, 0), items },
     problems,
     error: error && { ...error, message: error.message.split("\n")[0]! },
   };
 }
 
-export async function devPanelResponse(req: Request, state: DevMcpState): Promise<Response> {
+export async function devPanelResponse(req: Request, state: DevMcpState, rebuildMs?: number): Promise<Response> {
   if (!isLoopbackDevRequest(req, state.port)) return new Response("Forbidden", { status: 403 });
   if (req.method === "POST") {
     state.hidePanel?.();
@@ -284,7 +297,7 @@ export async function devPanelResponse(req: Request, state: DevMcpState): Promis
   }
   const searchParams = new URL(req.url).searchParams;
   const data = await inspectDevPage(state, searchParams.get("path") ?? "/", searchParams.has("summary"));
-  return Response.json(data);
+  return Response.json({ ...data, rebuildMs });
 }
 
 export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promise<Response> {
@@ -331,16 +344,13 @@ export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promi
         async handler() {
           const snap = await state.getSnapshot();
           if (!snap) return { error: "No successful build yet" };
-          const pages: { path: string; htmlBytes: number; markdownBytes: number | null; initialJsBytes: number }[] = [];
+          const pages: { path: string; htmlBytes: number; markdownBytes: number | null; initialJsBytes?: number }[] =
+            [];
           for (const [k, blob] of snap.files) {
             if (!k.endsWith(".html")) continue;
             const pagePath = k === "/index.html" ? "/" : k.endsWith("/index.html") ? k.slice(0, -10) : k;
             const mdKey = pagePath === "/" ? "/index.md" : pagePath.replace(/\/$/, "") + ".md";
-            let jsBytes = 0;
-            for (const m of (await blob.text()).matchAll(/<script[^>]+src="([^"]+\.js)"/g)) {
-              const local = m[1].replace(snap.config.publicAssetPrefix, snap.config.localAssetPrefix);
-              if (!local.endsWith("/dev.js")) jsBytes += snap.files.get(local)?.size ?? 0;
-            }
+            const jsBytes = initialJsBytes(snap, await blob.text());
             pages.push({
               path: pagePath,
               htmlBytes: blob.size,

@@ -233,7 +233,7 @@ test("dev page inspector matches bloodjet check verbatim, hides on full-screen e
       // 4. Error route: MCP still reports the 500 error cleanly (0 problems)
       const boomRes = await fetch(base + "/boom/");
       expect(boomRes.status).toBe(500);
-      await boomRes.text();
+      expect(await boomRes.text()).toMatch(/&gt; +\d+ \| .*throw new Error\(&quot;kaboom-panel-test/);
       const boomData = await (await fetch(base + "/_bloodjet/panel?path=/boom/")).json();
       expect(boomData.mode).toBe("error");
       expect(boomData.status).toBe(500);
@@ -261,12 +261,14 @@ test("dev page inspector matches bloodjet check verbatim, hides on full-screen e
               `!!document.getElementById("bloodjet-dev-panel")?.shadowRoot?.querySelector("button[aria-controls]")`,
             );
             const closedState = await b.evalJs<{
+              label: string;
               expanded: string;
               hidden: boolean;
               mainRect: { x: number; y: number };
             }>(
-              `(() => { const sr = document.getElementById("bloodjet-dev-panel").shadowRoot; const p = sr.querySelector("section"), t = sr.querySelector("button[aria-controls]"); const r = document.querySelector("main").getBoundingClientRect(); return { expanded: t.getAttribute("aria-expanded"), hidden: p.hidden, mainRect: { x: r.x, y: r.y } }; })()`,
+              `(() => { const sr = document.getElementById("bloodjet-dev-panel").shadowRoot; const p = sr.querySelector("section"), t = sr.querySelector("button[aria-controls]"); const r = document.querySelector("main").getBoundingClientRect(); return { label: t.getAttribute("aria-label"), expanded: t.getAttribute("aria-expanded"), hidden: p.hidden, mainRect: { x: r.x, y: r.y } }; })()`,
             );
+            expect(closedState.label).toBeTruthy();
             expect(closedState.expanded).toBe("false");
             expect(closedState.hidden).toBeTrue();
 
