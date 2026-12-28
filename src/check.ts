@@ -2,7 +2,7 @@
 import { existsSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { join, posix, relative, resolve } from "node:path";
-import { probeImageSize } from "./images";
+import { probeImageFile } from "./images";
 import type { Site } from "./index";
 import { loadSite } from "./render";
 import { scanEndpoints } from "./live";
@@ -70,6 +70,7 @@ type PageScan = {
   canonicals: { href: string; line: number }[];
   hreflangs: { code: string; href: string; line: number }[];
   socialImages: { prop: string; url: string; line: number }[];
+  imgs: { src: string; srcset: string[]; hasWidth: boolean; hasHeight: boolean; line: number }[];
   ldRefs: [string, number][];
   ids: Set<string>;
   refs: PageRef[];
@@ -239,6 +240,7 @@ function scanHtml(
   const canonicals: PageScan["canonicals"] = [];
   const hreflangs: PageScan["hreflangs"] = [];
   const socialImages: PageScan["socialImages"] = [];
+  const imgs: PageScan["imgs"] = [];
   let ogUrl: [string, number] | null = null;
   const ldRefs: [string, number][] = [];
   const ids = new Set<string>();
@@ -333,8 +335,23 @@ function scanHtml(
       refs.push({ kind: "link", raw: attrs.action, line: startLine });
     } else if (tag === "img") {
       if (!present.has("alt")) add("missing-alt", "error", startLine, "<img> missing alt", 'Add alt="..." or alt="".');
-      if (attrs.src) refs.push({ kind: "asset", raw: attrs.src, line: startLine });
-      if (attrs.srcset) addSrcset(attrs.srcset, startLine);
+      const srcVal = attrs.src?.trim() ?? "";
+      const srcsetUrls: string[] = [];
+      if (srcVal) refs.push({ kind: "asset", raw: srcVal, line: startLine });
+      if (attrs.srcset) {
+        addSrcset(attrs.srcset, startLine);
+        for (const part of attrs.srcset.split(",")) {
+          const url = part.trim().split(/\s+/)[0];
+          if (url) srcsetUrls.push(url);
+        }
+      }
+      imgs.push({
+        src: srcVal,
+        srcset: srcsetUrls,
+        hasWidth: present.has("width") && Number(attrs.width) > 0,
+        hasHeight: present.has("height") && Number(attrs.height) > 0,
+        line: startLine,
+      });
     } else if (tag === "source" || tag === "video" || tag === "audio" || tag === "iframe") {
       if (attrs.src) refs.push({ kind: "asset", raw: attrs.src, line: startLine });
       if (attrs.srcset) addSrcset(attrs.srcset, startLine);
@@ -410,6 +427,7 @@ function scanHtml(
     canonicals,
     hreflangs,
     socialImages,
+    imgs,
     ldRefs,
     ids,
     refs,
@@ -805,8 +823,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
             "Add the image to public/ or reference ./.",
           );
         } else {
-          const ext = parsed.pathname.slice(parsed.pathname.lastIndexOf(".") + 1).toLowerCase();
-          const dims = probeImageSize(await Bun.file(join(distDir, parsed.pathname.slice(1))).bytes(), ext);
+          const dims = await probeImageFile(join(distDir, parsed.pathname.slice(1)));
           if (dims && (dims.width < 200 || dims.height < 200)) {
             push(
               "unusable-social-image",
@@ -818,6 +835,42 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
               "Use at least 1200x630 PNG/JPEG.",
             );
           }
+        }
+      }
+    }
+
+    const MAX_IMG_BYTES = 400_000;
+    const warnedLarge = new Set<string>();
+    for (const img of page.imgs) {
+      if (!img.hasWidth || !img.hasHeight) {
+        push(
+          "missing-image-dimensions",
+          "warning",
+          page.page,
+          page.rel,
+          img.line,
+          `<img> missing width/height (${img.src || "inline"})`,
+          "Add width and height attributes or use a local ./ or public/ raster image.",
+        );
+      }
+      const candidates = img.srcset.length ? img.srcset : img.src ? [img.src] : [];
+      for (const raw of candidates) {
+        if (!raw || raw.startsWith("data:") || /^(?:https?:)?\/\//i.test(raw)) continue;
+        const resolved = resolveRef(page.page, raw.split(/[?#]/, 1)[0] ?? "");
+        const path = resolved.kind === "internal" ? resolved.path : undefined;
+        if (!path || warnedLarge.has(path)) continue;
+        const bytes = files.get(path);
+        if (bytes && bytes > MAX_IMG_BYTES) {
+          warnedLarge.add(path);
+          push(
+            "oversized-image",
+            "warning",
+            page.page,
+            page.rel,
+            img.line,
+            `Image "${path}" is ${Math.round(bytes / 1024)} KB (>400 KB)`,
+            "Reference via ./ for WebP/AVIF resizing or re-encode under 400 KB.",
+          );
         }
       }
     }

@@ -873,7 +873,7 @@ export async function compile(
 
   const og =
     site.og || site.pages.some((p) => p.og)
-      ? (await import("./og")).createSiteOgBuilder(root, site, config, files)
+      ? (await import("./og")).createSiteOgBuilder(root, site, config, files, srcDir)
       : undefined;
 
   let navBuild: NavBuild | undefined;
@@ -923,6 +923,7 @@ export async function compile(
     endpointPaths: [...(fileRoutes?.endpoints.map((e) => e.path) ?? []), ...legacyEps.map((e) => e.routePath)],
     scanCache,
     publicPaths: report ? new Set(files.keys()) : undefined,
+    publicFile: (path: string) => files.get(path),
     async links(clients: Client[], page: Page, hasPersonal?: boolean, layouts: Layout[] = [], bodyHtml = "") {
       if (clients.length) {
         const unresolved: Client[] = [];

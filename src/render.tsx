@@ -7,7 +7,7 @@ import { ASYNC_BAIL, renderServer } from "./ssr";
 import { hash } from "./cache";
 import { runSharedRender } from "./shared/request-scope";
 import { errorPage } from "./error-page";
-import type { ImageLayout, Media } from "./images";
+import { probeImageFile, type ImageLayout, type Media } from "./images";
 import {
   forbidden,
   notFound,
@@ -942,6 +942,7 @@ export async function document(
     next?: RenderCache;
     changed?: ReadonlySet<string>;
     publicPaths?: Set<string>;
+    publicFile?: (path: string) => Blob | undefined;
     config?: ResolvedConfig;
     scanCache?: Map<string, string[]>;
     og?: { attach: (p: Page, m: ResolvedMetadata, s: boolean, o: string) => Promise<void> };
@@ -1409,7 +1410,11 @@ export async function document(
   let inlineBytes = 0;
   async function localize(snippet: string, extraTags: string[]) {
     // Skip HTMLRewriter when there are no local ./ references and no inline scripts to measure.
-    if (!snippet.includes("./") && !snippet.includes("data-remote") && (!build || !/<script/i.test(snippet)))
+    if (
+      !snippet.includes("./") &&
+      !snippet.includes("data-remote") &&
+      (!build || (!/<script/i.test(snippet) && !/<img\b/i.test(snippet)))
+    )
       return snippet;
     const rewriter = new HTMLRewriter().on(
       'img[src^="./"],link[rel="icon"][href^="./"],link[rel="shortcut icon"][href^="./"],link[rel="apple-touch-icon"][href^="./"],meta[property="og:image"][content^="./"],meta[name="twitter:image"][content^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]',
@@ -1457,9 +1462,7 @@ export async function document(
                 ? `(max-width: ${asset.width}px) 100vw, ${asset.width}px`
                 : layout === "fixed"
                   ? `${asset.width}px`
-                  : width
-                    ? `${width}px`
-                    : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
+                  : `(max-width: ${asset.width}px) 100vw, ${asset.width}px`;
           // HTMLRewriter returns attribute values with their entities still encoded.
           const sizes = (el.getAttribute(hint ? "data-sizes" : "sizes") ?? auto + fallback).replaceAll('"', "&quot;");
           const preferred = asset.avif ?? asset;
@@ -1497,6 +1500,51 @@ export async function document(
         },
       },
     );
+    if (build?.publicFile && /<img\b/i.test(snippet)) {
+      rewriter.on('img[src^="/"]', {
+        async element(el) {
+          const rawSrc = el.getAttribute("src") ?? "";
+          if (
+            rawSrc.startsWith("//") ||
+            rawSrc.startsWith(config.localAssetPrefix) ||
+            rawSrc.startsWith("/_bloodjet/")
+          ) {
+            return;
+          }
+          const hasW = el.hasAttribute("width");
+          const hasH = el.hasAttribute("height");
+          if (hasW && hasH) return;
+          let pathname = rawSrc.split(/[?#]/, 1)[0] ?? "";
+          if (config.basePath && (pathname === config.basePath || pathname.startsWith(config.basePath + "/"))) {
+            pathname = pathname.slice(config.basePath.length) || "/";
+          }
+          try {
+            pathname = decodeURIComponent(pathname);
+          } catch {
+            return;
+          }
+          const ext = pathname.slice(pathname.lastIndexOf(".") + 1).toLowerCase();
+          if (!/^(?:png|jpe?g|webp|avif|gif)$/.test(ext)) return;
+          const file = build.publicFile!(pathname);
+          if (!file) return;
+          const dims = await probeImageFile(file, ext);
+          if (!dims) return;
+          const givenW = hasW ? Number(el.getAttribute("width")) : 0;
+          const givenH = hasH ? Number(el.getAttribute("height")) : 0;
+          if (!hasW && !hasH) {
+            el.setAttribute("width", String(dims.width));
+            el.setAttribute("height", String(dims.height));
+          } else if (!hasH && Number.isFinite(givenW) && givenW > 0) {
+            el.setAttribute("height", String(Math.max(1, Math.round((givenW * dims.height) / dims.width))));
+          } else if (!hasW && Number.isFinite(givenH) && givenH > 0) {
+            el.setAttribute("width", String(Math.max(1, Math.round((givenH * dims.width) / dims.height))));
+          }
+          if (!el.hasAttribute("decoding")) {
+            el.setAttribute("decoding", el.getAttribute("fetchpriority") === "high" ? "auto" : "async");
+          }
+        },
+      });
+    }
     if (snippet.includes("data-remote")) {
       const { rewriteRemoteImage } = await import("./image-route");
       rewriter.on("img[data-remote]", {
