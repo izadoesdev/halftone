@@ -92,116 +92,115 @@ export default function Post(_req: Request, { params }: Context<"/posts/[slug]/"
 
 ## Forms, Validation & Server Actions
 
-Handle form submissions on the server with a page action. Use an action when a form should work even with JavaScript turned off.
+Handle form submissions on the server with `<Form>` and `formAction` from `bloodjet/forms`. They work with **0 B of client JavaScript**, preserve non-secret values on error (even inside nested components), show errors beside their fields, redirect (`303`) on success with a one-time `ctx.result = { ok: true }`, and guard against double submits.
 
-### Run an example
-
-Replace `site.tsx` in a fresh starter and run `bun run dev`.
+### Shortest correct form (0 B JavaScript)
 
 ```tsx
-import { redirect, type Site } from "bloodjet";
+import type { Context, Page } from "bloodjet";
+import { fail, Form, formAction, type FormResult } from "bloodjet/forms";
 
-export default {
-  pages: [{
-    path: "/",
-    render: () => <form method="post">
-      <button>Sign</button>
-    </form>,
-    async action() { return redirect("/signed/"); },
-  }, { path: "/signed/", body: <h1>Signed</h1> }],
-} satisfies Site;
-```
-
-Submit the form to open `/signed/`.
-
-Plain `<form method="post">` works with **0 B of JavaScript**. Import helpers from `bloodjet/forms` (server) and `bloodjet/forms/client` (optional browser enhancement and typed island calls).
-
-### Plain page forms (`Page.action`)
-
-Add `action(request, ctx)` to a live page (`render` is required). `<form method="post">` works with zero JavaScript and checks same-origin CSRF automatically (`403` on cross-site browser posts).
-
-```tsx
-import { redirect, type Context, type Page } from "bloodjet";
+const inbox: { name: string; email: string; message: string }[] = [];
 
 export const contactPage: Page = {
   path: "/contact/",
-  meta: { title: "Contact", description: "Send us a message." },
-  render: (_, { result }: Context<string, { error?: string }>) => ({
-    status: result?.error ? 422 : 200,
-    body: (
-      <form method="post">
-        <label htmlFor="email">Email</label>
-        <input id="email" name="email" type="email" required />
-        <button type="submit">Send</button>
-        {result?.error && <p role="alert">{result.error}</p>}
-      </form>
-    ),
-  }),
-  async action(request) {
-    const email = String((await request.formData()).get("email") ?? "").trim();
-    if (!email.includes("@")) return { error: "Enter a valid email address." };
-    return redirect("/thanks/"); // default status 303 (supports 301|302|303|307|308)
-  },
-};
-```
-
-- Return data from `action` to re-render with `ctx.result`.
-- Return `undefined` for a `303` PRG redirect back to the same URL, or `redirect("/...")` to go elsewhere.
-
-### Typed page forms (zero JS)
-
-Use `formAction(schema, handler, options?)` on `Page.action`. `schema` accepts **any Standard Schema v1 library** (Zod, Valibot, ArkType, etc.) or a plain `(raw) => data | fail(...)` function. On failure, Bloodjet re-renders with HTTP `422`, `ctx.result.errors`, and `ctx.result.values` (whole-word secrets such as passwords, PINs, tokens, card numbers, IBANs, SSNs, files, and `_`-prefixed fields are redacted; ordinary fields like `shippingAddress`, `opinion`, `company_secretary`, and `tokens_used` are kept). Empty HTML form strings (`""`) become `undefined` before schema validation by default (`emptyAsUndefined: true`) while preserving what the user typed in `values`.
-
-```tsx
-import { redirect, type Context, type Page } from "bloodjet";
-import { fail, formAction, type FormResult } from "bloodjet/forms";
-
-export const contactFormPage: Page = {
-  path: "/contact/",
   meta: { title: "Contact" },
-  render: (_, { result }: Context<string, FormResult>) => {
-    const failed = result && !result.ok;
-    return {
-      meta: { title: failed ? "Error: Contact" : "Contact" },
-      body: (
-        <form method="post" noValidate>
-          <label htmlFor="email">Email</label>
-          <input id="email" name="email" type="email" value={failed ? String(result.values.email ?? "") : ""} aria-invalid={failed && result.errors.email ? "true" : undefined} />
-          {failed && result.errors.email && <p role="alert">{result.errors.email[0]}</p>}
-          <button type="submit">Send</button>
-        </form>
-      ),
-    };
-  },
+  render: (_: Request, { result }: Context<string, FormResult>) => (
+    <main>
+      {result?.ok && <p role="status">Thanks, message sent.</p>}
+      <Form>
+        <label>Name <input name="name" required /></label>
+        <label>Email <input name="email" type="email" required /></label>
+        <label>Message <textarea name="message" required /></label>
+        <button type="submit">Send</button>
+      </Form>
+    </main>
+  ),
   action: formAction(
-    (d) => (String(d.email ?? "").includes("@") ? { email: String(d.email).trim() } : fail({ email: "Enter a valid email address." })),
-    async ({ email }) => { await saveLead(email); return redirect("/thanks/"); },
+    (d) => {
+      const errors: Record<string, string> = {};
+      if (String(d.name ?? "").trim().length < 2) errors.name = "Enter your name.";
+      if (!String(d.email ?? "").includes("@")) errors.email = "Enter a valid email address.";
+      if (String(d.message ?? "").trim().length < 5) errors.message = "Message is too short.";
+      return Object.keys(errors).length
+        ? fail(errors)
+        : { name: String(d.name).trim(), email: String(d.email).trim(), message: String(d.message).trim() };
+    },
+    (data) => {
+      inbox.push(data);
+      // Automatically returns 303 PRG to /contact/ and sets a one-time HttpOnly flash so ctx.result is { ok: true } once.
+    },
   ),
 };
 ```
 
-- Return `undefined` to redirect back via PRG (`303`). Return `redirect("/...")` to go elsewhere.
-- Return `fail({ email: "Already taken" })` from a handler to re-render with `422` and automatically keep non-secret values.
+- **Values kept & errors beside fields:** on `fail(...)` (`422`), Bloodjet rewrites the rendered HTML with `HTMLRewriter` (zero cost on `GET` or success), restoring `<input>`, `<textarea>`, `<select>`/`<optgroup>`, checkbox, radio, and `[]` values — including inputs inside nested components like `<Form><Field name="title" /></Form>` and `.map()` — setting `aria-invalid="true"` and `aria-describedby`, and inserting `<p role="alert" data-field-error="...">` beside each invalid field (outside `<label>` for valid HTML) plus `[data-error-summary]` for top-level `formErrors`. Passwords (`type="password"`, secret field names) and `type="file"` inputs are **never** echoed back.
+- **Validation:** `formAction(schema, handler, options?)` accepts any Standard Schema v1 library (Zod, Valibot, ArkType) or a plain `(raw) => data | fail(...)` function. Omit `schema` (`formAction(handler)`) when no validation is needed. Empty HTML strings (`""`) become `undefined` before validation by default (`emptyAsUndefined: true`).
+- **PRG redirect & one-time `result`:** any non-failure `formAction` redirects with `303 See Other` (stripping `_action`) and sets a short-lived `HttpOnly` `_bj_form` cookie (no user data) scoped to the target path. The very next `GET` receives `ctx.result = { ok: true }` (or `{ ok: true, action }` with `actions()`) and clears the cookie, so refresh clears the banner and never resubmits. Returning plain data from `formAction` is a TypeScript error (and warns in dev); use `defineAction` for JSON RPC.
 
-### Several actions on one page
+### One action vs several actions on one page
 
-Wrap named handlers in `actions({ create, remove })` and pass `<input type="hidden" name="_action" value="create" />`, `<button name="_action" value="remove">`, or `action="?_action=remove"` / `formaction="?_action=remove"`. Every result includes `result.action`.
+- **One action:** use `formAction(...)` or `actions({ save })` — no `_action` field is needed.
+- **Several actions:** wrap named handlers in `actions({ create, remove })` and declare the target on each form via `<Form action="?_action=create">`, `<input type="hidden" name="_action" value="create" />`, or `<button name="_action" value="remove">`. A missing or unknown `_action` fails with `400` listing the valid names instead of silently running the first action.
+
+```tsx
+import type { Context, Page } from "bloodjet";
+import { actions, fail, Form, formAction, type FormResult } from "bloodjet/forms";
+
+const notes: string[] = [];
+
+export const notesPage: Page = {
+  path: "/notes/",
+  render: (_: Request, { result }: Context<string, FormResult>) => (
+    <main>
+      {result?.ok && result.action === "create" && <p role="status">Note added.</p>}
+      <Form action="?_action=create">
+        <label>Note <input name="text" required /></label>
+        <button type="submit">Add</button>
+      </Form>
+      <Form action="?_action=remove">
+        <input type="hidden" name="id" value="0" />
+        <button type="submit">Delete</button>
+      </Form>
+    </main>
+  ),
+  action: actions({
+    create: formAction(
+      (d) => (String(d.text ?? "").trim() ? { text: String(d.text).trim() } : fail({ text: "Enter a note." })),
+      ({ text }) => { notes.push(text); },
+    ),
+    remove: formAction(({ id }) => { notes.splice(Number(id), 1); }),
+  }),
+};
+```
+
+### Double-submit protection (what is guaranteed with and without JavaScript)
+
+`<Form>` emits a per-view random `_token` on live POST forms. `formAction` hashes `path + action + _token + submitted content` (including uploaded `File` bytes) so the **same token + same content** is deduplicated as a replay, while pressing Back, changing a field or file, and submitting runs as a new submission (no data loss). When an initial attempt fails, only one waiting duplicate may continue.
+
+- **Guaranteed without JavaScript (0 B JS, single process, 10-minute window):** rapid double-clicks on `<Form>` (even on slow actions where the browser aborts the first POST), page refreshes after submit (`303` PRG), and unchanged Back-button resubmits run your handler at most once. Validation failures (`422`) do not consume the token.
+- **Not guaranteed without JavaScript:**
+  - The browser cannot disable the Submit button or show a loading state while a POST is in flight (use `bloodjet/forms/client` below for pending UI).
+  - The built-in dedupe map is in-memory per process with a 10-minute TTL: across multiple server processes or a server restart, a late unchanged Back-button resubmit can reach another process and run again unless guarded by a database unique constraint.
+  - Plain `<form method="post">` without `<Form>` sends no `_token`, so the server cannot tell a double-click apart from two intentional submits.
+  - Shared/cached pages (`revalidate`, static HTML) omit `_token` so one visitor’s token is never shared across visitors.
+  - A hard process crash (`SIGKILL`) after an external side effect completes but before the handler returns cannot be undone by the framework; use a DB unique constraint or forward an idempotency key to payment APIs.
 
 ### File fields
 
-Use `<form method="post" encType="multipart/form-data">` with `<input type="file" name="avatar">` or `<input type="file" name="photos[]" multiple>`. Empty browser file inputs (`name === "" && size === 0`) are omitted as `undefined` (or `[]` for `[]` fields). Configure `maxBytes` (`413`) and `timeoutMs` (`408`) in action options.
+Use `<Form encType="multipart/form-data">` with `<input type="file" name="avatar">` or `<input type="file" name="photos[]" multiple>`. Empty browser file inputs (`name === "" && size === 0`) are omitted as `undefined` (or `[]` for `[]` fields). Configure `maxBytes` (`413`) and `timeoutMs` (`408`) in action options.
 
 ### CSRF & Reverse Proxies
 
-Same-origin CSRF protection (`Sec-Fetch-Site`, `Origin`, `Referer`, via the shared `checkOrigin()` guard, plus strict `Content-Type` returning `415` on `text/plain`) is **on by default** for every page action and `defineAction`:
+Same-origin CSRF protection (`Sec-Fetch-Site`, `Origin`, `Referer` via shared `checkOrigin()`, plus `415` on `text/plain`) is **on by default** for every page action and `defineAction`:
 
 - Behind a reverse proxy, set `Site.origin`, configure `Site.trustProxy`, or list explicit cross-origin callers in `Site.allowedOrigins`.
-- For cryptographic tokens via `Bun.CSRF`, emit `<input type="hidden" name="_csrf" value={csrfToken(SECRET, { sessionId })} />` and pass `csrf: { secret: SECRET, sessionId: (_, ctx) => ... }`.
+- For cryptographic tokens via `Bun.CSRF`, emit `<input type="hidden" name="_csrf" value={Bun.CSRF.generate(SECRET, { sessionId })} />` and pass `csrf: { secret: SECRET, sessionId: (_, ctx) => ... }`.
 
 ### Progressive enhancement & typed island calls
 
-- **Progressive enhancement (0 B UI runtime):** attach `enhanceForm(form, { onPending, onOptimistic, onResult })` from `bloodjet/forms/client` inside a Bloodjet `enhance()` script. It sets `data-submitting` and `aria-busy="true"`, disables submit buttons, preserves `event.submitter` / `formaction`, rolls back optimistic UI on error, sets `aria-invalid="true"`, and focuses `[data-error-summary]` (transient `tabindex="-1"`, removed on blur) or the first invalid field.
-- **Typed island RPC:** export `POST = defineAction(schema, handler)` in `api/notes.ts`, then call it from an island with `import type { POST } from "./api/notes"` and `await callAction<typeof POST>("/api/notes", { title })`.
+- **Progressive enhancement (0 B UI runtime, zero extra client files):** wrap a form component with `enhance(import.meta, BookingForm, "bloodjet/forms/client")` or call `enhanceForm()` in a client script. It disables submit buttons immediately (and keeps them locked during redirect navigation), sets `data-submitting` and `aria-busy="true"`, swaps the server-rendered form HTML in place on `422` without a full reload, and focuses `[data-error-summary]` or the first invalid field.
+- **Typed island RPC:** export `POST = defineAction(schema, handler)` (or `defineAction(handler)`) in `api/notes.ts`, then call it from an island with `import type { POST } from "./api/notes"` and `await callAction<typeof POST>("/api/notes", { title })`.
 
 ## API Endpoints & Origin Checks
 
