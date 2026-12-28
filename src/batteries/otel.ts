@@ -18,7 +18,7 @@ export const mkRed = (r: any) =>
 const NO_EV = /^(?:health|onError|shutdown|client|silent)$/;
 const SENS_KEY =
   /(?:(?:password|passwd|passphrase|password[-_]?hash|secrets?|token|authorization|auth[-_]?header|cookies?|credentials?|set[-_]?cookie|(?:api|private|secret|signing|encryption|master|access|session)[-_]?key|session[-_]?id|card[-_]?number|credit[-_]?card|connection[-_]?string|database[-_]?url)$|^(?:pwd|jwt|ssn|cv[vc]|bearer|sid|pin)$|(?:[-_]|(?<=[a-z]))(?:pwd|jwt|ssn|cv[vc])$)/i;
-const URL_PASS = /([a-z][a-z0-9+.-]*:\/\/[^\s:/?#@]*:)(?!\d{1,5}[/?#])[^\s/@]+@/gi;
+const URL_PASS = /([a-z][a-z0-9+.-]*:\/\/[^\s:/?#@]*:)(?!\d{1,5}[/?#])[^\s/]+@/gi;
 const SEC_VAL =
   /\bBearer\s+[\w\-.~+/]{8,}=*|-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/gi;
 const INLINE_SEC =

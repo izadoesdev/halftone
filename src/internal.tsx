@@ -83,7 +83,7 @@ export const secretGuard = (): SecretGuard | undefined =>
 export function redactError(error: unknown): string {
   const g = secretGuard();
   const t = (error instanceof Error ? (error.stack ?? error.message) : String(error)).replace(
-    /([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:)[^@\s/]+@/gi,
+    /([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:)[^\s/]+@/gi,
     "$1***@",
   );
   return g ? g.redact(t) : t;

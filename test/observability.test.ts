@@ -821,6 +821,11 @@ test("without evlog, server console errors redact URL credentials and inline sec
     "postgres://root:***@db/x",
   );
   expect(redactError(new Error("connect postgres://root:hunter2secret@db/x failed"))).not.toContain("hunter2secret");
+  for (const redact of [redactError, redactText]) {
+    expect(redact("postgres://a:p@ss@db/x redis://:q@w@cache/0 https://host/a:b user@x.dev")).toBe(
+      "postgres://a:***@db/x redis://:***@cache/0 https://host/a:b user@x.dev",
+    );
+  }
   expect(
     redactText("postgres://root:hunter2secret@db/x Bearer secretToken123456 sk-proj-abc123456789012345"),
   ).not.toMatch(/hunter2secret|secretToken123456|sk-proj-abc123456789012345/);
