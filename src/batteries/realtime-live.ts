@@ -13,7 +13,7 @@ if (!process.browser) {
 }
 
 export type LiveProps<Params> = {
-  channel: Channel<Params, any, any>;
+  channel: Channel<Params, never, unknown>;
   params: Params;
   mode?: LiveAction | "text";
   max?: number;

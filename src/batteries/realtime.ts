@@ -1,7 +1,8 @@
 import type { RedisClient } from "bun";
 import type { ComponentChildren } from "preact";
-import { renderServer } from "../render/ssr";
 import type { RealtimeServer } from "../index";
+import { renderServer } from "../render/ssr";
+import { compareIds } from "./realtime-dom.client";
 import type { RedisBridge } from "./realtime-redis";
 import { isAllowedOrigin, sse, type AllowedOrigins, type SSEOptions, type SSEStream } from "./realtime-sse";
 
@@ -43,7 +44,7 @@ export type ChannelOptions<Auth, Params, Out, In> = {
   }) => void | Promise<void>;
 };
 
-export type Channel<Params = Record<string, any>, Out = unknown, In = unknown> = {
+export type Channel<Params = Record<string, string>, Out = unknown, In = unknown> = {
   readonly pattern: string;
   readonly path: string;
   topic(params: Params): string;
@@ -58,7 +59,7 @@ export type Channel<Params = Record<string, any>, Out = unknown, In = unknown> =
 };
 
 export type Realtime<Auth = unknown> = RealtimeServer & {
-  channel<Params = Record<string, any>, Out = unknown, In = unknown>(
+  channel<Params = Record<string, string>, Out = unknown, In = unknown>(
     pattern: string,
     opts?: ChannelOptions<Auth, Params, Out, In>,
   ): Channel<Params, Out, In>;
@@ -66,12 +67,13 @@ export type Realtime<Auth = unknown> = RealtimeServer & {
 };
 
 type Dict = Record<string, string>;
-type ServerWS = Bun.ServerWebSocket<any>;
+type WsData = { conn?: Connection; [key: symbol]: unknown };
+type ServerWS = Bun.ServerWebSocket<WsData>;
 type RingEntry = { id: string; d: string };
 type ChannelDef = {
   segs: string[];
   dyn: boolean;
-  opts: ChannelOptions<any, any, any, any>;
+  opts: ChannelOptions<unknown, Dict, unknown, unknown>;
 };
 type TopicMatch = { def: ChannelDef; params: Dict };
 type TopicState = {
@@ -100,6 +102,7 @@ type Connection = {
   open: boolean;
   request?: Request;
 };
+type WsFrame = { t?: unknown; c?: unknown; s?: unknown; w?: unknown; d?: unknown };
 
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const EVENT_ID_RE = /^\d{1,20}-\d{1,20}$/;
@@ -137,21 +140,19 @@ function removeFromSetMap<V>(map: Map<string, Set<V>>, key: string, value: V) {
   }
 }
 
-function compareIds(a: string, b: string): number {
-  const [aEpoch, aSeq] = a.split("-");
-  const [bEpoch, bSeq] = b.split("-");
-  return +aEpoch - +bEpoch || +aSeq - +bSeq;
-}
-
 function messageFrame(channel: string, id: string, serializedData: string): string {
   return `{"t":"m","c":${JSON.stringify(channel)},"id":${JSON.stringify(id)},"d":${serializedData}}`;
 }
 
-function runSafely(fn: ((arg: any) => unknown) | undefined, arg: unknown) {
+function sendWsError(ws: ServerWS, code: string, channel?: string) {
+  ws.send(JSON.stringify(channel ? { t: "e", c: channel, code } : { t: "e", code }));
+}
+
+function runHook<T>(label: string, fn: ((arg: T) => unknown) | undefined, arg: T) {
   if (!fn) return;
   void Promise.resolve()
     .then(() => fn(arg))
-    .catch(() => {});
+    .catch((err) => console.error(`[bloodjet/realtime] ${label} failed:`, err));
 }
 
 function extractUserId(auth: unknown): string | undefined {
@@ -160,6 +161,87 @@ function extractUserId(auth: unknown): string | undefined {
   if (typeof obj.id === "string" && obj.id) return obj.id;
   if (typeof obj.userId === "string" && obj.userId) return obj.userId;
   return undefined;
+}
+
+function matchTopic(defs: readonly ChannelDef[], topic: string): TopicMatch | null {
+  if (!isValidSegment(topic)) return null;
+  const parts = topic.split(":");
+  for (const def of defs) {
+    if (def.segs.length !== parts.length) continue;
+    const params: Dict = {};
+    const matched = def.segs.every((seg, i) => {
+      const part = parts[i];
+      if (!isValidSegment(part)) return false;
+      if (seg[0] === "[") {
+        params[seg.slice(1, -1)] = part;
+        return true;
+      }
+      return seg === part;
+    });
+    if (matched) return { def, params };
+  }
+  return null;
+}
+
+function buildTopic(segs: readonly string[], params: unknown): string {
+  const dict = params as Record<string, unknown> | undefined;
+  return segs
+    .map((seg) => {
+      if (seg[0] !== "[") return seg;
+      const key = seg.slice(1, -1);
+      const value = dict?.[key];
+      if (!isValidSegment(value) || /[:/]/.test(value)) {
+        throw new RangeError(`Invalid param: ${key}`);
+      }
+      return value;
+    })
+    .join(":");
+}
+
+function canJoinChannel(def: ChannelDef, auth: unknown, params: Dict, req: Request, hasAuth: boolean) {
+  if (def.opts.authorize) {
+    return def.opts.authorize({ auth, params, request: req });
+  }
+  return def.opts.public || !hasAuth || auth != null;
+}
+
+function countReserved(conn: Connection): number {
+  let count = conn.channels.size;
+  for (const topic of conn.pendingJoins.keys()) {
+    if (!conn.channels.has(topic)) count++;
+  }
+  return count;
+}
+
+function mergeReplayItems(
+  history: { items: RingEntry[]; resync: boolean },
+  pending: readonly RingEntry[],
+  ring: readonly RingEntry[],
+  zeroId: string,
+  since?: string,
+) {
+  if (history.resync) {
+    return { items: [] as RingEntry[], headId: pending.at(-1)?.id ?? ring.at(-1)?.id ?? zeroId };
+  }
+  const items = [...history.items];
+  let tailId = items.at(-1)?.id;
+  for (const live of pending) {
+    if ((!tailId || compareIds(live.id, tailId) > 0) && (!since || compareIds(live.id, since) > 0)) {
+      items.push(live);
+      tailId = live.id;
+    }
+  }
+  return { items, headId: tailId ?? ring.at(-1)?.id ?? zeroId };
+}
+
+function consumeRateToken(conn: Connection, burst: number, rate: number): boolean {
+  const now = performance.now();
+  conn.tokens = Math.min(burst, conn.tokens + ((now - conn.lastRefill) / 1000) * rate);
+  conn.lastRefill = now;
+  if (conn.tokens < 1) return false;
+  conn.tokens--;
+  conn.strikes = 0;
+  return true;
 }
 
 /** Create an opt-in typed WebSocket + SSE realtime hub backed by Bun.serve and optional Bun.redis. */
@@ -177,14 +259,12 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
   const maxSubscriptions = opts.maxSubscriptions ?? 50;
   const maxConnections = opts.maxConnections ?? 0;
   const redisPrefix = opts.redisPrefix ?? "bj:rt";
+  const hasAuth = Boolean(opts.auth);
   const nodeId = Bun.randomUUIDv7();
   const epoch = String(Date.now());
   const socketTag = Symbol("bj.rt");
   const fallbackRequest = new Request("http://local" + path);
-  const helloFrame = JSON.stringify({
-    t: "hi",
-    hb: Math.max(5, (idleTimeout || 60) >> 1) * 1000,
-  });
+  const helloFrame = JSON.stringify({ t: "hi", hb: Math.max(5, (idleTimeout || 60) >> 1) * 1000 });
 
   let seq = 0;
   let serverRef: Bun.Server<unknown> | undefined;
@@ -215,34 +295,6 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         topics.delete(name);
       }
     }
-  }
-
-  function countReserved(conn: Connection): number {
-    let count = conn.channels.size;
-    for (const topic of conn.pendingJoins.keys()) {
-      if (!conn.channels.has(topic)) count++;
-    }
-    return count;
-  }
-
-  function matchTopic(topic: string): TopicMatch | null {
-    if (!isValidSegment(topic)) return null;
-    const parts = topic.split(":");
-    for (const def of defs) {
-      if (def.segs.length !== parts.length) continue;
-      const params: Dict = {};
-      const matched = def.segs.every((seg, i) => {
-        const part = parts[i];
-        if (!isValidSegment(part)) return false;
-        if (seg[0] === "[") {
-          params[seg.slice(1, -1)] = part;
-          return true;
-        }
-        return seg === part;
-      });
-      if (matched) return { def, params };
-    }
-    return null;
   }
 
   function appendRing(topic: string, entry: RingEntry, cap: number) {
@@ -318,13 +370,6 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     return { items: source.slice(-count), resync: false };
   }
 
-  function canJoin(def: ChannelDef, auth: unknown, params: Dict, req: Request) {
-    if (def.opts.authorize) {
-      return def.opts.authorize({ auth, params, request: req });
-    }
-    return def.opts.public || !opts.auth || auth != null;
-  }
-
   async function joinChannel(
     conn: Connection,
     topic: string,
@@ -333,7 +378,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     deliver: (items: RingEntry[], resync: boolean, headId?: string) => void,
     preAuthorized?: TopicMatch,
   ) {
-    const hit = preAuthorized ?? matchTopic(topic);
+    const hit = preAuthorized ?? matchTopic(defs, topic);
     if (!hit) return { ok: false as const, code: "not_found" };
     if (!conn.channels.has(topic) && !conn.pendingJoins.has(topic) && countReserved(conn) >= maxSubscriptions) {
       return { ok: false as const, code: "too_many_channels" };
@@ -346,7 +391,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     let completed = false;
     try {
       if (!preAuthorized) {
-        const allowed = await canJoin(hit.def, conn.auth, hit.params, conn.request ?? fallbackRequest);
+        const allowed = await canJoinChannel(hit.def, conn.auth, hit.params, conn.request ?? fallbackRequest, hasAuth);
         if (!conn.open || conn.pendingJoins.get(topic) !== token) return { ok: false as const, code: "aborted" };
         if (!allowed) return { ok: false as const, code: "forbidden" };
       }
@@ -385,21 +430,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
 
       state.buffers.delete(pending);
       const zeroId = cap > 0 && !opts.redis ? `${epoch}-0` : "0-0";
-      let items: RingEntry[] = [];
-      let headId: string | undefined;
-      if (history.resync) {
-        headId = pending.at(-1)?.id ?? state.ring.at(-1)?.id ?? zeroId;
-      } else {
-        items = [...history.items];
-        let tailId = items.at(-1)?.id;
-        for (const live of pending) {
-          if ((!tailId || compareIds(live.id, tailId) > 0) && (!since || compareIds(live.id, since) > 0)) {
-            items.push(live);
-            tailId = live.id;
-          }
-        }
-        headId = tailId ?? state.ring.at(-1)?.id ?? zeroId;
-      }
+      const { items, headId } = mergeReplayItems(history, pending, state.ring, zeroId, since);
 
       deliver(items, history.resync, headId);
       if (!conn.open) return { ok: false as const, code: "aborted" };
@@ -413,7 +444,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       }
       completed = true;
       if (isFresh) {
-        runSafely(hit.def.opts.onJoin, { auth: conn.auth, params: hit.params, connId: conn.id });
+        runHook("onJoin", hit.def.opts.onJoin, { auth: conn.auth, params: hit.params, connId: conn.id });
       }
       return { ok: true as const };
     } finally {
@@ -441,11 +472,15 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     if (conn.ws) {
       try {
         conn.ws.unsubscribe(topic);
-      } catch {}
+      } catch {
+        // Socket may already be closed during disconnect cleanup.
+      }
       if (revoked && conn.open) {
         try {
           conn.ws.send(JSON.stringify({ t: "rv", c: topic }));
-        } catch {}
+        } catch {
+          // Peer closed before revocation frame could flush.
+        }
       }
     } else if (conn.sse) {
       state?.sse.delete(conn.sse);
@@ -459,11 +494,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       state.conns.delete(conn);
       releaseTopicIfEmpty(topic, state);
     }
-    runSafely(entry.def.opts.onLeave, {
-      auth: conn.auth,
-      params: entry.params,
-      connId: conn.id,
-    });
+    runHook("onLeave", entry.def.opts.onLeave, { auth: conn.auth, params: entry.params, connId: conn.id });
   }
 
   function dropConnection(conn: Connection) {
@@ -530,11 +561,62 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     return id;
   }
 
-  function sendWsError(ws: ServerWS, code: string, channel?: string) {
-    ws.send(JSON.stringify(channel ? { t: "e", c: channel, code } : { t: "e", code }));
+  function handleWsMessage(ws: ServerWS, conn: Connection, frame: WsFrame) {
+    const channel = frame.c as string;
+    if (frame.t === "j") {
+      const since = typeof frame.s === "string" ? frame.s : undefined;
+      const rewindCount = typeof frame.w === "number" ? frame.w : undefined;
+      void joinChannel(conn, channel, since, rewindCount, (items, resync, headId) => {
+        for (const item of items) {
+          if (!conn.open || ws.readyState !== 1) return;
+          ws.send(messageFrame(channel, item.id, item.d));
+        }
+        if (!conn.open || ws.readyState !== 1) return;
+        ws.send(
+          JSON.stringify({ t: "ok", c: channel, ...(headId ? { id: headId } : {}), ...(resync ? { r: true } : {}) }),
+        );
+      })
+        .then((result) => {
+          if (!conn.open || result.ok || result.code === "aborted") return;
+          sendWsError(ws, result.code, channel);
+        })
+        .catch((err) => {
+          console.error("[bloodjet/realtime] join failed:", err);
+          if (conn.open) sendWsError(ws, "error", channel);
+        });
+    } else if (frame.t === "l") {
+      leaveChannel(conn, channel);
+    } else if (frame.t === "m") {
+      const subscription = conn.channels.get(channel);
+      if (!subscription) {
+        sendWsError(ws, "forbidden", channel);
+        return;
+      }
+      const { def, params } = subscription;
+      if (!def.opts.onMessage) return;
+      if (def.opts.validate && !def.opts.validate(frame.d)) {
+        sendWsError(ws, "invalid_data", channel);
+        return;
+      }
+      if (++conn.inFlight >= 8 && !ws.isPaused) ws.pause();
+      const reply = (payload: unknown) => {
+        if (conn.open) ws.send(JSON.stringify({ t: "m", c: channel, d: payload }));
+      };
+      void Promise.resolve()
+        .then(() => def.opts.onMessage!({ auth: conn.auth, params, data: frame.d, connId: conn.id, reply }))
+        .catch((err) => {
+          console.error("[bloodjet/realtime] onMessage failed:", err);
+          if (conn.open) sendWsError(ws, "error", channel);
+        })
+        .finally(() => {
+          if (--conn.inFlight < 8 && ws.isPaused && conn.open) ws.resume();
+        });
+    } else {
+      sendWsError(ws, "bad_frame");
+    }
   }
 
-  const websocket: Bun.WebSocketHandler<any> = {
+  const websocket: Bun.WebSocketHandler<WsData> = {
     maxPayloadLength: maxPayload,
     idleTimeout,
     backpressureLimit,
@@ -542,13 +624,15 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     sendPings: true,
 
     open(ws) {
-      const conn: Connection | undefined = ws.data?.conn;
+      const conn = ws.data?.conn;
       if (!conn) return;
       conn.ws = ws;
       conn.close = (code = 1000, reason = "") => {
         try {
           ws.close(code, reason);
-        } catch {}
+        } catch {
+          // Socket may already be closing.
+        }
         dropConnection(conn);
       };
       connections.add(conn);
@@ -557,7 +641,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     },
 
     message(ws, raw) {
-      const conn: Connection | undefined = ws.data?.conn;
+      const conn = ws.data?.conn;
       if (!conn?.open) return;
 
       const byteLength = typeof raw === "string" ? Buffer.byteLength(raw) : raw.byteLength;
@@ -572,23 +656,15 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         return;
       }
 
-      const now = performance.now();
-      conn.tokens = Math.min(burst, conn.tokens + ((now - conn.lastRefill) / 1000) * rate);
-      conn.lastRefill = now;
-      if (conn.tokens < 1) {
-        if (++conn.strikes >= 5) {
-          ws.close(1008, "Rate limit exceeded");
-        } else {
-          sendWsError(ws, "rate_limited");
-        }
+      if (!consumeRateToken(conn, burst, rate)) {
+        if (++conn.strikes >= 5) ws.close(1008, "Rate limit exceeded");
+        else sendWsError(ws, "rate_limited");
         return;
       }
-      conn.tokens--;
-      conn.strikes = 0;
 
-      let frame: any;
+      let frame: WsFrame;
       try {
-        frame = JSON.parse(text);
+        frame = JSON.parse(text) as WsFrame;
       } catch {
         sendWsError(ws, "bad_frame");
         return;
@@ -597,74 +673,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         sendWsError(ws, "bad_frame");
         return;
       }
-
-      if (frame.t === "j") {
-        const since = typeof frame.s === "string" ? frame.s : undefined;
-        const rewindCount = typeof frame.w === "number" ? frame.w : undefined;
-        void joinChannel(conn, frame.c, since, rewindCount, (items, resync, headId) => {
-          for (const item of items) {
-            if (!conn.open || ws.readyState !== 1) return;
-            ws.send(messageFrame(frame.c, item.id, item.d));
-          }
-          if (!conn.open || ws.readyState !== 1) return;
-          const ack = {
-            t: "ok",
-            c: frame.c,
-            ...(headId ? { id: headId } : {}),
-            ...(resync ? { r: true } : {}),
-          };
-          ws.send(JSON.stringify(ack));
-        })
-          .then((result) => {
-            if (!conn.open || result.ok || result.code === "aborted") return;
-            sendWsError(ws, result.code, frame.c);
-          })
-          .catch(() => {
-            if (conn.open) sendWsError(ws, "error", frame.c);
-          });
-      } else if (frame.t === "l") {
-        leaveChannel(conn, frame.c);
-      } else if (frame.t === "m") {
-        const subscription = conn.channels.get(frame.c);
-        if (!subscription) {
-          sendWsError(ws, "forbidden", frame.c);
-          return;
-        }
-        const { def, params } = subscription;
-        if (!def.opts.onMessage) return;
-        if (def.opts.validate && !def.opts.validate(frame.d)) {
-          sendWsError(ws, "invalid_data", frame.c);
-          return;
-        }
-        if (++conn.inFlight >= 8 && !ws.isPaused) {
-          ws.pause();
-        }
-        const reply = (payload: unknown) => {
-          if (conn.open) {
-            ws.send(JSON.stringify({ t: "m", c: frame.c, d: payload }));
-          }
-        };
-        void Promise.resolve()
-          .then(() =>
-            def.opts.onMessage!({
-              auth: conn.auth,
-              params,
-              data: frame.d,
-              connId: conn.id,
-              reply,
-            }),
-          )
-          .catch(() => {
-            if (conn.open) sendWsError(ws, "error", frame.c);
-          })
-          .finally(() => {
-            if (--conn.inFlight < 8 && ws.isPaused && conn.open) {
-              ws.resume();
-            }
-          });
-      } else {
-        sendWsError(ws, "bad_frame");
-      }
+      handleWsMessage(ws, conn, frame);
     },
 
     close(ws) {
@@ -674,12 +683,12 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
 
   const rt: Realtime<Auth> = {
     path,
-    websocket,
-    owns: (ws) => Boolean(ws.data?.[socketTag]),
+    websocket: websocket as Bun.WebSocketHandler<unknown>,
+    owns: (ws) => Boolean((ws.data as WsData | undefined)?.[socketTag]),
 
     attach(server) {
       serverRef = server;
-      void getRedis()?.catch((error) => console.error(error));
+      void getRedis()?.catch((error) => console.error("[bloodjet/realtime] redis connect failed:", error));
       if (opts.recheckMs && opts.recheckMs > 0 && !recheckTimer) {
         recheckTimer = setInterval(() => {
           for (const conn of [...connections]) {
@@ -690,7 +699,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
                 .then((allowed) => {
                   if (!allowed && conn.open) leaveChannel(conn, topic, true);
                 })
-                .catch(() => {});
+                .catch((err) => console.error("[bloodjet/realtime] authorize recheck failed:", err));
             }
           }
         }, opts.recheckMs);
@@ -759,11 +768,11 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       const topic = searchParams.get("channel") ?? "";
       const since = req.headers.get("last-event-id") || searchParams.get("since") || undefined;
       const rewindCount = +(searchParams.get("rewind") || 0) || undefined;
-      const hit = matchTopic(topic);
+      const hit = matchTopic(defs, topic);
       if (!hit) {
         return noStoreResponse("Channel not found", 404);
       }
-      if (!(await canJoin(hit.def, auth, hit.params, req))) {
+      if (!(await canJoinChannel(hit.def, auth, hit.params, req, hasAuth))) {
         return noStoreResponse(auth == null ? "Unauthorized" : "Forbidden", auth == null ? 401 : 403, cookieHeaders);
       }
 
@@ -815,7 +824,10 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       );
     },
 
-    channel(pattern, channelOpts = {}) {
+    channel<Params = Record<string, string>, Out = unknown, In = unknown>(
+      pattern: string,
+      channelOpts: ChannelOptions<Auth, Params, Out, In> = {},
+    ): Channel<Params, Out, In> {
       if (!pattern || CONTROL_CHARS.test(pattern)) {
         throw new RangeError(`Invalid pattern: ${pattern}`);
       }
@@ -823,23 +835,12 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       const def: ChannelDef = {
         segs,
         dyn: segs.some((seg) => seg[0] === "[" && seg.endsWith("]")),
-        opts: channelOpts,
+        opts: channelOpts as ChannelOptions<unknown, Dict, unknown, unknown>,
       };
       defs.push(def);
       defs.sort((a, b) => Number(a.dyn) - Number(b.dyn));
 
-      const topic = (params: any) =>
-        segs
-          .map((seg) => {
-            if (seg[0] !== "[") return seg;
-            const key = seg.slice(1, -1);
-            const value = params?.[key];
-            if (!isValidSegment(value) || /[:/]/.test(value)) {
-              throw new RangeError(`Invalid param: ${key}`);
-            }
-            return value;
-          })
-          .join(":");
+      const topic = (params: Params) => buildTopic(segs, params);
 
       return {
         pattern,
@@ -848,7 +849,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         publish: (params, data, pubOpts) => publishTopic(def, topic(params), data, pubOpts),
         publishHtml: (params, vnode, pubOpts) => {
           const payload = {
-            html: String(renderServer(vnode as any)),
+            html: String(renderServer(vnode as Parameters<typeof renderServer>[0])),
             ...(pubOpts?.action && { action: pubOpts.action }),
             ...(pubOpts?.target && { target: pubOpts.target }),
           };

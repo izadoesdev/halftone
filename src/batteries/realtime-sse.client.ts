@@ -23,7 +23,9 @@ export default function mount(el: HTMLElement, { u, c, m, n, w, l }: MountProps)
     }
     try {
       apply(el, m, n, JSON.parse(event.data));
-    } catch {}
+    } catch {
+      // Ignore malformed SSE data payloads.
+    }
   };
   source.addEventListener("resync", (event) => {
     lastId = (event as MessageEvent).lastEventId || "";

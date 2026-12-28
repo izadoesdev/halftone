@@ -79,7 +79,9 @@ export function sse(req: Request, handler: (stream: SSEStream) => void | Promise
     if (closeStream) {
       try {
         controller?.close();
-      } catch {}
+      } catch {
+        // Stream controller may already be closed when client aborts.
+      }
     }
     controller = undefined;
   };

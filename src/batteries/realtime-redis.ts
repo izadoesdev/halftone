@@ -19,6 +19,15 @@ type TopicSub = {
   pending?: Promise<void>;
 };
 
+function parsePubSub<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    // Ignore non-JSON frames published by external Redis clients.
+    return null;
+  }
+}
+
 /** Lazy-loaded multi-process Redis bridge (Bun.redis Pub/Sub, Streams replay/rewind, idempotency, revocation). */
 export async function createRedisBridge(
   redis: string | RedisClient,
@@ -30,6 +39,11 @@ export async function createRedisBridge(
   if (!pub.connected) await pub.connect();
   const sub = await pub.duplicate();
   const topics = new Map<string, TopicSub>();
+  let closing = false;
+
+  const logError = (op: string, err: unknown) => {
+    if (!closing) console.error(`[bloodjet/realtime] redis ${op} failed:`, err);
+  };
 
   const dropIfIdle = (topic: string, entry: TopicSub) => {
     if (!entry.want && !entry.active && !entry.pending && topics.get(topic) === entry) {
@@ -38,10 +52,14 @@ export async function createRedisBridge(
   };
 
   await sub.subscribe(`${prefix}:ctrl`, (raw) => {
-    try {
-      const payload = JSON.parse(raw);
-      if (payload.o !== nodeId) onRevoke(payload);
-    } catch {}
+    const payload = parsePubSub<{ o?: string; userId?: string; channel?: string }>(raw);
+    if (payload && payload.o !== nodeId) {
+      try {
+        onRevoke(payload);
+      } catch (err) {
+        logError("revoke", err);
+      }
+    }
   });
 
   return {
@@ -57,25 +75,29 @@ export async function createRedisBridge(
       if (entry.active && !entry.pending) return Promise.resolve();
       if (!entry.pending) {
         const cur = entry;
-        const p = cur.tail
-          .catch(() => {})
-          .then(async () => {
-            try {
-              if (!cur.want || cur.active) return;
-              await sub.subscribe(`${prefix}:m:${topic}`, (raw) => {
+        const p = cur.tail.then(async () => {
+          try {
+            if (!cur.want || cur.active) return;
+            await sub.subscribe(`${prefix}:m:${topic}`, (raw) => {
+              const payload = parsePubSub<{ o?: string; id: string; d: string }>(raw);
+              if (payload && payload.o !== nodeId) {
                 try {
-                  const payload = JSON.parse(raw);
-                  if (payload.o !== nodeId) cur.onMsg(payload.id, payload.d);
-                } catch {}
-              });
-              cur.active = true;
-            } finally {
-              if (cur.pending === p) cur.pending = undefined;
-              dropIfIdle(topic, cur);
-            }
-          });
+                  cur.onMsg(payload.id, payload.d);
+                } catch (err) {
+                  logError("dispatch", err);
+                }
+              }
+            });
+            cur.active = true;
+          } finally {
+            if (cur.pending === p) cur.pending = undefined;
+            dropIfIdle(topic, cur);
+          }
+        });
         cur.pending = p;
-        cur.tail = p.catch(() => {});
+        cur.tail = p.catch(() => {
+          // Rejection is propagated to sub() callers; keep tail settled so retries can run.
+        });
       }
       return entry.pending!;
     },
@@ -84,16 +106,14 @@ export async function createRedisBridge(
       const entry = topics.get(topic);
       if (!entry) return Promise.resolve();
       entry.want = false;
-      const p = entry.tail
-        .catch(() => {})
-        .then(async () => {
-          if (entry.want) return;
-          if (entry.active) {
-            entry.active = false;
-            await sub.unsubscribe(`${prefix}:m:${topic}`).catch(() => {});
-          }
-          dropIfIdle(topic, entry);
-        });
+      const p = entry.tail.then(async () => {
+        if (entry.want) return;
+        if (entry.active) {
+          entry.active = false;
+          await sub.unsubscribe(`${prefix}:m:${topic}`).catch((err) => logError("unsubscribe", err));
+        }
+        dropIfIdle(topic, entry);
+      });
       entry.tail = p;
       return p;
     },
@@ -110,7 +130,7 @@ export async function createRedisBridge(
         const streamKey = `${prefix}:h:${topic}`;
         const args = [streamKey, "MAXLEN", "~", String(history), "*", "d", data];
         id = String(await pub.send("XADD", args));
-        void pub.expire(streamKey, 3600).catch(() => {});
+        void pub.expire(streamKey, 3600).catch((err) => logError("expire", err));
       }
 
       await pub.publish(`${prefix}:m:${topic}`, JSON.stringify({ o: nodeId, id, d: data }));
@@ -140,14 +160,19 @@ export async function createRedisBridge(
     },
 
     close() {
+      closing = true;
       topics.clear();
       try {
         sub.close();
-      } catch {}
+      } catch {
+        // Socket may already be closed during teardown.
+      }
       if (typeof redis === "string") {
         try {
           pub.close();
-        } catch {}
+        } catch {
+          // Socket may already be closed during teardown.
+        }
       }
     },
   };

@@ -15,20 +15,23 @@ function parseSafeFragment(html: string): DocumentFragment {
   return template.content;
 }
 
-export function apply(el: HTMLElement, mode: string, max: number | undefined, payload: any) {
+type LivePayload = { action?: string; target?: string; html?: string; text?: unknown };
+
+export function apply(el: HTMLElement, mode: string, max: number | undefined, payload: unknown) {
+  const obj = payload as LivePayload | null | undefined;
   if (mode === "text") {
-    el.textContent = typeof payload === "string" ? payload : (payload?.text ?? payload ?? "");
+    el.textContent = typeof payload === "string" ? payload : ((obj?.text ?? payload ?? "") as string);
     return;
   }
 
-  const action = payload?.action ?? mode;
-  const target = payload?.target ? el.querySelector("#" + escapeCss(payload.target)) : null;
+  const action = obj?.action ?? mode;
+  const target = obj?.target ? el.querySelector("#" + escapeCss(obj.target)) : null;
   if (action === "remove") {
     target?.remove();
     return;
   }
 
-  const html = typeof payload === "string" ? payload : (payload?.html ?? "");
+  const html = typeof payload === "string" ? payload : (obj?.html ?? "");
   const fragment = parseSafeFragment(html);
   if (action === "replace" && target) {
     target.replaceWith(fragment);
@@ -62,5 +65,7 @@ export function refreshEl(el: HTMLElement, liveId: string): () => Promise<void> 
         const fresh = html && parseSafeFragment(html).querySelector(`[data-live-id="${escapeCss(liveId)}"]`);
         if (fresh) el.innerHTML = fresh.innerHTML;
       })
-      .catch(() => {});
+      .catch(() => {
+        // Offline resync fetch will be retried on the next reconnect.
+      });
 }

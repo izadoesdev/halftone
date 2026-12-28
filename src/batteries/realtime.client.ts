@@ -27,7 +27,7 @@ export type ConnectOptions = {
 };
 
 type Subscription = {
-  handlers: JoinHandlers<any>[];
+  handlers: JoinHandlers<never>[];
   lastId?: string;
   rewind?: number;
 };
@@ -41,9 +41,31 @@ type MountProps = {
   l: string;
 };
 
-function emit(sub: Subscription, key: keyof JoinHandlers, arg1?: any, arg2?: any) {
+type ServerFrame = {
+  t?: string;
+  hb?: number;
+  c?: string;
+  id?: string;
+  d?: unknown;
+  r?: boolean;
+  code?: string;
+};
+
+type BrowserGlobal = {
+  location?: Location;
+  document?: Document;
+  addEventListener?: (type: string, fn: () => void) => void;
+  removeEventListener?: (type: string, fn: () => void) => void;
+};
+
+function emit(
+  sub: Subscription,
+  key: "onMessage" | "onResync" | "onRevoked" | "onError",
+  arg1?: unknown,
+  arg2?: unknown,
+) {
   for (const handler of sub.handlers) {
-    (handler[key] as any)?.(arg1, arg2);
+    (handler[key] as ((a?: unknown, b?: unknown) => void) | undefined)?.(arg1, arg2);
   }
 }
 
@@ -56,16 +78,16 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
   const onStatus = opts?.onStatus;
   const subscriptions: Record<string, Subscription> = Object.create(null);
   const queue: string[] = [];
-  const globalObj: any = globalThis;
+  const globalObj = globalThis as unknown as BrowserGlobal;
 
   let heartbeatMs = fixedHeartbeat ?? 25_000;
   let socket: WebSocket | undefined;
   let closed = false;
   let attempts = 0;
   let lastSeen = now();
-  let heartbeatTimer: any;
-  let pongTimer: any;
-  let reconnectTimer: any;
+  let heartbeatTimer: ReturnType<typeof setInterval> | 0 = 0;
+  let pongTimer: ReturnType<typeof setTimeout> | 0 = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | 0 = 0;
 
   const isOpen = () => socket?.readyState === 1;
   const sendJson = (frame: unknown) => {
@@ -107,7 +129,9 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
     clearTimeout(reconnectTimer);
     if (!attempts) onStatus?.("connecting");
 
-    const wsUrl = globalObj.location ? new URL(url, globalObj.location).href.replace(/^http/, "ws") : url;
+    const wsUrl = globalObj.location
+      ? new URL(url, globalObj.location as unknown as string).href.replace(/^http/, "ws")
+      : url;
     const current = (socket = new WebSocket(wsUrl));
 
     current.onopen = () => {
@@ -115,7 +139,7 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
       lastSeen = now();
       onStatus?.("open");
       for (const channel in subscriptions) {
-        sendJoin(channel, subscriptions[channel]);
+        sendJoin(channel, subscriptions[channel]!);
       }
       while (queue.length && isOpen()) {
         current.send(queue.shift()!);
@@ -131,22 +155,23 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
         return;
       }
 
-      let message: any;
+      let message: ServerFrame;
       try {
-        message = JSON.parse(data);
+        message = JSON.parse(data as string) as ServerFrame;
       } catch {
+        // Ignore non-JSON frames from intermediaries.
         return;
       }
 
       if (message.t === "hi") {
-        if (message.hb > 0 && !fixedHeartbeat) {
-          heartbeatMs = message.hb;
+        if (message.hb! > 0 && !fixedHeartbeat) {
+          heartbeatMs = message.hb!;
           armHeartbeat();
         }
         return;
       }
 
-      const sub = subscriptions[message.c];
+      const sub = subscriptions[message.c!];
       if (!sub) return;
 
       if (message.t === "m") {
@@ -163,7 +188,7 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
           sub.lastId = message.id;
         }
       } else if (message.t === "rv") {
-        delete subscriptions[message.c];
+        delete subscriptions[message.c!];
         emit(sub, "onRevoked");
       } else if (message.t === "e") {
         emit(sub, "onError", message.code);
@@ -177,7 +202,7 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
         closed = true;
         onStatus?.("closed");
         for (const channel in subscriptions) {
-          emit(subscriptions[channel], "onRevoked");
+          emit(subscriptions[channel]!, "onRevoked");
         }
         return;
       }
@@ -192,7 +217,7 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
   };
   const onPageHide = () => client.close();
   const bindListeners = (active: boolean) => {
-    const method = (active ? "add" : "remove") + "EventListener";
+    const method = ((active ? "add" : "remove") + "EventListener") as "addEventListener" | "removeEventListener";
     globalObj.document?.[method]("visibilitychange", onVisible);
     globalObj[method]?.("online", probe);
     globalObj[method]?.("pagehide", onPageHide);
@@ -208,7 +233,8 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
         sub = subscriptions[channel] = { handlers: [], rewind: handlers.rewind };
         sendJoin(channel, sub);
       }
-      sub.handlers.push(handlers);
+      const entry = handlers as JoinHandlers<never>;
+      sub.handlers.push(entry);
       return {
         send(data) {
           const frame = JSON.stringify({ t: "m", c: channel, d: data });
@@ -220,7 +246,7 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
           }
         },
         leave() {
-          sub.handlers = sub.handlers.filter((item) => item !== handlers);
+          sub.handlers = sub.handlers.filter((item) => item !== entry);
           if (!sub.handlers.length) {
             delete subscriptions[channel];
             sendJson({ t: "l", c: channel });
