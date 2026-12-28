@@ -1556,4 +1556,21 @@ describe("Real Chromium browser E2E (JavaScript OFF and JavaScript ON)", () => {
     expect(main).toContain("Missing fields");
     expect(main).toContain("Enter an amount");
   });
+
+  test("FormResult allows optional access to errors, formErrors, and values without manual narrowing", async () => {
+    const { fail } = await import("../src/batteries/forms");
+    type FR = import("../src/batteries/forms").FormResult<{ id: number }>;
+    const readEmailError = (res?: FR) => res?.errors?.email;
+    const readFormErrors = (res?: FR) => res?.formErrors;
+    const readValues = (res?: FR) => res?.values;
+    const okRes: FR = { ok: true, data: { id: 1 } };
+    const errRes: FR = fail({ email: "Invalid email" });
+    expect(readEmailError(okRes)).toBeUndefined();
+    expect(readFormErrors(okRes)).toBeUndefined();
+    expect(readValues(okRes)).toBeUndefined();
+    expect(readEmailError(errRes)).toEqual(["Invalid email"]);
+    if (!errRes.ok) {
+      expect(errRes.errors.email).toEqual(["Invalid email"]);
+    }
+  });
 });

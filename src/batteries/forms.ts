@@ -28,7 +28,8 @@ export type FormFailure = {
   formErrors: string[];
   values: FormValues;
 };
-export type FormResult<T = unknown> = { ok: true; action?: string; data?: T } | FormFailure;
+export type FormResult<T = unknown> =
+  { ok: true; action?: string; data?: T; errors?: undefined; formErrors?: undefined; values?: undefined } | FormFailure;
 export type FormActionReturn = void | undefined | FormFailure | Response | StatusSymbol;
 export type Validator<O = unknown> =
   StandardSchemaV1<unknown, O> | ((raw: Record<string, unknown>) => O | FormFailure | Promise<O | FormFailure>);
