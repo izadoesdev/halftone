@@ -79,6 +79,7 @@ export function createUploader(options: UploaderOptions) {
     if (!MIME_PAT_RE.test(c)) throw new Error(`Invalid accept MIME pattern: "${e}"`);
     return c;
   });
+  const normalizeKey = (k: string | readonly string[]) => validateKey(typeof k === "string" ? k : k.join("/"));
   const prefix = options.prefix ? validateKey(options.prefix, true) : "";
   const storage = options.storage ?? s3Storage();
   const explicitSecret = options.secret ?? storage.secret;
@@ -281,7 +282,7 @@ export function createUploader(options: UploaderOptions) {
   }
 
   async function download(
-    key: string,
+    rawKey: string | readonly string[],
     req?: Request,
     opts: {
       filename?: string;
@@ -290,7 +291,7 @@ export function createUploader(options: UploaderOptions) {
       cacheControl?: string;
     } = {},
   ): Promise<Response> {
-    validateKey(key);
+    const key = normalizeKey(rawKey);
     const st = await storage.stat(key);
     if (!st) return new UploadError(404, "NOT_FOUND", "File not found").toResponse();
     const blob = await storage.read(key);
