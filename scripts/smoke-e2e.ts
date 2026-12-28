@@ -4,7 +4,7 @@
  * -> `bloodjet dev` (request static + edit + live reload + clean stop)
  * -> `bloodjet build` -> `bloodjet check` -> `bloodjet start` (static, live, api + clean stop).
  */
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -111,6 +111,10 @@ try {
   rmSync(join(appDir, "_all-exports.ts"));
 
   // 1c. Build the untouched starter first (exercises real Counter island, CSS, and default site.tsx)
+  const realAppDir = realpathSync.native(appDir);
+  console.log(
+    `Smoke paths: raw=${appDir} real=${realAppDir} preactRaw=${Bun.resolveSync("preact", appDir)} preactReal=${Bun.resolveSync("preact", realAppDir)} preactFw=${Bun.resolveSync("preact", join(appDir, "node_modules", "bloodjet", "src"))}`,
+  );
   const starterBuild = runCli(appDir, ["build"]);
   if (starterBuild.exitCode !== 0) {
     throw new Error(

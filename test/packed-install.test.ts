@@ -1,5 +1,15 @@
 import { afterAll, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -157,6 +167,21 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
 
   const bjCheckRes = runCmd([...starterCli, "check"], starterDir);
   expect(bjCheckRes.exitCode, bjCheckRes.stdout.toString() + bjCheckRes.stderr.toString()).toBe(0);
+
+  // Project opened through a symlink (POSIX) must build cleanly without loading two copies of Preact
+  if (process.platform !== "win32") {
+    const linkDir = join(base, "starter-link");
+    symlinkSync(starterDir, linkDir);
+    const linkCli = [process.execPath, join(linkDir, "node_modules", "bloodjet", "src", "cli.ts")];
+    for (const [cmd, cwd] of [
+      [[...starterCli, "build"], linkDir],
+      [[...linkCli, "build"], starterDir],
+      [[...linkCli, "build"], linkDir],
+    ] as [string[], string][]) {
+      const res = runCmd(cmd, cwd);
+      expect(res.exitCode, res.stdout.toString() + res.stderr.toString()).toBe(0);
+    }
+  }
 
   // dev + edit + clean stop from packed install
   const devPort = freePort();

@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
-import { lstatSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { options, type ComponentChildren, type VNode } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
 import { ASYNC_BAIL, renderServer } from "./ssr";
@@ -127,6 +127,24 @@ function detectRoutesCandidate(root: string): { dir: string; srcDir: string } | 
   return undefined;
 }
 
+function canonicalRoot(directory: string): string {
+  const abs = resolve(directory);
+  let real: string;
+  try {
+    real = realpathSync.native(abs);
+  } catch {
+    return abs;
+  }
+  try {
+    const realDir = realpathSync.native(import.meta.dir);
+    if (realDir !== import.meta.dir && realDir.startsWith(real + sep)) {
+      const suffix = realDir.slice(real.length);
+      if (import.meta.dir.endsWith(suffix)) return import.meta.dir.slice(0, -suffix.length);
+    }
+  } catch {}
+  return real;
+}
+
 /** Auto-detect site.tsx / src/site.tsx and/or routes/ / src/routes/ inside directory. */
 export function resolveSiteEntry(directory: string): {
   root: string;
@@ -134,9 +152,9 @@ export function resolveSiteEntry(directory: string): {
   srcDir: string;
   routesDir?: string;
 } {
-  const root = resolve(directory);
-  const rootEntry = root + "/site.tsx";
-  const srcEntry = root + "/src/site.tsx";
+  const root = canonicalRoot(directory);
+  const rootEntry = join(root, "site.tsx");
+  const srcEntry = join(root, "src", "site.tsx");
   const hasRoot = statSync(rootEntry, { throwIfNoEntry: false })?.isFile() ?? false;
   const hasSrc = statSync(srcEntry, { throwIfNoEntry: false })?.isFile() ?? false;
   if (hasRoot && hasSrc) throw new Error(`Found both site.tsx and src/site.tsx in ${root}. Keep only one site entry.`);
@@ -145,7 +163,7 @@ export function resolveSiteEntry(directory: string): {
     throw new Error(`Could not find site.tsx or src/site.tsx (or routes/ / src/routes/) in ${root}`);
   }
   const entry = hasSrc ? srcEntry : hasRoot ? rootEntry : "";
-  const srcDir = hasSrc ? root + "/src" : routes ? routes.srcDir : root;
+  const srcDir = hasSrc ? join(root, "src") : routes ? routes.srcDir : root;
   return { root, entry, srcDir, routesDir: routes?.dir };
 }
 
