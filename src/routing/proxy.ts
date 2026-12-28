@@ -139,6 +139,33 @@ export function compileTrustProxy(cfg: TrustProxyConfig | boolean | undefined): 
   throw new Error("Site.trustProxy must be false, a hop count, header, CIDR[], or { cidrs, hops, header, host }");
 }
 
+function splitQuoted(input: string, sep: string): string[] | null {
+  const out: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inQuotes) {
+      if (ch === "\\") escaped = true;
+      else if (ch === '"') inQuotes = false;
+      continue;
+    }
+    if (ch === '"') inQuotes = true;
+    else if (ch === sep) {
+      out.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (inQuotes || escaped) return null;
+  out.push(input.slice(start));
+  return out;
+}
+
 function parseForwardedFor(val: string): string | null {
   const s = val.trim().replace(/^"|"$/g, "");
   if (!s || s.startsWith("_") || s.toLowerCase() === "unknown") return null;
@@ -199,10 +226,13 @@ export function resolveClient(req: Request, peerIp: string | undefined, trusted:
 
   if (trusted.header === "forwarded") {
     const fwd = req.headers.get("forwarded");
-    if (fwd) {
-      const items = fwd.split(",").map((part) => {
+    const rawItems = fwd ? splitQuoted(fwd, ",") : null;
+    if (rawItems) {
+      const items = rawItems.map((part) => {
         const rec: Record<string, string> = {};
-        for (const pair of part.split(";")) {
+        const pairs = splitQuoted(part, ";");
+        if (!pairs) return rec;
+        for (const pair of pairs) {
           const eq = pair.indexOf("=");
           if (eq === -1) continue;
           const k = pair.slice(0, eq).trim().toLowerCase();
