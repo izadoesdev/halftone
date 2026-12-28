@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import type { VNode } from "preact";
 import { tpl } from "../core/jsx-precompile";
+import { sanitizeHtml, sanitizeUrl } from "../core/sanitize-html";
 import { decodeEntities } from "../seo/markdown";
 
 export type TocEntry = { depth: number; id: string; text: string };
@@ -58,9 +59,6 @@ export class ContentSyntaxError extends LocatedError {
 
 export const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const IMAGE_EXT = /\.(?:png|jpe?g|webp|avif|gif|svg|ico)$/i;
-// Extra named entities attackers use to obfuscate javascript:/data: schemes in URL attributes.
-const URL_ENTITIES: Record<string, string> = { colon: ":", tab: "\t", newline: "\n" };
-
 export function lineAt(text: string, index: number, offset: number): number {
   let line = offset;
   for (let i = 0; i < index; i++) if (text.charCodeAt(i) === 10) line++;
@@ -142,36 +140,6 @@ export function parseFrontmatter(
   }
   assertSafeObject(parsed, filePath);
   return { data: parsed as Record<string, unknown>, body, bodyLine };
-}
-
-function decodeUrlEntities(input: string): string {
-  let out = input;
-  for (let pass = 0; pass < 3 && out.includes("&"); pass++) {
-    const next = decodeEntities(out).replace(
-      /&(?:#x([0-9a-f]+)|#(\d+)|(colon|tab|newline));?/gi,
-      (m, hex, dec, name) => {
-        const cp = hex ? parseInt(hex, 16) : dec ? parseInt(dec, 10) : 0;
-        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : (URL_ENTITIES[name?.toLowerCase()] ?? m);
-      },
-    );
-    if (next === out) break;
-    out = next;
-  }
-  return out;
-}
-
-function sanitizeUrl(raw: string, isImage: boolean): string | null {
-  const decoded = decodeUrlEntities(raw).trim();
-  const compact = decoded.replace(/[\x00-\x1f\x7f\s]+/g, "");
-  if (!compact || compact.startsWith("\\")) return null;
-  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1].toLowerCase();
-  if (!scheme) return decoded;
-  if (isImage) {
-    return /^https?$/.test(scheme) || /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,/i.test(compact)
-      ? decoded
-      : null;
-  }
-  return /^(?:https?|mailto|tel)$/.test(scheme) ? decoded : null;
 }
 
 function relInside(dir: string, target: string): string | null {
@@ -256,37 +224,46 @@ function rewriteLinksAndImages(
   norm: string,
   options: RenderMarkdownOptions | undefined,
   state: SharedParseState,
+  allowHtml: boolean,
 ): string {
-  return html.replace(/<(a|img)\s([^>]*?)\s*\/?>/gi, (_, rawTag: string, attrs: string) => {
-    const isImg = rawTag.toLowerCase() === "img";
-    const attrRe = isImg
-      ? /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
-      : /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
-    let isLocal = false;
-    const next = attrs
-      .replace(attrRe, (__, dq?: string, sq?: string, bare?: string) => {
-        const safe = sanitizeUrl(dq ?? sq ?? bare ?? "", isImg);
-        if (!safe) return "";
-        if (!isImg) {
-          if (/^(?:\/|\.\.?\/|#)/.test(safe)) state.links.push(safe);
-          return `href="${Bun.escapeHTML(safe)}"`;
+  const onLink = (safe: string) => {
+    if (/^(?:\/|\.\.?\/|#)/.test(safe)) state.links.push(safe);
+  };
+  const onImage = (safe: string, el: HTMLRewriterTypes.Element) => {
+    const idx = norm.indexOf(safe);
+    const resolved = resolveLocalImage(safe, {
+      ...options,
+      line: idx >= 0 ? lineAt(norm, idx, options?.lineOffset ?? 1) : undefined,
+    });
+    state.images.push(resolved.url);
+    el.setAttribute("src", resolved.url);
+    if (resolved.local && !el.hasAttribute("loading")) el.setAttribute("loading", "lazy");
+    if (resolved.local && !el.hasAttribute("data-avif")) el.setAttribute("data-avif", "");
+  };
+  if (allowHtml) return sanitizeHtml(html, { onLink, onImage });
+  return new HTMLRewriter()
+    .on("a", {
+      element(el) {
+        const raw = el.getAttribute("href");
+        if (raw === null) return;
+        const safe = sanitizeUrl(raw, false);
+        if (!safe) el.removeAttribute("href");
+        else {
+          el.setAttribute("href", safe);
+          onLink(safe);
         }
-        const idx = norm.indexOf(safe);
-        const resolved = resolveLocalImage(safe, {
-          ...options,
-          line: idx >= 0 ? lineAt(norm, idx, options?.lineOffset ?? 1) : undefined,
-        });
-        isLocal = resolved.local;
-        state.images.push(resolved.url);
-        return `src="${Bun.escapeHTML(resolved.url)}"`;
-      })
-      .trim();
-    if (!isImg) return next ? `<a ${next}>` : "<a>";
-    if (!next) return "<img/>";
-    const loading = isLocal && !/\bloading=/i.test(next) ? ' loading="lazy"' : "";
-    const avif = isLocal && !/\bdata-avif\b/i.test(next) ? ' data-avif=""' : "";
-    return `<img ${next}${loading}${avif}/>`;
-  });
+      },
+    })
+    .on("img", {
+      element(el) {
+        const raw = el.getAttribute("src");
+        if (raw === null) return;
+        const safe = sanitizeUrl(raw, true);
+        if (!safe) el.removeAttribute("src");
+        else onImage(safe, el);
+      },
+    })
+    .transform(html);
 }
 
 export function renderMarkdownHtml(
@@ -349,8 +326,7 @@ export function renderMarkdownHtml(
   }
 
   html = injectHeadingIds(html, state);
-  if (allowHtml) html = html.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-  html = rewriteLinksAndImages(html, norm, options, state);
+  html = rewriteLinksAndImages(html, norm, options, state, allowHtml);
 
   if (maths.length) {
     html = html

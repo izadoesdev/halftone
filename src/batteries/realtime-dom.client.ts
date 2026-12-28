@@ -19,8 +19,9 @@ type LivePayload = { action?: string; target?: string; html?: string; text?: unk
 
 export function apply(el: HTMLElement, mode: string, max: number | undefined, payload: unknown) {
   const obj = payload as LivePayload | null | undefined;
-  if (mode === "text") {
-    el.textContent = typeof payload === "string" ? payload : ((obj?.text ?? payload ?? "") as string);
+  const isStr = typeof payload === "string";
+  if (mode === "text" || isStr) {
+    el.textContent = isStr ? payload : ((obj?.text ?? payload ?? "") as string);
     return;
   }
 
@@ -31,7 +32,7 @@ export function apply(el: HTMLElement, mode: string, max: number | undefined, pa
     return;
   }
 
-  const html = typeof payload === "string" ? payload : (obj?.html ?? "");
+  const html = obj?.html ?? "";
   const fragment = parseSafeFragment(html);
   if (action === "replace" && target) {
     target.replaceWith(fragment);

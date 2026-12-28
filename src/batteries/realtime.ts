@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { RedisClient } from "bun";
 import type { ComponentChildren } from "preact";
 import type { RealtimeServer } from "../index";
+import { sanitizeHtml } from "../core/sanitize-html";
 import { renderServer } from "../render/ssr";
 import { compareIds } from "./realtime-dom.client";
 import type { RedisBridge } from "./realtime-redis";
@@ -226,6 +227,18 @@ function removeFromSetMap<V>(map: Map<string, Set<V>>, key: string, value: V) {
   if (set?.delete(value) && !set.size) {
     map.delete(key);
   }
+}
+
+function sanitizeHtmlObject(data: unknown): unknown {
+  if (
+    data &&
+    typeof data === "object" &&
+    !Array.isArray(data) &&
+    typeof (data as { html?: unknown }).html === "string"
+  ) {
+    return { ...(data as Record<string, unknown>), html: sanitizeHtml((data as { html: string }).html) };
+  }
+  return data;
 }
 
 function messageFrame(channel: string, id: string, serializedData: string): string {
@@ -743,6 +756,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     topic: string,
     data: unknown,
     pubOpts?: PublishOptions,
+    trustedHtml = false,
   ): Promise<string> {
     const idemKey = pubOpts?.idempotencyKey;
     if (idemKey) {
@@ -758,7 +772,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       }
     }
 
-    const serialized = JSON.stringify(data);
+    const serialized = JSON.stringify(trustedHtml ? data : sanitizeHtmlObject(data));
     const cap = def.opts.history ?? 0;
     const fallbackId = `${epoch}-${++seq}`;
     const bridge = await getRedis();
@@ -812,7 +826,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       }
       if (++conn.inFlight >= 8 && !ws.isPaused) ws.pause();
       const reply = (payload: unknown) => {
-        if (conn.open) ws.send(JSON.stringify({ t: "m", c: channel, d: payload }));
+        if (conn.open) ws.send(JSON.stringify({ t: "m", c: channel, d: sanitizeHtmlObject(payload) }));
       };
       void Promise.resolve()
         .then(() => def.opts.onMessage!({ auth: conn.auth, params, data: frame.d, connId: conn.id, reply }))
@@ -1055,7 +1069,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
             ...(pubOpts?.action && { action: pubOpts.action }),
             ...(pubOpts?.target && { target: pubOpts.target }),
           };
-          return publishTopic(def, topic(params), payload, pubOpts);
+          return publishTopic(def, topic(params), payload, pubOpts, true);
         },
         revoke: (params, userId) => rt.revoke({ channel: topic(params), userId }),
         subscribers: (params) => {

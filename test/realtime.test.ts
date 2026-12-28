@@ -1451,3 +1451,126 @@ describe("bloodjet/realtime periodic auth recheck (default-on, WS+SSE, rotation 
     }
   });
 });
+
+test("F-02: { html } is allowlist-sanitized in real Chromium while plain strings and publishHtml(vnode) app JSX stay untouched", async () => {
+  const { h } = await import("preact");
+  const { launchChrome } = await import("./_chrome");
+  const dir = makeDir();
+  mkdirSync(join(dir, "api"), { recursive: true });
+  writeFileSync(
+    join(dir, "channels.ts"),
+    `import { createRealtime } from ${JSON.stringify(process.cwd() + "/src/batteries/realtime")};
+export const rt = createRealtime();
+export const feed = rt.channel<{ id: string }, any>("feed:[id]", { public: true, history: 10 });
+`,
+  );
+  writeFileSync(
+    join(dir, "api/push.ts"),
+    `import { h } from "preact";
+import { feed } from "../channels";
+export async function POST(req: Request) {
+  const body = await req.json();
+  if (body.kind === "obj") await feed.publish({ id: "1" }, { html: body.html });
+  else if (body.kind === "str") await feed.publish({ id: "1" }, body.text);
+  else if (body.kind === "jsx") {
+    await feed.publishHtml(
+      { id: "1" },
+      h("div", { id: "appjsx" }, h("iframe", { src: "https://www.youtube.com/embed/x" }), h("a", { href: "sms:123" }, "Call")),
+    );
+  }
+  return Response.json({ ok: true });
+}
+`,
+  );
+  writeFileSync(
+    join(dir, "site.tsx"),
+    `import type { Site } from ${JSON.stringify(process.cwd() + "/src/index")};
+import { Live } from ${JSON.stringify(process.cwd() + "/src/batteries/realtime")};
+import { rt, feed } from "./channels";
+export default {
+  realtime: rt,
+  pages: [
+    { path: "/", body: <main><h1>Home</h1></main> },
+    {
+      path: "/live/",
+      body: (
+        <main>
+          <script dangerouslySetInnerHTML={{ __html: "window.__xss = [];" }} />
+          <Live channel={feed} params={{ id: "1" }} mode="update"><p id="init">Ready</p></Live>
+        </main>
+      ),
+    },
+  ],
+} satisfies Site;
+`,
+  );
+  await publish(dir, { json: true });
+  const srv = await start(dir, 0);
+  const chrome = await launchChrome();
+  try {
+    // 1. Verify plain strings & publishHtml JSX on the wire via SSE rewind
+    const post = (body: unknown) =>
+      fetch(`${srv.url.origin}/api/push`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: srv.url.origin },
+        body: JSON.stringify(body),
+      });
+
+    const ver = (await (await fetch(`${chrome.httpBase}/json/version`)).json()) as { webSocketDebuggerUrl: string };
+    const bws = new WebSocket(ver.webSocketDebuggerUrl);
+    await new Promise<void>((r) => (bws.onopen = () => r()));
+    let seq = 1;
+    const pend = new Map<number, (v: any) => void>();
+    bws.onmessage = (e) => {
+      const m = JSON.parse(String(e.data));
+      if (m.id && pend.has(m.id)) {
+        pend.get(m.id)!(m);
+        pend.delete(m.id);
+      }
+    };
+    const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) =>
+      new Promise<any>((res, rej) => {
+        const id = seq++;
+        pend.set(id, (m) => (m.error ? rej(new Error(m.error.message)) : res(m.result)));
+        bws.send(JSON.stringify(sessionId ? { id, sessionId, method, params } : { id, method, params }));
+      });
+    const { targetId } = await send("Target.createTarget", { url: `${srv.url.origin}/live/` });
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    const ev = async <T = any>(expression: string) =>
+      (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)).result
+        ?.value as T;
+
+    while ((await ev<string>("document.readyState")) !== "complete") await Bun.sleep(20);
+    await Bun.sleep(150);
+
+    // Attack: untrusted { html } with mXSS + onerror + svg + iframe
+    await post({
+      kind: "obj",
+      html: '<p id="s1">Safe1</p><img src="x" onerror="window.__xss.push(1)"><svg onload="window.__xss.push(2)"></svg><noscript><p title="</noscript><img src=x onerror=window.__xss.push(3)>"></noscript><iframe srcdoc="<script>parent.__xss.push(4)</script>"></iframe>',
+    });
+    while (!(await ev<boolean>("Boolean(document.getElementById('s1'))"))) await Bun.sleep(20);
+    await Bun.sleep(150);
+    expect(await ev<number[]>("window.__xss")).toEqual([]);
+
+    // Plain string containing <script> and < must arrive verbatim as text, never truncated or executed
+    await post({ kind: "str", text: "use the <script> tag & if a<b" });
+    while (
+      (await ev<string>("document.querySelector('[data-live-id]').textContent")) !== "use the <script> tag & if a<b"
+    ) {
+      await Bun.sleep(20);
+    }
+    expect(await ev<number[]>("window.__xss")).toEqual([]);
+
+    // App JSX via publishHtml() preserves trusted <iframe> and sms: link
+    await post({ kind: "jsx" });
+    while (!(await ev<boolean>("Boolean(document.getElementById('appjsx'))"))) await Bun.sleep(20);
+    const jsxHtml = await ev<string>("document.getElementById('appjsx').innerHTML");
+    expect(jsxHtml).toContain("youtube.com/embed/x");
+    expect(jsxHtml).toContain('href="sms:123"');
+    bws.close();
+  } finally {
+    await chrome.close();
+    await srv.stop(true);
+    void h;
+  }
+});

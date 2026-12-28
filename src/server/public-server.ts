@@ -76,3 +76,5 @@ export {
 } from "../core/ssrf";
 
 export { isDraining, onShutdown, type ShutdownHook } from "./shutdown";
+
+export { sanitizeHtml, sanitizeUrl, type SanitizeHtmlHooks } from "../core/sanitize-html";

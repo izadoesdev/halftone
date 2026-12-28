@@ -761,3 +761,73 @@ test("defineCollection parallel reads preserve sorted order, deterministic dupli
   });
   expect((await ext.all()).map((e) => e.slug)).toEqual(["a", "b", "c"]);
 });
+
+test("F-05: strict allowlist sanitizeHtml blocks all mXSS/HTML vectors and warns in dev mode", async () => {
+  const { sanitizeHtml } = await import("../src/content/index");
+  const payloads = [
+    '<a title=">" href="javascript:alert(1)">click</a>',
+    '<a href="&#106;avascript:alert(1)">ent</a>',
+    '<form action="javascript:alert(1)"><button formaction="javascript:alert(1)">go</button></form>',
+    '<math href="javascript:alert(1)"><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=x onerror=alert(1)&gt;"></style></table></mtext></math>',
+    '<svg><a><animate attributeName="href" values="javascript:alert(1)" /></a><style><img src=x onerror=alert(1)></style></svg>',
+    '<noscript><p title="</noscript><img src=x onerror=alert(1)>"></noscript>',
+    '<title><p title="</title><img src=x onerror=alert(1)>"></title>',
+    "<!--><img src=x onerror=alert(1)>-->",
+    "<!-- --!><img src=x onerror=alert(1)>-->",
+    '<xmp><p title="</xmp><img src=x onerror=alert(1)>"></xmp>',
+    '<![CDATA[ x="><img src=x onerror=alert(1)>]]>',
+    "<select><style></select><img src=x onerror=alert(1)></style>",
+    '<noembed><p title="</noembed><img src=x onerror=alert(1)>"></noembed>',
+    '<iframe><p title="</iframe><img src=x onerror=alert(1)>"></iframe>',
+    "<scr<script></script>ipt>alert(1)</script><img src=x onerror=alert(1)>",
+    '<meta http-equiv="refresh" content="0;url=javascript:alert(1)">',
+    "<style>body{background:url(//evil.test)}</style><link rel=stylesheet href=//evil.test/x.css>",
+  ];
+  const warns: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...a: unknown[]) => warns.push(a.map(String).join(" "));
+  try {
+    const badTags = new Set([
+      "script",
+      "style",
+      "svg",
+      "math",
+      "iframe",
+      "object",
+      "embed",
+      "base",
+      "meta",
+      "link",
+      "noscript",
+      "title",
+      "xmp",
+      "noembed",
+      "select",
+      "form",
+      "button",
+      "input",
+    ]);
+    for (const input of payloads) {
+      const out = renderMarkdown(input, { allowHtml: true }).html;
+      const found: string[] = [];
+      new HTMLRewriter()
+        .on("*", {
+          element(el) {
+            if (badTags.has(el.tagName.toLowerCase())) found.push("tag:" + el.tagName);
+            for (const [k, v] of el.attributes) {
+              if (/^on/i.test(k)) found.push("attr:" + k);
+              if (/^(?:href|src|action|formaction)$/i.test(k) && /javascript:/i.test(v)) found.push("url:" + k);
+            }
+          },
+        })
+        .transform(out);
+      expect(found).toEqual([]);
+    }
+    expect(sanitizeHtml('<p class="ok"><strong id="x">Hi</strong> <a href="https://example.com">link</a></p>')).toBe(
+      '<p class="ok"><strong id="x">Hi</strong> <a href="https://example.com">link</a></p>',
+    );
+    expect(warns.some((w) => w.includes("[bloodjet/sanitize] Removed"))).toBe(true);
+  } finally {
+    console.warn = origWarn;
+  }
+});

@@ -34,3 +34,5 @@ export async function checkLinks(
   const mod = await import("./links");
   return mod.checkLinks(collections, extraRoutes);
 }
+
+export { sanitizeHtml, sanitizeUrl, type SanitizeHtmlHooks } from "../core/sanitize-html";
