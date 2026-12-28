@@ -343,3 +343,76 @@ test("lazy startup compresses on first request when .bloodjet-cache is missing w
   expect(r2.status).toBe(304);
   expect(r2.headers.get("etag")).toBe(etag1);
 });
+
+test("byte-limited static store evicts with compressed copies, serves Range/304 from disk, 404s missing/replaced pages, and preserves old hashed assets", async () => {
+  await Bun.write(join(root, "style.css"), `body { color: #111; } /* ${"a".repeat(12_000)} */`);
+  await Bun.write(
+    join(root, "site.tsx"),
+    `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+export default {
+  origin: "https://budget.example",
+  style: "./style.css",
+  inlineStyles: false,
+  pages: [
+    { path: "/", og: false, meta: { title: "Home v1" }, body: <main><h1>Home v1</h1><p>${"home ".repeat(400)}</p></main> },
+    { path: "/p1/", og: false, meta: { title: "P1 v1" }, body: <main><h1>P1 v1</h1><p>${"page1 ".repeat(400)}</p></main> },
+    { path: "/p2/", og: false, meta: { title: "P2 v1" }, body: <main><h1>P2 v1</h1><p>${"page2 ".repeat(400)}</p></main> },
+    { path: "/p3/", og: false, meta: { title: "P3 v1" }, body: <main><h1>P3 v1</h1><p>${"page3 ".repeat(400)}</p></main> },
+  ],
+} satisfies Site;
+`,
+  );
+  await publish(root, { json: true });
+  const homeHtml = await Bun.file(join(root, "dist/index.html")).text();
+  const oldCssPath = homeHtml.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
+
+  // Small budget (~24 KiB) forces eviction once compressed variants are built across multiple pages.
+  using srv = await start(root, 0, false, { staticCacheBytes: 24_576 });
+
+  // Visit all pages + CSS so earlier entries are evicted from the byte-limited store.
+  for (const p of ["/", "/p1/", "/p2/", "/p3/", oldCssPath]) {
+    const r = await fetch(new URL(p, srv.url), { headers: { "Accept-Encoding": "br, gzip" } });
+    expect(r.status).toBe(200);
+    await r.arrayBuffer();
+  }
+
+  // Reloading an evicted page from disk supports Range (206) and If-None-Match (304).
+  const rRange = await fetch(new URL("/p1/", srv.url), {
+    headers: { "Accept-Encoding": "identity", Range: "bytes=0-14" },
+  });
+  expect(rRange.status).toBe(206);
+  expect(await rRange.text()).toBe("<!doctype html>");
+  const p1Full = await fetch(new URL("/p1/", srv.url), { headers: { "Accept-Encoding": "br" } });
+  const p1Etag = p1Full.headers.get("etag")!;
+  await p1Full.arrayBuffer();
+  // Push /p1/ back out of the 16 KiB store by reading the other pages + CSS, then check 304 on disk reload.
+  for (const p of ["/p2/", "/p3/", oldCssPath]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  const r304 = await fetch(new URL("/p1/", srv.url), {
+    headers: { "Accept-Encoding": "br", "If-None-Match": p1Etag },
+  });
+  expect(r304.status).toBe(304);
+
+  // Deleting an evicted file from dist/ answers 404, not 500.
+  for (const p of ["/p1/", "/p3/", oldCssPath]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  await rmSafe(join(root, "dist/p2/index.html"));
+  const rMissing = await fetch(new URL("/p2/", srv.url));
+  expect(rMissing.status).toBe(404);
+
+  // Replacing dist/ with a new build while the server runs:
+  // 1) An evicted hashed asset from the old build still serves 200 via prev-assets.
+  // 2) An evicted HTML page refuses to serve the new build's file (answers 404, never mixes builds).
+  for (const p of ["/p1/", "/p3/", "/"]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  await Bun.write(join(root, "style.css"), `body { color: #222; } /* ${"b".repeat(12_000)} */`);
+  await Bun.write(join(root, "site.tsx"), (await Bun.file(join(root, "site.tsx")).text()).replaceAll("v1", "v2"));
+  await publish(root, { json: true });
+
+  const oldCssRes = await fetch(new URL(oldCssPath, srv.url), { headers: { "Accept-Encoding": "br" } });
+  expect(oldCssRes.status).toBe(200);
+  expect(await oldCssRes.text()).toContain("color:#111");
+
+  // Evict /p1/ then request it — must NOT serve "P1 v2" from the new dist/.
+  for (const p of ["/p3/", "/"]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  const mixedRes = await fetch(new URL("/p1/", srv.url));
+  expect(mixedRes.status).toBe(404);
+  expect(await mixedRes.text()).not.toContain("P1 v2");
+});

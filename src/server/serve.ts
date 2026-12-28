@@ -1,10 +1,11 @@
 import { loadBuiltCssModules } from "../styles/loaded-css";
+import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { assetPrefix, errorOutputs, type Files, manifestPath, mapPool, mdPagePath } from "../core/constants";
 import { redactError } from "../core/internal";
 import type { ClientInfo } from "../core/request-scope";
-import { asset, fileHeaders, httpCache, readRawAsset, uncached } from "../http/delivery";
+import { asset, fileHeaders, httpCache, type RawAsset, readRawAsset, uncached } from "../http/delivery";
 import { notFound, type Site } from "../index";
 import { mdHeaders } from "../render/head";
 import { isPrefetchRequest } from "../render/navigation";
@@ -90,10 +91,13 @@ type FixedEntry = {
   /** A built file no middleware protects. */
   open?: boolean;
 };
-type DiskEntry = { name: string; path: string; page: boolean };
+type DiskEntry = { name: string; path: string; page: boolean; size: number; mtimeNs: bigint; ino: bigint };
 type StaticGuard = ReturnType<typeof createStaticGuard>;
 type AssetHandler = (req: Request) => Response | Promise<Response>;
+type StaticSlot<T> = { raw?: RawAsset; ready?: T; pending?: Promise<T | null>; bytes: number };
 const utf8 = new TextDecoder();
+const STATIC_CACHE_BYTES = 24 * 1024 * 1024;
+const ENTRY_OVERHEAD = 4096;
 
 function loadOnce<T>(load: () => Promise<T>): () => T | Promise<T> {
   let ready: T | undefined;
@@ -139,23 +143,39 @@ function hasFileRouteEndpoints(routesDir?: string): boolean {
   return false;
 }
 
+function walkDistDir(dir: string, rel: string, out: { name: string; size: number; mtimeNs: bigint; ino: bigint }[]) {
+  for (const d of readdirSync(dir, { withFileTypes: true })) {
+    if (d.name[0] === "." && !(rel === "" && d.name === ".well-known")) continue;
+    const childRel = rel ? `${rel}/${d.name}` : d.name;
+    const full = `${dir}/${d.name}`;
+    if (d.isDirectory() || (d.isSymbolicLink() && statSync(full, { throwIfNoEntry: false })?.isDirectory())) {
+      walkDistDir(full, childRel, out);
+    } else {
+      const st = statSync(full, { bigint: true, throwIfNoEntry: false });
+      if (st?.isFile()) out.push({ name: childRel, size: Number(st.size), mtimeNs: st.mtimeNs, ino: st.ino });
+    }
+  }
+}
+
 function scanDistEntries(files: Files | undefined, dir: string | undefined, trailingSlash: boolean) {
   const allDisk = new Set<string>();
   const diskEntries: DiskEntry[] = [];
-  const rawNames = files
-    ? [...files.keys()].filter((k) => k !== manifestPath).map((k) => k.slice(1))
-    : [
-        ...new Bun.Glob("**/*").scanSync({ cwd: dir! }),
-        ...new Bun.Glob(".well-known/**/*").scanSync({ cwd: dir! }),
-      ].map((n) => n.replaceAll("\\", "/"));
-  for (const name of rawNames) {
-    const nfcName = /[^\x00-\x7f]/.test(name) ? name.normalize("NFC") : name;
+  const items: { name: string; size: number; mtimeNs: bigint; ino: bigint }[] = [];
+  if (files) {
+    for (const [k, f] of files) {
+      if (k !== manifestPath) items.push({ name: k.slice(1), size: f.size, mtimeNs: 0n, ino: 0n });
+    }
+  } else {
+    walkDistDir(dir!, "", items);
+  }
+  for (const item of items) {
+    const nfcName = /[^\x00-\x7f]/.test(item.name) ? item.name.normalize("NFC") : item.name;
     const key = "/" + nfcName;
     if (key === manifestPath) continue;
     allDisk.add(key);
     if (errorOutputs.has(key)) continue;
     const page = nfcName === "index.html" || nfcName.endsWith("/index.html");
-    diskEntries.push({ name, path: page ? outputToPath(key, trailingSlash) : key, page });
+    diskEntries.push({ ...item, path: page ? outputToPath(key, trailingSlash) : key, page });
   }
   return { allDisk, diskEntries };
 }
@@ -248,12 +268,119 @@ function registerDynamicRoutes(
   return dynamic;
 }
 
+function createStaticStore(
+  maxBytes: number,
+  dir: string | undefined,
+  files: Files | undefined,
+  cache: Parameters<typeof asset>[0],
+  localAssetPrefix: string,
+  tryPrev: (req: Request, path: string) => Promise<Response | undefined>,
+  fallback: AssetHandler,
+) {
+  const lru = new Map<StaticSlot<unknown>, number>();
+  let used = 0;
+  let evicting = false;
+
+  const touch = (slot: StaticSlot<unknown>) => {
+    lru.delete(slot);
+    lru.set(slot, slot.bytes);
+  };
+  const put = <T>(slot: StaticSlot<T>, bytes: number, raw?: RawAsset, ready?: T): boolean => {
+    if (slot.bytes) {
+      used -= slot.bytes;
+      lru.delete(slot);
+      slot.bytes = 0;
+    }
+    slot.raw = undefined;
+    slot.ready = undefined;
+    if (bytes > maxBytes) return false;
+    while (used + bytes > maxBytes && lru.size > 0) {
+      const old = lru.keys().next().value!;
+      lru.delete(old);
+      used -= old.bytes;
+      old.bytes = 0;
+      old.raw = undefined;
+      old.ready = undefined;
+      evicting = true;
+    }
+    slot.raw = raw;
+    slot.ready = ready;
+    slot.bytes = bytes;
+    used += bytes;
+    lru.set(slot, bytes);
+    return true;
+  };
+  const readDisk = async (entry: DiskEntry): Promise<RawAsset | null> => {
+    if (files) {
+      const b = files.get("/" + entry.name);
+      return b ? readRawAsset(b) : null;
+    }
+    const full = `${dir}/${entry.name}`;
+    const st = statSync(full, { bigint: true, throwIfNoEntry: false });
+    const hashed = entry.path.startsWith(localAssetPrefix);
+    if (
+      !st?.isFile() ||
+      Number(st.size) !== entry.size ||
+      (!hashed && (st.ino !== entry.ino || st.mtimeNs !== entry.mtimeNs))
+    ) {
+      return null;
+    }
+    try {
+      const raw = await readRawAsset(Bun.file(full));
+      return raw.bytes.byteLength === entry.size ? raw : null;
+    } catch {
+      return null;
+    }
+  };
+  const buildAsset = async (raw: RawAsset, hdrs: Record<string, string>) => {
+    let extra = 0;
+    const counted: Parameters<typeof asset>[0] = cache
+      ? {
+          quality: cache.quality,
+          async read(source: string, ext: string) {
+            const hit = await cache.read(source, ext);
+            extra += hit ? hit.bytes.byteLength : raw.bytes.byteLength;
+            return hit;
+          },
+        }
+      : undefined;
+    const handler = await asset(counted, raw, hdrs, 200);
+    return { handler, bytes: raw.bytes.byteLength + extra + ENTRY_OVERHEAD };
+  };
+  const miss = async (entry: DiskEntry, req: Request) =>
+    (entry.path.startsWith(localAssetPrefix) ? await tryPrev(req, entry.path) : undefined) ?? fallback(req);
+  const access = <T>(
+    entry: DiskEntry,
+    slot: StaticSlot<T>,
+    build: (raw: RawAsset) => Promise<{ value: T; bytes: number }>,
+  ) => {
+    return (): T | Promise<T | null> => {
+      if (slot.ready !== undefined) {
+        if (evicting) touch(slot);
+        return slot.ready;
+      }
+      return (slot.pending ??= (async () => {
+        const raw = slot.raw ?? (await readDisk(entry));
+        if (!raw) return null;
+        const built = await build(raw);
+        put(slot, built.bytes, undefined, built.value);
+        return built.value;
+      })().finally(() => {
+        slot.pending = undefined;
+      }));
+    };
+  };
+  return { put, buildAsset, miss, access, canPrewarm: (bytes: number) => used + bytes <= maxBytes };
+}
+
 async function registerStaticFiles(
   diskEntries: DiskEntry[],
   allDisk: Set<string>,
   fixedMap: Map<string, FixedEntry>,
   routes: Record<string, Record<string, RouteFn>>,
   useNativeRoutes: boolean,
+  dir: string | undefined,
+  files: Files | undefined,
   blob: (p: string) => Blob | undefined,
   cache: Parameters<typeof asset>[0],
   config: ResolvedConfig,
@@ -261,6 +388,9 @@ async function registerStaticFiles(
   origin: string | undefined,
   detector: SiteRuntime["detector"],
   guard: StaticGuard,
+  tryPrev: (req: Request, path: string) => Promise<Response | undefined>,
+  fallback: AssetHandler,
+  maxStaticBytes: number,
   slimStatic?: (
     path: string,
     file: Blob,
@@ -268,6 +398,7 @@ async function registerStaticFiles(
     full: (req: Request) => Response,
   ) => AssetHandler,
 ) {
+  const store = createStaticStore(maxStaticBytes, dir, files, cache, config.localAssetPrefix, tryPrev, fallback);
   const setGet = (path: string, handler: AssetHandler) => {
     fixedMap.set(path, { methods: { GET: guard.wrap(path, handler) }, open: !guard.hit(path) });
     if (useNativeRoutes) {
@@ -281,61 +412,86 @@ async function registerStaticFiles(
   const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
   const varyToken = detector ? "Accept, User-Agent" : "Accept";
   const negMd = new Map<string, AssetHandler>();
-  const mdItems = pending.filter((p) => p.name.endsWith(".md"));
-  if (mdItems.length) {
-    await mapPool(mdItems, 64, async ({ name, path }) => {
-      const raw = await readRawAsset(blob("/" + name)!);
-      const getPair = loadOnce(async () => {
-        const baseMd = {
-          ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
-          ...(await mdHeaders(mdPagePath(path, config.trailingSlash), utf8.decode(raw.bytes), {
-            config,
-            origin,
-            vary: varyToken,
-            llmsPath,
-            preview,
-            explicit: false,
-          })),
-        };
-        const [exp, neg] = await Promise.all([
-          asset(cache, raw, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }, 200),
-          asset(cache, raw, baseMd, 200),
-        ]);
-        return { exp, neg };
-      });
-      const pick =
-        (kind: "exp" | "neg"): AssetHandler =>
-        (req) => {
-          const p = getPair();
-          return p instanceof Promise ? p.then((h) => h[kind](req)) : p[kind](req);
-        };
-      negMd.set(path, pick("neg"));
-      setGet(path, pick("exp"));
+  const ogPrefix = config.localAssetPrefix + "og-";
+  const prewarm: { entry: DiskEntry; slot: StaticSlot<unknown>; tier: number }[] = [];
+
+  for (const entry of pending) {
+    if (!entry.name.endsWith(".md")) continue;
+    const { name, path } = entry;
+    const slot: StaticSlot<{ exp: AssetHandler; neg: AssetHandler }> = { bytes: 0 };
+    prewarm.push({ entry, slot, tier: 1 });
+    const getPair = store.access(entry, slot, async (raw) => {
+      const baseMd = {
+        ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
+        ...(await mdHeaders(mdPagePath(path, config.trailingSlash), utf8.decode(raw.bytes), {
+          config,
+          origin,
+          vary: varyToken,
+          llmsPath,
+          preview,
+          explicit: false,
+        })),
+      };
+      const [exp, neg] = await Promise.all([
+        store.buildAsset(raw, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }),
+        store.buildAsset(raw, baseMd),
+      ]);
+      return { value: { exp: exp.handler, neg: neg.handler }, bytes: exp.bytes + neg.bytes };
     });
+    const pick =
+      (kind: "exp" | "neg"): AssetHandler =>
+      (req) => {
+        const p = getPair();
+        return p instanceof Promise ? p.then((h) => (h ? h[kind](req) : store.miss(entry, req))) : p[kind](req);
+      };
+    negMd.set(path, pick("neg"));
+    setGet(path, pick("exp"));
   }
-  await mapPool(
-    pending.filter((p) => !p.name.endsWith(".md")),
-    64,
-    async ({ name, path, page }) => {
-      const twin = page ? toMarkdownPath(path) : undefined;
-      const paired = twin ? negMd.get(twin) : undefined;
+  for (const entry of pending) {
+    if (entry.name.endsWith(".md")) continue;
+    const { name, path, page } = entry;
+    const twin = page ? toMarkdownPath(path) : undefined;
+    const paired = twin ? negMd.get(twin) : undefined;
+    const slot: StaticSlot<AssetHandler> = { bytes: 0 };
+    prewarm.push({ entry, slot, tier: path.startsWith(ogPrefix) ? 2 : 0 });
+    const useSlim = Boolean(slimStatic && page && name.endsWith(".html"));
+    const getPage = store.access(entry, slot, async (raw) => {
       const hdrs = {
         ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
         ...(paired && twin ? { Vary: varyToken, Link: htmlLinkHeader(twin, config.basePath, llmsPath) } : {}),
       };
-      const raw = await readRawAsset(blob("/" + name)!);
-      const useSlim = Boolean(slimStatic && page && name.endsWith(".html"));
-      const pageH = lazyAsset(async () => {
-        const htmlH = await asset(cache, raw, hdrs, 200);
-        return useSlim ? slimStatic!(path, new Blob([raw.bytes], { type: raw.type }), hdrs, htmlH) : htmlH;
-      });
-      setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : pageH(req)) : pageH);
-      if (useNativeRoutes && page && path !== "/") {
-        const nativeRedir = guard.native(path, redirect, origin);
-        routes[wirePath(path).slice(0, -1)] = { GET: (req, srv) => nativeRedir(req, srv!) };
-      }
-    },
-  );
+      const built = await store.buildAsset(raw, hdrs);
+      return {
+        value: useSlim
+          ? slimStatic!(path, new Blob([raw.bytes], { type: raw.type }), hdrs, built.handler)
+          : built.handler,
+        bytes: built.bytes + (useSlim ? raw.bytes.byteLength : 0),
+      };
+    });
+    const pageH: AssetHandler = (req) => {
+      const h = getPage();
+      return h instanceof Promise ? h.then((fn) => (fn ? fn(req) : store.miss(entry, req))) : h(req);
+    };
+    setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : pageH(req)) : pageH);
+    if (useNativeRoutes && page && path !== "/") {
+      const nativeRedir = guard.native(path, redirect, origin);
+      routes[wirePath(path).slice(0, -1)] = { GET: (req, srv) => nativeRedir(req, srv!) };
+    }
+  }
+
+  prewarm.sort((a, b) => a.tier - b.tier);
+  const toSnapshot: typeof prewarm = [];
+  let planned = 0;
+  for (const item of prewarm) {
+    const est = item.entry.size + ENTRY_OVERHEAD;
+    if (planned + est > maxStaticBytes) continue;
+    planned += est;
+    toSnapshot.push(item);
+  }
+  await mapPool(toSnapshot, 64, async ({ entry, slot }) => {
+    const raw = await readRawAsset(blob("/" + entry.name)!);
+    store.put(slot, raw.bytes.byteLength + ENTRY_OVERHEAD, raw);
+  });
 }
 
 function createPrevAssetLookup(
@@ -568,6 +724,8 @@ export interface AppHandlerOptions {
   unix?: string;
   /** Internal trusted header carrying the real peer IP from a local reverse proxy on a private socket. */
   internalPeerHeader?: string;
+  /** Internal byte budget for static asset raw+compressed store (defaults to 32 MiB). */
+  staticCacheBytes?: number;
 }
 
 export async function createAppHandler(options: AppHandlerOptions) {
@@ -701,6 +859,10 @@ export async function createAppHandler(options: AppHandlerOptions) {
     fixedMap,
   );
 
+  const prevDir =
+    root && !files ? resolve(root, Bun.env.PREVIOUS_ASSETS_DIR || ".bloodjet-cache/prev-assets") : undefined;
+  const tryPrev = createPrevAssetLookup(prevDir, config.localAssetPrefix, cache, preview);
+
   // Static assets never call app code unless middleware is installed.
   const userRoutes = middleware ? undefined : Object.values(routes);
   await registerStaticFiles(
@@ -709,6 +871,8 @@ export async function createAppHandler(options: AppHandlerOptions) {
     fixedMap,
     routes,
     useNativeRoutes,
+    dir,
+    files,
     blob,
     cache,
     config,
@@ -716,6 +880,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
     origin,
     detector,
     guard,
+    tryPrev,
+    fallback,
+    options.staticCacheBytes ?? STATIC_CACHE_BYTES,
     slimStatic,
   );
   if (useNativeRoutes && !routes[assetPrefix + "health"]) {
@@ -727,9 +894,6 @@ export async function createAppHandler(options: AppHandlerOptions) {
   const noRetry = html500?.replace(/<a data-retry href="">[^<]*<\/a>/, "");
   const serverError = (req?: Request) => statusResponse(500, req, req?.method === "GET" ? html500 : noRetry);
 
-  const prevDir =
-    root && !files ? resolve(root, Bun.env.PREVIOUS_ASSETS_DIR || ".bloodjet-cache/prev-assets") : undefined;
-  const tryPrev = createPrevAssetLookup(prevDir, config.localAssetPrefix, cache, preview);
   const fetchHttp = createHttpDispatcher(
     config,
     rules,
