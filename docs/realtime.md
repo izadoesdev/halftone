@@ -55,8 +55,9 @@ export async function POST(req: Request) {
 ## Auth, per-channel authorization, and revocation
 
 ```ts
+// Pass `session.get` directly from `bloodjet/session` (rolling/rotated Set-Cookie headers are forwarded automatically):
 export const rt = createRealtime<{ id: string; orgs: string[] }>({
-  auth: (_req, cookies) => verifySession(cookies.get("session")),
+  auth: session.get,
   recheckMs: 60_000, // optional periodic re-authorization
 });
 

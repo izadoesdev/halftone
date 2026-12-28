@@ -94,8 +94,10 @@ const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const EVENT_ID_RE = /^\d{1,20}-\d{1,20}$/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-function noStoreResponse(body: string | null, status: number, extra?: Dict): Response {
-  return new Response(body, { status, headers: { "Cache-Control": "no-store", ...extra } });
+function noStoreResponse(body: string | null, status: number, extra?: HeadersInit): Response {
+  const headers = new Headers(extra);
+  headers.set("Cache-Control", "no-store");
+  return new Response(body, { status, headers });
 }
 
 function isValidSegment(value: unknown): value is string {
@@ -601,6 +603,8 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
 
       const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
       const auth = opts.auth ? await opts.auth(req, cookies) : undefined;
+      const setCookies = cookies.toSetCookieHeaders();
+      const cookieHeaders = setCookies.length ? setCookies.map((v): [string, string] => ["Set-Cookie", v]) : undefined;
       const userId = extractUserId(auth);
       const conn: Connection = {
         id: Bun.randomUUIDv7(),
@@ -619,9 +623,12 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       if (/^websocket$/i.test(req.headers.get("upgrade") ?? "")) {
         const hasOpenChannel = defs.some((def) => def.opts.public || def.opts.authorize);
         if (opts.auth && auth == null && !hasOpenChannel) {
-          return noStoreResponse("Unauthorized", 401);
+          return noStoreResponse("Unauthorized", 401, cookieHeaders);
         }
-        const upgraded = server.upgrade(req, { data: { [socketTag]: true, conn } });
+        const upgraded = server.upgrade(req, {
+          data: { [socketTag]: true, conn },
+          ...(cookieHeaders ? { headers: cookieHeaders } : {}),
+        });
         return upgraded ? undefined : noStoreResponse("WebSocket upgrade failed", 400);
       }
 
@@ -634,7 +641,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         return noStoreResponse("Channel not found", 404);
       }
       if (!(await canJoin(hit.def, auth, hit.params, req))) {
-        return noStoreResponse(auth == null ? "Unauthorized" : "Forbidden", auth == null ? 401 : 403);
+        return noStoreResponse(auth == null ? "Unauthorized" : "Forbidden", auth == null ? 401 : 403, cookieHeaders);
       }
 
       server.timeout(req, 0);
@@ -667,7 +674,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
             );
           });
         },
-        { retryMs: 3000, backpressureLimit },
+        { retryMs: 3000, backpressureLimit, ...(cookieHeaders ? { headers: cookieHeaders } : {}) },
       );
     },
 

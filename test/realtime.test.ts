@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
 import { createRealtime, isAllowedOrigin, sse } from "../src/batteries/realtime";
+import { createSession } from "../src/batteries/session";
 import { connect } from "../src/batteries/realtime.client";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
@@ -912,5 +913,97 @@ export default {
     ]);
     expect(out.exitCode).toBe(0);
     expect(out.stdout.toString()).toContain("LOADED:[]");
+  });
+
+  test("createRealtime({ auth: session.get }) authenticates WS+SSE without a cast and forwards rotated Set-Cookie", async () => {
+    const oldSecret = "o".repeat(32);
+    const newSecret = "n".repeat(32);
+    type User = { id: string; room: string };
+    const oldSession = createSession<User>({ name: "sid", secrets: oldSecret });
+    const session = createSession<User>({ name: "sid", secrets: [newSecret, oldSecret] });
+
+    const mintCookies = new Bun.CookieMap();
+    await oldSession.set(
+      { cookies: mintCookies, request: new Request("http://127.0.0.1/") },
+      { id: "u1", room: "lobby" },
+    );
+    const oldCookiePair = mintCookies.toSetCookieHeaders()[0]!.split(";")[0]!;
+
+    const rt = createRealtime<User>({ auth: session.get });
+    const ch = rt.channel<{ room: string }, { text: string }>("room:[room]", {
+      authorize: ({ auth, params }) => !!auth && auth.room === params.room,
+    });
+    const s = serveRt(rt);
+    try {
+      // Unauthenticated SSE and WS are rejected with 401
+      const unauthSse = await fetch(`http://127.0.0.1:${s.server.port}/_bloodjet/rt?channel=room:lobby`);
+      expect(unauthSse.status).toBe(401);
+
+      // Authenticated SSE succeeds and receives rotated Set-Cookie (non-Secure on localhost HTTP)
+      const ac = new AbortController();
+      const sseRes = await fetch(`http://127.0.0.1:${s.server.port}/_bloodjet/rt?channel=room:lobby`, {
+        headers: { Cookie: oldCookiePair },
+        signal: ac.signal,
+      });
+      expect(sseRes.status).toBe(200);
+      const sseSetCookie = sseRes.headers.get("set-cookie") ?? "";
+      expect(sseSetCookie).toContain("sid=");
+      expect(sseSetCookie).not.toContain(oldCookiePair);
+      expect(sseSetCookie).not.toMatch(/;\s*Secure\b/i);
+      const rotatedPair = sseSetCookie.split(";")[0]!;
+      // New cookie verifies with newSecret-only session
+      const newOnly = createSession<User>({ name: "sid", secrets: newSecret });
+      expect(await newOnly.get(new Request("http://127.0.0.1/", { headers: { Cookie: rotatedPair } }))).toEqual({
+        id: "u1",
+        room: "lobby",
+      });
+      ac.abort();
+
+      // Authenticated WS handshake receives 101 Switching Protocols + rotated Set-Cookie
+      const rawHandshake = await new Promise<string>((resolve, reject) => {
+        let buf = "";
+        Bun.connect({
+          hostname: "127.0.0.1",
+          port: s.server.port!,
+          socket: {
+            open(sock) {
+              sock.write(
+                `GET /_bloodjet/rt HTTP/1.1\r\n` +
+                  `Host: 127.0.0.1:${s.server.port}\r\n` +
+                  `Upgrade: websocket\r\n` +
+                  `Connection: Upgrade\r\n` +
+                  `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
+                  `Sec-WebSocket-Version: 13\r\n` +
+                  `Cookie: ${oldCookiePair}\r\n\r\n`,
+              );
+            },
+            data(sock, chunk) {
+              buf += new TextDecoder().decode(chunk);
+              if (buf.includes("\r\n\r\n")) {
+                sock.end();
+                resolve(buf.split("\r\n\r\n")[0]!);
+              }
+            },
+            error(_sock, err) {
+              reject(err);
+            },
+          },
+        }).catch(reject);
+      });
+      expect(rawHandshake).toContain("101 Switching Protocols");
+      expect(rawHandshake).toMatch(/set-cookie:\s*sid=/i);
+
+      // End-to-end WS fanout using the rotated session cookie
+      const ws = openWs(`ws://127.0.0.1:${s.server.port}/_bloodjet/rt`, { Cookie: rotatedPair });
+      await ws.ready;
+      expect((await ws.nextJson()).t).toBe("hi");
+      ws.ws.send(JSON.stringify({ t: "j", c: "room:lobby" }));
+      expect((await ws.nextJson()).t).toBe("ok");
+      ch.publish({ room: "lobby" }, { text: "hello" });
+      expect((await ws.nextJson()).d).toEqual({ text: "hello" });
+      ws.ws.close();
+    } finally {
+      s.close();
+    }
   });
 });

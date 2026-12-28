@@ -62,7 +62,7 @@ export type WriteSessionOptions = {
 
 export type SessionManager<T = JsonObject> = {
   readonly name: string;
-  get(target: SessionTarget): Promise<T | null>;
+  get(target: SessionTarget, cookies?: CookieMapLike): Promise<T | null>;
   set(ctx: SessionContext, data: T, options?: WriteSessionOptions): Promise<void>;
   regenerate(ctx: SessionContext, data: T, options?: WriteSessionOptions): Promise<void>;
   clear(ctx: SessionContext, options?: { request?: Request }): Promise<void>;
@@ -475,9 +475,10 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions = {}
   return {
     name: config.name,
 
-    async get(target) {
+    async get(target, cookies) {
+      const effective: SessionTarget = target instanceof Request && cookies ? { cookies, request: target } : target;
       const nowMs = Date.now();
-      const current = await loadSession(target, nowMs);
+      const current = await loadSession(effective, nowMs);
       if (!current) return null;
 
       const { d, exp, abs, ephemeral, keyIndex, sid } = current;
@@ -492,12 +493,12 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions = {}
         }
       }
 
-      if ((shouldRoll || keyIndex > 0) && !(target instanceof Request)) {
+      if ((shouldRoll || keyIndex > 0) && !(effective instanceof Request)) {
         const effExp = shouldRoll ? nextExp : exp;
         const cookieVal = sid
           ? signSid(sid.token)
           : sealStateless({ d, exp: effExp, abs, eph: ephemeral ? 1 : undefined });
-        writeCookie(target, config, cookieVal, ephemeral ? undefined : secondsUntil(effExp, nowMs));
+        writeCookie(effective, config, cookieVal, ephemeral ? undefined : secondsUntil(effExp, nowMs));
       }
       return d;
     },
