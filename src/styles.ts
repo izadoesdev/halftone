@@ -847,7 +847,10 @@ export async function enhancePageCssFonts(
       const bad: [string, string][] = [];
       for (const [k, list] of map) {
         const fam = list[0]![0];
-        const hits = vals.filter((v) => v.includes(k));
+        // An unquoted name must be the whole entry (after a size in `font`), so "Roboto" skips "Roboto Mono".
+        const ef = fam.replace(/\W/g, "\\$&");
+        const name = `"${ef}"|'${ef}'|(?<=(?:^|,|\\)\\s|\\d(?:[a-z]+|%)\\s|\\/\\s*[\\d.]+\\s)\\s*)${ef}(?=\\s*(?:[,!]|$))`;
+        const hits = vals.filter((v) => new RegExp(name, "i").test(v));
         if (hits.length) refGroups.push(list);
         const fb = fam + " Fallback";
         if (haveFb.has(k) || existingFontHead?.includes(fb)) continue;
@@ -861,11 +864,7 @@ export async function enhancePageCssFonts(
           continue;
         }
         blocks.push(fm.formatFallbackFontFace(fb, ext.metrics));
-        const ef = fam.replace(/\W/g, "\\$&");
-        rules.push([
-          new RegExp(`(?:"${ef}"|'${ef}'|(?<![\\w-])${ef}(?![\\w-]))`, "gi"),
-          `'${fb.replace(/'/g, "\\'")}'`,
-        ]);
+        rules.push([new RegExp(name, "gi"), `'${fb.replace(/'/g, "\\'")}'`]);
       }
 
       let stored = blob;
@@ -940,7 +939,8 @@ export async function createPageStyles(options: {
       for (const [, p] of src.matchAll(/@import\s+(?:url\(\s*)?["'](\.[^"']+)["']/g))
         q.push(resolve(dirname(abs), p!.replace(/(?:\.css)?$/, ".css")));
       for (const bm of src.matchAll(/([^{};]+)\{([^}]*)\}/g)) {
-        if (!/^\s*@theme\b|(?:^|,)\s*(?::root|html|:host)\s*(?:,|$)/i.test(bm[1]!)) continue;
+        // Tailwind's @theme is skipped: it lands in a cascade layer, so Site.fonts still wins.
+        if (!/(?:^|,)\s*(?::root|html|:host)\s*(?:,|$)/i.test(bm[1]!)) continue;
         for (const dm of bm[2]!.matchAll(/(--[\w-]+)\s*:/g)) {
           const hit = vars.find((f) => f.variable === dm[1]);
           if (hit) {

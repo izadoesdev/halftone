@@ -1263,6 +1263,33 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     expect(warns[0]!.detail).toBe('Could not compute fallback font metrics for "LegacyFont" from "/unreadable.woff".');
   });
 
+  test("a font whose name starts another font's name leaves that font alone", async () => {
+    const dir = makeSiteDir("bj-css-font-prefix-");
+    mkdirSync(join(dir, "public"), { recursive: true });
+    const bytes = await Bun.file(HANKEN).bytes();
+    for (const f of ["base", "mono", "unused"]) writeFileSync(join(dir, `public/${f}.woff2`), bytes);
+    const face = (name: string, file: string) => `@font-face{font-family:"${name}";src:url("/${file}.woff2")}`;
+    writeFileSync(
+      join(dir, "style.css"),
+      face("Base", "base") +
+        face("Base Mono", "mono") +
+        face("Mono", "unused") +
+        'body{font-family:"Base",sans-serif}code{font-family:"Base Mono",monospace}' +
+        '.a{font:italic 700 14px/1.2 "Base Mono",monospace}.b{font-family:"Base"!important}',
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      'export default { style: "style.css", pages: [{ path: "/", meta: { title: "x" }, body: <h1>Hi</h1> }] };',
+    );
+    await publish(dir);
+    const html = (await Bun.file(join(dir, "dist/index.html")).text()).replaceAll('"', "").replaceAll("'", "");
+    expect(html).toContain("body{font-family:Base,Base Fallback,sans-serif}");
+    expect(html).toContain("code{font-family:Base Mono,Base Mono Fallback,monospace}");
+    expect(html).toContain("14px/1.2 Base Mono,Base Mono Fallback,monospace");
+    expect(html).toContain("font-family:Base,Base Fallback!important");
+    expect(html).not.toContain("href=/unused.woff2");
+  });
+
   test("Site.style overriding a Site.fonts CSS variable fails build naming both places and the fix", async () => {
     const dir = makeSiteDir("bj-font-var-clash-");
     writeFileSync(join(dir, "tokens.css"), '/* tokens */\n:root {\n  --font-display: "Hanken", serif;\n}\n');
