@@ -773,7 +773,32 @@ fn find_md_twin(table: RouteTable, key: [u8]) -> u64 {
     table.find(probe.view_of())
 }
 
+fn is_unsupported_http_version(rx: [u8]) -> bool {
+    let eol: u64 = 0
+    while eol < rx.len() && rx[eol] != 13u8 && rx[eol] != 10u8 {
+        eol = eol + 1
+    }
+    if eol < 9 { return false }
+    // Look for the last space in the request line; if followed by "HTTP/" and not "HTTP/1.0" or "HTTP/1.1", return true.
+    let sp = eol
+    while sp > 0 && rx[sp - 1] != 32u8 {
+        sp = sp - 1
+    }
+    if sp == 0 || eol - sp < 5 { return false }
+    if rx[sp] != 72u8 || rx[sp + 1] != 84u8 || rx[sp + 2] != 84u8 || rx[sp + 3] != 80u8 || rx[sp + 4] != 47u8 {
+        return false
+    }
+    if eol - sp == 8 && rx[sp + 5] == 49u8 && rx[sp + 6] == 46u8 && (rx[sp + 7] == 48u8 || rx[sp + 7] == 49u8) {
+        return false
+    }
+    true
+}
+
 fn handle_site_head(mut h: Site, head: http.RequestHead, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    if is_unsupported_http_version(rx) {
+        empty(mut tx, "505 HTTP Version Not Supported", "", date, true)
+        return
+    }
     let path = http.path_bytes(rx, head)
     let slot = if is_canonical_ascii_path(path) {
         h.table.find(path)
@@ -893,6 +918,7 @@ struct ChunkScanner {
     chunk_rem: u64 = 0,
     has_hex: bool = false,
     in_ext: bool = false,
+    saw_cr: bool = false,
 }
 
 fn chunk_scanner_new() -> ChunkScanner {
@@ -927,7 +953,7 @@ fn chunk_feed(mut s: ChunkScanner, data: [u8]) -> u64 {
                 let b = data[i]
                 i = i + 1
                 if b == 10u8 {
-                    if !s.has_hex {
+                    if !s.has_hex || !s.saw_cr {
                         s.phase = .Bad
                         break
                     }
@@ -940,8 +966,12 @@ fn chunk_feed(mut s: ChunkScanner, data: [u8]) -> u64 {
                     s.cur_size = 0
                     s.has_hex = false
                     s.in_ext = false
+                    s.saw_cr = false
                 } else if b == 13u8 {
-                    // Wait for LF
+                    s.saw_cr = true
+                } else if s.saw_cr {
+                    s.phase = .Bad
+                    break
                 } else if b == 59u8 || b == 32u8 || b == 9u8 {
                     s.in_ext = true
                 } else if !s.in_ext {
@@ -959,8 +989,6 @@ fn chunk_feed(mut s: ChunkScanner, data: [u8]) -> u64 {
                 i = i + 1
                 if b == 13u8 {
                     s.phase = .DataLf
-                } else if b == 10u8 {
-                    s.phase = .SizeLine
                 } else {
                     s.phase = .Bad
                     break
@@ -1245,6 +1273,7 @@ struct ProxyConn {
     req_rem: u64 = 0,
     req_chunk: ChunkScanner,
     req_done: bool = true,
+    req_bad: bool = false,
     req_is_head: bool = false,
     req_is_upgrade: bool = false,
     resp_head_error: bool = false,
@@ -1260,6 +1289,7 @@ struct ProxyConn {
     close_after_flush: bool = false,
     client_eof: bool = false,
     up_eof: bool = false,
+    last_active_sec: i64 = 0,
 }
 
 fn reset_proxy_exchange(mut c: ProxyConn) {
@@ -1271,6 +1301,7 @@ fn reset_proxy_exchange(mut c: ProxyConn) {
     c.req_rem = 0
     c.req_chunk = chunk_scanner_new()
     c.req_done = true
+    c.req_bad = false
     c.req_is_head = false
     c.req_is_upgrade = false
     c.resp_head_error = false
@@ -1544,17 +1575,21 @@ fn consume_req_body_from_rx(mut c: ProxyConn, body_start: u64) {
         .Chunked => {
             if avail > 0 {
                 let consumed = chunk_feed(mut c.req_chunk, c.rx.view_of()[body_start..c.rx.len()])
-                if consumed > 0 {
-                    c.tx_up.push_bytes(c.rx.view_of()[body_start..body_start + consumed])
-                }
-                if c.req_chunk.phase is .Done {
-                    c.req_done = true
-                } else if c.req_chunk.phase is .Bad {
+                if c.req_chunk.phase is .Bad {
+                    c.req_bad = true
                     c.upstream_can_reuse = false
                     c.client_keep_alive = false
                     c.req_done = true
+                    c.rx.clear()
+                } else {
+                    if consumed > 0 {
+                        c.tx_up.push_bytes(c.rx.view_of()[body_start..body_start + consumed])
+                    }
+                    if c.req_chunk.phase is .Done {
+                        c.req_done = true
+                    }
+                    shift_bytes(mut c.rx, body_start + consumed)
                 }
-                shift_bytes(mut c.rx, body_start + consumed)
             } else {
                 shift_bytes(mut c.rx, body_start)
             }
@@ -1911,6 +1946,8 @@ fn process_idle_requests(
                     "414 URI Too Long"
                 } else if status == 431 {
                     "431 Request Header Fields Too Large"
+                } else if is_unsupported_http_version(c.rx.view_of()) {
+                    "505 HTTP Version Not Supported"
                 } else {
                     "400 Bad Request"
                 }
@@ -1919,6 +1956,11 @@ fn process_idle_requests(
                 break
             },
             .Whole { head, end } => {
+                if is_unsupported_http_version(c.rx.view_of()) {
+                    empty(mut c.tx_client, "505 HTTP Version Not Supported", "", date_bytes, true)
+                    c.close_after_flush = true
+                    break
+                }
                 if is_connect_method(c.rx.view_of()) {
                     empty(mut c.tx_client, "405 Method Not Allowed", "", date_bytes, true)
                     c.close_after_flush = true
@@ -2016,6 +2058,12 @@ fn process_idle_requests(
                 c.tx_up_off = 0
                 rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, true, false, !up_unix.is_empty(), mut c.tx_up)
                 consume_req_body_from_rx(mut c, end)
+                if c.req_bad {
+                    reset_proxy_exchange(mut c)
+                    empty(mut c.tx_client, "400 Bad Request", "", date_bytes, true)
+                    c.close_after_flush = true
+                    break
+                }
 
                 // Try a verified-alive pooled upstream connection first!
                 let used_pool = false
@@ -2104,6 +2152,19 @@ fn serve_hybrid(
             date_sec = wall_sec
             date_bytes = format_http_date_now()
             pool_sweep_expired(mut poll, mut idle_pool, mut idle_since, wall_sec)
+            // Sweep stalled slowloris / idle keep-alive sockets (leaves active proxied streams & WS untouched).
+            let stale: Vec<i32> = Vec.new()
+            conns.for_each { k, v =>
+                if v.mode is .HttpIdle {
+                    let limit_s: i64 = if v.rx.len() > 0 { 15 } else { 60 }
+                    if wall_sec - v.last_active_sec > limit_s {
+                        stale.push(k)
+                    }
+                }
+            }
+            for sfd in stale {
+                close_conn(mut poll, mut conns, mut up_to_client, sfd)
+            }
         }
 
         for ev in events {
@@ -2138,6 +2199,7 @@ fn serve_hybrid(
                         up_head: std.bytes.Bytes.new(),
                         req_chunk: chunk_scanner_new(),
                         resp_chunk: chunk_scanner_new(),
+                        last_active_sec: wall_sec,
                     })
                 }
                 continue
@@ -2155,6 +2217,7 @@ fn serve_hybrid(
             let client_fd = if is_upstream { up_to_client.get(fd) ?? -1 } else { fd }
             if client_fd < 0 { continue }
             let .Some(c) = conns.remove(client_fd) else { continue }
+            c.last_active_sec = wall_sec
             let dead = false
 
             if is_upstream {
@@ -2290,6 +2353,26 @@ fn serve_hybrid(
                                             dead = true
                                         } else if c.rx.len() > prev_len {
                                             consume_req_body_from_rx(mut c, 0)
+                                            if c.req_bad {
+                                                if c.upstream_fd >= 0 {
+                                                    up_to_client.remove(c.upstream_fd)
+                                                    close_fd_polled(mut poll, c.upstream_fd)
+                                                    c.upstream_fd = -1
+                                                    c.u_interest = 0u8
+                                                }
+                                                let already_sent = c.resp_sent_client
+                                                reset_proxy_exchange(mut c)
+                                                if already_sent {
+                                                    dead = true
+                                                } else {
+                                                    empty(mut c.tx_client, "400 Bad Request", "", date_bytes.view_of(), true)
+                                                    c.mode = .HttpIdle
+                                                    c.close_after_flush = true
+                                                    if !flush_client(mut c) || c.tx_client_off == c.tx_client.len() {
+                                                        dead = true
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 },
