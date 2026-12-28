@@ -14,6 +14,8 @@ export const CHROME_FLAGS = [
   "--disable-component-update",
   "--disable-sync",
   "--disable-dev-shm-usage",
+  "--password-store=basic",
+  "--use-mock-keychain",
 ] as const;
 
 export function findChrome(): string | undefined {
@@ -45,9 +47,11 @@ export interface ChromeInstance {
 
 async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeInstance> {
   const userDataDir = mkdtempSync(join(tmpdir(), "bj-chrome-"));
+  const env = { ...process.env };
+  if (process.platform === "linux") delete env.DBUS_SESSION_BUS_ADDRESS;
   const proc = Bun.spawn(
     [bin, ...CHROME_FLAGS, `--user-data-dir=${userDataDir}`, "--remote-debugging-port=0", "about:blank"],
-    { stdout: "ignore", stderr: "pipe" },
+    { stdout: "ignore", stderr: "pipe", env },
   );
   const cleanup = async () => {
     try {
@@ -152,7 +156,7 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
 export async function launchChrome(opts?: { bin?: string; startupTimeoutMs?: number }): Promise<ChromeInstance> {
   const bin = opts?.bin ?? findChrome();
   if (!bin) throw new Error("Could not find Chrome/Chromium binary");
-  const startupTimeoutMs = opts?.startupTimeoutMs ?? 12_000;
+  const startupTimeoutMs = opts?.startupTimeoutMs ?? 25_000;
   try {
     return await startOnce(bin, startupTimeoutMs);
   } catch (firstErr) {
