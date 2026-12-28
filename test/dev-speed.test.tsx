@@ -264,8 +264,8 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
   try {
     await cdp.waitFor(
       'document.querySelectorAll("[data-testid^=kpi-]").length >= 100 && ' +
-        '!!document.querySelector(\'[data-testid="kpi-btn-1"]\')?.__e && ' +
-        '!!document.querySelector(\'[data-testid="chart-zoom-3"]\')?.__e',
+        "!!document.querySelector('[data-testid=\"kpi-btn-1\"]')?.__e && " +
+        "!!document.querySelector('[data-testid=\"chart-zoom-3\"]')?.__e",
     );
     await Bun.sleep(150);
 

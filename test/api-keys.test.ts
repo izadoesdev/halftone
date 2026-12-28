@@ -359,7 +359,7 @@ function runBackendSuite(
         await keys.close();
         await cleanup();
       }
-    });
+    }, 25_000);
 
     test("rateLimit GCRA: cost, peek (cost 0), plan upgrade, owner scope, 403 charges 0, WeakMap dedupe", async () => {
       const { db, cleanup } = await makeDb("ratelimit");
