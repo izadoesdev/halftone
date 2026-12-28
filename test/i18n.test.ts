@@ -709,3 +709,53 @@ test("switching back to the default language answers a browser preload with 425,
   expect(resolve({ "x-bloodjet-prefetch": "1" }).status).toBe(204);
   expect(resolve({})).toMatchObject({ status: 307, redirect: "/pricing/", setCookie: true });
 });
+
+test("i18n.middleware({ detect: false }) skips Accept-Language auto-redirect while honoring saved locale cookies", async () => {
+  const i18n = createI18n({
+    locales: ["en", "ar"] as const,
+    defaultLocale: "en",
+    prefix: "as-needed",
+    messages: { en: { hi: "Hello" }, ar: { hi: "مرحبا" } },
+  });
+  const mw = i18n.middleware({ detect: false });
+  const next = async () => new Response("OK", { headers: { "Content-Type": "text/html" } });
+
+  // 1. Accept-Language: ar with NO cookie stays on "/" (no auto-redirect)
+  const r1 = (await mw(
+    new Request("http://example.com/", { headers: { Accept: "text/html", "Accept-Language": "ar,en;q=0.5" } }),
+    { params: {}, locals: {} } as never,
+    next,
+  )) as Response;
+  expect(r1.status).toBe(200);
+  expect(r1.headers.get("vary")).toBe("Cookie");
+
+  // 2. Explicit switch sets bj_locale=ar on ctx.cookies, then "/" redirects 307 -> "/ar/"
+  const jar = new Bun.CookieMap();
+  const sw = (await mw(
+    new Request("http://example.com/ar/books/?bj_locale=ar", { headers: { Accept: "text/html" } }),
+    { params: {}, locals: {}, cookies: jar } as never,
+    next,
+  )) as Response;
+  expect(sw.status).toBe(307);
+  expect(sw.headers.get("location")).toBe("/ar/books/");
+  const ck = jar.toSetCookieHeaders()[0]!.split(";")[0]!;
+  expect(ck).toBe("bj_locale=ar");
+
+  const r2 = (await mw(
+    new Request("http://example.com/", { headers: { Accept: "text/html", Cookie: ck } }),
+    { params: {}, locals: {} } as never,
+    next,
+  )) as Response;
+  expect(r2.status).toBe(307);
+  expect(r2.headers.get("location")).toBe("/ar/");
+
+  // 3. Explicit switch back to English keeps "/" on English
+  const r3 = (await mw(
+    new Request("http://example.com/", {
+      headers: { Accept: "text/html", Cookie: "bj_locale=en", "Accept-Language": "ar" },
+    }),
+    { params: {}, locals: {} } as never,
+    next,
+  )) as Response;
+  expect(r3.status).toBe(200);
+});
