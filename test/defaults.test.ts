@@ -835,24 +835,32 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
 
       await send("Page.enable");
       await send("Page.navigate", { url: srv.url.origin + "/" });
-      await Bun.sleep(600);
-
-      const stateBefore = await evalJs(
-        `JSON.stringify({
-          cmd: document.documentElement.dataset.cmdReady || "",
-          dlg: document.documentElement.dataset.dlgReady || "",
-          toast: document.documentElement.dataset.toastReady || "",
-          far: document.documentElement.dataset.farReady || "",
-        })`,
-      );
-      expect(JSON.parse(stateBefore)).toEqual({ cmd: "1", dlg: "1", toast: "1", far: "" });
+      const readState = async () =>
+        JSON.parse(
+          (await evalJs(
+            `JSON.stringify({
+              cmd: document.documentElement.dataset.cmdReady || "",
+              dlg: document.documentElement.dataset.dlgReady || "",
+              toast: document.documentElement.dataset.toastReady || "",
+              far: document.documentElement.dataset.farReady || "",
+            })`,
+          )) || "{}",
+        ) as { cmd?: string; dlg?: string; toast?: string; far?: string };
+      let stateBefore = await readState();
+      for (let i = 0; i < 80 && !(stateBefore.cmd && stateBefore.dlg && stateBefore.toast); i++) {
+        await Bun.sleep(50);
+        stateBefore = await readState();
+      }
+      expect(stateBefore).toEqual({ cmd: "1", dlg: "1", toast: "1", far: "" });
 
       await evalJs(`window.dispatchEvent(new Event("open-cmd"))`);
       await Bun.sleep(100);
       expect(await evalJs(`document.getElementById("cmd-open")?.textContent`)).toBe("PALETTE_OPEN");
 
       await evalJs(`window.scrollTo(0, 3000)`);
-      await Bun.sleep(400);
+      for (let i = 0; i < 60 && (await evalJs(`document.documentElement.dataset.farReady`)) !== "1"; i++) {
+        await Bun.sleep(50);
+      }
       expect(await evalJs(`document.documentElement.dataset.farReady`)).toBe("1");
 
       await send("Emulation.setEmulatedMedia", {

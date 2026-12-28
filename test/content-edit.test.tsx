@@ -669,7 +669,8 @@ test("real CLI bloodjet dev reloads .env (change, add, remove, $VAR, quotes, .en
     );
 
     const port = 22000 + Math.floor(Math.random() * 15000);
-    proc = Bun.spawn([process.execPath, "--config=/dev/null", cliPath, "dev", "--port", String(port)], {
+    const nullCfg = process.platform === "win32" ? "NUL" : "/dev/null";
+    proc = Bun.spawn([process.execPath, `--config=${nullCfg}`, cliPath, "dev", "--port", String(port)], {
       cwd: d,
       env: {
         ...process.env,
