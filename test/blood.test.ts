@@ -155,7 +155,9 @@ test.skipIf(!hasPinnedBlood())(
     await bloodServer.stop();
 
     // Single-worker CLI start execs directly into the Blood binary.
-    const execPort = 20000 + Math.floor(Math.random() * 20000);
+    const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    const execPort = probe.port!;
+    probe.stop(true);
     const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--engine", "blood"], {
       env: { ...process.env, PORT: String(execPort), HOST: "127.0.0.1" },
       stdout: "pipe",
@@ -163,7 +165,7 @@ test.skipIf(!hasPinnedBlood())(
     });
     try {
       let ok = false;
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 400; i++) {
         if (cli.exitCode !== null) break;
         try {
           const res = await fetch(`http://127.0.0.1:${execPort}/`);
@@ -173,6 +175,11 @@ test.skipIf(!hasPinnedBlood())(
           }
         } catch {}
         await Bun.sleep(25);
+      }
+      if (!ok) {
+        cli.kill("SIGTERM");
+        const err = await new Response(cli.stderr).text();
+        throw new Error(`CLI --engine blood did not serve / on :${execPort} (exit=${cli.exitCode}): ${err}`);
       }
       expect(ok).toBe(true);
     } finally {

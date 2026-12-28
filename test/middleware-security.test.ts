@@ -795,7 +795,6 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
     existsSync(p),
   );
   if (chromeBin) {
-    const cdpPort = 9300 + Math.floor(Math.random() * 400);
     const chrome = Bun.spawn(
       [
         chromeBin,
@@ -803,20 +802,38 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
         "--no-sandbox",
         "--disable-gpu",
         "--disable-dev-shm-usage",
-        `--user-data-dir=${root}/.cdp-${cdpPort}`,
-        `--remote-debugging-port=${cdpPort}`,
+        "--no-first-run",
+        `--user-data-dir=${root}/.cdp-${Bun.randomUUIDv7()}`,
+        "--remote-debugging-port=0",
         "about:blank",
       ],
-      { stdout: "ignore", stderr: "ignore" },
+      { stdout: "ignore", stderr: "pipe" },
     );
     try {
+      let cdpPort = "";
+      let stderrBuf = "";
+      const reader = chrome.stderr.getReader();
+      const dec = new TextDecoder();
+      const deadline = Date.now() + 15_000;
+      while (!cdpPort && Date.now() < deadline) {
+        const read = await Promise.race([
+          reader.read(),
+          Bun.sleep(Math.max(1, deadline - Date.now())).then(() => null),
+        ]);
+        if (!read || read.done) break;
+        stderrBuf += dec.decode(read.value);
+        const m = stderrBuf.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+        if (m) cdpPort = m[1]!;
+      }
+      reader.releaseLock();
+      if (!cdpPort) throw new Error(`Chromium did not emit DevTools port: ${stderrBuf}`);
       let wsUrl = "";
-      for (let i = 0; i < 120 && !wsUrl; i++) {
+      for (let i = 0; i < 60 && !wsUrl; i++) {
         try {
           const list = (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()) as any[];
           wsUrl = list.find((t) => t.type === "page")?.webSocketDebuggerUrl ?? "";
         } catch {}
-        if (!wsUrl) await Bun.sleep(80);
+        if (!wsUrl) await Bun.sleep(50);
       }
       expect(wsUrl).toBeTruthy();
       const ws = new WebSocket(wsUrl);
