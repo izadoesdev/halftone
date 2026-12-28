@@ -184,6 +184,46 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
       }
     }
   };
+  poll.hasHinted = () => hinted.size > 0;
+  poll.fastHinted = (): Set<string> | null => {
+    if (!hinted.size || inputs.size <= 1) return null;
+    const targets: [string, { stat?: BigIntStats; hash?: bigint | number; children?: Set<string> }][] = [];
+    for (const p of hinted) {
+      const inp = inputs.get(p);
+      if (!inp || inp.children) return null;
+      targets.push([p, inp]);
+    }
+    const updates = new Set<string>();
+    for (const [path, input] of targets) {
+      const current = statSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!current || current.isDirectory()) return null;
+      const old = input.stat;
+      const statSame =
+        old?.ino === current.ino &&
+        old?.size === current.size &&
+        old?.nlink === current.nlink &&
+        old?.mode === current.mode &&
+        old?.mtimeNs === current.mtimeNs &&
+        old?.ctimeNs === current.ctimeNs;
+      input.stat = current;
+      if (!statSame) {
+        if (isWin) input.hash = fileHash(path);
+        updates.add(path);
+      } else if (isWin) {
+        const h = fileHash(path);
+        if (h !== input.hash) {
+          input.hash = h;
+          updates.add(path);
+        }
+      } else {
+        updates.add(path);
+      }
+    }
+    hinted.clear();
+    for (const p of changed) updates.add(p);
+    changed = new Set<string>();
+    return updates;
+  };
   return poll;
 }
 
@@ -603,7 +643,9 @@ export function devSite(
 
   async function refresh(retry: boolean, allowFastPath: boolean, priorityPaths?: ReadonlySet<string>) {
     if (closed && current) return current;
-    let changed = poll();
+    const usedFastPoll = Boolean(allowFastPath && valid && current);
+    let fastHit = usedFastPoll ? poll.fastHinted() : null;
+    let changed = fastHit ?? poll();
     if (!allowFastPath && cssSwaps.length && current && !changed.size && !ssrDirty) {
       const swaps = cssSwaps.splice(0);
       const updatedFiles = await rewriteHtmlUrls(current.files, swaps);
@@ -701,9 +743,12 @@ export function devSite(
         syncImportedDbs();
         const obs = await getObs?.(observability);
         const routes = await graph.run(serverRoutes, root, files, true, undefined, obs, loadedOut.value);
-        changed = poll();
+        changed = fastHit && !poll.hasHinted() ? new Set<string>() : poll();
         valid = true;
-        if (changed.size) continue;
+        if (changed.size) {
+          fastHit = null;
+          continue;
+        }
         if (publicTouched) {
           pub++;
           publicTouched = false;
@@ -916,6 +961,12 @@ export function devSite(
     },
     check: (priority?: ReadonlySet<string>) =>
       (pending ??= refresh(false, true, priority).finally(() => (pending = undefined))),
+    sweep() {
+      const missed = poll();
+      if (!missed.size) return false;
+      for (const p of missed) poll.touch(p);
+      return true;
+    },
     render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
       const found = match(snapshot.routes, path);
       const dec = path.includes("%") ? decodePathname(path) : null;

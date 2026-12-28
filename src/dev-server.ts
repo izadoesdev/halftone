@@ -175,6 +175,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         );
         if (next !== status) server.publish(channel, (status = next));
         if (bg) runBg(bg.id, bg.complete);
+        setTimeout(() => {
+          if (watcher && site.sweep()) void check();
+        }, 0);
       } while (recheck);
     } finally {
       checking = false;
