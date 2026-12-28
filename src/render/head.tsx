@@ -225,6 +225,7 @@ export function wrapLayouts(
   nav?: NavBuild & { search?: string; params?: Record<string, string | string[]> },
   context?: object,
   fallbackParams?: Record<string, string | string[]>,
+  page?: object,
 ) {
   let content = body;
   for (let i = layouts.length - 1; i >= 0; i--) {
@@ -237,7 +238,7 @@ export function wrapLayouts(
         </div>
       );
     }
-    content = renderView(Wrap, context, path, locale, content, undefined, fallbackParams);
+    content = renderView({ component: Wrap, context, page, path, locale, children: content, fallbackParams });
   }
   if (nav) {
     const NavProviderComp = nav.Provider;

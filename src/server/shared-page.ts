@@ -1,3 +1,4 @@
+import { EMPTY_PARAMS, registerUnlistedQuery } from "../core/page-context";
 import {
   buildCdnHeaders,
   type CacheEntry,
@@ -209,15 +210,18 @@ function attachPersonal(
 }
 
 function warnUnlisted(req: Request, anonUrl: string, pathname: string, unlisted: string[]) {
+  registerUnlistedQuery(req, anonUrl, pathname, unlisted);
   const k = `${pathname}|${unlisted.join(",")}`;
   if (warnedUnlisted.has(k)) return;
-  warnedUnlisted.add(k);
   const orig = req.url;
   Object.defineProperty(req, "url", {
     get() {
-      console.warn(
-        `[bloodjet] ${pathname} ignored unlisted query param(s) [${unlisted.join(", ")}] because revalidate caches one copy across queries. Add cacheQuery: ${JSON.stringify(unlisted)} to vary by them.`,
-      );
+      if (!warnedUnlisted.has(k)) {
+        warnedUnlisted.add(k);
+        console.warn(
+          `[bloodjet] ${pathname} ignored unlisted query param(s) [${unlisted.join(", ")}] because revalidate caches one copy across queries. Add cacheQuery: ${JSON.stringify(unlisted)} to vary by them.`,
+        );
+      }
       Object.defineProperty(req, "url", { value: anonUrl });
       return orig;
     },
@@ -298,7 +302,7 @@ export function shared(
   const fastSlots = new Map<string, FastPageSlot>();
   const urlFast = new Map<string, FastPageSlot>();
 
-  return (req, params = {}, current) => {
+  return (req, params = EMPTY_PARAMS, current) => {
     const store = getCacheStore();
     const explicitMd = explicitMdRequests.has(req);
     const url = req.url;

@@ -1,4 +1,4 @@
-import { PageContext, renderView } from "../core/page-context";
+import { devCanonicalUrl, EMPTY_PARAMS, PageContext, renderView } from "../core/page-context";
 import { resolve } from "node:path";
 import { type ComponentType, Fragment, h, isValidElement } from "preact";
 import {
@@ -86,7 +86,7 @@ export { enablePeers, type Route, requestIp, setPeer } from "./request-context";
 
 const NS = "X-Content-Type-Options";
 const NOINDEX = "noindex, nofollow";
-const emptyParams: Params = {};
+const emptyParams: Params = EMPTY_PARAMS;
 type NavHooks = {
   Provider: NavProvider;
   isSoftNav: (request: Request) => boolean;
@@ -205,7 +205,7 @@ const resolvePagePath = (page: Page, config: ResolvedConfig, url: string) =>
 
 const errorViewOf = (env: PageEnv, err: unknown, context?: Context): View => ({
   status: 500,
-  body: renderView(env.page.error!, context, env.page.path, undefined, undefined, redactErrorForView(err)),
+  body: renderView({ component: env.page.error!, context, path: env.page.path, error: redactErrorForView(err) }),
 });
 
 const reportErr = (env: PageEnv, src: "page" | "action" | "revalidate", err: unknown, req?: Request) =>
@@ -240,8 +240,9 @@ function renderHtml(
   params?: Params,
   layoutContext?: Context,
 ): PageDoc | Promise<PageDoc> {
-  const path = resolvePagePath(env.page, env.config, req.url);
-  const qIdx = env.nav ? req.url.indexOf("?") : -1;
+  const reqUrl = devCanonicalUrl(req) ?? req.url;
+  const path = resolvePagePath(env.page, env.config, reqUrl);
+  const qIdx = env.nav ? reqUrl.indexOf("?") : -1;
   const baseLive: Live = {
     view,
     path,
@@ -255,7 +256,7 @@ function renderHtml(
     context: layoutContext,
     prepared: env.prepared,
     nonce,
-    ...(env.nav ? { search: qIdx === -1 ? "" : req.url.slice(qIdx) } : undefined),
+    ...(env.nav ? { search: qIdx === -1 ? "" : reqUrl.slice(qIdx) } : undefined),
   };
   const live: Live = env.obs && stream ? { ...baseLive, ...env.obs.createDeferHooks(req, env.routePattern) } : baseLive;
   const check = (d: PageDoc) => (env.dev ? checkDevSecretLeak(d, path) : d);
@@ -530,7 +531,7 @@ const jsonRes = (body: unknown, status = 200) => Response.json(body, { status, h
 
 function createFormAction(env: PageEnv, action: NonNullable<Page["action"]>): Handler {
   const { site, page, dev, obs, nav, routePattern, toStatus, clientResolver } = env;
-  return (req, params = {}, passed, client, srv, rawReq) => {
+  return (req, params = emptyParams, passed, client, srv, rawReq) => {
     const formMode = req.headers.get("x-bloodjet-form");
     const json = formMode !== "html" && wantsFormJson(req);
     const jsonRedir = json || formMode === "html";
@@ -787,7 +788,7 @@ function wrapMiddlewareRoutes(
     if (route.path.startsWith("/_bloodjet/og")) continue;
     const isAlias = mdAliases.has(route);
     for (const [method, handle] of Object.entries(route.methods)) {
-      route.methods[method] = async (request, params = {}, _cur, client, srv, rawReq) => {
+      route.methods[method] = async (request, params = emptyParams, _cur, client, srv, rawReq) => {
         const req = isAlias ? toCanonicalMdReq(request) : request;
         const mwReq = canonicalMiddlewareRequest(req, config);
         if (!mwReq) return new Response("Invalid path", { status: 400, headers: NO_STORE });

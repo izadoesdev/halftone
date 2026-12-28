@@ -3,8 +3,32 @@ import { noLog } from "./constants";
 import type { ClientInfo } from "./request-scope";
 
 export const pageContexts = new WeakMap<object, PageContext>();
-const EMPTY_PARAMS: Record<string, never> = Object.freeze({});
+export const EMPTY_PARAMS: Record<string, never> = Object.freeze(Object.create(null));
 const EMPTY_LOCALS: Record<string, unknown> = Object.freeze({});
+
+type UnlistedQueryInfo = {
+  anonUrl: string;
+  pathname: string;
+  unlisted: ReadonlySet<string>;
+};
+
+let hasDevUnlisted = false;
+const devUnlistedQueries = new WeakMap<Request, UnlistedQueryInfo>();
+const warnedSearchKeys = new Set<string>();
+
+/** Dev-only: attach stripped query metadata so reading a missing searchParams key warns once without reading request.url. */
+export const devCanonicalUrl = (request: Request): string | undefined =>
+  hasDevUnlisted ? devUnlistedQueries.get(request)?.anonUrl : undefined;
+
+export function registerUnlistedQuery(
+  request: Request,
+  anonUrl: string,
+  pathname: string,
+  unlisted: readonly string[],
+): void {
+  hasDevUnlisted = true;
+  devUnlistedQueries.set(request, { anonUrl, pathname, unlisted: new Set(unlisted) });
+}
 
 function appendParam(out: Record<string, string | string[]>, key: string, value: string): void {
   const prev = out[key];
@@ -36,7 +60,27 @@ function parseSearchParams(url: string): Record<string, string | string[]> {
   return out;
 }
 
-/** Shared context base for visitor, shared (revalidate), and build-time page renders. */
+function wrapDevSearchParams(
+  parsed: Record<string, string | string[]>,
+  info: UnlistedQueryInfo,
+): Record<string, string | string[] | undefined> {
+  return new Proxy(parsed, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && info.unlisted.has(prop) && !(prop in target)) {
+        const dedupeKey = `${info.pathname}|${prop}`;
+        if (!warnedSearchKeys.has(dedupeKey)) {
+          warnedSearchKeys.add(dedupeKey);
+          console.warn(
+            `[bloodjet] ${info.pathname} ignored unlisted query param(s) [${prop}] because revalidate caches one copy across queries. Add cacheQuery: ${JSON.stringify([prop])} to vary by them.`,
+          );
+        }
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
+/** Public context passed to visitor, shared (revalidate), and build-time page renders. */
 export class PageContext {
   declare request: Request;
   declare params: Record<string, string>;
@@ -44,6 +88,7 @@ export class PageContext {
   declare result?: unknown;
   declare draft?: boolean;
   #sharedPath?: string;
+  #buildPath?: string;
   #logFn?: () => unknown;
   #cookies?: Bun.CookieMap;
   #locals?: Record<string, unknown>;
@@ -54,12 +99,19 @@ export class PageContext {
     sharedPath?: string,
     logFn?: () => unknown,
     result?: unknown,
+    buildPath?: string,
   ) {
     this.request = request;
     this.params = params as Record<string, string>;
-    this.searchParams = parseSearchParams(request.url);
+    const devInfo = hasDevUnlisted ? devUnlistedQueries.get(request) : undefined;
+    if (devInfo) {
+      this.searchParams = wrapDevSearchParams(parseSearchParams(devInfo.anonUrl), devInfo);
+    } else {
+      this.searchParams = parseSearchParams(request.url);
+    }
     if (result !== undefined) this.result = result;
     this.#sharedPath = sharedPath;
+    this.#buildPath = buildPath;
     this.#logFn = logFn;
   }
 
@@ -78,8 +130,11 @@ export class PageContext {
     return this.#logFn?.() ?? noLog;
   }
 
-  get client(): ClientInfo | undefined {
-    return undefined;
+  get client(): ClientInfo {
+    if (this.#sharedPath) {
+      throw new Error(`${this.#sharedPath} is shared between visitors by revalidate and cannot use client`);
+    }
+    throw new Error(`${this.#buildPath ?? "Static page"} runs at build time and cannot use client`);
   }
 }
 
@@ -91,7 +146,18 @@ for (const key of ["headers", "url", "method", "formData", "json", "text"]) {
   });
 }
 
-/** View props for layouts, status views, and error boundaries: enumerable data + lazy cookies/locals/log. */
+export interface ViewOptions {
+  component: unknown;
+  context?: object;
+  page?: object;
+  path?: string;
+  locale?: string;
+  children?: unknown;
+  error?: unknown;
+  fallbackParams?: Record<string, string | string[]>;
+}
+
+/** View props for layouts, status views, and error boundaries: enumerable data + lazy cookies/locals/log/client. */
 class ViewProps {
   declare request?: Request;
   declare params: Record<string, string | string[]>;
@@ -104,14 +170,7 @@ class ViewProps {
   declare draft?: boolean;
   #context?: PageContext;
 
-  constructor(
-    context: PageContext | undefined,
-    path?: string,
-    locale?: string,
-    children?: unknown,
-    error?: unknown,
-    fallbackParams?: Record<string, string | string[]>,
-  ) {
+  constructor(context: PageContext | undefined, options: ViewOptions) {
     this.#context = context;
     if (context) {
       this.request = context.request;
@@ -119,22 +178,14 @@ class ViewProps {
       this.searchParams = context.searchParams;
       if (context.result !== undefined) this.result = context.result;
       if (context.draft !== undefined) this.draft = context.draft;
-      if (Object.hasOwn(context, "client") && context.client !== undefined) {
-        Object.defineProperty(this, "client", {
-          value: context.client,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
     } else {
-      this.params = fallbackParams ?? EMPTY_PARAMS;
+      this.params = options.fallbackParams ?? EMPTY_PARAMS;
       this.searchParams = EMPTY_PARAMS;
     }
-    if (path !== undefined) this.path = path;
-    if (locale !== undefined) this.locale = locale;
-    if (children !== undefined) this.children = children;
-    if (error !== undefined) this.error = error;
+    if (options.path !== undefined) this.path = options.path;
+    if (options.locale !== undefined) this.locale = options.locale;
+    if (options.children !== undefined) this.children = options.children;
+    if (options.error !== undefined) this.error = options.error;
   }
 
   get cookies() {
@@ -154,19 +205,9 @@ class ViewProps {
   }
 }
 
-export function renderView(
-  Component: unknown,
-  contextOrPage: object | undefined,
-  path?: string,
-  locale?: string,
-  children?: unknown,
-  error?: unknown,
-  fallbackParams?: Record<string, string | string[]>,
-) {
-  const context = contextOrPage
-    ? (contextOrPage as PageContext).request
-      ? (contextOrPage as PageContext)
-      : pageContexts.get(contextOrPage)
-    : undefined;
-  return jsx(Component as never, new ViewProps(context, path, locale, children, error, fallbackParams) as never);
+export function renderView(options: ViewOptions) {
+  const context = (options.context ?? (options.page ? pageContexts.get(options.page) : undefined)) as
+    | PageContext
+    | undefined;
+  return jsx(options.component as never, new ViewProps(context, options) as never);
 }

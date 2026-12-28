@@ -120,17 +120,54 @@ export function resolveClientNow(
   return passed?.value.client ?? client ?? resolver(req, peerOf(req, srv, rawReq));
 }
 
-export class ReqContext extends PageContext implements RequestContext, RequestScope {
-  #scope?: Partial<RequestScope>;
-  #sentResponse?: Response;
-  #cookiesTouched = false;
-  #cookies?: Bun.CookieMap;
-  #locals?: Record<string, unknown>;
-  #client?: ClientInfo;
-  #resolveClient: ClientResolver;
-  #server?: Bun.Server<unknown>;
-  #rawRequest?: Request;
-  #observability?: ObservabilityRuntime;
+class LivePageContext extends PageContext {
+  #scope: ReqScope;
+
+  constructor(request: Request, params: Params, scope: ReqScope) {
+    super(request, params as Record<string, string | string[]>);
+    this.#scope = scope;
+  }
+
+  override get cookies(): Bun.CookieMap {
+    return this.#scope.cookies;
+  }
+  override set cookies(next: Bun.CookieMap) {
+    this.#scope.cookies = next;
+  }
+  override get locals(): Record<string, unknown> {
+    return this.#scope.locals;
+  }
+  override get log(): RequestLogger {
+    return this.#scope.log;
+  }
+  override get client(): ClientInfo {
+    return this.#scope.client;
+  }
+  override set client(next: ClientInfo) {
+    this.#scope.client = next;
+  }
+}
+
+export class ReqScope implements RequestContext, RequestScope {
+  readonly request: Request;
+  readonly value: Context;
+  declare nonce?: string;
+  declare nonceStamped?: boolean;
+  declare dedupe?: Map<string, Promise<unknown>>;
+  declare after?: Array<() => unknown | Promise<unknown>>;
+  declare locked?: boolean;
+  declare caching?: boolean;
+  declare publicSent?: boolean;
+  declare sentResponse?: Response;
+  declare cacheEvents?: RequestScope["cacheEvents"];
+  cookiesTouched = false;
+  private _cookies?: Bun.CookieMap;
+  private _locals?: Record<string, unknown>;
+  private _client?: ClientInfo;
+  private _resolveClient: ClientResolver;
+  private _server?: Bun.Server<unknown>;
+  private _rawRequest?: Request;
+  private _observability?: ObservabilityRuntime;
 
   constructor(
     request: Request,
@@ -141,117 +178,57 @@ export class ReqContext extends PageContext implements RequestContext, RequestSc
     rawRequest?: Request,
     observability?: ObservabilityRuntime,
   ) {
-    super(request, params as Record<string, string | string[]>);
-    if (client !== undefined) {
-      this.#client = client;
-      Object.defineProperty(this, "client", {
-        value: client,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    this.#resolveClient = resolveClient;
-    this.#server = server;
-    this.#rawRequest = rawRequest;
-    this.#observability = observability;
+    this.request = request;
+    this._client = client;
+    this._resolveClient = resolveClient;
+    this._server = server;
+    this._rawRequest = rawRequest;
+    this._observability = observability;
+    this.value = new LivePageContext(request, params, this) as unknown as Context;
   }
 
-  get value(): Context {
-    return this as unknown as Context;
+  get params(): Params {
+    return this.value.params as Params;
   }
-  get nonce() {
-    return this.#scope?.nonce;
+  get draft(): boolean | undefined {
+    return this.value.draft;
   }
-  set nonce(next: string | undefined) {
-    (this.#scope ??= {}).nonce = next;
+  set draft(next: boolean | undefined) {
+    if (next === undefined) delete this.value.draft;
+    else this.value.draft = next;
   }
-  get nonceStamped() {
-    return this.#scope?.nonceStamped;
-  }
-  set nonceStamped(next: boolean | undefined) {
-    (this.#scope ??= {}).nonceStamped = next;
-  }
-  get dedupe() {
-    return this.#scope?.dedupe;
-  }
-  set dedupe(next: Map<string, Promise<unknown>> | undefined) {
-    (this.#scope ??= {}).dedupe = next;
-  }
-  get after() {
-    return this.#scope?.after;
-  }
-  set after(next: Array<() => unknown | Promise<unknown>> | undefined) {
-    (this.#scope ??= {}).after = next;
-  }
-  get locked() {
-    return this.#scope?.locked;
-  }
-  set locked(next: boolean | undefined) {
-    (this.#scope ??= {}).locked = next;
-  }
-  get caching() {
-    return this.#scope?.caching;
-  }
-  set caching(next: boolean | undefined) {
-    (this.#scope ??= {}).caching = next;
-  }
-  get publicSent() {
-    return this.#scope?.publicSent;
-  }
-  set publicSent(next: boolean | undefined) {
-    (this.#scope ??= {}).publicSent = next;
-  }
-  get sentResponse() {
-    return this.#sentResponse;
-  }
-  set sentResponse(next: Response | undefined) {
-    this.#sentResponse = next;
-  }
-  get cacheEvents() {
-    return this.#scope?.cacheEvents;
-  }
-  set cacheEvents(next: RequestScope["cacheEvents"]) {
-    (this.#scope ??= {}).cacheEvents = next;
-  }
-  get cookiesTouched() {
-    return this.#cookiesTouched;
-  }
-  set cookiesTouched(next: boolean) {
-    this.#cookiesTouched = next;
-  }
-  override get client(): ClientInfo {
-    if (!this.#client) {
-      this.#client = this.#resolveClient(this.request, peerOf(this.request, this.#server, this.#rawRequest));
+  get client(): ClientInfo {
+    if (!this._client) {
+      this._client = this._resolveClient(this.request, peerOf(this.request, this._server, this._rawRequest));
     }
-    return this.#client;
+    return this._client;
   }
-  override set client(next: ClientInfo) {
-    this.#client = next;
+  set client(next: ClientInfo) {
+    this._client = next;
   }
-  override get log(): RequestLogger {
-    return this.#observability?.getLogger() ?? noLog;
+  get log(): RequestLogger {
+    return this._observability?.getLogger() ?? noLog;
   }
-  override get locals(): Record<string, unknown> {
+  get locals(): Record<string, unknown> {
     assertNotCaching("locals");
-    return (this.#locals ??= {});
+    return (this._locals ??= {});
   }
   peekNonce(): unknown {
-    return this.#locals?.nonce ?? this.#scope?.nonce;
+    return this._locals?.nonce ?? this.nonce;
   }
-  override get cookies(): Bun.CookieMap {
+  get cookies(): Bun.CookieMap {
     assertNotCaching("cookies");
-    this.#cookiesTouched = true;
-    return (this.#cookies ??= new Bun.CookieMap(this.request.headers.get("cookie") ?? ""));
+    this.cookiesTouched = true;
+    return (this._cookies ??= new Bun.CookieMap(this.request.headers.get("cookie") ?? ""));
   }
-  override set cookies(next: Bun.CookieMap) {
-    this.#cookies = next;
+  set cookies(next: Bun.CookieMap) {
+    this._cookies = next;
   }
   cookieHeaders(): string[] {
-    return this.#cookies?.toSetCookieHeaders() ?? [];
+    return this._cookies?.toSetCookieHeaders() ?? [];
   }
   send(response: Response, knownPrivate = false): Response {
-    const changes = this.#cookies?.toSetCookieHeaders();
+    const changes = this._cookies?.toSetCookieHeaders();
     if (!changes?.length) {
       if (!knownPrivate) this.sentResponse = response;
       if (!this.cookiesTouched || knownPrivate) return response;
@@ -283,8 +260,8 @@ export function makeCtx(
   srv?: Bun.Server<unknown>,
   rawReq?: Request,
   obs?: ObservabilityRuntime,
-): ReqContext {
-  const cur = new ReqContext(request, params, ci, resolver, srv, rawReq, obs);
+): ReqScope {
+  const cur = new ReqScope(request, params, ci, resolver, srv, rawReq, obs);
   if (isCacheTraceOn()) {
     const parent = getRequestScope();
     if (parent?.cacheEvents) cur.cacheEvents = parent.cacheEvents;

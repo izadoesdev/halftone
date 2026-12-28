@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -196,7 +196,8 @@ test("spread ({ ...props }) and rest ({ children, ...rest }) work on page, layou
           {children}
         </Shell>;
       }`,
-    "routes/page.tsx": `export default function Home(ctx: any) {
+    "routes/page.tsx": `export const live = false;
+      export default function Home(ctx: any) {
         const spread = { ...ctx };
         const { request, ...rest } = ctx;
         return <main data-page-keys={Object.keys(spread).sort().join(",")} data-rest-keys={Object.keys(rest).sort().join(",")} data-req={request.method}>home</main>;
@@ -346,5 +347,144 @@ test("spread ({ ...props }) and rest ({ children, ...rest }) work on page, layou
     expect(tPost).toContain(`data-shell-req="GET"`);
   } finally {
     await s.stop();
+  }
+});
+
+test("null-prototype empty params/searchParams, lazy non-enumerable client throwing on revalidate & build-time, and dev-only revalidate query warnings only on read keys", async () => {
+  const root = makeSite({
+    "site.tsx": `export default {
+      middleware: async (_req: Request, ctx: any, next: () => Promise<Response>) => {
+        void ctx.client.ip;
+        return next();
+      },
+    };`,
+    "routes/layout.tsx": `export default function RootLayout(props: any) {
+      let clientStatus = "ok";
+      try {
+        clientStatus = props.client?.ip ? "ip:" + props.client.ip : "none";
+      } catch (e: any) {
+        clientStatus = "err:" + e.message;
+      }
+      return (
+        <div
+          data-layout-keys={Object.keys(props).sort().join(",")}
+          data-layout-has-client={String("client" in { ...props })}
+          data-layout-client={clientStatus}
+          data-layout-sp-proto={String(Object.getPrototypeOf(props.searchParams) === null)}
+          data-layout-sp-ctor={String(props.searchParams.constructor)}
+        >
+          {props.children}
+        </div>
+      );
+    }`,
+    "routes/page.tsx": `export const live = false;
+      export default function Home(ctx: any) {
+      let clientErr = "";
+      try { void ctx.client; } catch (e: any) { clientErr = e.message; }
+      return (
+        <main
+          data-p-proto={String(Object.getPrototypeOf(ctx.params) === null)}
+          data-p-ctor={String(ctx.params.constructor)}
+          data-sp-proto={String(Object.getPrototypeOf(ctx.searchParams) === null)}
+          data-sp-ctor={String(ctx.searchParams.constructor)}
+          data-client-err={clientErr}
+          data-has-client={String("client" in { ...ctx })}
+        >home</main>
+      );
+    }`,
+    "routes/live/[id]/page.tsx": `export default function LivePage(ctx: any) {
+      const ip = ctx.client.ip;
+      const spread = { ...ctx };
+      return (
+        <main
+          data-live-keys={Object.keys(spread).sort().join(",")}
+          data-has-client={String("client" in spread)}
+          data-live-ip={ip}
+          data-sp-proto={String(Object.getPrototypeOf(ctx.searchParams) === null)}
+          data-sp-ctor={String(ctx.searchParams.constructor)}
+        >live</main>
+      );
+    }`,
+    "routes/unread/page.tsx": `export const revalidate = 60;
+      export default function UnreadPage(ctx: any) {
+        let clientErr = "";
+        try { void ctx.client; } catch (e: any) { clientErr = e.message; }
+        const spread = { ...ctx };
+        return (
+          <main
+            data-unread-keys={Object.keys(spread).sort().join(",")}
+            data-client-err={clientErr}
+            data-sp-proto={String(Object.getPrototypeOf(ctx.searchParams) === null)}
+          >unread</main>
+        );
+      }`,
+    "routes/live-plain/page.tsx": `export const live = true;
+      export default function LivePlain(ctx: any) {
+        return <main data-lp-proto={String(Object.getPrototypeOf(ctx.params) === null)} data-lp-ctor={String(ctx.params.constructor)}>lp</main>;
+      }`,
+    "routes/reads/page.tsx": `export const revalidate = 60;
+      export default function ReadsPage({ searchParams }: any) {
+        return <main>page={String(searchParams.page ?? "none")}</main>;
+      }`,
+  });
+
+  // 1. Production build + start: verify null prototypes and lazy non-enumerable client behavior
+  await buildDisk(root);
+  const prod = await start(root, 0);
+  try {
+    const tHome = await (await fetch(new URL("/", prod.url))).text();
+    expect(tHome).toContain(`data-p-proto="true"`);
+    expect(tHome).toContain(`data-p-ctor="undefined"`);
+    expect(tHome).toContain(`data-sp-proto="true"`);
+    expect(tHome).toContain(`data-sp-ctor="undefined"`);
+    expect(tHome).toContain(`data-has-client="false"`);
+    expect(tHome).toContain("runs at build time and cannot use client");
+    expect(tHome).toContain(`data-layout-has-client="false"`);
+    expect(tHome).toContain("err:/ runs at build time and cannot use client");
+
+    const tLive = await (await fetch(new URL("/live/42/", prod.url))).text();
+    expect(tLive).toContain(`data-live-keys="params,request,searchParams"`);
+    expect(tLive).toContain(`data-has-client="false"`);
+    expect(tLive).toContain(`data-live-ip="127.0.0.1"`);
+    expect(tLive).toContain(`data-sp-proto="true"`);
+    expect(tLive).toContain(`data-sp-ctor="undefined"`);
+    expect(tLive).toContain(`data-layout-has-client="false"`);
+    expect(tLive).toContain(`data-layout-client="ip:127.0.0.1"`);
+
+    const tLivePlain = await (await fetch(new URL("/live-plain/", prod.url))).text();
+    expect(tLivePlain).toContain(`data-lp-proto="true"`);
+    expect(tLivePlain).toContain(`data-lp-ctor="undefined"`);
+
+    const tUnread = await (await fetch(new URL("/unread/?utm_source=x", prod.url))).text();
+    expect(tUnread).toContain(`data-unread-keys="params,request,searchParams"`);
+    expect(tUnread).toContain("is shared between visitors by revalidate and cannot use client");
+    expect(tUnread).toContain(`data-sp-proto="true"`);
+    expect(tUnread).toContain("err:/unread/ is shared between visitors by revalidate and cannot use client");
+  } finally {
+    await prod.stop();
+  }
+
+  // 2. Dev: unread ?utm_source=x emits ZERO warnings; reading searchParams.page emits ONE warning naming page only
+  const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+  const devServer = dev(root, 0);
+  try {
+    const rUnread = await fetch(new URL("/unread/?utm_source=campaign&fbclid=123", devServer.url));
+    expect(rUnread.status).toBe(200);
+    const unreadWarnings = warnSpy.mock.calls.filter((args) =>
+      String(args[0]).includes("ignored unlisted query param"),
+    );
+    expect(unreadWarnings.length).toBe(0);
+
+    const rReads = await fetch(new URL("/reads/?utm_source=campaign&page=2", devServer.url));
+    expect(rReads.status).toBe(200);
+    expect(await rReads.text()).toContain("page=none");
+    const readWarnings = warnSpy.mock.calls.filter((args) => String(args[0]).includes("ignored unlisted query param"));
+    expect(readWarnings.length).toBe(1);
+    expect(String(readWarnings[0]![0])).toContain("[page]");
+    expect(String(readWarnings[0]![0])).toContain(`cacheQuery: ["page"]`);
+    expect(String(readWarnings[0]![0])).not.toContain("utm_source");
+  } finally {
+    await devServer.stop();
+    warnSpy.mockRestore();
   }
 });

@@ -1,3 +1,4 @@
+import { EMPTY_PARAMS } from "../core/page-context";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { runScope } from "../core/request-scope";
 import type { Context, Site } from "../index";
@@ -23,7 +24,7 @@ import type { StatusResponder } from "./status";
 
 const NS = "X-Content-Type-Options";
 const HTTP_VERBS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-const emptyParams: Params = {};
+const emptyParams: Params = EMPTY_PARAMS;
 
 type EndpointHandler = (request: Request, context: Context) => Response | Promise<Response>;
 type OriginOpt = boolean | readonly string[] | undefined;

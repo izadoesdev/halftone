@@ -377,14 +377,21 @@ function rankSegments(segments: readonly RouteSegment[]): string {
 }
 
 const buildContextFor = (path: string, params?: Record<string, string | string[]>) =>
-  new PageContext(new Request("http://bloodjet.local" + encodeURI(path)), params) as unknown as Context;
+  new PageContext(
+    new Request("http://bloodjet.local" + encodeURI(path)),
+    params,
+    undefined,
+    undefined,
+    undefined,
+    path,
+  ) as unknown as Context;
 
 function makeStatusView(component: AnyComponent, status: number, context: Context): View {
   return {
     status,
     headers: { "Cache-Control": "no-store" },
     meta: { robots: { index: false } },
-    body: renderView(component, context, URL.parse(context.request.url)?.pathname ?? "/"),
+    body: renderView({ component, context, path: URL.parse(context.request.url)?.pathname ?? "/" }),
   };
 }
 
@@ -786,14 +793,12 @@ export async function compileFileRoutes(
     const errorContext = buildContextFor(`/${code}`);
     const body =
       typeof mod.default === "function"
-        ? renderView(
-            mod.default,
-            errorContext,
-            `/${code}`,
-            undefined,
-            undefined,
-            bareByDefault ? new Error(defaultTitle) : undefined,
-          )
+        ? renderView({
+            component: mod.default,
+            context: errorContext,
+            path: `/${code}`,
+            ...(bareByDefault ? { error: new Error(defaultTitle) } : {}),
+          })
         : (mod.default as ComponentChildren);
     const resolvedLayout =
       bareByDefault && mod.layout === undefined

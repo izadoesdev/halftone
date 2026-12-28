@@ -1,3 +1,4 @@
+import { EMPTY_PARAMS } from "../core/page-context";
 import { errorPages } from "../core/constants";
 export type SegmentKind = "static" | "dynamic" | "optional" | "catchAll" | "optionalCatchAll";
 export type RouteParamValue = string | string[];
@@ -237,10 +238,8 @@ interface MatcherSegment {
   mdSuffix?: boolean;
 }
 
-const EMPTY_PARAMS: RouteParamsRecord = {};
-
 function buildMatch<T>(leaf: Leaf<T>, captured: readonly string[], tailValue?: RouteParamValue): MatchResult<T> {
-  const params: RouteParamsRecord = {};
+  const params: RouteParamsRecord = Object.create(null);
   for (let i = 0; i < leaf.paramNames.length; i++) {
     params[leaf.paramNames[i]] = captured[i];
   }
