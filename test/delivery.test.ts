@@ -2,7 +2,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { publish } from "../src/build/build";
 import { asset, httpCache, prepare } from "../src/http/delivery";
+import { start } from "../src/server/serve";
 import { rmSafe } from "./_platform";
 
 let root: string;
@@ -205,4 +207,139 @@ test("serves resumable downloads from a stable snapshot, with bodyless HEAD and 
   expect(head.status).toBe(200);
   expect(head.headers.get("content-length")).toBe("10");
   expect(await head.text()).toBe("");
+});
+
+async function buildSampleSite(dir: string) {
+  await Bun.write(
+    join(dir, "site.tsx"),
+    `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+export default {
+  origin: "https://lazy.example",
+  pages: [
+    { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1><p>${"hello world ".repeat(80)}</p></main> },
+    { path: "/range/", meta: { title: "Range" }, body: <main><h1>Range</h1><p>${"range body ".repeat(80)}</p></main> },
+    { path: "/head/", meta: { title: "Head" }, body: <main><h1>Head</h1><p>${"head body ".repeat(80)}</p></main> },
+    { path: "/inm/", meta: { title: "INM" }, body: <main><h1>INM</h1><p>${"inm body ".repeat(80)}</p></main> },
+  ],
+} satisfies Site;
+`,
+  );
+  await publish(dir, { json: true });
+}
+
+test("lazy startup coalesces 50 parallel first requests into one load with identical bodies and ETags", async () => {
+  await buildSampleSite(root);
+  // Without the cache every load compresses once, so gzip calls count the loads.
+  await rmSafe(join(root, ".bloodjet-cache"));
+  const origGzip = Bun.gzipSync;
+  let gzipCalls = 0;
+  (Bun as unknown as { gzipSync: typeof Bun.gzipSync }).gzipSync = ((...args: Parameters<typeof Bun.gzipSync>) => {
+    gzipCalls++;
+    return origGzip(...args);
+  }) as typeof Bun.gzipSync;
+  try {
+    using srv = await start(root, 0);
+    const resps = await Promise.all(
+      Array.from({ length: 50 }, () => fetch(new URL("/", srv.url), { headers: { "Accept-Encoding": "br, gzip" } })),
+    );
+    const bodies = await Promise.all(resps.map((r) => r.text()));
+    const etags = new Set(resps.map((r) => r.headers.get("etag")));
+    expect(resps.every((r) => r.status === 200)).toBe(true);
+    expect(resps.every((r) => r.headers.get("content-encoding") === "br")).toBe(true);
+    expect(etags.size).toBe(1);
+    expect(new Set(bodies).size).toBe(1);
+    expect(bodies[0]).toContain("<h1>Home</h1>");
+    expect(gzipCalls).toBe(1);
+
+    // Same coalescing check for .md pair (explicit + Accept: text/markdown in parallel)
+    gzipCalls = 0;
+    const mdResps = await Promise.all(
+      Array.from({ length: 50 }, (_, i) =>
+        i % 2 === 0
+          ? fetch(new URL("/range.md", srv.url), { headers: { "Accept-Encoding": "br, gzip" } })
+          : fetch(new URL("/range/", srv.url), {
+              headers: { Accept: "text/markdown", "Accept-Encoding": "br, gzip" },
+            }),
+      ),
+    );
+    const mdBodies = await Promise.all(mdResps.map((r) => r.text()));
+    expect(mdResps.every((r) => r.status === 200)).toBe(true);
+    expect(new Set(mdBodies).size).toBe(1);
+    expect(mdBodies[0]).toContain("# Range");
+    // Paired .md builds explicit + negotiated handlers once (2 gzipSync calls total, not 50 or 100)
+    expect(gzipCalls).toBe(2);
+  } finally {
+    (Bun as unknown as { gzipSync: typeof Bun.gzipSync }).gzipSync = origGzip;
+  }
+});
+
+test("lazy startup serves full static pages and markdown twins even if dist/ is deleted after boot", async () => {
+  await buildSampleSite(root);
+  using srv = await start(root, 0);
+  await rmSafe(join(root, "dist"));
+
+  const html = await fetch(new URL("/", srv.url), { headers: { "Accept-Encoding": "br" } });
+  expect(html.status).toBe(200);
+  expect(html.headers.get("content-encoding")).toBe("br");
+  expect(await html.text()).toContain("<h1>Home</h1>");
+
+  const md = await fetch(new URL("/range.md", srv.url));
+  expect(md.status).toBe(200);
+  expect(md.headers.get("content-type")).toContain("text/markdown");
+  expect(await md.text()).toContain("# Range");
+});
+
+test("lazy startup handles Range, HEAD, and If-None-Match as the very first request to a page", async () => {
+  await buildSampleSite(root);
+  using srv = await start(root, 0);
+
+  // Very first request to /range/ is Range (identity)
+  const rRange = await fetch(new URL("/range/", srv.url), {
+    headers: { "Accept-Encoding": "identity", Range: "bytes=0-14" },
+  });
+  expect(rRange.status).toBe(206);
+  expect(rRange.headers.get("content-range")).toMatch(/^bytes 0-14\//);
+  expect(await rRange.text()).toBe("<!doctype html>");
+
+  // Very first request to /head/ is HEAD
+  const rHead = await fetch(new URL("/head/", srv.url), {
+    method: "HEAD",
+    headers: { "Accept-Encoding": "br, gzip" },
+  });
+  expect(rHead.status).toBe(200);
+  expect(rHead.headers.get("content-encoding")).toBe("br");
+  expect(rHead.headers.get("etag")).toMatch(/^"[^"]+"$/);
+  expect(await rHead.text()).toBe("");
+
+  // Very first request to /inm/ is If-None-Match: *
+  const rInm = await fetch(new URL("/inm/", srv.url), {
+    headers: { "Accept-Encoding": "br, gzip", "If-None-Match": "*" },
+  });
+  expect(rInm.status).toBe(304);
+  expect(rInm.headers.get("etag")).toMatch(/^"[^"]+"$/);
+  expect(await rInm.text()).toBe("");
+});
+
+test("lazy startup compresses on first request when .bloodjet-cache is missing without 406 or ETag churn", async () => {
+  await buildSampleSite(root);
+  await rmSafe(join(root, ".bloodjet-cache"));
+  using srv = await start(root, 0);
+
+  // Even identity;q=0 with br succeeds immediately on the very first request
+  const r1 = await fetch(new URL("/", srv.url), {
+    headers: { "Accept-Encoding": "br, identity;q=0" },
+  });
+  expect(r1.status).toBe(200);
+  expect(r1.headers.get("content-encoding")).toBe("br");
+  expect(r1.headers.get("vary")).toContain("Accept-Encoding");
+  const etag1 = r1.headers.get("etag")!;
+  expect(etag1).toMatch(/^"[^"]+"$/);
+  expect(await r1.text()).toContain("<h1>Home</h1>");
+
+  // Second request has the exact same ETag and hits 304
+  const r2 = await fetch(new URL("/", srv.url), {
+    headers: { "Accept-Encoding": "br", "If-None-Match": etag1 },
+  });
+  expect(r2.status).toBe(304);
+  expect(r2.headers.get("etag")).toBe(etag1);
 });

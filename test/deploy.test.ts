@@ -414,6 +414,8 @@ test("docker target emits Dockerfile.dockerignore, slim runner (dist + server.js
   expect(dockerfile).toContain("STOPSIGNAL SIGTERM");
   expect(dockerfile).toContain("/app/_bloodjet/health");
   expect(dockerfile).toContain("COPY --from=build --chown=bun:bun /app/dist ./dist");
+  expect(dockerfile).toContain("COPY --from=build --chown=bun:bun /app/.bloodjet-cache/http ./.bloodjet-cache/http");
+  expect(existsSync(resolve(dir, ".bloodjet-cache/http"))).toBe(true);
   expect(dockerfile).toContain("COPY --from=build --chown=bun:bun /app/.bloodjet/docker/server.js ./server.js");
   expect(dockerfile).not.toContain("COPY --from=build --chown=bun:bun /app ./");
   expect(dockerignore).toContain(".env\n");

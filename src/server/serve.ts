@@ -4,7 +4,7 @@ import type { ObservabilityRuntime } from "../batteries/observability";
 import { assetPrefix, errorOutputs, type Files, manifestPath, mapPool, mdPagePath } from "../core/constants";
 import { redactError } from "../core/internal";
 import type { ClientInfo } from "../core/request-scope";
-import { asset, fileHeaders, httpCache, uncached } from "../http/delivery";
+import { asset, fileHeaders, httpCache, readRawAsset, uncached } from "../http/delivery";
 import { notFound, type Site } from "../index";
 import { mdHeaders } from "../render/head";
 import { isPrefetchRequest } from "../render/navigation";
@@ -92,6 +92,37 @@ type FixedEntry = {
 };
 type DiskEntry = { name: string; path: string; page: boolean };
 type StaticGuard = ReturnType<typeof createStaticGuard>;
+type AssetHandler = (req: Request) => Response | Promise<Response>;
+const utf8 = new TextDecoder();
+
+function loadOnce<T>(load: () => Promise<T>): () => T | Promise<T> {
+  let ready: T | undefined;
+  let pending: Promise<T> | undefined;
+  let loader: (() => Promise<T>) | undefined = load;
+  return () => {
+    if (ready !== undefined) return ready;
+    return (pending ??= loader!().then(
+      (value) => {
+        ready = value;
+        pending = undefined;
+        loader = undefined;
+        return value;
+      },
+      (err) => {
+        pending = undefined;
+        throw err;
+      },
+    ));
+  };
+}
+
+function lazyAsset(load: () => Promise<AssetHandler>): AssetHandler {
+  const get = loadOnce(load);
+  return (req) => {
+    const h = get();
+    return h instanceof Promise ? h.then((fn) => fn(req)) : h(req);
+  };
+}
 
 function hasFileRouteEndpoints(routesDir?: string): boolean {
   if (!routesDir) return false;
@@ -135,7 +166,7 @@ function registerDynamicRoutes(
   origin: string | undefined,
   guard: StaticGuard,
   clientFor: (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) => ClientInfo,
-  getFallback: () => (req: Request) => Response,
+  getFallback: () => AssetHandler,
   routes: Record<string, Record<string, RouteFn>>,
   allowedMethods: Record<string, string>,
   fixedMap: Map<string, FixedEntry>,
@@ -235,9 +266,9 @@ async function registerStaticFiles(
     file: Blob,
     headers: Record<string, string>,
     full: (req: Request) => Response,
-  ) => (req: Request) => Response | Promise<Response>,
+  ) => AssetHandler,
 ) {
-  const setGet = (path: string, handler: (req: Request) => Response | Promise<Response>) => {
+  const setGet = (path: string, handler: AssetHandler) => {
     fixedMap.set(path, { methods: { GET: guard.wrap(path, handler) }, open: !guard.hit(path) });
     if (useNativeRoutes) {
       const nativeHandler = guard.native(path, handler, origin);
@@ -249,33 +280,42 @@ async function registerStaticFiles(
   );
   const llmsPath = allDisk.has("/llms.txt") ? "/llms.txt" : undefined;
   const varyToken = detector ? "Accept, User-Agent" : "Accept";
-  const negMd = new Map<string, (req: Request) => Response>();
+  const negMd = new Map<string, AssetHandler>();
   const mdItems = pending.filter((p) => p.name.endsWith(".md"));
   if (mdItems.length) {
-    await mapPool(mdItems, 32, async ({ name, path }) => {
-      const file = blob("/" + name)!;
-      const baseMd = {
-        ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
-        ...(await mdHeaders(mdPagePath(path, config.trailingSlash), await file.text(), {
-          config,
-          origin,
-          vary: varyToken,
-          llmsPath,
-          preview,
-          explicit: false,
-        })),
-      };
-      const [expH, negH] = await Promise.all([
-        asset(cache, file, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }, 200),
-        asset(cache, file, baseMd, 200),
-      ]);
-      negMd.set(path, negH);
-      setGet(path, expH);
+    await mapPool(mdItems, 64, async ({ name, path }) => {
+      const raw = await readRawAsset(blob("/" + name)!);
+      const getPair = loadOnce(async () => {
+        const baseMd = {
+          ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
+          ...(await mdHeaders(mdPagePath(path, config.trailingSlash), utf8.decode(raw.bytes), {
+            config,
+            origin,
+            vary: varyToken,
+            llmsPath,
+            preview,
+            explicit: false,
+          })),
+        };
+        const [exp, neg] = await Promise.all([
+          asset(cache, raw, { ...baseMd, "X-Robots-Tag": preview ? "noindex, nofollow" : "noindex" }, 200),
+          asset(cache, raw, baseMd, 200),
+        ]);
+        return { exp, neg };
+      });
+      const pick =
+        (kind: "exp" | "neg"): AssetHandler =>
+        (req) => {
+          const p = getPair();
+          return p instanceof Promise ? p.then((h) => h[kind](req)) : p[kind](req);
+        };
+      negMd.set(path, pick("neg"));
+      setGet(path, pick("exp"));
     });
   }
   await mapPool(
     pending.filter((p) => !p.name.endsWith(".md")),
-    32,
+    64,
     async ({ name, path, page }) => {
       const twin = page ? toMarkdownPath(path) : undefined;
       const paired = twin ? negMd.get(twin) : undefined;
@@ -283,9 +323,12 @@ async function registerStaticFiles(
         ...fileHeaders("/" + name, config.localAssetPrefix, "no-cache", preview),
         ...(paired && twin ? { Vary: varyToken, Link: htmlLinkHeader(twin, config.basePath, llmsPath) } : {}),
       };
-      const htmlFile = blob("/" + name)!;
-      const htmlH = await asset(cache, htmlFile, hdrs, 200);
-      const pageH = slimStatic && page && name.endsWith(".html") ? slimStatic(path, htmlFile, hdrs, htmlH) : htmlH;
+      const raw = await readRawAsset(blob("/" + name)!);
+      const useSlim = Boolean(slimStatic && page && name.endsWith(".html"));
+      const pageH = lazyAsset(async () => {
+        const htmlH = await asset(cache, raw, hdrs, 200);
+        return useSlim ? slimStatic!(path, new Blob([raw.bytes], { type: raw.type }), hdrs, htmlH) : htmlH;
+      });
       setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : pageH(req)) : pageH);
       if (useNativeRoutes && page && path !== "/") {
         const nativeRedir = guard.native(path, redirect, origin);
@@ -334,7 +377,7 @@ function createUnifiedDispatcher(
   guard: StaticGuard,
   fixedMap: Map<string, FixedEntry>,
   dynamic: Route[],
-  fallback: (req: Request) => Response,
+  fallback: AssetHandler,
   tryPrev: (req: Request, path: string) => Promise<Response | undefined>,
   malformed: (path: string, req: Request, ci: ClientInfo) => Response | Promise<Response>,
   softRedir?: (res: Response, req: Request) => Response,
@@ -419,7 +462,7 @@ function createHttpDispatcher(
   routes: Record<string, Record<string, RouteFn>>,
   allowedMethods: Record<string, string>,
   dynamic: Route[],
-  fallback: (req: Request) => Response,
+  fallback: AssetHandler,
   tryPrev: (req: Request, path: string) => Promise<Response | undefined>,
   prevDir: string | undefined,
   clientFor: (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) => ClientInfo,
@@ -621,12 +664,10 @@ export async function createAppHandler(options: AppHandlerOptions) {
 
   const cache = files || !root ? uncached : httpCache(root);
   const page404 = blob("/404.html");
-  const serve404 = (await has(page404))
-    ? await asset(
-        cache,
-        page404!,
-        { ...fileHeaders("/404.html", config.localAssetPrefix, "no-store"), Vary: "Accept" },
-        404,
+  const raw404 = (await has(page404)) ? await readRawAsset(page404!) : undefined;
+  const serve404 = raw404
+    ? lazyAsset(() =>
+        asset(cache, raw404, { ...fileHeaders("/404.html", config.localAssetPrefix, "no-store"), Vary: "Accept" }, 404),
       )
     : undefined;
   const fallback = (req: Request) =>

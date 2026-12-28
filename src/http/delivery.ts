@@ -378,13 +378,29 @@ function partial(request: Headers, body: Blob, headers: Headers) {
   return res;
 }
 
-// Keep temporary input buffers out of the long-lived request handler's closure.
-async function snapshot(cache: Cache | undefined, file: Blob, headers: Record<string, string>, status: number) {
+export type RawAsset = {
+  bytes: Uint8Array<ArrayBuffer>;
+  modified: number;
+  type: string;
+};
+
+export async function readRawAsset(file: Blob): Promise<RawAsset> {
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const hash = key(bytes);
   const mtime = "lastModified" in file ? Number(file.lastModified) : NaN;
   const modified = mtime <= Date.now() ? Math.floor(mtime / 1000) * 1000 : NaN;
-  let type = file.type;
+  return { bytes, modified, type: file.type };
+}
+
+// Keep temporary input buffers out of the long-lived request handler's closure.
+async function snapshot(
+  cache: Cache | undefined,
+  file: Blob | RawAsset,
+  headers: Record<string, string>,
+  status: number,
+) {
+  const { bytes, modified, type: fileType } = "arrayBuffer" in file ? await readRawAsset(file) : file;
+  const hash = key(bytes);
+  let type = fileType;
   const metadata: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
     if (k.toLowerCase() === "content-type") type = v;
@@ -420,7 +436,7 @@ async function snapshot(cache: Cache | undefined, file: Blob, headers: Record<st
   const variant = async (ext: string, encoding: string) => {
     if (!cache || !canCompress) return;
     const stored = await cache.read(hash, ext);
-    const data = stored?.bytes ?? (await compress(bytes, ext, cache.quality));
+    const data = stored?.bytes ?? (await compress(bytes, ext, cache.quality ?? 5));
     if (data.length >= bytes.length) return;
     return representation(data, stored?.digest ?? key(data), encoding);
   };
@@ -428,7 +444,12 @@ async function snapshot(cache: Cache | undefined, file: Blob, headers: Record<st
   return { body, plain, br, gzip, modified };
 }
 
-export async function asset(cache: Cache | undefined, file: Blob, headers: Record<string, string>, status = 200) {
+export async function asset(
+  cache: Cache | undefined,
+  file: Blob | RawAsset,
+  headers: Record<string, string>,
+  status = 200,
+) {
   const { body, plain, br, gzip, modified } = await snapshot(cache, file, headers, status);
   return (req: Request) => {
     const response = choose(req.headers.get("accept-encoding"), plain, br, gzip);

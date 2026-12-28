@@ -1,3 +1,4 @@
+import { readdirSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
 
 export const hash = (bytes: string | Uint8Array) => Bun.hash(bytes).toString(36);
@@ -5,13 +6,23 @@ export const hash = (bytes: string | Uint8Array) => Bun.hash(bytes).toString(36)
 export function contentCache(root: string, kind: "images" | "http" | "data" | "og", pattern: string) {
   const base = Bun.env.VERCEL === "1" ? ".vercel/cache/bloodjet" : ".bloodjet-cache";
   const directory = `${base}/${kind}/`;
-  const unused = new Set(
-    [...new Bun.Glob(directory + pattern).scanSync({ cwd: root })].map((p) => p.replaceAll("\\", "/")),
-  );
+  const unused = new Set<string>();
   const entries = new Map<string, { path: string; digest: string }>();
-  for (const path of unused) {
-    const [source, digest, ext] = path.slice(directory.length).split(/[-.]/);
-    if (ext) entries.set(source + "." + ext, { path, digest });
+  const matcher = new Bun.Glob(pattern);
+  try {
+    for (const name of readdirSync(root + "/" + directory)) {
+      if (!matcher.match(name)) continue;
+      const path = directory + name;
+      unused.add(path);
+      const dash = name.indexOf("-");
+      const dot = name.indexOf(".", dash + 1);
+      if (dash > 0 && dot > dash + 1) {
+        entries.set(name.slice(0, dash) + "." + name.slice(dot + 1), { path, digest: name.slice(dash + 1, dot) });
+      }
+    }
+  } catch (error) {
+    const code = (error as Bun.SystemError).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
   }
   return {
     async read(source: string, ext: string) {

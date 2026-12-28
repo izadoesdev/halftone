@@ -257,6 +257,7 @@ async function buildDocker(o: DeployOptions, info: Info): Promise<DeployResult> 
   const hc =
     `fetch("http://127.0.0.1:"+(process.env.PORT||"${port}")+${hp})` +
     `.then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))`;
+  await mkdir(resolve(o.root, ".bloodjet-cache/http"), { recursive: true });
   const df = resolve(outDir, "Dockerfile");
   const di = resolve(outDir, "Dockerfile.dockerignore");
   await Promise.all([
@@ -274,6 +275,7 @@ async function buildDocker(o: DeployOptions, info: Info): Promise<DeployResult> 
         `WORKDIR /app`,
         `ENV NODE_ENV=production HOST=0.0.0.0 PORT=${port}`,
         `COPY --from=build --chown=bun:bun /app/${d} ./${d}`,
+        `COPY --from=build --chown=bun:bun /app/.bloodjet-cache/http ./.bloodjet-cache/http`,
         `COPY --from=build --chown=bun:bun /app/.bloodjet/docker/server.js ./server.js`,
         `USER bun`,
         `EXPOSE ${port}`,
