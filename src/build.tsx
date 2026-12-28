@@ -1509,7 +1509,10 @@ export async function compile(
       const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
       islandEntries.push(entryFile);
       keyByEntry.set(entryFile, key);
-      Object.assign(islandCode, bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key]));
+      Object.assign(
+        islandCode,
+        bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key], !!site.navigation),
+      );
     }
     const cacheKey = "islands:" + JSON.stringify([...keyByEntry.values()].sort());
     const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;

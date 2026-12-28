@@ -597,12 +597,13 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       }
     }
 
-    const islandScript = query<HTMLScriptElement>(
+    const islandScripts = queryAll<HTMLScriptElement>(
       nextDoc,
       'script[type=module][src]:not([data-bj-nav],[src$="/dev.js"])',
-    );
+    ).filter((el) => readAttr(el, "src").includes("/_bloodjet/"));
+    const islandScriptSet = new Set(islandScripts);
     const isPageScript = (el: HTMLScriptElement) =>
-      isExecutableScript(el) && el !== islandScript && !readAttr(el, "src").endsWith("/dev.js");
+      isExecutableScript(el) && !islandScriptSet.has(el) && !readAttr(el, "src").endsWith("/dev.js");
     const curHeadScripts = new Set(
       queryAll<HTMLScriptElement>(document.head, "script").map((el) => readAttr(el, "src") || el.textContent || ""),
     );
@@ -628,7 +629,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       ensurePreloadLink(readAttr(link, "href"));
     }
 
-    const scriptSrc = islandScript ? readAttr(islandScript, "src") : "";
+    const scriptSrcs = [...new Set(islandScripts.map((el) => readAttr(el, "src")).filter(Boolean))];
     const stylePromises = addedStyles.map(
       (link) =>
         new Promise((resolve) => {
@@ -637,18 +638,17 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         }),
     );
 
-    const islandPromise = scriptSrc
-      ? preloaded && preloaded.src === scriptSrc
-        ? preloaded.promise
-        : importIslandModule(scriptSrc)
-      : Promise.resolve({ mod: null, failed: false });
+    const islandPromises = scriptSrcs.map((src) =>
+      preloaded && preloaded.src === src ? preloaded.promise : importIslandModule(src),
+    );
 
-    const [islandResult] = await Promise.all([islandPromise, ...stylePromises]);
+    const results = await Promise.all([Promise.all(islandPromises), ...stylePromises]);
+    const islandResults = results[0] as { mod: { default?: (root: ParentNode) => void } | null; failed: boolean }[];
     if (signal.aborted) {
       addedStyles.forEach((link) => link.remove());
       return false;
     }
-    if (islandResult.failed) {
+    if (islandResults.some((r) => r.failed)) {
       addedStyles.forEach((link) => link.remove());
       evictCache(finalUrl);
       hardNavigate(finalUrl.href);
@@ -670,13 +670,14 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       for (const style of currentStyles) {
         if (!hasStyle(nextStyles, style)) style.remove();
       }
-      if (scriptSrc) {
+      if (scriptSrcs.length) {
         const curScript = query<HTMLScriptElement>(
           document.head,
           'script[type=module][src]:not([data-bj-nav],[src$="/dev.js"])',
         );
-        if (curScript) curScript.setAttribute("src", scriptSrc);
-        (islandResult.mod?.default ?? win.$mount)?.(swapTarget);
+        if (curScript) curScript.setAttribute("src", scriptSrcs[0]!);
+        for (const r of islandResults) r.mod?.default?.(swapTarget);
+        if (islandResults.every((r) => !r.mod?.default)) win.$mount?.(swapTarget);
       }
     };
 
