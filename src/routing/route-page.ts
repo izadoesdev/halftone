@@ -280,6 +280,96 @@ export async function compileRootErrorPage(
   });
 }
 
+interface PageCompileContext {
+  scan: RouteTreeScan;
+  out: CompileBuckets;
+  node: DirectoryNode;
+  order: number;
+  urlPath: string;
+  rel: string;
+  mod: PageModule;
+  invoke: (context: Context) => unknown;
+  defaultFn?: (...args: unknown[]) => unknown;
+  scope: InheritedScope;
+  layout: Page["layout"];
+  sourceFiles: readonly string[];
+  nodePages: Page[];
+}
+
+function recordCompiledPage(
+  out: CompileBuckets,
+  nodePages: Page[],
+  entry: { order: number; sub: number; path: string; file: string; page: Page; modeReason: string },
+): void {
+  out.claims.push({ order: entry.order, sub: entry.sub, path: entry.path, file: entry.file });
+  out.pages.push({ order: entry.order, sub: entry.sub, page: entry.page });
+  nodePages.push(entry.page);
+  out.modeReasons.set(entry.path, entry.modeReason);
+}
+
+async function compileStaticParamsPages(
+  ctx: PageCompileContext,
+): Promise<{ staticPaths: string[]; mode: "static" | "live"; modeReason: string }> {
+  const { scan, out, node, order, urlPath, rel, mod, invoke, scope, layout, sourceFiles, nodePages } = ctx;
+  const rawList = await mod.staticParams!();
+  if (!Array.isArray(rawList)) throw new Error(`staticParams() in "${rel}" must return an array`);
+  const staticPaths: string[] = [];
+  let sub = 0;
+  for (const item of rawList) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`staticParams() in "${rel}" must return plain param objects`);
+    }
+    const { concretePath, params } = materializeStaticParam(
+      node.segments,
+      item as Record<string, unknown>,
+      scan.trailingSlash,
+      rel,
+    );
+    staticPaths.push(concretePath);
+    const buildContext = buildContextFor(concretePath, params);
+    const reply = await invoke(buildContext);
+    if (reply instanceof Response || typeof reply === "symbol") {
+      throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
+    }
+    const page = createStaticPage(concretePath, mod, reply, { context: buildContext, layout, sourceFiles });
+    recordCompiledPage(out, nodePages, {
+      order,
+      sub: sub++,
+      path: concretePath,
+      file: rel,
+      page,
+      modeReason: "static: staticParams",
+    });
+  }
+  if (mod.dynamicParams !== false && mod.live !== false) {
+    const page = createLivePage(urlPath, mod, invoke, { scope, layout, sourceFiles });
+    recordCompiledPage(out, nodePages, {
+      order,
+      sub: sub++,
+      path: urlPath,
+      file: rel,
+      page,
+      modeReason: "live: dynamic",
+    });
+    return { staticPaths, mode: "live", modeReason: "live: dynamic" };
+  }
+  return { staticPaths, mode: "static", modeReason: "static: staticParams" };
+}
+
+function compileLivePageNode(ctx: PageCompileContext, modeReason: string): void {
+  const { out, nodePages, order, urlPath, rel, mod, invoke, scope, layout, sourceFiles } = ctx;
+  const page = createLivePage(urlPath, mod, invoke, { scope, layout, sourceFiles });
+  recordCompiledPage(out, nodePages, { order, sub: 0, path: urlPath, file: rel, page, modeReason });
+}
+
+function compileStaticPageNode(ctx: PageCompileContext, modeReason: string): void {
+  const { out, nodePages, order, urlPath, rel, mod, defaultFn, layout, sourceFiles } = ctx;
+  const buildContext = buildContextFor(urlPath);
+  const reply = defaultFn ? defaultFn(buildContext) : mod.default;
+  const page = createStaticPage(urlPath, mod, reply, { context: buildContext, layout, sourceFiles });
+  recordCompiledPage(out, nodePages, { order, sub: 0, path: urlPath, file: rel, page, modeReason });
+}
+
 export async function compilePageNode(
   scan: RouteTreeScan,
   out: CompileBuckets,
@@ -287,8 +377,6 @@ export async function compilePageNode(
   resolved: ScopeResult,
 ): Promise<Page[]> {
   const { scope, boundaries } = resolved;
-  const { pages, claims, modeReasons, routes } = out;
-  const order = scan.nodeOrder.get(node)!;
   const pageFile = node.files.page!;
   const rel = relPath(scan.root, pageFile);
   const mod = await importUserModule<PageModule>(pageFile);
@@ -300,9 +388,8 @@ export async function compilePageNode(
   const resolvedLayout = resolvePageLayouts(mod.layout, scope.layouts, rel);
   const hasDynamic = node.segments.some((s) => s.kind !== "static");
   const defaultFn = typeof mod.default === "function" ? (mod.default as (...a: unknown[]) => unknown) : undefined;
-  const hasRender = typeof mod.render === "function";
   const invoke = (context: Context) =>
-    hasRender ? mod.render!(context) : defaultFn ? defaultFn(context) : mod.default;
+    typeof mod.render === "function" ? mod.render(context) : defaultFn ? defaultFn(context) : mod.default;
   const sourceFiles = [
     pageFile,
     ...resolvedLayout.files,
@@ -312,9 +399,20 @@ export async function compilePageNode(
     ...(scope.forbidden ? [scope.forbidden.file] : []),
   ];
   const nodePages: Page[] = [];
-  const pushPage = (sub: number, page: Page) => {
-    pages.push({ order, sub, page });
-    nodePages.push(page);
+  const ctx: PageCompileContext = {
+    scan,
+    out,
+    node,
+    order: scan.nodeOrder.get(node)!,
+    urlPath,
+    rel,
+    mod,
+    invoke,
+    defaultFn,
+    scope,
+    layout: resolvedLayout.layout,
+    sourceFiles,
+    nodePages,
   };
 
   let staticPaths: string[] | undefined;
@@ -323,67 +421,19 @@ export async function compilePageNode(
 
   if (typeof mod.staticParams === "function") {
     if (!hasDynamic) throw new Error(`"${rel}" exports staticParams() without dynamic segments`);
-    const rawList = await mod.staticParams();
-    if (!Array.isArray(rawList)) throw new Error(`staticParams() in "${rel}" must return an array`);
-    staticPaths = [];
-    let sub = 0;
-    for (const item of rawList) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) {
-        throw new Error(`staticParams() in "${rel}" must return plain param objects`);
-      }
-      const { concretePath, params } = materializeStaticParam(
-        node.segments,
-        item as Record<string, unknown>,
-        scan.trailingSlash,
-        rel,
-      );
-      const subIndex = sub++;
-      claims.push({ order, sub: subIndex, path: concretePath, file: rel });
-      staticPaths.push(concretePath);
-      const buildContext = buildContextFor(concretePath, params);
-      const reply = await invoke(buildContext);
-      if (reply instanceof Response || typeof reply === "symbol") {
-        throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
-      }
-      pushPage(
-        subIndex,
-        createStaticPage(concretePath, mod, reply, {
-          context: buildContext,
-          layout: resolvedLayout.layout,
-          sourceFiles,
-        }),
-      );
-      modeReasons.set(concretePath, "static: staticParams");
-    }
-    if (mod.dynamicParams !== false && mod.live !== false) {
-      const subIndex = sub++;
-      claims.push({ order, sub: subIndex, path: urlPath, file: rel });
-      pushPage(subIndex, createLivePage(urlPath, mod, invoke, { scope, layout: resolvedLayout.layout, sourceFiles }));
-      mode = "live";
-      modeReason = "live: dynamic";
-      modeReasons.set(urlPath, modeReason);
-    } else {
-      modeReason = "static: staticParams";
-    }
+    ({ staticPaths, mode, modeReason } = await compileStaticParamsPages(ctx));
   } else {
     const classified = classifyPageMode(mod, hasDynamic, defaultFn, rel);
     modeReason = classified.reason;
-    claims.push({ order, sub: 0, path: urlPath, file: rel });
     if (classified.isLive) {
       mode = "live";
-      pushPage(0, createLivePage(urlPath, mod, invoke, { scope, layout: resolvedLayout.layout, sourceFiles }));
+      compileLivePageNode(ctx, modeReason);
     } else {
-      const buildContext = buildContextFor(urlPath);
-      const reply = defaultFn ? defaultFn(buildContext) : mod.default;
-      pushPage(
-        0,
-        createStaticPage(urlPath, mod, reply, { context: buildContext, layout: resolvedLayout.layout, sourceFiles }),
-      );
+      compileStaticPageNode(ctx, modeReason);
     }
-    modeReasons.set(urlPath, modeReason);
   }
 
-  pushManifestEntry(routes, scan.basePath, {
+  pushManifestEntry(out.routes, scan.basePath, {
     id: urlPath,
     kind: "page",
     mode,

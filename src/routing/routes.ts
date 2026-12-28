@@ -55,9 +55,75 @@ interface NodeCompiler {
   compileSingleNode(node: DirectoryNode): Promise<{ pages: Page[]; endpoints: FileEndpoint[] }>;
 }
 
-function createNodeCompiler(scan: RouteTreeScan, out: CompileBuckets): NodeCompiler {
-  const { root, trailingSlash, nodeParent, nodeOrder } = scan;
+async function resolveNodeScope(
+  scan: RouteTreeScan,
+  out: CompileBuckets,
+  node: DirectoryNode,
+  parent: InheritedScope,
+): Promise<ScopeResult> {
+  const { root, trailingSlash, nodeOrder } = scan;
   const { pages, layouts, rootErrors } = out;
+  const prevLen = pages.length;
+  let currentLayouts = parent.layouts;
+  if (node.files.layout) {
+    const mod = await importUserModule<{ default?: unknown; meta?: Metadata }>(node.files.layout);
+    const id = relPath(root, node.files.layout);
+    validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
+    if (typeof mod.default !== "function") throw new Error(`Layout "${id}" must default-export a component`);
+    const component = mod.default as Layout;
+    if (mod.meta) component.meta = mod.meta;
+    layouts.push({
+      order: nodeOrder.get(node)!,
+      layout: { id, scope: formatRoutePath(node.segments, trailingSlash), file: id },
+    });
+    currentLayouts = [...parent.layouts, { id, file: node.files.layout, component }];
+  }
+
+  const scope: InheritedScope = {
+    layouts: currentLayouts,
+    error: parent.error,
+    notFound: parent.notFound,
+    unauthorized: parent.unauthorized,
+    forbidden: parent.forbidden,
+  };
+  if (node.files.error) {
+    scope.error = {
+      id: relPath(root, node.files.error),
+      file: node.files.error,
+      component: await loadComponent<ComponentType<{ error: Error }>>(root, node.files.error, "Error"),
+    };
+    if (node.isRoot) {
+      await compileRootErrorPage(
+        scan,
+        out,
+        { file: node.files.error, code: "500", defaultTitle: "Internal Server Error", bareByDefault: true },
+        currentLayouts,
+      );
+    }
+  }
+  for (const [key, code, defaultTitle, field] of STATUS_FILES) {
+    const file = node.files[key];
+    if (!file) continue;
+    if (node.isRoot) {
+      await compileRootErrorPage(scan, out, { file, code, defaultTitle, bareByDefault: false }, currentLayouts);
+    } else {
+      scope[field] = { id: relPath(root, file), file, component: await loadComponent(root, file, key) };
+    }
+  }
+
+  const boundaries = {
+    ...(scope.error ? { error: scope.error.id } : {}),
+    ...(scope.notFound ? { notFound: scope.notFound.id } : {}),
+    ...(scope.unauthorized ? { unauthorized: scope.unauthorized.id } : {}),
+    ...(scope.forbidden ? { forbidden: scope.forbidden.id } : {}),
+  };
+  if (node.isRoot && pages.length > prevLen) {
+    for (let i = prevLen; i < pages.length; i++) rootErrors.push(pages[i]!.page);
+  }
+  return { scope, boundaries };
+}
+
+function createNodeCompiler(scan: RouteTreeScan, out: CompileBuckets): NodeCompiler {
   const scopeMemo = new Map<DirectoryNode, Promise<ScopeResult>>();
   const nodeMemo = new Map<DirectoryNode, Promise<{ pages: Page[]; endpoints: FileEndpoint[] }>>();
 
@@ -65,66 +131,9 @@ function createNodeCompiler(scan: RouteTreeScan, out: CompileBuckets): NodeCompi
     const cached = scopeMemo.get(node);
     if (cached) return cached;
     const promise = (async () => {
-      const parentNode = nodeParent.get(node);
+      const parentNode = scan.nodeParent.get(node);
       const parent: InheritedScope = parentNode ? (await getScope(parentNode)).scope : { layouts: [] };
-      const prevLen = pages.length;
-      let currentLayouts = parent.layouts;
-      if (node.files.layout) {
-        const mod = await importUserModule<{ default?: unknown; meta?: Metadata }>(node.files.layout);
-        const id = relPath(root, node.files.layout);
-        validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
-        if (typeof mod.default !== "function") throw new Error(`Layout "${id}" must default-export a component`);
-        const component = mod.default as Layout;
-        if (mod.meta) component.meta = mod.meta;
-        layouts.push({
-          order: nodeOrder.get(node)!,
-          layout: { id, scope: formatRoutePath(node.segments, trailingSlash), file: id },
-        });
-        currentLayouts = [...parent.layouts, { id, file: node.files.layout, component }];
-      }
-
-      const scope: InheritedScope = {
-        layouts: currentLayouts,
-        error: parent.error,
-        notFound: parent.notFound,
-        unauthorized: parent.unauthorized,
-        forbidden: parent.forbidden,
-      };
-      if (node.files.error) {
-        scope.error = {
-          id: relPath(root, node.files.error),
-          file: node.files.error,
-          component: await loadComponent<ComponentType<{ error: Error }>>(root, node.files.error, "Error"),
-        };
-        if (node.isRoot) {
-          await compileRootErrorPage(
-            scan,
-            out,
-            { file: node.files.error, code: "500", defaultTitle: "Internal Server Error", bareByDefault: true },
-            currentLayouts,
-          );
-        }
-      }
-      for (const [key, code, defaultTitle, field] of STATUS_FILES) {
-        const file = node.files[key];
-        if (!file) continue;
-        if (node.isRoot) {
-          await compileRootErrorPage(scan, out, { file, code, defaultTitle, bareByDefault: false }, currentLayouts);
-        } else {
-          scope[field] = { id: relPath(root, file), file, component: await loadComponent(root, file, key) };
-        }
-      }
-
-      const boundaries = {
-        ...(scope.error ? { error: scope.error.id } : {}),
-        ...(scope.notFound ? { notFound: scope.notFound.id } : {}),
-        ...(scope.unauthorized ? { unauthorized: scope.unauthorized.id } : {}),
-        ...(scope.forbidden ? { forbidden: scope.forbidden.id } : {}),
-      };
-      if (node.isRoot && pages.length > prevLen) {
-        for (let i = prevLen; i < pages.length; i++) rootErrors.push(pages[i]!.page);
-      }
-      return { scope, boundaries };
+      return resolveNodeScope(scan, out, node, parent);
     })();
     scopeMemo.set(node, promise);
     return promise;
