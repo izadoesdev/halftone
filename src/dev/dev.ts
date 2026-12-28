@@ -3,49 +3,15 @@ import { dirname, join, resolve } from "node:path";
 import { createBuildCache, rebuildStyle, type LazyBuild } from "../build/build";
 import { refreshBundle } from "../build/refresh";
 import type { ObservabilityRuntime } from "../batteries/observability";
-import type { Middleware, RealtimeServer, Site } from "../index";
-import { match, type Route } from "../server/live";
-import type { AgentDetector } from "../routing/negotiate";
-import { wantsMarkdown } from "../routing/negotiate";
-import { assetPrefix, manifestPath, type Files } from "../core/constants";
-import { filename } from "../routing/route-match";
-import { decodePathname, type RouteManifest } from "../routing/route-match";
-import { loadClientResolver, type CompiledRules, type MiddlewareMatcher, type ResolvedConfig } from "../routing/rules";
+import type { Site } from "../index";
+import { assetPrefix, type Files } from "../core/constants";
+import { loadClientResolver } from "../routing/rules";
 import { createFileWatch, DB_FILE_RE, isIgnoredDevPath } from "./file-watch";
+import { attachLazyLifecycle, createProjectGraph, renderSnapshot, type ProjectGraph, type Snapshot } from "./snapshot";
+
+export type { Snapshot } from "./snapshot";
 import type { ClientInfo } from "../core/request-scope";
 
-export type Snapshot = {
-  id: string;
-  pub: number;
-  files: Files;
-  routes: Route[];
-  graph: Bun.ModuleGraph;
-  rendering: number;
-  config: ResolvedConfig;
-  rules: CompiledRules;
-  preview: boolean;
-  origin?: string;
-  detector: AgentDetector | null;
-  middleware?: Middleware;
-  mwMatches: MiddlewareMatcher | null;
-  routeManifest?: RouteManifest;
-  realtime?: RealtimeServer;
-  resolveClient: (req: Request, peerIp?: string) => ClientInfo;
-  images?: Site["images"];
-  imageHandler?: (req: Request) => Promise<Response>;
-  observability?: Site["observability"];
-  navigation: boolean;
-  entry?: string;
-  site?: Site;
-  modeReasons?: Map<string, string>;
-  pageMeta?: Map<string, { clients: { name?: string; path: string; mode: string }[]; personal: boolean }>;
-  css?: [string, string, string?][];
-  hmr?: [string, string][];
-  hasLlms?: boolean;
-  liveOutputs?: ReadonlySet<string>;
-  ensure?: (path: string, req?: Request) => Promise<boolean>;
-  complete?: () => Promise<boolean>;
-};
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
 const stripInlineCss = (css: string) =>
@@ -487,20 +453,12 @@ export function devSite(
       }
       if (current && [...changed].some(isPublic)) publicTouched = true;
       const mySeq = buildSeq;
-      const graph = session.run(() => new Bun.ModuleGraph());
+      let pg: ProjectGraph | undefined;
       try {
-        const { compile } = await graph.import<typeof import("../build/build")>(
-          resolve(import.meta.dir, "../build/build.tsx"),
-        );
-        const { loadSite } = await graph.import<typeof import("../site/load")>(
-          resolve(import.meta.dir, "../site/load.ts"),
-        );
-        const { serverRoutes } = await graph.import<typeof import("../server/live")>(
-          resolve(import.meta.dir, "../server/live.ts"),
-        );
-        const loadedOut: { value?: Awaited<ReturnType<typeof loadSite>> } = {};
+        pg = await createProjectGraph(session, root);
+        const loadedOut: { value?: Awaited<ReturnType<ProjectGraph["loadSite"]>> } = {};
         const lazyOut: { value?: LazyBuild } = {};
-        const files = await graph.run(compile, root, {
+        const files = await pg.compile({
           cache,
           changed: valid ? changed : undefined,
           ssrChanged: valid ? pendingSsr : undefined,
@@ -509,34 +467,18 @@ export function devSite(
           lazyOut,
           treeVersion: watch.treeVersion,
         });
-        const {
-          entry,
-          site,
-          fileRoutes,
-          config,
-          rules,
-          preview,
-          origin,
-          detector,
-          middleware,
-          mwMatches,
-          routeManifest,
-          realtime,
-          images,
-          observability,
-          navigation,
-        } = loadedOut.value ?? (await graph.run(loadSite, root));
+        const loaded = loadedOut.value ?? (await pg.loadSite());
         const imageHandler =
-          images && !images.loader
+          loaded.images && !loaded.images.loader
             ? (await import("../images/route")).createImageRoute({
                 cacheDir: resolve(root, ".bloodjet-cache/remote-images"),
-                ...images,
+                ...loaded.images,
               })
             : undefined;
-        distDir = config.distDir;
+        distDir = loaded.config.distDir;
         syncImportedDbs();
-        const obs = await getObs?.(observability);
-        const routes = await graph.run(serverRoutes, root, files, true, undefined, obs, loadedOut.value);
+        const obs = await getObs?.(loaded.observability);
+        const routes = await pg.serverRoutes(files, obs, loadedOut.value);
         changed = watch.changes();
         valid = true;
         if (changed.size) continue;
@@ -550,183 +492,37 @@ export function devSite(
           for (const [p, f] of current.files) if (p.startsWith(prevPrefix) && !files.has(p)) previous.set(p, f);
           if (!current.rendering) current.graph.dispose();
         }
-        const resolveClient = await loadClientResolver(config.trustProxy);
+        const resolveClient = await loadClientResolver(loaded.config.trustProxy);
         const snap: Snapshot = {
+          ...loaded,
           id: Bun.randomUUIDv7(),
           pub,
           files,
           routes,
-          graph,
+          graph: pg.graph,
           rendering: 0,
-          config,
-          rules,
-          preview,
-          origin,
-          detector,
-          middleware,
-          mwMatches,
-          routeManifest,
-          realtime,
           resolveClient,
-          images,
           imageHandler,
-          observability,
-          navigation,
-          hasLlms: !preview && loadedOut.value?.site.markdown !== false && loadedOut.value?.site.llms !== false,
-          entry,
-          site,
-          modeReasons: fileRoutes?.modeReasons,
+          hasLlms: !loaded.preview && loadedOut.value?.site.markdown !== false && loadedOut.value?.site.llms !== false,
+          modeReasons: loaded.fileRoutes?.modeReasons,
           pageMeta: cache.pageMeta,
         };
         const lazy = lazyOut.value;
         if (lazy) {
-          let bgPromise: Promise<boolean> | undefined;
-          let finished = false;
-          let snapRoutesVer = 0;
-          const syncRoutes = async (force = false) => {
-            const curVer = lazy.routesVersion?.() ?? 0;
-            if (!force && curVer === snapRoutesVer) return;
-            snapRoutesVer = curVer;
-            snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs, loadedOut.value));
-          };
           const myBgGen = bgGen;
-          const isStale = () => closed || mySeq !== buildSeq;
-          const isBgCancelled = () => isStale() || myBgGen !== bgGen;
-          const withGraph = async <T>(fn: () => Promise<T>): Promise<T> => {
-            snap.rendering++;
-            try {
-              return await graph.run(fn);
-            } finally {
-              snap.rendering--;
-              if (!snap.rendering && (snap.graph !== current?.graph || (finished && !snap.routes.length))) {
-                snap.graph.dispose();
-              }
-            }
-          };
-          const complete = (bgOnly = false) => {
-            const checkCancel = bgOnly ? isBgCancelled : isStale;
-            if (checkCancel()) return Promise.resolve(false);
-            if (!bgPromise) {
-              bgPromise = withGraph(() => lazy.finish(checkCancel)).then(
-                async (ok) => {
-                  if (ok && !isStale()) {
-                    snap.routes = await withGraph(() =>
-                      serverRoutes(root, files, true, undefined, obs, loadedOut.value),
-                    );
-                    syncImportedDbs();
-                    finished = true;
-                    snap.ensure = undefined;
-                    snap.complete = undefined;
-                    if (!snap.rendering && !snap.routes.length) snap.graph.dispose();
-                  } else if (!finished) {
-                    bgPromise = undefined;
-                  }
-                  return ok;
-                },
-                (err) => {
-                  bgPromise = undefined;
-                  if (checkCancel()) return false;
-                  if (watch.sweep()) return false;
-                  valid = false;
-                  failure = { error: err };
-                  throw err;
-                },
-              );
-            }
-            return bgPromise;
-          };
-          const isDerived = (p: string, req?: Request) =>
-            (req && wantsMarkdown(req, detector)) ||
-            /\.(?:md|xml)$|^\/(?:llms(?:-full)?\.txt|feed\.json|robots\.txt|manifest\.webmanifest)$/.test(p);
-          const finishFg = async () => {
-            if (!(await complete(false)) && !finished && !isStale()) await complete(false);
-          };
-          snap.liveOutputs = lazy.liveOutputs;
-          snap.complete = () => complete(true);
-          snap.ensure = async (effPath: string, req?: Request) => {
-            if (finished) return true;
-            if (isDerived(effPath, req)) {
-              await finishFg();
-              return !isStale();
-            }
-            let decodedEff = effPath;
-            try {
-              decodedEff = decodeURIComponent(effPath);
-            } catch {}
-            let out = "";
-            try {
-              out = filename(decodedEff);
-            } catch {}
-            if (isStale()) return false;
-            const ensureLiveMounted = async () => {
-              if (!out || !lazy.isLiveOutput?.(out)) return true;
-              const pendingTask = lazy.awaitPage?.(out);
-              if (pendingTask) await pendingTask;
-              if (isStale()) return false;
-              if (!match(snap.routes, effPath)) await syncRoutes(true);
-              return Boolean(match(snap.routes, effPath));
-            };
-            if (lazy.ensurePath && lazy.hasPendingRoutes?.()) {
-              const res = await withGraph(() => lazy.ensurePath!(effPath));
-              if (isStale()) return false;
-              if (out) {
-                const pendingTask = lazy.awaitPage?.(out);
-                if (pendingTask) await pendingTask;
-              }
-              if (isStale()) return false;
-              await syncRoutes(res.routesChanged);
-              if (isStale()) return false;
-              if (out && lazy.remaining.has(out)) {
-                const prevMan = files.get(manifestPath);
-                await withGraph(() => lazy.ensurePage(out));
-                if (isStale()) return false;
-                if (files.get(manifestPath) !== prevMan) await syncRoutes(true);
-              }
-              if (!(await ensureLiveMounted())) {
-                if (isStale()) return false;
-                await finishFg();
-                return !isStale();
-              }
-              const isLive = Boolean(out && lazy.isLiveOutput?.(out));
-              const matchedRoute = match(snap.routes, effPath);
-              if (matchedRoute?.route.page && lazy.hasAutoIslands?.()) {
-                await finishFg();
-                return !isStale();
-              }
-              if (res.matched && (matchedRoute || (!isLive && out && files.has(out)))) return !isStale();
-              await finishFg();
-              return !isStale();
-            }
-            if (out) {
-              const pendingTask = lazy.awaitPage?.(out);
-              if (pendingTask) await pendingTask;
-            }
-            if (isStale()) return false;
-            await syncRoutes(false);
-            if (isStale()) return false;
-            if (out && lazy.remaining.has(out)) {
-              const prevMan = files.get(manifestPath);
-              await withGraph(() => lazy.ensurePage(out));
-              if (isStale()) return false;
-              if (files.get(manifestPath) !== prevMan) await syncRoutes(true);
-              if (!(await ensureLiveMounted())) {
-                if (isStale()) return false;
-                await finishFg();
-                return !isStale();
-              }
-              return !isStale();
-            }
-            if (!(await ensureLiveMounted())) {
-              if (isStale()) return false;
-              await finishFg();
-              return !isStale();
-            }
-            const matchedRoute = match(snap.routes, effPath);
-            if (out && files.has(out) && !lazy.isLiveOutput?.(out) && !matchedRoute) return !isStale();
-            if (matchedRoute && !(matchedRoute.route.page && lazy.hasAutoIslands?.())) return !isStale();
-            await finishFg();
-            return !isStale();
-          };
+          attachLazyLifecycle(snap, pg, lazy, obs, loadedOut.value, {
+            isClosed: () => closed,
+            isSuperseded: () => mySeq !== buildSeq,
+            isBgCancelled: () => myBgGen !== bgGen,
+            isCurrent: () => snap.graph === current?.graph,
+            onComplete: syncImportedDbs,
+            onError: (err) => {
+              if (watch.sweep()) return true;
+              valid = false;
+              failure = { error: err };
+              return false;
+            },
+          });
         }
         current = snap;
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
@@ -744,8 +540,8 @@ export function devSite(
         }
         changed = afterErr;
       } finally {
-        if (current?.graph !== graph || (!current.routes.length && !current.complete && !current.rendering))
-          graph.dispose();
+        if (pg && (current?.graph !== pg.graph || (!current.routes.length && !current.complete && !current.rendering)))
+          pg.dispose();
       }
     }
     valid = false;
@@ -776,47 +572,8 @@ export function devSite(
       bgGen++;
       return true;
     },
-    render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
-      const found = match(snapshot.routes, path);
-      const dec = path.includes("%") ? decodePathname(path) : null;
-      const cleanPath = dec && !dec.hasSlash ? dec.normalized : path;
-      const staticMatch =
-        snapshot.files.has(cleanPath) ||
-        snapshot.files.has(
-          snapshot.config.trailingSlash
-            ? cleanPath + "index.html"
-            : cleanPath === "/"
-              ? "/index.html"
-              : cleanPath + "/index.html",
-        );
-      if ((found?.route.path.includes(":") || found?.route.path.includes("*")) && staticMatch) return;
-      const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
-      if (!handler) return;
-      snapshot.rendering++;
-      let finished = false;
-      const done = () => {
-        if (finished) return;
-        finished = true;
-        snapshot.rendering--;
-        if (!snapshot.rendering && snapshot.graph !== current?.graph) snapshot.graph.dispose();
-      };
-      return snapshot.graph
-        .run(async () => handler(req, found.params, undefined, client))
-        .then(
-          (response) => {
-            if (!response.headers.has("X-Accel-Buffering") || !response.body) {
-              done();
-              return response;
-            }
-            const body = response.body.pipeThrough(new TransformStream({ flush: done, cancel: done } as Transformer));
-            return new Response(body, response);
-          },
-          (error) => {
-            done();
-            throw error;
-          },
-        );
-    },
+    render: (snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) =>
+      renderSnapshot(snapshot, path, req, () => snapshot.graph === current?.graph, client),
     close() {
       closed = true;
       buildSeq++;
