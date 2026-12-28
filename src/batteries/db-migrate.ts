@@ -102,7 +102,7 @@ export async function migrate(
     deadline = Date.now() + timeout;
   const ddlMs = Math.max(0, Math.trunc(options?.ddlLockTimeoutMs ?? 10_000));
   const strict = !!options?.strict;
-  await db.one`SELECT 1`;
+  await db.exec`SELECT 1`;
   const applied: string[] = [],
     skipped: string[] = [];
   let lastTs = 0;
@@ -286,7 +286,7 @@ export async function migrate(
 /** Returns applied migration records, pending IDs, and out-of-order/missing drift warnings. */
 export async function migrationStatus(db: Db, src: string | readonly Migration[]): Promise<MigrationStatus> {
   const list = await loadMigs(src);
-  await db.one`SELECT 1`;
+  await db.exec`SELECT 1`;
   let applied: MigrationRecord[] = [];
   try {
     applied = await readApplied(db.client);

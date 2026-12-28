@@ -134,6 +134,7 @@ export function openDb(url = Bun.env.DATABASE_URL ?? ":memory:", opts?: DbOption
         if (!sq) return go(c, s, v);
         const q = wal && !ex && !v.some(isR) ? s.join(" ").replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, "") : "";
         if (/^\s*(SELECT|WITH|VALUES|EXPLAIN)\b/i.test(q) && !WRITE.test(q)) {
+          const isCantOpen = (e: unknown) => (e as R)?.code === "SQLITE_CANTOPEN" || (e as R)?.errno === 14;
           if (!rd) {
             const r = mk(true);
             rd = r.unsafe(`PRAGMA busy_timeout=${bt}`).then(
@@ -141,7 +142,7 @@ export function openDb(url = Bun.env.DATABASE_URL ?? ":memory:", opts?: DbOption
               (e) => {
                 rd = null;
                 void r.close().catch(() => {});
-                if ((e as R)?.code === "SQLITE_CANTOPEN") return c;
+                if (isCantOpen(e)) return c;
                 throw e;
               },
             );
@@ -154,7 +155,19 @@ export function openDb(url = Bun.env.DATABASE_URL ?? ":memory:", opts?: DbOption
               return go(c, s, v);
             });
           }
-          return go(reader, s, v);
+          try {
+            return await go(reader, s, v);
+          } catch (e) {
+            if (isCantOpen(e)) {
+              rd = null;
+              void reader.close().catch(() => {});
+              return lock(() => {
+                chk();
+                return go(c, s, v);
+              });
+            }
+            throw e;
+          }
         }
         return lock(() => {
           chk();
