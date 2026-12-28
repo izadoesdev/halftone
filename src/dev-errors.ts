@@ -30,6 +30,7 @@ const HINTS: [RegExp, string, (string | RegExp)[]?][] = [
     ["fetch("],
   ],
   [/Build the site first/, 'Run "bloodjet build" before "bloodjet start".'],
+  [/Build directory .* does not exist/, 'Run "bloodjet build" first.'],
   [/Bloodjet requires Bun 1\.5/, 'Run "bun upgrade" for Bun 1.5.0+.'],
 ];
 
