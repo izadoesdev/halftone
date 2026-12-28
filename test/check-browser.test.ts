@@ -313,7 +313,7 @@ test.skipIf(!HAS_CHROME)(
     expect(report.issues.some((i) => i.kind === "horizontal-overflow" && i.state === "rtl")).toBe(true);
 
     // Duplicate merging across shared header + container grouping for multiple small tap targets
-    expect(report.browser!.mergedDuplicates).toBeGreaterThanOrEqual(2);
+    expect(report.issues.filter((i) => /\(\d+ pages/.test(i.detail)).length).toBeGreaterThanOrEqual(2);
     const tapIssues = report.issues.filter((i) => i.kind === "small-tap-target");
     expect(tapIssues.some((i) => (i.pages?.length ?? 0) >= 3 && i.detail.includes("2 tap targets"))).toBe(true);
 

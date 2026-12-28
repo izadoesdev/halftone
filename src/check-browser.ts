@@ -17,7 +17,6 @@ export interface BrowserPageCoverage {
 }
 export interface BrowserCheckSummary {
   pages: Record<string, BrowserPageCoverage>;
-  mergedDuplicates: number;
   shotsDir?: string;
 }
 export interface BrowserCheckOptions {
@@ -1804,7 +1803,6 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       a.detail.localeCompare(b.detail);
     all.sort((a, b) => a.page.localeCompare(b.page) || cmp(a, b));
     const merged = new Map<string, Raw>();
-    let mergedDuplicates = 0;
     const MG =
       /^(?:failed-request|oversized-image|horizontal-overflow|low-contrast|small-tap-target|text-clipped|focus-invisible|unexpected-movement)$/;
     for (const f of all) {
@@ -1817,7 +1815,6 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
         f.detail = `Missing ${f.element} (HTTP 404)`;
         f.fix = "Add public/favicon.ico or set meta.icons.";
         if (merged.has("favicon")) {
-          mergedDuplicates++;
           continue;
         }
         merged.set("favicon", f);
@@ -1838,7 +1835,6 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       const key = `${f._lm || MG.test(f.kind) ? "" : f.page}|${f.kind}|${f.kind === "horizontal-overflow" ? "" : f.width}|${/^(?:low-contrast|oversized-image)$/.test(f.kind) ? "" : f.state}|${ns}|${detKey}`;
       const ex = merged.get(key);
       if (ex) {
-        mergedDuplicates++;
         (ex.pages ??= [ex.page]).includes(f.page) || ex.pages.push(f.page);
       } else merged.set(key, f);
     }
@@ -1899,7 +1895,7 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       issues_count: issues.length,
       elapsed_ms: Number((performance.now() - started).toFixed(2)),
       issues,
-      browser: { pages: covPages, mergedDuplicates, ...(wrote ? { shotsDir: relative(root, shotsDir) } : {}) },
+      browser: { pages: covPages, ...(wrote ? { shotsDir: relative(root, shotsDir) } : {}) },
     };
   } finally {
     built?.cleanup();

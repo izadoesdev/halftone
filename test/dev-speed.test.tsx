@@ -1280,7 +1280,8 @@ test("Chromium: open page matches fresh load across mixed CSS/static/island/shar
         writeFileSync(resolve(dir, "shared.ts"), "export const VER = {{{;\n");
         await cdp.waitFor('!!document.getElementById("bloodjet-error")');
         writeFileSync(resolve(dir, "shared.ts"), cur);
-        await cdp.waitFor('!document.getElementById("bloodjet-error")');
+        // The error page reloads on recovery: wait for the real page, not just for the overlay to be gone.
+        await cdp.waitFor('!document.getElementById("bloodjet-error") && !!document.querySelector("#w")?.__e');
       } else {
         // Compare live open-page text & style against a brand-new HTTP fetch!
         const liveHead = await cdp.evalJs<string>('document.querySelector("#h")?.textContent');

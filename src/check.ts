@@ -1470,9 +1470,8 @@ export async function runCheckCli(rawArgs: string[]) {
       const covs = Object.values(report.browser.pages);
       const maxCls = Math.max(0, ...covs.map((c) => c.cls));
       const clsStr = maxCls < 0.005 ? "0" : maxCls.toFixed(2);
-      const dup = report.browser.mergedDuplicates ? ` · ${report.browser.mergedDuplicates} duplicates merged` : "";
       const shots = report.browser.shotsDir ? ` · shots in ${report.browser.shotsDir}` : "";
-      console.log(`${dim}browser: ${covs.length} pages · max CLS ${clsStr}${dup}${shots}${reset}`);
+      console.log(`${dim}browser: ${covs.length} pages · max CLS ${clsStr}${shots}${reset}`);
     }
     for (const hint of report.hints ?? []) console.log(`${dim}hint  ${hint}${reset}`);
     const status =
