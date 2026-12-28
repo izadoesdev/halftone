@@ -359,8 +359,21 @@ export function resolveMetadata(opts: {
         languages: mergeRec(alternates?.languages, l.alternates.languages),
         types: mergeRec(alternates?.types, l.alternates.types),
       };
-    if (l.openGraph !== undefined) openGraph = l.openGraph === false ? false : { ...(openGraph || {}), ...l.openGraph };
-    if (l.twitter !== undefined) twitter = l.twitter === false ? false : { ...(twitter || {}), ...l.twitter };
+    const mergeSocial = <T extends { title?: string; description?: string; url?: string }>(
+      cur: T | false | undefined,
+      next: T | false | undefined,
+      isOg?: boolean,
+    ): T | false | undefined => {
+      if (next === false) return false;
+      if (!cur && !next) return cur;
+      const out = { ...(cur || {}), ...(next || {}) } as T;
+      if (l.title && (!next || !next.title)) delete out.title;
+      if (l.description && (!next || !next.description)) delete out.description;
+      if (isOg && l.canonical && (!next || !next.url)) delete out.url;
+      return out;
+    };
+    openGraph = mergeSocial(openGraph, l.openGraph, true) ?? {};
+    twitter = mergeSocial(twitter, l.twitter);
     if (l.icons) icons = { ...icons, ...l.icons };
     if (l.manifest !== undefined) manifest = l.manifest;
     if (l.viewport !== undefined) viewport = l.viewport;

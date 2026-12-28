@@ -1,83 +1,79 @@
 # SEO, Sitemaps, Markdown Twins & MCP
 
-Publish HTML for search engines and Markdown for agents from the same page. Set a title, description and public URL when you want the page to appear in search results.
+Publish HTML for search engines and Markdown for agents from the same page with zero client JS.
 
-## Run an example
+## Example: a personal site
 
-Replace `site.tsx` in a fresh starter and run `bun run build`.
+Replace `site.tsx` in a starter and run `bun run build && bunx bloodjet check`. Real site: [izadoesdev.com/about](https://www.izadoesdev.com/about).
 
 ```tsx
-import { webSite } from "bloodjet/seo";
+import type { Site } from "bloodjet";
+import { organization, person, profilePage, ref, webSite } from "bloodjet/seo";
 
-const origin = "http://127.0.0.1:4381";
+const origin = "https://nadiahaddad.example";
+const org = organization({ id: `${origin}#org`, name: "Tidepool", url: "https://tidepool.example" });
+const author = person({
+  id: `${origin}#person`, name: "Nadia Haddad", url: `${origin}/about/`,
+  jobTitle: "Founder", worksFor: org, sameAs: ["https://github.com/nadiahaddad-example"],
+});
+
 export default {
   origin,
   meta: {
-    title: "Shows in Amman",
-    description: "Dates and venues for shows in Amman.",
-    jsonLd: webSite({ name: "Shows", url: origin }),
+    title: { default: "Nadia Haddad", template: "%s — Nadia Haddad" },
+    description: "Software engineer building Tidepool.",
   },
-  pages: [{ path: "/", body: <h1>Shows in Amman</h1> }],
-};
+  pages: [
+    {
+      path: "/",
+      meta: { jsonLd: webSite({ name: "Nadia Haddad", url: origin, author: ref(author) }) },
+      body: <main><h1>Nadia Haddad</h1><nav><a href="/about/">About</a> <a href="/projects/tidepool/">Tidepool</a></nav></main>,
+    },
+    {
+      path: "/about/",
+      meta: {
+        title: "About", description: "Bio, work, and official profiles for Nadia Haddad.",
+        jsonLd: profilePage({ url: `${origin}/about/`, mainEntity: author }),
+      },
+      body: (
+        <main>
+          <h1>About Nadia Haddad</h1>
+          <p>Software engineer and founder of Tidepool.</p>
+          <h2>Press and profiles</h2>
+          <a href="https://press.example/tidepool">Launch profile</a>{" "}
+          <a href="https://github.com/nadiahaddad-example" rel="me">GitHub</a> <a href="/">Home</a>
+        </main>
+      ),
+    },
+    {
+      path: "/projects/tidepool/",
+      meta: { title: "Tidepool", description: "Local-first SQLite sync by Nadia Haddad." },
+      body: <main><h1>Tidepool</h1><h2>Architecture</h2><p>CRDT log over SQLite.</p><a href="/">Home</a> <a href="/about/">About</a></main>,
+    },
+  ],
+} satisfies Site;
 ```
 
-Compare `dist/index.html` with `dist/index.md`, then look for the page in `dist/llms.txt` and `dist/sitemap.xml`. Set `origin` to your public URL before deploying.
+Each page gets its own title, description, matching social tags, canonical, `.md` twin, `llms.txt` entry, and `sitemap.xml` URL. With `Site.navigation`, client transitions sync all `<head>` tags and JSON-LD.
 
-Bloodjet generates these files by default without adding client JavaScript.
+## Metadata, Search Console & `bloodjet check`
 
-## Unified Metadata (`meta: Metadata`)
-
-Configure `meta` on `Site`, any `Layout` (via `withMeta`), `Page`, and `View`. Inheritance flows `Site -> Layout -> Page -> View` with guaranteed zero duplicate tags:
-
-- `title`: string, `{ default, template: "%s · Site" }`, or `{ absolute }`
-- `description`, `lang` (default `"en"`), `canonical` (auto from `Site.origin`), `viewport`, `themeColor`
-- `robots`: string or `{ index, follow, nosnippet, maxSnippet, maxImagePreview, googleBot }`
-- `alternates`: `{ languages: { en: "/", es: "/es/", "x-default": "/" }, types: { ... } }`
-- `openGraph` (emitted by default; `false` to opt out) & `twitter` (auto when images set)
-- `icons` (`icon`, `apple`, `shortcut` — supports local `./` fingerprinted paths), `verification` (`google`, `bing`, `yandex`, `other`)
-- `jsonLd`: typed schema.org nodes from `bloodjet/seo` (`article`, `blogPosting`, `webSite`, `organization`, `person`, `profilePage`, `product`, `softwareApplication`, `event`, `jobPosting`, `localBusiness`, `videoObject`, `recipe`, `review`, `breadcrumbs`, `breadcrumbsFromPath`, `graph`). Route breadcrumbs are generated automatically on nested pages when `Site.origin` is set (`breadcrumbs: false` to disable).
-- `Site.manifest`: emits `/manifest.webmanifest` and links it in `<head>`.
-- Preview deployments (`VERCEL_ENV=preview`, `BLOODJET_PREVIEW=1`, or `Site.preview: true`) emit `X-Robots-Tag: noindex, nofollow`, `<meta name="robots" content="noindex, nofollow"/>`, and `Disallow: /` in `robots.txt` automatically.
-
-## Sitemaps, Robots & Feeds
-
-- Sitemaps: auto-generated at `/sitemap.xml` when `Site.origin` is set; auto-splits into `/sitemap-1.xml`, ... above 50,000 URLs or 50 MiB. Supports true W3C `lastmod`, dynamic `Page.sitemap.params`, `<image:image>`, and `<xhtml:link>` hreflang. Excludes error pages and `noindex` pages.
-- `Site.robots`: `{ rules, ai: { search: "allow", training: "disallow", bots: { ... } } }` keeps AI search crawlers (`OAI-SearchBot`, `Claude-SearchBot`, `PerplexityBot`, ...) strictly separate from training crawlers (`GPTBot`, `ClaudeBot`, `Google-Extended`, `CCBot`, ...).
-- `Site.feeds`: optional `{ rss, atom }` emits `/rss.xml` and `/atom.xml` and adds `<link rel="alternate">`.
-- `bloodjet indexnow --key <key> [--dry-run] [--json]`: explicit opt-in submission to IndexNow (Bing, Yandex, Naver, Seznam, Yep, Amazonbot, Internet Archive — not Google).
-
-## Markdown Twins & `llms.txt`
-
-Every non-error, indexable page automatically serves a Markdown twin at `.md` (`/index.md`, `/about.md`) and via RFC 9110 `Accept: text/markdown`, advertised in both HTML `<link rel="alternate" type="text/markdown">` and HTTP `Link`/`Vary` headers:
-
-- `data-ai-ignore`: omit element from Markdown.
-- `data-ai-content="..."`: replace element with custom Markdown.
-- `data-ai-only`: include in Markdown and strip from served HTML.
-- `Page.markdown`: hand-written string/function, or `false` to opt out.
-- `llms.txt` and `llms-full.txt` are generated automatically at build time (`Page.llms: false` or `Site.llms: false` to opt out).
-- Private live pages always return `Cache-Control: private, no-store` and run through `Site.middleware` on both page and `.md` URLs.
+- `meta` inherits `Site -> Layout (withMeta) -> Page -> View` without duplicate tags (`title`, `description`, `lang`, `canonical`, `robots`, `alternates`, `icons`, `verification`, `Site.manifest`). Child `title`/`description`/`canonical` overrides automatically sync `openGraph` and `twitter`; previews emit `noindex, nofollow` and `Disallow: /`.
+- **Search Console**: verify with `meta.verification` (e.g. `{ google, bing }`) first, or place a non-colliding `.html` verification file in `public/`. Then submit `sitemap.xml`, inspect a new URL, and request indexing.
+- `bloodjet/seo` JSON-LD: `webSite`, `organization`, `person` (supports `alternateName`, `disambiguatingDescription`, `worksFor`, `award`, `sameAs`), `profilePage`, `ref` (shared `@id`), `article`, `blogPosting`, `product`, `softwareApplication`, `event`, `jobPosting`, `localBusiness`, `videoObject`, `recipe`, `review`, `breadcrumbs`, `graph`. Nested pages emit breadcrumbs automatically (`breadcrumbs: false` disables).
+- `sitemap.xml` auto-generates from `Site.origin` (splits >50k URLs / 50 MiB, skips error/`noindex`, supports `lastmod`, `Page.sitemap.params`, images, hreflang). `Site.robots` separates AI search from training bots; `Site.feeds` emits RSS/Atom; `bloodjet indexnow` submits URLs.
+- Indexable pages serve `.md` twins (`Accept: text/markdown`) and `llms.txt`/`llms-full.txt` (`data-ai-ignore`, `data-ai-content`, `data-ai-only`, `Page.markdown`, `Page.llms: false`). Private live pages send `no-store` and run `Site.middleware`.
+- `bloodjet check` flags missing/duplicate titles & descriptions, `og:url` mismatches, heading issues (`h1`, skipped levels), dangling JSON-LD `@id` refs, sitemap omissions, broken links/assets, and bad canonicals, ignoring `noindex`, cross-URL canonicals, and `public/` HTML files.
 
 ## Opt-In App MCP (`bloodjet/mcp`)
 
-Expose chosen typed functions as MCP tools and chosen pages as Markdown resources over Streamable HTTP (`2026-07-28`, `2025-11-25`, `2025-06-18`) in `api/mcp.ts`:
-
+Set `MCP_TOKEN` and pass `token: Bun.env.MCP_TOKEN` (fails closed if unset or empty; compared in constant time; use `auth` for custom checks):
 ```ts
 import { createMcpHandler, defineTool, pageResources } from "bloodjet/mcp";
-
-const mcp = createMcpHandler({
-  name: "my-site",
-  version: "1.0.0",
-  auth: (req) => req.headers.get("authorization") === `Bearer ${Bun.env.MCP_TOKEN}`,
-  tools: [
-    defineTool({
-      name: "echo",
-      description: "Echo input text",
-      inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-      handler: ({ text }: { text: string }) => text,
-    }),
-  ],
+export const POST = createMcpHandler({
+  name: "my-site", version: "1.0.0",
+  token: Bun.env.MCP_TOKEN,
+  tools: [defineTool({ name: "echo", description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, handler: ({ text }: { text: string }) => text })],
   resources: pageResources({ distDir: import.meta.dir + "/../dist", pages: [{ path: "/" }] }),
 });
-
-export const POST = mcp;
 ```

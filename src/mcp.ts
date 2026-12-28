@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { resolve } from "node:path";
 import { toMarkdownPath } from "./negotiate";
 import { checkOrigin, OWN_ORIGIN_CHECK } from "./origin";
@@ -38,7 +39,9 @@ export interface McpResource<Auth = unknown> {
 export interface McpServerConfig<Auth = unknown> {
   name: string;
   version: string;
-  auth:
+  /** Static Bearer token (e.g. `token: Bun.env.MCP_TOKEN`). Throws at startup if missing/empty; compared in constant time. */
+  token?: string;
+  auth?:
     | "public"
     | ((
         request: Request,
@@ -204,10 +207,25 @@ const decodeMcpHeader = (raw: string | null): string | null => {
 export function createMcpHandler<Auth = unknown>(
   config: McpServerConfig<Auth>,
 ): (request: Request) => Promise<Response> {
-  if (config.auth !== "public" && typeof config.auth !== "function")
+  let checkAuth: ((request: Request) => unknown | Promise<unknown>) | undefined;
+  if ("token" in config) {
+    if (config.auth !== undefined) throw new Error('bloodjet/mcp: pass either "token" or "auth", not both.');
+    if (typeof config.token !== "string" || !config.token.trim()) {
+      throw new Error('bloodjet/mcp: "token" must be a non-empty string (check your environment variable).');
+    }
+    const sha256 = (value: string) => createHash("sha256").update(value).digest();
+    const expected = sha256(`Bearer ${config.token}`);
+    checkAuth = (request) => {
+      const header = request.headers.get("authorization");
+      return !!header && timingSafeEqual(sha256(header), expected);
+    };
+  } else if (typeof config.auth === "function") {
+    checkAuth = config.auth;
+  } else if (config.auth !== "public") {
     throw new Error(
-      'bloodjet/mcp requires an explicit auth function or auth: "public". Nothing is exposed by default.',
+      'bloodjet/mcp requires "token", an explicit auth function, or auth: "public". Nothing is exposed by default.',
     );
+  }
   const maxBodyBytes = config.maxBodyBytes ?? 1_048_576;
   const toolMap = new Map<string, McpTool<any, Auth>>(),
     resourceMap = new Map<string, McpResource<Auth>>();
@@ -230,8 +248,8 @@ export function createMcpHandler<Auth = unknown>(
       return rpcErr(403, null, -32000, "Forbidden origin");
     }
     let authVal: Auth = undefined as Auth;
-    if (typeof config.auth === "function") {
-      const checked = await config.auth(request);
+    if (checkAuth) {
+      const checked = await checkAuth(request);
       if (checked instanceof Response) return checked;
       if (!checked)
         return new Response(
@@ -241,7 +259,7 @@ export function createMcpHandler<Auth = unknown>(
             headers: { ...NO_STORE, "Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer" },
           },
         );
-      authVal = checked;
+      authVal = checked as Auth;
     }
     if (!(request.headers.get("content-type") ?? "").toLowerCase().includes("application/json"))
       return rpcErr(415, null, -32600, "Content-Type must be application/json");

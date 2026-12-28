@@ -388,14 +388,21 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const decDev = needsDec ? decodePathname(effectivePath) : null;
     if (effectivePath.includes("%") && !decDev) return finish(reads ? statusRes(notFound)! : methodError.clone());
     const normDevPath = decDev && !decDev.hasSlash ? decDev.normalized : effectivePath;
-    const slashTarget = slashRedirectPath(effectivePath, config, (t) => {
-      const dt = t.includes("%") || /[^\x00-\x7f]/.test(t) ? decodePathname(t) : null;
-      const nt = dt && !dt.hasSlash ? dt.normalized : t;
-      return (
-        ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
-        (reads && snapshot.files.has(config.trailingSlash ? nt + "index.html" : nt + "/index.html"))
-      );
-    });
+    const exactStatic =
+      reads &&
+      !normDevPath.endsWith("/index.html") &&
+      !errorOutputs.has(normDevPath) &&
+      snapshot.files.has(normDevPath);
+    const slashTarget = exactStatic
+      ? undefined
+      : slashRedirectPath(effectivePath, config, (t) => {
+          const dt = t.includes("%") || /[^\x00-\x7f]/.test(t) ? decodePathname(t) : null;
+          const nt = dt && !dt.hasSlash ? dt.normalized : t;
+          return (
+            ((reads || req.method === "POST") && !!match(snapshot.routes, t)) ||
+            (reads && snapshot.files.has(config.trailingSlash ? nt + "index.html" : nt + "/index.html"))
+          );
+        });
     if (slashTarget) return send(() => redirectTo(config.basePath + slashTarget + effectiveUrl.search));
     if (!reads) return finish(methodError.clone());
 

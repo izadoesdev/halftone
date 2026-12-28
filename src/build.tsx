@@ -635,7 +635,7 @@ export async function compile(
         !allowed ||
         low.startsWith(assetPrefix) ||
         low.startsWith(locLow) ||
-        /^\/api\/|\.html$/i.test(p) ||
+        /^\/api\//i.test(p) ||
         Bun.resolveSync("./" + name, realRoot) !== resolve(realRoot, name)
       ) {
         throw new Error(`Invalid public asset path: ${p}`);
@@ -644,6 +644,7 @@ export async function compile(
     }
   }
   if (next) next.publicFiles = new Map(files);
+  const publicHtml = [...files.keys()].filter((k) => /\.html$/i.test(k));
 
   const assets: Record<string, string> = {};
   for (const [name, data] of Object.entries(site.assets ?? {})) {
@@ -1101,6 +1102,17 @@ export async function compile(
       throw new Error(`${page.path} needs render to use an action or a [name] segment`);
     return { page, output };
   });
+  if (publicHtml.length) {
+    const owned = new Map(
+      validatedPages.filter((v) => !v.output.includes("[")).map((v) => [v.output.toLowerCase(), v.page.path]),
+    );
+    for (const ep of build.endpointPaths) if (!/[[:*]/.test(ep)) owned.set(ep.toLowerCase(), ep);
+    for (const p of publicHtml) {
+      const low = p.toLowerCase();
+      const hit = errorOutputs.has(low) ? low : owned.get(low);
+      if (hit) throw new Error(`Public file "${p}" collides with "${hit}". Remove it or use meta.verification.`);
+    }
+  }
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
   const outputToPathMap = new Map<string, string>();
@@ -1228,7 +1240,7 @@ export async function compile(
     }
   }
 
-  if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
+  if (!validatedPages.some((v) => v.output === "/index.html")) throw new Error("The site needs a home page at /");
   if (routesDir) {
     const { writeRouteTypes } = await import("./typegen");
     const typePaths = [

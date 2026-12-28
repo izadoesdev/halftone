@@ -1,4 +1,5 @@
 /** Built-output SEO and static-site integrity auditor (`bloodjet check`). */
+import { existsSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { join, posix, relative, resolve } from "node:path";
 import { probeImageSize } from "./images";
@@ -69,6 +70,7 @@ type PageScan = {
   canonicals: { href: string; line: number }[];
   hreflangs: { code: string; href: string; line: number }[];
   socialImages: { prop: string; url: string; line: number }[];
+  ldRefs: [string, number][];
   ids: Set<string>;
   refs: PageRef[];
   issues: CheckFinding[];
@@ -153,10 +155,20 @@ function parseAttributes(raw: string) {
   return { attrs, present };
 }
 
+function collectLdIds(val: unknown, line: number, ids: Set<string>, refs: [string, number][]) {
+  if (!val || typeof val !== "object") return;
+  const o = val as Record<string, unknown>;
+  const id = typeof o["@id"] === "string" ? o["@id"].trim() : "";
+  if (id) o["@type"] ? ids.add(id) : Object.keys(o).length === 1 && refs.push([id, line]);
+  for (const c of Object.values(o)) collectLdIds(c, line, ids, refs);
+}
+
 function auditJsonLd(
   inner: string,
   line: number,
   add: (kind: string, severity: CheckSeverity, line: number, detail: string, fix: string) => void,
+  ids: Set<string>,
+  refs: [string, number][],
 ) {
   if (inner.includes("</script")) {
     add("invalid-jsonld", "error", line, "JSON-LD contains </script", "Use serializeJsonLd() from bloodjet/seo.");
@@ -170,6 +182,7 @@ function auditJsonLd(
     if (!parsed["@context"]) {
       add("invalid-jsonld", "error", line, "JSON-LD missing @context", 'Set "@context": "https://schema.org".');
     }
+    collectLdIds(parsed, line, ids, refs);
     const nodes = Array.isArray(parsed["@graph"]) ? parsed["@graph"] : [parsed];
     for (const node of nodes) {
       if (!node?.["@type"]) {
@@ -196,6 +209,7 @@ function scanHtml(
   maxHtml: number,
   trailingSlash = true,
   isLive = false,
+  ldIds = new Set<string>(),
 ): PageScan {
   const page = pagePathOf(rel, trailingSlash);
   const isError = ERROR_FILES.has(rel);
@@ -225,6 +239,8 @@ function scanHtml(
   const canonicals: PageScan["canonicals"] = [];
   const hreflangs: PageScan["hreflangs"] = [];
   const socialImages: PageScan["socialImages"] = [];
+  let ogUrl: [string, number] | null = null;
+  const ldRefs: [string, number][] = [];
   const ids = new Set<string>();
   const refs: PageRef[] = [];
 
@@ -262,7 +278,7 @@ function scanHtml(
       } else if (tag === "script") {
         if (attrs.src) refs.push({ kind: "initial", raw: attrs.src, line: startLine });
         if ((attrs.type ?? "").trim().toLowerCase() === "application/ld+json") {
-          auditJsonLd(inner, startLine, add);
+          auditJsonLd(inner, startLine, add, ldIds, ldRefs);
         }
       }
       continue;
@@ -292,6 +308,8 @@ function scanHtml(
       if (name === "robots" && /\b(?:noindex|none)\b/i.test(content)) noindex = true;
       if ((prop === "og:image" || name === "twitter:image") && content) {
         socialImages.push({ prop: prop || name, url: content, line: startLine });
+      } else if (prop === "og:url" && content) {
+        ogUrl = [content, startLine];
       }
     } else if (tag === "link") {
       const rels = (attrs.rel ?? "").toLowerCase().split(/\s+/);
@@ -324,7 +342,7 @@ function scanHtml(
     } else if (/^h[1-6]$/.test(tag)) {
       const level = Number(tag[1]);
       if (level === 1) h1Count++;
-      if (lastHeading > 0 && level > lastHeading + 1) {
+      if (!noindex && !isLive && lastHeading > 0 && level > lastHeading + 1) {
         add(
           "skipped-heading",
           "warning",
@@ -357,7 +375,8 @@ function scanHtml(
     );
   }
   if (!skipSeoContent && h1Count === 0) add("missing-h1", "warning", 1, "No <h1> heading", `Add one <h1> on ${page}.`);
-  if (h1Count > 1) add("multiple-h1", "warning", 1, `${h1Count} <h1> headings`, "Keep one <h1> per page.");
+  if (!skipSeoContent && h1Count > 1)
+    add("multiple-h1", "warning", 1, `${h1Count} <h1> headings`, "Keep one <h1> per page.");
   if (canonicals.length > 1) {
     add(
       "bad-canonical",
@@ -365,6 +384,16 @@ function scanHtml(
       canonicals[1].line,
       `${canonicals.length} canonical tags`,
       "Emit one canonical via meta.canonical.",
+    );
+  }
+
+  if (!skipSeoContent && ogUrl && canonicals[0] && decodeHtmlAttr(ogUrl[0]) !== decodeHtmlAttr(canonicals[0].href)) {
+    add(
+      "social-mismatch",
+      "warning",
+      ogUrl[1],
+      `og:url "${decodeHtmlAttr(ogUrl[0])}" differs from canonical "${decodeHtmlAttr(canonicals[0].href)}"`,
+      "Remove meta.openGraph.url to inherit canonical, or set both to the same URL.",
     );
   }
 
@@ -381,6 +410,7 @@ function scanHtml(
     canonicals,
     hreflangs,
     socialImages,
+    ldRefs,
     ids,
     refs,
     issues,
@@ -394,6 +424,7 @@ async function walkDist(
   htmls: string[],
   push: IssueAdder,
   maxAsset: number,
+  pubDir: string,
 ) {
   const entries = await readdir(dir, { withFileTypes: true });
   await Promise.all(
@@ -404,15 +435,16 @@ async function walkDist(
         push("symlink", "error", "/", rel, 1, "Symlink in dist/", `Replace "${rel}" with a regular file.`);
         return;
       }
-      if (entry.isDirectory()) return walkDist(full, rel, files, htmls, push, maxAsset);
+      if (entry.isDirectory()) return walkDist(full, rel, files, htmls, push, maxAsset, pubDir);
       if (!entry.isFile()) {
         push("non-regular-file", "error", "/", rel, 1, "Non-regular file in dist/", `Remove "${rel}".`);
         return;
       }
       const size = (await lstat(full)).size;
       files.set("/" + rel, size);
-      if (entry.name.endsWith(".html")) htmls.push(rel);
-      else if (maxAsset > 0 && size > maxAsset) {
+      if (entry.name.endsWith(".html")) {
+        if (!existsSync(join(pubDir, rel))) htmls.push(rel);
+      } else if (maxAsset > 0 && size > maxAsset) {
         push(
           "asset-budget",
           "error",
@@ -471,15 +503,24 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   const push: IssueAdder = (kind, severity, page, file, line, detail, fix) =>
     issues.push({ kind, severity, page, file, sourceFile, line, detail, fix });
 
-  await walkDist(distDir, "", files, htmls, push, options.maxAssetBytes ?? 0);
+  await walkDist(distDir, "", files, htmls, push, options.maxAssetBytes ?? 0, join(root, "public"));
   htmls.sort();
 
   const livePaths = new Set((site?.pages ?? []).filter((pg) => !!pg.render).map((pg) => pg.path));
+  const definedLd = new Set<string>();
   const pages = await Promise.all(
     htmls.map(async (rel) => {
       const bytes = await Bun.file(join(distDir, rel)).bytes();
       const pgPath = pagePathOf(rel, trailingSlash);
-      return scanHtml(rel, bytes, sourceFile, options.maxHtmlBytes ?? 0, trailingSlash, livePaths.has(pgPath));
+      return scanHtml(
+        rel,
+        bytes,
+        sourceFile,
+        options.maxHtmlBytes ?? 0,
+        trailingSlash,
+        livePaths.has(pgPath),
+        definedLd,
+      );
     }),
   );
   if (!pages.length) {
@@ -497,8 +538,12 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   const byUrl = new Map<string, PageScan>();
   const titles = new Map<string, string>();
   const descs = new Map<string, string>();
+  const stripBase = (p: string) =>
+    site?.basePath && (p === site.basePath || p.startsWith(site.basePath + "/"))
+      ? p.slice(site.basePath.length) || "/"
+      : p;
   const findPage = (url: string) => {
-    const decoded = safeDecode(url);
+    const decoded = stripBase(safeDecode(url));
     return (
       byUrl.get(decoded) ??
       (decoded.endsWith("/") && decoded !== "/" ? byUrl.get(decoded.slice(0, -1)) : byUrl.get(decoded + "/"))
@@ -506,21 +551,30 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   };
   const origin = site?.origin ? new URL(site.origin).origin : undefined;
   let needsOriginHint = false;
+  const toRouteRe = (pattern: string) =>
+    new RegExp(
+      `^${pattern
+        .replace(/\/+$/, "")
+        .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
+        .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
+        .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
+        .replace(/\[\.\.\.\w+\]/g, ".+")
+        .replace(/\[\w+\]/g, "[^/]+")}/?$`,
+    );
   const dynamicRoutes = [
     ...(site?.pages ?? []).filter((pg) => pg.path.includes("[")).map((pg) => pg.path),
     ...endpointPatterns,
-  ].map(
-    (pattern) =>
-      new RegExp(
-        `^${pattern
-          .replace(/\/+$/, "")
-          .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
-          .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
-          .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
-          .replace(/\[\.\.\.\w+\]/g, ".+")
-          .replace(/\[\w+\]/g, "[^/]+")}/?$`,
-      ),
-  );
+  ].map(toRouteRe);
+  const liveMdEntries =
+    site?.markdown === false
+      ? []
+      : (site?.pages ?? [])
+          .filter((pg) => {
+            if (!pg.render || pg.markdown === false) return false;
+            const r = pg.meta?.robots;
+            return !(typeof r === "string" ? /\b(?:noindex|none)\b/i.test(r) : r?.index === false);
+          })
+          .map((pg) => ({ path: pg.path, re: pg.path.includes("[") ? toRouteRe(pg.path) : null }));
   const redirectFroms = new Set((site?.redirects ?? []).map((r) => r.from));
 
   for (const page of pages) {
@@ -530,13 +584,21 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
     byUrl.set("/" + page.rel, page);
   }
+  const hasLiveMd = (p: string): boolean => {
+    if (!p.endsWith(".md") || !liveMdEntries.length) return false;
+    const base = p === "/index.md" ? "/" : p.slice(0, -3);
+    const hit = findPage(base);
+    if (hit && (ERROR_FILES.has(hit.rel) || hit.noindex)) return false;
+    return liveMdEntries.some((e) => (e.re ? e.re.test(base) : findPage(e.path) === hit && !!hit));
+  };
   const isAlternateOf = (a: PageScan, bPage: string): boolean =>
     a.hreflangs.some((hl) => {
       const u = URL.parse(hl.href);
       return !!u && (!origin || u.origin === origin) && findPage(u.pathname)?.page === bPage;
     });
+  const indexable = (p: PageScan) => !ERROR_FILES.has(p.rel) && !p.noindex && !livePaths.has(p.page);
   for (const page of pages) {
-    if (ERROR_FILES.has(page.rel) || page.noindex || livePaths.has(page.page)) continue;
+    if (!indexable(page)) continue;
     const langKey = (page.lang ?? "").toLowerCase();
     if (page.title) {
       const tKey = `${langKey}\0${page.title}`;
@@ -594,7 +656,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         continue;
       }
       const isSamePageHash = ref.raw.trim().startsWith("#");
-      const targetPath = resolved.path!;
+      const targetPath = stripBase(resolved.path!);
       const target = isSamePageHash ? page : findPage(targetPath);
       const exactSize = files.get(targetPath);
       const isDirectIndex = targetPath === "/index.html" || targetPath.endsWith("/index.html");
@@ -603,7 +665,8 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         !!target ||
         (!isDirectIndex && exactSize !== undefined) ||
         files.has(indexPath) ||
-        (ref.kind === "link" && (redirectFroms.has(targetPath) || dynamicRoutes.some((re) => re.test(targetPath))));
+        (ref.kind === "link" &&
+          (redirectFroms.has(targetPath) || hasLiveMd(targetPath) || dynamicRoutes.some((re) => re.test(targetPath))));
 
       if (!exists) {
         const kind = ref.kind === "link" ? "broken-link" : "missing-asset";
@@ -884,14 +947,48 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
   }
 
-  const sitemapFile = Bun.file(join(distDir, "sitemap.xml"));
-  if (await sitemapFile.exists()) {
+  for (const p of pages) {
+    for (const [id, ln] of p.ldRefs) {
+      if (!definedLd.has(id) && (/^[#/]/.test(id) || (!!origin && id.startsWith(origin)))) {
+        push(
+          "broken-jsonld-ref",
+          "error",
+          p.page,
+          p.rel,
+          ln,
+          `JSON-LD @id "${id}" points to no entity on this site`,
+          `Define a JSON-LD node with "@type" and "@id": "${id}", or update ref().`,
+        );
+      }
+    }
+  }
+
+  const canonicalElsewhere = (p: PageScan) => {
+    const href = p.canonicals[0]?.href;
+    const u = href ? URL.parse(href, origin ?? "http://localhost") : null;
+    if (!u) return false;
+    return (!!origin && u.origin !== origin) || findPage(stripBase(u.pathname)) !== p;
+  };
+
+  if (files.has("/sitemap.xml")) {
     const mw = resolveMiddleware(site?.middleware);
-    for (const match of (await sitemapFile.text()).matchAll(/<loc>([^<]+)<\/loc>/g)) {
+    const locRe = /<loc>([^<]+)<\/loc>/g;
+    const read = (f: string) => Bun.file(join(distDir, f)).text();
+    let xml = await read("sitemap.xml");
+    if (xml.includes("<sitemapindex")) {
+      let shards = "";
+      for (const m of xml.matchAll(locRe)) {
+        const f = m[1].split("/").pop();
+        if (f && files.has("/" + f)) shards += await read(f);
+      }
+      xml = shards;
+    }
+    const inSm = new Set<PageScan>();
+    for (const match of xml.matchAll(locRe)) {
       const pathname = safeDecode(URL.parse(match[1])?.pathname ?? "");
       if (!pathname) continue;
-      const stripped =
-        site?.basePath && pathname.startsWith(site.basePath) ? pathname.slice(site.basePath.length) || "/" : pathname;
+      const stripped = stripBase(pathname);
+      inSm.add(findPage(stripped)!);
       const covered = !!mw && !mw.handle.public && (mw.hasMatch ? mw.matches(stripped) : stripped !== "/");
       if (covered || PRIVATE_HINT.test(stripped)) {
         push(
@@ -902,6 +999,20 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
           1,
           `"${pathname}" in sitemap looks private`,
           "Add meta.robots.index: false or scope Site.middleware with { match, handle }.",
+        );
+      }
+    }
+    for (const pg of site?.pages ?? []) if (pg.sitemap === false) inSm.add(findPage(pg.path)!);
+    for (const p of pages) {
+      if (indexable(p) && !inSm.has(p) && !canonicalElsewhere(p)) {
+        push(
+          "missing-from-sitemap",
+          "warning",
+          p.page,
+          "sitemap.xml",
+          1,
+          `Indexable page "${p.page}" is missing from sitemap.xml`,
+          `Add ${p.page} to sitemap.xml, set meta.robots.index: false, or set sitemap: false on the page.`,
         );
       }
     }

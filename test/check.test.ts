@@ -315,6 +315,11 @@ test("bloodjet check avoids false alarms on /404 #anchors, relative ../ sibling 
   );
   const idxHtml = await Bun.file(root + "/dist/index.html").text();
   await Bun.write(root + "/dist/index.html", idxHtml.replace("</main>", '<a href="/de/%C3%BCber">Deutsch</a></main>'));
+  const smXml = await Bun.file(root + "/dist/sitemap.xml").text();
+  await Bun.write(
+    root + "/dist/sitemap.xml",
+    smXml.replace("</urlset>", "<url><loc>https://acme.example/de/%C3%BCber</loc></url></urlset>"),
+  );
 
   const report = await auditSite(root);
   expect(report.issues).toEqual([]);

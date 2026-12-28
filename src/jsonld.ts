@@ -17,7 +17,9 @@ export type PostalAddress = {
   postalCode?: string;
   addressCountry?: string;
 };
-export type AuthorInput = string | { name: string; url?: string; type?: "Person" | "Organization" } | JsonLdNode;
+export type JsonLdRef = { "@id": string };
+export type AuthorInput =
+  string | { name: string; url?: string; type?: "Person" | "Organization" } | JsonLdNode | JsonLdRef;
 export type OfferInput = {
   price: number | string;
   priceCurrency: string;
@@ -39,14 +41,21 @@ const ld = (type: string, fields: Record<string, unknown>): JsonLdNode => ({
   ...fields,
 });
 const stripCtx = ({ "@context": _, ...rest }: JsonLdNode) => rest;
-const asAuthor = (a: AuthorInput): JsonLdNode =>
+const isNode = (x: Record<string, unknown>): x is JsonLdNode | JsonLdRef => "@type" in x || "@id" in x;
+const asAuthor = (a: AuthorInput): JsonLdNode | JsonLdRef =>
   typeof a === "string"
     ? { "@type": "Person", name: a }
-    : "@type" in a
+    : isNode(a)
       ? a
       : { "@type": a.type ?? "Person", name: a.name, url: a.url };
 const asOrg = (o: string | Record<string, unknown>) =>
-  typeof o === "string" ? { "@type": "Organization", name: o } : "@type" in o ? o : { "@type": "Organization", ...o };
+  typeof o === "string" ? { "@type": "Organization", name: o } : isNode(o) ? o : { "@type": "Organization", ...o };
+
+export function ref(target: string | { "@id"?: string }): JsonLdRef {
+  const id = typeof target === "string" ? target : target["@id"];
+  if (!id) throw new Error("ref() needs @id");
+  return { "@id": id };
+}
 
 export const graph = (...nodes: JsonLdNode[]): JsonLdNode =>
   ({ "@context": "https://schema.org", "@graph": nodes.map(stripCtx) }) as unknown as JsonLdNode;
@@ -56,8 +65,9 @@ export const webSite = (i: {
   url: string;
   description?: string;
   inLanguage?: string;
-  publisher?: JsonLdNode;
-  alternateName?: string | string[];
+  author?: AuthorInput;
+  publisher?: JsonLdNode | JsonLdRef;
+  alternateName?: string | readonly string[];
   id?: string;
 }) =>
   ld("WebSite", {
@@ -66,6 +76,7 @@ export const webSite = (i: {
     url: i.url,
     description: i.description,
     inLanguage: i.inLanguage,
+    author: i.author && asAuthor(i.author),
     publisher: i.publisher,
     alternateName: i.alternateName,
   });
@@ -75,7 +86,8 @@ export const organization = (i: {
   url: string;
   logo?: string | { "@type": "ImageObject"; url: string; width?: number; height?: number };
   description?: string;
-  sameAs?: string[];
+  alternateName?: string | readonly string[];
+  sameAs?: readonly string[];
   email?: string;
   telephone?: string;
   address?: PostalAddress;
@@ -87,6 +99,7 @@ export const organization = (i: {
     url: i.url,
     logo: i.logo,
     description: i.description,
+    alternateName: i.alternateName,
     sameAs: i.sameAs,
     email: i.email,
     telephone: i.telephone,
@@ -97,25 +110,23 @@ export const person = (i: {
   name: string;
   url?: string;
   image?: string;
+  alternateName?: string | readonly string[];
   jobTitle?: string;
-  worksFor?: string | JsonLdNode;
-  sameAs?: string[];
+  worksFor?: string | JsonLdNode | JsonLdRef;
+  award?: string | readonly string[];
+  sameAs?: readonly string[];
   description?: string;
+  disambiguatingDescription?: string;
   id?: string;
-}) =>
-  ld("Person", {
-    "@id": i.id,
-    name: i.name,
-    url: i.url,
-    image: i.image,
-    jobTitle: i.jobTitle,
-    worksFor: i.worksFor && asOrg(i.worksFor),
-    sameAs: i.sameAs,
-    description: i.description,
-  });
+}) => ld("Person", { ...i, id: undefined, "@id": i.id, worksFor: i.worksFor && asOrg(i.worksFor) });
 
-export const profilePage = (i: { mainEntity: JsonLdNode; url?: string; dateCreated?: string; dateModified?: string }) =>
-  ld("ProfilePage", i);
+export const profilePage = (i: {
+  id?: string;
+  mainEntity: JsonLdNode | JsonLdRef;
+  url?: string;
+  dateCreated?: string;
+  dateModified?: string;
+}) => ld("ProfilePage", { ...i, id: undefined, "@id": i.id });
 
 export const article = (i: {
   headline: string;
@@ -125,7 +136,7 @@ export const article = (i: {
   author: AuthorInput | AuthorInput[];
   datePublished: string;
   dateModified?: string;
-  publisher?: JsonLdNode;
+  publisher?: JsonLdNode | JsonLdRef;
   mainEntityOfPage?: string;
   inLanguage?: string;
   type?: "Article" | "BlogPosting" | "NewsArticle" | "TechArticle";
@@ -150,7 +161,7 @@ export const product = (i: {
   description?: string;
   image?: string | string[];
   sku?: string;
-  brand?: string | JsonLdNode;
+  brand?: string | JsonLdNode | JsonLdRef;
   offers?: OfferInput | OfferInput[];
   aggregateRating?: RatingInput;
   url?: string;
@@ -192,7 +203,7 @@ export const event = (i: {
   description?: string;
   image?: string | string[];
   offers?: OfferInput;
-  organizer?: string | JsonLdNode;
+  organizer?: string | JsonLdNode | JsonLdRef;
   eventStatus?: string;
   eventAttendanceMode?: string;
   url?: string;
@@ -298,7 +309,7 @@ export const recipe = (i: {
   });
 
 export const review = (i: {
-  itemReviewed: JsonLdNode;
+  itemReviewed: JsonLdNode | JsonLdRef;
   author: AuthorInput;
   reviewRating: { ratingValue: number; bestRating?: number; worstRating?: number };
   reviewBody?: string;
