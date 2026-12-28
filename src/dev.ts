@@ -1089,7 +1089,10 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     const head = root.querySelector("head");
     if (!head) return "";
     const copy = head.cloneNode(true) as HTMLElement;
-    for (const el of copy.querySelectorAll('title,link[rel="modulepreload"]')) el.remove();
+    for (const el of copy.querySelectorAll(
+      'title,link[rel="modulepreload"],script[type="speculationrules"]:not([src])',
+    ))
+      el.remove();
     for (const el of styles(copy)) blankStyleNode(el);
     for (const el of copy.querySelectorAll(`script[type="module"][src^="${assetBase}"]`)) {
       if (!el.getAttribute("src")?.endsWith("/dev.js")) el.setAttribute("src", "");
@@ -1712,6 +1715,24 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         }
         const nextBuild = after.querySelector('meta[name="bloodjet-build"]')?.getAttribute("content");
         if (nextBuild) page.querySelector('meta[name="bloodjet-build"]')?.setAttribute("content", nextBuild);
+        const liveHead = page.querySelector("head");
+        const nextHead = after.querySelector("head");
+        if (liveHead && nextHead) {
+          const liveSpec = [...liveHead.querySelectorAll('script[type="speculationrules"]:not([src])')];
+          const nextSpec = [...nextHead.querySelectorAll('script[type="speculationrules"]:not([src])')];
+          if (
+            liveSpec.length !== nextSpec.length ||
+            liveSpec.some((el, i) => el.textContent !== nextSpec[i]?.textContent)
+          ) {
+            for (const el of liveSpec) el.remove();
+            for (const el of nextSpec) {
+              const fresh = document.createElement("script");
+              for (const a of [...el.attributes]) fresh.setAttribute(a.name, a.value);
+              fresh.textContent = el.textContent;
+              liveHead.appendChild(fresh);
+            }
+          }
+        }
         source = Promise.resolve(after);
         notifyDevUpdate();
         if (!patched) {

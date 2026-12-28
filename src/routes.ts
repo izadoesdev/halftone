@@ -560,21 +560,29 @@ export async function compileFileRoutes(
   const absRoot = resolve(root);
   const found = findRoutesDir(absRoot);
 
-  const pages: Page[] = [];
-  const endpoints: FileEndpoint[] = [];
   const routes: RouteManifestEntry[] = [];
-  const layouts: { id: string; scope: string; file: string }[] = [];
   const errorPages: Partial<Record<ErrorCode, string>> = {};
   const modeReasons = new Map<string, string>();
 
   if (!found) {
     return {
-      pages,
-      endpoints,
+      pages: [],
+      endpoints: [],
       modeReasons,
-      manifest: { version: 1, basePath, trailingSlash, routes, layouts, errorPages },
+      manifest: { version: 1, basePath, trailingSlash, routes, layouts: [], errorPages },
     };
   }
+
+  const orderedPages: { order: number; sub: number; page: Page }[] = [];
+  const orderedEndpoints: { order: number; ep: FileEndpoint }[] = [];
+  const orderedLayouts: { order: number; layout: { id: string; scope: string; file: string } }[] = [];
+  const orderedClaims: { order: number; sub: number; path: string; file: string }[] = [];
+  const nodeOrder = new Map<DirectoryNode, number>();
+  let nextOrder = 1;
+  const assignOrder = (n: DirectoryNode) => {
+    nodeOrder.set(n, nextOrder++);
+    for (const c of n.children) assignOrder(c);
+  };
 
   const candidates: CandidateRouteFile[] = [];
   const specials: string[] = [];
@@ -589,10 +597,14 @@ export async function compileFileRoutes(
     specials,
   );
   validateUnusedRouteFiles(candidates, specials, absRoot);
+  assignOrder(rootNode);
   const relPath = (abs: string) => relative(absRoot, abs).replaceAll("\\", "/");
   const claimedShapes = new Map<string, { path: string; file: string }>();
   const claimedCaseInsensitive = new Map<string, { path: string; file: string }>();
 
+  const recordClaim = (order: number, sub: number, path: string, file: string) => {
+    orderedClaims.push({ order, sub, path, file });
+  };
   const claimRoute = (path: string, file: string) => {
     const shape = routeShape(path);
     const existing = claimedShapes.get(shape);
@@ -677,11 +689,12 @@ export async function compileFileRoutes(
         ? { layout: false as const, ids: [] as string[], files: [] as string[] }
         : resolvePageLayouts(mod.layout, inheritedLayouts, rel);
 
-    claimRoute(`/${code}`, rel);
+    const errSub = code === "500" ? 0 : code === "404" ? 1 : code === "401" ? 2 : 3;
+    recordClaim(0, errSub, `/${code}`, rel);
     errorPages[code] = rel;
     const page = createStaticPage(`/${code}`, mod, body, {}, resolvedLayout.layout);
     page.meta = typeof mod.meta === "object" && mod.meta ? mod.meta : { title: defaultTitle };
-    pages.push(page);
+    orderedPages.push({ order: 0, sub: errSub, page });
     recordManifest(
       `/${code}`,
       "error",
@@ -712,7 +725,10 @@ export async function compileFileRoutes(
       }
       const component = mod.default as Layout;
       if (mod.meta) component.meta = mod.meta;
-      layouts.push({ id, scope: formatRoutePath(node.segments, trailingSlash), file: id });
+      orderedLayouts.push({
+        order: nodeOrder.get(node)!,
+        layout: { id, scope: formatRoutePath(node.segments, trailingSlash), file: id },
+      });
       currentLayouts = [...parent.layouts, { id, file: node.files.layout, component }];
     }
 
@@ -784,6 +800,8 @@ export async function compileFileRoutes(
       let mode: "static" | "live" = "static";
       let modeReason = "static";
 
+      const ord = nodeOrder.get(node)!;
+      let sub = 0;
       if (typeof mod.staticParams === "function") {
         if (!hasDynamic) {
           throw new Error(`"${rel}" exports staticParams() without dynamic segments`);
@@ -803,7 +821,8 @@ export async function compileFileRoutes(
             trailingSlash,
             rel,
           );
-          claimRoute(concretePath, rel);
+          const sIdx = sub++;
+          recordClaim(ord, sIdx, concretePath, rel);
           staticPaths.push(concretePath);
           const req = new Request("http://bloodjet.local" + encodeURI(concretePath));
           const ctx = { params, cookies: new Bun.CookieMap(), locals: {} } as unknown as Context;
@@ -811,12 +830,21 @@ export async function compileFileRoutes(
           if (reply instanceof Response || typeof reply === "symbol") {
             throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
           }
-          pages.push(createStaticPage(concretePath, mod, reply, params, resolvedLayout.layout));
+          orderedPages.push({
+            order: ord,
+            sub: sIdx,
+            page: createStaticPage(concretePath, mod, reply, params, resolvedLayout.layout),
+          });
           modeReasons.set(concretePath, "static: staticParams");
         }
         if (mod.dynamicParams !== false && mod.live !== false) {
-          claimRoute(urlPath, rel);
-          pages.push(createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles));
+          const sIdx = sub++;
+          recordClaim(ord, sIdx, urlPath, rel);
+          orderedPages.push({
+            order: ord,
+            sub: sIdx,
+            page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
+          });
           mode = "live";
           modeReason = "live: dynamic";
           modeReasons.set(urlPath, modeReason);
@@ -826,13 +854,22 @@ export async function compileFileRoutes(
       } else {
         const classified = classifyPageMode(mod, hasDynamic, defaultFn, rel);
         modeReason = classified.reason;
-        claimRoute(urlPath, rel);
+        const sIdx = sub++;
+        recordClaim(ord, sIdx, urlPath, rel);
         if (classified.isLive) {
           mode = "live";
-          pages.push(createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles));
+          orderedPages.push({
+            order: ord,
+            sub: sIdx,
+            page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
+          });
         } else {
           const reply = defaultFn ? defaultFn() : mod.default;
-          pages.push(createStaticPage(urlPath, mod, reply, {}, resolvedLayout.layout));
+          orderedPages.push({
+            order: ord,
+            sub: sIdx,
+            page: createStaticPage(urlPath, mod, reply, {}, resolvedLayout.layout),
+          });
         }
         modeReasons.set(urlPath, modeReason);
       }
@@ -872,14 +909,18 @@ export async function compileFileRoutes(
       }
       if (handlers.GET) allowed.push("HEAD");
       const endpointPath = formatRoutePath(node.segments, false, true);
-      claimRoute(endpointPath, rel);
-      endpoints.push({
-        path: endpointPath,
-        routePath: toLiveSyntax(endpointPath),
-        handlers,
-        allow: allowed.join(", "),
-        sourceFile: routeFile,
-        originCheck: mod.originCheck as boolean | readonly string[] | undefined,
+      const epOrd = nodeOrder.get(node)!;
+      recordClaim(epOrd, 100_000, endpointPath, rel);
+      orderedEndpoints.push({
+        order: epOrd,
+        ep: {
+          path: endpointPath,
+          routePath: toLiveSyntax(endpointPath),
+          handlers,
+          allow: allowed.join(", "),
+          sourceFile: routeFile,
+          originCheck: mod.originCheck as boolean | readonly string[] | undefined,
+        },
       });
       recordManifest(endpointPath, "endpoint", "live", "live: endpoint", node.segments, [], {}, allowed, rel);
     }
@@ -888,6 +929,14 @@ export async function compileFileRoutes(
   };
 
   await compileNode(rootNode, { layouts: [] });
+  orderedClaims.sort((a, b) => a.order - b.order || a.sub - b.sub);
+  for (const c of orderedClaims) claimRoute(c.path, c.file);
+  orderedPages.sort((a, b) => a.order - b.order || a.sub - b.sub);
+  orderedEndpoints.sort((a, b) => a.order - b.order);
+  orderedLayouts.sort((a, b) => a.order - b.order);
+  const pages = orderedPages.map((x) => x.page);
+  const endpoints = orderedEndpoints.map((x) => x.ep);
+  const layouts = orderedLayouts.map((x) => x.layout);
   routes.sort((a, b) => {
     const rankA = rankSegments(a.segments);
     const rankB = rankSegments(b.segments);

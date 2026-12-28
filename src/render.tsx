@@ -1490,6 +1490,7 @@ export async function document(
             route.fontHead,
             route.inlineCss,
             site.prefetch,
+            site.prefetch !== false ? prefetchLinks(site, config, build?.endpointPaths) : "",
             site.viewTransitions,
             site.navigation,
             build?.nav?.navUrl,
