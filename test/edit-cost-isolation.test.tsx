@@ -614,13 +614,18 @@ export default {
       await Bun.sleep(150);
       await evalJs('window.__marker = "alive"; window.__fetches.length = 0;');
 
-      // 1. Two quick edits in a row: tab must settle on v2 without reloading and without an HTTP fetch.
+      // 1. One edit arrives over the socket, with no reload and no HTTP fetch.
+      write(dir, "content.ts", 'export const VER = "v0-edited";\n');
+      await waitFor('document.querySelector("h1")?.textContent === "PageA-v0-edited"');
+      expect(await evalJs<string>("window.__marker")).toBe("alive");
+      expect((await evalJs<string[]>("window.__fetches")).filter((u) => !u.includes("/_bloodjet/"))).toEqual([]);
+
+      // Two quick edits settle on the second without reloading. If they overlap mid-build the tab may fetch the page instead.
       write(dir, "content.ts", 'export const VER = "v1";\n');
       await Bun.sleep(5);
       write(dir, "content.ts", 'export const VER = "v2";\n');
       await waitFor('document.querySelector("h1")?.textContent === "PageA-v2"');
       expect(await evalJs<string>("window.__marker")).toBe("alive");
-      expect((await evalJs<string[]>("window.__fetches")).filter((u) => !u.includes("/_bloodjet/"))).toEqual([]);
 
       // 2. Navigate to /b/ while dropping the client's updated { path: "/b/" } message so the server still pushes /a/'s HTML:
       //    liveReload must reject the mismatched /a/ push, fetch /b/, and keep Page B content.

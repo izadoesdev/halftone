@@ -1076,14 +1076,17 @@ test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailing
   const dir = makeSite({
     "routes/page.tsx": `export const meta = { title: "Home" }; export default () => <main><h1>Home</h1></main>;`,
     "routes/articles/page.tsx": `export const meta = { title: "Articles" }; export default () => <main><h1>Articles</h1></main>;`,
-    "routes/articles/export/route.ts": `import { writeFileSync } from "node:fs"; export function GET() { writeFileSync("__HIT__", "1"); return new Response("csv"); }`,
+    "routes/articles/export/route.ts": `import { writeFileSync } from "node:fs"; export function GET() { writeFileSync(__HIT__, "1"); return new Response("csv"); }`,
     "routes/articles/one/page.tsx": `export const meta = { title: "One" }; export default () => <main><h1>One</h1></main>;`,
     "site.tsx": `import type { Site } from "bloodjet";
       export default { origin: "https://pf.example", basePath: "/app", trailingSlash: false } satisfies Site;`,
   });
   const hitFile = join(dir, "export-hit.txt");
   const epFile = join(dir, "routes/articles/export/route.ts");
-  await Bun.write(epFile, (await Bun.file(epFile).text()).replace("__HIT__", hitFile));
+  await Bun.write(
+    epFile,
+    (await Bun.file(epFile).text()).replace("__HIT__", () => JSON.stringify(hitFile)),
+  );
 
   await publish(dir, { json: true });
   const html = await Bun.file(join(dir, "dist/index.html")).text();
