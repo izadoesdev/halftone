@@ -1,4 +1,4 @@
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import type { Bundle } from "./build";
 import { checkIncompatiblePackage, INCOMPATIBLE_SPECIFIER, REACT_COMPAT_MAP, REACT_SPECIFIER } from "./compat";
 import { assetPrefix, type Client } from "./render";
@@ -16,6 +16,7 @@ const baseShared = [
   "preact/jsx-dev-runtime",
 ];
 const optionalShared = ["@preact/signals", "@preact/signals-core"];
+const sharedExportNames = new Map<string, string[]>();
 
 function resolvedShared(root: string) {
   const list = [...baseShared];
@@ -132,6 +133,56 @@ function rewriteDefaultFunction(source: string, loader: "tsx" | "jsx") {
 }
 
 /** Bundle islands so edits can replace their code. No URLs means the page has to reload instead. */
+function rewriteCreateContext(source: string, relPath: string): string {
+  if (!source.includes("createContext")) return source;
+  let out = "";
+  let last = 0;
+  let count = 0;
+  let prevTok = "";
+  const tplDepth: number[] = [];
+  const skipPrev = new Set(["function", "import", "export", "const", "let", "var", "class", "type", "interface"]);
+
+  for (let i = 0; i < source.length; ) {
+    const step = scanNonPunct(source, i, source.length, prevTok);
+    if (step) {
+      const [nextI, nextTok] = step;
+      if (!tplDepth.length && nextTok === "createContext" && !skipPrev.has(prevTok)) {
+        // Check if followed by `(` or TS generic `<...>(`, not `:` (property key) or `=` (declaration)
+        let after = nextI;
+        while (after < source.length && /\s/.test(source[after])) after++;
+        const nextCh = source[after];
+        if (nextCh === "(" || nextCh === "<") {
+          let calleeStart = i;
+          // Include `React.` or `ns.` receiver if preceded by `.`
+          if (prevTok === ".") {
+            let k = i - 1;
+            while (k > 0 && /\s/.test(source[k])) k--;
+            if (source[k] === ".") {
+              k--;
+              while (k >= 0 && /\s/.test(source[k])) k--;
+              const endIdent = k + 1;
+              while (k >= 0 && /[\w$]/.test(source[k])) k--;
+              if (endIdent > k + 1) calleeStart = k + 1;
+            }
+          }
+          const callee = source.slice(calleeStart, nextI);
+          const ctxKey = JSON.stringify(`${relPath}#${count++}`);
+          out += source.slice(last, calleeStart) + `__bjCtx(${ctxKey}, ${callee})`;
+          last = nextI;
+        }
+      }
+      i = nextI;
+      prevTok = nextTok;
+      continue;
+    }
+    prevTok = source[i++];
+  }
+  if (!count) return source;
+  const helper =
+    "const __bjCtx = (k: string, fn: any) => <T,>(v?: T) => " + "(globalThis as any).$bloodjet.ctx(k, v, fn);\n";
+  return helper + out + source.slice(last);
+}
+
 export async function refreshBundle(
   root: string,
   entry: string,
@@ -185,9 +236,15 @@ export async function refreshBundle(
         name: "refresh",
         setup(build) {
           build.onResolve({ filter: /^\/_bloodjet\/refresh-/ }, ({ path }) => ({ path, external: true }));
-          build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) =>
-            runtime.shared.includes(path) ? { path, namespace: "shared" } : undefined,
-          );
+          build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) => {
+            const mapped =
+              path === "preact/compat/jsx-runtime"
+                ? "preact/jsx-runtime"
+                : path === "preact/compat/jsx-dev-runtime"
+                  ? "preact/jsx-dev-runtime"
+                  : path;
+            return runtime.shared.includes(mapped) ? { path: mapped, namespace: "shared" } : undefined;
+          });
           build.onResolve({ filter: INCOMPATIBLE_SPECIFIER }, ({ path }) => {
             checkIncompatiblePackage(path);
             return undefined;
@@ -205,7 +262,17 @@ export async function refreshBundle(
             return { path: Bun.resolveSync(mapped, root) };
           });
           build.onLoad({ filter: /.*/, namespace: "shared" }, async ({ path }) => {
-            const names = Object.keys(await import(Bun.resolveSync(path, root)));
+            const resolved = Bun.resolveSync(path, root);
+            let names = sharedExportNames.get(resolved);
+            if (!names) {
+              const probe = new Bun.ModuleGraph();
+              try {
+                names = Object.keys(await probe.import(resolved));
+              } finally {
+                probe.dispose();
+              }
+              sharedExportNames.set(resolved, names);
+            }
             const lines = names.map((name) =>
               path === "@preact/signals" && name === "useSignal"
                 ? // @prefresh/core invalidates useMemo on edit; backing useSignal with useState preserves its value.
@@ -221,11 +288,17 @@ export async function refreshBundle(
             };
           });
           // Bun 1.4 and 1.5 declare a default-exported function with hooks twice.
-          build.onLoad({ filter: /\.[jt]sx$/ }, async ({ path }) => {
-            if (path.includes("/node_modules/")) return;
-            const source = assets[path] ?? (await Bun.file(path).text());
-            const loader = path.endsWith("x") && path.at(-3) === "t" ? "tsx" : "jsx";
-            return { contents: rewriteDefaultFunction(source, loader), loader };
+          build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async ({ path }) => {
+            if (path === entry || path.includes("/node_modules/") || path.includes("\\node_modules\\")) return;
+            const raw = assets[path] ?? (await Bun.file(path).text());
+            const isJsx = /\.[jt]sx$/.test(path);
+            const isTs = /\.m?tsx?$|\.cts$/.test(path);
+            let contents = raw;
+            if (isJsx) contents = rewriteDefaultFunction(contents, isTs ? "tsx" : "jsx");
+            contents = rewriteCreateContext(contents, relative(root, path).replaceAll("\\", "/"));
+            if (contents === raw) return;
+            const loader = isJsx ? (isTs ? "tsx" : "jsx") : isTs ? "ts" : "js";
+            return { contents, loader };
           });
         },
       },
@@ -244,17 +317,9 @@ export async function refreshBundle(
     const isCssFile = output.path.endsWith(".css") || output.path.endsWith(".css.map");
     if (css && isCssFile && output.path !== css && output.path !== `${css}.map`) continue;
     let file: Blob = output;
-    if (output.path.endsWith(".js")) {
-      let text = await output.text();
-      if (versions && output === main) {
-        text = text.replaceAll(versionsPlaceholder, JSON.stringify(versions));
-        file = new Blob([text], { type: output.type });
-      }
-      try {
-        new Bun.Transpiler({ loader: "js" }).scan(text);
-      } catch {
-        return { ...none, inputs };
-      }
+    if (versions && output === main) {
+      const text = (await output.text()).replaceAll(versionsPlaceholder, JSON.stringify(versions));
+      file = new Blob([text], { type: output.type });
     }
     files.set(url(output.path), file);
   }

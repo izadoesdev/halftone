@@ -35,10 +35,29 @@ type DevProviderBridge = {
   s: Set<{ el: unknown; update: () => void }>;
 };
 
-class IdScope extends Component<{ p: string; c: ComponentChildren; e?: unknown }> {
+type HostProps = {
+  p: string;
+  id: number;
+  e?: unknown;
+  Comp: ComponentType<Record<string, unknown>>;
+  props: Record<string, unknown>;
+  roots: Map<number, Set<IdScope>>;
+};
+
+class IdScope extends Component<HostProps, { gen: number }> {
   __m?: [string, number];
+  comp: ComponentType<Record<string, unknown>>;
   _sub?: { el: unknown; update: () => void } | null;
+  constructor(props: HostProps) {
+    super(props);
+    this.__m = [props.p, 0];
+    this.comp = props.Comp;
+    this.state = { gen: 0 };
+  }
   componentDidMount() {
+    let set = this.props.roots.get(this.props.id);
+    if (!set) this.props.roots.set(this.props.id, (set = new Set()));
+    set.add(this);
     const b = (globalThis as { __bjP?: DevProviderBridge }).__bjP;
     if (b) {
       this._sub = { el: this.props.e, update: () => this.forceUpdate() };
@@ -46,14 +65,19 @@ class IdScope extends Component<{ p: string; c: ComponentChildren; e?: unknown }
     }
   }
   componentWillUnmount() {
+    this.props.roots.get(this.props.id)?.delete(this);
     if (this._sub) {
       (globalThis as { __bjP?: DevProviderBridge }).__bjP?.s.delete(this._sub);
       this._sub = null;
     }
   }
+  remount(nextComp: ComponentType<Record<string, unknown>>) {
+    this.comp = nextComp;
+    this.setState((s) => ({ gen: s.gen + 1 }));
+  }
   render() {
     this.__m ??= [this.props.p, 0];
-    let c = this.props.c;
+    let c: ComponentChildren = h(this.comp, { ...this.props.props, key: this.state.gen });
     const b = (globalThis as { __bjP?: DevProviderBridge }).__bjP;
     if (b) {
       for (const v of b.p.values()) {
@@ -65,13 +89,15 @@ class IdScope extends Component<{ p: string; c: ComponentChildren; e?: unknown }
 }
 
 function createIslandRoot(start: Comment, end: Comment) {
-  const parent = start.parentNode!;
+  const parent = () => start.parentNode!;
   return {
     nodeType: 1,
     get namespaceURI() {
-      return (parent as Element).namespaceURI;
+      return (parent() as Element).namespaceURI;
     },
-    ownerDocument: parent.ownerDocument,
+    get ownerDocument() {
+      return start.ownerDocument;
+    },
     get firstChild() {
       return start.nextSibling === end ? null : start.nextSibling;
     },
@@ -81,13 +107,14 @@ function createIslandRoot(start: Comment, end: Comment) {
       return nodes;
     },
     insertBefore(node: Node, ref: Node | null) {
-      return parent.insertBefore(node, ref && ref.parentNode === parent ? ref : end);
+      const p = parent();
+      return p.insertBefore(node, ref && ref.parentNode === p ? ref : end);
     },
     appendChild(node: Node) {
-      return parent.insertBefore(node, end);
+      return parent().insertBefore(node, end);
     },
     removeChild(node: Node) {
-      return parent.removeChild(node);
+      return parent().removeChild(node);
     },
   } as unknown as Element;
 }
@@ -133,12 +160,14 @@ export default function start(modules: Record<string, unknown>) {
   const { __PREFRESH__: refresh } = globalThis as unknown as { __PREFRESH__: Refresh };
   const mounted = new Set<number>();
   const mountedMarkers = new WeakSet<Node>();
+  const roots = new Map<number, Set<IdScope>>();
+  const contexts = new Map<string, unknown>();
   const propsBags: Record<string, unknown[]> = {};
   const enhanced = new Map<number, Map<HTMLElement, { cleanup: (() => void) | null; props: unknown }>>();
   let clients: Client[] = [];
   let updating = false;
-  let pending: Promise<boolean> = Promise.resolve(false);
-  let queue: Promise<boolean> = Promise.resolve(true);
+  let pending: Promise<string | null> = Promise.resolve("no refresh update ran");
+  let queue: Promise<string | null> = Promise.resolve(null);
 
   function loadPropsBags(root: ParentNode) {
     for (const el of root.querySelectorAll<HTMLTemplateElement>("template[data-bj-p]")) {
@@ -177,11 +206,13 @@ export default function start(modules: Record<string, unknown>) {
           };
         }
       } else {
-        if (current.key && typeof Loaded === "function") refresh.register(Loaded, current.key);
         const vnode = h(IdScope, {
           e: marker.start,
           p: marker.scope || `I${id}`,
-          c: h(Loaded as ComponentType<object>, props),
+          id,
+          Comp: Loaded as ComponentType<Record<string, unknown>>,
+          props,
+          roots,
         });
         const container = createIslandRoot(marker.start, marker.end);
         const g = globalThis as { __bjCur?: unknown };
@@ -298,17 +329,22 @@ export default function start(modules: Record<string, unknown>) {
   }
 
   /** Load the new code for every island on screen. False means its state cannot be kept. */
-  async function replace(next: Client[]) {
+  /** Load new code for mounted islands. Returns null on clean HMR, or a reload reason string. */
+  async function replace(next: Client[]): Promise<string | null> {
     const previous = clients;
-    if (next.length !== previous.length) return false;
+    if (next.length !== previous.length) return "island count changed";
     clients = next;
+    const loadedRoots: [number, ComponentType<Record<string, unknown>>][] = [];
     for (const [id, { mode, version, key: regKey, load }] of next.entries()) {
-      if (mode !== previous[id]?.mode || regKey !== previous[id]?.key) return false;
+      if (mode !== previous[id]?.mode) return `island mode changed (${previous[id]?.mode} -> ${mode})`;
+      if (regKey && previous[id]?.key && regKey !== previous[id]?.key) return "island component changed";
       if (mode === "enhance") {
         if (version && version === previous[id]?.version) continue;
         const instances = enhanced.get(id);
         if (!instances?.size) continue;
-        if ([...instances.values()].some((entry) => !entry.cleanup)) return false;
+        if ([...instances.values()].some((entry) => !entry.cleanup)) {
+          return "enhance module has no cleanup function";
+        }
         const attach = (await load()) as Enhance;
         for (const [el, entry] of instances) {
           entry.cleanup!();
@@ -317,24 +353,76 @@ export default function start(modules: Record<string, unknown>) {
         }
         continue;
       }
-      if (mounted.has(id)) {
-        const loaded = await load();
-        if (typeof loaded !== "function") return false;
-        if (regKey) refresh.register(loaded, regKey);
-        if (!refresh.getSignature(loaded)) return false;
-      }
+      if (!mounted.has(id) || (version && version === previous[id]?.version)) continue;
+      const fn = (await load()) as ComponentType<Record<string, unknown>>;
+      if (typeof fn !== "function" && (typeof fn !== "object" || fn === null)) return "invalid island export";
+      loadedRoots.push([id, fn]);
     }
     const key = (type: unknown) => {
       const signature = refresh.getSignature(type);
       return signature?.key && refresh.computeKey(signature);
     };
+    const unwrap = (fn: unknown): unknown => {
+      const obj = fn as { type?: unknown; render?: unknown } | null | undefined;
+      if (typeof obj?.type === "function") return unwrap(obj.type);
+      if (typeof obj?.render === "function") return obj.render;
+      return fn;
+    };
     const updates = refresh.getPendingUpdates();
     refresh.flush();
+    const replaced = new Set<unknown>();
+    const resetRoots = new Set<unknown>();
     for (const [before, after] of updates) {
-      const reset = key(before) !== key(after) || !!refresh.getSignature(after)?.forceReset;
+      const beforeInner = unwrap(before);
+      const afterInner = unwrap(after);
+      const innerChanged = beforeInner !== before || afterInner !== after;
+      const beforeSig = innerChanged ? key(beforeInner) : key(before);
+      const afterSig = innerChanged ? key(afterInner) : key(after);
+      const sigTarget = innerChanged ? afterInner : after;
+      const reset = beforeSig !== afterSig || !!refresh.getSignature(sigTarget)?.forceReset;
       refresh.replaceComponent(before, after, reset);
+      replaced.add(before);
+      if (reset) resetRoots.add(before);
+      if (
+        innerChanged &&
+        typeof beforeInner === "function" &&
+        typeof afterInner === "function" &&
+        beforeInner !== afterInner
+      ) {
+        refresh.replaceComponent(beforeInner, afterInner, reset);
+        replaced.add(beforeInner);
+      }
     }
-    return true;
+    for (const [id, Loaded] of loadedRoots) {
+      for (const host of roots.get(id) ?? []) {
+        const prev = host.comp;
+        if (prev === Loaded) continue;
+        if (replaced.has(prev)) {
+          if (resetRoots.has(prev)) host.remount(Loaded);
+          else host.comp = Loaded;
+          continue;
+        }
+        const prevInner = unwrap(prev);
+        const nextInner = unwrap(Loaded);
+        const prevWrapped = prevInner !== prev;
+        const nextWrapped = nextInner !== Loaded;
+        const prevSig = prevWrapped ? key(prevInner) : key(prev);
+        const nextSig = nextWrapped ? key(nextInner) : key(Loaded);
+        const sigTarget = nextWrapped ? nextInner : Loaded;
+        const sigChanged =
+          prevSig !== nextSig || prevWrapped !== nextWrapped || !!refresh.getSignature(sigTarget)?.forceReset;
+        if (sigChanged) {
+          host.remount(Loaded);
+        } else {
+          host.comp = Loaded;
+          refresh.replaceComponent(prev, Loaded, false);
+          if (prevWrapped && nextWrapped && prevInner !== nextInner) {
+            refresh.replaceComponent(prevInner, nextInner, false);
+          }
+        }
+      }
+    }
+    return null;
   }
 
   Object.assign(globalThis, {
@@ -351,6 +439,18 @@ export default function start(modules: Record<string, unknown>) {
     $mount: mountAll,
     $bloodjet: {
       modules,
+      ctx<T>(id: string, initial: T, factory: (v: T) => unknown) {
+        let hit = contexts.get(id);
+        if (!hit) {
+          hit = factory(initial);
+          contexts.set(id, hit);
+        } else {
+          const box = hit as { _defaultValue?: T; __?: T };
+          box._defaultValue = initial;
+          box.__ = initial;
+        }
+        return hit;
+      },
       page(next: Client[], root: ParentNode = document) {
         if (updating) pending = replace(next);
         else {
@@ -358,16 +458,16 @@ export default function start(modules: Record<string, unknown>) {
           mountAll(root);
         }
       },
-      update(url: string) {
-        const run = async () => {
+      update(url: string): Promise<string | null> {
+        const run = async (): Promise<string | null> => {
           updating = true;
-          pending = Promise.resolve(false);
+          pending = Promise.resolve("refresh bundle did not call page()");
           try {
             await import(url);
             return await pending;
           } catch (error) {
             console.error(error);
-            return false;
+            return `HMR error: ${error instanceof Error ? error.message : String(error)}`;
           } finally {
             updating = false;
           }
