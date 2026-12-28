@@ -1,3 +1,4 @@
+import { ISLAND_OUTSIDE_PAGE_ERROR } from "./internal";
 import { Fragment, h, isValidElement, options, type VNode } from "preact";
 import { forbidden, notFound, unauthorized } from "./index";
 import {
@@ -666,7 +667,7 @@ function renderComponent(
           error instanceof Error &&
           (error.message === "Use Defer inside a page and outside islands" ||
             error.message === "Use Personal inside a page and outside islands" ||
-            error.message === "An island must be rendered inside a page"))
+            error.message === ISLAND_OUTSIDE_PAGE_ERROR))
       ) {
         throw error;
       }

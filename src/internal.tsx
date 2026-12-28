@@ -30,8 +30,20 @@ export type IslandRegister = (
 ) => [number | string, [string, number], number, string];
 export const registeredClients = /* @__PURE__ */ new Map<
   string,
-  { path: string; mode: Mode; suffix?: string; exportName?: string; wantsProps?: boolean; ref?: unknown; name?: string }
+  {
+    path: string;
+    mode: Mode;
+    suffix?: string;
+    exportName?: string;
+    wantsProps?: boolean;
+    ref?: unknown;
+    name?: string;
+    owner?: string;
+    builtin?: string;
+  }
 >();
+
+export const ISLAND_OUTSIDE_PAGE_ERROR = "An island must be rendered inside a page";
 
 /** @internal One registry per document, including concurrent server renders. */
 export const Islands = /* @__PURE__ */ createContext<IslandRegister | "nested" | null>(null);

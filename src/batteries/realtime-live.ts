@@ -1,10 +1,16 @@
-import { h, type ComponentChildren } from "preact";
+import { Fragment, h, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
-import { Islands } from "../internal";
+import { ISLAND_OUTSIDE_PAGE_ERROR, Islands, registeredClients } from "../internal";
 import type { Channel, LiveAction } from "./realtime";
 
 const WS_CLIENT = import.meta.dir + "/realtime.client.ts";
 const SSE_CLIENT = import.meta.dir + "/realtime-sse.client.ts";
+
+if (!process.browser) {
+  for (const path of [WS_CLIENT, SSE_CLIENT]) {
+    registeredClients.set("enhance:" + path, { path, mode: "enhance", builtin: "realtime" });
+  }
+}
 
 export type LiveProps<Params> = {
   channel: Channel<Params, any, any>;
@@ -32,20 +38,16 @@ export function Live<Params>({
 }: LiveProps<Params>) {
   const register = useContext(Islands);
   if (!register || register === "nested") {
-    throw new Error("An island must be rendered inside a page, outside other islands");
+    throw new Error(ISLAND_OUTSIDE_PAGE_ERROR);
   }
   const topic = channel.topic(params);
   const [islandId] = register(transport === "sse" ? SSE_CLIENT : WS_CLIENT, "enhance");
   const liveId = id ?? topic;
   const props = { u: channel.path, c: topic, m: mode, n: max, w: rewind, l: liveId };
   return h(
-    "div",
-    {
-      class: className,
-      "data-island": islandId,
-      "data-live-id": liveId,
-      "data-props": JSON.stringify(props),
-    },
-    children,
+    Fragment,
+    null,
+    h("template", { "data-e": islandId, "data-props": JSON.stringify(props) }),
+    h("div", { class: className, "data-live-id": liveId }, children),
   );
 }

@@ -25,6 +25,7 @@ import {
   NAV_URL_TOKEN,
   resolvePageMeta,
   siteLayoutIds,
+  islandKey,
   siteRelPath,
   type CachedPage,
   type Client,
@@ -1117,7 +1118,12 @@ export async function compile(
     }
     (output.includes("[") ? patterns : files).set(output, built.blob);
   });
-  const autoClients = [...registeredClients.values()].filter((c) => siteRelPath(root, c.path) !== null);
+  const autoClients = [...registeredClients.values()].filter(
+    (c) =>
+      siteRelPath(root, c.path) !== null ||
+      (c.owner !== undefined && siteRelPath(root, c.owner) !== null) ||
+      (c.builtin === "realtime" && Boolean(site.realtime)),
+  );
   const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
   const needsAuto = autoClients.length > 0 && (siteHasLive || hasAnyPersonal);
   if (sharedQueue.size > 0 || (!cache && needsAuto)) {
@@ -1138,7 +1144,7 @@ export async function compile(
     if (!cache && needsAuto) {
       await resolveClientExports(root, autoClients);
       for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
-        const key = hash(mode + ":" + siteRelPath(root, path)! + (suffix ?? ""));
+        const key = islandKey(root, undefined, path, mode, suffix);
         const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
         autoKeys.push(key);
         entries.push({
@@ -1562,7 +1568,7 @@ export async function compile(
   if (cache && needsAuto) {
     await resolveClientExports(root, autoClients);
     const islandEntries: MultiEntry[] = autoClients.map(({ path, mode, exportName, suffix, wantsProps }) => {
-      const key = hash(mode + ":" + siteRelPath(root, path)! + (suffix ?? ""));
+      const key = islandKey(root, undefined, path, mode, suffix);
       const entry = resolve(root, `.bloodjet-island-${key}.js`);
       return {
         key,

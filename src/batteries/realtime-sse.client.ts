@@ -21,4 +21,5 @@ export default function mount(el: HTMLElement, { u, c, m, n, w, l }: MountProps)
   source.addEventListener("resync", refreshEl(el, l));
   source.addEventListener("revoked", () => source.close());
   addEventListener("pagehide", () => source.close(), { once: true });
+  return () => source.close();
 }

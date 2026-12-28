@@ -6,6 +6,7 @@ import type { DefinedEnv } from "./env";
 import {
   Deferred,
   IdScope,
+  ISLAND_OUTSIDE_PAGE_ERROR,
   Islands,
   islandRegistry,
   PersonalCtx,
@@ -520,6 +521,7 @@ function interactive<P extends object>(
   path: string,
   mode: Mode,
   fallback?: ComponentChildren,
+  owner?: string,
 ): ComponentType<P> {
   if (mode !== "enhance" && Component.constructor?.name === "AsyncFunction") {
     const name = Component.name || "anonymous";
@@ -534,7 +536,7 @@ function interactive<P extends object>(
   function Island(this: unknown, props: P) {
     const register = useContext(Islands);
     if (register === "nested" && mode !== "enhance") return <Component {...props} />;
-    if (!register || register === "nested") throw new Error("An island must be rendered inside a page");
+    if (!register || register === "nested") throw new Error(ISLAND_OUTSIDE_PAGE_ERROR);
     const { data, typed, value } = encodeProps(props, path);
     const asyncScope = claimAsyncScope(this);
     const [id, mask, propIdx, bagId] = register(path, mode, typed, Island, Component.name, suffix, data, asyncScope);
@@ -562,7 +564,7 @@ function interactive<P extends object>(
     );
   }
   if (!process.browser) {
-    const entry = { path, mode, suffix, ref: Island, name: Component.name || undefined };
+    const entry = { path, mode, suffix, ref: Island, name: Component.name || undefined, ...(owner ? { owner } : {}) };
     registeredClients.set(mode + ":" + path + suffix, entry);
     const list = islandRegistry.get(path) ?? [];
     const key = mode + ":" + suffix;
@@ -587,5 +589,5 @@ export function island<P extends object>(
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */
 export function enhance<P extends object>(meta: ImportMeta, Component: ComponentType<P>, client: string) {
   const target = client.startsWith("/") ? client : Bun.resolveSync(client, meta.dir);
-  return interactive(Component, target, "enhance");
+  return interactive(Component, target, "enhance", undefined, meta.path);
 }

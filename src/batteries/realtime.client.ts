@@ -251,9 +251,10 @@ const sharedClients: Record<string, RealtimeClient> = {};
 /** Auto-mounted by <Live> via Bloodjet enhance(). */
 export default function mount(el: HTMLElement, { u, c, m, n, w, l }: MountProps) {
   const client = (sharedClients[u] ??= connect(u));
-  client.join(c, {
+  const handle = client.join(c, {
     rewind: w,
     onMessage: (data) => apply(el, m, n, data),
     onResync: refreshEl(el, l),
   });
+  return () => handle.leave();
 }

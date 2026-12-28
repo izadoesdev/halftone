@@ -28,6 +28,7 @@ import {
   escapeJsonForScript,
   formatLateAssets,
   IdScope,
+  ISLAND_OUTSIDE_PAGE_ERROR,
   Islands,
   islandRegistry,
   noAssets,
@@ -569,7 +570,13 @@ export function siteRelPath(root: string, filePath: string): string | null {
   return normSrc.startsWith(real + "/") ? normSrc.slice(real.length) : null;
 }
 
-function islandKey(root: string, keys: Map<string, string> | undefined, sourcePath: string, mode: Mode, suffix = "") {
+export function islandKey(
+  root: string,
+  keys: Map<string, string> | undefined,
+  sourcePath: string,
+  mode: Mode,
+  suffix = "",
+) {
   const source = mode + ":" + sourcePath + suffix;
   const cached = keys?.get(source);
   if (cached !== undefined) return cached;
@@ -866,7 +873,7 @@ export function renderLiveSync(
         prep.hasDefer = true;
         return null;
       }
-      if (!counts && error.message === "An island must be rendered inside a page") return null;
+      if (!counts && error.message === ISLAND_OUTSIDE_PAGE_ERROR) return null;
     }
     throw error;
   }
