@@ -4,7 +4,6 @@ import { dirname, resolve } from "node:path";
 import { hash } from "../core/cache";
 import { createImageCache, media } from "../images/optimize";
 import type { Page } from "../index";
-import { toMarkdownPath } from "../routing/negotiate";
 import type { refreshRuntime } from "./refresh";
 import {
   errorOutputs,
@@ -22,12 +21,11 @@ import {
 import { filename } from "../routing/route-match";
 import { hasLoadedCssForRoot } from "../styles/loaded-css";
 import { isExactLivePage, loadSite } from "../site/load";
-import { prefetchLinks, resolvePageMeta, siteLayoutIds, siteRelPath } from "../render/head";
+import { prefetchLinks, siteLayoutIds, siteRelPath } from "../render/head";
 import { registeredClients, secretGuard } from "../core/internal";
 import { scanEndpoints } from "../routing/endpoints";
 import { reportBuild } from "./report";
 import { isPublicMiddleware } from "../routing/rules";
-import { isNoindex, resolveMetadata, serializeManifest } from "../seo/head";
 import { detectEnhanceWantsProps } from "./bootstrap";
 import {
   bundle,
@@ -48,8 +46,8 @@ import {
   stampNavHtml,
 } from "./pages";
 import { checkPublicHtmlCollisions, collectGeneratedAssets, collectPublicFiles } from "./public-files";
+import { createMarkdownProcessor, emitTailFiles, textBlob, type CachedMarkdown } from "./tail";
 export { detectEnhanceWantsProps, rebuildStyle, type Bundle, type RefreshEntryMeta, type StyleEntryMeta };
-import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "../seo/sitemaps";
 
 export { cacheJSON } from "../core/cache";
 
@@ -58,7 +56,7 @@ export const createBuildCache = () => ({
   bundles: new Map<string, Bundle>(),
   refresh: undefined as Awaited<ReturnType<typeof refreshRuntime>> | undefined,
   pages: new Map<string, CachedPage>(),
-  markdown: new Map<string, { sig: string; md: string; llms?: import("../seo/llms").LlmsPageEntry }>(),
+  markdown: new Map<string, CachedMarkdown>(),
   exports: new Map<string, string[]>(),
   llmsTxt: undefined as Blob | undefined,
   llmsFullTxt: undefined as Blob | undefined,
@@ -90,9 +88,6 @@ export type LazyBuild = {
   ensurePage: (output: string) => Promise<void>;
   finish: (isCancelled: () => boolean) => Promise<boolean>;
 };
-
-const withNewline = (s: string) => (s.endsWith("\n") ? s : s + "\n");
-const textBlob = (s: string, type?: string) => (type ? new Blob([s], { type }) : new Blob([s]));
 
 export async function compile(
   directory: string,
@@ -405,70 +400,16 @@ export async function compile(
   let partialNavId = "";
   let partialNavUrl = "";
   const compileNavBundle = bundler.compileNavBundle;
-  const doneMd = new Map<string, { llms?: import("../seo/llms").LlmsPageEntry; dirty: boolean }>();
-  let mdModPromise: Promise<typeof import("../seo/markdown")> | undefined;
-  const getMdMod = () => (mdModPromise ??= import("../seo/markdown"));
-  const mdFrontmatter = typeof site.markdown === "object" && !!site.markdown.frontmatter;
-  const processPageMarkdown = async ({ page, output }: (typeof validatedPages)[number]) => {
-    if (site.markdown === false || errorOutputs.has(output) || output.includes("[")) return undefined;
-    const prev = doneMd.get(output);
-    if (prev) return prev;
-    const htmlBlob = files.get(output);
-    if (!htmlBlob) return undefined;
-    const contentSig = next?.pages.get(output)?.contentSig;
-    const cachedMd = before && contentSig ? before.markdown.get(output) : undefined;
-    if (cachedMd && cachedMd.sig === contentSig && page.markdown !== false && !page.render) {
-      const twinPath = toMarkdownPath(page.path);
-      if (!files.has(twinPath)) files.set(twinPath, textBlob(cachedMd.md, "text/markdown; charset=utf-8"));
-      next?.markdown.set(output, cachedMd);
-      const res = { llms: cachedMd.llms, dirty: false };
-      doneMd.set(output, res);
-      return res;
-    }
-    const { htmlToMarkdown, stripAgentOnlyHtml } = await getMdMod();
-    const rawHtml = await htmlBlob.text();
-    const resolved = resolvePageMeta(site, page, config);
-    let llmsEntry: import("../seo/llms").LlmsPageEntry | undefined;
-    if (page.markdown !== false && !isNoindex(resolved, false, false) && !page.render) {
-      const canonical = (site.origin ? site.origin.replace(/\/+$/, "") : "") + config.basePath + page.path;
-      const mdText =
-        typeof page.markdown === "string"
-          ? withNewline(page.markdown)
-          : typeof page.markdown === "function"
-            ? withNewline(await page.markdown({ path: page.path, html: rawHtml, params: {} }))
-            : htmlToMarkdown(rawHtml, {
-                title: resolved.title,
-                description: resolved.description,
-                canonicalUrl: canonical,
-                frontmatter: mdFrontmatter,
-              });
-      const twinPath = toMarkdownPath(page.path);
-      if (!files.has(twinPath)) files.set(twinPath, textBlob(mdText, "text/markdown; charset=utf-8"));
-      if (
-        site.llms !== false &&
-        page.llms !== false &&
-        !preview &&
-        (!mwProtects || !mwMatches || !mwMatches(page.path))
-      ) {
-        const pLlms = typeof page.llms === "object" ? page.llms : undefined;
-        llmsEntry = {
-          path: page.path,
-          title: resolved.title || page.path,
-          description: mwProtects ? undefined : (pLlms?.description ?? resolved.description),
-          section: pLlms?.section,
-          markdown: mdText,
-          canonicalUrl: canonical,
-        };
-      }
-      if (next && contentSig) next.markdown.set(output, { sig: contentSig, md: mdText, llms: llmsEntry });
-    }
-    if (rawHtml.includes("data-ai-only")) {
-      files.set(output, textBlob(stripAgentOnlyHtml(rawHtml), "text/html;charset=utf-8"));
-    }
-    const res = { llms: llmsEntry, dirty: true };
-    doneMd.set(output, res);
-    return res;
-  };
+  const processPageMarkdown = createMarkdownProcessor(
+    site,
+    config,
+    files,
+    preview,
+    mwProtects,
+    mwMatches,
+    before,
+    next,
+  );
 
   const finishTail = async () => {
     verifyPublicCollisions();
@@ -571,175 +512,7 @@ export async function compile(
       await stampNavHtml([files, patterns], buildId, navUrl, partialNavId, partialNavUrl);
     }
 
-    if (site.markdown !== false) {
-      const llmsPages: import("../seo/llms").LlmsPageEntry[] = [];
-      const mdCount = validatedPages.filter((v) => !errorOutputs.has(v.output) && !v.output.includes("[")).length;
-      let mdDirty = !before || before.markdown.size !== mdCount;
-      for (const entry of validatedPages) {
-        const res = await processPageMarkdown(entry);
-        if (!res) continue;
-        if (res.dirty) mdDirty = true;
-        if (res.llms) llmsPages.push(res.llms);
-      }
-      if (site.llms !== false && llmsPages.length > 0 && !preview) {
-        const llmsCfg = typeof site.llms === "object" ? site.llms : undefined;
-        const includeFull = mwProtects ? llmsCfg?.full === true : llmsCfg?.full !== false;
-        if (!mdDirty && before?.llmsTxt) {
-          if (!files.has("/llms.txt")) files.set("/llms.txt", before.llmsTxt);
-          if (includeFull && before.llmsFullTxt && !files.has("/llms-full.txt")) {
-            files.set("/llms-full.txt", before.llmsFullTxt);
-          }
-          if (next) {
-            next.llmsTxt = before.llmsTxt;
-            next.llmsFullTxt = before.llmsFullTxt;
-          }
-        } else {
-          const { generateLlmsFullTxt, generateLlmsTxt } = await import("../seo/llms");
-          const siteMeta = resolveMetadata({ layers: [site.meta] });
-          if (!files.has("/llms.txt")) {
-            const blob = textBlob(
-              generateLlmsTxt({
-                title: llmsCfg?.title ?? (siteMeta.title || "Site"),
-                description: mwProtects ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
-                origin: site.origin,
-                basePath: config.basePath,
-                pages: llmsPages,
-                config: { ...llmsCfg, full: includeFull },
-              }),
-              "text/plain; charset=utf-8",
-            );
-            files.set("/llms.txt", blob);
-            if (next) next.llmsTxt = blob;
-          }
-          if (includeFull && !files.has("/llms-full.txt")) {
-            const fullTxt = generateLlmsFullTxt(llmsPages);
-            const maxFull = llmsCfg?.maxFullBytes ?? 1_048_576;
-            const fullBytes = Buffer.byteLength(fullTxt);
-            if (maxFull > 0 && fullBytes > maxFull) {
-              const mb = (fullBytes / 1_048_576).toFixed(2);
-              console.warn(
-                `[bloodjet] /llms-full.txt is ${mb} MiB (${fullBytes} B > ${maxFull} B). ` +
-                  `Set llms: { full: false } or exclude large sections with page.llms: false.`,
-              );
-            }
-            const fullBlob = textBlob(fullTxt, "text/plain; charset=utf-8");
-            files.set("/llms-full.txt", fullBlob);
-            if (next) next.llmsFullTxt = fullBlob;
-          }
-        }
-      }
-    }
-    if (site.manifest && !files.has("/manifest.webmanifest"))
-      files.set(
-        "/manifest.webmanifest",
-        textBlob(serializeManifest(site.manifest, config), "application/manifest+json;charset=utf-8"),
-      );
-
-    let originUrl: URL | undefined;
-    if (site.origin) {
-      originUrl = URL.parse(site.origin) ?? undefined;
-      if (!originUrl || !/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href)
-        throw new Error("Expected an HTTP(S) origin");
-    }
-    if (originUrl) {
-      const origin = originUrl.origin;
-      let hasSitemap = files.has("/sitemap.xml");
-      if (!hasSitemap && site.sitemap !== false) {
-        const entries: SitemapEntry[] = [];
-        for (const { page, output: out } of validatedPages) {
-          if (errorOutputs.has(out) || page.sitemap === false) continue;
-          const resolved = resolvePageMeta(site, page, config);
-          if (isNoindex(resolved, false, false)) continue;
-          const imgs: string[] = [...(page.sitemap?.images ?? [])];
-          const built = files.get(out);
-          if (built)
-            for (const m of (await built.text()).matchAll(/<meta\s+property="og:image"\s+content="([^"]+)"/g))
-              if (/^https?:\/\//i.test(m[1])) imgs.push(m[1]);
-          const languages = resolved.alternates?.languages;
-          if (page.path.includes("[")) {
-            if (page.sitemap?.params) {
-              for (const row of await page.sitemap.params()) {
-                entries.push({
-                  path: expandRoutePattern(page.path, row),
-                  lastmod: row.lastmod ?? page.sitemap.lastmod,
-                  images: row.images ? [...imgs, ...row.images] : imgs.length ? imgs : undefined,
-                  languages,
-                  exact: isExactLivePage(site, page),
-                });
-              }
-            }
-            continue;
-          }
-          entries.push({
-            path: page.path,
-            lastmod: page.sitemap?.lastmod,
-            images: imgs.length ? imgs : undefined,
-            languages,
-            exact: isExactLivePage(site, page),
-          });
-        }
-        if (site.sitemap && site.sitemap.extra)
-          entries.push(...(typeof site.sitemap.extra === "function" ? await site.sitemap.extra() : site.sitemap.extra));
-        for (const [p, xml] of generateSitemaps(entries, origin, config, site.sitemap || undefined))
-          if (!files.has(p)) files.set(p, textBlob(xml, "application/xml;charset=utf-8"));
-        hasSitemap = true;
-      }
-      if (!files.has("/robots.txt"))
-        files.set(
-          "/robots.txt",
-          textBlob(generateRobotsTxt({ origin, config, robots: site.robots, preview, hasSitemap })),
-        );
-      if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
-        const { renderRssFeed, renderAtomFeed, renderJsonFeed } = await import("../seo/feeds");
-        const asList = <T,>(v?: T | readonly T[]) => (!v ? [] : Array.isArray(v) ? v : [v]);
-        const matchPrefix = (pagePath: string, prefix: string) => {
-          const norm = prefix === "/" ? "/" : prefix.replace(/\/+$/, "");
-          return norm === "/" || pagePath === norm || pagePath.startsWith(norm + "/");
-        };
-        const autoFeedItems = (prefix?: string, category?: string) => {
-          const wantCat = category?.toLowerCase();
-          const out: import("../seo/feeds").FeedItem[] = [];
-          for (const page of site.pages) {
-            if (!page.feed || errorOutputs.has(filename(page.path)) || page.path.includes("[")) continue;
-            if (prefix && !matchPrefix(page.path, prefix)) continue;
-            if (wantCat && !(page.feed.categories ?? []).some((c) => c.toLowerCase() === wantCat)) continue;
-            if (isNoindex(resolvePageMeta(site, page, config), false, false)) continue;
-            out.push({ ...page.feed, url: config.basePath + page.path });
-          }
-          return out.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-        };
-        const seenFeedPaths = new Set<string>();
-        for (const [list, defPath, mime, renderFeed] of [
-          [asList(site.feeds.rss), "/rss.xml", "application/rss+xml;charset=utf-8", renderRssFeed],
-          [asList(site.feeds.atom), "/atom.xml", "application/atom+xml;charset=utf-8", renderAtomFeed],
-          [asList(site.feeds.json), "/feed.json", "application/feed+json;charset=utf-8", renderJsonFeed],
-        ] as const) {
-          for (const feed of list) {
-            const fp = feed.path ?? defPath;
-            if (seenFeedPaths.has(fp)) throw new Error(`Duplicate feed path: "${fp}"`);
-            seenFeedPaths.add(fp);
-            if (files.has(fp)) continue;
-            const items =
-              feed.items === undefined
-                ? autoFeedItems(feed.prefix, feed.category)
-                : typeof feed.items === "function"
-                  ? await feed.items()
-                  : feed.items;
-            files.set(fp, textBlob(renderFeed({ ...feed, items }, origin, config.basePath + fp), mime));
-          }
-        }
-      }
-    } else {
-      if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
-        throw new Error("Site.feeds requires Site.origin (or BLOODJET_ORIGIN / SITE_URL) so feed URLs are absolute.");
-      }
-      if ((preview || site.robots) && !files.has("/robots.txt")) {
-        files.set(
-          "/robots.txt",
-          textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })),
-        );
-      }
-    }
+    await emitTailFiles(site, config, validatedPages, files, preview, mwProtects, before, next, processPageMarkdown);
     if (cache && needsAuto) await bundler.bundleDevAutoIslands(autoClients, manifest);
     if (site.middleware) manifest.middleware = true;
     if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
