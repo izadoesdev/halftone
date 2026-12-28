@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { contentCache, hash } from "./cache";
 import type { Files } from "./render";
 
@@ -280,7 +282,14 @@ function selectCandidates(display: number, width: number | undefined, layout: Im
   return [display, ...RESPONSIVE_WIDTHS];
 }
 
-export function media(root: string, prefix: string, files: Files, previous?: BuildCache, next?: BuildCache) {
+export function media(
+  root: string,
+  prefix: string,
+  files: Files,
+  previous?: BuildCache,
+  next?: BuildCache,
+  srcDir = root,
+) {
   const pending = new Map<string, ReturnType<typeof optimize>>();
   const cache = contentCache(root, "images", "*.{avif,webp}");
   const encodings = new Map<string, Promise<Uint8Array | null>>();
@@ -384,12 +393,22 @@ export function media(root: string, prefix: string, files: Files, previous?: Bui
   ) {
     const relative = src.slice(2);
     const hasHidden = relative.split("/").some((part) => !part || part.startsWith("."));
-    if (hasHidden || Bun.resolveSync(src, root) !== `${root}/${relative}`) {
-      throw new Error(`Expected a non-hidden file inside the site: ${src}`);
+    if (hasHidden) throw new Error(`Expected a non-hidden file inside the site: ${src}`);
+    let resolvedPath = "";
+    for (const base of srcDir !== root ? [srcDir, root] : [root]) {
+      try {
+        const realBase = realpathSync(base);
+        const expected = resolve(realBase, relative);
+        if (Bun.resolveSync(src, realBase) === expected) {
+          resolvedPath = expected;
+          break;
+        }
+      } catch {}
     }
+    if (!resolvedPath) throw new Error(`Expected a non-hidden file inside the site: ${src}`);
     const ext = src.slice(src.lastIndexOf(".") + 1).toLowerCase();
     if (!/^[a-z0-9]+$/.test(ext)) throw new Error(`Invalid file extension: ${src}`);
-    const input = await Bun.file(`${root}/${relative}`).bytes();
+    const input = await Bun.file(resolvedPath).bytes();
     const key = previous && `${hash(input)}:${ext}:${width}:${extra}:${picture}:${layout ?? ""}:${blur}`;
     let result = key ? previous.get(key) : undefined;
     if (!result) {
@@ -399,7 +418,7 @@ export function media(root: string, prefix: string, files: Files, previous?: Bui
     }
     for (const [path, blob] of result.files) files.set(path, blob);
     if (key) next?.set(key, result);
-    return { ...result, key, path: `${root}/${relative}` };
+    return { ...result, key, path: resolvedPath };
   }
 
   return {

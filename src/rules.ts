@@ -24,6 +24,8 @@ export interface RewriteRule {
   when?: RuleCondition;
   /** Allow proxying to private/loopback addresses (static-host targets only). */
   allowPrivate?: boolean;
+  /** Drop visitor Cookie headers before forwarding to the upstream proxy target. */
+  stripCookies?: boolean;
 }
 
 export interface HeaderRule {
@@ -416,6 +418,7 @@ type CompiledTargetRule = {
   external: boolean;
   expectedOrigin: string | null;
   allowPrivate: boolean;
+  stripCookies: boolean;
   when?: RuleCondition;
 };
 
@@ -430,7 +433,7 @@ export interface CompiledRules {
 }
 
 function compileTargetRule(
-  rule: { from: string; to: string; when?: RuleCondition; allowPrivate?: boolean },
+  rule: { from: string; to: string; when?: RuleCondition; allowPrivate?: boolean; stripCookies?: boolean },
   kind: "redirect" | "rewrite",
 ): CompiledTargetRule {
   const tpl = rule.to;
@@ -466,6 +469,7 @@ function compileTargetRule(
 
   validateCondition(rule.when);
   const allowPrivate = boolOpt(rule.allowPrivate, false, "RewriteRule.allowPrivate");
+  const stripCookies = boolOpt(rule.stripCookies, false, "RewriteRule.stripCookies");
   if (allowPrivate && external && expectedOrigin === null) {
     throw new Error(`Unsafe rewrite "${rule.from}": allowPrivate requires a static host.`);
   }
@@ -475,6 +479,7 @@ function compileTargetRule(
     external,
     expectedOrigin,
     allowPrivate,
+    stripCookies,
     when: rule.when,
   };
 }
@@ -557,7 +562,7 @@ export function evaluateRedirects(
 
 export type RewriteResult =
   | { kind: "internal"; pathname: string; search: string }
-  | { kind: "proxy"; url: URL; allowPrivate: boolean }
+  | { kind: "proxy"; url: URL; allowPrivate: boolean; stripCookies?: boolean }
   | { kind: "invalid" };
 
 export function evaluateRewrites(
@@ -580,12 +585,21 @@ export function evaluateRewrites(
     }
   }
   return hit.rule.external
-    ? { kind: "proxy", url: target, allowPrivate: hit.rule.allowPrivate }
+    ? {
+        kind: "proxy",
+        url: target,
+        allowPrivate: hit.rule.allowPrivate,
+        ...(hit.rule.stripCookies ? { stripCookies: true } : {}),
+      }
     : { kind: "internal", pathname: target.pathname, search: target.search };
 }
 
-export const proxyRewrite = async (req: Request, targetUrl: URL, allowPrivate = false): Promise<Response> =>
-  (await import("./proxy")).proxyRewrite(req, targetUrl, allowPrivate);
+export const proxyRewrite = async (
+  req: Request,
+  targetUrl: URL,
+  allowPrivate = false,
+  options?: { stripCookies?: boolean },
+): Promise<Response> => (await import("./proxy")).proxyRewrite(req, targetUrl, allowPrivate, options);
 
 export function applyHeaders(
   response: Response,
@@ -725,4 +739,50 @@ export function resolveMiddleware(
   if (!mw) return undefined;
   if (typeof mw === "function") return { handle: mw, matches: createMiddlewareMatcher(), hasMatch: false };
   return { handle: mw.handle, matches: createMiddlewareMatcher(mw.match), hasMatch: !!mw.match?.length };
+}
+
+/** True only when the site outermost middleware explicitly marks itself public. */
+export function isPublicMiddleware(mw?: MiddlewareConfig): boolean {
+  const handle = typeof mw === "function" ? mw : mw?.handle;
+  return handle?.public === true;
+}
+
+const PRIVATE_CC_RE = /\b(?:no-store|private)\b/i;
+
+/** True when an incoming request carries visitor Cookie or Authorization credentials. */
+export const hasRequestCredentials = (req: Request): boolean =>
+  Boolean(req.headers.get("cookie") || req.headers.get("authorization"));
+
+/** Enforce default-private cacheability on middleware replies while preserving Vary. */
+export function finalizeMiddlewareResponse(
+  res: Response,
+  method: string,
+  setCookies: readonly string[],
+  allowPublic: boolean,
+  hasCredentials: boolean,
+  cookiesTouched: boolean,
+): { response: Response; isPublic: boolean } {
+  const headers = new Headers(res.headers);
+  for (const c of setCookies) headers.append("Set-Cookie", c);
+  const hasSetCookie = setCookies.length > 0 || headers.getSetCookie().length > 0;
+  const cc = headers.get("cache-control") ?? "";
+  const keepPublic = allowPublic && !hasCredentials && !cookiesTouched && !hasSetCookie && !PRIVATE_CC_RE.test(cc);
+  if (!keepPublic) {
+    if (!(res.status >= 400 && /\bno-store\b/i.test(cc))) {
+      headers.set("Cache-Control", "private, no-store");
+    }
+    headers.delete("ETag");
+    headers.delete("Last-Modified");
+    headers.delete("CDN-Cache-Control");
+    headers.delete("Cache-Tag");
+    headers.delete("Vercel-Cache-Tag");
+  }
+  return {
+    response: new Response(method === "HEAD" ? null : res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    }),
+    isPublic: keepPublic,
+  };
 }

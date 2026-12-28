@@ -1,10 +1,11 @@
 import { BlockList, isIP } from "node:net";
 import { isValidHost, type TrustProxyConfig } from "./rules";
 import type { ClientInfo } from "./shared/request-scope";
+import type { DnsLookup } from "./shared/ssrf";
 
 const PORT_RE = /^[1-9]\d{0,4}$/;
 const HDR_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const PRIV_HOST = /^(?:localhost|.*\.localhost|.*\.local|.*\.internal)\.?$/i;
+const WS_UPGRADE_RE = /(?:^|,)\s*websocket\s*(?:,|$)/i;
 const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
@@ -17,22 +18,7 @@ const HOP_BY_HOP = new Set([
   "proxy-connection",
 ]);
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-
-const PRIVATE_IPS = new BlockList();
-for (const [cidrs, type] of [
-  [
-    "0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 " +
-      "192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 " +
-      "203.0.113.0/24 224.0.0.0/4 240.0.0.0/4",
-    "ipv4",
-  ],
-  ["::/128 ::1/128 64:ff9b::/96 100::/64 2001:db8::/32 fc00::/7 fe80::/10 ff00::/8", "ipv6"],
-] as const) {
-  for (const cidr of cidrs.split(" ")) {
-    const [ip, prefix] = cidr.split("/");
-    PRIVATE_IPS.addSubnet(ip, Number(prefix), type);
-  }
-}
+let ssrfMod: typeof import("./shared/ssrf") | undefined;
 
 const stripIp = (raw: string) =>
   raw
@@ -60,12 +46,6 @@ export function normalizeIp(raw: string): string | null {
     }
   }
   return norm;
-}
-
-export function isPrivateIp(raw: string): boolean {
-  const ip = stripIp(raw);
-  const kind = isIP(ip);
-  return !kind || PRIVATE_IPS.check(ip, kind === 4 ? "ipv4" : "ipv6");
 }
 
 export type CompiledTrustProxy =
@@ -256,37 +236,41 @@ export function stripHopByHop(source: Headers, extra?: Iterable<string>): Header
   return out;
 }
 
-export async function proxyRewrite(req: Request, targetUrl: URL, allowPrivate = false): Promise<Response> {
-  if (!/^https?:$/.test(targetUrl.protocol) || targetUrl.username || targetUrl.password) {
-    return new Response("Invalid proxy target", { status: 400, headers: NO_STORE });
+export type ProxyRewriteOptions = {
+  lookup?: DnsLookup;
+  timeoutMs?: number;
+  stripCookies?: boolean;
+};
+
+export async function proxyRewrite(
+  req: Request,
+  targetUrl: URL,
+  allowPrivate = false,
+  options?: ProxyRewriteOptions,
+): Promise<Response> {
+  if (WS_UPGRADE_RE.test(req.headers.get("upgrade") ?? "")) {
+    return new Response("WebSocket upgrades are not supported on proxy rewrites", { status: 501, headers: NO_STORE });
   }
-  if (!allowPrivate) {
-    const host = targetUrl.hostname;
-    let blocked = !host || PRIV_HOST.test(host);
-    if (!blocked) {
-      if (isIP(stripIp(host))) blocked = isPrivateIp(host);
-      else {
-        try {
-          const recs = await Bun.dns.lookup(host);
-          blocked = !recs.length || recs.some((r) => isPrivateIp(r.address));
-        } catch {
-          blocked = true;
-        }
-      }
-    }
-    if (blocked) {
-      return new Response("Proxy target resolves to a private or reserved address", { status: 403, headers: NO_STORE });
-    }
-  }
+  const { fetchPinnedStream, SsrfError } = (ssrfMod ??= await import("./shared/ssrf"));
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
-  const upstream = await fetch(targetUrl.href, {
-    method: req.method,
-    headers: stripHopByHop(req.headers, ["host"]),
-    body: hasBody ? req.body : undefined,
-    redirect: "manual",
-  });
-  const extra = upstream.headers.has("content-encoding") ? ["content-encoding", "content-length"] : undefined;
-  const headers = stripHopByHop(upstream.headers, extra);
+  let upstream: Response;
+  try {
+    upstream = await fetchPinnedStream(targetUrl, {
+      method: req.method,
+      headers: stripHopByHop(req.headers, options?.stripCookies ? ["host", "cookie"] : ["host"]),
+      body: hasBody ? req.body : undefined,
+      allowPrivate,
+      signal: req.signal,
+      lookup: options?.lookup,
+      timeoutMs: options?.timeoutMs,
+    });
+  } catch (err) {
+    if (err instanceof SsrfError) {
+      return new Response(err.message, { status: err.status, headers: NO_STORE });
+    }
+    throw err;
+  }
+  const headers = stripHopByHop(upstream.headers);
   if (!headers.has("X-Content-Type-Options")) headers.set("X-Content-Type-Options", "nosniff");
   return new Response(req.method === "HEAD" ? null : upstream.body, {
     status: upstream.status,

@@ -330,11 +330,14 @@ test("private live pages never leak via .md or Accept: text/markdown, Defer awai
   expect(osloMd.status).toBe(200);
   expect(await osloMd.text()).toContain("# Show in oslo");
 
-  // Shared revalidate page caches HTML + Markdown separately with distinct ETags & shared invalidation
+  // Behind ordinary middleware, /shared/ stays private (no-store, no ETag) while still serving & revalidating content
   const shHtml = await get("/shared/");
   const shMd = await get("/shared/", { headers: { Accept: "text/markdown" } });
   const shMd2 = await get("/shared.md");
-  expect(shHtml.headers.get("etag")).not.toBe(shMd.headers.get("etag"));
+  expect(shHtml.headers.get("cache-control")).toBe("private, no-store");
+  expect(shHtml.headers.get("etag")).toBeNull();
+  expect(shMd.headers.get("cache-control")).toBe("private, no-store");
+  expect(shMd.headers.get("etag")).toBeNull();
   expect(await shMd.text()).toContain("# Shared v1");
   expect(await shMd2.text()).toContain("# Shared v1");
   expect(shMd2.headers.get("x-robots-tag")).toBe("noindex");
@@ -561,4 +564,42 @@ test("htmlToMarkdown does not double-escape backticks, backslashes, brackets, or
   expect(md).not.toContain("arr\\[0\\]");
   expect(md).toContain("[**Read \\[docs\\]** and ![Logo](https://acme.example/p.png)](https://acme.example/c)");
   expect(md).toContain("### [Card \\`v1\\` \\[beta\\]](https://acme.example/card)");
+});
+
+test("public middleware preserves distinct ETags and 304 Not Modified on anonymous shared pages", async () => {
+  await write(
+    "site.tsx",
+    `import type { Middleware, Site } from "bloodjet";
+    const pubMw: Middleware = Object.assign(async (_req, _ctx, next) => next(), { public: true as const });
+    export default {
+      origin: "https://example.com",
+      middleware: pubMw,
+      pages: [
+        { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        {
+          path: "/shared/",
+          revalidate: 60,
+          meta: { title: "Shared" },
+          body: null,
+          render: () => <main><h1>Shared public</h1></main>,
+        },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  using server = await start(root, 0);
+  const get = (path: string, init?: RequestInit) => fetch(new URL(path, server.url), { redirect: "manual", ...init });
+
+  const shHtml = await get("/shared/");
+  const shMd = await get("/shared/", { headers: { Accept: "text/markdown" } });
+  const htmlTag = shHtml.headers.get("etag");
+  const mdTag = shMd.headers.get("etag");
+  expect(htmlTag).toBeTruthy();
+  expect(mdTag).toBeTruthy();
+  expect(htmlTag).not.toBe(mdTag);
+
+  const html304 = await get("/shared/", { headers: { "If-None-Match": htmlTag! } });
+  expect(html304.status).toBe(304);
+  const md304 = await get("/shared/", { headers: { Accept: "text/markdown", "If-None-Match": mdTag! } });
+  expect(md304.status).toBe(304);
 });

@@ -40,6 +40,7 @@ export interface AtomicStore {
   put(key: string, value: string, ttlMs: number, now?: number): M<void>;
   take(key: string, now?: number): M<string | null>;
   claim(key: string, hash: string, lockTtlMs: number, now?: number): M<ClaimResult>;
+  renew?(key: string, token: string, lockTtlMs: number, now?: number): M<boolean>;
   complete(key: string, token: string, hash: string, value: string, ttlMs: number, now?: number): M<void>;
   release(key: string, token: string): M<void>;
   close?(): M<void>;
@@ -223,6 +224,13 @@ export function memoryAtomicStore(opts: MemoryAtomicStoreOptions = {}): AtomicSt
       setO(k, `P:${token}:${hash}`, now + ttl);
       return { status: "claimed", token };
     },
+    renew(key, tok, ttl, now = Date.now()) {
+      const k = "i:" + key,
+        cur = once.get(k);
+      if (!cur || !cur.v.startsWith(`P:${tok}:`)) return false;
+      setO(k, cur.v, now + ttl);
+      return true;
+    },
     complete(key, tok, hash, val, ttl, now = Date.now()) {
       const k = "i:" + key;
       if (once.get(k)?.v.startsWith(`P:${tok}:`)) setO(k, doneV(hash, val), now + ttl);
@@ -273,6 +281,7 @@ export function sqliteAtomicStore(path = ":memory:", opts?: { now?: () => number
   const putO = q("INSERT OR REPLACE INTO _bj_once VALUES(?1,?2,?3)");
   const takO = q("DELETE FROM _bj_once WHERE key=?1 AND expires_at>?2 RETURNING value");
   const updO = q("UPDATE _bj_once SET value=?2,expires_at=?3 WHERE key=?1 AND substr(value,1,length(?4))=?4");
+  const renO = q("UPDATE _bj_once SET expires_at=?2 WHERE key=?1 AND substr(value,1,length(?3))=?3");
   const delO = q("DELETE FROM _bj_once WHERE key=?1 AND substr(value,1,length(?2))=?2");
   const prnO = q("DELETE FROM _bj_once WHERE rowid IN(SELECT rowid FROM _bj_once WHERE expires_at<=?1 LIMIT 64)");
 
@@ -313,6 +322,9 @@ export function sqliteAtomicStore(path = ":memory:", opts?: { now?: () => number
       return (takO.get("o:" + key, now) as { value: string } | null)?.value ?? null;
     },
     claim: (key, hash, ttl, now = Date.now()) => claimTx.immediate(key, hash, ttl, now),
+    renew(key, tok, ttl, now = Date.now()) {
+      return renO.run("i:" + key, now + ttl, `P:${tok}:`).changes > 0;
+    },
     complete(key, tok, hash, val, ttl, now = Date.now()) {
       updO.run("i:" + key, doneV(hash, val), now + ttl, `P:${tok}:`);
     },
@@ -350,7 +362,8 @@ const CLAIM_LUA =
   "redis.call('PSETEX',KEYS[1],ARGV[3],ARGV[2]);return {'',0} end;" +
   "if v and v:sub(1,#ARGV[2])==ARGV[2] then " +
   "if ARGV[1]=='d' then redis.call('PSETEX',KEYS[1],ARGV[4],ARGV[3]) " +
-  "else redis.call('DEL',KEYS[1]) end end;return 1";
+  "elseif ARGV[1]=='x' then redis.call('PEXPIRE',KEYS[1],ARGV[3]) " +
+  "else redis.call('DEL',KEYS[1]) end;return 1 end;return 0";
 const SRCS = [INC_LUA, GCRA_LUA, CLAIM_LUA] as const;
 const SHAS = SRCS.map((s) => new Bun.CryptoHasher("sha1").update(s).digest("hex"));
 
@@ -436,6 +449,9 @@ export function redisAtomicStore(
       const raw = await ev(2, 1, [p + "i:" + key, "c", `P:${token}:${hash}`, max(1, ceil(ttl))]);
       const [v, t] = raw as [string, number];
       return v ? parseClaim(v, Number(t)) : { status: "claimed", token };
+    },
+    async renew(key, tok, ttl) {
+      return Number(await ev(2, 1, [p + "i:" + key, "x", `P:${tok}:`, max(1, ceil(ttl))])) === 1;
     },
     async complete(key, tok, hash, val, ttl) {
       await ev(2, 1, [p + "i:" + key, "d", `P:${tok}:`, doneV(hash, val), max(1, ceil(ttl))]);

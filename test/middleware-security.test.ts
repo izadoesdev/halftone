@@ -8,7 +8,8 @@ import { dev } from "../src/dev-server";
 import { redirect } from "../src/index";
 import { negotiateAccept } from "../src/negotiate";
 import { checkOrigin } from "../src/origin";
-import { compileTrustProxy, isPrivateIp, resolveClient } from "../src/proxy";
+import { compileTrustProxy, resolveClient } from "../src/proxy";
+import { isPrivateIp } from "../src/shared/ssrf";
 import {
   compileRules,
   directClientInfo,
@@ -922,4 +923,523 @@ test("composeMiddleware(csp(), auth) preserves StatusSymbol (unauthorized/forbid
   const ok = await fetch(srv.url.origin + "/members/", { headers: { Authorization: "Bearer ok" } });
   expect(ok.status).toBe(200);
   expect(ok.headers.get("content-security-policy")).toContain("'nonce-");
+});
+
+test("0005 shared SSRF proxy: single guard, lazy ssrf load, DNS rebinding proof, duplex streaming, WebSocket 501, allowPrivate", async () => {
+  const proxy = await import("../src/proxy");
+  expect("isPrivateIp" in proxy).toBe(false);
+  const proxySrc = await Bun.file("src/proxy.ts").text();
+  expect(proxySrc).not.toContain("PRIVATE_IPS");
+  expect(proxySrc).toContain(`await import("./shared/ssrf")`);
+  expect(proxySrc).not.toMatch(/^import\s+\{[^}]*\}\s+from\s+["']\.\/shared\/ssrf["']/m);
+
+  // 1. Secret internal server on 127.0.0.1 must NEVER be reached on DNS rebinding (public -> private)
+  let secretHits = 0;
+  const secretSrv = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      secretHits++;
+      return new Response("INTERNAL-SECRET");
+    },
+  });
+  let rebindCalls = 0;
+  const hostileLookup = async () => {
+    rebindCalls++;
+    if (rebindCalls === 1) return [{ address: "93.184.216.34", family: 4 }];
+    if (rebindCalls === 2) return [{ address: "127.0.0.1", family: 4 }];
+    return [
+      { address: "93.184.216.34", family: 4 },
+      { address: "127.0.0.1", family: 4 },
+    ];
+  };
+  try {
+    const target = new URL(`http://rebind.example:${secretSrv.port}/secret`);
+    const r1 = await proxy.proxyRewrite(new Request("http://site/secret"), target, false, {
+      lookup: hostileLookup,
+      timeoutMs: 120,
+    });
+    expect(rebindCalls).toBe(1);
+    expect(secretHits).toBe(0);
+    expect([502, 504]).toContain(r1.status);
+    const r2 = await proxy.proxyRewrite(new Request("http://site/secret"), target, false, {
+      lookup: hostileLookup,
+      timeoutMs: 120,
+    });
+    expect(rebindCalls).toBe(2);
+    expect(r2.status).toBe(403);
+    expect(secretHits).toBe(0);
+    const r3 = await proxy.proxyRewrite(new Request("http://site/secret"), target, false, {
+      lookup: hostileLookup,
+      timeoutMs: 120,
+    });
+    expect(rebindCalls).toBe(3);
+    expect(r3.status).toBe(403);
+    expect(secretHits).toBe(0);
+  } finally {
+    secretSrv.stop(true);
+  }
+
+  // 2. Live two-server IP-flip proof (127.0.0.1 vs 127.0.0.2 on same port) with allowPrivate: true
+  const srvA = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      return new Response(`A:${req.headers.get("host")}`);
+    },
+  });
+  const srvB = Bun.serve({
+    hostname: "127.0.0.2",
+    port: srvA.port,
+    fetch(req) {
+      return new Response(`B:${req.headers.get("host")}`);
+    },
+  });
+  let flipCalls = 0;
+  const flipLookup = async () => {
+    flipCalls++;
+    return [{ address: flipCalls === 1 ? "127.0.0.1" : "127.0.0.2", family: 4 }];
+  };
+  try {
+    const flipUrl = new URL(`http://flip.example:${srvA.port}/ping`);
+    const ra = await proxy.proxyRewrite(new Request("http://site/ping"), flipUrl, true, { lookup: flipLookup });
+    expect(flipCalls).toBe(1);
+    expect(ra.status).toBe(200);
+    expect(await ra.text()).toBe(`A:flip.example:${srvA.port}`);
+    const rb = await proxy.proxyRewrite(new Request("http://site/ping"), flipUrl, true, { lookup: flipLookup });
+    expect(flipCalls).toBe(2);
+    expect(rb.status).toBe(200);
+    expect(await rb.text()).toBe(`B:flip.example:${srvA.port}`);
+  } finally {
+    srvA.stop(true);
+    srvB.stop(true);
+  }
+
+  // 3. Bidirectional streaming, gzip passthrough, WebSocket 501 refusal, and allowPrivate: false
+  let upstreamReqChunk1At = 0;
+  let upstreamResChunk2At = 0;
+  let wsHits = 0;
+  const gzPayload = Bun.gzipSync(new TextEncoder().encode("compressed-ok"));
+  const streamSrv = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const p = new URL(req.url).pathname;
+      if (p === "/ws") {
+        wsHits++;
+        return new Response("should not hit");
+      }
+      if (p === "/ck") {
+        return new Response(req.headers.get("cookie") ?? "none");
+      }
+      if (p === "/gz") {
+        return new Response(gzPayload, { headers: { "Content-Encoding": "gzip", "Content-Type": "text/plain" } });
+      }
+      if (p === "/upload") {
+        const reader = req.body!.getReader();
+        const first = await reader.read();
+        upstreamReqChunk1At = performance.now();
+        const parts: Uint8Array[] = [first.value!];
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          parts.push(value);
+        }
+        return new Response(Buffer.concat(parts));
+      }
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async start(ctrl) {
+            ctrl.enqueue(new TextEncoder().encode("res1-"));
+            await Bun.sleep(90);
+            upstreamResChunk2At = performance.now();
+            ctrl.enqueue(new TextEncoder().encode("res2"));
+            ctrl.close();
+          },
+        }),
+        { headers: { "Content-Type": "text/plain" } },
+      );
+    },
+  });
+  try {
+    let clientChunk2At = 0;
+    const reqBody = new ReadableStream<Uint8Array>({
+      async start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode("req1-"));
+        await Bun.sleep(90);
+        clientChunk2At = performance.now();
+        ctrl.enqueue(new TextEncoder().encode("req2"));
+        ctrl.close();
+      },
+    });
+    const upRes = await proxy.proxyRewrite(
+      new Request("http://site/upload", { method: "POST", body: reqBody }),
+      new URL(`http://127.0.0.1:${streamSrv.port}/upload`),
+      true,
+    );
+    expect(upRes.status).toBe(200);
+    expect(await upRes.text()).toBe("req1-req2");
+    expect(upstreamReqChunk1At).toBeGreaterThan(0);
+    expect(upstreamReqChunk1At).toBeLessThan(clientChunk2At);
+
+    const downRes = await proxy.proxyRewrite(
+      new Request("http://site/download"),
+      new URL(`http://127.0.0.1:${streamSrv.port}/download`),
+      true,
+    );
+    expect(downRes.status).toBe(200);
+    const reader = downRes.body!.getReader();
+    const firstDown = await reader.read();
+    const clientFirstDownAt = performance.now();
+    let downText = new TextDecoder().decode(firstDown.value, { stream: true });
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      downText += new TextDecoder().decode(value, { stream: true });
+    }
+    expect(downText).toBe("res1-res2");
+    expect(clientFirstDownAt).toBeLessThan(upstreamResChunk2At);
+
+    const gzRes = await proxy.proxyRewrite(
+      new Request("http://site/gz", { headers: { "Accept-Encoding": "gzip" } }),
+      new URL(`http://127.0.0.1:${streamSrv.port}/gz`),
+      true,
+    );
+    expect(gzRes.headers.get("content-encoding")).toBe("gzip");
+    expect(Buffer.compare(new Uint8Array(await gzRes.arrayBuffer()), gzPayload)).toBe(0);
+
+    const ckFwd = await proxy.proxyRewrite(
+      new Request("http://site/ck", { headers: { Cookie: "s=secret" } }),
+      new URL(`http://127.0.0.1:${streamSrv.port}/ck`),
+      true,
+    );
+    expect(await ckFwd.text()).toBe("s=secret");
+    const ckDrop = await proxy.proxyRewrite(
+      new Request("http://site/ck", { headers: { Cookie: "s=secret" } }),
+      new URL(`http://127.0.0.1:${streamSrv.port}/ck`),
+      true,
+      { stripCookies: true },
+    );
+    expect(await ckDrop.text()).toBe("none");
+
+    const wsRes = await proxy.proxyRewrite(
+      new Request("http://site/ws", { headers: { Upgrade: "websocket", Connection: "Upgrade" } }),
+      new URL(`http://127.0.0.1:${streamSrv.port}/ws`),
+      true,
+    );
+    expect(wsRes.status).toBe(501);
+    expect(await wsRes.text()).toContain("WebSocket");
+    expect(wsHits).toBe(0);
+
+    for (const blocked of [
+      `http://127.0.0.1:${streamSrv.port}/`,
+      `http://localhost:${streamSrv.port}/`,
+      `http://[::1]:${streamSrv.port}/`,
+      `http://[::ffff:127.0.0.1]:${streamSrv.port}/`,
+      "http://169.254.169.254/latest/meta-data/",
+    ]) {
+      const br = await proxy.proxyRewrite(new Request("http://site/"), new URL(blocked), false);
+      expect(br.status).toBe(403);
+    }
+  } finally {
+    streamSrv.stop(true);
+  }
+});
+
+test("0006 middleware.public: zero-Proxy escape proof, late public-vs-private streams, outermost-only, Vary, and shared cache", async () => {
+  const { auditSite } = await import("../src/check");
+
+  function startSharedCache(originUrl: string) {
+    type Entry = {
+      status: number;
+      headers: [string, string][];
+      body: ArrayBuffer;
+      varyNames: string[];
+      varyVals: string[];
+    };
+    const store = new Map<string, Entry[]>();
+    const proxy = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const key = `${req.method}:${new URL(req.url).pathname}${new URL(req.url).search}`;
+        if (req.method === "GET" || req.method === "HEAD") {
+          for (const entry of store.get(key) ?? []) {
+            if (entry.varyNames.includes("*")) continue;
+            if (entry.varyNames.every((n, i) => (req.headers.get(n) ?? "") === entry.varyVals[i])) {
+              const h = new Headers(entry.headers);
+              h.set("X-Cache", "HIT");
+              return new Response(req.method === "HEAD" ? null : entry.body, { status: entry.status, headers: h });
+            }
+          }
+        }
+        const fwdHeaders = new Headers(req.headers);
+        fwdHeaders.delete("host");
+        const up = await fetch(new URL(new URL(req.url).pathname + new URL(req.url).search, originUrl), {
+          method: req.method,
+          headers: fwdHeaders,
+          redirect: "manual",
+          decompress: false,
+        } as RequestInit);
+        const body = await up.arrayBuffer();
+        const cc = (up.headers.get("cache-control") ?? "").toLowerCase();
+        const cacheable =
+          (req.method === "GET" || req.method === "HEAD") &&
+          !cc.includes("private") &&
+          !cc.includes("no-store") &&
+          up.headers.getSetCookie().length === 0 &&
+          up.status !== 401 &&
+          up.status !== 403;
+        if (cacheable) {
+          const varyNames = (up.headers.get("vary") ?? "")
+            .split(",")
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          const list = store.get(key) ?? [];
+          list.push({
+            status: up.status,
+            headers: [...up.headers.entries()],
+            body,
+            varyNames,
+            varyVals: varyNames.map((n) => req.headers.get(n) ?? ""),
+          });
+          store.set(key, list);
+        }
+        const h = new Headers(up.headers);
+        h.set("X-Cache", "MISS");
+        return new Response(req.method === "HEAD" ? null : body, { status: up.status, headers: h });
+      },
+    });
+    return { url: proxy.url.href, storedKeys: () => [...store.keys()], stop: () => proxy.stop(true) };
+  }
+
+  // 1. Escape vectors + api/ handlers behind public middleware + late public-vs-private streams + Vary + shared cache
+  const pubRoot = root + "/pub-full";
+  let latePublicErr = "";
+  const errSink = (msg: string) => {
+    latePublicErr = msg;
+  };
+  (globalThis as Record<string, unknown>).__bjLateErrSink = errSink;
+  await Bun.write(
+    pubRoot + "/api/pubc.ts",
+    `export const GET = (_r: Request, c: any) =>
+      new Response("hi " + (c.cookies.get("u") ?? "anon"), { headers: { "cache-control": "public,max-age=60" } });`,
+  );
+  await Bun.write(
+    pubRoot + "/api/puba.ts",
+    `export const GET = (r: Request) =>
+      new Response("a " + r.headers.get("authorization"), { headers: { "cache-control": "public,max-age=60" } });`,
+  );
+  await Bun.write(
+    pubRoot + "/api/late.ts",
+    `export const GET = (_r: Request, c: any) =>
+      new Response(new ReadableStream({
+        async start(s) {
+          await Bun.sleep(40);
+          try {
+            s.enqueue(new TextEncoder().encode("late " + (c.cookies.get("u") ?? "anon")));
+            s.close();
+          } catch (err) {
+            (globalThis as any).__bjLateErrSink?.(err instanceof Error ? err.message : String(err));
+            s.error(err);
+          }
+        },
+      }), { headers: { "cache-control": "public,max-age=60" } });`,
+  );
+  await Bun.write(
+    pubRoot + "/api/privstream.ts",
+    `export const GET = (_r: Request, c: any) =>
+      new Response(new ReadableStream({
+        async start(s) {
+          await Bun.sleep(40);
+          s.enqueue(new TextEncoder().encode("priv " + (c.cookies.get("u") ?? "anon")));
+          s.close();
+        },
+      }));`,
+  );
+  await Bun.write(
+    pubRoot + "/site.tsx",
+    `import type { Middleware, Site } from "bloodjet";
+    import { getContext } from "bloodjet/server";
+    const pub = (body: string) => new Response(body, { headers: { "cache-control": "public,max-age=60" } });
+    const handle: Middleware = Object.assign(async (r: Request, c: any, next: () => Promise<Response>) => {
+      const url = new URL(r.url);
+      const m = url.searchParams.get("m");
+      if (m === "get") return pub("c " + r.headers.get("cookie"));
+      if (m === "ctx") return pub("c " + c.cookies.get("u"));
+      if (m === "clone") return pub("c " + r.clone().headers.get("cookie"));
+      if (m === "newreq") return pub("c " + new Request(r).headers.get("cookie"));
+      if (m === "newhdr") return pub("c " + new Headers(r.headers).get("cookie"));
+      if (m === "obj") return pub("c " + Object.fromEntries(r.headers).cookie);
+      if (m === "getctx") return pub("c " + (getContext() as any).cookies.get("u"));
+      if (m === "ctxreq") return pub("c " + getContext().request.headers.get("cookie"));
+      if (m === "set") { c.cookies.set("z", "1", { path: "/" }); return next(); }
+      if (m === "keys") return pub("k " + JSON.stringify([...r.headers]).includes("alice"));
+      if (m === "nostore") {
+        const res = await next();
+        const h = new Headers(res.headers);
+        h.set("Cache-Control", "no-store");
+        h.set("Vary", "Accept-Language, Cookie");
+        return new Response(res.body, { status: res.status, headers: h });
+      }
+      if (url.pathname === "/" && r.headers.get("accept-language")?.startsWith("ar")) {
+        return new Response(null, {
+          status: 307,
+          headers: {
+            Location: "/ar/",
+            "Cache-Control": "public, max-age=60",
+            Vary: "Accept-Language, Cookie",
+          },
+        });
+      }
+      const res = await next();
+      if (url.pathname === "/" || url.pathname === "/ar/") {
+        const h = new Headers(res.headers);
+        h.set("Vary", "Accept-Language, Cookie");
+        return new Response(res.body, { status: res.status, headers: h });
+      }
+      return res;
+    }, { public: true as const });
+    export default {
+      origin: "https://example.com",
+      middleware: {
+        match: ["/", "/ar/", "/live/", "/shared/", "/api/pubc", "/api/puba", "/api/late"],
+        handle,
+      },
+      pages: [
+        { path: "/", meta: { title: "Home", description: "Home EN" }, body: <h1>Home EN</h1> },
+        { path: "/ar/", meta: { title: "Home AR", description: "Home AR" }, body: <h1>Home AR</h1> },
+        { path: "/live/", meta: { title: "Live", description: "Live" }, body: null, render: (_: any, c: any) => <p>{c.cookies.get("u")}</p> },
+        { path: "/shared/", meta: { title: "Shared", description: "Shared" }, revalidate: 60, body: null, render: () => <p>shared</p> },
+      ],
+    } satisfies Site;`,
+  );
+
+  const prevVercel = Bun.env.VERCEL;
+  Bun.env.VERCEL = "1";
+  try {
+    await publish(pubRoot, { json: true });
+  } finally {
+    if (prevVercel === undefined) delete Bun.env.VERCEL;
+    else Bun.env.VERCEL = prevVercel;
+  }
+  const checkPub = await auditSite(pubRoot);
+  expect(checkPub.issues.filter((i) => i.kind === "private-sitemap-candidate")).toHaveLength(0);
+
+  using pubSrv = await start(pubRoot, 0);
+  const cache1 = startSharedCache(pubSrv.url.href);
+  try {
+    const authHeaders = { Cookie: "u=alice", Authorization: "Bearer alicekey" };
+    // 1a. Every copy/escape/handler vector with credentials MUST be private, no-store and work cleanly
+    for (const path of [
+      "/?m=none",
+      "/?m=get",
+      "/?m=ctx",
+      "/?m=clone",
+      "/?m=newreq",
+      "/?m=newhdr",
+      "/?m=obj",
+      "/?m=getctx",
+      "/?m=ctxreq",
+      "/?m=set",
+      "/?m=keys",
+      "/?m=nostore",
+      "/live/",
+      "/shared/",
+      "/api/pubc",
+      "/api/puba",
+      "/api/late",
+    ]) {
+      const r = await fetch(new URL(path, cache1.url), { headers: authHeaders, redirect: "manual" });
+      expect(r.status).toBe(200);
+      const cc = r.headers.get("cache-control") ?? "";
+      expect(cc).toMatch(/no-store/);
+      expect(r.headers.get("etag")).toBeNull();
+      const body = await r.text();
+      if (path === "/api/late") expect(body).toBe("late alice");
+    }
+    expect(cache1.storedKeys()).toHaveLength(0);
+
+    // 1b. Ordinary private streamed api/ handler (NOT covered by middleware) reading ctx.cookies after await works
+    const privStreamRes = await fetch(new URL("/api/privstream", pubSrv.url), { headers: { Cookie: "u=alice" } });
+    expect(privStreamRes.status).toBe(200);
+    expect(await privStreamRes.text()).toBe("priv alice");
+
+    // 1c. Late cookie read after headers are sent on a PUBLIC streamed reply fails clearly (not "cached()")
+    latePublicErr = "";
+    try {
+      const lateAnon = await fetch(new URL("/api/late", pubSrv.url));
+      await lateAnon.text();
+    } catch {}
+    await Bun.sleep(60);
+    expect(latePublicErr).toContain("after response headers were sent on a public reply");
+    expect(latePublicErr).not.toContain("cached()");
+
+    // 1d. Anonymous EN gets cached HIT with ETag + Vary: Accept-Language, Cookie; anonymous AR MISSes with 307 + Vary
+    const en1 = await fetch(new URL("/", cache1.url), { headers: { "Accept-Language": "en" }, redirect: "manual" });
+    expect(en1.status).toBe(200);
+    expect(en1.headers.get("x-cache")).toBe("MISS");
+    expect(en1.headers.get("etag")).toBeTruthy();
+    expect(en1.headers.get("vary")).toContain("Accept-Language");
+    expect(en1.headers.get("vary")).toContain("Cookie");
+    const en2 = await fetch(new URL("/", cache1.url), { headers: { "Accept-Language": "en" }, redirect: "manual" });
+    expect(en2.status).toBe(200);
+    expect(en2.headers.get("x-cache")).toBe("HIT");
+    const ar1 = await fetch(new URL("/", cache1.url), { headers: { "Accept-Language": "ar" }, redirect: "manual" });
+    expect(ar1.status).toBe(307);
+    expect(ar1.headers.get("x-cache")).toBe("MISS");
+    expect(ar1.headers.get("location")).toBe("/ar/");
+    expect(ar1.headers.get("vary")).toContain("Accept-Language");
+    expect(ar1.headers.get("vary")).toContain("Cookie");
+    // Anonymous /api/pubc still read ctx.cookies -> private, no-store
+    const anonPubc = await fetch(new URL("/api/pubc", cache1.url));
+    expect(anonPubc.headers.get("cache-control")).toBe("private, no-store");
+  } finally {
+    cache1.stop();
+    delete (globalThis as Record<string, unknown>).__bjLateErrSink;
+  }
+
+  // 2. Outermost rule: wrapping a public middleware in a login check makes it PRIVATE again
+  const wrappedRoot = root + "/wrapped-login";
+  await Bun.write(
+    wrappedRoot + "/site.tsx",
+    `import { unauthorized, type Middleware, type Site } from "bloodjet";
+    import { composeMiddleware } from "bloodjet/server";
+    const pubMw: Middleware = Object.assign(async (_req, _ctx, next) => next(), { public: true as const });
+    const loginCheck: Middleware = async (req, _ctx, next) =>
+      req.headers.get("x-user") === "alice" ? next() : unauthorized;
+    export default {
+      origin: "https://example.com",
+      middleware: composeMiddleware(loginCheck, pubMw),
+      pages: [
+        { path: "/", meta: { title: "Home", description: "Home" }, body: <h1>Home</h1> },
+        { path: "/secret/", meta: { title: "Secret", description: "Secret" }, body: <h1>ALICE-SECRET</h1> },
+      ],
+    } satisfies Site;`,
+  );
+  Bun.env.VERCEL = "1";
+  try {
+    await expect(publish(wrappedRoot, { json: true })).rejects.toThrow(/static hosting/);
+  } finally {
+    if (prevVercel === undefined) delete Bun.env.VERCEL;
+    else Bun.env.VERCEL = prevVercel;
+  }
+  await publish(wrappedRoot, { json: true });
+  const checkWrapped = await auditSite(wrappedRoot);
+  expect(checkWrapped.issues.some((i) => i.kind === "private-sitemap-candidate")).toBe(true);
+
+  using wrapSrv = await start(wrappedRoot, 0);
+  const cache2 = startSharedCache(wrapSrv.url.href);
+  try {
+    const aRes = await fetch(new URL("/secret/", cache2.url), { headers: { "x-user": "alice" } });
+    expect(aRes.status).toBe(200);
+    expect(aRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(aRes.headers.get("etag")).toBeNull();
+    expect(await aRes.text()).toContain("ALICE-SECRET");
+    expect(cache2.storedKeys()).toHaveLength(0);
+    const bRes = await fetch(new URL("/secret/", cache2.url));
+    expect(bRes.status).toBe(401);
+    expect(await bRes.text()).not.toContain("ALICE-SECRET");
+  } finally {
+    cache2.stop();
+  }
 });

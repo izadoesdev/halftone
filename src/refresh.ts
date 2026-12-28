@@ -139,6 +139,7 @@ export async function refreshBundle(
   clients: Client[],
   runtime: { url: string; shared: string[] },
   define?: Record<string, string>,
+  plugins?: Bun.BunPlugin[],
 ): Promise<Bundle> {
   const none: Bundle = { urls: [], files: new Map(), inputs: new Set() };
   const eager = clients.map(({ path, mode, exportName }, id) => {
@@ -174,6 +175,7 @@ export async function refreshBundle(
     publicPath: assetPrefix,
     naming: { entry: name, asset: name, chunk: name },
     plugins: [
+      ...(plugins ?? []),
       serverOnlyPlugin(root),
       {
         name: "refresh",
@@ -234,7 +236,8 @@ export async function refreshBundle(
   const main = outputs.find((output) => output.kind === "entry-point")!;
   const css = metafile.outputs[main.path].cssBundle;
   for (const output of outputs) {
-    if (css && output.path.endsWith(".css") && output.path !== css) continue;
+    const isCssFile = output.path.endsWith(".css") || output.path.endsWith(".css.map");
+    if (css && isCssFile && output.path !== css && output.path !== `${css}.map`) continue;
     let file: Blob = output;
     if (output.path.endsWith(".js")) {
       let text = await output.text();

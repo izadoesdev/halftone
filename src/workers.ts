@@ -32,8 +32,9 @@ export function tellWorkers(tag: string, mode: "expire" | "stale" = "expire") {
 /** Parse WORKERS (positive integer or "max") and cap to 1 on non-Linux hosts. */
 export function parseWorkerCount(setting: string): number {
   const count = setting === "max" ? navigator.hardwareConcurrency : Number(setting);
-  if (!Number.isSafeInteger(count) || count < 1) throw new Error('WORKERS must be a positive number or "max"');
-  // Only Linux spreads connections between processes that share a port.
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new Error('WORKERS must be a positive number or "max"');
+  }
   if (process.platform !== "linux" && count > 1) {
     console.warn("WORKERS needs Linux. Starting one process.");
     return 1;
@@ -49,9 +50,17 @@ export async function runWorkers(setting: string, port: number) {
   type Child = Bun.Subprocess<"ignore", "inherit", "inherit">;
   const children = new Set<Child>();
   const acks = new Map<number, { child: Child; done: () => void }>();
+  const cmd = process.argv[1]?.startsWith("/$bunfs/")
+    ? [process.execPath, ...process.argv.slice(2)]
+    : [process.execPath, ...process.execArgv, ...process.argv.slice(1)];
   let stopping = false;
   let messages = 0;
+  let fastCrashes = 0;
 
+  const settle = (id: number) => {
+    acks.get(id)?.done();
+    acks.delete(id);
+  };
   function clear(child: Child, tag: string, mode?: "expire" | "stale") {
     const { promise, resolve } = Promise.withResolvers<void>();
     const id = messages++;
@@ -59,55 +68,81 @@ export async function runWorkers(setting: string, port: number) {
     child.send({ clear: tag, mode, id });
     return promise;
   }
-  function settle(id: number) {
-    acks.get(id)?.done();
-    acks.delete(id);
-  }
 
   function launch() {
     const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const startedAt = Date.now();
     let ready = false;
-    const child: Child = Bun.spawn([process.execPath, ...process.execArgv, ...process.argv.slice(1)], {
+    const child: Child = Bun.spawn(cmd, {
       env: { ...process.env, BLOODJET_WORKER: "1" },
       stdio: ["ignore", "inherit", "inherit"],
-      async ipc(message: Message) {
-        if (message.ready) {
+      async ipc(m: Message) {
+        if (m.ready) {
           ready = true;
           resolve();
         }
-        if (message.cleared !== undefined) settle(message.cleared);
-        if (message.clear === undefined) return;
+        if (m.cleared !== undefined) settle(m.cleared);
+        if (m.clear === undefined) return;
         const others = [...children].filter((other) => other !== child);
-        await Promise.all(others.map((other) => clear(other, message.clear!, message.mode)));
-        if (children.has(child)) child.send({ cleared: message.id });
+        await Promise.all(others.map((other) => clear(other, m.clear!, m.mode)));
+        if (children.has(child)) child.send({ cleared: m.id });
       },
       onExit() {
         children.delete(child);
         for (const [id, ack] of acks) if (ack.child === child) settle(id);
         if (!ready) return reject(new Error("A worker stopped before it could start"));
         if (stopping) return;
+        fastCrashes = Date.now() - startedAt < 2000 ? Math.min(fastCrashes + 1, 5) : 0;
+        const delay = fastCrashes > 1 ? Math.min(5000, 125 * 2 ** fastCrashes) : 0;
         console.error("A worker stopped. Starting another.");
-        launch().catch((error) => {
-          console.error(error);
-          process.exitCode = 1;
-          stop();
-        });
+        const respawn = () => {
+          if (!stopping)
+            void launch().catch((e) => {
+              console.error(e);
+              process.exitCode = 1;
+              void stop();
+            });
+        };
+        if (delay) setTimeout(respawn, delay);
+        else respawn();
       },
     });
     children.add(child);
     return promise;
   }
-  function stop() {
+
+  async function stop() {
+    if (stopping) return;
     stopping = true;
-    for (const child of children) child.kill("SIGTERM");
+    const active = [...children];
+    for (const c of active) c.kill("SIGTERM");
+    const ms = Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 15000);
+    const done = Promise.all(active.map((c) => c.exited));
+    if (Number.isFinite(ms) && ms > 0) {
+      let t: Timer | undefined;
+      await Promise.race([
+        done,
+        new Promise<void>((r) => {
+          t = setTimeout(() => {
+            for (const c of children) c.kill("SIGKILL");
+            r();
+          }, ms);
+        }),
+      ]).finally(() => clearTimeout(t));
+    } else {
+      await done;
+    }
   }
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    process.on(sig, () => void stop().then(() => process.exit(process.exitCode ?? 0)));
+  }
   try {
     await Promise.all(Array.from({ length: total }, launch));
-    console.log(serverLine("start", `http://${Bun.env.HOST ?? "127.0.0.1"}:${port}/`, total));
+    const h = Bun.env.HOST ?? "127.0.0.1";
+    const host = h.includes(":") && !h.startsWith("[") ? `[${h}]` : h;
+    console.log(serverLine("start", `http://${host}:${port}/`, total));
   } catch (error) {
-    stop();
+    await stop();
     throw error;
   }
 }

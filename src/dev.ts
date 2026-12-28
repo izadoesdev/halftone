@@ -276,6 +276,12 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   let current = failed ?? (visit?.serverTiming?.find(({ name }) => name === "bloodjet")?.description || undefined);
   const parse = (html: string) => new DOMParser().parseFromString(html, "text/html").documentElement;
   const parsed = page.cloneNode(true) as HTMLElement;
+  const activeTheme = (globalThis as { __bloodjetTheme?: { attr?: string } }).__bloodjetTheme;
+  if (activeTheme) {
+    parsed.removeAttribute("style");
+    parsed.removeAttribute("class");
+    if (activeTheme.attr) parsed.removeAttribute(activeTheme.attr);
+  }
   let source = fetch(location.href, { cache: "only-if-cached", mode: "same-origin" })
     .then(async (res) => (res.ok ? parse(await res.text()) : parsed))
     .catch(() => parsed);
@@ -352,8 +358,18 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   if (failed !== undefined) styleError(document.querySelector("pre")!);
 
   const styles = (root: Element) => [
-    ...root.querySelectorAll<HTMLLinkElement>(`link[rel="stylesheet"][href^="${assetBase}"]`),
+    ...root.querySelectorAll<HTMLLinkElement | HTMLStyleElement>(
+      `link[rel="stylesheet"][href^="${assetBase}"],style[data-bloodjet-css]`,
+    ),
   ];
+  function blankStyleNode(el: HTMLLinkElement | HTMLStyleElement) {
+    if (el.tagName === "STYLE") {
+      el.textContent = "";
+      el.setAttribute("data-bloodjet-css", "");
+    } else {
+      (el as HTMLLinkElement).href = "";
+    }
+  }
   const hasPublicStyle = () => !!page.querySelector(`link[rel="stylesheet"][href^="/"]:not([href^="${assetBase}"])`);
   const entry = (root: Element) =>
     root.querySelector(`script[type="module"][src^="${assetBase}"]:not([src$="/dev.js"])`)?.getAttribute("src");
@@ -383,7 +399,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         while (start.nextSibling && start.nextSibling !== end) start.nextSibling.remove();
       }
     }
-    for (const el of styles(copy)) el.href = "";
+    for (const el of styles(copy)) blankStyleNode(el);
     for (const el of copy.querySelectorAll(`[src^="${assetBase}"][type="module"]`)) el.removeAttribute("src");
     for (const el of copy.querySelectorAll('link[rel="modulepreload"]')) el.remove();
     return copy.outerHTML;
@@ -393,6 +409,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     if (!head) return "";
     const copy = head.cloneNode(true) as HTMLElement;
     for (const el of copy.querySelectorAll("title")) el.remove();
+    for (const el of styles(copy)) blankStyleNode(el);
     return copy.outerHTML;
   };
 
@@ -471,7 +488,35 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
           links = styles(page),
           next = styles(after);
         if (next.length !== links.length) return location.reload();
+        if (links.some((el, idx) => el.tagName !== next[idx].tagName)) return location.reload();
+        const swapStyles = () =>
+          Promise.all(
+            links.map((el, idx) => {
+              const target = next[idx];
+              if (el.tagName === "STYLE") {
+                if (el.textContent !== target.textContent) el.textContent = target.textContent;
+                el.setAttribute("data-bloodjet-css", target.getAttribute("data-bloodjet-css") || "");
+                return;
+              }
+              const href = target.getAttribute("href")!;
+              if (el.getAttribute("href") === href) return;
+              return new Promise<void>((done) => {
+                const fresh = el.cloneNode() as HTMLLinkElement;
+                fresh.onload = () => {
+                  el.remove();
+                  done();
+                };
+                fresh.onerror = () => {
+                  fresh.remove();
+                  done();
+                };
+                fresh.href = href;
+                el.after(fresh);
+              });
+            }),
+          );
         if (outline(before) !== outline(after)) {
+          await swapStyles();
           if (!patchBody(before, after)) return location.reload();
           source = Promise.resolve(after);
           continue;
@@ -482,15 +527,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
           if (!script || !(await $bloodjet?.update(script))) return location.reload();
         }
         source = Promise.resolve(after);
-        for (const [i, link] of links.entries()) {
-          const href = next[i].getAttribute("href")!;
-          if (link.getAttribute("href") === href) continue;
-          const fresh = link.cloneNode() as HTMLLinkElement;
-          fresh.onload = () => link.remove();
-          fresh.onerror = () => fresh.remove();
-          fresh.href = href;
-          link.after(fresh);
-        }
+        await swapStyles();
       } while (queued);
     } finally {
       running = false;

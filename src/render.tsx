@@ -5,6 +5,7 @@ import { Fragment, options, type ComponentChildren, type VNode } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
 import { ASYNC_BAIL, renderServer } from "./ssr";
 import { hash } from "./cache";
+import { runSharedRender } from "./shared/request-scope";
 import { errorPage } from "./error-page";
 import type { ImageLayout, Media } from "./images";
 import {
@@ -74,7 +75,7 @@ export type SiteRuntime = {
   images?: Site["images"];
 };
 
-export function resolveSiteRuntime(site: Partial<Site>, root: string): SiteRuntime {
+export function resolveSiteRuntime(site: Partial<Site>, root?: string): SiteRuntime {
   const mw = resolveMiddleware(site.middleware);
   return {
     config: resolveConfig(site, root),
@@ -235,7 +236,14 @@ export type Client = {
   ref?: unknown;
   name?: string;
 };
-type Route = { urls: string[]; clients: string[]; personal?: boolean };
+type Route = {
+  urls: string[];
+  clients: string[];
+  personal?: boolean;
+  darkHead?: string;
+  fontHead?: string;
+  inlineCss?: Record<string, string>;
+};
 export type Manifest = {
   routes: Record<string, Route>;
   assets: Record<string, Media>;
@@ -444,17 +452,28 @@ export function headTags(
   dev: boolean,
   config: ResolvedConfig,
   extraEntries?: Set<string>,
+  extras?: Partial<Route>,
 ) {
   const firstJs = urls.find((url) => url.endsWith(".js"));
   const entries = new Set<string>(extraEntries);
   if (firstJs) entries.add(firstJs);
-  const tags = urls.map((url) =>
-    url.endsWith(".css")
-      ? `<link rel="stylesheet" href="${url}">`
-      : entries.has(url) && !deferred
-        ? `<script type="module" src="${url}"></script>`
-        : `<link rel="modulepreload" href="${url}">`,
-  );
+  const tags: string[] = [];
+  if (extras?.darkHead) tags.push(extras.darkHead);
+  if (extras?.fontHead) tags.push(extras.fontHead);
+  for (const url of urls) {
+    if (url.endsWith(".css")) {
+      const inlined = extras?.inlineCss?.[url];
+      tags.push(
+        inlined !== undefined
+          ? `<style data-bloodjet-css="${url}">${inlined}</style>`
+          : `<link rel="stylesheet" href="${url}">`,
+      );
+    } else if (entries.has(url) && !deferred) {
+      tags.push(`<script type="module" src="${url}"></script>`);
+    } else {
+      tags.push(`<link rel="modulepreload" href="${url}">`);
+    }
+  }
   if (site.viewTransitions) tags.push(transitions);
   if (site.prefetch) {
     const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
@@ -511,9 +530,9 @@ export function prepareLive(
   const output = filename(page.path);
   const route = manifest.routes[output];
   const layouts = pageLayouts(site, page);
-  const normal = headTags(site, route.urls, false, dev, cfg);
+  const normal = headTags(site, route.urls, false, dev, cfg, undefined, route);
   const tagsHtml = normal.tags.join("");
-  const deferredTagsHtml = headTags(site, route.urls, true, dev, cfg).tags.join("");
+  const deferredTagsHtml = headTags(site, route.urls, true, dev, cfg, undefined, route).tags.join("");
   const renderHeadSync = (node: ComponentChildren): string | null => {
     if (!isStaticNode(node)) return null;
     if (node == null) return "";
@@ -691,7 +710,13 @@ export async function document(
   page: Page,
   manifest: Manifest,
   build?: {
-    links: (clients: Client[], page: Page, hasPersonal?: boolean) => Promise<{ urls: string[]; dev?: string[] }>;
+    links: (
+      clients: Client[],
+      page: Page,
+      hasPersonal?: boolean,
+      layouts?: Layout[],
+      bodyHtml?: string,
+    ) => Promise<Partial<Route> & { urls: string[]; dev?: string[] }>;
     optimize: (
       src: string,
       width: number | undefined,
@@ -867,13 +892,15 @@ export async function document(
   const view: View = live ? live.view : { ...page, body: page.body ?? null };
   const path = live?.path ?? page.path;
   const layouts = prep ? prep.layouts : pageLayouts(site, page);
-  const renderedBody = renderVNode(
-    <Islands.Provider value={register}>
-      <Deferred.Provider value={deferTo(-1)}>
-        <PersonalCtx.Provider value={personalStart}>{wrapLayouts(layouts, path, view.body)}</PersonalCtx.Provider>
-      </Deferred.Provider>
-    </Islands.Provider>,
-  );
+  const renderTree = () =>
+    renderVNode(
+      <Islands.Provider value={register}>
+        <Deferred.Provider value={deferTo(-1)}>
+          <PersonalCtx.Provider value={personalStart}>{wrapLayouts(layouts, path, view.body)}</PersonalCtx.Provider>
+        </Deferred.Provider>
+      </Islands.Provider>,
+    );
+  const renderedBody = build ? runSharedRender(renderTree) : renderTree();
   const bodyWasAsync = typeof renderedBody !== "string";
   let bodyHtml = bodyWasAsync ? await renderedBody : renderedBody;
   if (hookState?.violation) throw hookState.violation;
@@ -1056,16 +1083,29 @@ export async function document(
   let urls = route.urls;
   if (build) {
     if (hasPersonal) route.personal = true;
-    const built = await build.links(clients, page, hasPersonal);
+    const built = await build.links(clients, page, hasPersonal, layouts, bodyHtml);
     urls = built.urls;
     route.urls = built.dev ?? urls;
+    if (built.darkHead) route.darkHead = built.darkHead;
+    if (built.fontHead) route.fontHead = built.fontHead;
+    if (built.inlineCss) route.inlineCss = built.inlineCss;
     if (page.render || hasPersonal) manifest.routes[output] = route;
   }
   const html = headBase + "</head>" + bodyTag + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
   const signature = build?.next
     ? hash(
-        html + JSON.stringify([route.urls, site.prefetch, site.viewTransitions, config.basePath, config.trailingSlash]),
+        html +
+          JSON.stringify([
+            route.urls,
+            route.darkHead,
+            route.fontHead,
+            route.inlineCss,
+            site.prefetch,
+            site.viewTransitions,
+            config.basePath,
+            config.trailingSlash,
+          ]),
       )
     : "";
   const previous = build?.before?.pages.get(output);
@@ -1090,6 +1130,7 @@ export async function document(
     !!(live?.dev || build?.next),
     config,
     extraEntries,
+    route,
   );
   const finish = (doc: string) => doc.replace("</head>", () => stampTags(tags.join(""), nonce) + "</head>");
   let inlineBytes = 0;

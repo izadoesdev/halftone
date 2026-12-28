@@ -532,9 +532,16 @@ test("resolveInstallSpec pins the exact GitHub commit and falls back to ^version
     await Bun.write(tagCase + "/.bun-tag", "izadoesdev-halftone-deadbee\n");
     expect(resolveInstallSpec(tagCase, "0.1.0")).toBe("github:izadoesdev/halftone#deadbee");
 
-    // 3. Local git checkout
-    const gitSpec = resolveInstallSpec(import.meta.dir + "/..", "0.1.0");
-    expect(gitSpec).toMatch(/^github:izadoesdev\/halftone#[0-9a-f]{40}$/);
+    // 3. Local git checkout (works with or without git binary, and in .git-less copies)
+    const fakeGit = base + "/git-checkout";
+    await Bun.write(fakeGit + "/.git/HEAD", "ref: refs/heads/parity\n");
+    await Bun.write(fakeGit + "/.git/refs/heads/parity", "a".repeat(40) + "\n");
+    expect(resolveInstallSpec(fakeGit, "0.1.0")).toBe("github:izadoesdev/halftone#" + "a".repeat(40));
+    if (await Bun.file(import.meta.dir + "/../.git/HEAD").exists()) {
+      expect(resolveInstallSpec(import.meta.dir + "/..", "0.1.0")).toMatch(
+        /^github:izadoesdev\/halftone#[0-9a-f]{40}$/,
+      );
+    }
 
     // A copy inside someone else's repository must not pin that repository's commit.
     expect(resolveInstallSpec(import.meta.dir, "1.2.3")).toBe("^1.2.3");
@@ -550,4 +557,30 @@ test("resolveInstallSpec pins the exact GitHub commit and falls back to ^version
   } finally {
     await rm(base, { force: true, recursive: true });
   }
+});
+
+test("public allows _headers, _redirects, and .well-known/* while keeping real dotfiles excluded", async () => {
+  await write("public/_headers", "/*\n  X-Test: 1\n");
+  await write("public/_redirects", "/old /new 301\n");
+  await write("public/.well-known/security.txt", "Contact: mailto:sec@example.com\n");
+  await write("public/.well-known/apple-app-site-association", '{"applinks":{}}');
+  await write("public/.env", "SECRET=1\n");
+  await write("public/.env.local", "SECRET=2\n");
+  await write("public/.well-known/.hidden", "nope\n");
+  await write(
+    "site.tsx",
+    `export default { pages: [{ path: "/", meta: { title: "Host" }, body: <main><h1>Ok</h1></main> }] }`,
+  );
+  await publish(root);
+  expect(await Bun.file(root + "/dist/_headers").text()).toContain("X-Test: 1");
+  expect(await Bun.file(root + "/dist/_redirects").text()).toContain("/old /new 301");
+  expect(await Bun.file(root + "/dist/.well-known/security.txt").text()).toContain("sec@example.com");
+  expect(await Bun.file(root + "/dist/.well-known/apple-app-site-association").text()).toContain("applinks");
+  expect(await Bun.file(root + "/dist/.env").exists()).toBe(false);
+  expect(await Bun.file(root + "/dist/.env.local").exists()).toBe(false);
+  expect(await Bun.file(root + "/dist/.well-known/.hidden").exists()).toBe(false);
+  using server = await start(root, 0);
+  expect((await fetch(new URL("/.well-known/security.txt", server.url))).status).toBe(200);
+  expect((await fetch(new URL("/.well-known/apple-app-site-association", server.url))).status).toBe(200);
+  expect((await fetch(new URL("/.env", server.url))).status).toBe(404);
 });

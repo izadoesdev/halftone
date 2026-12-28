@@ -32,6 +32,7 @@
     "./server": "./src/public-server.ts",
     "./seo": "./src/seo-entry.ts",
     "./mcp": "./src/mcp.ts",
+    "./fonts": "./src/fonts.ts",
     "./env": "./src/env.ts",
     "./server-only": "./src/server-only.ts",
     "./ratelimit": "./src/batteries/ratelimit.ts",
@@ -45,7 +46,17 @@
     "./db": "./src/batteries/db.ts",
     "./db/migrate": "./src/batteries/db-migrate.ts",
     "./db/test": "./src/batteries/db-test.ts",
-    "./passkey/client": "./src/batteries/passkey.client.ts"
+    "./passkey/client": "./src/batteries/passkey.client.ts",
+    "./forms": "./src/forms.ts",
+    "./forms/client": "./src/forms-client.ts",
+    "./forms/idempotency": "./src/forms-idempotency.ts",
+    "./session": "./src/batteries/session.ts",
+    "./draft": "./src/batteries/draft.ts",
+    "./jobs": "./src/batteries/jobs.ts",
+    "./deploy": "./src/deploy.ts",
+    "./i18n": "./src/i18n.ts",
+    "./uploads": "./src/batteries/uploads.ts",
+    "./uploads/client": "./src/batteries/uploads.client.ts"
   },
   "files": [
     "src",

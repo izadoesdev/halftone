@@ -27,13 +27,37 @@ export interface RequestScope {
   after: Array<() => unknown | Promise<unknown>>;
   draft?: boolean;
   locked?: boolean;
+  caching?: boolean;
+  publicSent?: boolean;
+  onCookieRead?: () => void;
   collect?: PageCacheCollector;
   cacheEvents?: unknown[];
 }
 
-type ScopeInit = Pick<RequestScope, "request" | "locals" | "cookies" | "params" | "client" | "draft">;
+type ScopeInit = Pick<RequestScope, "request" | "locals" | "cookies" | "params" | "client" | "draft" | "onCookieRead">;
 
 const storage = new AsyncLocalStorage<RequestScope>();
+const sharedRenderStorage = new AsyncLocalStorage<boolean>();
+const bakedIdemKeys = new Set<string>();
+const IDEM_INPUT_RE = /<input\b[^>]*\bname=(?:"_idempotency"|'_idempotency')[^>]*>/gi;
+const VALUE_ATTR_RE = /\bvalue=(?:"([^"]*)"|'([^']*)')/i;
+
+export const isSharedRender = () => Boolean(sharedRenderStorage.getStore() || storage.getStore()?.locked);
+export const runSharedRender = <T>(fn: () => T): T => sharedRenderStorage.run(true, fn);
+export function extractBakedIdempotencyKeys(html: string): string[] {
+  if (!html.includes("_idempotency")) return [];
+  const found: string[] = [];
+  for (const match of html.matchAll(IDEM_INPUT_RE)) {
+    const val = match[0].match(VALUE_ATTR_RE);
+    const raw = (val?.[1] ?? val?.[2] ?? "").replaceAll("&quot;", '"').replaceAll("&amp;", "&").trim();
+    if (raw) found.push(raw);
+  }
+  return found;
+}
+export function registerBakedIdempotencyKeys(html: string): void {
+  for (const k of extractBakedIdempotencyKeys(html)) bakedIdemKeys.add(k);
+}
+export const isBakedIdempotencyKey = (key: string) => bakedIdemKeys.has(key);
 const inFlightAfter = new Set<Promise<void>>();
 
 function need(name: string): RequestScope {
@@ -68,6 +92,13 @@ export function getContext() {
     params: scope.params ?? {},
     client: getClient(),
     get cookies() {
+      if (scope.caching) {
+        throw new Error("Cannot access cookies inside cached() — pass only public values in the cache key");
+      }
+      if (scope.publicSent) {
+        throw new Error("Cannot access cookies after response headers were sent on a public reply");
+      }
+      scope.onCookieRead?.();
       return (scope.cookies ??= new Bun.CookieMap(scope.request.headers.get("cookie") ?? ""));
     },
   };

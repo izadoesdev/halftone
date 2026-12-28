@@ -22,6 +22,8 @@ import type { LlmsConfig } from "./llms";
 import type { UserAgentDetectionConfig } from "./negotiate";
 import type { Metadata, WebManifest } from "./seo";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
+import type { FontSpec } from "./fonts";
+import type { DarkModeOption } from "./styles";
 import type { CacheStore } from "./shared/cache-store";
 import type { ImageLayout } from "./images";
 import type { ImageLoader, ImageRouteOptions } from "./image-route";
@@ -47,6 +49,10 @@ export type {
   WebManifest,
 };
 export { withMeta } from "./seo";
+export type StyleInput = string | readonly string[];
+export function withStyle<L extends Function>(layout: L, style: StyleInput): L & { style: StyleInput } {
+  return Object.assign(layout, { style });
+}
 import { href as buildHref } from "./route-match";
 export type {
   RouteManifest,
@@ -100,10 +106,15 @@ export interface Context<
   /** What the page's action returned, when this render follows a form post. */
   result?: Result;
   client?: ClientInfo;
+  /** True when this request carries a verified draft preview cookie. */
+  draft?: boolean;
 }
 
 /** Shared wrapper around a page's body. */
-export type Layout = ComponentType<{ path: string; children: ComponentChildren }> & { meta?: Metadata };
+export type Layout = ComponentType<{ path: string; children: ComponentChildren }> & {
+  meta?: Metadata;
+  style?: StyleInput;
+};
 
 /** Return this from render, action, or middleware to answer with the site's 404 page. */
 export const notFound: unique symbol = Symbol.for("bloodjet.notFound") as never;
@@ -121,11 +132,11 @@ export type Handler<
 > = (request: Request, context: Context<Params, unknown, Locals>) => Response | Promise<Response>;
 
 /** Runs around live pages and API endpoints. */
-export type Middleware = (
+export type Middleware = ((
   request: Request,
   context: { cookies: Bun.CookieMap; locals: Record<string, unknown>; client?: ClientInfo },
   next: () => Promise<Response>,
-) => Response | StatusSymbol | Promise<Response | StatusSymbol>;
+) => Response | StatusSymbol | Promise<Response | StatusSymbol>) & { public?: boolean };
 
 export type BodyAttrs = Record<string, string | boolean | undefined>;
 export type MiddlewareConfig = Middleware | { match?: readonly string[]; handle: Middleware };
@@ -188,8 +199,10 @@ export interface Page {
   path: string;
   meta?: Metadata;
   sitemap?: false | PageSitemapConfig;
-  /** Loaded after the site stylesheet, only on this route. */
-  style?: string;
+  /** Loaded after site, layout, and component styles, only on this route. */
+  style?: StyleInput;
+  /** Self-hosted fonts loaded only on this route. */
+  fonts?: readonly FontSpec[];
   head?: ComponentChildren;
   /** Attributes rendered on `<body>` (merged over `Site.bodyAttrs`). */
   bodyAttrs?: BodyAttrs;
@@ -240,6 +253,8 @@ export interface Site {
   meta?: Metadata;
   manifest?: WebManifest;
   preview?: boolean;
+  /** Signing secret(s) (>= 32 bytes) for draftMode preview cookies. */
+  draftSecret?: string | readonly string[];
   /** Absolute public origin for canonical links, Open Graph URLs, breadcrumbs, and sitemaps. */
   origin?: string;
   sitemap?: false | SitemapConfig;
@@ -249,7 +264,13 @@ export interface Site {
   markdown?: false | { frontmatter?: boolean; userAgentDetection?: boolean | UserAgentDetectionConfig };
   /** Configure `/llms.txt` and `/llms-full.txt` (on by default), or `false` to disable. */
   llms?: false | LlmsConfig;
-  style?: string;
+  style?: StyleInput;
+  /** Self-hosted fonts loaded site-wide. */
+  fonts?: readonly FontSpec[];
+  /** Inline small stylesheets into `<style>` (`true` = <= 4096 B, or byte threshold). */
+  inlineStyles?: boolean | number;
+  /** Zero-flash dark mode (`true`, `"class"`, `"attribute"`, or config object). */
+  darkMode?: DarkModeOption;
   /** Fail the build when a page exceeds this many initial bundled and inline JS bytes before compression. */
   maxClientBytes?: number;
   /** Brotli bytes for initial local HTML, styles and scripts in a production build. */
@@ -485,9 +506,10 @@ function interactive<P extends object>(
     const inner = isOnly ? (fallback ?? null) : <Component {...(value as P)} />;
     if (isEnhance) {
       return (
-        <div data-e={id} data-props={data === "{}" ? undefined : data} style="display:contents">
+        <Fragment>
+          <template data-e={id} data-props={data === "{}" ? undefined : data} />
           <Islands.Provider value={null}>{inner}</Islands.Provider>
-        </div>
+        </Fragment>
       );
     }
     const scope = mask[0];
@@ -527,6 +549,6 @@ export function island<P extends object>(
 
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */
 export function enhance<P extends object>(meta: ImportMeta, Component: ComponentType<P>, client: string) {
-  const clientPath = Bun.resolveSync(client, meta.dir);
-  return interactive(Component, clientPath, "enhance");
+  const target = client.startsWith("/") ? client : Bun.resolveSync(client, meta.dir);
+  return interactive(Component, target, "enhance");
 }

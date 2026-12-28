@@ -883,7 +883,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       if (!pathname) continue;
       const stripped =
         site?.basePath && pathname.startsWith(site.basePath) ? pathname.slice(site.basePath.length) || "/" : pathname;
-      const covered = !!mw && (mw.hasMatch ? mw.matches(stripped) : stripped !== "/");
+      const covered = !!mw && !mw.handle.public && (mw.hasMatch ? mw.matches(stripped) : stripped !== "/");
       if (covered || PRIVATE_HINT.test(stripped)) {
         push(
           "private-sitemap-candidate",

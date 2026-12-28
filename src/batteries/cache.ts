@@ -145,8 +145,12 @@ function recordCacheEvent(
 }
 
 export function assertNotCaching(what: string): void {
-  if (getRequestScope()?.locked) {
+  const scope = getRequestScope();
+  if (scope?.caching) {
     throw new Error(`Cannot access ${what} inside cached() — pass only public values in the cache key`);
+  }
+  if (scope?.publicSent) {
+    throw new Error(`Cannot access ${what} after response headers were sent on a public reply`);
   }
 }
 
@@ -192,6 +196,7 @@ function runIsolatedCacheScope<T>(fn: () => T, collector?: PageCacheCollector): 
     dedupe: new Map(),
     after: [],
     locked: true,
+    caching: true,
     collect: collector ?? outer?.collect,
     cacheEvents: outer?.cacheEvents,
   };

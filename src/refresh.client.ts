@@ -160,19 +160,21 @@ export default function start(modules: Record<string, unknown>) {
     }
   }
 
-  async function mountEnhance(id: number, wrapper: HTMLElement) {
-    if (mountedMarkers.has(wrapper)) return;
-    mountedMarkers.add(wrapper);
+  async function mountEnhance(id: number, tpl: HTMLTemplateElement) {
+    const el = (tpl.nextElementSibling as HTMLElement | null) ?? tpl.parentElement;
+    const rawProps = tpl.dataset.props || "{}";
+    tpl.remove();
+    if (!el || mountedMarkers.has(el)) return;
+    mountedMarkers.add(el);
     try {
       let current = clients[id];
-      const props = decodeProps(wrapper.dataset.props || "{}") as Record<string, unknown>;
+      const props = decodeProps(rawProps) as Record<string, unknown>;
       mounted.add(id);
       let Loaded = await current.load();
       while (clients[id] !== current) {
         current = clients[id];
         Loaded = await current.load();
       }
-      const el = (wrapper.firstElementChild as HTMLElement | null) ?? wrapper;
       const cleanup = (Loaded as Enhance)(el, props);
       let instances = enhanced.get(id);
       if (!instances) enhanced.set(id, (instances = new Map()));
@@ -187,7 +189,8 @@ export default function start(modules: Record<string, unknown>) {
     const markers = findIslandMarkers(root);
     for (const [id, { mode }] of clients.entries()) {
       if (mode === "enhance") {
-        for (const el of root.querySelectorAll<HTMLElement>(`[data-e="${id}"]`)) void mountEnhance(id, el);
+        for (const tpl of root.querySelectorAll<HTMLTemplateElement>(`template[data-e="${id}"]`))
+          void mountEnhance(id, tpl);
         continue;
       }
       const list = markers.get(id);

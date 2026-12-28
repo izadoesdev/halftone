@@ -1,0 +1,119 @@
+# Sessions, Cookies, Password Login, and Draft Mode
+
+Bloodjet ships zero-dependency session management, signed/encrypted cookies, timing-safe Argon2id password login, and signed draft previews on Bun 1.5.0+. Unused modules are never loaded and ship 0 B of client JavaScript.
+
+## Quick start: sessions (`bloodjet/session`)
+
+Set `BLOODJET_SESSION_SECRET` (at least 32 UTF-8 bytes) or pass `{ secrets }`. Missing or short secrets throw immediately at startup so production refuses to boot without a valid key.
+
+```ts
+import { createSession, sqliteSessionStore } from "bloodjet/session";
+
+export type AppSession = { userId: string; email: string; authAt: number };
+
+// Server-stored sessions (SQLite WAL — instant revocation & sign-out everywhere)
+export const session = createSession<AppSession>({
+  secrets: [Bun.env.BLOODJET_SESSION_SECRET!],
+  store: sqliteSessionStore("./data/sessions.db"),
+  maxAge: 60 * 60 * 24 * 7,         // 7-day rolling idle timeout
+  absoluteMaxAge: 60 * 60 * 24 * 30, // 30-day hard cap since login
+  rolling: true,                     // refreshes after half of maxAge elapses
+});
+```
+
+For multi-host Postgres, pass `store: sqlSessionStore(Bun.env.DATABASE_URL!)` (or an existing `Bun.SQL` pool). Both `sqliteSessionStore` and `sqlSessionStore` prune expired sessions automatically in cheap, bounded batches. Omit `store` for stateless AES-256-GCM encrypted cookie sessions (4 KB browser limit; cannot be revoked server-side before expiry).
+
+### Reading, writing, fixation defense, and sign-out
+
+Always call `regenerate()` on login or privilege change so a pre-existing session ID cannot be fixed by an attacker.
+
+```ts
+// Inside any page render, action, middleware, or API endpoint:
+const user = await session.get(ctx);
+await session.set(ctx, { ...user!, email: "new@example.com" });
+await session.regenerate(ctx, { userId: u.id, email: u.email, authAt: Date.now() });
+
+// "Remember me" off (browser session cookie, still expires server-side):
+await session.regenerate(ctx, data, { ephemeral: true });
+
+// Sign out current browser:
+await session.clear(ctx);
+
+// Sign out everywhere (requires a SessionStore with deleteByUser):
+await session.revokeAll(user.userId);
+// Or sign out all other devices after a password change:
+await session.revokeAll(user.userId, { except: ctx });
+```
+
+### Flash messages (Post / Redirect / Get)
+
+Flash messages use a short-lived AES-256-GCM cookie (`${name}_flash`) so they work before login, after logout, and without colliding with concurrent session reads in other tabs.
+
+```ts
+// In a POST action before redirecting:
+session.flash(ctx, "notice", "Signed out.");
+return redirect("/login/");
+
+// In the next GET render:
+const flash = session.consumeFlash<{ notice?: string }>(ctx);
+```
+
+### Key rotation
+
+Pass `[newSecret, oldSecret]` to `secrets`. New cookies encrypt/sign with `secrets[0]`; existing cookies decrypt/verify against any key in the ring and upgrade automatically on `get(ctx)`.
+
+### Signed & encrypted cookies
+
+```ts
+import { signedCookie, encryptedCookie } from "bloodjet/session";
+
+const theme = signedCookie<"light" | "dark">({ name: "theme", secrets: [SECRET] });
+const oauthState = encryptedCookie<{ state: string; verifier: string }>({
+  name: "oauth_state",
+  secrets: [SECRET],
+  maxAge: 600,
+});
+```
+
+### Email & password login (`Bun.password`)
+
+```ts
+import { hashPassword, loginWithPassword, normalizeEmail } from "bloodjet/session";
+
+// Signup:
+const email = normalizeEmail(rawEmail);
+const passwordHash = await hashPassword(rawPassword); // Argon2id (64 MiB, t=2)
+
+// Login (constant-time dummy Argon2id verify on unknown user + auto session.regenerate):
+const res = await loginWithPassword(session, ctx, {
+  email: rawEmail,
+  password: rawPassword,
+  findUser: (e) => db.findUserByEmail(e),
+  toSession: (u) => ({ userId: u.id, email: u.email, authAt: Date.now() }),
+  ephemeral: !rememberMe,
+});
+if (!res.ok) return { error: res.error }; // Always "Invalid email or password"
+// res.user has `passwordHash` stripped at runtime and in TypeScript (safe for Response.json)
+```
+
+### Reverse proxies & `__Host-` cookies
+
+Cookies default to `HttpOnly`, `SameSite=Lax`, `Path=/`, host-only (no `Domain`), and `Secure` everywhere except plain `http://localhost` in non-production without `X-Forwarded-Proto: https` or `Forwarded: proto=https`. Set `cookie: { hostPrefix: true }` to enforce `__Host-` invariants.
+
+## Draft previews (`bloodjet/draft`)
+
+Set `BLOODJET_DRAFT_SECRET` (>= 32 bytes) or `Site.draftSecret`. Valid `__bloodjet_draft` cookies bypass `revalidate` caches, set `ctx.draft = true` and `draftMode.isEnabled()`, and send `Cache-Control: private, no-store` and `X-Robots-Tag: noindex, nofollow`.
+
+```ts
+import { draftMode } from "bloodjet/draft";
+import { redirect } from "bloodjet";
+
+// api/preview.ts
+export function GET(request: Request, ctx: Context) {
+  draftMode.enable(ctx); // pass { sameSite: "none", partitioned: true } for cross-origin CMS iframes
+  return redirect("/blog/hello/");
+}
+
+// In a revalidate page render or nested CMS loader:
+const isDraft = ctx.draft || draftMode.isEnabled();
+```

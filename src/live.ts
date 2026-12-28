@@ -14,6 +14,7 @@ import {
   pageMetaLayers,
   prepareLive,
   renderLiveSync,
+  resolveSiteRuntime,
   type Files,
   type Live,
   type Manifest,
@@ -63,14 +64,26 @@ import {
 } from "./batteries/cache";
 export { revalidate };
 import { checkOrigin, markOriginChecked } from "./origin";
-import { canonicalMiddlewareRequest, directClientInfo, OWN_ORIGIN_CHECK, type ResolvedConfig } from "./rules";
-import { getRequestScope, runRequestScope, type ClientInfo } from "./shared/request-scope";
+import {
+  canonicalMiddlewareRequest,
+  directClientInfo,
+  finalizeMiddlewareResponse,
+  hasRequestCredentials,
+  OWN_ORIGIN_CHECK,
+  type ResolvedConfig,
+} from "./rules";
+import { getRequestScope, runRequestScope, runSharedRender, type ClientInfo } from "./shared/request-scope";
 import { escapeJsonForScript } from "./internal";
 import { tellWorkers } from "./workers";
 import { Defer, notFound, redirect, type Context, type Page, type Site, type View } from "./index";
 
 type Params = RouteParamsRecord;
-type RequestContext = { value: Context; send(response: Response): Response };
+type RequestContext = {
+  value: Context;
+  send(response: Response): Response;
+  cookiesTouched?: boolean;
+  cookieHeaders?: () => string[];
+};
 type Handler = (
   request: Request,
   params?: Params,
@@ -83,16 +96,29 @@ export type Route = { path: string; methods: Record<string, Handler>; allow?: st
 const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const emptyLocals: Record<string, unknown> = Object.freeze({});
 const emptyParams: Params = {};
+const DRAFT_COOKIE = "__bloodjet_draft";
+let draftMod: Promise<typeof import("./batteries/draft")> | undefined;
+const loadDraft = () => (draftMod ??= import("./batteries/draft"));
+async function verifyDraft(request: Request, site: Site, dev: boolean) {
+  if (!site.draftSecret && !Bun.env.BLOODJET_DRAFT_SECRET && !dev) return null;
+  const mod = await loadDraft();
+  try {
+    return mod.draftMode.verify(request, { secret: site.draftSecret, allowDevFallback: dev }) ? mod : null;
+  } catch {
+    return null;
+  }
+}
 
 class ReqContext implements RequestContext {
   params: Params;
   result?: unknown;
   client: ClientInfo;
-  private _req: Request;
+  draft?: boolean;
+  readonly request: Request;
   private _cookies?: Bun.CookieMap;
   private _locals?: Record<string, unknown>;
   constructor(request: Request, params: Params, client: ClientInfo) {
-    this._req = request;
+    this.request = request;
     this.params = params;
     this.client = client;
   }
@@ -103,18 +129,34 @@ class ReqContext implements RequestContext {
     assertNotCaching("locals");
     return (this._locals ??= {});
   }
+  cookiesTouched = false;
   get cookies(): Bun.CookieMap {
     assertNotCaching("cookies");
-    return (this._cookies ??= new Bun.CookieMap(this._req.headers.get("cookie") ?? ""));
+    this.cookiesTouched = true;
+    return (this._cookies ??= new Bun.CookieMap(this.request.headers.get("cookie") ?? ""));
+  }
+  cookieHeaders(): string[] {
+    return this._cookies?.toSetCookieHeaders() ?? [];
   }
   send(response: Response): Response {
     const changes = this._cookies?.toSetCookieHeaders();
-    if (!changes?.length) return response;
+    const cc = response.headers.get("Cache-Control") ?? "";
+    const isPublicCc = /\bpublic\b/i.test(cc) && !/\b(?:private|no-store)\b/i.test(cc);
+    const mustPrivatize = Boolean(changes?.length || (this.cookiesTouched && isPublicCc));
+    if (!mustPrivatize) {
+      if (isPublicCc && response.body) {
+        const scope = getRequestScope();
+        if (scope) scope.publicSent = true;
+      }
+      return response;
+    }
     const { status, statusText } = response;
     const copy = new Response(response.body, { status, statusText, headers: response.headers });
-    for (const cookie of changes) copy.headers.append("Set-Cookie", cookie);
-    if (!copy.headers.get("Cache-Control")?.toLowerCase().includes("no-store")) {
+    if (changes) for (const cookie of changes) copy.headers.append("Set-Cookie", cookie);
+    if (!/\bno-store\b/i.test(cc)) {
       copy.headers.set("Cache-Control", "private, no-store");
+      copy.headers.delete("ETag");
+      copy.headers.delete("Last-Modified");
       copy.headers.delete("CDN-Cache-Control");
       copy.headers.delete("Cache-Tag");
       copy.headers.delete("Vercel-Cache-Tag");
@@ -149,7 +191,18 @@ function withScope<T>(
 ): T {
   if (passed) return fn(passed);
   const cur = new ReqContext(request, params, ci);
-  return runRequestScope({ request, locals: cur.locals, params, client: ci }, () => fn(cur));
+  return runRequestScope(
+    {
+      request,
+      locals: cur.locals,
+      params,
+      client: ci,
+      onCookieRead: () => {
+        cur.cookiesTouched = true;
+      },
+    },
+    () => fn(cur),
+  );
 }
 
 function safeRedirectTarget(raw: string | null): string | null {
@@ -163,6 +216,19 @@ function safeRedirectTarget(raw: string | null): string | null {
     if (parsed.protocol === "http:" || parsed.protocol === "https:") return raw;
   } catch {}
   return null;
+}
+
+function wantsFormJson(request: Request) {
+  return (
+    request.headers.get("x-bloodjet-form") === "1" ||
+    (request.headers.get("accept")?.toLowerCase().includes("application/json") ?? false)
+  );
+}
+
+function actionFailureStatus(result: unknown): number | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const r = result as { ok?: unknown; status?: unknown };
+  return r.ok === false && typeof r.status === "number" && r.status >= 400 && r.status < 600 ? r.status : undefined;
 }
 
 function isView(reply: unknown): reply is View {
@@ -379,7 +445,7 @@ function shared(
         if (replyHeaders?.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
         let renderedDoc: { html: string; personal?: PersonalRenderer };
         try {
-          renderedDoc = await page(reply, anonRequest);
+          renderedDoc = await runSharedRender(() => page(reply, anonRequest));
         } catch (cause) {
           const ctrl = opts.toControlFlow?.(cause);
           if (ctrl)
@@ -753,11 +819,16 @@ function pageRoute(
       : undefined;
   const prebakedHtml = defaultHtmlExtras ? createPrivateHeaderSet(defaultHtmlExtras) : undefined;
 
-  function htmlExtras(extra: HeadersInit | undefined, pagePath: string, includeLink: boolean): HeadersInit | undefined {
-    if (!prepared.preview && !includeLink) return extra;
-    if (!extra && includeLink && defaultHtmlExtras) return defaultHtmlExtras;
+  function htmlExtras(
+    extra: HeadersInit | undefined,
+    pagePath: string,
+    includeLink: boolean,
+    isDraft = false,
+  ): HeadersInit | undefined {
+    if (!prepared.preview && !isDraft && !includeLink) return extra;
+    if (!extra && !isDraft && includeLink && defaultHtmlExtras) return defaultHtmlExtras;
     const h = new Headers(extra);
-    if (prepared.preview && !h.has("X-Robots-Tag")) h.set("X-Robots-Tag", "noindex, nofollow");
+    if ((prepared.preview || isDraft) && !h.has("X-Robots-Tag")) h.set("X-Robots-Tag", "noindex, nofollow");
     if (includeLink) {
       h.set("Vary", h.get("Vary") ? `${h.get("Vary")}, ${varyHeader}` : varyHeader);
       if (!h.has("Link")) h.set("Link", htmlLinkHeader(toMarkdownPath(pagePath), config.basePath, llmsPath));
@@ -771,6 +842,7 @@ function pageRoute(
     current: RequestContext,
     flush: boolean,
     visitor: Request,
+    statusOverride?: number,
   ): Response | Promise<Response> {
     const out = (res: Response) => (flush ? current.send(res) : res);
     if (reply instanceof Response) return out(reply);
@@ -799,7 +871,7 @@ function pageRoute(
                   origin: site.origin,
                   vary: varyHeader,
                   llmsPath,
-                  preview: prepared.preview,
+                  preview: prepared.preview || !!current.value.draft,
                   explicit: explicitMd,
                 }),
               ))
@@ -847,16 +919,17 @@ function pageRoute(
       if (ctrl) return out(ctrl);
       throw err;
     }
-    const includeLink = mdEnabled && (reply.status ?? 200) === 200;
-    const usePrebaked = includeLink && !reply.headers && !!prebakedHtml;
-    const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink);
+    const includeLink = mdEnabled && (reply.status ?? statusOverride ?? 200) === 200;
+    const isDraft = !!current.value.draft;
+    const usePrebaked = includeLink && !reply.headers && !isDraft && !!prebakedHtml;
+    const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink, isDraft);
     const baked = usePrebaked ? prebakedHtml : undefined;
     const sendHtml = async (doc: { html: string; parts?: Parts; status?: number }) =>
       out(
         privatePage(
           visitor,
           { html: await stripAi(doc.html), parts: doc.parts },
-          doc.status ?? reply.status,
+          doc.status ?? reply.status ?? statusOverride,
           extraHeaders,
           baked,
         ),
@@ -869,13 +942,14 @@ function pageRoute(
       });
     }
     if (rendered.html.includes("data-ai-only")) return sendHtml(rendered);
-    return out(privatePage(visitor, rendered, rendered.status ?? reply.status, extraHeaders, baked));
+    return out(privatePage(visitor, rendered, rendered.status ?? reply.status ?? statusOverride, extraHeaders, baked));
   }
   function fresh(
     request: Request,
     current: RequestContext,
     flush: boolean,
     visitor = request,
+    statusOverride?: number,
   ): Response | Promise<Response> {
     const canStream =
       request.method !== "HEAD" &&
@@ -883,8 +957,8 @@ function pageRoute(
       !explicitMdRequests.has(visitor) &&
       !(mdEnabled && wantsMarkdown(visitor, detector));
     const reply = render(request, current.value, canStream);
-    if ("then" in reply) return reply.then((r) => sendReply(r, request, current, flush, visitor));
-    return sendReply(reply, request, current, flush, visitor);
+    if ("then" in reply) return reply.then((r) => sendReply(r, request, current, flush, visitor, statusOverride));
+    return sendReply(reply, request, current, flush, visitor, statusOverride);
   }
 
   // A shared page never sees the visitor, including when it shows the result of their form.
@@ -898,7 +972,7 @@ function pageRoute(
   });
 
   const staticPersonal = !page.render && !!prepared.route.personal;
-  const GET: Handler =
+  const sharedGet =
     page.revalidate || staticPersonal
       ? shared(
           page.revalidate ?? 86400 * 365,
@@ -921,36 +995,90 @@ function pageRoute(
             toControlFlow,
           },
         )
-      : (request, params = emptyParams, passed, client) =>
-          withScope(request, params, passed, clientOf(request, passed, client), (cur) => fresh(request, cur, !passed));
+      : undefined;
+  const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
+  const baseGet: Handler =
+    sharedGet ??
+    ((request, params = emptyParams, passed, client) =>
+      withScope(request, params, passed, clientOf(request, passed, client), (cur) => fresh(request, cur, !passed)));
+  const GET: Handler = !draftOn
+    ? baseGet
+    : (request, params = emptyParams, passed, client) => {
+        if (!request.headers.get("cookie")?.includes(DRAFT_COOKIE)) return baseGet(request, params, passed, client);
+        return verifyDraft(request, site, dev).then((mod) => {
+          if (!mod) return baseGet(request, params, passed, client);
+          const ci = clientOf(request, passed, client);
+          return withScope(request, params, passed, ci, (cur) => {
+            cur.value.draft = true;
+            return mod.runWithDraft(true, () => fresh(request, cur, !passed));
+          });
+        });
+      };
   const methods: Route["methods"] = { GET };
   const { action } = page;
   if (action)
     methods.POST = (request, params = {}, passed, client) => {
+      const json = wantsFormJson(request);
       const ci = clientOf(request, passed, client);
       if (!checkOrigin(request, { origin: site.origin, allowedOrigins: site.allowedOrigins, client: ci })) {
-        return new Response("Cross-site form post", { status: 403, headers: noStore });
+        return json
+          ? Response.json(
+              { ok: false, status: 403, formErrors: ["Cross-site form post"], fieldErrors: {} },
+              { status: 403, headers: noStore },
+            )
+          : new Response("Cross-site form post", { status: 403, headers: noStore });
       }
       markOriginChecked(request);
       return withScope(request, params, passed, ci, async (current) => {
         const finish = (response: Response) => (passed ? response : current.send(response));
-        const { pathname, search } = new URL(request.url);
-        const result = await action.call(page, request, current.value);
-        await revalidate(pathname);
-        const statusRes = toStatusResponse(result);
-        if (statusRes) return finish(statusRes);
-        if (result instanceof Response) return finish(result);
-        if (result === undefined) return finish(redirect(pathname + search));
-        if (page.revalidate) {
-          return fresh(
-            new Request(request.url),
-            { value: anonymous(params, result), send: current.send },
-            !passed,
-            request,
-          );
-        }
-        current.value.result = result;
-        return fresh(request, current, !passed);
+        const url = new URL(request.url);
+        const { pathname } = url;
+        const mod = request.headers.get("cookie")?.includes(DRAFT_COOKIE)
+          ? await verifyDraft(request, site, dev)
+          : null;
+        if (mod) current.value.draft = true;
+        const runPost = async () => {
+          const result = await action.call(page, request, current.value);
+          const failStatus = actionFailureStatus(result);
+          if (!current.value.draft && !failStatus && !(result instanceof Response && result.status >= 400)) {
+            await revalidate(pathname);
+          }
+          const statusRes = toStatusResponse(result);
+          if (statusRes) return finish(statusRes);
+          if (result instanceof Response) {
+            if (json && result.status >= 300 && result.status < 400) {
+              const location = result.headers.get("location");
+              if (location)
+                return finish(Response.json({ ok: true, redirect: location }, { status: 200, headers: noStore }));
+            }
+            return finish(result);
+          }
+          if (result === undefined) {
+            url.searchParams.delete("_action");
+            const target = url.pathname + (url.searchParams.size ? "?" + url.searchParams.toString() : "");
+            return finish(
+              json
+                ? Response.json({ ok: true, redirect: target }, { status: 200, headers: noStore })
+                : redirect(target),
+            );
+          }
+          if (json) return finish(Response.json(result, { status: failStatus ?? 200, headers: noStore }));
+          if (page.revalidate && !current.value.draft) {
+            return fresh(
+              new Request(request.url),
+              { value: anonymous(params, result), send: (res) => current.send(res) },
+              !passed,
+              request,
+              failStatus,
+            );
+          }
+          current.value.result = result;
+          if (!mod && current.value.draft) {
+            return (await loadDraft()).runWithDraft(true, () => fresh(request, current, !passed, request, failStatus));
+          }
+          return fresh(request, current, !passed, request, failStatus);
+        };
+        return mod ? mod.runWithDraft(true, runPost) : runPost();
       });
     };
   return { path: outputToPath(filename(page.path), config.trailingSlash), methods };
@@ -959,9 +1087,10 @@ function pageRoute(
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 const mutatingVerbs = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 type EpFn = (request: Request, context: Context) => Response | Promise<Response>;
-type Endpoint = Record<string, EpFn | boolean | readonly string[] | undefined> & {
+export type Endpoint = Record<string, EpFn | boolean | readonly string[] | undefined> & {
   originCheck?: boolean | readonly string[];
 };
+export type PreloadedEndpoint = { name: string; module: Endpoint };
 const endpointFile =
   /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
 
@@ -979,11 +1108,8 @@ export function scanEndpoints(root: string, srcDir: string) {
   return found;
 }
 
-async function endpoints(root: string, srcDir: string, site: Site) {
-  const found = scanEndpoints(root, srcDir);
-  const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
-  return found.map(({ name }, index): Route => {
-    const ep = modules[index];
+function buildEndpointRoutes(items: PreloadedEndpoint[], site: Site, dev: boolean): Route[] {
+  return items.map(({ name, module: ep }): Route => {
     const oc = ep.originCheck;
     if (oc !== undefined && typeof oc !== "boolean" && (!Array.isArray(oc) || oc.some((o) => typeof o !== "string"))) {
       throw new Error(`Invalid originCheck in /${name}`);
@@ -1003,18 +1129,39 @@ async function endpoints(root: string, srcDir: string, site: Site) {
             if (needsOrigin && !checkOrigin(request, { origin: site.origin, allowedOrigins, client: ci })) {
               return new Response("Cross-site request forbidden", { status: 403, headers: noStore });
             }
-            return withScope(request, params, passed, ci, (cur) => {
+            const run = (cur: RequestContext) => {
               const res = handler(request, cur.value);
               if (res && typeof (res as PromiseLike<Response>).then === "function") {
                 return (res as Promise<Response>).then((r) => (passed ? r : cur.send(r)));
               }
               return passed ? (res as Response) : cur.send(res as Response);
-            });
+            };
+            const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
+            if (!draftOn || !request.headers.get("cookie")?.includes(DRAFT_COOKIE)) {
+              return withScope(request, params, passed, ci, run);
+            }
+            return verifyDraft(request, site, dev).then((mod) =>
+              withScope(request, params, passed, ci, (cur) => {
+                if (!mod) return run(cur);
+                cur.value.draft = true;
+                return mod.runWithDraft(true, () => run(cur));
+              }),
+            );
           }
         : () => new Response(null, { status: 405, headers: { Allow: allow, "X-Content-Type-Options": "nosniff" } });
     }
     return { path: "/" + name.slice(0, -3), methods, allow };
   });
+}
+
+async function endpoints(root: string, srcDir: string, site: Site, dev: boolean) {
+  const found = scanEndpoints(root, srcDir);
+  const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
+  return buildEndpointRoutes(
+    found.map(({ name }, index) => ({ name, module: modules[index] })),
+    site,
+    dev,
+  );
 }
 
 function compileFileEndpoints(list: readonly FileEndpoint[]): Route[] {
@@ -1039,14 +1186,33 @@ function compileFileEndpoints(list: readonly FileEndpoint[]): Route[] {
 }
 
 /** Everything that runs per request, most specific first. */
-export async function serverRoutes(root: string, files?: Files, dev = !!files) {
-  const { root: projectRoot, srcDir, site, config, middleware, mwMatches, fileRoutes } = await loadSite(root);
+export async function serverRoutes(
+  root: string,
+  files?: Files,
+  dev = !!files,
+  preloaded?: { site: Site; endpoints?: PreloadedEndpoint[] },
+) {
+  const {
+    root: projectRoot,
+    srcDir,
+    site,
+    config,
+    middleware,
+    mwMatches,
+    fileRoutes,
+  } = preloaded
+    ? { root, srcDir: root, site: preloaded.site, fileRoutes: undefined, ...resolveSiteRuntime(preloaded.site) }
+    : await loadSite(root);
+  const isDev = dev && !preloaded;
   setCacheStore(site.cache ?? memoryCacheStore());
-  if (dev) setCacheTrace(true);
+  if (isDev) setCacheTrace(true);
   const distDir = resolve(projectRoot, config.distDir);
   const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
+  if (site.draftSecret !== undefined) (await loadDraft()).validateDraftSecret(site.draftSecret);
   const [legacyEndpoints, toStatusResponse] = await Promise.all([
-    endpoints(projectRoot, srcDir, site),
+    preloaded
+      ? buildEndpointRoutes(preloaded.endpoints ?? [], site, isDev)
+      : endpoints(projectRoot, srcDir, site, isDev),
     loadStatusResponder(read, !!files),
   ]);
   const routes = [...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints) : []), ...legacyEndpoints];
@@ -1060,10 +1226,10 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
   const mdAliases = new Set<Route>();
   if (manifestExists && file) {
     const manifest: Manifest = JSON.parse(await file.text());
-    for (const page of site.pages) {
+    for (const page of site.pages ?? []) {
       const hasPersonal = !!manifest.routes[filename(page.path)]?.personal;
       if ((page.render || hasPersonal) && !errorPages.has(page.path)) {
-        const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, dev, config);
+        const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, isDev, config);
         routes.push(pr);
         if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[")) {
           const alias: Route = { path: toMarkdownPath(page.path), methods: { GET: pr.methods.GET } };
@@ -1114,15 +1280,29 @@ export async function serverRoutes(root: string, files?: Files, dev = !!files) {
           const ci = clientOf(req, undefined, client);
           const relPath = stripBasePath(pathnameOf(req.url), config.basePath);
           if (!mwMatches(relPath)) return handle(req, params, undefined, ci);
+          const allowPublic = middleware.public === true;
+          const hasCreds = hasRequestCredentials(req);
           return withScope(mwReq, params, undefined, ci, async (cur) => {
             const reply = await middleware(mwReq, cur.value, async () => handle(req, params, cur, ci));
-            return cur.send(toStatusResponse(reply) ?? (reply as Response));
+            const res = toStatusResponse(reply) ?? (reply as Response);
+            const out = finalizeMiddlewareResponse(
+              res,
+              req.method,
+              cur.cookieHeaders?.() ?? [],
+              allowPublic,
+              hasCreds,
+              Boolean(cur.cookiesTouched),
+            );
+            if (out.isPublic) {
+              const scope = getRequestScope();
+              if (scope) scope.publicSent = true;
+            }
+            return out.response;
           });
         };
       }
     }
   }
-  const isDev = dev;
   const attachTiming = isDev
     ? async (res: Response, events: unknown[]) => {
         const val = (await import("./mcp-dev")).formatServerTiming(

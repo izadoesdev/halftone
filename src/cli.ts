@@ -9,6 +9,7 @@ const redactCli = (msg: string) =>
   (globalThis as Record<symbol, { redact(s: string): string } | undefined>)[Symbol.for("bloodjet.secrets")]?.redact(
     msg,
   ) ?? msg;
+const DEPLOY_TARGETS = ["static", "server", "docker", "binary", "vercel"] as const;
 
 const HELP = `Bloodjet ${version}
 
@@ -93,6 +94,10 @@ async function main() {
   let engine = Bun.env.BLOODJET_ENGINE ?? "bun";
   let engineFlag = false;
   let portText = Bun.env.PORT ?? "4381";
+  let target: string | undefined;
+  let outfile: string | undefined;
+  let cross: string | undefined;
+  let allowStaticFallback = false;
   let fast = false;
   let agents = false;
   let help = false;
@@ -109,7 +114,14 @@ async function main() {
       engineFlag = true;
     } else if (arg === "--port" || arg === "-p" || arg.startsWith("--port=")) {
       portText = arg.includes("=") ? arg.slice(7) : (argv[++i] ?? "");
-    } else if (arg === "--fast") fast = true;
+    } else if (arg === "--target" || arg.startsWith("--target=")) {
+      target = arg.includes("=") ? arg.slice(9) : (argv[++i] ?? "");
+    } else if (arg === "--outfile" || arg.startsWith("--outfile=")) {
+      outfile = arg.includes("=") ? arg.slice(10) : (argv[++i] ?? "");
+    } else if (arg === "--cross" || arg.startsWith("--cross=")) {
+      cross = arg.includes("=") ? arg.slice(8) : (argv[++i] ?? "");
+    } else if (arg === "--allow-static-fallback") allowStaticFallback = true;
+    else if (arg === "--fast") fast = true;
     else if (arg === "--agents") agents = true;
     else if (arg !== "--json") {
       if (arg.startsWith("-")) unknownFlag ??= arg;
@@ -183,6 +195,10 @@ async function main() {
       ...(command === "start" ? ["--engine", engine] : []),
       "--port",
       String(port),
+      ...(target !== undefined ? ["--target", target] : []),
+      ...(outfile ? ["--outfile", outfile] : []),
+      ...(cross ? ["--cross", cross] : []),
+      ...(allowStaticFallback ? ["--allow-static-fallback"] : []),
       ...(fast ? ["--fast"] : []),
       ...(wantJson ? ["--json"] : []),
     ];
@@ -216,8 +232,20 @@ async function main() {
       else console.log(`Bloodjet wrote ${outPath} (${paths.length} routes)`);
     } else if (command === "init") {
       await (await import("./init")).init(directory, { agentsOnly: agents, json: wantJson });
+    } else if (command === "build" && target !== undefined && !DEPLOY_TARGETS.includes(target as never)) {
+      fail(
+        `Unknown deploy target "${target}". Expected: ${DEPLOY_TARGETS.join(", ")}.`,
+        `Pass --target with one of: ${DEPLOY_TARGETS.join(", ")}.`,
+      );
     } else if (command === "build") {
-      await (await import("./build")).publish(root, { fast, json: wantJson });
+      await (await import("./build")).publish(root, {
+        fast,
+        json: wantJson,
+        target,
+        outfile,
+        cross,
+        allowStaticFallback,
+      });
     } else if (command === "dev") {
       const server = (await import("./dev-server")).dev(root, port, { logBuilds: true });
       console.log(serverLine("dev", server.url));
@@ -235,15 +263,11 @@ async function main() {
       } else if (!isWorker && Bun.env.WORKERS) {
         await (await import("./workers")).runWorkers(Bun.env.WORKERS, port);
       } else {
-        const server = await (await import("./serve")).start(root, port, isWorker);
+        const { attachGracefulShutdown, start } = await import("./serve");
+        const server = await start(root, port, isWorker || Bun.env.REUSE_PORT === "1");
         if (isWorker) process.send!({ ready: true });
         else console.log(serverLine("start", server.url));
-        process.once("SIGTERM", () =>
-          server
-            .stop()
-            .then(() => import("./shared/request-scope").then((m) => m.drainPendingAfter(5000)))
-            .finally(() => process.exit()),
-        );
+        attachGracefulShutdown(server);
       }
     } else {
       const hint = suggestCommand(command);

@@ -1,0 +1,1 @@
+export const GET=(r:any)=>new Response("a "+r.headers.get("authorization"),{headers:{"cache-control":"public,max-age=60"}});

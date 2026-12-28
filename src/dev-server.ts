@@ -23,7 +23,7 @@ import {
   slashRedirectPath,
 } from "./serve";
 
-export function dev(root: string, port: number, options?: { logBuilds?: boolean }) {
+export function dev(root: string, port: number, options?: { logBuilds?: boolean; maxRequestBodySize?: number }) {
   const site = devSite(
     root,
     options?.logBuilds
@@ -157,6 +157,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
   const server: Bun.Server<any> = Bun.serve({
     port,
     hostname: "127.0.0.1",
+    maxRequestBodySize: options?.maxRequestBodySize ?? Number.MAX_SAFE_INTEGER,
     idleTimeout: 60,
     development: false,
     websocket: {
@@ -302,6 +303,11 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean 
     }
     builds.set(req, snapshot.id);
     const { config, rules } = snapshot;
+    const bodyLimit = options?.maxRequestBodySize ?? config.maxRequestBodySize ?? 128 * 1024 * 1024;
+    const contentLen = Number(req.headers.get("content-length"));
+    if (Number.isFinite(contentLen) && contentLen > bodyLimit) {
+      return new Response("Payload Too Large", { status: 413 });
+    }
     const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
     const client = snapshot.resolveClient(req, peerIp);
     const prepared = await prepareRequest(req, url, config, rules, client.host);

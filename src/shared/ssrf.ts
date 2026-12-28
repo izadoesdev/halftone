@@ -1,6 +1,7 @@
 /** Shared SSRF URL/IP validator and DNS-pinned HTTP(S) fetcher with redirect & multi-IP fallback. */
 import http from "node:http";
 import https from "node:https";
+import tls from "node:tls";
 
 export type RemotePattern = {
   protocol?: "https" | "http";
@@ -11,6 +12,7 @@ export type RemotePattern = {
 };
 
 export type DnsLookupRecord = { address: string; family?: number };
+export type DnsLookup = (hostname: string) => Promise<readonly DnsLookupRecord[]>;
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export type SafeFetchOptions = {
@@ -20,10 +22,20 @@ export type SafeFetchOptions = {
   timeoutMs?: number;
   accept?: string;
   fetch?: FetchLike;
-  lookup?: (hostname: string) => Promise<readonly DnsLookupRecord[]>;
+  lookup?: DnsLookup;
 };
 
 export type SafeFetchResponse = { status: number; cacheControl: string | null; bytes: Uint8Array };
+
+export type PinnedStreamOptions = {
+  method?: string;
+  headers?: Headers;
+  body?: ReadableStream<Uint8Array> | null;
+  allowPrivate?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  lookup?: DnsLookup;
+};
 
 export class SsrfError extends Error {
   constructor(
@@ -35,6 +47,10 @@ export class SsrfError extends Error {
 }
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const BODYLESS_STATUS = new Set([101, 204, 205, 304]);
+const PRIVATE_HOST_RE = /(?:^|\.)(?:localhost|local|internal)$/;
+const PUBLIC_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 128 });
+const PRIVATE_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 128 });
 
 function canonicalIp(raw: string): string | null {
   const cleaned =
@@ -133,6 +149,39 @@ export function matchesRemotePattern(url: URL, patterns: readonly RemotePattern[
   });
 }
 
+/** Resolve and validate URL addresses once, blocking private/reserved targets unless allowPrivate is true. */
+export async function resolveSafeAddresses(
+  url: URL,
+  options?: { allowPrivate?: boolean; lookup?: DnsLookup },
+): Promise<readonly DnsLookupRecord[]> {
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password || !url.hostname) {
+    throw new SsrfError(400, "Invalid target URL");
+  }
+  const allowPrivate = options?.allowPrivate === true;
+  const literal = canonicalIp(url.hostname);
+  const cleanHost = url.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!allowPrivate && (PRIVATE_HOST_RE.test(cleanHost) || (literal && isPrivateIp(literal)))) {
+    throw new SsrfError(403, "Blocked private address");
+  }
+  if (literal) {
+    const address = literal.replace(/^\[|\]$/g, "");
+    return [{ address, family: address.includes(":") ? 6 : 4 }];
+  }
+  const lookup = options?.lookup ?? ((hostname: string) => Bun.dns.lookup(hostname));
+  const records = await lookup(url.hostname).catch(() => {
+    throw new SsrfError(502, "DNS lookup failed");
+  });
+  if (!records.length) throw new SsrfError(502, "No DNS records");
+  if (!allowPrivate && records.some((record) => isPrivateIp(record.address))) {
+    throw new SsrfError(403, "Resolved private IP");
+  }
+  return records;
+}
+
 /** Validate URL against SSRF rules + remotePatterns and return all validated public DNS addresses. */
 export async function validateRemoteUrl(
   url: URL,
@@ -145,19 +194,12 @@ export async function validateRemoteUrl(
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
     .replace(/\.+$/, "");
-  if (/(?:^|\.)(?:localhost|local|internal)$/.test(cleanHost) || (literal && isPrivateIp(literal))) {
+  if (PRIVATE_HOST_RE.test(cleanHost) || (literal && isPrivateIp(literal))) {
     throw new SsrfError(403, "Blocked private address");
   }
   if (!matchesRemotePattern(url, options.remotePatterns)) throw new SsrfError(403, "Disallowed remotePattern");
-  if (literal) return [{ address: literal.replace(/^\[|\]$/g, "") }];
-  if (options.fetch && !options.lookup) return null;
-  const lookup = options.lookup ?? ((hostname: string) => Bun.dns.lookup(hostname));
-  const records = await lookup(url.hostname).catch(() => {
-    throw new SsrfError(502, "DNS lookup failed");
-  });
-  if (!records.length) throw new SsrfError(502, "No DNS records");
-  if (records.some((record) => isPrivateIp(record.address))) throw new SsrfError(403, "Resolved private IP");
-  return records;
+  if (options.fetch && !options.lookup && !literal) return null;
+  return resolveSafeAddresses(url, { lookup: options.lookup });
 }
 
 type HopResponse = {
@@ -185,7 +227,7 @@ function pinnedRequest(
         port: url.port || (isHttps ? 443 : 80),
         path: url.pathname + url.search,
         method: "GET",
-        servername: isHttps ? url.hostname : undefined,
+        servername: isHttps && !canonicalIp(url.hostname) ? url.hostname : undefined,
         headers: { Host: url.host, Accept: accept },
         signal: ac.signal,
         lookup: ((_host: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) => {
@@ -217,6 +259,146 @@ function pinnedRequest(
     });
     req.end();
   });
+}
+
+function pinnedHttpsStream(
+  url: URL,
+  record: DnsLookupRecord,
+  method: string,
+  headers: Headers,
+  body: ReadableStream<Uint8Array> | null | undefined,
+  allowPrivate: boolean,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const family = record.family ?? (record.address.includes(":") ? 6 : 4);
+    const outHeaders: Record<string, string | string[]> = { host: url.host };
+    headers.forEach((value, name) => {
+      const lower = name.toLowerCase();
+      if (lower !== "host") outHeaders[lower] = value;
+    });
+    const req = https.request(
+      {
+        hostname: record.address,
+        port: url.port || 443,
+        path: url.pathname + url.search,
+        method,
+        headers: outHeaders,
+        servername: canonicalIp(url.hostname) ? undefined : url.hostname,
+        checkServerIdentity: (_host, cert) => tls.checkServerIdentity(url.hostname, cert),
+        agent: allowPrivate ? PRIVATE_HTTPS_AGENT : PUBLIC_HTTPS_AGENT,
+        signal,
+        lookup: ((_host: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) => {
+          if (opts?.all) cb(null, [{ address: record.address, family }]);
+          else cb(null, record.address, family);
+        }) as never,
+      },
+      (res) => {
+        const resHeaders = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) resHeaders.append(k, item);
+          } else {
+            resHeaders.set(k, v);
+          }
+        }
+        const status = res.statusCode ?? 502;
+        if (method === "HEAD" || BODYLESS_STATUS.has(status)) {
+          res.resume();
+          resolve(new Response(null, { status, statusText: res.statusMessage, headers: resHeaders }));
+          return;
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            res.on("data", (chunk: Uint8Array) => {
+              controller.enqueue(chunk);
+              if (controller.desiredSize !== null && controller.desiredSize <= 0) res.pause();
+            });
+            res.on("end", () => {
+              try {
+                controller.close();
+              } catch {}
+            });
+            res.on("error", (err) => {
+              try {
+                controller.error(err);
+              } catch {}
+            });
+          },
+          pull() {
+            res.resume();
+          },
+          cancel() {
+            res.destroy();
+          },
+        });
+        resolve(new Response(stream, { status, statusText: res.statusMessage, headers: resHeaders }));
+      },
+    );
+    req.on("error", (err) => {
+      reject(new SsrfError(err.name === "AbortError" ? 504 : 502, "Upstream fetch failed"));
+    });
+    if (body && method !== "GET" && method !== "HEAD") {
+      const reader = body.getReader();
+      (async () => {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!req.write(value)) await new Promise<void>((r) => req.once("drain", r));
+          }
+          req.end();
+        } catch (err) {
+          req.destroy(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+    } else {
+      req.end();
+    }
+  });
+}
+
+/** Stream an HTTP(S) request directly to a DNS-checked IP with zero second lookup and duplex streaming. */
+export async function fetchPinnedStream(url: URL, options?: PinnedStreamOptions): Promise<Response> {
+  const allowPrivate = options?.allowPrivate === true;
+  const records = await resolveSafeAddresses(url, { allowPrivate, lookup: options?.lookup });
+  const method = (options?.method ?? "GET").toUpperCase();
+  const hasBody = Boolean(options?.body) && method !== "GET" && method !== "HEAD";
+  const body = hasBody ? options!.body : undefined;
+  const headers = options?.headers ?? new Headers();
+  headers.set("Host", url.host);
+  const timeoutSignal = options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined;
+  const signal =
+    options?.signal && timeoutSignal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : (options?.signal ?? timeoutSignal);
+  const attempts = hasBody ? 1 : records.length;
+  let lastError: unknown = new SsrfError(502, "Upstream fetch failed");
+
+  for (let i = 0; i < attempts; i++) {
+    const record = records[i]!;
+    try {
+      if (url.protocol === "http:") {
+        const ipHost = record.address.includes(":") ? `[${record.address}]` : record.address;
+        const port = url.port ? `:${url.port}` : "";
+        const pinnedHref = `http://${ipHost}${port}${url.pathname}${url.search}`;
+        return await fetch(pinnedHref, {
+          method,
+          headers,
+          body,
+          redirect: "manual",
+          signal,
+          decompress: false,
+        } as RequestInit);
+      }
+      return await pinnedHttpsStream(url, record, method, headers, body, allowPrivate, signal);
+    } catch (error) {
+      const aborted = error instanceof Error && error.name === "AbortError";
+      lastError = error instanceof SsrfError ? error : new SsrfError(aborted ? 504 : 502, "Upstream fetch failed");
+    }
+  }
+  throw lastError;
 }
 
 async function fetchHop(

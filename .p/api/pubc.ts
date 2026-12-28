@@ -1,0 +1,1 @@
+export const GET=(r:any,c:any)=>new Response("hi "+(c.cookies.get("u")??"anon"),{headers:{"cache-control":"public,max-age=60"}});

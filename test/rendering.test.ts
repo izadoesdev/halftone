@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
+import { detectEnhanceWantsProps, publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
 import { clientPropsDecoder, decodeProps, encodeProps } from "../src/props";
@@ -2017,4 +2017,129 @@ test.skipIf(!CHROMIUM)(
     }
   },
   45_000,
+);
+
+test("detectEnhanceWantsProps never silently drops props on complex signatures or comments", () => {
+  // Must pass props (return true) on every tricky or ambiguous case:
+  expect(detectEnhanceWantsProps("export default (el = pick(), props) => { el.id = props.id; }")).toBe(true);
+  expect(detectEnhanceWantsProps("export default (el: (x: number) => void, props) => { el(props.n); }")).toBe(true);
+  expect(
+    detectEnhanceWantsProps("// export default (el) => {}\nexport default (el, props) => { el.title = props.t; }"),
+  ).toBe(true);
+  expect(detectEnhanceWantsProps("export default (el, props = {}) => { el.title = props.t; }")).toBe(true);
+  expect(detectEnhanceWantsProps("export default (...args) => { console.log(args); }")).toBe(true);
+  expect(detectEnhanceWantsProps("export default async function mount(el, props) { el.title = props.t; }")).toBe(true);
+  expect(detectEnhanceWantsProps("const x = (el, props) => {}; export { x as default };")).toBe(true);
+  expect(detectEnhanceWantsProps("export default wrap((el) => {});")).toBe(true);
+  expect(detectEnhanceWantsProps("export default function (el) { return arguments[1]; }")).toBe(true);
+  expect(detectEnhanceWantsProps("export default function (el /* , props */) {}")).toBe(true);
+  expect(detectEnhanceWantsProps("export default (el) => {}; export default (el, props) => {};")).toBe(true);
+
+  // Certain single-arg / zero-arg exports safely skip props (return false):
+  expect(detectEnhanceWantsProps('export default function mount(root: HTMLElement) { root.dataset.ok = "1"; }')).toBe(
+    false,
+  );
+  expect(detectEnhanceWantsProps("export default async function mount(el: HTMLElement) { el.hidden = false; }")).toBe(
+    false,
+  );
+  expect(detectEnhanceWantsProps("export default (el: HTMLElement) => { el.hidden = false; }")).toBe(false);
+  expect(detectEnhanceWantsProps("export default el => { el.hidden = false; }")).toBe(false);
+  expect(detectEnhanceWantsProps("// comment only\nexport default function mount(root: HTMLElement) {}")).toBe(false);
+});
+
+test.skipIf(!CHROMIUM)(
+  "enhance() under strict csp() (no unsafe-inline) has zero CSP violations and zero CSS Grid layout shift",
+  async () => {
+    await write(
+      "cell.client.ts",
+      `export default function mount(el: HTMLElement, props: { tag: string }) {
+        el.dataset.mounted = props.tag;
+      }`,
+    );
+    await write(
+      "grid.css",
+      `.grid { display: grid; grid-template-columns: 120px 120px; gap: 10px; }
+      .cell { height: 40px; }`,
+    );
+    await write(
+      "site.tsx",
+      `import { enhance, type Site } from "bloodjet";
+      import { csp } from "../../src/csp";
+      const Cell = enhance(
+        import.meta,
+        ({ tag }: { tag: string }) => <div id="enh-cell" class="cell">{tag}</div>,
+        "./cell.client.ts",
+      );
+      export default {
+        origin: "https://csp-grid.test",
+        style: "grid.css",
+        middleware: csp({ directives: { "style-src-attr": ["'none'"] } }),
+        pages: [
+          {
+            path: "/",
+            meta: { title: "Grid" },
+            body: (
+              <div id="grid" class="grid">
+                <Cell tag="first" />
+                <div id="peer-cell" class="cell">second</div>
+              </div>
+            ),
+          },
+        ],
+      } satisfies Site;`,
+    );
+
+    await publish(root);
+    const html = await Bun.file(root + "/dist/index.html").text();
+    expect(html).not.toContain("style=");
+    expect(html).toContain("<template data-e=");
+
+    using server = await start(root, 0);
+    const res = await fetch(server.url);
+    expect(res.headers.get("content-security-policy")).toContain("style-src");
+    expect(res.headers.get("content-security-policy")).not.toContain("unsafe-inline");
+
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.openPage(server.url.href);
+      try {
+        for (let i = 0; i < 60; i++) {
+          if (await page.evalJs<boolean>(`document.getElementById("enh-cell")?.dataset.mounted === "first"`)) break;
+          await Bun.sleep(25);
+        }
+        const layout = await page.evalJs<{
+          mounted: string;
+          childCount: number;
+          templatesLeft: number;
+          aTop: number;
+          bTop: number;
+          aRight: number;
+          bLeft: number;
+        }>(`(() => {
+          const grid = document.getElementById("grid");
+          const a = document.getElementById("enh-cell").getBoundingClientRect();
+          const b = document.getElementById("peer-cell").getBoundingClientRect();
+          return {
+            mounted: document.getElementById("enh-cell").dataset.mounted || "",
+            childCount: grid.children.length,
+            templatesLeft: document.querySelectorAll("template[data-e]").length,
+            aTop: Math.round(a.top),
+            bTop: Math.round(b.top),
+            aRight: Math.round(a.right),
+            bLeft: Math.round(b.left),
+          };
+        })()`);
+        expect(page.errors).toEqual([]);
+        expect(layout.mounted).toBe("first");
+        expect(layout.templatesLeft).toBe(0);
+        expect(layout.childCount).toBe(2);
+        expect(layout.aTop).toBe(layout.bTop);
+        expect(layout.bLeft).toBeGreaterThanOrEqual(layout.aRight);
+      } finally {
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  },
 );

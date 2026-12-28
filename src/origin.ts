@@ -79,5 +79,5 @@ export function checkOrigin(req: Request, opts?: OriginCheckOptions): boolean {
     const parsed = parseHttp(referer, false);
     return Boolean(parsed && isAllowed(parsed.origin));
   }
-  return !req.headers.has("cookie") && !opts?.requireOrigin;
+  return !opts?.requireOrigin;
 }

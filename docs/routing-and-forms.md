@@ -90,6 +90,89 @@ Add `action(request, ctx)` to a live page (`render` is required). `<form method=
 - Wrap slow async subtrees in `<Defer fallback={<p>Loading...</p>} error={<p>Unavailable</p>}>{async (signal) => ...}</Defer>` (outside `island()`).
 - Set `revalidate: 60` on a live page to share one anonymous rendered copy across visitors with background refresh. Call `await revalidate("/news/")` from `bloodjet/server` to invalidate.
 
+## Forms, Validation & Server Actions
+
+Plain `<form method="post">` works with **0 B of JavaScript**. Import helpers from `bloodjet/forms` (server), `bloodjet/forms/client` (optional browser enhancement and typed island calls), and `bloodjet/forms/idempotency` (optional atomic double-submit protection).
+
+### Typed page forms (zero JS)
+
+Use `formAction(schema, handler, options?)` on `Page.action`. `schema` accepts **any Standard Schema v1 library** (Zod, Valibot, ArkType, etc.) or a plain `(raw) => data | fail(...)` function. On failure, Bloodjet re-renders with HTTP `422`, `ctx.result.errors`, and `ctx.result.values` (whole-word secrets such as passwords, PINs, tokens, card numbers, IBANs, SSNs, files, and `_`-prefixed fields are redacted; ordinary fields like `shippingAddress`, `opinion`, `company_secretary`, and `tokens_used` are kept). Empty HTML form strings (`""`) become `undefined` before schema validation by default (`emptyAsUndefined: true`) while preserving what the user typed in `values`.
+
+```tsx
+import { redirect, type Context } from "bloodjet";
+import { fail, formAction, type FormResult } from "bloodjet/forms";
+
+{
+  path: "/contact/",
+  meta: { title: "Contact" },
+  render: (_, { result }: Context<string, FormResult>) => {
+    const failed = result && !result.ok;
+    return {
+      meta: { title: failed ? "Error: Contact" : "Contact" },
+      body: (
+        <form method="post" noValidate>
+          <label htmlFor="email">Email</label>
+          <input id="email" name="email" type="email" value={failed ? (result.values.email ?? "") : ""} aria-invalid={failed && result.errors.email ? "true" : undefined} />
+          {failed && result.errors.email && <p role="alert">{result.errors.email[0]}</p>}
+          <button type="submit">Send</button>
+        </form>
+      ),
+    };
+  },
+  action: formAction(
+    (d) => (String(d.email ?? "").includes("@") ? { email: String(d.email).trim() } : fail({ email: "Enter a valid email address." })),
+    async ({ email }) => { await saveLead(email); return redirect("/thanks/"); },
+  ),
+}
+```
+
+- Return `undefined` to redirect back via PRG (`303`). Return `redirect("/...")` to go elsewhere.
+- Return `fail({ email: "Already taken" })` from a handler to re-render with `422` and automatically keep non-secret values.
+
+### Several actions on one page
+
+Wrap named handlers in `actions({ create, remove })` and pass `<input type="hidden" name="_action" value="create" />`, `<button name="_action" value="remove">`, or `action="?_action=remove"` / `formaction="?_action=remove"`. Every result includes `result.action`.
+
+### File fields
+
+Use `<form method="post" encType="multipart/form-data">` with `<input type="file" name="avatar">` or `<input type="file" name="photos[]" multiple>`. Empty browser file inputs (`name === "" && size === 0`) are omitted as `undefined` (or `[]` for `[]` fields). Configure `maxBytes` (`413`) and `timeoutMs` (`408`) in action options.
+
+### CSRF & Reverse Proxies
+
+Same-origin CSRF protection (`Sec-Fetch-Site`, `Origin`, `Referer`, via the shared `checkOrigin()` guard, plus strict `Content-Type` returning `415` on `text/plain`) is **on by default** for every page action and `defineAction`:
+
+- Behind a reverse proxy, set `Site.origin`, configure `Site.trustProxy`, or list explicit cross-origin callers in `Site.allowedOrigins`.
+- For cryptographic tokens via `Bun.CSRF`, emit `<input type="hidden" name="_csrf" value={csrfToken(SECRET, { sessionId })} />` and pass `csrf: { secret: SECRET, sessionId: (_, ctx) => ... }`.
+
+### Double-submit protection (`bloodjet/forms/idempotency`)
+
+Wrap any `formAction`, `actions`, or `defineAction` with `idempotent(handler, { store })` and include `<input type="hidden" name="_idempotency" value={submissionId()} />` or send the `Idempotency-Key` header (max 255 chars).
+
+- **Per-visitor keys only:** `submissionId()` refuses to render inside static pages, `revalidate` pages, `cached()`, or the public shell around `<Personal>` (and any key baked into static HTML is rejected with `400`) so two visitors never share one key. Place idempotent forms on a live page (without `revalidate`) or inside `<Personal>`.
+- **Session-aware scoping & lease renewal:** Keys are scoped by the session/auth cookie (or `sessionCookie` / `scope`) + `Authorization` — ignoring changing analytics/consent cookies — and fall back to verified `client.ip` + `User-Agent` when unauthenticated. `Set-Cookie` is never replayed, parsed fields + file bytes are hashed to return `422` on parameter reuse, and `memoryAtomicStore` / `sqliteAtomicStore` / `redisAtomicStore` renew in-flight locks automatically while the action runs and release them after a crash.
+- **Crash-after-side-effect window (important for payments):** If the server crashes *after* your action finishes an external side effect (such as charging a card) and *before* the idempotency store saves the outcome, a retry after the lease expires will run your handler again. Pass the same key on to your payment provider or database unique constraint using `idempotencyKey(request)`:
+
+```tsx
+import { formAction } from "bloodjet/forms";
+import { idempotent, idempotencyKey, sqliteAtomicStore } from "bloodjet/forms/idempotency";
+
+const checkout = idempotent(
+  formAction(schema, async (input, { request }) => {
+    const charge = await stripe.paymentIntents.create(
+      { amount: input.amount, currency: "usd" },
+      { idempotencyKey: idempotencyKey(request) },
+    );
+    return { chargeId: charge.id };
+  }),
+  { store: sqliteAtomicStore("./idempotency.db") },
+);
+```
+
+### Progressive enhancement & typed island calls
+
+- **Progressive enhancement (0 B UI runtime):** attach `enhanceForm(form, { onPending, onOptimistic, onResult })` from `bloodjet/forms/client` inside a Bloodjet `enhance()` script. It sets `data-submitting` and `aria-busy="true"`, disables submit buttons, preserves `event.submitter` / `formaction`, rolls back optimistic UI on error, sets `aria-invalid="true"`, and focuses `[data-error-summary]` (transient `tabindex="-1"`, removed on blur) or the first invalid field.
+- **Typed island RPC:** export `POST = defineAction(schema, handler)` in `api/notes.ts`, then call it from an island with `import type { POST } from "./api/notes"` and `await callAction<typeof POST>("/api/notes", { title })`.
+
 ## API Endpoints & Origin Checks
 
 - Place HTTP handlers in `api/items.ts` or `api/items/[id].ts`, exporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS`.
@@ -99,9 +182,10 @@ Add `action(request, ctx)` to a live page (`render` is required). `<form method=
 ## Middleware, Security Headers, CSP, Request Context & `Site.trustProxy`
 
 - `Site.middleware` wraps **static pages, live pages (`render`), their `.md` twins, `/llms.txt`, `/llms-full.txt`, and `api/` endpoints** (hashed assets under `/_bloodjet/` bypass middleware). Pass a function for all routes, or `{ match: ["/members/*", "/api/*"], handle(req, ctx, next) { ... } }` to keep unmatched public static pages fast and public. Compose middlewares with `composeMiddleware(...)` from `bloodjet/server`.
+- **Caching behind middleware:** ordinary `Site.middleware` turns off shared caching (`Cache-Control: private, no-store`, no `ETag`) for every page it covers so authenticated replies can never leak across visitors. For non-auth middleware such as language redirects, set `handle.public = true` on the site's outermost middleware to turn shared caching back on for anonymous requests (requests with a `Cookie` or `Authorization` header, or replies that read/set cookies or `no-store`, still stay private; wrapping a public middleware in a login check makes it private again).
 - **Default security headers:** all responses emit `X-Content-Type-Options: nosniff`; HTML pages emit `Referrer-Policy: strict-origin-when-cross-origin` and `X-Frame-Options: SAMEORIGIN`. Override or remove (`""`) any header via `Site.headers`.
 - **CSP with nonces:** mount `csp()` from `bloodjet/server` in `Site.middleware`. Generates a fresh 128-bit nonce per request (`getNonce()` / `ctx.locals.nonce`), stamps framework tags during live streaming without buffering `Defer` or stamping untrusted body HTML, and enforces `Cache-Control: private, no-store`.
 - **Request context (`bloodjet/server`):** `getRequest()`, `getContext()`, `getClient()`, `getNonce()`, `dedupe(key, fn)`, and `after(fn)` (drained via `drainPendingAfter()`).
 - **Trusted proxies (`Site.trustProxy`):** off by default (warns once if forwarding headers arrive while unset; `true` is rejected). Set a hop count (`1`), a named single-IP header (`"fly-client-ip"`, `"cf-connecting-ip"`, `"x-real-ip"`), proxy CIDRs (`["10.0.0.0/8"]`), or `{ cidrs, header: "cf-connecting-ip" }`.
-- **External proxy rewrites:** `Site.rewrites` targeting `http(s)://` block private/loopback/metadata IPs (including DNS) and encoded `..%2f`/`..%252f` traversal by default; pass `allowPrivate: true` on static-host rules to reach an internal backend. Name wildcards in `from` (`/pa/*rest`) and interpolate with `:rest` in `to`.
+- **External proxy rewrites:** `Site.rewrites` targeting `http(s)://` connect directly to the checked DNS address (preventing DNS rebinding), block private/loopback/metadata IPs and encoded `..%2f`/`..%252f` traversal by default, and refuse WebSocket upgrades with `501`; pass `allowPrivate: true` on static-host rules to reach an internal backend. Name wildcards in `from` (`/pa/*rest`) and interpolate with `:rest` in `to`. Proxy rewrites forward the visitor's `Cookie` header to the target by default, so use them only for services you trust, or set `stripCookies: true` on the rule to drop cookies.
 - **Important for auth-protected routes:** always add `meta: { robots: { index: false } }` to private pages so they stay out of `sitemap.xml`.
