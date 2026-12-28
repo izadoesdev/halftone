@@ -139,7 +139,7 @@ short-lived signed URL with `uploads.presignGet(key, opts)`:
 import type { Context } from "bloodjet";
 import { uploads } from "../../lib/uploads";
 
-export async function GET(req: Request, ctx: Context<"key">) {
+export async function GET(req: Request, ctx: Context<"[...key]">) {
   if (!ctx.locals.user) return new Response("Unauthorized", { status: 401 });
   return uploads.download(ctx.params.key, req, { disposition: "inline" });
 }

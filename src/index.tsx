@@ -80,18 +80,29 @@ export function href<P extends keyof RegMap & string>(
   return buildHref(args[0], args[1] as Record<string, string | readonly string[] | undefined> | undefined) as RegHref;
 }
 
+type UnionToIntersection<U> = (U extends unknown ? (x: U) => void : never) extends (x: infer I) => void ? I : never;
 type SegmentParam<S extends string> = S extends `[[...${infer K}]]`
-  ? { [P in K]?: string }
+  ? { [P in K]: string[] }
   : S extends `[...${infer K}]`
-    ? { [P in K]: string }
-    : S extends `[${infer K}]`
-      ? { [P in K]: string }
-      : {};
+    ? { [P in K]: string[] }
+    : S extends `[[${infer K}]]`
+      ? { [P in K]?: string }
+      : S extends `[${infer K}]`
+        ? { [P in K]: string }
+        : {};
+type NamedParam<S extends string> = S extends `[${string}]` ? SegmentParam<S> : { [P in S]: string };
 type ExtractRouteParams<P extends string> = P extends `${infer Head}/${infer Tail}`
   ? SegmentParam<Head> & ExtractRouteParams<Tail>
   : SegmentParam<P>;
 /** Infer typed route parameters from a Bloodjet path pattern (e.g. "/posts/[slug]/"). */
 export type RouteParams<Path extends string> = { [K in keyof ExtractRouteParams<Path>]: ExtractRouteParams<Path>[K] };
+type ContextParams<Params extends string | Record<string, unknown>> = [Params] extends [string]
+  ? string extends Params
+    ? Record<string, string>
+    : [Params] extends [`/${string}`]
+      ? RouteParams<Params>
+      : { [K in keyof UnionToIntersection<NamedParam<Params>>]: UnionToIntersection<NamedParam<Params>>[K] }
+  : Params;
 
 /** What a live page or endpoint knows about the current request. */
 export interface Context<
@@ -100,7 +111,7 @@ export interface Context<
   Locals extends Record<string, unknown> = Record<string, unknown>,
 > {
   /** Decoded values for the [name], [[name]], [...name], and [[...name]] segments of the path. */
-  params: Params extends `/${string}` ? RouteParams<Params> : Params extends string ? Record<Params, string> : Params;
+  params: ContextParams<Params>;
   /** Changes are sent with the response. */
   cookies: Bun.CookieMap;
   /** Per-request values set by site middleware. */

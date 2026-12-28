@@ -159,3 +159,55 @@ test("bloodjet typegen CLI works with --json", async () => {
   expect(parsed.ok).toBe(true);
   expect(await Bun.file(parsed.outPath).text()).toContain('"/blog/[id]/": { id: string };');
 });
+
+test("Context<...> and RouteParams<...> type catch-alls as string[], optional as string | undefined, and catch string mismatch", async () => {
+  await mkdir(`${root}/node_modules`, { recursive: true });
+  await linkDir(`${import.meta.dir}/..`, `${root}/node_modules/bloodjet`);
+  await linkDir(`${import.meta.dir}/../node_modules/preact`, `${root}/node_modules/preact`);
+  await linkDir(`${import.meta.dir}/../node_modules/@types`, `${root}/node_modules/@types`);
+  await write(
+    "tsconfig.json",
+    JSON.stringify({
+      compilerOptions: {
+        target: "ESNext",
+        module: "Preserve",
+        moduleResolution: "bundler",
+        jsx: "react-jsx",
+        jsxImportSource: "preact",
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        types: ["bun"],
+      },
+    }),
+  );
+  await write(
+    "good.ts",
+    `import type { Context, RouteParams } from "bloodjet";
+     export function a(ctx: Context<"[...key]">): string[] { return ctx.params.key; }
+     export function b(ctx: Context<"[[...key]]">): string[] { return ctx.params.key; }
+     export function c(ctx: Context<"[key]">): string { return ctx.params.key; }
+     export function d(ctx: Context<"key">): string { return ctx.params.key; }
+     export function e(ctx: Context<"[[lang]]">): string | undefined { return ctx.params.lang; }
+     export function f(ctx: Context<"org" | "[...rest]">): [string, string[]] { return [ctx.params.org, ctx.params.rest]; }
+     export function g(ctx: Context<"/api/files/[...key]">): string[] { return ctx.params.key; }
+     export function h(p: RouteParams<"/[[lang]]/docs/[...path]/">): [string | undefined, string[]] { return [p.lang, p.path]; }
+     export function i(ctx: Context<string, { ok: boolean }>): string { return ctx.params.any; }`,
+  );
+  const ok = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  expect(ok.exitCode).toBe(0);
+
+  await write(
+    "bad.ts",
+    `import type { Context } from "bloodjet";
+     declare function needString(s: string): void;
+     export function broken1(ctx: Context<"[...key]">) { needString(ctx.params.key); }
+     export function broken2(ctx: Context<"/api/download/[...key]">) { needString(ctx.params.key); }`,
+  );
+  const bad = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  expect(bad.exitCode).not.toBe(0);
+  const out = bad.stdout.toString() + bad.stderr.toString();
+  expect(out).toContain("bad.ts(3,");
+  expect(out).toContain("bad.ts(4,");
+  expect(out).toContain("string[]");
+});

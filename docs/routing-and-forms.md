@@ -9,7 +9,7 @@ Define pages and HTTP endpoints in `routes/` (or `src/routes/`). Keep `site.tsx`
 - Define pages in `site.tsx` (or `src/site.tsx`) under `pages: Page[]`. Every site requires a `/` page.
 - Fixed segments use lowercase letters, digits, and hyphens (`/blog/first/`).
 - Dynamic segments: `[slug]`, catch-all `[...path]`, optional catch-all `[[...slug]]`. Dynamic routes require `render`.
-- `Context<Params = string, Result = unknown, Locals = Record<string, unknown>>`: pass a route pattern (`Context<"/posts/[slug]/", string>`) or param name union (`Context<"slug", string>`). `Result` is optional when there is no `action`.
+- `Context<Params = string, Result = unknown, Locals = Record<string, unknown>>`: pass a route pattern (`Context<"/posts/[slug]/", string>`), segment pattern (`Context<"[...key]">` → `string[]`, `Context<"[[lang]]">` → `string | undefined`, `Context<"[key]">` → `string`), or param name union (`Context<"slug", string>`). `Result` is optional when there is no `action`.
 - `render(request, ctx)` returns JSX, a `View` (`{ body, meta?, head?, status?, headers? }`), a `Response`, `redirect(url, status = 303)`, `notFound`, `unauthorized`, or `forbidden` — return them as plain values, never throw them.
 - On live pages (`render`), `body` is optional; statically imported islands are discovered automatically from the import graph and only shipped on requests that render them.
 - Error pages: optional `/401`, `/403`, `/404`, `/500` pages (if omitted, Bloodjet serves built-in accessible HTML 404/500 pages).

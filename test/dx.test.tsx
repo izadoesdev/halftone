@@ -301,8 +301,10 @@ test("dev WebSocket forwards browser runtime errors to terminal once", async () 
 test("editor types infer RouteParams, route-pattern Context, Handler, and optional live Page.body", () => {
   type P1 = RouteParams<"/posts/[slug]/">;
   type P2 = RouteParams<"/docs/[[...rest]]/">;
+  type P3 = RouteParams<"/[[lang]]/about/">;
   const p1: P1 = { slug: "hello" };
-  const p2: P2 = {};
+  const p2: P2 = { rest: [] };
+  const p3: P3 = {};
   const handler: Handler<"/api/items/[id]"> = (_req, { params }) => Response.json({ id: params.id });
   const site = {
     pages: [
@@ -311,7 +313,8 @@ test("editor types infer RouteParams, route-pattern Context, Handler, and option
     ],
   } satisfies Site;
   expect(p1.slug).toBe("hello");
-  expect(p2.rest).toBeUndefined();
+  expect(p2.rest).toEqual([]);
+  expect(p3.lang).toBeUndefined();
   expect(typeof handler).toBe("function");
   expect(site.pages).toHaveLength(2);
 });
