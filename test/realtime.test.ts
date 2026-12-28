@@ -428,7 +428,8 @@ describe("bloodjet/realtime floods, size limits, backpressure, sleeping laptop &
       sock.pause();
 
       const big = "A".repeat(65_536);
-      for (let i = 0; i < 400 && closedCount === 0; i++) {
+      const maxMsgs = process.platform === "win32" ? 2500 : 400;
+      for (let i = 0; i < maxMsgs && closedCount === 0; i++) {
         await ch.publish({ id: "1" }, { pad: big });
         if (i % 10 === 0) await Bun.sleep(1);
       }

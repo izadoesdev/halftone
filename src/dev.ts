@@ -1,5 +1,5 @@
-import { type BigIntStats, readdirSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { type BigIntStats, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { createBuildCache } from "./build";
 import type { Middleware, RealtimeServer, Site } from "./index";
 import { match, type Route } from "./live";
@@ -11,7 +11,8 @@ import type { ClientInfo } from "./shared/request-scope";
 
 // Retain directory listings and check each known file without rescanning or sorting the tree.
 export function inputChanges(root: string, getDistDir?: () => string) {
-  const inputs = new Map<string, { stat?: BigIntStats; children?: Set<string> }>();
+  const isWin = process.platform === "win32";
+  const inputs = new Map<string, { stat?: BigIntStats; hash?: bigint | number; children?: Set<string> }>();
   inputs.set(root, { children: new Set() });
 
   let changed = new Set<string>();
@@ -20,28 +21,38 @@ export function inputChanges(root: string, getDistDir?: () => string) {
     inputs.delete(path);
     changed.add(path);
   };
-  const markParent = (path: string) => {
-    const parent = dirname(path);
-    if (parent !== path && inputs.has(parent)) changed.add(parent);
-    changed.add(path);
+  const fileHash = (path: string) => {
+    try {
+      return Bun.hash(readFileSync(path));
+    } catch {
+      return undefined;
+    }
   };
 
   return () => {
-    const distPath = getDistDir ? resolve(root, getDistDir()) : root + "/dist";
+    const distPath = (getDistDir ? resolve(root, getDistDir()) : resolve(root, "dist")).replaceAll("\\", "/");
     for (const [path, input] of inputs) {
       const current = statSync(path, { bigint: true, throwIfNoEntry: false }),
         old = input.stat;
-      if (
+      const isDir = !!current?.isDirectory();
+      const statSame =
         old?.ino === current?.ino &&
         old?.size === current?.size &&
         old?.nlink === current?.nlink &&
         old?.mode === current?.mode &&
         old?.mtimeNs === current?.mtimeNs &&
-        old?.ctimeNs === current?.ctimeNs
-      ) {
-        continue;
+        old?.ctimeNs === current?.ctimeNs;
+      if (statSame) {
+        if (!isWin) continue;
+        if (!isDir) {
+          if (!current) continue;
+          const h = fileHash(path);
+          if (h === input.hash) continue;
+          input.hash = h;
+          changed.add(path);
+          continue;
+        }
       }
-      const isDir = !!current?.isDirectory();
       if ((!input.children && isDir) || (input.children && current && !isDir)) {
         const parent = dirname(path);
         if (parent !== path && inputs.has(parent)) changed.add(parent);
@@ -70,7 +81,7 @@ export function inputChanges(root: string, getDistDir?: () => string) {
           const child = path + "/" + name;
           const ignoredRootDir =
             path === root && (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"));
-          if (isChildDir && (child === distPath || ignoredRootDir)) continue;
+          if (isChildDir && (child.replaceAll("\\", "/") === distPath || ignoredRootDir)) continue;
           next.add(child);
           if (input.children.delete(child)) {
             if (isChildDir === !!inputs.get(child)?.children) continue;
@@ -83,7 +94,10 @@ export function inputChanges(root: string, getDistDir?: () => string) {
         if (input.children.size) changed.add(path);
         input.children.forEach(remove);
         input.children = next;
-      } else changed.add(path);
+      } else {
+        changed.add(path);
+        if (isWin && current) input.hash = fileHash(path);
+      }
       input.stat = current;
     }
     const updates = changed;

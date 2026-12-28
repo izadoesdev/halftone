@@ -640,7 +640,7 @@ export default {
         "-e",
         `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build.tsx"))};
 await compile(${JSON.stringify(root)});
-const loaded = Object.keys(require.cache).filter((k) => k.includes("/src/content/")).map((k) => k.slice(k.lastIndexOf("/") + 1)).sort();
+const loaded = Object.keys(require.cache).map((k) => k.replaceAll("\\\\", "/")).filter((k) => k.includes("/src/content/")).map((k) => k.slice(k.lastIndexOf("/") + 1)).sort();
 console.log(JSON.stringify(loaded));`,
       ],
       { stdout: "pipe", stderr: "pipe" },

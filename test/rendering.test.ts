@@ -1,4 +1,5 @@
-import { CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
+import { resolve } from "node:path";
+import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { detectEnhanceWantsProps, publish } from "../src/build";
@@ -140,9 +141,9 @@ let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
 
 beforeEach(() => {
-  root = import.meta.dir + "/.render-" + Bun.randomUUIDv7();
+  root = resolve(import.meta.dir, ".render-" + Bun.randomUUIDv7());
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 test("typed props codec round-trips Date, Map, Set, URL, RegExp, BigInt, Uint8Array, undefined, special numbers, and $t collisions", () => {
   const clientDecode = new Function("s", clientPropsDecoder + "return $d(s);") as (s: string) => Record<string, any>;

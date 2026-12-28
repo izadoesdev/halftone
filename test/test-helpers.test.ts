@@ -240,7 +240,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
   expect(rendered.mode).toBe("load");
   expect(rendered.props.at).toBeInstanceOf(Date);
   expect(rendered.props.at?.toISOString()).toBe(stamp.toISOString());
-  expect(rendered.path).toEndWith("/counter.tsx");
+  expect(rendered.path.replaceAll("\\", "/")).toEndWith("/counter.tsx");
   expect(rendered.html).toContain("<!--$i:0:");
   expect(rendered.html).toContain("Score &lt;1>");
   expect(rendered.html).toContain("5@2026</button>");

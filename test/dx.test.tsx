@@ -246,7 +246,7 @@ export default {
     [
       BUN,
       "-e",
-      `import { start } from "${REPO}/src/serve.ts";
+      `import { start } from ${JSON.stringify(REPO + "/src/serve.ts")};
        const s = await start(${JSON.stringify(root)}, 0);
        await fetch(new URL("/boom/", s.url));
        await s.stop(true);

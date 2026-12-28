@@ -228,7 +228,7 @@ export async function refreshBundle(
     ],
   });
   if (!metafile) return none;
-  const inputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name)));
+  const inputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name).replaceAll("\\", "/")));
   const versions = clients.some((c) => c.mode === "enhance")
     ? await enhanceVersions(clients, metafile, assets)
     : undefined;

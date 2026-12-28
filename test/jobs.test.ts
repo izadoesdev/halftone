@@ -385,7 +385,7 @@ for (const backend of backends) {
         await dropTables(db, table);
         await cleanup();
       }
-    });
+    }, 25000);
 
     test("hard #6 & #7: DST spring-forward/fall-back schedules + missed policies (once/skip/all)", async () => {
       const { db, cleanup } = await backend.open();

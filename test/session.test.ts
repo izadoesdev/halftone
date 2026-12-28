@@ -1,3 +1,4 @@
+import { rmSafe } from "./_platform";
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -43,7 +44,7 @@ afterEach(async () => {
   delete Bun.env.BLOODJET_SESSION_SECRET;
   delete Bun.env.BLOODJET_DRAFT_SECRET;
   delete Bun.env.NODE_ENV;
-  while (cleanupDirs.length) await rm(cleanupDirs.pop()!, { recursive: true, force: true });
+  while (cleanupDirs.length) await rmSafe(cleanupDirs.pop()!);
 });
 
 describe("Secret validation & fail-closed startup", () => {

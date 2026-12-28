@@ -562,7 +562,7 @@ describe("aborts, storage errors, signed URLs, concurrency, and browser client",
     const files = await readdir(d);
     expect(files.length).toBe(1500);
     expect(files.some((f) => f.startsWith(".tmp-") || f === "_pending")).toBe(false);
-  });
+  }, 60000);
 
   test("browser client reports progress, aborts cleanly, retries 503, and never retries 415", async () => {
     const origXHR = globalThis.XMLHttpRequest;

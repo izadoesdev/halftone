@@ -628,7 +628,11 @@ export async function createAppHandler(options: AppHandlerOptions) {
     const file = rel && !/[\\\0]|\.\./.test(rel) ? resolve(prevDir, rel) : "";
     let h = prevCache.get(path);
     if (!h) {
-      if (!file.startsWith(prevDir + "/") || !(await Bun.file(file).exists())) return;
+      if (
+        !file.replaceAll("\\", "/").startsWith(prevDir.replaceAll("\\", "/") + "/") ||
+        !(await Bun.file(file).exists())
+      )
+        return;
       h = await asset(cache, Bun.file(file), fileHeaders(path, config.localAssetPrefix, "no-cache", preview), 200);
       if (prevCache.size < 256) prevCache.set(path, h);
     }

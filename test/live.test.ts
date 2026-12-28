@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+import { rmSafe } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build";
@@ -8,9 +10,9 @@ let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
 
 beforeEach(() => {
-  root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
+  root = resolve(import.meta.dir, ".site-" + Bun.randomUUIDv7());
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 type Get = (path: string, init?: RequestInit) => Promise<Response>;
 async function onBothServers(check: (get: Get) => Promise<void>) {

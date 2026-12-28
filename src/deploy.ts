@@ -290,7 +290,9 @@ async function buildDocker(o: DeployOptions, info: Info): Promise<DeployResult> 
 }
 
 async function buildBinary(o: DeployOptions, info: Info): Promise<DeployResult> {
-  const out = resolve(o.root, o.outfile ?? "dist-binary/bloodjet-app");
+  const rawOut = resolve(o.root, o.outfile ?? "dist-binary/bloodjet-app");
+  const out =
+    process.platform === "win32" && !o.cross && !rawOut.toLowerCase().endsWith(".exe") ? rawOut + ".exe" : rawOut;
   const entry = resolve(o.root, ".bloodjet/binary-entry.ts");
   const keys = scanDist(o.distDir);
   if (!keys.includes("/index.html")) throw new Error(`binary target: missing /index.html in ${o.distDir}`);

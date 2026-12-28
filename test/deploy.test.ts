@@ -464,9 +464,10 @@ test("binary target compiles standalone executable serving live islands, streami
   const runDir = resolve(import.meta.dir, ".bin-run-" + Bun.randomUUIDv7());
   temps.push(runDir);
   await mkdir(runDir, { recursive: true });
-  const binPath = resolve(runDir, "app");
-  await Bun.write(binPath, Bun.file(resolve(dir, "dist-binary/app")));
-  await chmod(binPath, 0o755);
+  const exeExt = process.platform === "win32" ? ".exe" : "";
+  const binPath = resolve(runDir, "app" + exeExt);
+  await Bun.write(binPath, Bun.file(resolve(dir, "dist-binary/app" + exeExt)));
+  if (process.platform !== "win32") await chmod(binPath, 0o755);
 
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = probe.port!;
@@ -629,7 +630,8 @@ test("CLI bloodjet build --target runs all five targets and rejects unknown targ
 
   // 5. binary (both default "." and explicit ".")
   expect(runCli(["build", "--target", "binary"]).exitCode).toBe(0);
-  expect(existsSync(resolve(dir, "dist-binary/bloodjet-app"))).toBe(true);
+  const exeExt = process.platform === "win32" ? ".exe" : "";
+  expect(existsSync(resolve(dir, "dist-binary/bloodjet-app" + exeExt))).toBe(true);
 }, 25000);
 
 test("native <Personal> pages route to function in Vercel config.json, work in binary, and fail --target static", async () => {

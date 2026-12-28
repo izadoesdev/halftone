@@ -66,8 +66,12 @@ test("rejects invalid routes and unsafe assets without replacing the last good b
     await expect(publish(root)).rejects.toThrow(/route/);
   }
   await write(".hidden", "private");
-  await Bun.$`ln -s ${import.meta.path} ${root + "/other.txt"}`;
-  for (const src of ["./.hidden", "./../bloodjet.test.ts", "./other.txt"]) {
+  const badAssets = ["./.hidden", "./../bloodjet.test.ts"];
+  if (!skipIfNoSymlinks("bloodjet unsafe symlink asset")) {
+    await Bun.$`ln -s ${import.meta.path} ${root + "/other.txt"}`;
+    badAssets.push("./other.txt");
+  }
+  for (const src of badAssets) {
     await site(`<a download href="${src}">Download</a>`);
     await expect(publish(root)).rejects.toThrow("inside the site");
   }

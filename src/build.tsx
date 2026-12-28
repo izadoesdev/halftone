@@ -373,9 +373,9 @@ async function bundle(
   }
   const urls = [...eager].map((p) => pub + p.slice(2));
   if (css) urls.unshift(pub + css.slice(2));
-  const inputs = new Set(Object.keys(metafile.inputs).map((n) => resolve(n)));
+  const inputs = new Set(Object.keys(metafile.inputs).map((n) => resolve(n).replaceAll("\\", "/")));
   if (options?.usedTailwind) {
-    for (const dep of options.usedTailwind.deps) inputs.add(dep);
+    for (const dep of options.usedTailwind.deps) inputs.add(dep.replaceAll("\\", "/"));
   }
   return { urls, files, inputs, tailwind: options?.usedTailwind?.value };
 }
@@ -421,7 +421,7 @@ export async function compile(
       ? config.localAssetPrefix + url.slice(config.publicAssetPrefix.length)
       : url;
   const next = cache && createBuildCache();
-  const updates = changed ? [...changed] : [];
+  const updates = changed ? [...changed].map((p) => p.replaceAll("\\", "/")) : [];
   const before = changed && cache;
   const normRoot = root.replaceAll("\\", "/");
   const reusePublic =
@@ -588,10 +588,10 @@ export async function compile(
               );
       if (built !== old) {
         for (const [assetPath, blob] of cssAssets.files) built.files.set(assetPath, blob);
-        for (const inputPath of cssAssets.inputs) built.inputs.add(inputPath);
+        for (const inputPath of cssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
         if (usedTailwind.value) {
           built.tailwind = true;
-          for (const dep of usedTailwind.deps) built.inputs.add(dep);
+          for (const dep of usedTailwind.deps) built.inputs.add(dep.replaceAll("\\", "/"));
         }
       }
       next?.bundles.set(key, built);
@@ -940,7 +940,7 @@ export async function compile(
     for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
       const relPath = path.replaceAll("\\", "/").slice(normRoot.length);
       const key = hash(mode + ":" + relPath + (suffix ?? ""));
-      const entryFile = `${root}/.bloodjet-island-${key}.js`;
+      const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
       islandEntries.push(entryFile);
       keyByEntry.set(entryFile, key);
       Object.assign(islandCode, bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key]));
@@ -1001,9 +1001,9 @@ export async function compile(
           islandFiles.set(assetPath, blob);
           files.set(assetPath, blob);
         }
-        const islandInputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name)));
-        for (const inputPath of islandCssAssets.inputs) islandInputs.add(inputPath);
-        for (const dep of islandTw.deps) islandInputs.add(dep);
+        const islandInputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name).replaceAll("\\", "/")));
+        for (const inputPath of islandCssAssets.inputs) islandInputs.add(inputPath.replaceAll("\\", "/"));
+        for (const dep of islandTw.deps) islandInputs.add(dep.replaceAll("\\", "/"));
         manifest.islands = islandMap;
         next?.bundles.set(cacheKey, {
           urls: [JSON.stringify(islandMap)],
@@ -1167,10 +1167,24 @@ export async function publish(
     if (!files.has(manifestPath)) await Bun.write(temp + manifestPath, "");
     await mkdir(dirname(dist), { recursive: true });
     if (replace) {
-      try {
-        await rename(dist, temp + "-previous");
-      } catch (err) {
-        if ((err as Bun.SystemError)?.code !== "EXDEV") throw err;
+      let moved = false;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          await rename(dist, temp + "-previous");
+          moved = true;
+          break;
+        } catch (err) {
+          const code = (err as Bun.SystemError)?.code;
+          if (code === "EXDEV") break;
+          if ((code === "EPERM" || code === "EBUSY") && process.platform === "win32" && attempt < 4) {
+            await Bun.sleep(25 * (attempt + 1));
+            continue;
+          }
+          if ((code === "EPERM" || code === "EBUSY") && process.platform === "win32") break;
+          throw err;
+        }
+      }
+      if (!moved) {
         await cp(dist, temp + "-previous", { recursive: true });
         await rm(dist, { recursive: true, force: true });
       }
@@ -1178,8 +1192,13 @@ export async function publish(
     try {
       await rename(temp, dist);
     } catch (error) {
-      if (replace) await rename(temp + "-previous", dist);
-      throw error;
+      const code = (error as Bun.SystemError)?.code;
+      if ((code === "EPERM" || code === "EBUSY") && process.platform === "win32") {
+        await cp(temp, dist, { recursive: true });
+      } else {
+        if (replace) await rename(temp + "-previous", dist);
+        throw error;
+      }
     }
     if (replace) {
       await preservePrevAssets(root, temp + "-previous", files, config.localAssetPrefix);

@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { asset, httpCache, prepare } from "../src/delivery";
+import { rmSafe } from "./_platform";
 
 let root: string;
 const data = JSON.stringify({ countries: Array(240).fill("Palestine") });
@@ -8,11 +12,11 @@ const request = (accept: string, match?: string) =>
     headers: { "Accept-Encoding": accept, ...(match && { "If-None-Match": match }) },
   });
 
-beforeEach(async () => {
-  root = (await Bun.$`mktemp -d`.text()).trim();
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "bj-deliv-"));
 });
 afterEach(async () => {
-  await Bun.$`rm -rf ${root}`;
+  await rmSafe(root);
 });
 
 test("negotiates the prepared snapshot, including weighted and excluded encodings", async () => {
@@ -21,7 +25,7 @@ test("negotiates the prepared snapshot, including weighted and excluded encoding
   await prepare(root, new Map([["/world.geojson", file]]));
   const get = await asset(httpCache(root), file, { "Content-Type": file.type, "Cache-Control": "no-cache" });
   const missing = await asset(httpCache(root), file, { "Content-Type": file.type }, 404);
-  await Bun.$`rm -rf ${root}`;
+  await rmSafe(root);
   for (const [accept, expected] of [
     ["GZip, BR", "br"],
     ["br;q=0.3, gzip;q=0.8", "gzip"],

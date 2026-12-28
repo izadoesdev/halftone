@@ -1,4 +1,5 @@
-import { CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
+import { resolve } from "node:path";
+import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -26,9 +27,9 @@ let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
 
 beforeEach(() => {
-  root = import.meta.dir + "/.mw-sec-" + Bun.randomUUIDv7();
+  root = resolve(import.meta.dir, ".mw-sec-" + Bun.randomUUIDv7());
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 async function rawHttp(port: number, rawRequest: string) {
   let buf = "";
