@@ -1,4 +1,3 @@
-import { assertEndpointMethodNames } from "./live";
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { h, isValidElement, type ComponentChildren, type ComponentType } from "preact";
@@ -24,6 +23,8 @@ import {
   type RouteSegment,
 } from "./route-match";
 import {
+  assertEndpointMethodNames,
+  validateLayoutExports,
   validatePageExports,
   validateSpecialRouteName,
   validateUnusedRouteFiles,
@@ -705,6 +706,7 @@ export async function compileFileRoutes(
     if (node.files.layout) {
       const mod = (await import(node.files.layout)) as { default?: unknown; meta?: Metadata };
       const id = relPath(node.files.layout);
+      validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
       if (typeof mod.default !== "function") {
         throw new Error(`Layout "${id}" must default-export a component`);
       }
@@ -854,7 +856,7 @@ export async function compileFileRoutes(
       const routeFile = node.files.route;
       const rel = relPath(routeFile);
       const mod = (await import(routeFile)) as Record<string, unknown>;
-      assertEndpointMethodNames(Object.keys(mod), rel);
+      assertEndpointMethodNames(Object.keys(mod), rel, typeof mod.default === "function");
       const handlers: FileEndpoint["handlers"] = {};
       const allowed: string[] = [];
       for (const verb of HTTP_METHODS) {

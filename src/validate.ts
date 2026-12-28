@@ -99,6 +99,8 @@ const PAGE_KEYS = new Set(
 );
 
 const PAGE_EXPORTS = new Set([...PAGE_KEYS, "default", "live", "staticParams", "dynamicParams"]);
+const LAYOUT_EXPORTS = new Set(["default", "meta"]);
+const SKIP_NON_ROUTE = /\.(?:test|spec|stories)\.[^./]+$|\.d\.ts$/i;
 const META_KEYS = new Set("title description robots canonical openGraph twitter icons lang dir jsonLd".split(" "));
 const SITE_RENAMES: Record<string, string> = {
   baseUrl: "origin",
@@ -160,7 +162,50 @@ export function validateSiteKeys(site: unknown, entry: string, allowOmittedPages
   }
 }
 
-export function validateProjectLayout(root: string, site: Site, hasRoutes: boolean): void {
+export function collectReachable(
+  entryFiles: readonly string[],
+  root: string,
+): { seen: Set<string>; unresolved: boolean } {
+  const tp = new Bun.Transpiler({ loader: "tsx" });
+  const seen = new Set<string>();
+  const q = entryFiles.map((f) => resolve(f));
+  const normR = resolve(root);
+  let unresolved = false;
+  while (q.length) {
+    const f = q.pop()!;
+    if (seen.has(f)) continue;
+    seen.add(f);
+    let src: string;
+    try {
+      src = readFileSync(f, "utf8");
+    } catch {
+      continue;
+    }
+    const dir = dirname(f);
+    for (const imp of tp.scanImports(src)) {
+      if (imp.path.startsWith("node:") || imp.path.startsWith("bun:")) continue;
+      try {
+        const res = Bun.resolveSync(imp.path, dir);
+        if (res.startsWith(normR) && !res.includes("/node_modules/") && /\.[cm]?[jt]sx?$/.test(res)) q.push(res);
+      } catch {
+        unresolved = true;
+      }
+    }
+  }
+  return { seen, unresolved };
+}
+
+function suggestedRoutePath(dir: string, relFile: string): string {
+  const prefix = dir.startsWith("src/") ? "src/routes/" : "routes/";
+  if (dir === "app" || dir === "src/app") return prefix + relFile;
+  const clean = relFile.replace(/\.(?:tsx|jsx|ts|js)$/, "");
+  const ext = relFile.slice(clean.length);
+  if (clean === "index") return `${prefix}page${ext}`;
+  if (clean.endsWith("/index")) return `${prefix}${clean.slice(0, -6)}/page${ext}`;
+  return `${prefix}${clean}/page${ext}`;
+}
+
+export function validateProjectLayout(root: string, site: Site, entryFiles: readonly string[] = []): void {
   if (!site.middleware) {
     for (const rel of ["middleware.ts", "src/middleware.ts"]) {
       if (statSync(join(root, rel), { throwIfNoEntry: false })?.isFile()) {
@@ -168,22 +213,36 @@ export function validateProjectLayout(root: string, site: Site, hasRoutes: boole
       }
     }
   }
-  if (!hasRoutes && !site.pages?.length) {
-    for (const [dir, glob] of [
-      ["app", "**/page.{tsx,ts,jsx,js}"],
-      ["src/app", "**/page.{tsx,ts,jsx,js}"],
-      ["pages", "**/*.{tsx,jsx}"],
-      ["src/pages", "**/*.{tsx,jsx}"],
-    ] as const) {
-      const abs = join(root, dir);
-      if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) continue;
-      for (const raw of new Bun.Glob(glob).scanSync({ cwd: abs })) {
-        const f = raw.replaceAll("\\", "/");
-        if (!f.split("/").some((s) => s[0] === "_" || s[0] === ".")) {
-          throw new Error(`Found route file "${dir}/${f}" — Bloodjet reads file routes from routes/ (or src/routes/).`);
-        }
-      }
+  const found: { dir: string; f: string; abs: string }[] = [];
+  for (const [dir, glob] of [
+    ["app", "**/page.{tsx,ts,jsx,js}"],
+    ["src/app", "**/page.{tsx,ts,jsx,js}"],
+    ["pages", "**/*.{tsx,jsx}"],
+    ["src/pages", "**/*.{tsx,jsx}"],
+  ] as const) {
+    const abs = join(root, dir);
+    if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const raw of new Bun.Glob(glob).scanSync({ cwd: abs })) {
+      const f = raw.replaceAll("\\", "/");
+      if (SKIP_NON_ROUTE.test(f)) continue;
+      if (!f.split("/").some((s) => s[0] === "_" || s[0] === ".")) found.push({ dir, f, abs: resolve(abs, f) });
     }
+  }
+  if (!found.length) return;
+  const { seen, unresolved } = collectReachable(entryFiles, root);
+  if (unresolved) return;
+  const hasPages = (site.pages?.length ?? 0) > 0;
+  for (const { dir, f, abs } of found) {
+    if (seen.has(abs)) continue;
+    const target = suggestedRoutePath(dir, f);
+    if (!hasPages) {
+      throw new Error(
+        `Found route file "${dir}/${f}" — Bloodjet reads file routes from routes/. Move it to "${target}".`,
+      );
+    }
+    console.warn(
+      `[bloodjet] Unused file "${dir}/${f}" — Bloodjet reads file routes from routes/. Move it to "${target}" if it is meant to be a route.`,
+    );
   }
 }
 
@@ -203,30 +262,10 @@ export function validateUnusedRouteFiles(
 ): void {
   if (!candidates.length) return;
   const tp = new Bun.Transpiler({ loader: "tsx" });
-  const seen = new Set<string>(),
-    q = [...entryFiles],
-    normR = resolve(root);
-  while (q.length) {
-    const f = q.pop()!;
-    if (seen.has(f)) continue;
-    seen.add(f);
-    let src: string;
-    try {
-      src = readFileSync(f, "utf8");
-    } catch {
-      continue;
-    }
-    const dir = dirname(f);
-    for (const imp of tp.scanImports(src)) {
-      if (!imp.path.startsWith(".")) continue;
-      try {
-        const res = Bun.resolveSync(imp.path, dir);
-        if (res.startsWith(normR) && !res.includes("/node_modules/") && /\.[cm]?[jt]sx?$/.test(res)) q.push(res);
-      } catch {}
-    }
-  }
+  const { seen, unresolved } = collectReachable(entryFiles, root);
+  if (unresolved) return;
   for (const c of candidates) {
-    if (seen.has(c.fullPath)) continue;
+    if (SKIP_NON_ROUTE.test(c.fullPath) || seen.has(resolve(c.fullPath))) continue;
     let src: string;
     try {
       src = readFileSync(c.fullPath, "utf8");
@@ -251,6 +290,21 @@ export function validatePageExports(mod: Record<string, unknown>, rel: string, h
   }
 }
 
+export function validateLayoutExports(mod: Record<string, unknown>, rel: string, httpMethods: readonly string[]): void {
+  for (const k of Object.keys(mod)) {
+    if (LAYOUT_EXPORTS.has(k)) continue;
+    if (PAGE_EXPORTS.has(k)) {
+      throw new Error(`Layout "${rel}" cannot export "${k}". Export "${k}" from page.tsx instead.`);
+    }
+    if (httpMethods.includes(k)) {
+      throw new Error(`Layout "${rel}" exports HTTP handler "${k}". Use route.ts.`);
+    }
+    if (/^[A-Z]/.test(k)) continue;
+    const h = HOOK_RENAMES[k] ?? nearestName(k, LAYOUT_EXPORTS, 2);
+    if (h) throw new Error(`Unknown layout export "${k}" in "${rel}". Use "${h}".`);
+  }
+}
+
 export function checkNestedDocTags(bodyHtml: string, pagePath: string): void {
   if (!/<(?:html|head|body|title)[\s>]/i.test(bodyHtml)) return;
   const bad = /<(html|head|body|title)(?=[\s>])/i.exec(
@@ -263,4 +317,72 @@ export function checkNestedDocTags(bodyHtml: string, pagePath: string): void {
       ? `Page "${pagePath}" rendered <title> inside body. Set titles via meta: { title }.`
       : `Page "${pagePath}" rendered <${tag}> inside layout or body. Bloodjet renders <html>, <head>, and <body>.`,
   );
+}
+
+const HTTP_VERB_SET = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const TYPO_VERBS: Record<string, string> = {
+  DEL: "DELETE",
+  DELET: "DELETE",
+  DELTE: "DELETE",
+  DELEET: "DELETE",
+  PACH: "PATCH",
+  PTACH: "PATCH",
+  OPTION: "OPTIONS",
+  OPTONS: "OPTIONS",
+  OPTINS: "OPTIONS",
+  POTS: "POST",
+  POSTS: "POST",
+  GEET: "GET",
+  GETS: "GET",
+  PUTS: "PUT",
+};
+
+/** Reject misspelled, lowercase, or default-only HTTP method exports in api/** and routes/** at build time. */
+export function assertEndpointMethodNames(exportedNames: Iterable<string>, file: string, defaultFnOnly = false): void {
+  const names = [...exportedNames];
+  if (defaultFnOnly && names.length === 1 && names[0] === "default") {
+    throw new Error(
+      `API route "${file}" exports only default. Export named HTTP methods instead (GET, POST, PUT, PATCH, DELETE, OPTIONS).`,
+    );
+  }
+  for (const name of names) {
+    if (HTTP_VERB_SET.has(name) || name === "HEAD") continue;
+    const upper = name.toUpperCase();
+    if (HTTP_VERB_SET.has(upper) || upper === "HEAD") {
+      throw new Error(`Invalid HTTP method export "${name}" in "${file}": use uppercase "${upper}"`);
+    }
+    if (/^[A-Z]{3,}$/.test(name)) {
+      const direct = TYPO_VERBS[name] ?? nearestName(name, HTTP_VERB_SET, 1);
+      if (direct) {
+        throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${direct}"?`);
+      }
+    } else if (TYPO_VERBS[upper] && name.length >= 4) {
+      throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${TYPO_VERBS[upper]}"?`);
+    }
+  }
+}
+
+/** Reject unimported api/*.ts files whose sole export is a default function (certainly meant as a handler). */
+export async function validateDefaultOnlyApiFiles(
+  candidates: readonly { abs: string; name: string }[],
+  entryFiles: readonly string[],
+  root: string,
+): Promise<void> {
+  if (!candidates.length) return;
+  const { seen, unresolved } = collectReachable(entryFiles, root);
+  if (unresolved) return;
+  for (const { abs, name } of candidates) {
+    if (SKIP_NON_ROUTE.test(name) || /(?:^|\/)_/.test(name) || seen.has(resolve(abs))) continue;
+    let mod: Record<string, unknown>;
+    try {
+      mod = (await import(abs)) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (typeof mod.default === "function") {
+      throw new Error(
+        `API route "${name}" exports only default. Export named HTTP methods instead (GET, POST, PUT, PATCH, DELETE, OPTIONS).`,
+      );
+    }
+  }
 }

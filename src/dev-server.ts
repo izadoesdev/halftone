@@ -482,7 +482,14 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const devPath = (site.config()?.basePath ?? "") + devScript;
     return new Response(
       `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML((devObs?.devErrPrefix(error) ?? "") + formatted)}</pre><script type="module" src="${devPath}"></script>`,
-      { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
+      {
+        status: 500,
+        headers: {
+          "Content-Type": "text/html;charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
     );
   }
 

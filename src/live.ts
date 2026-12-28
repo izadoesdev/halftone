@@ -104,7 +104,8 @@ type Handler = (
 /** A pattern with :name single-segment and *name catch-all segments, such as /shows/:city/ or /docs/*slug/. */
 export type Route = { path: string; methods: Record<string, Handler>; allow?: string; page?: boolean };
 
-const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+const NS = "X-Content-Type-Options";
+const noStore = { "Cache-Control": "no-store", [NS]: "nosniff" };
 const ctrlFlow = (v: unknown, s?: StatusResponder) => (v instanceof Response ? v : s?.(v));
 const emptyLocals: Record<string, unknown> = Object.freeze({});
 const emptyParams: Params = {};
@@ -565,7 +566,7 @@ function shared(
         const htmlHeaders = new Headers({
           "Content-Type": "text/html;charset=utf-8",
           ...cdn,
-          "X-Content-Type-Options": "nosniff",
+          [NS]: "nosniff",
           "Referrer-Policy": "strict-origin-when-cross-origin",
           "X-Frame-Options": "SAMEORIGIN",
           ...(opts.preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
@@ -582,7 +583,7 @@ function shared(
           const baseMd: Record<string, string> = {
             "Content-Type": "text/markdown; charset=utf-8",
             ...cdn,
-            "X-Content-Type-Options": "nosniff",
+            [NS]: "nosniff",
             "X-Markdown-Tokens": String(estimateTokens(mdText)),
             Vary: opts.varyHeader,
             Link: markdownLinkHeader(canonical, config.basePath, opts.llmsPath),
@@ -609,7 +610,7 @@ function shared(
               const h = new Headers({
                 "Content-Type": "text/html;charset=utf-8",
                 "Cache-Control": "private, no-store",
-                "X-Content-Type-Options": "nosniff",
+                [NS]: "nosniff",
               });
               if (personalExtra) setHeaders(h, personalExtra);
               return new Response(null, { status: 200, headers: h });
@@ -1318,10 +1319,7 @@ function buildEndpointMethods(
 ): Route["methods"] {
   const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
   const prefetchNoContent = () =>
-    new Response(null, {
-      status: 204,
-      headers: { "Cache-Control": "no-store", Vary: "X-Bloodjet-Prefetch, Sec-Purpose" },
-    });
+    new Response(null, { status: 204, headers: { ...noStore, Vary: "X-Bloodjet-Prefetch, Sec-Purpose" } });
   const methods: Route["methods"] = {};
   for (const verb of verbs) {
     const handler = typeof handlers[verb] === "function" ? handlers[verb] : undefined;
@@ -1331,10 +1329,19 @@ function buildEndpointMethods(
     const invoke = handler
       ? (request: Request, cur: RequestContext, flush: boolean) => {
           const fin = (r: unknown) => {
-            const sent = flush
-              ? cur.send((ctrlFlow(r, toStatus) ?? r) as Response)
-              : ((ctrlFlow(r, toStatus) ?? r) as Response);
-            return hasNav ? softNavRedirect(sent, request) : sent;
+            const raw = ctrlFlow(r, toStatus) ?? r;
+            if (!(raw instanceof Response)) return raw as Response;
+            let out = flush ? cur.send(raw) : raw;
+            if (hasNav) out = softNavRedirect(out, request);
+            if (out.status !== 101 && !out.headers.has(NS)) {
+              try {
+                out.headers.set(NS, "nosniff");
+              } catch {
+                out = new Response(out.body, out);
+                out.headers.set(NS, "nosniff");
+              }
+            }
+            return out;
           };
           const onErr = (e: unknown) => {
             const c = ctrlFlow(e, toStatus);
@@ -1384,7 +1391,7 @@ function buildEndpointMethods(
             ),
           );
         }
-      : () => new Response(null, { status: 405, headers: { Allow: allowHeader, "X-Content-Type-Options": "nosniff" } });
+      : () => new Response(null, { status: 405, headers: { Allow: allowHeader, [NS]: "nosniff" } });
   }
   return methods;
 }
@@ -1392,70 +1399,6 @@ const API_STATIC_SEG = /^[a-zA-Z0-9._-]+$/;
 const API_PARAM_SEG = /^(?:\[\[(\.\.\.)?([a-zA-Z]\w*)\]\]|\[(\.\.\.)?([a-zA-Z]\w*)\])$/;
 const SKIP_ROUTE_FILE = /\.(?:test|spec)\.[^./]+$|\.d\.ts$/i;
 const HTTP_VERB_SET = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
-const TYPO_VERBS: Record<string, string> = {
-  DEL: "DELETE",
-  DELET: "DELETE",
-  DELTE: "DELETE",
-  DELEET: "DELETE",
-  PACH: "PATCH",
-  PTACH: "PATCH",
-  OPTION: "OPTIONS",
-  OPTONS: "OPTIONS",
-  OPTINS: "OPTIONS",
-  POTS: "POST",
-  POSTS: "POST",
-  GEET: "GET",
-  GETS: "GET",
-  PUTS: "PUT",
-};
-
-function editDist1(a: string, b: string): boolean {
-  const d = Math.abs(a.length - b.length);
-  if (d > 1) return false;
-  let i = 0,
-    j = 0,
-    edits = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      i++;
-      j++;
-      continue;
-    }
-    if (++edits > 1) return false;
-    if (a.length > b.length) i++;
-    else if (b.length > a.length) j++;
-    else {
-      i++;
-      j++;
-    }
-  }
-  return edits + (a.length - i) + (b.length - j) <= 1;
-}
-
-/** Reject misspelled or lowercase HTTP method exports in api/** and routes/** at build time. */
-export function assertEndpointMethodNames(exportedNames: Iterable<string>, file: string): void {
-  for (const name of exportedNames) {
-    if (HTTP_VERB_SET.has(name) || name === "HEAD") continue;
-    const upper = name.toUpperCase();
-    if (HTTP_VERB_SET.has(upper) || upper === "HEAD") {
-      throw new Error(`Invalid HTTP method export "${name}" in "${file}": use uppercase "${upper}"`);
-    }
-    if (/^[A-Z]{3,}$/.test(name)) {
-      const direct = TYPO_VERBS[name];
-      if (direct) {
-        throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${direct}"?`);
-      }
-      for (const verb of HTTP_VERB_SET) {
-        if (editDist1(name, verb)) {
-          throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${verb}"?`);
-        }
-      }
-    } else if (TYPO_VERBS[upper] && name.length >= 4) {
-      throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${TYPO_VERBS[upper]}"?`);
-    }
-  }
-}
-
 let tsScanner: Bun.Transpiler | undefined;
 function scanFileExports(absPath: string): string[] {
   const code = readFileSync(absPath, "utf8");
@@ -1514,7 +1457,11 @@ const sameDir = (a: string, b: string) => {
   }
 };
 
-export function scanEndpoints(root: string, srcDir: string) {
+export function scanEndpoints(
+  root: string,
+  srcDir: string,
+  validateExports?: (names: readonly string[], file: string, abs: string) => void,
+) {
   const dirs = sameDir(root, srcDir) ? [srcDir] : [root, srcDir];
   const found: { dir: string; name: string; routePath: string }[] = [];
   const seen = new Map<string, string>();
@@ -1522,8 +1469,9 @@ export function scanEndpoints(root: string, srcDir: string) {
     for (const rawName of [...new Bun.Glob("api/**/*.ts").scanSync({ cwd: dir, dot: true })].sort()) {
       const name = rawName.replaceAll("\\", "/");
       if (SKIP_ROUTE_FILE.test(name)) continue;
-      const exported = scanFileExports(join(dir, name));
-      assertEndpointMethodNames(exported, name);
+      const abs = join(dir, name);
+      const exported = scanFileExports(abs);
+      validateExports?.(exported, name, abs);
       if (!exported.some((e) => HTTP_VERB_SET.has(e))) continue;
       const routePath = parseEndpointPath(name);
       const shape = endpointShape(routePath);

@@ -488,7 +488,7 @@ function compileTargetRule(
   const pattern = compilePattern(rule.from);
   return {
     pattern,
-    exact: !pattern.params.length && rule.from !== "/",
+    exact: !pattern.params.some((p) => p.wild) && rule.from !== "/",
     to: tpl,
     external,
     expectedOrigin,
@@ -788,7 +788,9 @@ export function finalizeMiddlewareResponse(
   hasCredentials: boolean,
   cookiesTouched: boolean,
 ): { response: Response; isPublic: boolean } {
+  if (!res) throw new Error("Site.middleware returned nothing. Return a Response or `await next()`.");
   const headers = new Headers(res.headers);
+  if (!headers.has("x-content-type-options")) headers.set("X-Content-Type-Options", "nosniff");
   for (const c of setCookies) headers.append("Set-Cookie", c);
   const hasSetCookie = setCookies.length > 0 || headers.getSetCookie().length > 0;
   const cc = headers.get("cache-control") ?? "";

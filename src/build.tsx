@@ -608,9 +608,21 @@ export async function compile(
   } = await loadSite(directory, !!cache);
   const valMod = await import("./validate");
   if (siteEntry) valMod.validateSiteKeys((await import(siteEntry)).default, siteEntry, Boolean(routesDir));
-  valMod.validateProjectLayout(root, site, Boolean(routesDir));
   const mwProtects = Boolean(site.middleware && !isPublicMiddleware(site.middleware));
-  const legacyEps = scanEndpoints(root, srcDir);
+  const defaultOnlyApi: { abs: string; name: string }[] = [];
+  const legacyEps = scanEndpoints(root, srcDir, (names, file, abs) => {
+    valMod.assertEndpointMethodNames(names, file);
+    if (names.length === 1 && names[0] === "default") defaultOnlyApi.push({ abs, name: file });
+  });
+  const layoutEntries: string[] = [];
+  if (siteEntry) layoutEntries.push(siteEntry);
+  for (const ep of legacyEps) layoutEntries.push(resolve(ep.dir, ep.name));
+  if (routesDir) {
+    for (const f of new Bun.Glob("**/*.{tsx,ts,jsx,js}").scanSync({ cwd: routesDir }))
+      layoutEntries.push(resolve(routesDir, f));
+  }
+  valMod.validateProjectLayout(root, site, layoutEntries);
+  await valMod.validateDefaultOnlyApiFiles(defaultOnlyApi, layoutEntries, root);
   const toLocalKey = (url: string) =>
     url.startsWith(config.publicAssetPrefix)
       ? config.localAssetPrefix + url.slice(config.publicAssetPrefix.length)
