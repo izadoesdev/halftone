@@ -161,17 +161,23 @@ function resolvePrefetchRules(
   const { site, config, fileRoutes, rawSitePages } = loadedSite;
   if (site.prefetch === false) return "";
   const scan = fileRoutes?.scan;
-  if (!scan || scan.treeVersion <= 0 || rawSitePages.length || legacyEps.length) return undefined;
-  const key = `${scan.treeVersion}:${config.basePath}:${config.trailingSlash}:${String(site.prefetch ?? "")}`;
-  if (cache?.prefetchCache?.key === key) {
-    if (next) next.prefetchCache = cache.prefetchCache;
-    return cache.prefetchCache.rules;
+  const eps = [
+    ...(fileRoutes?.lazy ? fileRoutes.lazy.discoveredEndpoints : (fileRoutes?.endpoints.map((e) => e.path) ?? [])),
+    ...legacyEps.map((e) => e.routePath),
+  ];
+  if (scan && scan.treeVersion > 0 && !rawSitePages.length && !legacyEps.length) {
+    const key = `${scan.treeVersion}:${config.basePath}:${config.trailingSlash}:${String(site.prefetch ?? "")}`;
+    if (cache?.prefetchCache?.key === key) {
+      if (next) next.prefetchCache = cache.prefetchCache;
+      return cache.prefetchCache.rules;
+    }
+    const rec = { key, rules: prefetchLinks(site, config, eps, scan.discoveredPaths) };
+    if (cache) cache.prefetchCache = rec;
+    if (next) next.prefetchCache = rec;
+    return rec.rules;
   }
-  const eps = fileRoutes?.lazy ? fileRoutes.lazy.discoveredEndpoints : (fileRoutes?.endpoints.map((e) => e.path) ?? []);
-  const rec = { key, rules: prefetchLinks(site, config, eps, scan.discoveredPaths) };
-  if (cache) cache.prefetchCache = rec;
-  if (next) next.prefetchCache = rec;
-  return rec.rules;
+  if (fileRoutes?.lazy) return undefined;
+  return prefetchLinks(site, config, eps, undefined);
 }
 
 const PARTIAL_MAP_KEYS = ["bundles", "styleEntries", "refreshEntries", "pages", "pageMeta", "markdown"] as const;

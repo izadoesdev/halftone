@@ -236,15 +236,20 @@ export async function createPageStyles(options: {
 
   let rootsSig = "";
   let runtimeSig = "";
+  let lastPageCount = -1;
   let discovered: DiscoveredStyles = { byEntry: new Map(), modules: new Map(), dynamic: { plain: [], modules: [] } };
   const refreshDiscovered = async () => {
-    const roots = collectRoots();
     const rt = getRuntimeLoadedCss(options.root);
-    const sig = roots.join("|");
     const rtSig = `${rt.modules.size}:${rt.plain.size}`;
-    if (sig === rootsSig && rtSig === runtimeSig) return discovered;
-    rootsSig = sig;
+    const pageCount = site.pages?.length ?? 0;
+    if (pageCount === lastPageCount && rtSig === runtimeSig) return discovered;
+    const prevRtSig = runtimeSig;
+    const roots = collectRoots();
+    const sig = roots.join("|");
+    lastPageCount = pageCount;
     runtimeSig = rtSig;
+    if (sig === rootsSig && rtSig === prevRtSig) return discovered;
+    rootsSig = sig;
     discovered = await discoverServerStyles(roots, assets, options.getCache(), options.root);
     return discovered;
   };
