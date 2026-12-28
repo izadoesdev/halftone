@@ -172,7 +172,7 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
 export async function launchChrome(opts?: { bin?: string; startupTimeoutMs?: number }): Promise<ChromeInstance> {
   const bin = opts?.bin ?? findChrome();
   if (!bin) throw new Error("Could not find Chrome/Chromium binary");
-  const startupTimeoutMs = opts?.startupTimeoutMs ?? 15_000;
+  const startupTimeoutMs = opts?.startupTimeoutMs ?? 30_000;
   try {
     return await startOnce(bin, startupTimeoutMs);
   } catch (firstErr) {

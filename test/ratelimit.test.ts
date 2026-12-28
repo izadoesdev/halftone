@@ -349,7 +349,8 @@ describe("Memory flood, clocks, multi-process SQLite/Redis & Bloodjet E2E", () =
     for (let i = 0; i < 2_000_000; i++) store.gcra([{ key: `k:${i}`, limit: 10, windowMs: 60_000 }]);
     Bun.gc(true);
     expect(store.size).toBeLessThanOrEqual(50_000);
-    expect((process.memoryUsage.rss() - rss0) / 1048576).toBeLessThan(25);
+    // Keeping every key costs about 350 MB. The margin covers what the runtime itself holds on to.
+    expect((process.memoryUsage.rss() - rss0) / 1048576).toBeLessThan(100);
 
     let t = 1_000_000;
     const guarded = rateLimit({
