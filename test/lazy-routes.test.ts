@@ -367,3 +367,75 @@ test("lazy scan.allFiles includes nested route files so imported default-only ap
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("lazy routes/: unknown 404 URLs never compile unrelated routes while custom 404, dynamic routes, and slash redirects still work", async () => {
+  const dir = join(import.meta.dir, ".lazy-404-" + Bun.randomUUIDv7());
+  mkdirSync(join(dir, "routes", "blog", "[slug]"), { recursive: true });
+  for (let i = 1; i <= 30; i++) mkdirSync(join(dir, "routes", `p${i}`), { recursive: true });
+  let srv: ReturnType<typeof dev> | undefined;
+  let releaseBarrier!: () => void;
+  const barrier = new Promise<void>((r) => (releaseBarrier = r));
+  (globalThis as Record<string, unknown>).__bj404Barrier = barrier;
+  (globalThis as Record<string, unknown>).__bj404Loaded = [];
+  try {
+    writeFileSync(join(dir, "routes/page.tsx"), "export default () => <h1>Home</h1>;\n");
+    writeFileSync(join(dir, "routes/not-found.tsx"), "export default () => <h1>Custom Missing</h1>;\n");
+    writeFileSync(
+      join(dir, "routes/blog/[slug]/page.tsx"),
+      `((globalThis as any).__bj404Loaded).push("blog-slug");
+export function render({ params }: { params: { slug: string } }) { return <h1>Post {params.slug}</h1>; }\n`,
+    );
+    for (let i = 1; i <= 30; i++) {
+      // p1 waits on the barrier so background compilation stalls before reaching p2..p30;
+      // if /nope/ triggered full finishFg(), it would deadlock on p1!
+      const wait = i === 1 ? "await (globalThis as any).__bj404Barrier;\n" : "";
+      writeFileSync(
+        join(dir, `routes/p${i}/page.tsx`),
+        `${wait}((globalThis as any).__bj404Loaded).push("p${i}");
+export default () => <h1>Page ${i}</h1>;\n`,
+      );
+    }
+
+    srv = dev(dir, 0, { logBuilds: false });
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    // 1. Open /p2/ first (priority route)
+    const r2 = await fetch(base + "/p2/");
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toContain("Page 2");
+
+    // Release barrier after 400ms so background compilation can finish cleanly after our 404 check.
+    const timer = setTimeout(() => releaseBarrier(), 400);
+    try {
+      // 2. Hit an unknown URL /nope/ while p1 is blocked on barrier — must return custom 404 immediately without waiting for p1 or compiling p3..p30!
+      const t0 = performance.now();
+      const r404 = await fetch(base + "/nope/", { headers: { accept: "text/html" } });
+      const elapsed = performance.now() - t0;
+      expect(r404.status).toBe(404);
+      expect(await r404.text()).toContain("Custom Missing");
+      expect(elapsed).toBeLessThan(350);
+      const loadedAfter404 = [...((globalThis as Record<string, unknown>).__bj404Loaded as string[])];
+      expect(loadedAfter404).not.toContain("p1");
+      expect(loadedAfter404).not.toContain("p30");
+    } finally {
+      clearTimeout(timer);
+      releaseBarrier();
+    }
+
+    // 3. Matching dynamic route still compiles on demand
+    const rDyn = await fetch(base + "/blog/hello/");
+    expect(rDyn.status).toBe(200);
+    expect(await rDyn.text()).toContain("Post hello");
+
+    // 4. Trailing-slash redirect still compiles only its matching route
+    const rSlash = await fetch(base + "/p5", { redirect: "manual" });
+    expect(rSlash.status).toBe(308);
+    expect(rSlash.headers.get("location")).toBe("/p5/");
+  } finally {
+    releaseBarrier();
+    delete (globalThis as Record<string, unknown>).__bj404Barrier;
+    delete (globalThis as Record<string, unknown>).__bj404Loaded;
+    await srv?.stop(true);
+    await rmSafe(dir);
+  }
+}, 20000);

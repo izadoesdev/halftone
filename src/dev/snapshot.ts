@@ -163,12 +163,10 @@ export function attachLazyLifecycle(
       if (pendingTask) await pendingTask;
       return !isStale();
     };
-    let matchedByDiscovery = true;
     let forceRouteSync = false;
     if (lazy.ensurePath && lazy.hasPendingRoutes?.()) {
       const discovered = await runInGraph(() => lazy.ensurePath!(effPath));
       if (!discovered.ok) return false;
-      matchedByDiscovery = discovered.value.matched;
       forceRouteSync = discovered.value.routesChanged;
     }
 
@@ -194,8 +192,8 @@ export function attachLazyLifecycle(
 
     const matchedRoute = match(snap.routes, effPath);
     if (matchedRoute?.route.page && lazy.hasAutoIslands?.()) return finishFg();
-    if (matchedByDiscovery && (matchedRoute || (!isLive && out && snap.files.has(out)))) return !isStale();
-    return finishFg();
+    if (effPath.startsWith(snap.config.localAssetPrefix) && !snap.files.has(effPath)) return finishFg();
+    return !isStale();
   };
 }
 
