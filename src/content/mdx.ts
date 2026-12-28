@@ -282,7 +282,7 @@ function extractMdxSlots(
   const hasComps = Boolean(components && Object.keys(components).length);
   const re = new RegExp(
     [
-      `(^[ \\t]{0,3}(\`{3,}|~{3,})[^\\n]*\\n[\\s\\S]*?(?:^[ \\t]{0,3}\\2[ \\t]*(?:\\n|$)|$))`,
+      `(^[ \\t]{0,3}(\`{3,}|~{3,})[^\\n]*\\n[\\s\\S]*?(?:^[ \\t]{0,3}\\2[ \\t]*(?:\\n|$)|(?![\\s\\S])))`,
       `((\`+)(?:(?!\\4)[\\s\\S])*?\\4)`,
       `(^[ \\t]*(?:import\\s+[\\s\\S]*?\\s+from\\s+["'][^"']+["']` +
         `|export\\s+(?:default\\b|const\\b|let\\b|var\\b|function\\b))[^\\n]*)`,

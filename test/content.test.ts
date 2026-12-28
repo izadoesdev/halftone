@@ -704,3 +704,28 @@ test("defineCollection auto-emits BlogPosting JSON-LD only for blog/journal coll
   const report = await auditSite(root);
   expect(report.issues.filter((i) => i.kind === "invalid-jsonld")).toHaveLength(0);
 });
+
+test("renderMdx ignores ESM import/export, JSX comments, and component tags inside multi-line fenced code blocks", async () => {
+  const { renderMdx } = await import("../src/content/mdx");
+  const mdx = [
+    "# Guide",
+    "",
+    "```ts",
+    "// multi-line code sample",
+    'import { defineConfig } from "example/config";',
+    "export default defineConfig({",
+    "  jsx: <FakeComponent />,",
+    "  /* {/* not a jsx comment */} */",
+    "});",
+    "```",
+    "",
+    "Done.",
+  ].join("\n");
+  const out = await renderMdx(mdx, { filePath: "guide.mdx" });
+  expect(out.html).toContain("defineConfig");
+  expect(out.html).toContain("Done.");
+
+  expect(() => renderMdx('import Foo from "./foo";\n\nHello', { filePath: "bad.mdx" })).toThrow(
+    "Unsupported ESM import/export",
+  );
+});
