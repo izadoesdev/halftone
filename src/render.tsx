@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { options, type ComponentChildren, type VNode } from "preact";
 (options as { errorBoundaries?: boolean }).errorBoundaries = true;
 import { ASYNC_BAIL, renderServer } from "./ssr";
@@ -260,11 +260,92 @@ export function assertValidSite(site: unknown, entry: string, allowOmittedPages 
   }
 }
 
+const CSS_LOG_KEY = Symbol.for("bloodjet.loadedCss");
+const CSS_PLUGIN_KEY = Symbol.for("bloodjet.cssPlugin");
+const CSS_ROOT_KEY = Symbol.for("bloodjet.cssRoot");
+const CSS_GRAPH_ID = Symbol("bloodjet.cssGraph");
+
+type CssEntry = { importers: Set<string>; roots: Set<string> };
+type CssLog = { modules: Map<string, CssEntry>; plain: Map<string, CssEntry>; graphs: Map<string, symbol> };
+const normDir = (p: string) => p.replaceAll("\\", "/").replace(/\/+$/, "");
+const getCssLog = (): CssLog => {
+  const g = globalThis as Record<symbol, unknown>;
+  return (g[CSS_LOG_KEY] ??= { modules: new Map(), plain: new Map(), graphs: new Map() }) as CssLog;
+};
+
+export function clearLoadedCssForRoot(root: string): void {
+  const norm = normDir(root);
+  (globalThis as Record<symbol, unknown>)[CSS_ROOT_KEY] = norm;
+  const log = getCssLog();
+  if (log.graphs.get(norm) === CSS_GRAPH_ID) return;
+  log.graphs.set(norm, CSS_GRAPH_ID);
+  for (const map of [log.modules, log.plain]) {
+    for (const [k, e] of map) {
+      e.roots.delete(norm);
+      if (k.startsWith(norm + "/") || !e.roots.size) map.delete(k);
+    }
+  }
+}
+
+export function hasLoadedCssForRoot(root: string): boolean {
+  const norm = normDir(root);
+  const pfx = norm + "/";
+  const log = getCssLog();
+  for (const map of [log.modules, log.plain]) {
+    for (const [k, e] of map) {
+      if (e.roots.has(norm) || k.startsWith(pfx) || [...e.importers].some((i) => i.startsWith(pfx))) return true;
+    }
+  }
+  return false;
+}
+
+function enableCssModuleTracking(root: string): void {
+  const g = globalThis as Record<symbol, unknown>;
+  g[CSS_ROOT_KEY] = normDir(root);
+  if (process.browser || g[CSS_PLUGIN_KEY]) return;
+  g[CSS_PLUGIN_KEY] = true;
+  let busy = false;
+  const rec = (raw: string, imp?: string) => {
+    const clean = raw.split(/[?#]/, 1)[0]!;
+    if (!clean.endsWith(".css")) return;
+    const norm = clean.replaceAll("\\", "/");
+    const log = getCssLog();
+    const map = norm.endsWith(".module.css") ? log.modules : log.plain;
+    let e = map.get(norm);
+    if (!e) map.set(norm, (e = { importers: new Set(), roots: new Set() }));
+    const active = ((g[Symbol.for("bloodjet.build")] as { root?: string } | undefined)?.root ??
+      (g[CSS_ROOT_KEY] as string | undefined)) as string | undefined;
+    if (active) e.roots.add(normDir(active));
+    if (imp) e.importers.add(imp.replaceAll("\\", "/"));
+  };
+  Bun.plugin({
+    name: "bloodjet-css-tracker",
+    setup(build) {
+      build.onResolve({ filter: /\.css(?:[?#].*)?$/ }, ({ path, importer }) => {
+        if (busy || !importer) return;
+        busy = true;
+        try {
+          rec(Bun.resolveSync(path, dirname(importer)), importer);
+        } catch {
+        } finally {
+          busy = false;
+        }
+        return undefined;
+      });
+      build.onLoad({ filter: /\.css$/ }, ({ path }) => {
+        rec(path);
+        return undefined;
+      });
+    },
+  });
+}
+
 /** Resolve and import user site code with JSX precompilation and React compat enabled in one shared place. */
 export async function importSiteEntry(directory: string, validate = false) {
   const resolved = resolveSiteEntry(directory);
   enableJsxPrecompile();
   enableReactCompat(resolved.root);
+  enableCssModuleTracking(resolved.root);
   const key = Symbol.for("bloodjet.build");
   const g = globalThis as Record<symbol, unknown>;
   const prev = g[key] as { root?: string; dev?: boolean } | undefined;
@@ -284,6 +365,8 @@ export async function importSiteEntry(directory: string, validate = false) {
 
 export async function loadSite(directory: string, dev = false, priorityPaths?: ReadonlySet<string>) {
   const resolved = resolveSiteEntry(directory);
+  clearLoadedCssForRoot(resolved.root);
+  enableCssModuleTracking(resolved.root);
   const key = Symbol.for("bloodjet.build");
   const prev = (globalThis as Record<symbol, unknown>)[key];
   (globalThis as Record<symbol, unknown>)[key] = { root: resolved.root, dev };

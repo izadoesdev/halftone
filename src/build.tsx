@@ -18,6 +18,7 @@ import {
   errorOutputs,
   errorPages,
   filename,
+  hasLoadedCssForRoot,
   isExactLivePage,
   loadSite,
   manifestPath,
@@ -914,25 +915,28 @@ export async function compile(
       site.layout?.style ||
       Array.isArray(site.style) ||
       site.pages.some((item) => item.fonts?.length || Array.isArray(item.style)) ||
+      hasLoadedCssForRoot(root) ||
       /(?:from|import)\s+["']\./.test(entrySource),
   );
   const unmeasuredFonts = new Map<string, string>();
-  const resolvedStyleCache = needsPageStyles ? await getStyleCache() : undefined;
-  const pageStyles = needsPageStyles
-    ? await (await loadStyles()).createPageStyles({
-        root,
-        srcDir,
-        siteEntry,
-        site,
-        assets,
-        config,
-        toLocalKey,
-        files,
-        resolveStyle,
-        link: (target) => link(target),
-        getCache: () => resolvedStyleCache!,
-      })
-    : null;
+  let pageStyles: Awaited<ReturnType<typeof import("./styles").createPageStyles>> | null = null;
+  const initPageStyles = async () => {
+    const styleCache = await getStyleCache();
+    return (await loadStyles()).createPageStyles({
+      root,
+      srcDir,
+      siteEntry,
+      site,
+      assets,
+      config,
+      toLocalKey,
+      files,
+      resolveStyle,
+      link: (target) => link(target),
+      getCache: () => styleCache,
+    });
+  };
+  if (needsPageStyles) pageStyles = await initPageStyles();
 
   const og =
     site.og || site.pages.some((p) => p.og)
@@ -1013,6 +1017,7 @@ export async function compile(
         }
       }
       const entry = root + "/.bloodjet.js";
+      if (!pageStyles && hasLoadedCssForRoot(root)) pageStyles = await initPageStyles();
       const pageStyleState = pageStyles ? await pageStyles.forPage(page, layouts, bodyHtml) : null;
       const [siteUrls, pageUrls] = pageStyleState
         ? [[], []]
@@ -1108,6 +1113,7 @@ export async function compile(
         }
         const devUrls = devResult.length ? orderUrls(devResult) : undefined;
         const urls = devUrls ?? orderUrls([]);
+        if (pageStyles) await pageStyles.verifyPageCss(page.path, bodyHtml ?? "", urls);
         const inlineCss = await inlineCssFor(urls);
         return {
           urls,
@@ -1139,6 +1145,7 @@ export async function compile(
         }
         if (devResult.length) devUrls = orderUrls(devResult);
       }
+      if (pageStyles) await pageStyles.verifyPageCss(page.path, bodyHtml ?? "", devUrls ?? urls);
       const inlineCss = await inlineCssFor(devUrls ?? urls);
       return {
         urls,
@@ -1482,6 +1489,10 @@ export async function compile(
         }
         paths.set(output, info.inlineBytes);
         if (jsOnly.length) prodJsSeeds.set(output, jsOnly.map(toLocalKey));
+        if (pageStyles && route && blob) {
+          const finalHtml = await (store.get(output)?.text() ?? "");
+          await pageStyles.verifyPageCss(output.replace(/\/index\.html$/, "/") || "/", finalHtml, route.urls);
+        }
       }
     }
     for (const key of inlinedCssKeys) {

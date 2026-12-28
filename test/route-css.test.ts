@@ -1,0 +1,670 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { publish } from "../src/build";
+import { dev } from "../src/dev-server";
+import { start } from "../src/serve";
+import { createPageStyles, createStyleCache } from "../src/styles";
+import { launchChrome } from "./_chrome";
+import { CHROMIUM_BIN, linkDirSync, skipIfNoChromium } from "./_platform";
+
+const REPO = resolve(import.meta.dir, "..");
+const tempDirs: string[] = [];
+
+function makeDir(prefix = "bj-route-css-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  mkdirSync(join(dir, "node_modules"), { recursive: true });
+  linkDirSync(REPO, join(dir, "node_modules/bloodjet"));
+  linkDirSync(resolve(REPO, "node_modules/preact"), join(dir, "node_modules/preact"));
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        jsx: "react-jsx",
+        jsxImportSource: "preact",
+        baseUrl: ".",
+        paths: { "@/*": ["./*"] },
+      },
+    }),
+  );
+  return dir;
+}
+
+/** Collect all CSS text delivered to a built page (both inlined <style> tags and linked .css files in dist/). */
+function readPageCss(distDir: string, html: string, basePath = ""): { css: string; order: string[] } {
+  const chunks: string[] = [];
+  const order: string[] = [];
+  const tagRe = /<style data-bloodjet-css="([^"]+)">([\s\S]*?)<\/style>|<link rel="stylesheet" href="([^"]+)">/g;
+  for (const m of html.matchAll(tagRe)) {
+    if (m[1]) {
+      order.push(m[1]);
+      chunks.push(m[2] ?? "");
+    } else if (m[3]) {
+      order.push(m[3]);
+      const local = basePath && m[3].startsWith(basePath) ? m[3].slice(basePath.length) : m[3];
+      chunks.push(readFileSync(join(distDir, local), "utf8"));
+    }
+  }
+  return { css: chunks.join("\n"), order };
+}
+
+/** Fetch a served page and all of its inline + linked CSS. */
+async function fetchPageCss(baseUrl: string, path: string): Promise<{ status: number; html: string; css: string }> {
+  const res = await fetch(`${baseUrl}${path}`);
+  const html = await res.text();
+  const chunks: string[] = [];
+  const tagRe = /<style data-bloodjet-css="([^"]+)">([\s\S]*?)<\/style>|<link rel="stylesheet" href="([^"]+)">/g;
+  for (const m of html.matchAll(tagRe)) {
+    if (m[1]) {
+      chunks.push(m[2] ?? "");
+    } else if (m[3]) {
+      const r = await fetch(`${baseUrl}${m[3]}`);
+      expect(r.status).toBe(200);
+      chunks.push(await r.text());
+    }
+  }
+  return { status: res.status, html, css: chunks.join("\n") };
+}
+
+async function waitFor<T>(fn: () => Promise<T | false>, timeoutMs = 6000): Promise<T> {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const val = await fn();
+    if (val !== false) return val;
+    await Bun.sleep(40);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
+afterEach(() => {
+  while (tempDirs.length) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+const hasColor = (css: string, r: number, g: number, b: number) => {
+  const hex = "#" + [r, g, b].map((n) => n.toString(16).padStart(2, "0")).join("");
+  return css.toLowerCase().includes(hex) || new RegExp(`rgb\\(${r},\\s*${g},\\s*${b}\\)`, "i").test(css);
+};
+const colorIndex = (css: string, r: number, g: number, b: number) => {
+  const hex = "#" + [r, g, b].map((n) => n.toString(16).padStart(2, "0")).join("");
+  const lo = css.toLowerCase();
+  const hi = lo.indexOf(hex);
+  if (hi !== -1) return hi;
+  const m = lo.match(new RegExp(`rgb\\(${r},\\s*${g},\\s*${b}\\)`, "i"));
+  return m?.index ?? -1;
+};
+
+function writeFullRoutesRepro(dir: string, extraSite = "") {
+  mkdirSync(join(dir, "routes/a"), { recursive: true });
+  mkdirSync(join(dir, "routes/other"), { recursive: true });
+  mkdirSync(join(dir, "routes/items/[id]"), { recursive: true });
+  mkdirSync(join(dir, "routes/docs/[...slug]"), { recursive: true });
+  mkdirSync(join(dir, "ui"), { recursive: true });
+
+  writeFileSync(
+    join(dir, "site.tsx"),
+    `export default { origin: "https://route-css.test", meta: { title: "RC", description: "d" }${extraSite} };\n`,
+  );
+
+  // Shared component used by both static /a/ and live /items/[id]/
+  writeFileSync(
+    join(dir, "ui/c.module.css"),
+    `.shared { border-top: 3px solid rgb(30, 140, 50); color: rgb(1, 2, 3); }\n`,
+  );
+  writeFileSync(
+    join(dir, "ui/c.tsx"),
+    `import s from "./c.module.css";
+export function SharedCard({ extra = "", label = "Shared" }: { extra?: string; label?: string }) {
+  return <div id="shared" class={\`\${s.shared} \${extra}\`}>{label}</div>;
+}\n`,
+  );
+
+  // Island with its own CSS module
+  writeFileSync(
+    join(dir, "ui/counter.module.css"),
+    `.btn { background: rgb(90, 40, 180); color: rgb(255, 255, 255); }\n`,
+  );
+  writeFileSync(
+    join(dir, "ui/counter.tsx"),
+    `import { island } from "bloodjet";
+import s from "./counter.module.css";
+function Counter() { return <button id="isl-btn" class={s.btn}>Count</button>; }
+export default island(import.meta, Counter);\n`,
+  );
+
+  // Root layout with ./l.module.css
+  writeFileSync(join(dir, "routes/l.module.css"), `.shell { background: rgb(11, 22, 33); }\n`);
+  writeFileSync(
+    join(dir, "routes/layout.tsx"),
+    `import s from "./l.module.css";
+export default function Layout({ children }: any) {
+  return <div id="shell" class={s.shell}>{children}</div>;
+}\n`,
+  );
+
+  // Home page (static, only layout CSS)
+  writeFileSync(
+    join(dir, "routes/page.tsx"),
+    `export const meta = { title: "Home" };
+export default () => <h1 id="home">Home</h1>;\n`,
+  );
+
+  // Static page /a/ importing ./p.module.css, shared ui/c.tsx (must come BEFORE p.module.css), and island
+  writeFileSync(
+    join(dir, "routes/a/p.module.css"),
+    `.pageBox { color: rgb(200, 10, 20); }\n.overrideShared { color: rgb(200, 10, 20); }\n`,
+  );
+  writeFileSync(
+    join(dir, "routes/a/page.tsx"),
+    `import s from "./p.module.css";
+import { SharedCard } from "../../ui/c";
+import Counter from "../../ui/counter";
+export const meta = { title: "Page A" };
+export default () => (
+  <section>
+    <p id="page-box" class={s.pageBox}>Page A</p>
+    <SharedCard extra={s.overrideShared} label="Static A" />
+    <Counter />
+  </section>
+);\n`,
+  );
+
+  // Unrelated static page /other/ importing ./other.module.css (must NOT leak to other pages)
+  writeFileSync(join(dir, "routes/other/other.module.css"), `.otherOnly { color: rgb(123, 45, 67); }\n`);
+  writeFileSync(
+    join(dir, "routes/other/page.tsx"),
+    `import s from "./other.module.css";
+export const meta = { title: "Other" };
+export default () => <p class={s.otherOnly}>Other</p>;\n`,
+  );
+
+  // Live dynamic [id] page using shared ui/c.tsx + ./item.module.css
+  writeFileSync(join(dir, "routes/items/[id]/item.module.css"), `.banner { color: rgb(240, 120, 0); }\n`);
+  writeFileSync(
+    join(dir, "routes/items/[id]/page.tsx"),
+    `import s from "./item.module.css";
+import { SharedCard } from "../../../ui/c";
+export const meta = { title: "Item" };
+export function render(_req: Request, ctx: any) {
+  return <article><h2 id="item-banner" class={s.banner}>Item {ctx.params.id}</h2><SharedCard label="Live Item" /></article>;
+}\n`,
+  );
+
+  // Catch-all live route
+  writeFileSync(join(dir, "routes/docs/[...slug]/docs.module.css"), `.docBody { color: rgb(15, 95, 175); }\n`);
+  writeFileSync(
+    join(dir, "routes/docs/[...slug]/page.tsx"),
+    `import s from "./docs.module.css";
+export const meta = { title: "Docs" };
+export function render(_req: Request, ctx: any) {
+  return <div id="doc-body" class={s.docBody}>Docs {ctx.params.slug}</div>;
+}\n`,
+  );
+
+  // Error routes: not-found.tsx imports ui/z-err.tsx (z-err.module.css) AND ./a-nf.module.css
+  // (verifies imported-files-first order even though "z-err" > "a-nf" alphabetically!)
+  writeFileSync(join(dir, "ui/z-err.module.css"), `.errBase { color: rgb(10, 20, 30); padding: 4px; }\n`);
+  writeFileSync(
+    join(dir, "ui/z-err.tsx"),
+    `import s from "./z-err.module.css";
+export function ErrBox({ extra = "" }: { extra?: string }) { return <div id="nf-box" class={\`\${s.errBase} \${extra}\`}>Missing</div>; }\n`,
+  );
+  writeFileSync(join(dir, "routes/a-nf.module.css"), `.nfOverride { color: rgb(180, 30, 90); }\n`);
+  writeFileSync(
+    join(dir, "routes/not-found.tsx"),
+    `import s from "./a-nf.module.css";
+import { ErrBox } from "../ui/z-err";
+export default () => <ErrBox extra={s.nfOverride} />;\n`,
+  );
+
+  writeFileSync(join(dir, "routes/err500.module.css"), `.fatal { color: rgb(220, 20, 60); }\n`);
+  writeFileSync(
+    join(dir, "routes/error.tsx"),
+    `import s from "./err500.module.css";
+export default () => <p class={s.fatal}>Boom</p>;\n`,
+  );
+}
+
+describe("routes/ & non-relative CSS modules", () => {
+  test("production dist/ ships every used CSS module rule across static, live [id], catch-all, error, layout, island, and basePath with isolation & deterministic order", async () => {
+    const dir = makeDir("bj-rc-prod-");
+    writeFullRoutesRepro(dir, ', basePath: "/app"');
+    const dist = join(dir, "dist");
+    await publish(dir);
+    const aRes1 = readPageCss(dist, readFileSync(join(dist, "a/index.html"), "utf8"), "/app");
+    await publish(dir);
+    const aRes = readPageCss(dist, readFileSync(join(dist, "a/index.html"), "utf8"), "/app");
+
+    // 1. Static /a/ — deterministic order across repeated builds, layout + shared ui/c + page p + island counter, NO leaks
+    expect(aRes.order).toEqual(aRes1.order);
+    expect(hasColor(aRes.css, 11, 22, 33)).toBe(true);
+    expect(hasColor(aRes.css, 30, 140, 50)).toBe(true);
+    expect(hasColor(aRes.css, 200, 10, 20)).toBe(true);
+    expect(hasColor(aRes.css, 90, 40, 180)).toBe(true);
+    expect(hasColor(aRes.css, 123, 45, 67)).toBe(false);
+    expect(hasColor(aRes.css, 240, 120, 0)).toBe(false);
+    expect(hasColor(aRes.css, 15, 95, 175)).toBe(false);
+    expect(hasColor(aRes.css, 180, 30, 90)).toBe(false);
+    // Imported-files-first order: layout (11,22,33) -> shared ui/c (30,140,50) -> page p (200,10,20)
+    expect(colorIndex(aRes.css, 11, 22, 33)).toBeLessThan(colorIndex(aRes.css, 30, 140, 50));
+    expect(colorIndex(aRes.css, 30, 140, 50)).toBeLessThan(colorIndex(aRes.css, 200, 10, 20));
+
+    // 2. Home / — only layout CSS, zero leakage from /a/, /other/, /items/, /docs/, /404/
+    const homeCss = readPageCss(dist, readFileSync(join(dist, "index.html"), "utf8"), "/app").css;
+    expect(hasColor(homeCss, 11, 22, 33)).toBe(true);
+    expect(hasColor(homeCss, 30, 140, 50)).toBe(false);
+    expect(hasColor(homeCss, 200, 10, 20)).toBe(false);
+    expect(hasColor(homeCss, 123, 45, 67)).toBe(false);
+
+    // 3. Error routes /404 and /500 — exact imported-files-first order (z-err before a-nf)
+    const nfCss = readPageCss(dist, readFileSync(join(dist, "404.html"), "utf8"), "/app").css;
+    expect(hasColor(nfCss, 11, 22, 33)).toBe(true);
+    expect(hasColor(nfCss, 10, 20, 30)).toBe(true);
+    expect(hasColor(nfCss, 180, 30, 90)).toBe(true);
+    expect(hasColor(nfCss, 200, 10, 20)).toBe(false);
+    expect(colorIndex(nfCss, 10, 20, 30)).toBeLessThan(colorIndex(nfCss, 180, 30, 90));
+
+    const errCss = readPageCss(dist, readFileSync(join(dist, "500.html"), "utf8"), "/app").css;
+    expect(hasColor(errCss, 220, 20, 60)).toBe(true);
+    expect(hasColor(errCss, 200, 10, 20)).toBe(false);
+
+    // 4. Live dynamic [id] and catch-all [...slug] served from real dist/ via start() with basePath
+    using srv = await start(dir, 0);
+    const liveItem = await fetchPageCss(srv.url.origin, "/app/items/42/");
+    expect(liveItem.status).toBe(200);
+    expect(hasColor(liveItem.css, 11, 22, 33)).toBe(true);
+    expect(hasColor(liveItem.css, 30, 140, 50)).toBe(true);
+    expect(hasColor(liveItem.css, 240, 120, 0)).toBe(true);
+    expect(hasColor(liveItem.css, 200, 10, 20)).toBe(false);
+    expect(hasColor(liveItem.css, 123, 45, 67)).toBe(false);
+    expect(hasColor(liveItem.css, 180, 30, 90)).toBe(false);
+
+    const liveDocs = await fetchPageCss(srv.url.origin, "/app/docs/a/b/");
+    expect(liveDocs.status).toBe(200);
+    expect(hasColor(liveDocs.css, 11, 22, 33)).toBe(true);
+    expect(hasColor(liveDocs.css, 15, 95, 175)).toBe(true);
+    expect(hasColor(liveDocs.css, 200, 10, 20)).toBe(false);
+    expect(hasColor(liveDocs.css, 123, 45, 67)).toBe(false);
+  });
+
+  test("resolves @/ tsconfig aliases, linked workspace packages, barrel re-exports, and computed dynamic import() in both site.tsx and routes/ projects", async () => {
+    // Shared linked workspace package OUTSIDE both project roots
+    const wsPkg = mkdtempSync(join(tmpdir(), "bj-ws-pkg-"));
+    tempDirs.push(wsPkg);
+    writeFileSync(
+      join(wsPkg, "package.json"),
+      JSON.stringify({ name: "@ws/ui", type: "module", exports: { ".": "./index.tsx" } }),
+    );
+    writeFileSync(join(wsPkg, "badge.module.css"), `.badge { color: rgb(44, 155, 66); }\n`);
+    writeFileSync(
+      join(wsPkg, "index.tsx"),
+      `import s from "./badge.module.css";
+export function Badge() { return <span class={s.badge}>WS</span>; }\n`,
+    );
+
+    const setupCommon = (dir: string) => {
+      mkdirSync(join(dir, "node_modules/@ws"), { recursive: true });
+      linkDirSync(wsPkg, join(dir, "node_modules/@ws/ui"));
+      mkdirSync(join(dir, "ui"), { recursive: true });
+      writeFileSync(join(dir, "ui/card.module.css"), `.card { color: rgb(11, 122, 233); }\n`);
+      writeFileSync(
+        join(dir, "ui/card.tsx"),
+        `import s from "./card.module.css";
+export function Card() { return <div class={s.card}>AliasCard</div>; }\n`,
+      );
+      writeFileSync(join(dir, "ui/rebox.module.css"), `.rebox { color: rgb(211, 111, 11); }\n`);
+      writeFileSync(
+        join(dir, "ui/rebox.tsx"),
+        `import s from "./rebox.module.css";
+export function ReBox() { return <div class={s.rebox}>ReBox</div>; }\n`,
+      );
+      writeFileSync(join(dir, "ui/star.module.css"), `.star { color: rgb(177, 33, 199); }\n`);
+      writeFileSync(
+        join(dir, "ui/star.tsx"),
+        `import s from "./star.module.css";
+export function Star() { return <div class={s.star}>Star</div>; }\n`,
+      );
+      writeFileSync(join(dir, "ui/barrel.ts"), `export { ReBox } from "./rebox";\nexport * from "./star";\n`);
+      writeFileSync(join(dir, "ui/dyn.module.css"), `.dyn { color: rgb(55, 66, 77); }\n`);
+      writeFileSync(
+        join(dir, "ui/dyn.tsx"),
+        `import s from "./dyn.module.css";
+export function Dyn() { return <div class={s.dyn}>Dynamic</div>; }\n`,
+      );
+    };
+
+    // Case A: site.tsx project with NO site.style / site.fonts / site.darkMode and NO relative "./" imports
+    const siteDir = makeDir("bj-rc-site-");
+    setupCommon(siteDir);
+    writeFileSync(
+      join(siteDir, "site.tsx"),
+      `import { Card } from "@/ui/card";
+import { Badge } from "@ws/ui";
+import { ReBox, Star } from "@/ui/barrel";
+const pickDyn = () => ["@", "ui", "dyn"].join("/");
+async function AsyncBody() {
+  const { Dyn } = await import(pickDyn());
+  return <main><Card /><Badge /><ReBox /><Star /><Dyn /></main>;
+}
+export default {
+  pages: [
+    { path: "/", meta: { title: "Home" }, body: <AsyncBody /> },
+    { path: "/plain/", meta: { title: "Plain" }, body: <p>Plain</p> },
+  ],
+};\n`,
+    );
+    const siteDist = join(siteDir, "dist");
+    await publish(siteDir);
+    const siteHomeCss = readPageCss(siteDist, readFileSync(join(siteDist, "index.html"), "utf8")).css;
+    expect(hasColor(siteHomeCss, 11, 122, 233)).toBe(true);
+    expect(hasColor(siteHomeCss, 44, 155, 66)).toBe(true);
+    expect(hasColor(siteHomeCss, 211, 111, 11)).toBe(true);
+    expect(hasColor(siteHomeCss, 177, 33, 199)).toBe(true);
+    expect(hasColor(siteHomeCss, 55, 66, 77)).toBe(true);
+    const sitePlainCss = readPageCss(siteDist, readFileSync(join(siteDist, "plain/index.html"), "utf8")).css;
+    expect(sitePlainCss).toBe("");
+
+    // Case B: routes/ project using the exact same aliases, workspace pkg, re-exports, and computed dynamic import()
+    const routesDir = makeDir("bj-rc-routes-alias-");
+    setupCommon(routesDir);
+    mkdirSync(join(routesDir, "routes/feat"), { recursive: true });
+    writeFileSync(join(routesDir, "site.tsx"), `export default { origin: "https://alias.test" };\n`);
+    writeFileSync(join(routesDir, "routes/page.tsx"), `export default () => <p>Home</p>;\n`);
+    writeFileSync(join(routesDir, "ui/dyn2.module.css"), `.dyn2 { color: rgb(88, 99, 110); }\n`);
+    writeFileSync(
+      join(routesDir, "ui/dyn2.tsx"),
+      `import s from "./dyn2.module.css";
+export function Dyn2() { return <div class={s.dyn2}>Dyn2</div>; }\n`,
+    );
+    writeFileSync(
+      join(routesDir, "routes/feat/page.tsx"),
+      `import { Card } from "@/ui/card";
+import { Badge } from "@ws/ui";
+import { ReBox, Star } from "@/ui/barrel";
+const pickDyn = () => ["@", "ui", "dyn"].join("/");
+const { Dyn } = await import(pickDyn());
+export default async function Feat() {
+  const { Dyn2 } = await import("@/ui/dyn2");
+  return <section><Card /><Badge /><ReBox /><Star /><Dyn /><Dyn2 /></section>;
+}\n`,
+    );
+    const routesDist = join(routesDir, "dist");
+    await publish(routesDir);
+    const featCss = readPageCss(routesDist, readFileSync(join(routesDist, "feat/index.html"), "utf8")).css;
+    expect(hasColor(featCss, 11, 122, 233)).toBe(true);
+    expect(hasColor(featCss, 44, 155, 66)).toBe(true);
+    expect(hasColor(featCss, 211, 111, 11)).toBe(true);
+    expect(hasColor(featCss, 177, 33, 199)).toBe(true);
+    expect(hasColor(featCss, 55, 66, 77)).toBe(true);
+    expect(hasColor(featCss, 88, 99, 110)).toBe(true);
+    const rHomeCss = readPageCss(routesDist, readFileSync(join(routesDist, "index.html"), "utf8")).css;
+    expect(rHomeCss).toBe("");
+  });
+
+  test("dev mode handles add, edit, composes from another file, and delete on routes/ CSS modules", async () => {
+    const dir = makeDir("bj-rc-dev-");
+    mkdirSync(join(dir, "routes/a"), { recursive: true });
+    writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://dev-rc.test" };\n`);
+    writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1>Home</h1>;\n`);
+    writeFileSync(join(dir, "routes/a/page.tsx"), `export default () => <p id="box">Initial</p>;\n`);
+
+    using srv = dev(dir, 0);
+    // Warm up / (no CSS modules at cold start!) then lazily visit /a/
+    expect((await fetch(`${srv.url.origin}/`)).status).toBe(200);
+    const initA = await fetchPageCss(srv.url.origin, "/a/");
+    expect(initA.status).toBe(200);
+    expect(initA.css).toBe("");
+
+    // 1. ADD new CSS module to routes/a/
+    writeFileSync(join(dir, "routes/a/p.module.css"), `.box { color: rgb(255, 10, 10); }\n`);
+    writeFileSync(
+      join(dir, "routes/a/page.tsx"),
+      `import s from "./p.module.css";\nexport default () => <p id="box" class={s.box}>Added</p>;\n`,
+    );
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/a/");
+      return /rgb\(255,\s*10,\s*10\)|#ff0a0a/i.test(r.css) ? r : false;
+    });
+
+    // 2. EDIT existing CSS module
+    writeFileSync(join(dir, "routes/a/p.module.css"), `.box { color: rgb(10, 128, 255); }\n`);
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/a/");
+      return /rgb\(10,\s*128,\s*255\)|#0a80ff/i.test(r.css) ? r : false;
+    });
+
+    // 3. COMPOSES from another file + edit the composed dependency file
+    writeFileSync(join(dir, "routes/a/base.module.css"), `.base { padding: 12px; }\n`);
+    writeFileSync(
+      join(dir, "routes/a/p.module.css"),
+      `.box { composes: base from "./base.module.css"; color: rgb(10, 128, 255); }\n`,
+    );
+    // Touch page.tsx so ModuleGraph refreshes the composed class list too
+    writeFileSync(
+      join(dir, "routes/a/page.tsx"),
+      `import s from "./p.module.css";\nexport default () => <p id="box" class={s.box}>Composed</p>;\n`,
+    );
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/a/");
+      return r.css.includes("12px") ? r : false;
+    });
+    // Now edit ONLY base.module.css (composes dependency)
+    writeFileSync(join(dir, "routes/a/base.module.css"), `.base { padding: 27px; }\n`);
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/a/");
+      return r.css.includes("27px") ? r : false;
+    });
+
+    // 4. DELETE CSS module files and remove import
+    rmSync(join(dir, "routes/a/p.module.css"));
+    rmSync(join(dir, "routes/a/base.module.css"));
+    writeFileSync(join(dir, "routes/a/page.tsx"), `export default () => <p id="box">Deleted</p>;\n`);
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/a/");
+      return r.status === 200 && r.html.includes("Deleted") && !r.css.includes("27px") ? r : false;
+    });
+  });
+
+  test("safety net allows deliberately empty classes and composes-only wrappers, and fails naming the .module.css file when a non-empty rule is missing", async () => {
+    const dir = makeDir("bj-rc-safety-");
+    mkdirSync(join(dir, "routes"), { recursive: true });
+    writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://safety.test" };\n`);
+    writeFileSync(join(dir, "routes/base.module.css"), `.base { padding: 6px; }\n`);
+    writeFileSync(
+      join(dir, "routes/test.module.css"),
+      [
+        ".empty {}",
+        '.wrapper { composes: base from "./base.module.css"; }',
+        ".styled { color: rgb(25, 175, 75); }",
+        "@keyframes spin { from { opacity: 0; } to { opacity: 1; } }",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "routes/page.tsx"),
+      `import s from "./test.module.css";
+export default () => (
+  <main>
+    <div class={s.empty}>Empty OK</div>
+    <div class={s.wrapper}>Composes-only OK</div>
+    <div class={s.styled}>Styled</div>
+  </main>
+);\n`,
+    );
+
+    // 1. Real production build MUST succeed with zero false alarms on .empty {}, composes-only .wrapper, and @keyframes
+    const dist = join(dir, "dist");
+    await publish(dir);
+    const html = readFileSync(join(dist, "index.html"), "utf8");
+    const css = readPageCss(dist, html).css;
+    expect(hasColor(css, 25, 175, 75)).toBe(true);
+    expect(css).toContain("6px");
+
+    // 2. Direct safety-net verification: missing non-empty rule MUST fail naming routes/test.module.css,
+    //    while missing CSS for deliberately empty class MUST NOT fail
+    const mod = (await import(join(dir, "routes/test.module.css"))).default as Record<string, string>;
+    const ps = await createPageStyles({
+      root: dir,
+      srcDir: dir,
+      siteEntry: join(dir, "site.tsx"),
+      site: { pages: [] },
+      assets: {},
+      config: { publicAssetPrefix: "/_bloodjet/", localAssetPrefix: "/_bloodjet/" },
+      toLocalKey: (u) => u,
+      files: new Map(),
+      resolveStyle: (s) => s,
+      link: async () => [],
+      getCache: () => createStyleCache(),
+    });
+    // Deliberately empty class with no CSS output -> NO false alarm!
+    await expect(ps.verifyPageCss("/", `<div class="${mod.empty}">ok</div>`, [])).resolves.toBeUndefined();
+    // Non-empty class missing from CSS output -> MUST throw naming the .module.css file!
+    await expect(ps.verifyPageCss("/a/", `<div class="${mod.styled}">bad</div>`, [])).rejects.toThrow(
+      /routes\/test\.module\.css/,
+    );
+  });
+
+  test("routes-only project with no site.tsx and nested layouts emits CSS modules in outer-to-inner layout then page order", async () => {
+    const dir = makeDir("bj-rc-nosite-");
+    mkdirSync(join(dir, "routes/blog/post"), { recursive: true });
+    writeFileSync(join(dir, "routes/root.module.css"), `.outer { color: rgb(1, 10, 100); }\n`);
+    writeFileSync(
+      join(dir, "routes/layout.tsx"),
+      `import s from "./root.module.css";
+export default ({ children }: any) => <div class={s.outer}>{children}</div>;\n`,
+    );
+    writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1>Root</h1>;\n`);
+    writeFileSync(join(dir, "routes/blog/blog.module.css"), `.inner { color: rgb(2, 20, 200); }\n`);
+    writeFileSync(
+      join(dir, "routes/blog/layout.tsx"),
+      `import s from "./blog.module.css";
+export default ({ children }: any) => <section class={s.inner}>{children}</section>;\n`,
+    );
+    writeFileSync(join(dir, "routes/blog/post/post.module.css"), `.post { color: rgb(3, 30, 150); }\n`);
+    writeFileSync(
+      join(dir, "routes/blog/post/page.tsx"),
+      `import s from "./post.module.css";
+export default () => <article class={s.post}>Post</article>;\n`,
+    );
+
+    await publish(dir);
+    const dist = join(dir, "dist");
+    const postCss = readPageCss(dist, readFileSync(join(dist, "blog/post/index.html"), "utf8")).css;
+    expect(hasColor(postCss, 1, 10, 100)).toBe(true);
+    expect(hasColor(postCss, 2, 20, 200)).toBe(true);
+    expect(hasColor(postCss, 3, 30, 150)).toBe(true);
+    expect(colorIndex(postCss, 1, 10, 100)).toBeLessThan(colorIndex(postCss, 2, 20, 200));
+    expect(colorIndex(postCss, 2, 20, 200)).toBeLessThan(colorIndex(postCss, 3, 30, 150));
+
+    const rootCss = readPageCss(dist, readFileSync(join(dist, "index.html"), "utf8")).css;
+    expect(hasColor(rootCss, 1, 10, 100)).toBe(true);
+    expect(hasColor(rootCss, 2, 20, 200)).toBe(false);
+    expect(hasColor(rootCss, 3, 30, 150)).toBe(false);
+  });
+
+  test.skipIf(skipIfNoChromium())(
+    "real Chromium E2E verifies getComputedStyle on production dist/ for routes/ layout, static page, shared component, island, live [id], and /404",
+    async () => {
+      const dir = makeDir("bj-rc-chrome-");
+      writeFullRoutesRepro(dir);
+      await publish(dir);
+      using srv = await start(dir, 0);
+
+      const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
+      let ws: WebSocket | undefined;
+      try {
+        ws = new WebSocket(await chrome.firstPageWsUrl());
+        await new Promise<void>((res) => {
+          ws!.onopen = () => res();
+        });
+        let seq = 0;
+        const pending = new Map<number, { res(v: any): void; rej(e: any): void }>();
+        let onLoad: (() => void) | undefined;
+        ws.onmessage = (event) => {
+          const msg = JSON.parse(String(event.data));
+          if (msg.id && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!;
+            pending.delete(msg.id);
+            if (msg.error) p.rej(new Error(msg.error.message));
+            else p.res(msg.result);
+          } else if (msg.method === "Page.loadEventFired" && onLoad) {
+            const cb = onLoad;
+            onLoad = undefined;
+            cb();
+          }
+        };
+        const send = (method: string, params?: Record<string, unknown>) =>
+          new Promise<any>((res, rej) => {
+            const id = ++seq;
+            pending.set(id, { res, rej });
+            ws!.send(JSON.stringify({ id, method, params }));
+          });
+        const evalJs = async <T>(expression: string): Promise<T> => {
+          const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+          if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails));
+          return r.result.value as T;
+        };
+        const goto = async (url: string) => {
+          const loaded = new Promise<void>((res) => {
+            onLoad = res;
+          });
+          await send("Page.navigate", { url });
+          await loaded;
+        };
+
+        await send("Page.enable");
+
+        // 1. Static /a/: layout + page + shared component (with page override beating shared) + island
+        await goto(`${srv.url.origin}/a/`);
+        const aStyles = await evalJs<{
+          shellBg: string;
+          pageColor: string;
+          sharedBorder: string;
+          sharedColor: string;
+          islBg: string;
+        }>(`({
+          shellBg: getComputedStyle(document.getElementById("shell")).backgroundColor,
+          pageColor: getComputedStyle(document.getElementById("page-box")).color,
+          sharedBorder: getComputedStyle(document.getElementById("shared")).borderTopColor,
+          sharedColor: getComputedStyle(document.getElementById("shared")).color,
+          islBg: getComputedStyle(document.getElementById("isl-btn")).backgroundColor,
+        })`);
+        expect(aStyles.shellBg).toBe("rgb(11, 22, 33)");
+        expect(aStyles.pageColor).toBe("rgb(200, 10, 20)");
+        expect(aStyles.sharedBorder).toBe("rgb(30, 140, 50)");
+        // Imported-files-first order verified in real browser: p.module.css (.overrideShared) beats ui/c.module.css (.shared)!
+        expect(aStyles.sharedColor).toBe("rgb(200, 10, 20)");
+        expect(aStyles.islBg).toBe("rgb(90, 40, 180)");
+
+        // 2. Live dynamic [id] route /items/42/: layout + shared component + live item banner
+        await goto(`${srv.url.origin}/items/42/`);
+        const itemStyles = await evalJs<{ shellBg: string; sharedBorder: string; bannerColor: string }>(`({
+          shellBg: getComputedStyle(document.getElementById("shell")).backgroundColor,
+          sharedBorder: getComputedStyle(document.getElementById("shared")).borderTopColor,
+          bannerColor: getComputedStyle(document.getElementById("item-banner")).color,
+        })`);
+        expect(itemStyles.shellBg).toBe("rgb(11, 22, 33)");
+        expect(itemStyles.sharedBorder).toBe("rgb(30, 140, 50)");
+        expect(itemStyles.bannerColor).toBe("rgb(240, 120, 0)");
+
+        // 3. Error route /404: layout + z-err.module.css overridden by a-nf.module.css (imported-files-first!)
+        await goto(`${srv.url.origin}/missing-page/`);
+        const nfStyles = await evalJs<{ shellBg: string; nfColor: string; nfPad: string }>(`({
+          shellBg: getComputedStyle(document.getElementById("shell")).backgroundColor,
+          nfColor: getComputedStyle(document.getElementById("nf-box")).color,
+          nfPad: getComputedStyle(document.getElementById("nf-box")).paddingTop,
+        })`);
+        expect(nfStyles.shellBg).toBe("rgb(11, 22, 33)");
+        expect(nfStyles.nfColor).toBe("rgb(180, 30, 90)");
+        expect(nfStyles.nfPad).toBe("4px");
+      } finally {
+        ws?.close();
+        await chrome.close();
+      }
+    },
+    30_000,
+  );
+});
