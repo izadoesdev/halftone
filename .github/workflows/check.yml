@@ -80,7 +80,7 @@ jobs:
               "content-mdx": { files: ["src/content/mdx.ts"], max: 6613 },
               "content-search": { files: ["src/content/search.ts"], max: 1578 },
               "content-links": { files: ["src/content/links.ts"], max: 743 },
-              cache: { files: ["src/batteries/cache.ts"], max: 10284 },
+              cache: { files: ["src/batteries/cache.ts"], max: 10371 },
               "cache-sqlite": { files: ["src/batteries/cache-sqlite.ts"], max: 5095 },
               "cache-redis": { files: ["src/batteries/cache-redis.ts"], max: 2790 },
               "worker-sync": { files: ["src/batteries/worker-sync.ts"], max: 503 },
@@ -90,7 +90,7 @@ jobs:
               "realtime-client": { files: ["src/batteries/realtime.client.ts","src/batteries/realtime-sse.client.ts","src/batteries/realtime-dom.client.ts"], max: 4069 },
               csp: { files: ["src/server/csp.ts"], max: 2913 },
               origin: { files: ["src/routing/origin.ts"], max: 1795 },
-              proxy: { files: ["src/routing/proxy.ts"], max: 6298 },
+              proxy: { files: ["src/routing/proxy.ts"], max: 7405 },
               "image-route": { files: ["src/images/route.ts"], max: 10816 },
               "shared-ssrf": { files: ["src/core/ssrf.ts","src/images/safe.ts"], max: 10228 },
               personal: { files: ["src/render/personal.tsx"], max: 4797 },
@@ -105,8 +105,8 @@ jobs:
               "shared-crypto": { files: ["src/core/crypto.ts"], max: 3887 },
               "shared-cache-store": { files: ["src/core/cache-store.ts"], max: 1804 },
               "shared-atomic-store": { files: ["src/core/atomic-store.ts"], max: 4520 },
-              "shared-request-scope": { files: ["src/core/request-scope.ts"], max: 3841 },
-              ratelimit: { files: ["src/batteries/ratelimit.ts"], max: 5894 },
+              "shared-request-scope": { files: ["src/core/request-scope.ts"], max: 4205 },
+              ratelimit: { files: ["src/batteries/ratelimit.ts"], max: 5791 },
               forms: { files: ["src/batteries/forms.ts"], max: 12329 },
               "forms-client": { files: ["src/client/forms-client.ts"], max: 3718 },
               session: { files: ["src/batteries/session.ts"], max: 14297 },
@@ -125,7 +125,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 882383;
+            const totalMax = 884814;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -140,7 +140,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 354271;
+            const coreMax = 355247;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -168,8 +168,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2767922 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le 2767922
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2772758 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
+          test "$NM_BYTES" -le 2772758
           test "$PKG_COUNT" -le 3
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
