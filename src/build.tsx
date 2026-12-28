@@ -26,6 +26,7 @@ import {
   NAV_URL_TOKEN,
   resolvePageMeta,
   siteLayoutIds,
+  siteRelPath,
   type CachedPage,
   type Client,
   type Files,
@@ -466,7 +467,7 @@ async function bundleMulti(
   modulePreload = false,
   options?: BundleOptions,
   root = "",
-): Promise<{ files: Files; byKey: Map<string, string[]> }> {
+): Promise<{ files: Files; byKey: Map<string, string[]>; inputs: Set<string> }> {
   const pub = options?.publicAssetPrefix ?? assetPrefix;
   const loc = options?.localAssetPrefix ?? assetPrefix;
   const name = "[hash].[ext]";
@@ -532,12 +533,15 @@ async function bundleMulti(
   ) {
     return bundleMulti(entries, assets, true, options, root);
   }
+  for (const o of outputs)
+    if (o.kind === "chunk" && metafile.outputs[o.path]?.cssBundle) keptCss.add(metafile.outputs[o.path].cssBundle!);
   const files: Files = new Map();
   for (const o of outputs) {
     if (o.path.endsWith(".css") && keptCss.size && !keptCss.has(o.path)) continue;
     files.set(loc + o.path.slice(2), o);
   }
-  return { files, byKey };
+  const inputs = new Set(Object.keys(metafile.inputs).map((n) => resolve(n).replaceAll("\\", "/")));
+  return { files, byKey, inputs };
 }
 
 export const createBuildCache = () => ({
@@ -896,8 +900,12 @@ export async function compile(
     }
   >();
   const routeJsUrls = new Map<string, string[]>();
-  const shouldShare = (clients: Client[]) =>
-    !cache && (!!site.navigation || clients.some((c) => c.mode === "load" || c.mode === "only"));
+  const siteHasLive = site.pages.some((p) => p.render);
+  // Pages that can receive late islands join that build, so visitors never download the runtime twice.
+  const shouldShare = (clients: Client[], late: boolean) =>
+    !cache &&
+    (!!site.navigation ||
+      clients.some((c) => c.mode === "load" || c.mode === "only" || (late && c.mode !== "enhance")));
   const scanCache = new Map<string, string[]>();
   if (before?.exports.size) {
     for (const [k, v] of before.exports) if (!updates.includes(k)) scanCache.set(k, v);
@@ -953,7 +961,7 @@ export async function compile(
             ]),
           ];
       const isLive = !!(page.render || hasPersonal);
-      if (clients.length && shouldShare(clients)) {
+      if (clients.length && shouldShare(clients, isLive)) {
         const key = JSON.stringify([clients, isLive]);
         const queued = sharedQueue.getOrInsertComputed(key, () => {
           const id = sharedQueue.size;
@@ -1115,7 +1123,10 @@ export async function compile(
     }
     (output.includes("[") ? patterns : files).set(output, built.blob);
   });
-  if (sharedQueue.size > 0) {
+  const autoClients = [...registeredClients.values()].filter((c) => siteRelPath(root, c.path) !== null);
+  const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
+  const needsAuto = autoClients.length > 0 && (siteHasLive || hasAnyPersonal);
+  if (sharedQueue.size > 0 || (!cache && needsAuto)) {
     const nav = !!site.navigation;
     const byKey = new Map<string, string[]>();
     const sharedTw: TailwindTracker = { value: false, deps: new Set() };
@@ -1125,21 +1136,41 @@ export async function compile(
       plugins: [createCssPlugin(sharedTw, sharedCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
       usedTailwind: sharedTw,
     };
-    if (sharedQueue.size === 1) {
-      const [key, item] = [...sharedQueue.entries()][0]!;
-      const entry = root + "/.bloodjet.js";
-      const code = bootstrap(entry, item.clients, item.live, undefined, nav);
-      const built = await bundle(entry, assets, code, false, sharedOpts, root);
+    const entries: MultiEntry[] = [...sharedQueue.entries()].map(([key, item]) => {
+      const entry = `${root}/.bloodjet.${item.id}.js`;
+      return { key, entry, code: bootstrap(entry, item.clients, item.live, undefined, nav) };
+    });
+    const autoKeys: string[] = [];
+    if (!cache && needsAuto) {
+      await resolveClientExports(root, autoClients);
+      for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
+        const key = hash(mode + ":" + siteRelPath(root, path)! + (suffix ?? ""));
+        const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
+        autoKeys.push(key);
+        entries.push({
+          key: "isl:" + key,
+          entry: entryFile,
+          code: bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key], nav),
+        });
+      }
+    }
+    if (entries.length === 1) {
+      const only = entries[0]!;
+      const built = await bundle(only.entry, assets, only.code, false, sharedOpts, root);
       for (const [u, f] of built.files) files.set(u, f);
-      byKey.set(key, built.urls);
+      byKey.set(only.key, built.urls);
     } else {
-      const entries: MultiEntry[] = [...sharedQueue.entries()].map(([key, item]) => {
-        const entry = `${root}/.bloodjet.${item.id}.js`;
-        return { key, entry, code: bootstrap(entry, item.clients, item.live, undefined, nav) };
-      });
       const built = await bundleMulti(entries, assets, false, sharedOpts, root);
       for (const [u, f] of built.files) files.set(u, f);
       for (const [k, urls] of built.byKey) byKey.set(k, urls);
+    }
+    if (autoKeys.length > 0) {
+      const islandMap: Record<string, string[]> = {};
+      for (const key of autoKeys) {
+        const urls = byKey.get("isl:" + key);
+        if (urls) islandMap[key] = urls;
+      }
+      manifest.islands = islandMap;
     }
     for (const [assetPath, blob] of sharedCssAssets.files) files.set(assetPath, blob);
     for (const [output, info] of pendingJs) {
@@ -1533,28 +1564,19 @@ export async function compile(
   } else if ((preview || site.robots) && !files.has("/robots.txt")) {
     files.set("/robots.txt", textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })));
   }
-  // Auto-discover all imported islands for live pages so live routes do not need to repeat islands in static body.
-  const autoClients = [...registeredClients.values()].filter((c) =>
-    c.path.replaceAll("\\", "/").startsWith(normRoot + "/"),
-  );
-  const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
-  if ((site.pages.some((p) => p.render) || hasAnyPersonal) && autoClients.length > 0) {
+  // In dev mode (where sharedQueue is unused), keep cached auto-discovered islands for live/late routes.
+  if (cache && needsAuto) {
     await resolveClientExports(root, autoClients);
-    const islandEntries: string[] = [];
-    const islandCode: Record<string, string> = {};
-    const keyByEntry = new Map<string, string>();
-    for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
-      const relPath = path.replaceAll("\\", "/").slice(normRoot.length);
-      const key = hash(mode + ":" + relPath + (suffix ?? ""));
-      const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
-      islandEntries.push(entryFile);
-      keyByEntry.set(entryFile, key);
-      Object.assign(
-        islandCode,
-        bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key], !!site.navigation),
-      );
-    }
-    const cacheKey = "islands:" + JSON.stringify([...keyByEntry.values()].sort());
+    const islandEntries: MultiEntry[] = autoClients.map(({ path, mode, exportName, suffix, wantsProps }) => {
+      const key = hash(mode + ":" + siteRelPath(root, path)! + (suffix ?? ""));
+      const entry = resolve(root, `.bloodjet-island-${key}.js`);
+      return {
+        key,
+        entry,
+        code: bootstrap(entry, [{ path, mode, exportName, wantsProps }], true, [key], !!site.navigation),
+      };
+    });
+    const cacheKey = "islands:" + JSON.stringify(islandEntries.map((e) => e.key).sort());
     const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;
     const staleIslandTw = Boolean(cachedIslands && cachedIslands.tailwind && updates.length > 0);
     const islandsUnchanged = cachedIslands && !staleIslandTw && !updates.some((u) => cachedIslands.inputs.has(u));
@@ -1565,62 +1587,28 @@ export async function compile(
     } else {
       const islandTw: TailwindTracker = { value: false, deps: new Set() };
       const islandCssAssets: import("./styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
-      const { outputs, metafile } = await Bun.build({
-        metafile: true,
-        entrypoints: islandEntries,
-        files: { ...assets, ...islandCode },
-        target: "browser",
-        env: "disable",
-        define: bundleOptions.define,
-        plugins: [
-          createCssPlugin(islandTw, islandCssAssets, config.publicAssetPrefix, config.localAssetPrefix),
-          serverOnlyPlugin(root),
-          reactCompatPlugin(root || process.cwd(), "browser"),
-        ],
-        jsx: { development: false, importSource: "preact" },
-        minify: true,
-        sourcemap: "none",
-        splitting: true,
-        publicPath: config.publicAssetPrefix,
-        naming: { entry: "[hash].[ext]", asset: "[hash].[ext]", chunk: "[hash].[ext]" },
-      });
-      if (metafile) {
-        const islandFiles: Files = new Map();
-        const islandMap: Record<string, string[]> = {};
-        for (const output of outputs) {
-          const localUrl = config.localAssetPrefix + output.path.slice(2);
-          islandFiles.set(localUrl, output);
-          files.set(localUrl, output);
-        }
-        for (const [outPath, meta] of Object.entries(metafile.outputs)) {
-          if (!meta.entryPoint || !outPath.endsWith(".js")) continue;
-          const key = keyByEntry.get(resolve(meta.entryPoint));
-          if (!key) continue;
-          const eager = new Set([outPath]);
-          for (const current of eager) {
-            for (const dep of metafile.outputs[current]?.imports ?? []) {
-              if (dep.kind === "import-statement" && metafile.outputs[dep.path]) eager.add(dep.path);
-            }
-          }
-          const urls = [...eager].map((p) => config.publicAssetPrefix + p.slice(2));
-          if (meta.cssBundle) urls.unshift(config.publicAssetPrefix + meta.cssBundle.slice(2));
-          islandMap[key] = urls;
-        }
-        for (const [assetPath, blob] of islandCssAssets.files) {
-          islandFiles.set(assetPath, blob);
-          files.set(assetPath, blob);
-        }
-        const islandInputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name).replaceAll("\\", "/")));
-        for (const inputPath of islandCssAssets.inputs) islandInputs.add(inputPath.replaceAll("\\", "/"));
-        for (const dep of islandTw.deps) islandInputs.add(dep.replaceAll("\\", "/"));
-        manifest.islands = islandMap;
-        next?.bundles.set(cacheKey, {
-          urls: [JSON.stringify(islandMap)],
-          files: islandFiles,
-          inputs: islandInputs,
-          tailwind: islandTw.value,
-        });
+      const islandOpts: BundleOptions = {
+        ...bundleOptions,
+        plugins: [createCssPlugin(islandTw, islandCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
+        usedTailwind: islandTw,
+      };
+      const built = await bundleMulti(islandEntries, assets, false, islandOpts, root);
+      const islandFiles: Files = new Map(built.files);
+      for (const [u, f] of built.files) files.set(u, f);
+      for (const [assetPath, blob] of islandCssAssets.files) {
+        islandFiles.set(assetPath, blob);
+        files.set(assetPath, blob);
       }
+      const islandMap: Record<string, string[]> = Object.fromEntries(built.byKey);
+      for (const inputPath of islandCssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
+      for (const dep of islandTw.deps) built.inputs.add(dep.replaceAll("\\", "/"));
+      manifest.islands = islandMap;
+      next?.bundles.set(cacheKey, {
+        urls: [JSON.stringify(islandMap)],
+        files: islandFiles,
+        inputs: built.inputs,
+        tailwind: islandTw.value,
+      });
     }
   }
   if (site.middleware) manifest.middleware = true;

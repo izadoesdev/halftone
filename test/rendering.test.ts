@@ -2188,8 +2188,13 @@ test("Personal in layout preserves all auto-discovered live island entry scripts
     using srv = await start(dir, 0);
     const html = await (await fetch(srv.url.origin + "/item/1/")).text();
     const scripts = [...html.matchAll(/<script[^>]*type="module"[^>]*src="([^"]+)"/g)].map((m) => m[1]);
+    const preloads = [...html.matchAll(/<link[^>]*rel="modulepreload"[^>]*href="([^"]+)"/g)].map((m) => m[1]);
     expect(scripts.length).toBeGreaterThanOrEqual(2);
-    const allJs = (await Promise.all(scripts.map((u) => fetch(srv.url.origin + u).then((r) => r.text())))).join("\n");
+    const allJs = (
+      await Promise.all(
+        [...new Set([...scripts, ...preloads])].map((u) => fetch(srv.url.origin + u).then((r) => r.text())),
+      )
+    ).join("\n");
     expect(allJs).toContain("data-picker");
     expect(allJs).toContain("data-badge");
   } finally {

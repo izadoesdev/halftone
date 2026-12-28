@@ -550,15 +550,31 @@ function wrapLayouts(
   return content;
 }
 
+const realRootCache = new Map<string, string>();
+
+/** Return the leading-slash site-relative path for filePath under root (matching symlinks via realpath once). */
+export function siteRelPath(root: string, filePath: string): string | null {
+  const normRoot = root.replaceAll("\\", "/");
+  const normSrc = filePath.replaceAll("\\", "/");
+  if (normSrc.startsWith(normRoot + "/")) return normSrc.slice(normRoot.length);
+  let real = realRootCache.get(root);
+  if (real === undefined) {
+    try {
+      real = realpathSync.native(root).replaceAll("\\", "/");
+    } catch {
+      real = normRoot;
+    }
+    realRootCache.set(root, real);
+  }
+  return normSrc.startsWith(real + "/") ? normSrc.slice(real.length) : null;
+}
+
 function islandKey(root: string, keys: Map<string, string> | undefined, sourcePath: string, mode: Mode, suffix = "") {
   const source = mode + ":" + sourcePath + suffix;
   const cached = keys?.get(source);
   if (cached !== undefined) return cached;
-  const normRoot = root.replaceAll("\\", "/");
-  const normSrc = sourcePath.replaceAll("\\", "/");
-  const key = hash(
-    mode + ":" + (normSrc.startsWith(normRoot + "/") ? normSrc.slice(normRoot.length) : normSrc) + suffix,
-  );
+  const rel = siteRelPath(root, sourcePath) ?? sourcePath.replaceAll("\\", "/");
+  const key = hash(mode + ":" + rel + suffix);
   keys?.set(source, key);
   return key;
 }
