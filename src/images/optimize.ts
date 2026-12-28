@@ -169,17 +169,21 @@ export function probeImage(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): P
       const marker = bytes[i++];
       if (!marker || marker === 0xd9 || marker === 0xda) break;
       if (marker >= 0xd0 && marker <= 0xd8) continue;
-      const seg = i + 2 <= len ? u16(i) : 0;
-      const end = i + seg;
-      if (seg < 2 || end > len) break;
-      if (marker === 0xe1 && seg >= 16 && u32(i + 2) === 0x45786966) {
+      const segmentLen = i + 2 <= len ? u16(i) : 0;
+      const end = i + segmentLen;
+      if (segmentLen < 2 || end > len) break;
+      if (marker === 0xe1 && segmentLen >= 16 && u32(i + 2) === 0x45786966) {
         const tiff = i + 8;
-        const le = u16(tiff) === 0x4949;
-        const ifd = tiff + u32(tiff + 4, le);
+        const littleEndian = u16(tiff) === 0x4949;
+        const ifd = tiff + u32(tiff + 4, littleEndian);
         if (ifd >= tiff && ifd + 2 <= end) {
-          for (let o = ifd + 2, stop = o + u16(ifd, le) * 12; o + 12 <= end && o < stop; o += 12) {
-            if (u16(o, le) === 0x0112) {
-              orient = u16(o + 8, le);
+          for (
+            let offset = ifd + 2, stop = offset + u16(ifd, littleEndian) * 12;
+            offset + 12 <= end && offset < stop;
+            offset += 12
+          ) {
+            if (u16(offset, littleEndian) === 0x0112) {
+              orient = u16(offset + 8, littleEndian);
               break;
             }
           }
@@ -199,8 +203,8 @@ export function probeImage(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): P
     let isAvif = false;
     let animated = false;
     const boxEnd = Math.min(Math.max(12, u32(0)), len, 128);
-    for (let o = 8; o + 4 <= boxEnd; o += o === 8 ? 8 : 4) {
-      const brand = u32(o);
+    for (let offset = 8; offset + 4 <= boxEnd; offset += offset === 8 ? 8 : 4) {
+      const brand = u32(offset);
       if (brand === 0x61766966) isAvif = true;
       if (brand === 0x61766973) {
         isAvif = true;
@@ -240,19 +244,20 @@ export async function probeImageFile(
     if (!probed || (inferred && probed.format !== (inferred === "jpg" ? "jpeg" : inferred))) return;
     return { width: probed.width, height: probed.height, format: probed.format };
   } catch {
+    // Missing, unreadable, or corrupt file: skip auto-dimensions rather than failing the build.
     return;
   }
 }
 
 export function probeImageSize(input: Uint8Array, ext?: string): { width: number; height: number } | undefined {
-  let probed: ProbedImage | undefined;
   try {
-    probed = probeImage(input, Number.MAX_SAFE_INTEGER);
+    const probed = probeImage(input, Number.MAX_SAFE_INTEGER);
+    if (probed && (!ext || probed.format === (ext === "jpg" ? "jpeg" : ext))) {
+      return { width: probed.width, height: probed.height };
+    }
   } catch {
-    return;
+    // Corrupt dimensions exceeding MAX_SAFE_INTEGER pixels: treat as unprobeable.
   }
-  if (!probed || (ext && probed.format !== (ext === "jpg" ? "jpeg" : ext))) return;
-  return { width: probed.width, height: probed.height };
 }
 
 function probeSvgSize(input: Uint8Array) {
@@ -261,9 +266,9 @@ function probeSvgSize(input: Uint8Array) {
   const width = Math.round(Number(/\bwidth\s*=\s*["']([\d.]+)/i.exec(tag)?.[1] ?? 0));
   const height = Math.round(Number(/\bheight\s*=\s*["']([\d.]+)/i.exec(tag)?.[1] ?? 0));
   if (width > 0 && height > 0) return { width, height };
-  const vb = /\bviewBox\s*=\s*["']\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(tag);
-  if (vb && Number(vb[1]) > 0 && Number(vb[2]) > 0) {
-    return { width: Math.round(Number(vb[1])), height: Math.round(Number(vb[2])) };
+  const viewBox = /\bviewBox\s*=\s*["']\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(tag);
+  if (viewBox && Number(viewBox[1]) > 0 && Number(viewBox[2]) > 0) {
+    return { width: Math.round(Number(viewBox[1])), height: Math.round(Number(viewBox[2])) };
   }
 }
 
@@ -285,7 +290,7 @@ export function encodeImage(input: Uint8Array, options: EncodeOptions = {}): Pro
         else image[format]({ quality });
         return await image.bytes();
       } catch (error: unknown) {
-        if ((error as { code?: string })?.code !== "ERR_IMAGE_FORMAT_UNSUPPORTED") throw error;
+        if (!(error instanceof Error && "code" in error && error.code === "ERR_IMAGE_FORMAT_UNSUPPORTED")) throw error;
         if (format === "avif") bunAvifSupported = false;
       }
     }
@@ -309,6 +314,11 @@ export function createImageCache() {
   return new Map<string, { asset: Media; files: Files }>();
 }
 type BuildCache = ReturnType<typeof createImageCache>;
+type EncodeCached = (
+  key: string,
+  format: "webp" | "avif",
+  run: () => Promise<Uint8Array | null>,
+) => Promise<Uint8Array | null>;
 
 function toSources(candidates: Map<number, string>): Sources {
   const src = candidates.values().next().value!;
@@ -323,6 +333,103 @@ function selectCandidates(display: number, width: number | undefined, layout: Im
   return [display, ...RESPONSIVE_WIDTHS];
 }
 
+function resolveLocalAsset(src: string, root: string, srcDir: string): string {
+  const relative = src.slice(2);
+  if (!relative.split("/").some((part) => !part || part.startsWith("."))) {
+    for (const base of srcDir !== root ? [srcDir, root] : [root]) {
+      try {
+        const realBase = realpathSync(base);
+        const expected = resolve(realBase, relative);
+        if (Bun.resolveSync(src, realBase) === expected) return expected;
+      } catch {
+        // File may live under root rather than srcDir; continue to next base and throw below if neither resolves.
+      }
+    }
+  }
+  throw new Error(`Expected a non-hidden file inside the site: ${src}`);
+}
+
+async function buildAsset(
+  input: Uint8Array,
+  ext: string,
+  width: number | undefined,
+  extra: string,
+  picture: boolean,
+  layout: ImageLayout | undefined,
+  blur: boolean,
+  prefix: string,
+  outputs: Files,
+  encodeCached: EncodeCached,
+): Promise<Media> {
+  const emit = (bytes: Uint8Array, extension: string) => {
+    const url = `${prefix}${hash(bytes)}.${extension}`;
+    outputs.set(url, new Blob([bytes.slice()]));
+    return url;
+  };
+  if (ext === "svg") {
+    const svg = width !== undefined ? probeSvgSize(input) : undefined;
+    if (!svg) return { src: emit(input, ext) };
+    const display = width || svg.width;
+    const height = Math.max(1, Math.round((display * svg.height) / svg.width));
+    return { src: emit(input, ext), width: display, height };
+  }
+  if (width === undefined || !/^(png|jpe?g|webp|avif|gif)$/.test(ext)) return { src: emit(input, ext) };
+  if (width < 0 || !Number.isSafeInteger(width)) throw new Error("Invalid image width");
+
+  const info = probeImage(input);
+  if (!info) throw new Error(`Invalid or corrupt image (.${ext})`);
+  const display = width || info.width;
+  const height = Math.max(1, Math.round((display * info.height) / info.width));
+  if (info.animated) return { src: emit(input, ext), width: display, height };
+
+  const candidates = selectCandidates(display, width, layout);
+  if (extra) {
+    for (const w of extra.trim().split(/\s+/).map(Number)) {
+      if (!Number.isSafeInteger(w) || w < 1) throw new Error(`Invalid image widths: ${extra}`);
+      candidates.push(w);
+    }
+  }
+  const widths = [...new Set(candidates.map((w) => Math.min(info.width, w)))];
+  const sourceKey = `${hash(input)}:bun:${Bun.version}`;
+  const [rows, lqip] = await Promise.all([
+    Promise.all(
+      widths.map(async (w) => {
+        const scaledHeight = Math.max(1, Math.min(info.height, Math.round(height * (w / display))));
+        const h = w === info.width ? info.height : scaledHeight;
+        const encode = (format: "webp" | "avif") =>
+          w === info.width && info.format === format
+            ? Promise.resolve(input)
+            : encodeCached(hash(`${sourceKey}:${w}x${h}:${format}:${QUALITY[format]}`), format, () =>
+                encodeImage(input, { width: w, height: h, format, fit: "fill" }),
+              );
+        const [webp, avif] = await Promise.all([encode("webp"), picture ? encode("avif") : undefined]);
+        const useWebp = webp && (webp.length < input.length || (picture && info.format === "avif"));
+        return { width: w, fallback: useWebp ? webp : input, avif };
+      }),
+    ),
+    blur ? blurPlaceholder(input) : undefined,
+  ]);
+
+  const fallbackMap = new Map<number, string>();
+  const avifMap = new Map<number, string>();
+  const useAvif =
+    picture &&
+    rows.every((row) => row.avif) &&
+    rows.reduce((sum, row) => sum + row.fallback.length - row.avif!.length, 0) > 0;
+  for (const row of rows) {
+    const isOriginal = row.fallback === input;
+    fallbackMap.set(isOriginal ? info.width : row.width, emit(row.fallback, isOriginal ? ext : "webp"));
+    if (useAvif && row.avif) avifMap.set(row.width, emit(row.avif, "avif"));
+  }
+  return {
+    width: display,
+    height,
+    ...toSources(fallbackMap),
+    avif: useAvif ? toSources(avifMap) : undefined,
+    blur: lqip,
+  };
+}
+
 export function media(
   root: string,
   prefix: string,
@@ -335,94 +442,14 @@ export function media(
   const cache = contentCache(root, "images", "*.{avif,webp}");
   const encodings = new Map<string, Promise<Uint8Array | null>>();
 
-  function encodeCached(key: string, format: "webp" | "avif", run: () => Promise<Uint8Array | null>) {
-    return encodings.getOrInsertComputed(key, async () => {
+  const encodeCached: EncodeCached = (key, format, run) =>
+    encodings.getOrInsertComputed(key, async () => {
       const hit = await cache.read(key, format);
       if (hit) return hit.bytes;
       const bytes = await run();
       if (bytes) await cache.write(key, format, bytes);
       return bytes;
     });
-  }
-
-  async function buildAsset(
-    input: Uint8Array,
-    ext: string,
-    width: number | undefined,
-    extra: string,
-    picture: boolean,
-    layout: ImageLayout | undefined,
-    blur: boolean,
-    outputs: Files,
-  ): Promise<Media> {
-    const emit = (bytes: Uint8Array, extension: string) => {
-      const url = `${prefix}${hash(bytes)}.${extension}`;
-      outputs.set(url, new Blob([bytes.slice()]));
-      return url;
-    };
-    if (ext === "svg") {
-      const svg = width !== undefined ? probeSvgSize(input) : undefined;
-      if (!svg) return { src: emit(input, ext) };
-      const display = width || svg.width;
-      const height = Math.max(1, Math.round((display * svg.height) / svg.width));
-      return { src: emit(input, ext), width: display, height };
-    }
-    if (width === undefined || !/^(png|jpe?g|webp|avif|gif)$/.test(ext)) return { src: emit(input, ext) };
-    if (width < 0 || !Number.isSafeInteger(width)) throw new Error("Invalid image width");
-
-    const info = probeImage(input);
-    if (!info) throw new Error(`Invalid or corrupt image (.${ext})`);
-    const display = width || info.width;
-    const height = Math.max(1, Math.round((display * info.height) / info.width));
-    if (info.animated) return { src: emit(input, ext), width: display, height };
-
-    const candidates = selectCandidates(display, width, layout);
-    if (extra) {
-      for (const w of extra.trim().split(/\s+/).map(Number)) {
-        if (!Number.isSafeInteger(w) || w < 1) throw new Error(`Invalid image widths: ${extra}`);
-        candidates.push(w);
-      }
-    }
-    const widths = [...new Set(candidates.map((w) => Math.min(info.width, w)))];
-    const sourceKey = `${hash(input)}:bun:${Bun.version}`;
-    const [rows, lqip] = await Promise.all([
-      Promise.all(
-        widths.map(async (w) => {
-          const scaledHeight = Math.max(1, Math.min(info.height, Math.round(height * (w / display))));
-          const h = w === info.width ? info.height : scaledHeight;
-          const encode = (format: "webp" | "avif") =>
-            w === info.width && info.format === format
-              ? Promise.resolve(input)
-              : encodeCached(hash(`${sourceKey}:${w}x${h}:${format}:${QUALITY[format]}`), format, () =>
-                  encodeImage(input, { width: w, height: h, format, fit: "fill" }),
-                );
-          const [webp, avif] = await Promise.all([encode("webp"), picture ? encode("avif") : undefined]);
-          const useWebp = webp && (webp.length < input.length || (picture && info.format === "avif"));
-          return { width: w, fallback: useWebp ? webp : input, avif };
-        }),
-      ),
-      blur ? blurPlaceholder(input) : undefined,
-    ]);
-
-    const fallbackMap = new Map<number, string>();
-    const avifMap = new Map<number, string>();
-    const useAvif =
-      picture &&
-      rows.every((row) => row.avif) &&
-      rows.reduce((sum, row) => sum + row.fallback.length - row.avif!.length, 0) > 0;
-    for (const row of rows) {
-      const isOriginal = row.fallback === input;
-      fallbackMap.set(isOriginal ? info.width : row.width, emit(row.fallback, isOriginal ? ext : "webp"));
-      if (useAvif && row.avif) avifMap.set(row.width, emit(row.avif, "avif"));
-    }
-    return {
-      width: display,
-      height,
-      ...toSources(fallbackMap),
-      avif: useAvif ? toSources(avifMap) : undefined,
-      blur: lqip,
-    };
-  }
 
   async function optimize(
     src: string,
@@ -432,21 +459,7 @@ export function media(
     layout?: ImageLayout,
     blur = false,
   ) {
-    const relative = src.slice(2);
-    const hasHidden = relative.split("/").some((part) => !part || part.startsWith("."));
-    if (hasHidden) throw new Error(`Expected a non-hidden file inside the site: ${src}`);
-    let resolvedPath = "";
-    for (const base of srcDir !== root ? [srcDir, root] : [root]) {
-      try {
-        const realBase = realpathSync(base);
-        const expected = resolve(realBase, relative);
-        if (Bun.resolveSync(src, realBase) === expected) {
-          resolvedPath = expected;
-          break;
-        }
-      } catch {}
-    }
-    if (!resolvedPath) throw new Error(`Expected a non-hidden file inside the site: ${src}`);
+    const resolvedPath = resolveLocalAsset(src, root, srcDir);
     const ext = src.slice(src.lastIndexOf(".") + 1).toLowerCase();
     if (!/^[a-z0-9]+$/.test(ext)) throw new Error(`Invalid file extension: ${src}`);
     const input = await Bun.file(resolvedPath).bytes();
@@ -454,7 +467,7 @@ export function media(
     let result = key ? previous.get(key) : undefined;
     if (!result) {
       const outputs: Files = new Map();
-      const asset = await buildAsset(input, ext, width, extra, picture, layout, blur, outputs);
+      const asset = await buildAsset(input, ext, width, extra, picture, layout, blur, prefix, outputs, encodeCached);
       result = { asset, files: outputs };
     }
     for (const [path, blob] of result.files) files.set(path, blob);
