@@ -1,7 +1,8 @@
-import { resolve } from "node:path";
-import { rmSafe } from "./_platform";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { linkDirSync, rmSafe, skipIfNoSymlinks } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
@@ -604,3 +605,27 @@ test("dev liveReload initializes from parsed DOM without an only-if-cached fetch
   );
   expect(fetchCalls).toBe(0);
 });
+
+test.skipIf(skipIfNoSymlinks("dev watcher links"))(
+  "dev watcher follows linked folders and ignores links that loop",
+  () => {
+    const base = mkdtempSync(join(tmpdir(), "bj-watch-"));
+    const root = join(base, "site");
+    try {
+      for (const dir of ["site/a", "site/b", "shared"]) mkdirSync(join(base, dir), { recursive: true });
+      writeFileSync(join(base, "shared/lib.ts"), "1");
+      linkDirSync(join(base, "shared"), join(root, "shared"));
+      linkDirSync(root, join(root, "a/up"));
+      linkDirSync(join(root, "a"), join(root, "b/to-a"));
+      linkDirSync(join(root, "b"), join(root, "a/to-b"));
+
+      const poll = inputChanges(root);
+      expect(poll().size).toBeLessThan(20);
+      expect(poll().size).toBe(0);
+      writeFileSync(join(base, "shared/lib.ts"), "22");
+      expect([...poll()].map((path) => path.replaceAll("\\", "/").slice(root.length))).toEqual(["/shared/lib.ts"]);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  },
+);

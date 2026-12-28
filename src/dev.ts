@@ -1,4 +1,4 @@
-import { type BigIntStats, readdirSync, readFileSync, statSync } from "node:fs";
+import { type BigIntStats, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createBuildCache, rebuildStyle } from "./build";
 import { refreshBundle } from "./refresh";
@@ -28,6 +28,20 @@ export function inputChanges(root: string, getDistDir?: () => string) {
       return Bun.hash(readFileSync(path));
     } catch {
       return undefined;
+    }
+  };
+
+  /** Follow linked folders, except links back into a folder already being walked. */
+  const linkKind = (link: string) => {
+    try {
+      const real = realpathSync(link);
+      for (let dir = dirname(link); dir.length >= root.length; dir = dirname(dir)) {
+        if (realpathSync(dir) === real) return "loop";
+        if (dir === dirname(dir)) break;
+      }
+      return statSync(real).isDirectory() ? "dir" : "file";
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ELOOP" ? "loop" : "file";
     }
   };
 
@@ -83,9 +97,9 @@ export function inputChanges(root: string, getDistDir?: () => string) {
           )
             continue;
           const child = path + "/" + name;
-          const isChildDir =
-            entry.isDirectory() ||
-            (entry.isSymbolicLink() && !!statSync(child, { throwIfNoEntry: false })?.isDirectory());
+          const link = entry.isSymbolicLink() ? linkKind(child) : undefined;
+          if (link === "loop") continue;
+          const isChildDir = entry.isDirectory() || link === "dir";
           const ignoredRootDir =
             path === root && (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"));
           if (isChildDir && (child.replaceAll("\\", "/") === distPath || ignoredRootDir)) continue;
