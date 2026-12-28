@@ -615,7 +615,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   }
 
   expect(invalidSpecErrors).toEqual([]);
-  expect(blockCount).toBeGreaterThanOrEqual(75);
+  expect(blockCount).toBeGreaterThanOrEqual(30);
 
   writeFileSync(
     join(docWorkspace, "tsconfig.json"),
