@@ -145,6 +145,23 @@ export function escapeSingleAttr(text: string): string {
   return last !== i ? out + text.slice(last, i) : out;
 }
 
+/** Format late island CSS/JS/preload tags discovered after <head> was emitted (Defer or Personal). */
+export function formatLateAssets(urls: readonly string[], entryUrls: ReadonlySet<string>, nonce?: string): string {
+  if (urls.length === 0) return "";
+  const na = nonce ? ` nonce="${nonce}"` : "";
+  let out = "";
+  for (const url of urls) {
+    if (url.endsWith(".css")) {
+      out += `<link rel="stylesheet" href="${url}">`;
+    } else if (entryUrls.has(url)) {
+      out += `<script${na} type="module" src="${url}"></script>`;
+    } else {
+      out += `<link rel="modulepreload" href="${url}">`;
+    }
+  }
+  return out;
+}
+
 /** Serialize one shared JSON props bag as single-quoted data-props='...' for a document or streamed chunk. */
 export function propsTag(bagId: string, propsBag: string[]): string {
   if (propsBag.length === 0) return "";

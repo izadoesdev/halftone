@@ -2196,3 +2196,251 @@ test("Personal in layout preserves all auto-discovered live island entry scripts
     await rm(dir, { force: true, recursive: true });
   }
 });
+
+test.skipIf(!CHROMIUM)(
+  "late islands in Defer, Personal & combined pages work with CSS, enhance, modes, revalidate, CSP & soft-nav",
+  async () => {
+    await write("late-a.css", ".late-a { color: rgb(11, 22, 33); }\n");
+    await write("late-b.css", ".late-b { color: rgb(44, 55, 66); }\n");
+    await write(
+      "shell-isle.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function ShellIsle({ id }: { id: string }) {
+        const [n, setN] = useState(0);
+        return <button id={id} onClick={() => setN((c) => c + 1)}>shell:{n}</button>;
+      }
+      export default island(import.meta, ShellIsle);`,
+    );
+    await write(
+      "late-a.tsx",
+      `import "./late-a.css";
+      import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function LateA({ id, tag }: { id: string; tag: string }) {
+        const [n, setN] = useState(0);
+        return <button class="late-a" id={id} onClick={() => setN((c) => c + 1)}>{tag}:{n}</button>;
+      }
+      export default island(import.meta, LateA);`,
+    );
+    await write(
+      "late-b.tsx",
+      `import "./late-b.css";
+      import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function LateB({ id, tag }: { id: string; tag: string }) {
+        const [n, setN] = useState(0);
+        return <button class="late-b" id={id} onClick={() => setN((c) => c + 1)}>{tag}:{n}</button>;
+      }
+      export default island(import.meta, LateB);`,
+    );
+    await write(
+      "vis-isle.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function VisIsle({ id }: { id: string }) {
+        const [n, setN] = useState(0);
+        return <button id={id} onClick={() => setN((c) => c + 1)}>vis:{n}</button>;
+      }
+      export default island(import.meta, VisIsle, "visible");`,
+    );
+    await write(
+      "idle-isle.tsx",
+      `import { useState } from "preact/hooks";
+      import { island } from "bloodjet";
+      function IdleIsle({ id }: { id: string }) {
+        const [n, setN] = useState(0);
+        return <button id={id} onClick={() => setN((c) => c + 1)}>idle:{n}</button>;
+      }
+      export default island(import.meta, IdleIsle, "idle");`,
+    );
+    await write(
+      "enh.client.ts",
+      `export default function (el: HTMLElement, props?: { tag?: string }) {
+        let n = 0;
+        el.addEventListener("click", () => { el.textContent = (props?.tag ?? "enh") + ":" + ++n; });
+      }`,
+    );
+    await write(
+      "enh-isle.tsx",
+      `import { enhance } from "bloodjet";
+      function EnhIsle({ id, tag }: { id: string; tag: string }) {
+        return <button id={id} type="button">{tag}:0</button>;
+      }
+      export default enhance(import.meta, EnhIsle, "./enh.client.ts");`,
+    );
+    await write(
+      "site.tsx",
+      `import { Defer, Personal, type Layout, type Site } from "bloodjet";
+      import { csp } from "bloodjet/server";
+      import ShellIsle from "./shell-isle";
+      import LateA from "./late-a";
+      import LateB from "./late-b";
+      import VisIsle from "./vis-isle";
+      import IdleIsle from "./idle-isle";
+      import EnhIsle from "./enh-isle";
+
+      const LayoutShell: Layout = ({ children }) => (
+        <div>
+          <header>
+            <nav>
+              <a id="nav-home" href="/">Home</a>
+              <a id="nav-defer" href="/defer-only/">DeferOnly</a>
+              <a id="nav-both" href="/both/">Both</a>
+              <a id="nav-reval" href="/reval/">Reval</a>
+            </nav>
+            <Personal fallback={<i>p-fb</i>}>
+              {(req) => {
+                const who = req.headers.get("x-who") ?? "guest";
+                return <LateA id="layout-p" tag={"p-" + who} />;
+              }}
+            </Personal>
+          </header>
+          <main>{children}</main>
+        </div>
+      );
+
+      export default {
+        origin: "https://late.example",
+        layout: LayoutShell,
+        navigation: true,
+        middleware: csp(),
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
+          {
+            path: "/plain/",
+            meta: { title: "Plain" },
+            layout: false,
+            render: () => <main><h1>Zero JS</h1></main>,
+          },
+          {
+            path: "/defer-only/",
+            meta: { title: "DeferOnly" },
+            layout: false,
+            body: null,
+            render: () => (
+              <main>
+                <a id="back-home" href="/">Back</a>
+                <Defer fallback={<i>slow-fb</i>}>
+                  {async () => {
+                    await Bun.sleep(60);
+                    return <LateA id="d-slow" tag="slow" />;
+                  }}
+                </Defer>
+                <Defer fallback={<i>fast-fb</i>}>
+                  {async () => {
+                    await Bun.sleep(10);
+                    return (
+                      <div>
+                        <LateB id="d-fast" tag="fast" />
+                        <VisIsle id="d-vis" />
+                        <IdleIsle id="d-idle" />
+                        <EnhIsle id="d-enh" tag="enh" />
+                      </div>
+                    );
+                  }}
+                </Defer>
+              </main>
+            ),
+          },
+          {
+            path: "/both/",
+            meta: { title: "Both" },
+            body: null,
+            render: () => (
+              <section>
+                <ShellIsle id="sh1" />
+                <Personal error={<span id="p-err">recovered</span>}>
+                  {() => { throw new Error("slot-boom"); }}
+                </Personal>
+                <Personal>
+                  {(req) => <LateB id="p-inorder" tag={"in-" + (req.headers.get("x-who") ?? "guest")} />}
+                </Personal>
+                <Defer fallback={<i>d-fb</i>}>
+                  {async () => {
+                    await Bun.sleep(25);
+                    return <LateA id="d-in-both" tag="both-d" />;
+                  }}
+                </Defer>
+              </section>
+            ),
+          },
+          {
+            path: "/reval/",
+            meta: { title: "Reval" },
+            revalidate: 60,
+            render: () => (
+              <section>
+                <h1>Cached Shell</h1>
+                <Personal>
+                  {(req) => <LateB id="reval-p" tag={"rv-" + (req.headers.get("x-who") ?? "anon")} />}
+                </Personal>
+              </section>
+            ),
+          },
+        ],
+      } satisfies Site;`,
+    );
+
+    await publish(root);
+    using server = await start(root, 0);
+
+    // 1. Plain page without islands sends zero executable island scripts (only nav boot because navigation:true; verify non-nav separately)
+    const plainRes = await fetch(new URL("/plain/", server.url));
+    const plainHtml = await plainRes.text();
+    expect(plainHtml).not.toContain("data-bj-p");
+    expect(plainHtml).not.toContain("$defer");
+
+    // 2. Revalidate cached shell never leaks visitor A into visitor B, and BOTH get late island script
+    const rA = await fetch(new URL("/reval/", server.url), { headers: { "x-who": "alice" } }).then((r) => r.text());
+    const rB = await fetch(new URL("/reval/", server.url), { headers: { "x-who": "bob" } }).then((r) => r.text());
+    expect(rA).toContain("rv-alice:0");
+    expect(rA).not.toContain("rv-bob");
+    expect(rB).toContain("rv-bob:0");
+    expect(rB).not.toContain("rv-alice");
+    expect(rA).toMatch(/<script nonce="[^"]+" type="module"[^>]* src="\/_bloodjet\/[^"]+\.js"><\/script>/);
+    expect(rB).toMatch(/<script nonce="[^"]+" type="module"[^>]* src="\/_bloodjet\/[^"]+\.js"><\/script>/);
+
+    // 3. Real Chromium with strict nonce CSP: /defer-only/ (out-of-order Defers, CSS, load/visible/idle/enhance) + /both/ (Personal + Defer + failing slot + shell island) + soft nav!
+    const page = await (await getBrowser())!.openPage(new URL("/defer-only/", server.url).href);
+    await Bun.sleep(700);
+    expect(await page.evalJs(`getComputedStyle(document.getElementById("d-slow")).color`)).toBe("rgb(11, 22, 33)");
+    expect(await page.evalJs(`getComputedStyle(document.getElementById("d-fast")).color`)).toBe("rgb(44, 55, 66)");
+    await page.evalJs(
+      `for (const id of ["d-slow","d-fast","d-vis","d-idle","d-enh"]) document.getElementById(id).click();`,
+    );
+    await Bun.sleep(120);
+    expect(await page.evalJs(`document.getElementById("d-slow").textContent`)).toBe("slow:1");
+    expect(await page.evalJs(`document.getElementById("d-fast").textContent`)).toBe("fast:1");
+    expect(await page.evalJs(`document.getElementById("d-vis").textContent`)).toBe("vis:1");
+    expect(await page.evalJs(`document.getElementById("d-idle").textContent`)).toBe("idle:1");
+    expect(await page.evalJs(`document.getElementById("d-enh").textContent`)).toBe("enh:1");
+    expect(page.errors).toEqual([]);
+    await page.close();
+
+    const page2 = await (await getBrowser())!.openPage(new URL("/both/", server.url).href);
+    await Bun.sleep(700);
+    expect(await page2.evalJs(`document.getElementById("p-err").textContent`)).toBe("recovered");
+    await page2.evalJs(
+      `for (const id of ["layout-p","sh1","p-inorder","d-in-both"]) document.getElementById(id).click();`,
+    );
+    await Bun.sleep(120);
+    expect(await page2.evalJs(`document.getElementById("layout-p").textContent`)).toBe("p-guest:1");
+    expect(await page2.evalJs(`document.getElementById("sh1").textContent`)).toBe("shell:1");
+    expect(await page2.evalJs(`document.getElementById("p-inorder").textContent`)).toBe("in-guest:1");
+    expect(await page2.evalJs(`document.getElementById("d-in-both").textContent`)).toBe("both-d:1");
+
+    // Soft-nav from /both/ -> /defer-only/ keeps window.__softAlive === 1 (0 full reloads) and hydrates all islands
+    await page2.evalJs(`window.__softAlive = 1; document.getElementById("nav-defer").click();`);
+    await Bun.sleep(600);
+    expect(await page2.evalJs(`window.__softAlive`)).toBe(1);
+    expect(await page2.evalJs(`location.pathname`)).toBe("/defer-only/");
+    await page2.evalJs(`document.getElementById("d-slow").click(); document.getElementById("d-fast").click();`);
+    await Bun.sleep(100);
+    expect(await page2.evalJs(`document.getElementById("d-slow").textContent`)).toBe("slow:1");
+    expect(await page2.evalJs(`document.getElementById("d-fast").textContent`)).toBe("fast:1");
+    expect(page2.errors).toEqual([]);
+    await page2.close();
+  },
+  45_000,
+);

@@ -311,7 +311,7 @@ export type RefreshEntryMeta = {
   publicDefines?: Record<string, string>;
   plugins?: Bun.BunPlugin[];
 };
-const exportByRef = new WeakMap<Function, string>();
+const exportByRef = new WeakMap<Function, { exportName: string; wantsProps?: boolean }>();
 type BundleOptions = {
   root?: string;
   publicAssetPrefix?: string;
@@ -898,12 +898,18 @@ export async function compile(
         for (const c of clients) {
           if (c.exportName) continue;
           const hit = c.ref ? exportByRef.get(c.ref as Function) : undefined;
-          if (hit) c.exportName = hit;
-          else unresolved.push(c);
+          if (hit) {
+            c.exportName = hit.exportName;
+            if (hit.wantsProps !== undefined) c.wantsProps = hit.wantsProps;
+          } else unresolved.push(c);
         }
         if (unresolved.length) {
           await resolveClientExports(root, unresolved);
-          for (const c of unresolved) if (c.ref && c.exportName) exportByRef.set(c.ref as Function, c.exportName);
+          for (const c of unresolved) {
+            if (c.ref && c.exportName) {
+              exportByRef.set(c.ref as Function, { exportName: c.exportName, wantsProps: c.wantsProps });
+            }
+          }
         }
       }
       const entry = root + "/.bloodjet.js";
@@ -1498,7 +1504,8 @@ export async function compile(
   const autoClients = [...registeredClients.values()].filter((c) =>
     c.path.replaceAll("\\", "/").startsWith(normRoot + "/"),
   );
-  if (site.pages.some((p) => p.render) && autoClients.length > 0) {
+  const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
+  if ((site.pages.some((p) => p.render) || hasAnyPersonal) && autoClients.length > 0) {
     await resolveClientExports(root, autoClients);
     const islandEntries: string[] = [];
     const islandCode: Record<string, string> = {};
@@ -1553,7 +1560,7 @@ export async function compile(
           files.set(localUrl, output);
         }
         for (const [outPath, meta] of Object.entries(metafile.outputs)) {
-          if (!meta.entryPoint) continue;
+          if (!meta.entryPoint || !outPath.endsWith(".js")) continue;
           const key = keyByEntry.get(resolve(meta.entryPoint));
           if (!key) continue;
           const eager = new Set([outPath]);

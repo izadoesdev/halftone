@@ -9,14 +9,25 @@ export type PersonalRenderer = (
   context: Context,
 ) => { html: string; parts?: Parts } | Promise<{ html: string; parts?: Parts }>;
 
+export interface PersonalScope {
+  register: IslandRegister;
+  propsBag: string[];
+  takeAssets: (nonce?: string) => string;
+}
+
 export interface PersonalShellOptions {
   shellHtml: string;
   personalSlots: PersonalSlot[];
   deferredTailHtml: string;
-  createScope: (scope: string) => { register: IslandRegister; propsBag: string[] };
+  createScope: (scope: string, seenUrls: Set<string>) => PersonalScope;
+  shellUrls: readonly string[];
   renderNode: (vnode: VNode, context?: object) => string | Promise<string>;
   localize: (snippet: string, extraTags: string[]) => Promise<string>;
+  stampHtml: (html: string, nonce?: string) => string;
+  extraParts?: Parts;
 }
+
+type SlotResult = { html: string; assets: string };
 
 function createReadOnlyCookies(cookies: Bun.CookieMap): Bun.CookieMap {
   return new Proxy(cookies, {
@@ -59,17 +70,44 @@ function splitShellByPosition(
   return { orderedSlots, segments };
 }
 
-/** Build a per-visitor renderer around a cached public HTML shell with in-order and out-of-order Personal slots. */
+function splicePlaceholder(html: string, deferId: string, content: string): string {
+  const open = `<div data-defer="${deferId}" style="display:contents">`;
+  const start = html.indexOf(open);
+  if (start === -1) return html;
+  let depth = 1;
+  let pos = start + open.length;
+  while (depth > 0 && pos < html.length) {
+    const nextOpen = html.indexOf("<div", pos);
+    const nextClose = html.indexOf("</div>", pos);
+    if (nextClose === -1) return html;
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      depth++;
+      pos = nextOpen + 4;
+    } else {
+      depth--;
+      if (depth === 0) {
+        return html.slice(0, start) + `<div style="display:contents">${content}</div>` + html.slice(nextClose + 6);
+      }
+      pos = nextClose + 6;
+    }
+  }
+  return html;
+}
+
+/** Build a per-visitor renderer around a cached public HTML shell with in-order, out-of-order Personal and Defer slots. */
 export function makePersonalRenderer(options: PersonalShellOptions): PersonalRenderer {
-  const { shellHtml, personalSlots, deferredTailHtml, createScope, renderNode, localize } = options;
+  const { shellHtml, personalSlots, deferredTailHtml, createScope, shellUrls, renderNode, localize, stampHtml } =
+    options;
+  const extraParts = options.extraParts;
   const inOrderRaw = personalSlots.filter((slot) => !slot.hasFallback);
   const outOfOrderSlots = personalSlots.filter((slot) => slot.hasFallback);
+  const hasTail = outOfOrderSlots.length > 0 || Boolean(extraParts);
 
   const bodyEnd = shellHtml.lastIndexOf("</body>");
-  const preTail = outOfOrderSlots.length > 0 ? shellHtml.slice(0, bodyEnd) : shellHtml;
-  const endTag = outOfOrderSlots.length > 0 ? shellHtml.slice(bodyEnd) : "";
+  const preTail = hasTail ? shellHtml.slice(0, bodyEnd) : shellHtml;
+  const endTag = hasTail ? shellHtml.slice(bodyEnd) : "";
   const { orderedSlots, segments } = splitShellByPosition(preTail, inOrderRaw);
-  const tailScript = outOfOrderSlots.length > 0 ? deferredTailHtml : "";
+  const tailTemplate = hasTail ? deferredTailHtml : "";
 
   return (request: Request, visitorCtx: Context) => {
     const abortController = new AbortController();
@@ -78,6 +116,11 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
     } else {
       request.signal.addEventListener("abort", () => abortController.abort(), { once: true });
     }
+    const rawNonce = visitorCtx.locals?.nonce;
+    const visitorNonce = typeof rawNonce === "string" ? rawNonce : undefined;
+    const na = visitorNonce ? ` nonce="${visitorNonce}"` : "";
+    const isSoftNav = request.headers.get("x-bloodjet-nav") === "1";
+    const visitorSeen = new Set<string>(shellUrls);
 
     const safeContext: Context = {
       params: visitorCtx.params,
@@ -89,22 +132,27 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
       },
     };
 
-    const runSlot = (slot: PersonalSlot): string | Promise<string> => {
+    const runSlot = (slot: PersonalSlot): SlotResult | Promise<SlotResult> => {
       const bagId = `P${slot.id}`;
       const idPrefix = `PS${slot.id}`;
-      const renderTree = (body: ComponentChildren): string | Promise<string> => {
-        const { register, propsBag } = createScope(bagId);
+      const renderTree = (body: ComponentChildren): SlotResult | Promise<SlotResult> => {
+        const scope = createScope(bagId, visitorSeen);
         const rendered = renderNode(
-          <Islands.Provider value={register}>
+          <Islands.Provider value={scope.register}>
             <IdScope prefix={idPrefix}>{body}</IdScope>
           </Islands.Provider>,
           slot.context,
         );
-        if (typeof rendered === "string") return rendered + propsTag(bagId, propsBag);
-        return rendered.then((html) => reorderPropsBag(html, bagId, propsBag) + propsTag(bagId, propsBag));
+        if (typeof rendered === "string") {
+          return { html: rendered + propsTag(bagId, scope.propsBag), assets: scope.takeAssets(visitorNonce) };
+        }
+        return rendered.then((html) => ({
+          html: reorderPropsBag(html, bagId, scope.propsBag) + propsTag(bagId, scope.propsBag),
+          assets: scope.takeAssets(visitorNonce),
+        }));
       };
 
-      const handleFailure = (cause: unknown): string | Promise<string> => {
+      const handleFailure = (cause: unknown): SlotResult | Promise<SlotResult> => {
         console.error(cause);
         try {
           const error = cause instanceof Error ? cause : new Error(String(cause));
@@ -112,7 +160,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
           return renderTree(fallback);
         } catch (fallbackError) {
           console.error(fallbackError);
-          return "";
+          return { html: "", assets: "" };
         }
       };
 
@@ -122,7 +170,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
           return (result as Promise<ComponentChildren>).then(renderTree).catch(handleFailure);
         }
         const rendered = renderTree(result);
-        return typeof rendered === "string" ? rendered : rendered.catch(handleFailure);
+        return "then" in rendered ? rendered.catch(handleFailure) : rendered;
       } catch (cause) {
         return handleFailure(cause);
       }
@@ -132,16 +180,43 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
     const inOrderRuns = orderedSlots.map(runSlot);
     const outOfOrderRuns = outOfOrderSlots.map((slot) => ({ id: slot.id, result: runSlot(slot) }));
 
-    // Fast path: all slots are in-order and resolved synchronously -> no ReadableStream, 0 B browser JS.
-    if (outOfOrderRuns.length === 0 && inOrderRuns.every((run) => typeof run === "string")) {
-      let html = segments[0];
+    // Soft-navigation path: resolve all Personal slots inline so navigation.client.ts never sees $defer scripts.
+    if (isSoftNav && !extraParts) {
+      return (async () => {
+        const resolvedIn = await Promise.all(inOrderRuns);
+        const resolvedOut = await Promise.all(
+          outOfOrderRuns.map(async ({ id, result }) => ({ id, res: await result })),
+        );
+        let html = stampHtml(segments[0], visitorNonce);
+        let lateAssets = "";
+        for (let i = 0; i < resolvedIn.length; i++) {
+          lateAssets += resolvedIn[i].assets;
+          html += resolvedIn[i].html + segments[i + 1];
+        }
+        for (const { id, res } of resolvedOut) {
+          lateAssets += res.assets;
+          html = splicePlaceholder(html, `p${id}`, res.html);
+        }
+        const shellEntries = tailTemplate.replace(/<script\b[^>]*>function \$defer[\s\S]*?<\/script>/, "");
+        html += stampHtml(shellEntries, visitorNonce) + lateAssets + endTag;
+        if (html.includes("./")) html = await localize(html, []);
+        return { html };
+      })();
+    }
+
+    // Fast path: all slots are in-order, synchronous, and no Defer parts -> no ReadableStream, 0 B extra JS.
+    if (!hasTail && inOrderRuns.every((run) => !("then" in run))) {
+      let html = stampHtml(segments[0], visitorNonce);
       for (let i = 0; i < inOrderRuns.length; i++) {
-        html += (inOrderRuns[i] as string) + segments[i + 1];
+        const res = inOrderRuns[i] as SlotResult;
+        html += res.assets + res.html + segments[i + 1];
       }
       if (!html.includes("./")) return { html };
       return localize(html, []).then((localized) => ({ html: localized }));
     }
 
+    const tailScript = tailTemplate ? stampHtml(tailTemplate, visitorNonce) : "";
+    const headSegment = stampHtml(segments[0], visitorNonce);
     const aborted = new Promise<null>((resolve) => {
       if (abortController.signal.aborted) {
         resolve(null);
@@ -154,40 +229,73 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
       for (let i = 0; i < inOrderRuns.length; i++) {
         if (abortController.signal.aborted) return;
         const run = inOrderRuns[i];
-        const raw = typeof run === "string" ? run : await Promise.race([aborted, run]);
-        if (raw === null) return;
-        const partHtml = raw.includes("./") ? await localize(raw, []) : raw;
-        yield partHtml + segments[i + 1];
+        const res = !("then" in run) ? run : await Promise.race([aborted, run]);
+        if (res === null) return;
+        const partHtml = res.html.includes("./") ? await localize(res.html, []) : res.html;
+        yield res.assets + partHtml + segments[i + 1];
       }
 
-      if (outOfOrderRuns.length > 0 && !abortController.signal.aborted) {
-        if (inOrderRuns.length > 0) yield tailScript;
-        const waiting = new Map<number, Promise<[number, string]>>();
+      if (hasTail && !abortController.signal.aborted) {
+        if (inOrderRuns.length > 0 && tailScript) yield tailScript;
+
+        type StreamEvent =
+          { kind: "personal"; id: number; res: SlotResult } | { kind: "defer"; done: boolean; value?: string };
+
+        const waiting = new Map<string, Promise<StreamEvent>>();
         for (const { id, result } of outOfOrderRuns) {
           waiting.set(
-            id,
-            Promise.resolve(result).then((html) => [id, html]),
+            `p${id}`,
+            Promise.resolve(result).then((res) => ({ kind: "personal" as const, id, res })),
           );
         }
+        const deferIter = extraParts?.[Symbol.asyncIterator]();
+        const pollDefer = () => {
+          if (!deferIter) return;
+          waiting.set(
+            "defer",
+            deferIter.next().then(
+              (r) => ({ kind: "defer" as const, done: !!r.done, value: r.value }),
+              () => ({ kind: "defer" as const, done: true }),
+            ),
+          );
+        };
+        pollDefer();
+
         while (waiting.size > 0 && !abortController.signal.aborted) {
           const next = await Promise.race([aborted, ...waiting.values()]);
           if (!next) return;
-          const [id, raw] = next;
-          waiting.delete(id);
-          if (!raw.includes("./")) {
-            yield `<template data-defer="p${id}">${raw}</template><script>$defer("p${id}")</script>`;
+          if (next.kind === "defer") {
+            waiting.delete("defer");
+            if (!next.done) {
+              if (next.value) yield next.value;
+              pollDefer();
+            }
+            continue;
+          }
+          const { id, res } = next;
+          waiting.delete(`p${id}`);
+          if (!res.html.includes("./")) {
+            yield `${res.assets}<template data-defer="p${id}">${res.html}</template><script${na}>$defer("p${id}")</script>`;
           } else {
             const preloads: string[] = [];
-            const localized = await localize(raw, preloads);
-            yield `${preloads.join("")}<template data-defer="p${id}">${localized}</template>` +
-              `<script>$defer("p${id}")</script>`;
+            const localized = await localize(res.html, preloads);
+            yield `${res.assets}${preloads.join("")}<template data-defer="p${id}">${localized}</template>` +
+              `<script${na}>$defer("p${id}")</script>`;
           }
         }
         if (!abortController.signal.aborted) yield endTag;
       }
     }
 
-    const firstChunk = inOrderRuns.length === 0 && outOfOrderRuns.length > 0 ? segments[0] + tailScript : segments[0];
-    return { html: firstChunk, parts: Object.assign(streamParts(), { cancel: () => abortController.abort() }) };
+    const firstChunk = inOrderRuns.length === 0 && hasTail ? headSegment + tailScript : headSegment;
+    return {
+      html: firstChunk,
+      parts: Object.assign(streamParts(), {
+        cancel: () => {
+          abortController.abort();
+          extraParts?.cancel?.();
+        },
+      }),
+    };
   };
 }

@@ -26,6 +26,7 @@ import type { Parts } from "./delivery";
 import {
   Deferred,
   escapeJsonForScript,
+  formatLateAssets,
   IdScope,
   Islands,
   islandRegistry,
@@ -914,9 +915,7 @@ export async function document(
   const clients: Client[] = [];
   const extraUrls: string[] = [];
   const extraEntries = new Set<string>();
-  const seenExtra = new Set<string>();
-  const deferUrls: string[] = [];
-  let inDeferChunk = false;
+  const emittedUrls = new Set<string>(route.urls);
   function registerId(
     path: string,
     mode: Mode,
@@ -924,6 +923,9 @@ export async function document(
     ref?: unknown,
     name?: string,
     suffix = "",
+    targetUrls: string[] = extraUrls,
+    seenUrls: Set<string> = emittedUrls,
+    entrySet: Set<string> = extraEntries,
   ): number | string {
     const key = islandKey(root, live?.keys, path, mode, suffix);
     const id = route.clients.indexOf(key);
@@ -934,13 +936,12 @@ export async function document(
     if (!build) {
       const autoUrls = manifest.islands?.[key];
       if (autoUrls) {
-        if (!seenExtra.has(key)) {
-          seenExtra.add(key);
-          const entryUrl = autoUrls.find((u) => u.endsWith(".js"));
-          if (entryUrl) extraEntries.add(entryUrl);
-          const target = inDeferChunk ? deferUrls : extraUrls;
-          for (const url of autoUrls) {
-            if (!route.urls.includes(url) && !extraUrls.includes(url) && !target.includes(url)) target.push(url);
+        const entryUrl = autoUrls.find((u) => u.endsWith(".js"));
+        if (entryUrl) entrySet.add(entryUrl);
+        for (const url of autoUrls) {
+          if (!seenUrls.has(url)) {
+            seenUrls.add(url);
+            targetUrls.push(url);
           }
         }
         return key;
@@ -953,7 +954,13 @@ export async function document(
   const checkHooks = Boolean(build || live?.dev);
   if (checkHooks) ensureHookGuard();
   const hookState = checkHooks ? { violation: null as Error | null } : null;
-  function createScope(scope: string, shared?: { bagId: string; propsBag: string[] }) {
+  function createScope(
+    scope: string,
+    shared?: { bagId: string; propsBag: string[] },
+    targetUrls: string[] = extraUrls,
+    seenUrls: Set<string> = emittedUrls,
+    entrySet: Set<string> = extraEntries,
+  ) {
     const counts = new Map<number | string, number>();
     const propsBag = shared ? shared.propsBag : [];
     const bagId = shared ? shared.bagId : scope;
@@ -967,14 +974,15 @@ export async function document(
       propsJson = "{}",
       asyncScope?: string,
     ): [number | string, [string, number], number, string] => {
-      const id = registerId(path, mode, typed, ref, name, suffix);
+      const id = registerId(path, mode, typed, ref, name, suffix, targetUrls, seenUrls, entrySet);
       const maskPrefix = asyncScope ?? `${scope}I${id}-${counts.get(id) ?? 0}`;
       if (!asyncScope) counts.set(id, (counts.get(id) ?? 0) + 1);
       const propIdx = mode === "enhance" ? -1 : propsBag.push(propsJson) - 1;
       return [id, [maskPrefix, 0], propIdx, bagId];
     };
     const register = hookState ? Object.assign(rawRegister, { __bjGuard: hookState }) : rawRegister;
-    return { register, propsBag };
+    const takeAssets = (n?: string) => formatLateAssets(targetUrls.splice(0), entrySet, n);
+    return { register, propsBag, takeAssets };
   }
   const rootScope = createScope("");
   const register = rootScope.register;
@@ -997,7 +1005,7 @@ export async function document(
     if (live.signal.aborted) ac.abort();
     else live.signal.addEventListener("abort", () => ac.abort(), { once: true });
   }
-  const jobs: { owner: number; html: Promise<string> }[] = [];
+  const jobs: { owner: number; html: Promise<{ html: string; assets: string }> }[] = [];
   const streams = !!live?.stream;
   function deferTo(owner: number) {
     return Object.assign(
@@ -1007,32 +1015,27 @@ export async function document(
         context: object,
       ) => {
         const id = jobs.length;
-        const part = async (body: ComponentChildren) => {
-          const prevDefer = inDeferChunk;
-          if (streams) inDeferChunk = true;
-          try {
-            const scope = streams
-              ? createScope("D" + id)
-              : createScope("D" + id, { bagId: "", propsBag: rootScope.propsBag });
-            const rendered = renderVNode(
-              <Islands.Provider value={scope.register}>
-                <Deferred.Provider value={deferTo(id)}>
-                  <IdScope prefix={"D" + id}>{body}</IdScope>
-                </Deferred.Provider>
-              </Islands.Provider>,
-              context,
-            );
-            const partWasAsync = typeof rendered !== "string";
-            let html = partWasAsync ? await rendered : rendered;
-            if (hookState?.violation) throw hookState.violation;
-            if (streams) {
-              if (partWasAsync) html = reorderPropsBag(html, "D" + id, scope.propsBag);
-              return html + propsTag("D" + id, scope.propsBag);
-            }
-            return html;
-          } finally {
-            inDeferChunk = prevDefer;
+        const part = async (body: ComponentChildren): Promise<{ html: string; assets: string }> => {
+          const chunkUrls: string[] = [];
+          const scope = streams
+            ? createScope("D" + id, undefined, chunkUrls, emittedUrls, extraEntries)
+            : createScope("D" + id, { bagId: "", propsBag: rootScope.propsBag }, extraUrls, emittedUrls, extraEntries);
+          const rendered = renderVNode(
+            <Islands.Provider value={scope.register}>
+              <Deferred.Provider value={deferTo(id)}>
+                <IdScope prefix={"D" + id}>{body}</IdScope>
+              </Deferred.Provider>
+            </Islands.Provider>,
+            context,
+          );
+          const partWasAsync = typeof rendered !== "string";
+          let html = partWasAsync ? await rendered : rendered;
+          if (hookState?.violation) throw hookState.violation;
+          if (streams) {
+            if (partWasAsync) html = reorderPropsBag(html, "D" + id, scope.propsBag);
+            return { html: html + propsTag("D" + id, scope.propsBag), assets: scope.takeAssets(live?.nonce) };
           }
+          return { html, assets: "" };
         };
         const html = (async () =>
           part(await (live?.runDefer ? live.runDefer(() => load(ac.signal)) : load(ac.signal))))().catch(
@@ -1046,7 +1049,7 @@ export async function document(
               return await part(fallbackNode);
             } catch (fallbackCause) {
               console.error(fallbackCause);
-              return "";
+              return { html: "", assets: "" };
             }
           },
         );
@@ -1089,7 +1092,7 @@ export async function document(
       const part = await job.html;
       bodyHtml = bodyHtml.replace(
         `<div data-defer="${id}" style="display:contents"></div>`,
-        () => `<div style="display:contents">${part}</div>`,
+        () => `<div style="display:contents">${part.html}</div>`,
       );
     }
   }
@@ -1142,15 +1145,23 @@ export async function document(
     for (const slot of personalSlots) if (slot.marker) out = out.replace(`<!--${slot.marker}-->`, "");
     return out;
   };
-  const buildPersonal = async (shellHtml: string, entryUrls: string | Iterable<string> | undefined) => {
+  const buildPersonal = async (
+    shellHtml: string,
+    entryUrls: string | Iterable<string> | undefined,
+    extraParts?: Parts,
+  ) => {
     const { makePersonalRenderer } = await import("./personal");
+    const shellUrls = [...emittedUrls];
     return makePersonalRenderer({
       shellHtml,
       personalSlots,
-      deferredTailHtml: deferredTail(entryUrls, nonce),
-      createScope,
+      deferredTailHtml: deferredTail(entryUrls),
+      createScope: (scope, seenUrls) => createScope(scope, undefined, [], seenUrls, new Set<string>()),
+      shellUrls,
       renderNode: renderVNode,
       localize,
+      stampHtml: stampTags,
+      extraParts,
     });
   };
 
@@ -1167,17 +1178,19 @@ export async function document(
     !paramsMeta
   ) {
     const defaultBodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
-    if (hasPersonal && (!streams || !jobs.length)) {
+    if (hasPersonal) {
+      const needsTail = hasOutOfOrderPersonal || (streams && jobs.length > 0);
       const defPrefix = nonce
         ? prep.defaultHeadBase! +
-          stampTags(hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml, nonce) +
+          stampTags(needsTail ? prep.deferredTagsHtml : prep.tagsHtml, nonce) +
           "</head>" +
           defaultBodyTag
-        : hasOutOfOrderPersonal
+        : needsTail
           ? prep.defaultDeferredPrefix!
           : prep.defaultPrefix;
       const shell = defPrefix + bodyHtml + "</body></html>";
-      const personal = await buildPersonal(shell, prep.entry);
+      const deferStream = streams && jobs.length > 0 ? parts("") : undefined;
+      const personal = await buildPersonal(shell, prep.entry, deferStream);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return { html: stripPersonalMarkers(prep.defaultPrefix + bodyHtml + "</body></html>"), personal };
     }
@@ -1230,10 +1243,12 @@ export async function document(
     !bodyHtml.includes("./") &&
     !bodyHtml.includes("data-remote")
   ) {
-    if (hasPersonal && (!streams || !jobs.length)) {
-      const tagsStr = paramsMeta + stampTags(hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml, nonce);
+    if (hasPersonal) {
+      const needsTail = hasOutOfOrderPersonal || (streams && jobs.length > 0);
+      const tagsStr = paramsMeta + stampTags(needsTail ? prep.deferredTagsHtml : prep.tagsHtml, nonce);
       const shell = headBase + tagsStr + "</head>" + bodyTag + bodyHtml + "</body></html>";
-      const personal = await buildPersonal(shell, prep.entry);
+      const deferStream = streams && jobs.length > 0 ? parts("") : undefined;
+      const personal = await buildPersonal(shell, prep.entry, deferStream);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return {
         html: stripPersonalMarkers(
@@ -1451,8 +1466,9 @@ export async function document(
   }
 
   const result = await localize(html, tags);
-  if (hasPersonal && live && (!streams || !jobs.length)) {
-    const personal = await buildPersonal(finish(result), entries);
+  if (hasPersonal && live) {
+    const deferStream = streams && jobs.length > 0 ? parts("") : undefined;
+    const personal = await buildPersonal(finish(result), entries, deferStream);
     if (live.visitor) return personal(live.visitor.request, live.visitor.context);
     return { html: stripPersonalMarkers(finish(result)), personal };
   }
@@ -1471,30 +1487,22 @@ export async function document(
       else ac.signal.addEventListener("abort", () => resolve(null), { once: true });
     });
     async function* gen() {
-      const waiting = new Map<number, Promise<[number, string]>>();
+      const waiting = new Map<number, Promise<[number, { html: string; assets: string }]>>();
       // A nested part can only be placed after the one that contains it.
       const add = (owner: number) =>
         jobs.forEach((job, id) => {
           if (job.owner === owner)
             waiting.set(
               id,
-              job.html.then((partHtml) => [id, partHtml]),
+              job.html.then((part) => [id, part]),
             );
         });
       add(-1);
       while (waiting.size && !ac.signal.aborted) {
         const next = await Promise.race([aborted, ...waiting.values()]);
         if (!next) return;
-        const [id, partHtml] = next;
+        const [id, { html: partHtml, assets: chunkAssets }] = next;
         waiting.delete(id);
-        const chunkAssets = deferUrls
-          .splice(0)
-          .map((url) => {
-            if (url.endsWith(".css")) return `<link rel="stylesheet" href="${url}">`;
-            if (extraEntries.has(url)) return `<script type="module" src="${url}"></script>`;
-            return `<link rel="modulepreload" href="${url}">`;
-          })
-          .join("");
         if (!partHtml.includes("./") && !partHtml.includes("data-remote")) {
           yield `${chunkAssets}<template data-defer="${id}">${partHtml}</template><script${na}>$defer(${id})</script>`;
         } else {
@@ -1504,7 +1512,7 @@ export async function document(
         }
         add(id);
       }
-      if (!ac.signal.aborted) yield end;
+      if (!ac.signal.aborted && end) yield end;
     }
     return Object.assign(gen(), { cancel: () => ac.abort() });
   }

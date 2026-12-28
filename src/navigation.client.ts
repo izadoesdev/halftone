@@ -618,7 +618,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     }
 
     const currentStyles = queryAll<HTMLLinkElement>(document.head, "link[rel=stylesheet]");
-    const nextStyles = queryAll<HTMLLinkElement>(nextDoc.head, "link[rel=stylesheet]");
+    const nextStyles = queryAll<HTMLLinkElement>(nextDoc, "link[rel=stylesheet]");
     const hasStyle = (list: HTMLLinkElement[], item: HTMLLinkElement) =>
       list.some((existing) => readAttr(existing, "href") === readAttr(item, "href"));
     const addedStyles = nextStyles

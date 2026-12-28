@@ -426,6 +426,7 @@ export default function start(modules: Record<string, unknown>) {
     return null;
   }
 
+  const prevMount = (globalThis as { $mount?: (root: ParentNode) => void }).$mount;
   Object.assign(globalThis, {
     $RefreshReg$: refresh.register,
     $RefreshSig$() {
@@ -437,7 +438,10 @@ export default function start(modules: Record<string, unknown>) {
         return type;
       };
     },
-    $mount: mountAll,
+    $mount: (root: ParentNode) => {
+      prevMount?.(root);
+      mountAll(root);
+    },
     $bloodjet: {
       modules,
       ctx<T>(id: string, initial: T, factory: (v: T) => unknown) {
