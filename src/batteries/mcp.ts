@@ -268,7 +268,7 @@ export function createMcpHandler<Auth = unknown>(
         );
       authVal = checked as Auth;
     }
-    if (!(request.headers.get("content-type") ?? "").toLowerCase().includes("application/json"))
+    if ((request.headers.get("content-type") ?? "").split(";", 1)[0]!.trim().toLowerCase() !== "application/json")
       return rpcErr(415, null, -32600, "Content-Type must be application/json");
 
     const rawBytes = await readBoundedBody(request, maxBodyBytes);

@@ -417,3 +417,24 @@ test("bloodjet/mcp accepts any app-supplied bearer-token auth returning Auth, fa
   expect(ok.status).toBe(200);
   expect(await ok.text()).toContain("usr_42");
 });
+
+test("F-14b: createMcpHandler checks exact media type application/json (rejects text/plain; x=application/json)", async () => {
+  const handler = createMcpHandler({ name: "t", version: "1.0.0", auth: "public" });
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+  const bad = await handler(
+    new Request("http://localhost/api/mcp", {
+      method: "POST",
+      headers: { "content-type": "text/plain; x=application/json" },
+      body,
+    }),
+  );
+  expect(bad.status).toBe(415);
+  const ok = await handler(
+    new Request("http://localhost/api/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body,
+    }),
+  );
+  expect(ok.status).toBe(200);
+});
