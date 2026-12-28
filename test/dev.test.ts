@@ -7,7 +7,7 @@ import { rename, rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/dev-server";
 import { start } from "../src/server/serve";
-import { inputChanges } from "../src/dev/dev";
+import { createFileWatch } from "../src/dev/file-watch";
 import { liveReload } from "../src/client/live-reload";
 
 let root: string;
@@ -23,9 +23,9 @@ test("dev tracks same-tick saves and invalidates import resolution when names ch
   await write("app/other.ts", "untouched");
   const file = root + "/app/file.ts";
   utimesSync(file, 0, 0); // Keep the save observable on filesystems with coarse timestamps.
-  const poll = inputChanges(root);
-  const changes = () => [...poll()].map((path) => path.slice(root.length)).sort();
-  poll();
+  const watch = createFileWatch(root);
+  const changes = () => [...watch.changes()].map((path) => path.slice(root.length)).sort();
+  watch.changes();
   writeFileSync(file, "second");
   expect(changes()).toEqual(["/app/file.ts"]);
   writeFileSync(file + ".tmp", "second");
@@ -618,11 +618,13 @@ test("dev watcher follows linked folders and ignores links that loop", () => {
     linkDirSync(join(root, "a"), join(root, "b/to-a"));
     linkDirSync(join(root, "b"), join(root, "a/to-b"));
 
-    const poll = inputChanges(root);
-    expect(poll().size).toBeLessThan(20);
-    expect(poll().size).toBe(0);
+    const watch = createFileWatch(root);
+    expect(watch.changes().size).toBeLessThan(20);
+    expect(watch.changes().size).toBe(0);
     writeFileSync(join(base, "shared/lib.ts"), "22");
-    expect([...poll()].map((path) => path.replaceAll("\\", "/").slice(root.length))).toEqual(["/shared/lib.ts"]);
+    expect([...watch.changes()].map((path) => path.replaceAll("\\", "/").slice(root.length))).toEqual([
+      "/shared/lib.ts",
+    ]);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { inputChanges, isIgnoredDevPath } from "../src/dev/dev";
+import { createFileWatch, isIgnoredDevPath } from "../src/dev/file-watch";
 import { dev } from "../src/dev/dev-server";
 import { type ChromeInstance, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
@@ -153,8 +153,8 @@ describe("Shared dev file-watch ignore rule", () => {
     const root = makeDir(".site-ign-unit-");
     mkdirSync(join(root, "data"), { recursive: true });
     writeFileSync(join(root, "lib.ts"), "export const a = 1;");
-    const poll = inputChanges(root);
-    poll(); // initial baseline
+    const watch = createFileWatch(root);
+    watch.changes(); // initial baseline
 
     writeFileSync(join(root, "app.sqlite"), "x");
     writeFileSync(join(root, "app.sqlite-wal"), "w");
@@ -164,14 +164,14 @@ describe("Shared dev file-watch ignore rule", () => {
     mkdirSync(join(root, ".uploads/tmp"), { recursive: true });
     writeFileSync(join(root, ".uploads/tmp/a.png"), "png");
     // Simulate OS fs.watch emitting parent dir & ignored file hints
-    poll.touch(join(root, "data"));
-    poll.touch(join(root, "app.sqlite-wal"));
-    poll.touch(join(root, ".uploads/tmp/a.png"));
-    expect([...poll()]).toEqual([]);
+    watch.hint(join(root, "data"));
+    watch.hint(join(root, "app.sqlite-wal"));
+    watch.hint(join(root, ".uploads/tmp/a.png"));
+    expect([...watch.changes()]).toEqual([]);
 
     // Real source files in same folders ARE detected
     writeFileSync(join(root, "data/db.ts"), "export const b = 2;");
-    const changes = [...poll()].map((p) => p.slice(root.length));
+    const changes = [...watch.changes()].map((p) => p.slice(root.length));
     expect(changes).toContain("/data/db.ts");
   });
 

@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { devSite, inputChanges } from "../src/dev/dev";
+import { devSite } from "../src/dev/dev";
+import { createFileWatch } from "../src/dev/file-watch";
 import { linkDirSync, rmSafe } from "./_platform";
 
 const rootModules = resolve(import.meta.dir, "../node_modules");
@@ -130,7 +131,7 @@ test("snapshot.ensure() returns false when superseded by a concurrent build", as
   }
 });
 
-test("inputChanges detects same-size same-second overwrites and requeues missed paths", () => {
+test("createFileWatch detects same-size same-second overwrites and keeps sweep changes pending", () => {
   const dir = mkdtempSync(resolve(tmpdir(), "bloodjet-input-changes-"));
   try {
     const file = resolve(dir, "data.ts");
@@ -138,22 +139,22 @@ test("inputChanges detects same-size same-second overwrites and requeues missed 
     writeFileSync(file, "export const ver = 55;\n");
     utimesSync(file, wholeSec, wholeSec);
 
-    const poll = inputChanges(dir);
-    expect(poll().size).toBeGreaterThan(0);
-    expect(poll().size).toBe(0);
+    const watch = createFileWatch(dir);
+    expect(watch.changes().size).toBeGreaterThan(0);
+    expect(watch.changes().size).toBe(0);
 
     // Overwrite with exact same byte length and same 1-second timestamp
     writeFileSync(file, "export const ver = 56;\n");
     utimesSync(file, wholeSec, wholeSec);
-    const changes = poll();
-    expect(changes.size).toBeGreaterThan(0);
+    expect(watch.changes().size).toBeGreaterThan(0);
 
-    // Requeue keeps the already-polled path pending for the next poll() or fastHinted()
-    poll.requeue(changes);
-    expect(poll.hasHinted()).toBe(true);
-    poll.touch(file);
-    const hinted = poll.fastHinted();
-    expect(hinted?.size).toBeGreaterThan(0);
+    // sweep() keeps missed changes pending until the next changes(), even if hint() also fires
+    writeFileSync(file, "export const ver = 57;\n");
+    utimesSync(file, wholeSec, wholeSec);
+    expect(watch.sweep()).toBe(true);
+    expect(watch.hasPending).toBe(true);
+    watch.hint(file);
+    expect(watch.changes().size).toBeGreaterThan(0);
   } finally {
     rmSafe(dir);
   }

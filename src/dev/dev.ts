@@ -1,4 +1,4 @@
-import { type BigIntStats, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createBuildCache, rebuildStyle, type LazyBuild } from "../build/build";
 import { refreshBundle } from "../build/refresh";
@@ -11,292 +11,8 @@ import { assetPrefix, manifestPath, type Files } from "../core/constants";
 import { filename } from "../routing/route-match";
 import { decodePathname, type RouteManifest } from "../routing/route-match";
 import { loadClientResolver, type CompiledRules, type MiddlewareMatcher, type ResolvedConfig } from "../routing/rules";
+import { createFileWatch, DB_FILE_RE, isIgnoredDevPath } from "./file-watch";
 import type { ClientInfo } from "../core/request-scope";
-
-const DB_FILE_RE = /(?:\.(?:sqlite3?|db3?)|-(?:wal|shm|journal))$/i;
-const DB_SIDECAR_RE = /-(?:wal|shm|journal)$/i;
-const IGNORED_SEGMENTS = new Set(["node_modules", ".git", ".DS_Store", ".uploads"]);
-const trimRel = (p: string) => p.replaceAll("\\", "/").replace(/^(?:\.\/)+|^\/+|\/+$/g, "");
-
-export function isIgnoredDevPath(
-  relPath: string,
-  distDir = "dist",
-  isDir = false,
-  isImported?: (relPath: string) => boolean,
-): boolean {
-  const norm = trimRel(relPath);
-  if (!norm || norm === ".") return false;
-  const normDist = trimRel(distDir) || "dist";
-  if (norm === normDist || norm.startsWith(normDist + "/")) return true;
-  const parts = norm.split("/");
-  const rootSeg = parts[0]!;
-  if (
-    rootSeg === ".bloodjet" ||
-    rootSeg.startsWith(".bloodjet-") ||
-    rootSeg === ".vercel" ||
-    rootSeg === "bloodjet-env.d.ts"
-  ) {
-    return true;
-  }
-  if (parts.some((seg) => IGNORED_SEGMENTS.has(seg))) return true;
-  if (!isDir && DB_FILE_RE.test(parts[parts.length - 1]!)) {
-    return !(isImported?.(norm) || isImported?.(norm.replace(DB_SIDECAR_RE, "")));
-  }
-  return false;
-}
-
-// Retain directory listings and check each known file without rescanning or sorting the tree.
-export function inputChanges(root: string, getDistDir?: () => string, isImported?: (relPath: string) => boolean) {
-  const isWin = process.platform === "win32";
-  const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
-  const rootPrefix = normRoot + "/";
-  const toRel = (p: string) => {
-    const n = p.replaceAll("\\", "/");
-    return n.startsWith(rootPrefix) ? n.slice(rootPrefix.length) : n;
-  };
-  const currentDist = () => {
-    const raw = getDistDir?.();
-    if (!raw) return "dist";
-    const resolved = resolve(root, raw).replaceAll("\\", "/");
-    return resolved.startsWith(rootPrefix) ? resolved.slice(rootPrefix.length) : raw;
-  };
-  const RACY_WINDOW_NS = 2_000_000_000n;
-  const inputs = new Map<
-    string,
-    { stat?: BigIntStats; hash?: bigint | number; racy?: boolean; children?: Set<string> }
-  >();
-  const extra = new Set<string>();
-  inputs.set(root, { children: new Set() });
-
-  let changed = new Set<string>();
-  let treeVersion = 1;
-  const remove = (path: string) => {
-    treeVersion++;
-    inputs.get(path)?.children?.forEach(remove);
-    inputs.delete(path);
-    changed.add(path);
-  };
-  const sameStat = (a?: BigIntStats, b?: BigIntStats) =>
-    a?.ino === b?.ino &&
-    a?.size === b?.size &&
-    a?.nlink === b?.nlink &&
-    a?.mode === b?.mode &&
-    a?.mtimeNs === b?.mtimeNs &&
-    a?.ctimeNs === b?.ctimeNs;
-  const fileHash = (path: string, expected?: BigIntStats, verifyAfter = false) => {
-    try {
-      const buf = readFileSync(path);
-      if (expected) {
-        if (BigInt(buf.byteLength) !== expected.size) return undefined;
-        if (verifyAfter) {
-          const after = statSync(path, { bigint: true, throwIfNoEntry: false });
-          if (!after || !sameStat(expected, after)) return undefined;
-        }
-      }
-      return Bun.hash(buf);
-    } catch {
-      return undefined;
-    }
-  };
-
-  /** Follow linked folders, except links back into a folder already being walked. */
-  const linkKind = (link: string) => {
-    try {
-      const real = realpathSync(link);
-      for (let dir = dirname(link); dir.length >= root.length; dir = dirname(dir)) {
-        if (realpathSync(dir) === real) return "loop";
-        if (dir === dirname(dir)) break;
-      }
-      return statSync(real).isDirectory() ? "dir" : "file";
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ELOOP" ? "loop" : "file";
-    }
-  };
-
-  const hinted = new Set<string>();
-  const poll = () => {
-    for (const p of hinted) changed.add(p);
-    hinted.clear();
-    const distRel = currentDist();
-    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
-    for (const [path, input] of inputs) {
-      const current = statSync(path, { bigint: true, throwIfNoEntry: false }),
-        old = input.stat;
-      const isDir = !!current?.isDirectory();
-      const statSame = sameStat(old, current);
-      if (statSame) {
-        if (!isDir) {
-          if (!current || (!isWin && !input.racy)) continue;
-          const h = fileHash(path, current, false);
-          if (h !== undefined && h === input.hash) {
-            if (!isWin && current.mtimeNs < racyCutoffNs) input.racy = false;
-            continue;
-          }
-          input.hash = h === undefined ? undefined : fileHash(path, current, true);
-          input.racy = isWin || current.mtimeNs >= racyCutoffNs;
-          changed.add(path);
-          continue;
-        }
-        if (!isWin) continue;
-      }
-      if ((!input.children && isDir) || (input.children && current && !isDir)) {
-        treeVersion++;
-        const parent = dirname(path);
-        if (parent !== path && inputs.has(parent)) changed.add(parent);
-        changed.add(path);
-        if (isDir) {
-          input.children = new Set();
-        } else {
-          input.children!.forEach(remove);
-          delete input.children;
-        }
-      }
-      if (input.children) {
-        const next = new Set<string>();
-        for (const entry of isDir ? readdirSync(path, { withFileTypes: true }) : []) {
-          const name = entry.name;
-          const child = path + "/" + name;
-          const rel = toRel(child);
-          const link = entry.isSymbolicLink() ? linkKind(child) : undefined;
-          if (link === "loop") continue;
-          const isChildDir = entry.isDirectory() || link === "dir";
-          if (isIgnoredDevPath(rel, distRel, isChildDir, isImported)) continue;
-          next.add(child);
-          if (input.children.delete(child)) {
-            if (isChildDir === !!inputs.get(child)?.children) continue;
-            remove(child);
-          }
-          treeVersion++;
-          changed.add(path);
-          changed.add(child);
-          inputs.set(child, isChildDir ? { children: new Set() } : {});
-        }
-        if (input.children.size) changed.add(path);
-        input.children.forEach(remove);
-        input.children = next;
-      } else {
-        changed.add(path);
-        if (current) {
-          const racy =
-            isWin ||
-            ((old !== undefined || current.mtimeNs % 1_000_000_000n === 0n) && current.mtimeNs >= racyCutoffNs);
-          input.racy = racy;
-          input.hash = racy ? fileHash(path, current, true) : undefined;
-        } else {
-          input.hash = undefined;
-          input.racy = false;
-        }
-      }
-      input.stat = current;
-    }
-    const updates = changed;
-    changed = new Set<string>();
-    return updates;
-  };
-  poll.touch = (path: string) => {
-    const rel = toRel(path);
-    const key = rel ? root + "/" + rel : path;
-    if (path === root || inputs.get(path)?.children || inputs.get(key)?.children) return;
-    if (isIgnoredDevPath(rel, currentDist(), false, isImported)) return;
-    hinted.add(key);
-  };
-  poll.watch = (paths: Iterable<string>) => {
-    const next = new Set(paths);
-    for (const p of extra) {
-      if (!next.has(p)) {
-        extra.delete(p);
-        inputs.delete(p);
-      }
-    }
-    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
-    for (const p of next) {
-      extra.add(p);
-      if (!inputs.has(p)) {
-        const stat = statSync(p, { bigint: true, throwIfNoEntry: false });
-        const racy = Boolean(stat && (isWin || stat.mtimeNs >= racyCutoffNs));
-        inputs.set(p, { stat, racy, hash: racy && stat ? fileHash(p, stat, true) : undefined });
-      }
-    }
-  };
-  poll.requeue = (paths: Iterable<string>) => {
-    for (const p of paths) changed.add(p);
-  };
-  poll.treeVersion = () => treeVersion;
-  poll.hasHinted = () => hinted.size > 0 || changed.size > 0;
-  poll.fastHinted = (): Set<string> | null => {
-    if (!hinted.size || inputs.size <= 1) return null;
-    const targets: [
-      string,
-      { stat?: BigIntStats; hash?: bigint | number; racy?: boolean; children?: Set<string> },
-      BigIntStats,
-    ][] = [];
-    for (const p of hinted) {
-      const inp = inputs.get(p);
-      if (!inp || inp.children) return null;
-      const current = statSync(p, { bigint: true, throwIfNoEntry: false });
-      if (!current || current.isDirectory()) return null;
-      targets.push([p, inp, current]);
-    }
-    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
-    const updates = new Set<string>();
-    for (const [path, input, current] of targets) {
-      const statSame = sameStat(input.stat, current);
-      input.stat = current;
-      const racy = isWin || current.mtimeNs >= racyCutoffNs;
-      if (!statSame) {
-        input.racy = racy;
-        input.hash = racy ? fileHash(path, current, true) : undefined;
-        updates.add(path);
-      } else if (isWin) {
-        const h = fileHash(path, current, false);
-        if (h === undefined || h !== input.hash) {
-          input.hash = h === undefined ? undefined : fileHash(path, current, true);
-          input.racy = true;
-          updates.add(path);
-        }
-      } else {
-        input.racy = true;
-        input.hash = fileHash(path, current, true);
-        updates.add(path);
-      }
-    }
-    hinted.clear();
-    for (const p of changed) updates.add(p);
-    changed = new Set<string>();
-    return updates;
-  };
-  poll.recheck = (paths: Iterable<string>): Set<string> => {
-    const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
-    const updates = new Set<string>();
-    for (const path of paths) {
-      const input = inputs.get(path);
-      if (!input || input.children) return poll();
-      const current = statSync(path, { bigint: true, throwIfNoEntry: false });
-      if (!current || current.isDirectory()) return poll();
-      const statSame = sameStat(input.stat, current);
-      input.stat = current;
-      if (!statSame) {
-        const racy = isWin || current.mtimeNs >= racyCutoffNs;
-        input.racy = racy;
-        input.hash = racy ? fileHash(path, current, true) : undefined;
-        updates.add(path);
-      } else if (isWin || input.racy) {
-        const h = fileHash(path, current, false);
-        if (h === undefined || h !== input.hash) {
-          input.hash = h === undefined ? undefined : fileHash(path, current, true);
-          input.racy = isWin || current.mtimeNs >= racyCutoffNs;
-          updates.add(path);
-        } else if (!isWin && current.mtimeNs < racyCutoffNs) {
-          input.racy = false;
-        }
-      }
-    }
-    for (const p of changed) updates.add(p);
-    if (changed.size) changed = new Set<string>();
-    return updates;
-  };
-  return poll;
-}
 
 export type Snapshot = {
   id: string;
@@ -504,7 +220,7 @@ export function devSite(
   const normRootPath = root.replaceAll("\\", "/").replace(/\/+$/, "");
   const normRootPrefix = normRootPath + "/";
   const isImported = (rel: string) => importedDbs.has(resolve(root, rel).replaceAll("\\", "/"));
-  const poll = inputChanges(root, () => distDir, isImported);
+  const watch = createFileWatch(root, () => distDir, isImported);
 
   function syncImportedDbs() {
     importedDbs.clear();
@@ -540,7 +256,7 @@ export function devSite(
         } catch {}
       }
     }
-    poll.watch(extraWatched);
+    watch.watch(extraWatched);
   }
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
@@ -714,9 +430,7 @@ export function devSite(
 
   async function refresh(retry: boolean, allowFastPath: boolean, priorityPaths?: ReadonlySet<string>) {
     if (closed && current) return current;
-    const usedFastPoll = Boolean(allowFastPath && valid && current);
-    let fastHit = usedFastPoll ? poll.fastHinted() : null;
-    let changed = fastHit ?? poll();
+    let changed = watch.changes();
     if (!allowFastPath && cssSwaps.length && current && !changed.size && !ssrDirty) {
       const swaps = cssSwaps.splice(0);
       const updatedFiles = await rewriteHtmlUrls(current.files, swaps);
@@ -737,11 +451,13 @@ export function devSite(
     if ([...changed].some((p) => ENV_FILE_RE.test(p.replaceAll("\\", "/")))) syncDevEnv();
     if (allowFastPath && valid && current && changed.size) {
       try {
-        const fastCss = await tryCssFastPath(changed, started);
-        if (fastCss) return fastCss;
-        const fastIsland = await tryIslandFastPath(changed, started);
-        if (fastIsland) return fastIsland;
+        const fastResult = (await tryCssFastPath(changed, started)) ?? (await tryIslandFastPath(changed, started));
+        if (fastResult) {
+          for (const extra of watch.changes()) watch.hint(extra);
+          return fastResult;
+        }
       } catch (error) {
+        watch.sweep();
         valid = false;
         ssrDirty = true;
         for (const file of changed) ssrDirtyFiles.add(file);
@@ -791,7 +507,7 @@ export function devSite(
           loadedOut,
           priorityPaths: priorityPaths?.size ? priorityPaths : undefined,
           lazyOut,
-          treeVersion: poll.treeVersion(),
+          treeVersion: watch.treeVersion,
         });
         const {
           entry,
@@ -821,12 +537,9 @@ export function devSite(
         syncImportedDbs();
         const obs = await getObs?.(observability);
         const routes = await graph.run(serverRoutes, root, files, true, undefined, obs, loadedOut.value);
-        changed = fastHit && !poll.hasHinted() ? poll.recheck(fastHit) : poll();
+        changed = watch.changes();
         valid = true;
-        if (changed.size) {
-          fastHit = null;
-          continue;
-        }
+        if (changed.size) continue;
         if (publicTouched) {
           pub++;
           publicTouched = false;
@@ -913,11 +626,7 @@ export function devSite(
                 (err) => {
                   bgPromise = undefined;
                   if (checkCancel()) return false;
-                  const newer = poll();
-                  if (newer.size) {
-                    poll.requeue(newer);
-                    return false;
-                  }
+                  if (watch.sweep()) return false;
                   valid = false;
                   failure = { error: err };
                   throw err;
@@ -1024,10 +733,10 @@ export function devSite(
         return current;
       } catch (error) {
         valid = false;
-        let afterErr = poll();
+        let afterErr = watch.sweep() ? watch.changes() : new Set<string>();
         if (!afterErr.size && attempt < 2) {
           await Bun.sleep(10);
-          afterErr = poll();
+          afterErr = watch.sweep() ? watch.changes() : new Set<string>();
         }
         if (!afterErr.size) {
           failure = { error };
@@ -1058,15 +767,13 @@ export function devSite(
     isIgnored: (path: string) => isIgnoredDevPath(path, distDir, false, isImported),
     touch: (path: string) => {
       bgGen++;
-      poll.touch(resolve(root, path));
+      watch.hint(resolve(root, path));
     },
     check: (priority?: ReadonlySet<string>) =>
       (pending ??= refresh(false, true, priority).finally(() => (pending = undefined))),
     sweep() {
-      const missed = poll();
-      if (!missed.size) return false;
+      if (!watch.sweep()) return false;
       bgGen++;
-      poll.requeue(missed);
       return true;
     },
     render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
