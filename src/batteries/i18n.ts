@@ -573,24 +573,13 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
 
     const detect = options?.detect ?? "root";
     const accept = request.headers.get("accept");
-    if (accept && !/html|\*\//.test(accept)) return { locale: defaultLocale, pathname };
+    const choosesLocale = prefix === "always" || detect === "all" || pathname === "/";
+    if (!choosesLocale || (accept && !/html|\*\//.test(accept))) return { locale: defaultLocale, pathname };
 
-    const targetPath = safeNorm(pathname);
-    if (detect === false) {
-      if (cookieLocale && (prefix === "always" || (pathname === "/" && cookieLocale !== defaultLocale))) {
-        return redir(cookieLocale, targetPath, localize(cookieLocale, targetPath), 307, false, true);
-      }
-      if (prefix === "always") {
-        return redir(defaultLocale, targetPath, localize(defaultLocale, targetPath), 307, false, false);
-      }
-      return { locale: defaultLocale, pathname: targetPath, vary: Boolean(cookieName && pathname === "/") };
-    }
-
-    const shouldDetect = prefix === "always" || detect === "all" || (detect === "root" && pathname === "/");
-    if (!shouldDetect) return { locale: defaultLocale, pathname };
-
-    const acceptLang = request.headers.get("accept-language");
+    // Without detection only a saved choice moves a visitor, never the browser's languages.
+    const acceptLang = detect !== false && request.headers.get("accept-language");
     const picked = cookieLocale ?? (acceptLang ? negotiateLocale(acceptLang, locales, defaultLocale) : defaultLocale);
+    const targetPath = safeNorm(pathname);
     if (prefix === "always" || picked !== defaultLocale) {
       return redir(picked, targetPath, localize(picked, targetPath), 307, !prefetch && cookieLocale !== picked, true);
     }
@@ -598,14 +587,9 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
   }
 
   function middleware(options?: { detect?: "root" | "all" | false }): PublicMiddleware {
-    const varyHeader =
-      options?.detect === false
-        ? cookieName
-          ? "Cookie"
-          : ""
-        : cookieName
-          ? "Accept-Language, Cookie"
-          : "Accept-Language";
+    const varyHeader = [options?.detect !== false && "Accept-Language", cookieName && "Cookie"]
+      .filter(Boolean)
+      .join(", ");
     const handle: Middleware = async (request, ctx, next) => {
       if (!/^(?:GET|HEAD)$/.test(request.method)) return next();
       const resolved = resolve(request, options);

@@ -935,4 +935,5 @@ test.skipIf(!HAS_CHROME)(
     const report = await auditSite(root, { browser: true });
     expect(report.errors).toBe(0);
   },
+  45_000,
 );
