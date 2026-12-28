@@ -709,6 +709,15 @@ describe("Plain <img> defaults, public/ dimensions, and probeImageFile size look
       height: 800,
       format: "jpeg",
     });
+    // Size stored after 128 KB of embedded metadata
+    const app = new Uint8Array(65_535 + 2);
+    app.set([0xff, 0xe2, 0xff, 0xff]);
+    const heavy = new Blob([rotated.slice(0, 2), app, app, rotated.slice(2)]);
+    expect(await (await import("../src/images")).probeImageFile(heavy, "jpg")).toEqual({
+      width: 400,
+      height: 800,
+      format: "jpeg",
+    });
     expect(await (await import("../src/images")).probeImageFile(new Blob([wide]), "png")).toEqual({
       width: 1200,
       height: 630,

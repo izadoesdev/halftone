@@ -217,7 +217,7 @@ export function probeImage(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): P
   }
 }
 
-/** Read up to 64 KiB from a Blob or file path and return oriented raster or SVG dimensions. */
+/** Read a Blob or file path (64 KiB first, the rest only if needed) and return oriented raster or SVG dimensions. */
 export async function probeImageFile(
   file: Blob | string,
   ext?: string,
@@ -226,12 +226,17 @@ export async function probeImageFile(
     const blob = typeof file === "string" ? Bun.file(file) : file;
     const inferred =
       ext ?? (typeof file === "string" ? file.slice(file.lastIndexOf(".") + 1).toLowerCase() : undefined);
-    const bytes = new Uint8Array(await blob.slice(0, 65_536).arrayBuffer());
+    let bytes = new Uint8Array(await blob.slice(0, 65_536).arrayBuffer());
     if (inferred === "svg") {
       const svg = probeSvgSize(bytes);
       return svg ? { ...svg, format: "svg" } : undefined;
     }
-    const probed = probeImage(bytes, Number.MAX_SAFE_INTEGER);
+    let probed = probeImage(bytes, Number.MAX_SAFE_INTEGER);
+    // Large EXIF, thumbnail or color data can push the size past the first read.
+    if (!probed && blob.size > bytes.length) {
+      bytes = new Uint8Array(await blob.arrayBuffer());
+      probed = probeImage(bytes, Number.MAX_SAFE_INTEGER);
+    }
     if (!probed || (inferred && probed.format !== (inferred === "jpg" ? "jpeg" : inferred))) return;
     return { width: probed.width, height: probed.height, format: probed.format };
   } catch {
