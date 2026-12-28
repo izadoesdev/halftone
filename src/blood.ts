@@ -68,7 +68,8 @@ export async function prepareBloodIndex(root: string) {
     );
 
   const distFiles = new Map<string, Blob>();
-  for (const name of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
+  for (const raw of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
+    const name = raw.replaceAll("\\", "/");
     if (name !== "404.html" && errorOutputs.has("/" + name)) continue;
     distFiles.set("/" + name, Bun.file(dir + "/" + name));
   }

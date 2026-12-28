@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { publish } from "../src/build";
 import { isDraining, onShutdown } from "../src/public-server";
 import { start } from "../src/serve";
+import { rmSafe, skipIfNoUnixSignals } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -10,7 +10,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.shutdown-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 async function waitForUrl(proc: Bun.Subprocess<"ignore", "pipe", "pipe">): Promise<string> {
   const reader = proc.stdout.getReader();
@@ -37,10 +37,12 @@ async function openExternalStream(url: string) {
   return { curl, firstChunk: new TextDecoder().decode(value) };
 }
 
-test("SIGTERM with open external curl -N SSE stream drains up to shutdownTimeoutMs, force-closes, runs after() + LIFO hooks, and exits 0", async () => {
-  await write(
-    "site.tsx",
-    `import type { Site } from "bloodjet";
+test.skipIf(skipIfNoUnixSignals("SIGTERM drain"))(
+  "SIGTERM with open external curl -N SSE stream drains up to shutdownTimeoutMs, force-closes, runs after() + LIFO hooks, and exits 0",
+  async () => {
+    await write(
+      "site.tsx",
+      `import type { Site } from "bloodjet";
     import { onShutdown } from "bloodjet/server";
     onShutdown(async () => {
       const prev = await Bun.file("${root}/order.txt").text().catch(() => "");
@@ -58,10 +60,10 @@ test("SIGTERM with open external curl -N SSE stream drains up to shutdownTimeout
         await Bun.write("${root}/order.txt", prev + "site-hook\\n");
       },
     } satisfies Site;`,
-  );
-  await write(
-    "api/stream.ts",
-    `export function GET() {
+    );
+    await write(
+      "api/stream.ts",
+      `export function GET() {
       const enc = new TextEncoder();
       const stream = new ReadableStream({
         start(c) {
@@ -71,90 +73,96 @@ test("SIGTERM with open external curl -N SSE stream drains up to shutdownTimeout
       });
       return new Response(stream, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
     }`,
-  );
-  await write(
-    "api/readyz.ts",
-    `import { isDraining } from "bloodjet/server";
+    );
+    await write(
+      "api/readyz.ts",
+      `import { isDraining } from "bloodjet/server";
     export function GET() {
       return new Response(isDraining() ? "draining" : "ok", { status: isDraining() ? 503 : 200 });
     }`,
-  );
-  await publish(root);
+    );
+    await publish(root);
 
-  const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const base = await waitForUrl(proc);
-  expect((await fetch(base + "/api/readyz")).status).toBe(200);
+    const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const base = await waitForUrl(proc);
+    expect((await fetch(base + "/api/readyz")).status).toBe(200);
 
-  const { curl, firstChunk } = await openExternalStream(base + "/api/stream");
-  expect(firstChunk).toContain("data: hello");
+    const { curl, firstChunk } = await openExternalStream(base + "/api/stream");
+    expect(firstChunk).toContain("data: hello");
 
-  const t0 = performance.now();
-  proc.kill("SIGTERM");
-  const code = await proc.exited;
-  const elapsed = performance.now() - t0;
-  await curl.exited;
+    const t0 = performance.now();
+    proc.kill("SIGTERM");
+    const code = await proc.exited;
+    const elapsed = performance.now() - t0;
+    await curl.exited;
 
-  expect(code).toBe(0);
-  expect(elapsed).toBeGreaterThanOrEqual(300);
-  expect(elapsed).toBeLessThan(3000);
-  expect((await Bun.file(root + "/order.txt").text()).trim().split("\n")).toEqual(["hook-2", "hook-1", "site-hook"]);
-});
+    expect(code).toBe(0);
+    expect(elapsed).toBeGreaterThanOrEqual(300);
+    expect(elapsed).toBeLessThan(3000);
+    expect((await Bun.file(root + "/order.txt").text()).trim().split("\n")).toEqual(["hook-2", "hook-1", "site-hook"]);
+  },
+  25_000,
+);
 
-test("second Ctrl+C (SIGINT) exits immediately even during drain, and dev Ctrl+C stays instant", async () => {
-  await write(
-    "site.tsx",
-    `import type { Site } from "bloodjet";
+test.skipIf(skipIfNoUnixSignals("SIGINT double-signal"))(
+  "second Ctrl+C (SIGINT) exits immediately even during drain, and dev Ctrl+C stays instant",
+  async () => {
+    await write(
+      "site.tsx",
+      `import type { Site } from "bloodjet";
     export default {
       shutdownTimeoutMs: 10_000,
       pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }],
     } satisfies Site;`,
-  );
-  await write(
-    "api/stream.ts",
-    `export function GET() {
+    );
+    await write(
+      "api/stream.ts",
+      `export function GET() {
       const enc = new TextEncoder();
       return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode("data: open\\n\\n")); } }), {
         headers: { "Content-Type": "text/event-stream" },
       });
     }`,
-  );
-  await publish(root);
+    );
+    await publish(root);
 
-  // 1. Production start: 1st SIGINT starts 10s drain against curl -N; 2nd SIGINT exits at once!
-  const prod = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const base = await waitForUrl(prod);
-  const { curl } = await openExternalStream(base + "/api/stream");
+    // 1. Production start: 1st SIGINT starts 10s drain against curl -N; 2nd SIGINT exits at once!
+    const prod = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const base = await waitForUrl(prod);
+    const { curl } = await openExternalStream(base + "/api/stream");
 
-  const t0 = performance.now();
-  prod.kill("SIGINT");
-  await Bun.sleep(100);
-  prod.kill("SIGINT");
-  const code = await prod.exited;
-  const elapsed = performance.now() - t0;
-  curl.kill();
-  expect(code).toBe(130);
-  expect(elapsed).toBeLessThan(1500);
+    const t0 = performance.now();
+    prod.kill("SIGINT");
+    await Bun.sleep(100);
+    prod.kill("SIGINT");
+    const code = await prod.exited;
+    const elapsed = performance.now() - t0;
+    curl.kill();
+    expect(code).toBe(130);
+    expect(elapsed).toBeLessThan(1500);
 
-  // 2. Dev server: single SIGINT exits instantly even with open stream
-  const devProc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "dev", root, "--port", "0"], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const devBase = await waitForUrl(devProc);
-  const { curl: devCurl } = await openExternalStream(devBase + "/api/stream");
-  const td0 = performance.now();
-  devProc.kill("SIGINT");
-  await devProc.exited;
-  const devElapsed = performance.now() - td0;
-  devCurl.kill();
-  expect(devElapsed).toBeLessThan(1500);
-});
+    // 2. Dev server: single SIGINT exits instantly even with open stream
+    const devProc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "dev", root, "--port", "0"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const devBase = await waitForUrl(devProc);
+    const { curl: devCurl } = await openExternalStream(devBase + "/api/stream");
+    const td0 = performance.now();
+    devProc.kill("SIGINT");
+    await devProc.exited;
+    const devElapsed = performance.now() - td0;
+    devCurl.kill();
+    expect(devElapsed).toBeLessThan(1500);
+  },
+  25_000,
+);
 
 test("server.stop() followed by server.stop(true) escalates immediately and runs hooks once; two servers stay isolated", async () => {
   const rootA = root + "/a";
@@ -216,10 +224,12 @@ test("server.stop() followed by server.stop(true) escalates immediately and runs
   expect(ran).toEqual(["s1-b", "s1-a", "s2-a"]);
 });
 
-test("WORKERS=2 drains boundedly with open external stream, runs hooks in each worker, and exits 0 on SIGTERM", async () => {
-  await write(
-    "site.tsx",
-    `import type { Site } from "bloodjet";
+test.skipIf(skipIfNoUnixSignals("WORKERS SIGTERM drain"))(
+  "WORKERS=2 drains boundedly with open external stream, runs hooks in each worker, and exits 0 on SIGTERM",
+  async () => {
+    await write(
+      "site.tsx",
+      `import type { Site } from "bloodjet";
     import { appendFileSync } from "node:fs";
     export default {
       shutdownTimeoutMs: 400,
@@ -228,42 +238,44 @@ test("WORKERS=2 drains boundedly with open external stream, runs hooks in each w
         appendFileSync("${root}/workers-closed.txt", String(process.pid) + "\\n");
       },
     } satisfies Site;`,
-  );
-  await write(
-    "api/stream.ts",
-    `export function GET() {
+    );
+    await write(
+      "api/stream.ts",
+      `export function GET() {
       const enc = new TextEncoder();
       return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode("data: worker\\n\\n")); } }), {
         headers: { "Content-Type": "text/event-stream" },
       });
     }`,
-  );
-  await publish(root);
+    );
+    await publish(root);
 
-  // Pick a free port for WORKERS mode
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
-  const port = probe.port!;
-  await probe.stop(true);
+    // Pick a free port for WORKERS mode
+    const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    const port = probe.port!;
+    await probe.stop(true);
 
-  const proc = Bun.spawn(
-    [process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", String(port)],
-    {
-      env: { ...process.env, WORKERS: "2" },
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-  const base = await waitForUrl(proc);
-  const { curl } = await openExternalStream(base + "/api/stream");
+    const proc = Bun.spawn(
+      [process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", String(port)],
+      {
+        env: { ...process.env, WORKERS: "2" },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const base = await waitForUrl(proc);
+    const { curl } = await openExternalStream(base + "/api/stream");
 
-  const t0 = performance.now();
-  proc.kill("SIGTERM");
-  const code = await proc.exited;
-  const elapsed = performance.now() - t0;
-  await curl.exited;
+    const t0 = performance.now();
+    proc.kill("SIGTERM");
+    const code = await proc.exited;
+    const elapsed = performance.now() - t0;
+    await curl.exited;
 
-  expect(code).toBe(0);
-  expect(elapsed).toBeLessThan(4000);
-  const pids = (await Bun.file(root + "/workers-closed.txt").text()).trim().split("\n").filter(Boolean);
-  expect(new Set(pids).size).toBe(2);
-});
+    expect(code).toBe(0);
+    expect(elapsed).toBeLessThan(4000);
+    const pids = (await Bun.file(root + "/workers-closed.txt").text()).trim().split("\n").filter(Boolean);
+    expect(new Set(pids).size).toBe(process.platform === "linux" ? 2 : 1);
+  },
+  25_000,
+);

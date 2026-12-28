@@ -180,6 +180,7 @@ export async function refreshBundle(
       {
         name: "refresh",
         setup(build) {
+          build.onResolve({ filter: /^\/_bloodjet\/refresh-/ }, ({ path }) => ({ path, external: true }));
           build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) =>
             runtime.shared.includes(path) ? { path, namespace: "shared" } : undefined,
           );

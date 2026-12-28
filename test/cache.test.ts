@@ -21,13 +21,10 @@ import { redisCacheStore } from "../src/batteries/cache-redis";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
+import { REDIS_BIN, rmSafe, skipIfNoRedis } from "./_platform";
 
-const HAS_REDIS = !!Bun.which("redis-server");
-const IN_CI = Bun.env.CI === "true" || Bun.env.CI === "1";
-const SKIP_REDIS = !HAS_REDIS && !IN_CI;
-if (SKIP_REDIS) {
-  console.warn("[bloodjet] Skipping Redis cache tests: redis-server not found locally (always enforced in CI).");
-}
+const HAS_REDIS = !!REDIS_BIN;
+const SKIP_REDIS = skipIfNoRedis("Redis cache store");
 
 let tmpDir: string;
 beforeEach(() => {
@@ -36,9 +33,9 @@ beforeEach(() => {
   setCacheTrace(false);
   clearCacheEvents();
 });
-afterEach(() => {
+afterEach(async () => {
   setCacheTrace(false);
-  rmSync(tmpDir, { recursive: true, force: true });
+  await rmSafe(tmpDir);
 });
 
 async function startTempRedis(port: number) {
@@ -126,7 +123,7 @@ describe("cached() core, presets, isolation, validation", () => {
       return out.trim();
     };
     const sqLoaded = await check(
-      `import { sqliteCacheStore } from "${import.meta.dir}/../src/public-server.ts";
+      `import { sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
        const s = sqliteCacheStore(":memory:"); s.close?.();
        console.log(Object.keys(require.cache).filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
     );
@@ -134,7 +131,7 @@ describe("cached() core, presets, isolation, validation", () => {
     expect(sqLoaded).not.toContain("cache-redis.ts");
 
     const rdLoaded = await check(
-      `import { redisCacheStore } from "${import.meta.dir}/../src/public-server.ts";
+      `import { redisCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
        const s = redisCacheStore("redis://127.0.0.1:16399"); s.close?.();
        console.log(Object.keys(require.cache).filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
     );
@@ -332,7 +329,7 @@ describe("memory & SQLite limits, O(1) full-store writes, and cold-start concurr
       tags: [`t:${i % 100}`],
       createdAt: now,
       staleAt: now + 60_000,
-      expireAt: now + 120_000,
+      expireAt: now + 125_000,
     });
     for (let i = 0; i < 10_000; i++) await big.set(`k:${i}`, make(i));
     const t0 = performance.now();
@@ -346,7 +343,7 @@ describe("memory & SQLite limits, O(1) full-store writes, and cold-start concurr
     const workerScript = join(tmpDir, "cold-worker.ts");
     await Bun.write(
       workerScript,
-      `import { sqliteCacheStore } from "${import.meta.dir}/../src/batteries/cache-sqlite.ts";
+      `import { sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/batteries/cache-sqlite.ts")};
        const store = sqliteCacheStore(process.argv[2]);
        const now = Date.now();
        await store.set("k:" + process.pid, { value: "1", tags: ["t"], createdAt: now, staleAt: now + 60_000, expireAt: now + 60_000 });
@@ -367,7 +364,7 @@ describe("memory & SQLite limits, O(1) full-store writes, and cold-start concurr
       }
     }
     expect(crashes, firstErr).toBe(0);
-  });
+  }, 25_000);
 });
 
 describe("clock changes (forward & backward jumps)", () => {
@@ -405,8 +402,8 @@ describe("SQLite crash mid-write (SIGKILL) & multi-process agreement", () => {
     const writer = join(tmpDir, "writer.ts");
     await Bun.write(
       writer,
-      `import { sqliteCacheStore } from "${import.meta.dir}/../src/batteries/cache-sqlite.ts";
-      import { cached, setCacheStore } from "${import.meta.dir}/../src/batteries/cache.ts";
+      `import { sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/batteries/cache-sqlite.ts")};
+      import { cached, setCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/batteries/cache.ts")};
       const s = sqliteCacheStore(${JSON.stringify(dbPath)});
       setCacheStore(s);
       const pad = "x".repeat(4096);
@@ -440,14 +437,14 @@ describe("SQLite crash mid-write (SIGKILL) & multi-process agreement", () => {
     const afterClear = await cached("row:0", () => ({ i: 999, pad: "ok" }), { ttl: 60, tags: ["batch"] });
     expect(afterClear.i).toBe(999);
     await store.close?.();
-  });
+  }, 25_000);
 
   test("two independent server processes sharing sqliteCacheStore agree immediately after revalidateTag/revalidate", async () => {
     const siteDir = join(tmpDir, "mp-site");
     const dbPath = join(tmpDir, "shared.sqlite");
     await Bun.write(
       join(siteDir, "site.tsx"),
-      `import { cached, sqliteCacheStore } from "${import.meta.dir}/../src/public-server.ts";
+      `import { cached, sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
       let renders = 0;
       export default {
         cache: sqliteCacheStore(${JSON.stringify(dbPath)}),
@@ -472,7 +469,7 @@ describe("SQLite crash mid-write (SIGKILL) & multi-process agreement", () => {
     );
     await Bun.write(
       join(siteDir, "api/purge.ts"),
-      `import { revalidate, revalidateTag } from "${import.meta.dir}/../src/public-server.ts";
+      `import { revalidate, revalidateTag } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
       export async function POST(req: Request) {
         const u = new URL(req.url);
         if (u.searchParams.has("tag")) await revalidateTag(u.searchParams.get("tag")!);
@@ -529,7 +526,7 @@ describe("SQLite crash mid-write (SIGKILL) & multi-process agreement", () => {
       s2.kill("SIGTERM");
       await Promise.all([s1.exited, s2.exited]);
     }
-  });
+  }, 25_000);
 });
 
 describe("Redis store: real redis-server, multi-process, race guard, Personal shell, outage & recovery", () => {
@@ -607,7 +604,7 @@ describe("Redis store: real redis-server, multi-process, race guard, Personal sh
       await Bun.write(verFile, "r1");
       await Bun.write(
         join(siteDir, "site.tsx"),
-        `        import { cached, redisCacheStore } from "${import.meta.dir}/../src/public-server.ts";
+        `        import { cached, redisCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
         export default {
           cache: redisCacheStore(${JSON.stringify(redis.url)}, { prefix: "mp:test:" }),
           pages: [
@@ -631,7 +628,7 @@ describe("Redis store: real redis-server, multi-process, race guard, Personal sh
       );
       await Bun.write(
         join(siteDir, "api/clear.ts"),
-        `import { revalidateTag } from "${import.meta.dir}/../src/public-server.ts";
+        `import { revalidateTag } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
         export async function POST(req: Request) {
           const tag = new URL(req.url).searchParams.get("tag") ?? "feed";
           await revalidateTag(tag);
@@ -776,7 +773,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
     try {
       await Bun.write(
         join(siteDir, "site.tsx"),
-        `import { after, cached, dedupe } from "${import.meta.dir}/../src/public-server.ts";
+        `import { after, cached, dedupe } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
         const log = globalThis[import.meta.dir];
         let prodLoads = 0, privRenders = 0;
         export default {

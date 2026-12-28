@@ -144,9 +144,15 @@ function maximizeTag(tag: string): MaxTag | null {
   }
 }
 
+const RTL_LANG_RE = /^(?:ar|he|iw|fa|ur|dv|ckb|ps|yi|syr|nqo|sd|ug|ks)$/i;
+
 /** Detect writing direction ("ltr" or "rtl") from the locale's maximized CLDR script. */
 export function localeDir(locale: string): "ltr" | "rtl" {
-  return RTL_SCRIPT_RE.test(maximizeTag(locale)?.[2] ?? "") ? "rtl" : "ltr";
+  const max = maximizeTag(locale);
+  if (!max) return "ltr";
+  return RTL_SCRIPT_RE.test(max[2]) || (!max[2] && RTL_LANG_RE.test(max[1])) || RTL_LANG_RE.test(max[1])
+    ? "rtl"
+    : "ltr";
 }
 
 function lookupMessage(catalog: Catalog | undefined, key: string): MessageValue | undefined {

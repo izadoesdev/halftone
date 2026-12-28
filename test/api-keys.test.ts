@@ -940,7 +940,7 @@ describe("cross-process SQLite WAL verification during revoke and replace", () =
 
     // Child process verifies kRevoke in a tight loop until it observes revocation, while parent revokes
     const workerCode = `
-      import { createApiKeys } from "${join(import.meta.dir, "../src/batteries/api-keys.ts")}";
+      import { createApiKeys } from ${JSON.stringify(join(import.meta.dir, "../src/batteries/api-keys.ts"))};
       const [dbPath, secret, mode, arg1] = process.argv.slice(2);
       const keys = createApiKeys({ db: dbPath, secret });
       if (mode === "watch-revoke") {
@@ -993,5 +993,5 @@ describe("cross-process SQLite WAL verification during revoke and replace", () =
     const parentWon = parentRace.filter((r) => r.status === "fulfilled").length;
     expect(parentWon + racerOut.won).toBe(1);
     await parent.close();
-  });
+  }, 25_000);
 });

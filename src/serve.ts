@@ -398,8 +398,13 @@ export async function createAppHandler(options: AppHandlerOptions) {
     Boolean(options.site) ||
     (hasSiteEntry && Boolean(root) && (hasLiveManifest || scanEndpoints(root!, srcDir).length > 0));
   if (!needsServerRoutes && hasSiteEntry && routesDir) {
-    for (const name of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: routesDir })) {
-      if (!name.split("/").some((seg) => seg[0] === "." || seg[0] === "_")) {
+    for (const raw of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: routesDir })) {
+      if (
+        !raw
+          .replaceAll("\\", "/")
+          .split("/")
+          .some((seg) => seg[0] === "." || seg[0] === "_")
+      ) {
         needsServerRoutes = true;
         break;
       }

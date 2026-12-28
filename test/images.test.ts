@@ -670,7 +670,7 @@ describe("End-to-end <Image>: multi-query URLs, quote-safe CDN loader, live SSR,
       [
         process.execPath,
         "-e",
-        `import { start } from "${join(import.meta.dir, "../src/serve.ts")}";
+        `import { start } from ${JSON.stringify(join(import.meta.dir, "../src/serve.ts"))};
          using s = await start(${JSON.stringify(root)}, 0);
          await fetch(s.url);
          console.log(Object.keys(require.cache).filter(k => k.includes("image-route") || k.includes("ssrf")).length);`,

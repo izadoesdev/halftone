@@ -1,3 +1,4 @@
+import { linkDir } from "./_platform";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { auditSite } from "../src/check";
@@ -172,8 +173,8 @@ test("brand-new bloodjet init starter passes bloodjet check with 0 errors and 0 
   const starter = root + "/starter";
   await init(starter);
   await mkdir(starter + "/node_modules", { recursive: true });
-  await symlink(import.meta.dir + "/..", starter + "/node_modules/bloodjet");
-  await symlink(import.meta.dir + "/../node_modules/preact", starter + "/node_modules/preact");
+  await linkDir(import.meta.dir + "/..", starter + "/node_modules/bloodjet");
+  await linkDir(import.meta.dir + "/../node_modules/preact", starter + "/node_modules/preact");
   await publish(starter);
   const report = await auditSite(starter);
   expect(report.errors).toBe(0);

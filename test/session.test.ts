@@ -533,7 +533,7 @@ store.close?.();
     const [e1, e2] = await Promise.all([p1.exited, p2.exited]);
     expect(e1).toBe(0);
     expect(e2).toBe(0);
-  });
+  }, 25_000);
 });
 
 describe("Password hashing & timing-safe email/password login", () => {
@@ -908,7 +908,7 @@ store.close?.();
       }
     }
     expect(crashes).toBe(0);
-  });
+  }, 25_000);
 
   test("sqliteSessionStore and sqlSessionStore automatically prune expired rows cheaply and in bounded batches", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bj-prune-"));

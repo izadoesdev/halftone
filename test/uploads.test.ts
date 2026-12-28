@@ -1,3 +1,4 @@
+import { skipIfNoSymlinks } from "./_platform";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -337,11 +338,13 @@ describe("path traversal, symlinks, header injection, active-content XSS, and RF
     const st = localStorage(storeDir);
     await st.put("ok/a.png", PNG, { contentType: "image/png" });
     await writeFile(join(dir, "secret.txt"), "top-secret");
-    await symlink(dir, join(storeDir, "escape-dir"));
-    await symlink(join(dir, "secret.txt"), join(storeDir, "escape-file.txt"));
-    await expect(st.put("escape-dir/pwn.png", PNG, { contentType: "image/png" })).rejects.toThrow(UploadError);
-    await expect(st.stat("escape-file.txt")).rejects.toThrow(UploadError);
-    await expect(st.read("escape-file.txt")).rejects.toThrow(UploadError);
+    if (!skipIfNoSymlinks("uploads symlink escape")) {
+      await symlink(dir, join(storeDir, "escape-dir"));
+      await symlink(join(dir, "secret.txt"), join(storeDir, "escape-file.txt"));
+      await expect(st.put("escape-dir/pwn.png", PNG, { contentType: "image/png" })).rejects.toThrow(UploadError);
+      await expect(st.stat("escape-file.txt")).rejects.toThrow(UploadError);
+      await expect(st.read("escape-file.txt")).rejects.toThrow(UploadError);
+    }
   });
 
   test("handles Unicode filename* (RFC 5987) in streaming multipart uploads", async () => {
@@ -737,7 +740,7 @@ describe.if(!!S3_ENDPOINT)("live S3-compatible server (RustFS): replacement, abo
 
   test("two separate OS server processes share RustFS S3 presign -> complete -> download & replay protection", async () => {
     const workerCode = `
-      import { createUploader, s3Storage, UploadError } from "${join(import.meta.dir, "../src/batteries/uploads.ts")}";
+      import { createUploader, s3Storage, UploadError } from ${JSON.stringify(join(import.meta.dir, "../src/batteries/uploads.ts"))};
       const up = createUploader({
         storage: s3Storage({
           accessKeyId: "${s3Opts.accessKeyId}",

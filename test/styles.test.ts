@@ -1,3 +1,4 @@
+import { CHROMIUM_BIN, linkDirSync, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,8 +29,8 @@ function makeSiteDir(prefix = "bj-styles-"): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   mkdirSync(join(dir, "node_modules"), { recursive: true });
-  symlinkSync(REPO, join(dir, "node_modules/bloodjet"));
-  symlinkSync(resolve(REPO, "node_modules/preact"), join(dir, "node_modules/preact"));
+  linkDirSync(REPO, join(dir, "node_modules/bloodjet"));
+  linkDirSync(resolve(REPO, "node_modules/preact"), join(dir, "node_modules/preact"));
   writeFileSync(
     join(dir, "tsconfig.json"),
     JSON.stringify({ compilerOptions: { jsx: "react-jsx", jsxImportSource: "preact" } }),
@@ -236,7 +237,7 @@ describe("Lead #2: Tailwind v4 zero-config in production & dev, or clear error w
   if (REAL_TAILWIND) {
     test("real Tailwind v4 compiles in production (publish + start) and rebuilds live in dev", async () => {
       const dir = makeSiteDir();
-      symlinkSync(REAL_TAILWIND, join(dir, "node_modules/tailwindcss"));
+      linkDirSync(REAL_TAILWIND, join(dir, "node_modules/tailwindcss"));
       writeFileSync(join(dir, ".gitignore"), "ignored-dir/\n");
       mkdirSync(join(dir, "ignored-dir"));
       writeFileSync(join(dir, "ignored-dir/skip.tsx"), '<div class="bg-lime-300" />');
@@ -333,7 +334,7 @@ describe("Lead #3: Broken CSS names file, line, and reason in production", () =>
 
     // Tailwind unknown @apply reports exact file:line:reason too
     if (REAL_TAILWIND) {
-      symlinkSync(REAL_TAILWIND, join(dir, "node_modules/tailwindcss"));
+      linkDirSync(REAL_TAILWIND, join(dir, "node_modules/tailwindcss"));
       writeFileSync(join(dir, "bad-tw.css"), '@import "tailwindcss";\nbody {\n  @apply not-a-real-utility;\n}\n');
       writeFileSync(
         join(dir, "site.tsx"),
@@ -504,14 +505,18 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
     // Escaping symlink inside src/ must still be rejected!
     const outside = join(tmpdir(), `bj-escape-${Bun.randomUUIDv7()}.png`);
     writeFileSync(outside, TINY_PNG);
-    try {
-      symlinkSync(outside, join(dir, "src/escape.png"));
-      writeFileSync(
-        join(dir, "src/site.tsx"),
-        'import { Image } from "bloodjet"; export default { pages: [{ path: "/", meta: { title: "X" }, body: <Image src="./escape.png" alt="bad" /> }] };',
-      );
-      await expect(publish(dir)).rejects.toThrow(/Expected a non-hidden file inside the site/);
-    } finally {
+    if (!skipIfNoSymlinks("styles image symlink escape")) {
+      try {
+        symlinkSync(outside, join(dir, "src/escape.png"));
+        writeFileSync(
+          join(dir, "src/site.tsx"),
+          'import { Image } from "bloodjet"; export default { pages: [{ path: "/", meta: { title: "X" }, body: <Image src="./escape.png" alt="bad" /> }] };',
+        );
+        await expect(publish(dir)).rejects.toThrow(/Expected a non-hidden file inside the site/);
+      } finally {
+        rmSync(outside, { force: true });
+      }
+    } else {
       rmSync(outside, { force: true });
     }
   });
@@ -828,7 +833,7 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
   if (CHROMIUM && REAL_FLAG_ICONS) {
     test("real flag-icons in Chromium: CSS stays ~34 KB with 0 data URIs, only 2 used flags download immutable, and SVG edits hot-swap in dev without reload", async () => {
       const dir = makeSiteDir("bj-flag-icons-");
-      symlinkSync(REAL_FLAG_ICONS, join(dir, "node_modules/flag-icons"));
+      linkDirSync(REAL_FLAG_ICONS, join(dir, "node_modules/flag-icons"));
       writeFileSync(
         join(dir, "badge.svg"),
         '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4" fill="#ff0000"/></svg>',

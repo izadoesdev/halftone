@@ -5,7 +5,9 @@ export const hash = (bytes: string | Uint8Array) => Bun.hash(bytes).toString(36)
 export function contentCache(root: string, kind: "images" | "http" | "data" | "og", pattern: string) {
   const base = Bun.env.VERCEL === "1" ? ".vercel/cache/bloodjet" : ".bloodjet-cache";
   const directory = `${base}/${kind}/`;
-  const unused = new Set(new Bun.Glob(directory + pattern).scanSync({ cwd: root }));
+  const unused = new Set(
+    [...new Bun.Glob(directory + pattern).scanSync({ cwd: root })].map((p) => p.replaceAll("\\", "/")),
+  );
   const entries = new Map<string, { path: string; digest: string }>();
   for (const path of unused) {
     const [source, digest, ext] = path.slice(directory.length).split(/[-.]/);

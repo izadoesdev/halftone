@@ -1,6 +1,8 @@
 name: Systems Matrix (macOS & Windows)
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,29 +25,16 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.5.0"
+      - name: Install Redis on macOS
+        if: runner.os == 'macOS'
+        run: brew install redis
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Typecheck
         run: bun check
       - name: Build example
         run: bun src/cli.ts build example
-      - name: Smoke test dev and start
-        shell: bash
-        run: |
-          set -euo pipefail
-          for mode in dev start; do
-            PORT=14388 bun src/cli.ts "$mode" example >/tmp/bj-$mode.log 2>&1 &
-            PID=$!
-            OK=0
-            for i in $(seq 1 40); do
-              if bun -e "const r=await fetch(\"http://127.0.0.1:14388/\"); if(!r.ok) process.exit(1)" 2>/dev/null; then
-                OK=1; break
-              fi
-              sleep 0.25
-            done
-            kill "$PID" 2>/dev/null || true
-            wait "$PID" 2>/dev/null || true
-            if [ "$OK" != "1" ]; then cat /tmp/bj-$mode.log; exit 1; fi
-          done
+      - name: End-to-end smoke (init, dev + edit, build, start static/live/api, clean stop)
+        run: bun scripts/smoke-e2e.ts
       - name: Run full test suite
         run: bun test

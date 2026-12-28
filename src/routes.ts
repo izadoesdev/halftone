@@ -182,8 +182,14 @@ export function findRoutesDir(root: string): { dir: string; srcDir: string } | u
 export function hasFileEndpoints(root: string): boolean {
   const found = findRoutesDir(root);
   if (!found) return false;
-  for (const name of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: found.dir })) {
-    if (!name.split("/").some((segment) => segment[0] === "." || segment[0] === "_")) return true;
+  for (const raw of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: found.dir })) {
+    if (
+      !raw
+        .replaceAll("\\", "/")
+        .split("/")
+        .some((segment) => segment[0] === "." || segment[0] === "_")
+    )
+      return true;
   }
   return false;
 }

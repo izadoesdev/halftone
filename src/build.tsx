@@ -254,15 +254,19 @@ function formatBuildError(error: unknown, root: string): Error {
     const pos = (item as { position?: { file?: string; line?: number; column?: number } })?.position;
     const msg = (item as { message?: string })?.message ?? String(item);
     if (!pos?.file) return msg;
-    const file = pos.file.startsWith(root + "/") ? pos.file.slice(root.length + 1) : pos.file;
+    const normRoot = root.replaceAll("\\", "/");
+    const normFile = pos.file.replaceAll("\\", "/");
+    const file = normFile.startsWith(normRoot + "/") ? normFile.slice(normRoot.length + 1) : normFile;
     return `${file}:${pos.line ?? 0}:${pos.column ?? 0}: ${msg}`;
   });
   return new Error(`Client bundle failed:\n${lines.join("\n")}`, { cause: error });
 }
 
 async function resolveClientExports(root: string, clients: Client[]) {
+  const normRoot = root.replaceAll("\\", "/");
   for (const client of clients) {
-    const rel = client.path.startsWith(root + "/") ? client.path.slice(root.length + 1) : client.path;
+    const normPath = client.path.replaceAll("\\", "/");
+    const rel = normPath.startsWith(normRoot + "/") ? normPath.slice(normRoot.length + 1) : normPath;
     if (client.mode === "enhance") {
       const src = await Bun.file(client.path).text();
       const loader = client.path.endsWith(".tsx")
@@ -419,8 +423,13 @@ export async function compile(
   const next = cache && createBuildCache();
   const updates = changed ? [...changed] : [];
   const before = changed && cache;
+  const normRoot = root.replaceAll("\\", "/");
   const reusePublic =
-    before && !updates.some((path) => path === root + "/public" || path.startsWith(root + "/public/"));
+    before &&
+    !updates.some((path) => {
+      const p = path.replaceAll("\\", "/");
+      return p === normRoot + "/public" || p.startsWith(normRoot + "/public/");
+    });
   const files: Files = new Map(reusePublic ? before.publicFiles : undefined);
   if (!reusePublic) {
     const realRoot = realpathSync(root);
@@ -920,14 +929,16 @@ export async function compile(
     files.set("/robots.txt", textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })));
   }
   // Auto-discover all imported islands for live pages so live routes do not need to repeat islands in static body.
-  const autoClients = [...registeredClients.values()].filter((c) => c.path.startsWith(root + "/"));
+  const autoClients = [...registeredClients.values()].filter((c) =>
+    c.path.replaceAll("\\", "/").startsWith(normRoot + "/"),
+  );
   if (site.pages.some((p) => p.render) && autoClients.length > 0) {
     await resolveClientExports(root, autoClients);
     const islandEntries: string[] = [];
     const islandCode: Record<string, string> = {};
     const keyByEntry = new Map<string, string>();
     for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
-      const relPath = path.slice(root.length);
+      const relPath = path.replaceAll("\\", "/").slice(normRoot.length);
       const key = hash(mode + ":" + relPath + (suffix ?? ""));
       const entryFile = `${root}/.bloodjet-island-${key}.js`;
       islandEntries.push(entryFile);

@@ -140,11 +140,21 @@ export function openDb(url = Bun.env.DATABASE_URL ?? ":memory:", opts?: DbOption
               () => r,
               (e) => {
                 rd = null;
+                void r.close().catch(() => {});
+                if ((e as R)?.code === "SQLITE_CANTOPEN") return c;
                 throw e;
               },
             );
           }
-          return go(await rd, s, v);
+          const reader = await rd;
+          if (reader === c) {
+            rd = null;
+            return lock(() => {
+              chk();
+              return go(c, s, v);
+            });
+          }
+          return go(reader, s, v);
         }
         return lock(() => {
           chk();

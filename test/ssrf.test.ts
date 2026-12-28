@@ -1,3 +1,4 @@
+import { skipIfNoSymlinks } from "./_platform";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Resolver } from "node:dns/promises";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -303,7 +304,8 @@ describe("shared/ssrf: IP ranges, remotePatterns, local confinement & raster bom
       writeFileSync(join(dir, "bad.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>");
       writeFileSync(join(dir, ".env"), "SECRET=1");
       writeFileSync(join(outside, "leak.png"), PNG_1X1);
-      symlinkSync(join(outside, "leak.png"), join(dir, "escape.png"));
+      const canSymlink = !skipIfNoSymlinks("ssrf file symlink");
+      if (canSymlink) symlinkSync(join(outside, "leak.png"), join(dir, "escape.png"));
 
       // Crafted 5000x5000 PNG IHDR header (decompression bomb)
       const bomb = Buffer.from(PNG_1X1);

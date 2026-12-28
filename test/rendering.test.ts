@@ -1,3 +1,4 @@
+import { CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { detectEnhanceWantsProps, publish } from "../src/build";
@@ -5,7 +6,7 @@ import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
 import { clientPropsDecoder, decodeProps, encodeProps } from "../src/props";
 
-const CHROMIUM = Bun.which("chromium") ?? Bun.which("chromium-browser") ?? Bun.which("google-chrome");
+const CHROMIUM = !skipIfNoChromium("rendering Chromium E2E") ? CHROMIUM_BIN : undefined;
 
 type BrowserHandle = {
   openPage(

@@ -452,8 +452,10 @@ function islandKey(root: string, keys: Map<string, string> | undefined, sourcePa
   const source = mode + ":" + sourcePath + suffix;
   const cached = keys?.get(source);
   if (cached !== undefined) return cached;
+  const normRoot = root.replaceAll("\\", "/");
+  const normSrc = sourcePath.replaceAll("\\", "/");
   const key = hash(
-    mode + ":" + (sourcePath.startsWith(root + "/") ? sourcePath.slice(root.length) : sourcePath) + suffix,
+    mode + ":" + (normSrc.startsWith(normRoot + "/") ? normSrc.slice(normRoot.length) : normSrc) + suffix,
   );
   keys?.set(source, key);
   return key;

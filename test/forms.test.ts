@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { actions, defineAction, fail, formAction, isSecretField, parseForm, type StandardSchemaV1 } from "../src/forms";
@@ -14,6 +13,7 @@ import {
 import { redirect, unauthorized } from "../src/index";
 import { checkOrigin } from "../src/origin";
 import { start } from "../src/serve";
+import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, skipIfNoRedis } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(`${root}/${path}`, body);
@@ -21,7 +21,7 @@ const write = (path: string, body: string) => Bun.write(`${root}/${path}`, body)
 beforeEach(() => {
   root = `${import.meta.dir}/.forms-${Bun.randomUUIDv7()}`;
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 function mockStandardSchema<O>(
   validate: StandardSchemaV1<unknown, O>["~standard"]["validate"],
@@ -776,8 +776,8 @@ describe("Atomic Stripe-grade idempotency via shared AtomicStore (multipart, iso
     await write(
       "worker.ts",
       `import { appendFileSync } from "node:fs";
-      import { defineAction } from "${import.meta.dir}/../src/forms";
-      import { idempotent, sqliteAtomicStore } from "${import.meta.dir}/../src/forms-idempotency";
+      import { defineAction } from ${JSON.stringify(import.meta.dir + "/../src/forms")};
+      import { idempotent, sqliteAtomicStore } from ${JSON.stringify(import.meta.dir + "/../src/forms-idempotency")};
       const [mode, dbPath, counterPath, key] = Bun.argv.slice(2);
       const store = sqliteAtomicStore(dbPath);
       const act = idempotent(
@@ -830,9 +830,9 @@ describe("Atomic Stripe-grade idempotency via shared AtomicStore (multipart, iso
     const pRecover = spawn("ok", "sql-crash");
     const outRecover = JSON.parse((await new Response(pRecover.stdout).text()).trim());
     expect(outRecover.status).toBe(200);
-  });
+  }, 25_000);
 
-  test.skipIf(!Bun.which("redis-server"))(
+  test.skipIf(skipIfNoRedis("forms 2-process Redis idempotency"))(
     "two real OS processes sharing Redis execute handler ONCE and recover after SIGKILL crash",
     async () => {
       const port = 34000 + Math.floor(Math.random() * 5000);
@@ -860,8 +860,8 @@ describe("Atomic Stripe-grade idempotency via shared AtomicStore (multipart, iso
         await write(
           "rworker.ts",
           `import { appendFileSync } from "node:fs";
-        import { defineAction } from "${import.meta.dir}/../src/forms";
-        import { idempotent, redisAtomicStore } from "${import.meta.dir}/../src/forms-idempotency";
+        import { defineAction } from ${JSON.stringify(import.meta.dir + "/../src/forms")};
+        import { idempotent, redisAtomicStore } from ${JSON.stringify(import.meta.dir + "/../src/forms-idempotency")};
         const [mode, redisUrl, counterPath, key] = Bun.argv.slice(2);
         const store = redisAtomicStore(redisUrl, { prefix: "test:idemp:" });
         const act = idempotent(
@@ -984,6 +984,7 @@ describe("Atomic Stripe-grade idempotency via shared AtomicStore (multipart, iso
         await redis.exited;
       }
     },
+    25_000,
   );
 });
 
@@ -1003,8 +1004,8 @@ describe("Full-stack integration & lazy-loading", () => {
   test("multi-action page, 422 status, PRG stripping _action, Bun.CSRF, middleware, revalidate, and typed island RPC", async () => {
     await write(
       "api/todos.ts",
-      `import { defineAction, fail } from "${import.meta.dir}/../src/forms";
-      import { idempotent } from "${import.meta.dir}/../src/forms-idempotency";
+      `import { defineAction, fail } from ${JSON.stringify(import.meta.dir + "/../src/forms")};
+      import { idempotent } from ${JSON.stringify(import.meta.dir + "/../src/forms-idempotency")};
       export const POST = idempotent(defineAction(
         (d) => {
           const title = String(d.title ?? "").trim();
@@ -1017,8 +1018,8 @@ describe("Full-stack integration & lazy-loading", () => {
 
     await write(
       "site.tsx",
-      `import { redirect, unauthorized } from "${import.meta.dir}/../src/index";
-      import { actions, fail, formAction } from "${import.meta.dir}/../src/forms";
+      `import { redirect, unauthorized } from ${JSON.stringify(import.meta.dir + "/../src/index")};
+      import { actions, fail, formAction } from ${JSON.stringify(import.meta.dir + "/../src/forms")};
 
       const SECRET = "site-csrf-secret";
       const notes: string[] = [];
@@ -1208,7 +1209,7 @@ describe("Full-stack integration & lazy-loading", () => {
     const d1 = `${root}/site-static-idem`;
     await Bun.write(
       `${d1}/site.tsx`,
-      `import { submissionId } from "${import.meta.dir}/../src/forms-idempotency";
+      `import { submissionId } from ${JSON.stringify(import.meta.dir + "/../src/forms-idempotency")};
       const F = () => <form method="post"><input type="hidden" name="_idempotency" value={submissionId()} /></form>;
       export default { pages: [{ path: "/", meta: { title: "Home" }, body: <F /> }] };`,
     );
@@ -1226,8 +1227,8 @@ describe("Full-stack integration & lazy-loading", () => {
     const d3 = `${root}/site-personal-shell`;
     await Bun.write(
       `${d3}/site.tsx`,
-      `import { Personal } from "${import.meta.dir}/../src/index";
-      import { submissionId } from "${import.meta.dir}/../src/forms-idempotency";
+      `import { Personal } from ${JSON.stringify(import.meta.dir + "/../src/index")};
+      import { submissionId } from ${JSON.stringify(import.meta.dir + "/../src/forms-idempotency")};
       const Shell = () => <div><input type="hidden" name="_idempotency" value={submissionId()} /><Personal>{() => <p>hi</p>}</Personal></div>;
       export default { pages: [{ path: "/", meta: { title: "Home" }, body: <Shell /> }] };`,
     );
@@ -1238,9 +1239,9 @@ describe("Full-stack integration & lazy-loading", () => {
 
     await Bun.write(
       `${d4}/site.tsx`,
-      `import { Personal } from "${import.meta.dir}/../src/index";
-      import { formAction } from "${import.meta.dir}/../src/forms";
-      import { idempotent, submissionId } from "${import.meta.dir}/../src/forms-idempotency";
+      `import { Personal } from ${JSON.stringify(import.meta.dir + "/../src/index")};
+      import { formAction } from ${JSON.stringify(import.meta.dir + "/../src/forms")};
+      import { idempotent, submissionId } from ${JSON.stringify(import.meta.dir + "/../src/forms-idempotency")};
       let n = 0;
       const act = idempotent(formAction((v: any) => v, async () => new Response("order " + ++n)));
       const F = () => <form method="post"><input type="hidden" name="_idempotency" value={submissionId()} /><input name="msg" /></form>;
@@ -1288,35 +1289,31 @@ describe("Full-stack integration & lazy-loading", () => {
     expect(await bakedRes.text()).toContain("static HTML");
   });
 
-  test("enhanceForm in Chromium preserves typed values, toggles aria-invalid, and focuses first invalid field on 422", async () => {
-    const chrome = [
-      "/usr/bin/chromium",
-      "/usr/bin/chromium-browser",
-      "/usr/bin/google-chrome",
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    ].find((p) => Bun.file(p).size > 0);
-    if (!chrome) return;
-    const clientPath = `${import.meta.dir}/../src/forms-client.ts`;
-    const formsPath = `${import.meta.dir}/../src/forms.ts`;
-    const built = await Bun.build({ entrypoints: [clientPath], format: "esm", target: "browser" });
-    const clientJs = await built.outputs[0]!.text();
-    const act = (await import(formsPath)).defineAction(
-      (d: any) =>
-        String(d.email ?? "").includes("@")
-          ? { email: String(d.email) }
-          : (globalThis as any).__fail({ email: "Invalid email" }),
-      async (d: any) => ({ ok: true, email: d.email }),
-    );
-    (globalThis as any).__fail = (await import(formsPath)).fail;
-    const srv = Bun.serve({
-      port: 0,
-      async fetch(req) {
-        const u = new URL(req.url);
-        if (u.pathname === "/client.js")
-          return new Response(clientJs, { headers: { "Content-Type": "text/javascript" } });
-        if (u.pathname === "/submit" && req.method === "POST") return act(req);
-        return new Response(
-          `<!doctype html><html><body>
+  test.skipIf(skipIfNoChromium("forms enhanceForm Chromium E2E"))(
+    "enhanceForm in Chromium preserves typed values, toggles aria-invalid, and focuses first invalid field on 422",
+    async () => {
+      const chrome = CHROMIUM_BIN!;
+      const clientPath = `${import.meta.dir}/../src/forms-client.ts`;
+      const formsPath = `${import.meta.dir}/../src/forms.ts`;
+      const built = await Bun.build({ entrypoints: [clientPath], format: "esm", target: "browser" });
+      const clientJs = await built.outputs[0]!.text();
+      const act = (await import(formsPath)).defineAction(
+        (d: any) =>
+          String(d.email ?? "").includes("@")
+            ? { email: String(d.email) }
+            : (globalThis as any).__fail({ email: "Invalid email" }),
+        async (d: any) => ({ ok: true, email: d.email }),
+      );
+      (globalThis as any).__fail = (await import(formsPath)).fail;
+      const srv = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          const u = new URL(req.url);
+          if (u.pathname === "/client.js")
+            return new Response(clientJs, { headers: { "Content-Type": "text/javascript" } });
+          if (u.pathname === "/submit" && req.method === "POST") return act(req);
+          return new Response(
+            `<!doctype html><html><body>
               <form id="f" method="post" action="/submit" novalidate>
                 <input id="email" name="email" value="" />
                 <p id="err"></p>
@@ -1345,40 +1342,42 @@ describe("Full-stack integration & lazy-loading", () => {
                 document.getElementById("btn").click();
               </script>
             </body></html>`,
-          { headers: { "Content-Type": "text/html" } },
-        );
-      },
-    });
-    const userData = `${root}/chrome-profile`;
-    try {
-      const proc = Bun.spawn(
-        [
-          chrome,
-          "--headless=new",
-          "--no-sandbox",
-          "--disable-gpu",
-          `--user-data-dir=${userData}`,
-          "--virtual-time-budget=3000",
-          "--dump-dom",
-          srv.url.toString(),
-        ],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      const dom = await new Response(proc.stdout).text();
-      await proc.exited;
-      const m = dom.match(/data-done="([^"]+)"/);
-      expect(m).not.toBeNull();
-      const state = JSON.parse(m![1]!.replaceAll("&quot;", '"'));
-      expect(state).toEqual({
-        ok: false,
-        val: "not-an-email",
-        ariaInvalid: "true",
-        active: "email",
-        err: "Invalid email",
+            { headers: { "Content-Type": "text/html" } },
+          );
+        },
       });
-    } finally {
-      srv.stop(true);
-      delete (globalThis as any).__fail;
-    }
-  }, 25_000);
+      const userData = `${root}/chrome-profile`;
+      try {
+        const proc = Bun.spawn(
+          [
+            chrome,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${userData}`,
+            "--virtual-time-budget=3000",
+            "--dump-dom",
+            srv.url.toString(),
+          ],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        const dom = await new Response(proc.stdout).text();
+        await proc.exited;
+        const m = dom.match(/data-done="([^"]+)"/);
+        expect(m).not.toBeNull();
+        const state = JSON.parse(m![1]!.replaceAll("&quot;", '"'));
+        expect(state).toEqual({
+          ok: false,
+          val: "not-an-email",
+          ariaInvalid: "true",
+          active: "email",
+          err: "Invalid email",
+        });
+      } finally {
+        srv.stop(true);
+        delete (globalThis as any).__fail;
+      }
+    },
+    25_000,
+  );
 });

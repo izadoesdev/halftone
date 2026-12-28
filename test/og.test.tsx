@@ -255,7 +255,7 @@ describe("og: full Bloodjet build, astro-paper static paths, disk cache, check &
     try {
       writeFileSync(
         join(root, "site.tsx"),
-        `import type { Site } from "${join(process.cwd(), "src/index.tsx")}";
+        `import type { Site } from ${JSON.stringify(join(process.cwd(), "src/index.tsx"))};
 const card = (title: string) => (
   <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", padding: "48px", backgroundColor: "#111827", color: "#f9fafb", fontSize: "48px" }}>
     {title}
@@ -324,7 +324,7 @@ export default site;
     try {
       writeFileSync(
         join(root, "site.tsx"),
-        `import type { Site } from "${join(process.cwd(), "src/index.tsx")}";
+        `import type { Site } from ${JSON.stringify(join(process.cwd(), "src/index.tsx"))};
 const site: Site = {
   origin: "https://live.example.com",
   meta: { title: "Live Site" },
@@ -417,7 +417,7 @@ export default site;
     try {
       writeFileSync(
         join(root, "site.tsx"),
-        `import type { Site } from "${join(process.cwd(), "src/index.tsx")}";
+        `import type { Site } from ${JSON.stringify(join(process.cwd(), "src/index.tsx"))};
 export default {
   meta: { title: "Plain" },
   pages: [{ path: "/", render: () => <main>Plain</main> }],
@@ -534,7 +534,7 @@ describe("og: burst queue (50 & 200 cards), stuck-render concurrency cap & missi
     try {
       writeFileSync(
         join(root, "site.tsx"),
-        `import type { Site } from "${join(process.cwd(), "src/index.tsx")}";
+        `import type { Site } from ${JSON.stringify(join(process.cwd(), "src/index.tsx"))};
 const site: Site = {
   origin: "https://i18n.example.com",
   meta: { title: "I18n" },

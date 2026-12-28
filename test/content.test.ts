@@ -379,7 +379,7 @@ describe("Collections, multi-feeds, llms-full warning, prod islands, dev reload,
     await writeFile(
       join(root, "counter.tsx"),
       `import { useState } from "preact/hooks";
-import { island } from "${join(import.meta.dir, "../src/index.tsx")}";
+import { island } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
 function Counter({ start = 0 }: { start?: number }) {
   const [n, setN] = useState(start);
   return <button type="button" onClick={() => setN(n + 1)}>{n}</button>;
@@ -409,8 +409,8 @@ export default island(import.meta, Counter);
     );
     await writeFile(
       join(root, "site.tsx"),
-      `import type { Site } from "${join(import.meta.dir, "../src/index.tsx")}";
-import { defineCollection } from "${join(import.meta.dir, "../src/content/index.ts")}";
+      `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+import { defineCollection } from ${JSON.stringify(join(import.meta.dir, "../src/content/index.ts"))};
 import Counter from "./counter.tsx";
 
 const blog = defineCollection({ dir: "content/blog", basePath: "/blog", components: { Counter } });
@@ -517,7 +517,7 @@ export default {
     await mkdir(brokenRoot, { recursive: true });
     await writeFile(
       join(brokenRoot, "site.tsx"),
-      `import type { Site } from "${join(import.meta.dir, "../src/index.tsx")}";
+      `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
 export default {
   pages: [
     { path: "/", body: <h1>Home</h1> },
@@ -536,8 +536,8 @@ export default {
     await writeFile(join(root, "content/notes/wip.md"), "---\ntitle: WIP\ndraft: true\n---\n\nDraft.\n");
     await writeFile(
       join(root, "site.tsx"),
-      `import type { Site } from "${join(import.meta.dir, "../src/index.tsx")}";
-import { defineCollection } from "${join(import.meta.dir, "../src/content/index.ts")}";
+      `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+import { defineCollection } from ${JSON.stringify(join(import.meta.dir, "../src/content/index.ts"))};
 const notes = defineCollection({ dir: "content/notes", basePath: "/notes" });
 export default {
   pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }, ...(await notes.pages())],
@@ -626,8 +626,8 @@ export default {
     await writeFile(join(root, "content/blog/post.md"), "---\ntitle: Plain\ndate: 2026-12-27\n---\n\nHello.\n");
     await writeFile(
       join(root, "site.tsx"),
-      `import type { Site } from "${join(import.meta.dir, "../src/index.tsx")}";
-import { defineCollection } from "${join(import.meta.dir, "../src/content/index.ts")}";
+      `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+import { defineCollection } from ${JSON.stringify(join(import.meta.dir, "../src/content/index.ts"))};
 const blog = defineCollection({ dir: "content/blog", basePath: "/blog" });
 export default {
   pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }, ...(await blog.pages())],
@@ -638,7 +638,7 @@ export default {
       [
         process.execPath,
         "-e",
-        `import { compile } from "${join(import.meta.dir, "../src/build.tsx")}";
+        `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build.tsx"))};
 await compile(${JSON.stringify(root)});
 const loaded = Object.keys(require.cache).filter((k) => k.includes("/src/content/")).map((k) => k.slice(k.lastIndexOf("/") + 1)).sort();
 console.log(JSON.stringify(loaded));`,
@@ -650,7 +650,7 @@ console.log(JSON.stringify(loaded));`,
 
     await writeFile(
       join(root, "site.tsx"),
-      `import type { Site } from "${join(import.meta.dir, "../src/index.tsx")}";
+      `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
 export default { pages: [{ path: "/", meta: { title: "Plain" }, body: <h1>Plain</h1> }] } satisfies Site;
 `,
     );
@@ -658,7 +658,7 @@ export default { pages: [{ path: "/", meta: { title: "Plain" }, body: <h1>Plain<
       [
         process.execPath,
         "-e",
-        `import { compile } from "${join(import.meta.dir, "../src/build.tsx")}";
+        `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build.tsx"))};
 await compile(${JSON.stringify(root)});
 console.log(Object.keys(require.cache).some((k) => k.includes("/src/content/")));`,
       ],

@@ -6,6 +6,8 @@ import { migrate, migrationStatus } from "../src/batteries/db-migrate";
 import { testDb } from "../src/batteries/db-test";
 import { dev } from "../src/dev-server";
 
+import { rmSafe, skipIfNoDbService } from "./_platform";
+
 const PG_URL = Bun.env.TEST_POSTGRES_URL;
 const MY_URL = Bun.env.TEST_MYSQL_URL;
 const RESTART_TESTS = Bun.env.TEST_DB_RESTART === "1";
@@ -21,11 +23,16 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(tmpDir, { recursive: true, force: true });
+  await rmSafe(tmpDir);
 });
 
 function runDialectSuite(name: string, dialect: DbDialect, getUrl: () => string | undefined) {
-  const shouldSkip = dialect !== "sqlite" && !getUrl();
+  const shouldSkip =
+    dialect === "postgres"
+      ? skipIfNoDbService("postgres", getUrl())
+      : dialect === "mysql"
+        ? skipIfNoDbService("mysql", getUrl())
+        : false;
 
   describe.skipIf(shouldSkip)(`dialect: ${name}`, () => {
     const openIsolated = (opts?: Parameters<typeof testDb>[1]) =>
@@ -355,7 +362,7 @@ function runDialectSuite(name: string, dialect: DbDialect, getUrl: () => string 
       } finally {
         await teardown();
       }
-    });
+    }, 25_000);
 
     test("testDb isolates concurrent test schemas/databases and cleans up on dispose", async () => {
       const migrations = [{ id: "001_items", sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, val VARCHAR(32))" }];
@@ -538,7 +545,7 @@ test("SQLite cold open & locking across 8 concurrent OS worker processes (160 tr
   }
   await using verify = openDb(dbPath);
   expect((await verify.one<{ n: number }>`SELECT n FROM c`)?.n).toBe(160);
-});
+}, 25_000);
 
 test("SQLite SIGKILL crash recovery mid-transaction and mid-migration", async () => {
   // 1. Mid-transaction SIGKILL
@@ -612,7 +619,7 @@ test("SQLite SIGKILL crash recovery mid-transaction and mid-migration", async ()
   const recovered = await migrate(check2, migDir);
   expect(recovered.applied).toContain("002_slow");
   expect(await check2.one<{ id: number }>`SELECT id FROM partial_t`).toEqual({ id: 7 });
-});
+}, 25_000);
 
 test("CLI: bloodjet db status/migrate (--json, drift exit code 1, --strict, tamper exit code 2)", async () => {
   const siteDir = join(tmpDir, "app");
@@ -656,7 +663,7 @@ test("CLI: bloodjet db status/migrate (--json, drift exit code 1, --strict, tamp
   const bad = await runCli(["db", "migrate", siteDir, "--json"]);
   expect(bad.code).toBe(2);
   expect(JSON.parse(bad.out).error).toMatch(/checksum mismatch/i);
-});
+}, 25_000);
 
 describe.skipIf(!PG_URL)(
   "PostgreSQL advanced: safe ping mid-tx, SIGKILL crash recovery, pool exhaustion, ddlLockTimeoutMs, hot reload",

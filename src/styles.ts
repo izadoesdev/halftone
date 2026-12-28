@@ -378,7 +378,13 @@ async function scanProjectCandidates(
     if (!statSync(base, { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const relPath of new Bun.Glob(source.pattern).scanSync({ cwd: base })) {
       const absPath = join(base, relPath);
-      if (seenFiles.has(absPath) || absPath.startsWith(`${distAbs}/`) || SKIP_DIR_RE.test(relPath)) continue;
+      const normRel = relPath.replaceAll("\\", "/");
+      if (
+        seenFiles.has(absPath) ||
+        absPath.replaceAll("\\", "/").startsWith(`${distAbs.replaceAll("\\", "/")}/`) ||
+        SKIP_DIR_RE.test(normRel)
+      )
+        continue;
       if (!SCAN_EXTENSIONS.has(extname(absPath).toLowerCase())) continue;
       if (
         source.base === root &&

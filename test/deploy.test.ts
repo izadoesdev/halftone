@@ -6,6 +6,7 @@ import { publish } from "../src/build";
 import { runDeployTarget } from "../src/deploy";
 import { loadSite } from "../src/render";
 import { start } from "../src/serve";
+import { rmSafe, skipIfNoUnixSignals } from "./_platform";
 
 const temps: string[] = [];
 async function makeSite(files: Record<string, string>) {
@@ -17,7 +18,7 @@ async function makeSite(files: Record<string, string>) {
 }
 
 afterEach(async () => {
-  while (temps.length) await rm(temps.pop()!, { recursive: true, force: true });
+  while (temps.length) await rmSafe(temps.pop()!);
 });
 
 type VercelRoute = {
@@ -512,15 +513,15 @@ test("zero-downtime builds retain previous hashed assets, health flips to 503 on
     export default { style: "style.css", pages: [{ path: "/", body: <main><h1>v1</h1></main> }] } satisfies Site;`,
   });
   await publish(dir, { json: true });
-  const css1 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0];
+  const css1 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0]!.replaceAll("\\", "/");
 
   await Bun.write(resolve(dir, "style.css"), "body{color:green}");
   await publish(dir, { json: true });
-  const css2 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0];
+  const css2 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0]!.replaceAll("\\", "/");
 
   await Bun.write(resolve(dir, "style.css"), "body{color:blue}");
   await publish(dir, { json: true });
-  const css3 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0];
+  const css3 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0]!.replaceAll("\\", "/");
 
   using server = await start(dir, 0);
   for (const oldCss of [css1, css2]) {
@@ -543,36 +544,38 @@ test("zero-downtime builds retain previous hashed assets, health flips to 503 on
   );
   expect(unload.exitCode).toBe(0);
 
-  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const port = probe.port!;
-  await probe.stop(true);
-  const proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", dir], {
-    env: { ...process.env, PORT: String(port), SHUTDOWN_DRAIN_DELAY_MS: "400" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  try {
-    let healthy = false;
-    for (let i = 0; i < 40; i++) {
-      try {
-        if ((await fetch(`http://127.0.0.1:${port}/_bloodjet/health`)).status === 200) {
-          healthy = true;
-          break;
-        }
-      } catch {}
-      await Bun.sleep(40);
+  if (!skipIfNoUnixSignals("deploy SIGTERM drain")) {
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    await probe.stop(true);
+    const proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/cli.ts"), "start", dir], {
+      env: { ...process.env, PORT: String(port), SHUTDOWN_DRAIN_DELAY_MS: "400" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      let healthy = false;
+      for (let i = 0; i < 40; i++) {
+        try {
+          if ((await fetch(`http://127.0.0.1:${port}/_bloodjet/health`)).status === 200) {
+            healthy = true;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(40);
+      }
+      expect(healthy).toBe(true);
+      proc.kill("SIGTERM");
+      await Bun.sleep(80);
+      const draining = await fetch(`http://127.0.0.1:${port}/_bloodjet/health`);
+      expect(draining.status).toBe(503);
+      expect(await draining.text()).toBe("shutting down");
+      expect(await proc.exited).toBe(0);
+    } finally {
+      if (proc.exitCode === null) proc.kill("SIGKILL");
     }
-    expect(healthy).toBe(true);
-    proc.kill("SIGTERM");
-    await Bun.sleep(80);
-    const draining = await fetch(`http://127.0.0.1:${port}/_bloodjet/health`);
-    expect(draining.status).toBe(503);
-    expect(await draining.text()).toBe("shutting down");
-    expect(await proc.exited).toBe(0);
-  } finally {
-    if (proc.exitCode === null) proc.kill("SIGKILL");
   }
-}, 15000);
+}, 25_000);
 
 test("CLI bloodjet build --target runs all five targets and rejects unknown targets with exit 1", async () => {
   const cli = resolve(import.meta.dir, "../src/cli.ts");

@@ -390,7 +390,7 @@ function rowToRecord<M>(row: KeyRow): ApiKeyRecord<M> {
 function openSql(source: ApiKeysOptions["db"]): { db: SqlLike; owned: boolean } {
   if (typeof source === "string" || source instanceof URL) {
     const raw = String(source);
-    const isPlainFile = typeof source === "string" && raw !== ":memory:" && !/^[a-z]+:/i.test(raw);
+    const isPlainFile = typeof source === "string" && raw !== ":memory:" && !/^(?![a-z]:[\\/])[a-z]+:/i.test(raw);
     const sql = isPlainFile ? new Bun.SQL({ adapter: "sqlite", filename: raw }) : new Bun.SQL(raw);
     return { db: sql as unknown as SqlLike, owned: true };
   }

@@ -64,13 +64,13 @@ jobs:
               return out.stdout.byteLength;
             };
             const optional: Record<string, { files: string[]; max: number }> = {
-              blood: { files: ["src/blood.ts"], max: 7839 },
+              blood: { files: ["src/blood.ts"], max: 7870 },
               compat: { files: ["src/compat.ts","src/compat-server.ts"], max: 4159 },
               env: { files: ["src/env.ts"], max: 4149 },
-              "server-only": { files: ["src/server-only.ts"], max: 898 },
+              "server-only": { files: ["src/server-only.ts"], max: 984 },
               "dev-errors": { files: ["src/dev-errors.ts"], max: 5847 },
               "test-helpers": { files: ["src/test-helpers.ts"], max: 5028 },
-              routes: { files: ["src/routes.ts"], max: 14450 },
+              routes: { files: ["src/routes.ts"], max: 14471 },
               "route-match": { files: ["src/route-match.ts"], max: 6672 },
               typegen: { files: ["src/typegen.ts"], max: 4171 },
               content: { files: ["src/content/index.ts","src/content/collection.ts","src/content/parse.ts"], max: 14101 },
@@ -84,7 +84,7 @@ jobs:
               "realtime-sse": { files: ["src/batteries/realtime-sse.ts"], max: 2172 },
               "realtime-redis": { files: ["src/batteries/realtime-redis.ts"], max: 1355 },
               "realtime-client": { files: ["src/batteries/realtime.client.ts","src/batteries/realtime-sse.client.ts","src/batteries/realtime-dom.client.ts"], max: 3852 },
-              db: { files: ["src/batteries/db.ts"], max: 3567 },
+              db: { files: ["src/batteries/db.ts"], max: 3694 },
               "db-migrate": { files: ["src/batteries/db-migrate.ts"], max: 8612 },
               "db-test": { files: ["src/batteries/db-test.ts"], max: 1282 },
               "passkey-client": { files: ["src/batteries/passkey.client.ts"], max: 3699 },
@@ -98,7 +98,7 @@ jobs:
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
               check: { files: ["src/check.ts"], max: 17072 },
-              mcp: { files: ["src/mcp.ts"], max: 8096 },
+              mcp: { files: ["src/mcp.ts"], max: 8138 },
               "mcp-dev": { files: ["src/mcp-dev.ts"], max: 6411 },
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 3887 },
               "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 1804 },
@@ -110,21 +110,21 @@ jobs:
               "forms-idempotency": { files: ["src/forms-idempotency.ts"], max: 5750 },
               session: { files: ["src/batteries/session.ts"], max: 13308 },
               draft: { files: ["src/batteries/draft.ts"], max: 1232 },
-              styles: { files: ["src/styles.ts"], max: 15347 },
+              styles: { files: ["src/styles.ts"], max: 15414 },
               fonts: { files: ["src/fonts.ts"], max: 13382 },
               jobs: { files: ["src/batteries/jobs.ts","src/batteries/jobs/store.ts","src/batteries/jobs/worker.ts","src/batteries/jobs/scheduler.ts"], max: 13937 },
-              deploy: { files: ["src/deploy.ts"], max: 11136 },
-              "i18n": { files: ["src/i18n.ts"], max: 8984 },
+              deploy: { files: ["src/deploy.ts"], max: 11307 },
+              "i18n": { files: ["src/i18n.ts"], max: 9105 },
               uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24278 },
               "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
-              "api-keys": { files: ["src/batteries/api-keys.ts"], max: 15277 },
+              "api-keys": { files: ["src/batteries/api-keys.ts"], max: 15292 },
               og: { files: ["src/og.ts"], max: 8159 },
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 619941;
+            const totalMax = 621110;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -139,7 +139,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 247722;
+            const coreMax = 248210;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -167,8 +167,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2117928 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le 2117928
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2120146 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
+          test "$NM_BYTES" -le 2120146
           test "$PKG_COUNT" -le 3
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)

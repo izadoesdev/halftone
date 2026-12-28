@@ -1269,7 +1269,8 @@ export function scanEndpoints(root: string, srcDir: string) {
   const found: { dir: string; name: string; routePath: string }[] = [];
   const seen = new Map<string, string>();
   for (const dir of dirs) {
-    for (const name of [...new Bun.Glob("api/**/*.ts").scanSync({ cwd: dir, dot: true })].sort()) {
+    for (const rawName of [...new Bun.Glob("api/**/*.ts").scanSync({ cwd: dir, dot: true })].sort()) {
+      const name = rawName.replaceAll("\\", "/");
       if (SKIP_ROUTE_FILE.test(name)) continue;
       const exported = scanFileExports(join(dir, name));
       assertEndpointMethodNames(exported, name);

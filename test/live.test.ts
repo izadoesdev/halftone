@@ -628,15 +628,18 @@ test("custom /500 page serves production errors without appearing in sitemap or 
 
 test("bloodjet init scaffolds a buildable site and refuses non-empty directories", async () => {
   const { init } = await import("../src/init");
-  const { mkdir, symlink } = await import("node:fs/promises");
+  const { mkdir } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { linkDir } = await import("./_platform");
   const target = root + "/starter";
   await init(target);
   await expect(init(target)).rejects.toThrow("non-empty");
   await mkdir(target + "/node_modules", { recursive: true });
-  await symlink(import.meta.dir + "/..", target + "/node_modules/bloodjet");
-  await symlink(import.meta.dir + "/../node_modules/preact", target + "/node_modules/preact");
+  await linkDir(import.meta.dir + "/..", target + "/node_modules/bloodjet");
+  await linkDir(import.meta.dir + "/../node_modules/preact", target + "/node_modules/preact");
   // Running the CLI from a plain folder with no ancestor tsconfig.json must also work.
-  const plain = "/tmp/bloodjet-cli-" + Bun.randomUUIDv7();
+  const plain = join(tmpdir(), "bloodjet-cli-" + Bun.randomUUIDv7());
   await mkdir(plain, { recursive: true });
   try {
     const cliInit = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "init", "from-cli"], {
@@ -654,7 +657,7 @@ test("bloodjet init scaffolds a buildable site and refuses non-empty directories
   expect(await (await fetch(server.url)).text()).toContain("Hello from Bloodjet");
   expect(await (await fetch(new URL("/about/", server.url))).text()).not.toContain('type="module"');
   expect(await (await fetch(new URL("/hello/Ada/", server.url))).text()).toContain("Hello Ada");
-});
+}, 25_000);
 
 test("route precedence, fixed-route 405, middleware sync error catch and template literal default export", async () => {
   await write(

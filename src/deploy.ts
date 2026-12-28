@@ -1,7 +1,7 @@
 import { resolveMiddleware } from "./rules";
 import { realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { dirname, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { Site } from "./index";
 import { jsxPrecompilePlugin } from "./jsx-precompile";
 import { scanEndpoints } from "./live";
@@ -57,7 +57,22 @@ const copyKeys = (src: string, dst: string, keys: string[]) =>
   Promise.all(keys.map((k) => Bun.write(resolve(dst, k.slice(1)), Bun.file(resolve(src, k.slice(1))))));
 
 function relImport(fromFile: string, toFile: string): string {
-  const rel = relative(dirname(fromFile), toFile).replaceAll("\\", "/");
+  const realDir = (() => {
+    try {
+      return realpathSync(dirname(fromFile));
+    } catch {
+      return dirname(fromFile);
+    }
+  })();
+  const realTarget = (() => {
+    try {
+      return realpathSync(toFile);
+    } catch {
+      return toFile;
+    }
+  })();
+  const rel = relative(realDir, realTarget).replaceAll("\\", "/");
+  if (isAbsolute(rel) || /^[a-zA-Z]:\//.test(rel)) return realTarget.replaceAll("\\", "/");
   return rel.startsWith(".") ? rel : "./" + rel;
 }
 

@@ -1,3 +1,4 @@
+import { linkDir } from "./_platform";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, rm, stat, symlink } from "node:fs/promises";
 import { publish } from "../src/build";
@@ -55,9 +56,9 @@ test("generateRouteTypes types catch-alls as string[], supports basePath/trailin
 
 test("auto-generated types work with bun check without manual typegen, type catch-alls as string[], and catch typos", async () => {
   await mkdir(`${root}/node_modules`, { recursive: true });
-  await symlink(`${import.meta.dir}/..`, `${root}/node_modules/bloodjet`);
-  await symlink(`${import.meta.dir}/../node_modules/preact`, `${root}/node_modules/preact`);
-  await symlink(`${import.meta.dir}/../node_modules/@types`, `${root}/node_modules/@types`);
+  await linkDir(`${import.meta.dir}/..`, `${root}/node_modules/bloodjet`);
+  await linkDir(`${import.meta.dir}/../node_modules/preact`, `${root}/node_modules/preact`);
+  await linkDir(`${import.meta.dir}/../node_modules/@types`, `${root}/node_modules/@types`);
   await write(
     "tsconfig.json",
     JSON.stringify({

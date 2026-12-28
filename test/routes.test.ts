@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdir, rename, rm, symlink } from "node:fs/promises";
+import { mkdir, readdir, rename, symlink } from "node:fs/promises";
 import { prepareBloodIndex } from "../src/blood";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { createRouteMatcher, href } from "../src/route-match";
 import { compileFileRoutes } from "../src/routes";
 import { start } from "../src/serve";
+import { CHROMIUM_BIN, rmSafe, skipIfNoSymlinks } from "./_platform";
 
-const CHROMIUM = Bun.which("chromium") ?? Bun.which("chromium-browser") ?? Bun.which("google-chrome");
+const CHROMIUM = CHROMIUM_BIN;
 
 let root: string;
 const write = (rel: string, body: string) => Bun.write(`${root}/${rel}`, body);
@@ -16,7 +17,7 @@ beforeEach(async () => {
   root = `${import.meta.dir}/.routes-${Bun.randomUUIDv7()}`;
   await mkdir(root, { recursive: true });
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 type Get = (path: string, init?: RequestInit) => Promise<Response>;
 async function onBothServers(check: (get: Get) => Promise<void>) {
@@ -378,7 +379,7 @@ test("staticParams accepts spaces ('b c'), Unicode, and special pchar values, re
       `export const staticParams = () => [{ id: ${JSON.stringify(bad)} }]; export default () => "x";`,
     );
     await expect(publish(dir)).rejects.toThrow(/Invalid route parameter/);
-    await rm(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 });
 
@@ -542,7 +543,7 @@ test("encoded & Unicode paths across basePath and trailingSlash on/off", async (
 
 test("clashing routes, cut parallel/intercepting routes, casing/NFC collisions, symlinks, and dev add/rename/delete", async () => {
   const fresh = async () => {
-    await rm(root, { force: true, recursive: true });
+    await rmSafe(root);
     await mkdir(root, { recursive: true });
     await write("routes/page.tsx", `export default () => "Home";`);
   };
@@ -573,7 +574,10 @@ test("clashing routes, cut parallel/intercepting routes, casing/NFC collisions, 
   await fresh();
   await write("routes/About/page.tsx", `export default () => "Big";`);
   await write("routes/about/page.tsx", `export default () => "Small";`);
-  await expect(publish(root)).rejects.toThrow(/Case\/Unicode/);
+  const caseEntries = await readdir(`${root}/routes`);
+  if (caseEntries.filter((n) => n.toLowerCase() === "about").length > 1) {
+    await expect(publish(root)).rejects.toThrow(/Case\/Unicode/);
+  }
 
   await fresh();
   await write("routes/about/Page.tsx", `export default () => "BadCase";`);
@@ -582,28 +586,33 @@ test("clashing routes, cut parallel/intercepting routes, casing/NFC collisions, 
   await fresh();
   await write("routes/caf\u00e9/page.tsx", `export default () => "NFC";`);
   await write("routes/cafe\u0301/page.tsx", `export default () => "NFD";`);
-  await expect(publish(root)).rejects.toThrow(/Case\/Unicode/);
+  const uniEntries = await readdir(`${root}/routes`);
+  if (uniEntries.filter((n) => n.normalize("NFC") === "caf\u00e9").length > 1) {
+    await expect(publish(root)).rejects.toThrow(/Case\/Unicode/);
+  }
 
   // Symlinks: valid inside root, escaping root, broken, cycle
-  await fresh();
-  await write("shared/hello/page.tsx", `export default () => "FromSymlink";`);
-  await symlink(`${root}/shared/hello`, `${root}/routes/linked`);
-  await onBothServers(async (get) => {
-    expect(await (await get("/linked/")).text()).toContain("FromSymlink");
-  });
+  if (!skipIfNoSymlinks("routes/ symlink guards")) {
+    await fresh();
+    await write("shared/hello/page.tsx", `export default () => "FromSymlink";`);
+    await symlink(`${root}/shared/hello`, `${root}/routes/linked`);
+    await onBothServers(async (get) => {
+      expect(await (await get("/linked/")).text()).toContain("FromSymlink");
+    });
 
-  await fresh();
-  await symlink("/etc", `${root}/routes/escape`);
-  await expect(publish(root)).rejects.toThrow(/escapes/);
+    await fresh();
+    await symlink("/etc", `${root}/routes/escape`);
+    await expect(publish(root)).rejects.toThrow(/escapes/);
 
-  await fresh();
-  await symlink(`${root}/missing`, `${root}/routes/broken`);
-  await expect(publish(root)).rejects.toThrow(/broken/);
+    await fresh();
+    await symlink(`${root}/missing`, `${root}/routes/broken`);
+    await expect(publish(root)).rejects.toThrow(/broken/);
 
-  await fresh();
-  await mkdir(`${root}/routes/a`, { recursive: true });
-  await symlink(`${root}/routes/a`, `${root}/routes/a/loop`);
-  await expect(publish(root)).rejects.toThrow(/Symlink cycle/);
+    await fresh();
+    await mkdir(`${root}/routes/a`, { recursive: true });
+    await symlink(`${root}/routes/a`, `${root}/routes/a/loop`);
+    await expect(publish(root)).rejects.toThrow(/Symlink cycle/);
+  }
 
   // Dev live add, rename, delete
   await fresh();
@@ -616,7 +625,7 @@ test("clashing routes, cut parallel/intercepting routes, casing/NFC collisions, 
   await rename(`${root}/routes/added`, `${root}/routes/renamed`);
   expect((await get("/added/")).status).toBe(404);
   expect(await (await get("/renamed/")).text()).toContain("<h1>Added</h1>");
-  await rm(`${root}/routes/renamed`, { recursive: true, force: true });
+  await rmSafe(`${root}/routes/renamed`);
   expect((await get("/renamed/")).status).toBe(404);
 });
 

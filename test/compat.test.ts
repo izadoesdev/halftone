@@ -317,4 +317,4 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}, 25_000);

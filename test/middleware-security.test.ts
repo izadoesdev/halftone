@@ -1,3 +1,4 @@
+import { CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -789,9 +790,7 @@ test("CSP with nonces: compressed static HTML, zero-buffer streaming Defer, isla
   expect(full).toContain("<script>window.__xss = 1;</script>");
   expect(full).not.toContain(`<script nonce="${liveNonce}">window.__xss`);
 
-  const chromeBin = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"].find((p) =>
-    existsSync(p),
-  );
+  const chromeBin = !skipIfNoChromium("CSP Chromium E2E") ? CHROMIUM_BIN : undefined;
   if (chromeBin) {
     const chrome = Bun.spawn(
       [
@@ -977,7 +976,7 @@ test("0005 shared SSRF proxy: single guard, lazy ssrf load, DNS rebinding proof,
     secretSrv.stop(true);
   }
 
-  // 2. Live two-server IP-flip proof (127.0.0.1 vs 127.0.0.2 on same port) with allowPrivate: true
+  // 2. Live two-server IP-flip proof (127.0.0.1 vs 127.0.0.2 or ::1 on same port) with allowPrivate: true
   const srvA = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -985,17 +984,32 @@ test("0005 shared SSRF proxy: single guard, lazy ssrf load, DNS rebinding proof,
       return new Response(`A:${req.headers.get("host")}`);
     },
   });
-  const srvB = Bun.serve({
-    hostname: "127.0.0.2",
-    port: srvA.port,
-    fetch(req) {
-      return new Response(`B:${req.headers.get("host")}`);
-    },
-  });
+  let flipHostB = "127.0.0.2";
+  let flipFamilyB: 4 | 6 = 4;
+  let srvB: Bun.Server<unknown>;
+  try {
+    srvB = Bun.serve({
+      hostname: "127.0.0.2",
+      port: srvA.port,
+      fetch(req) {
+        return new Response(`B:${req.headers.get("host")}`);
+      },
+    });
+  } catch {
+    flipHostB = "::1";
+    flipFamilyB = 6;
+    srvB = Bun.serve({
+      hostname: "::1",
+      port: srvA.port,
+      fetch(req) {
+        return new Response(`B:${req.headers.get("host")}`);
+      },
+    });
+  }
   let flipCalls = 0;
   const flipLookup = async () => {
     flipCalls++;
-    return [{ address: flipCalls === 1 ? "127.0.0.1" : "127.0.0.2", family: 4 }];
+    return [flipCalls === 1 ? { address: "127.0.0.1", family: 4 } : { address: flipHostB, family: flipFamilyB }];
   };
   try {
     const flipUrl = new URL(`http://flip.example:${srvA.port}/ping`);

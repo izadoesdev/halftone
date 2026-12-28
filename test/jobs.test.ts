@@ -656,7 +656,7 @@ for (const backend of backends) {
         writeFileSync(
           workerScript,
           `
-import { createQueue } from "${join(import.meta.dir, "../src/batteries/jobs.ts")}";
+import { createQueue } from ${JSON.stringify(join(import.meta.dir, "../src/batteries/jobs.ts"))};
 import { appendFileSync, writeFileSync } from "node:fs";
 
 const [mode, dbUrl, table, marker] = process.argv.slice(2);

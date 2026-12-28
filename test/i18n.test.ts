@@ -689,7 +689,7 @@ test("unused feature guarantee: site without bloodjet/i18n never loads src/i18n.
     [
       process.execPath,
       "-e",
-      `import { compile } from "${import.meta.dir}/../src/build.tsx";
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
      const files = await compile(${JSON.stringify(root)});
      const html = await files.get("/index.html")!.text();
      if (html.includes("dir=")) throw new Error("unexpected dir attr");

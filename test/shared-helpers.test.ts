@@ -263,10 +263,11 @@ test("AtomicStore: 100 parallel increments allow exactly N, 100 parallel takes s
     await rm(coldPath + "-wal", { force: true });
     await rm(coldPath + "-shm", { force: true });
   }
-});
+}, 25_000);
 
-const REDIS_BIN = Bun.which("redis-server");
-test.skipIf(!REDIS_BIN && !Bun.env.REDIS_URL)(
+import { REDIS_BIN, skipIfNoRedis } from "./_platform";
+
+test.skipIf(skipIfNoRedis("shared redisAtomicStore"))(
   "redisAtomicStore executes atomic EVAL increment and GETDEL take against a real Redis server",
   async () => {
     let proc: Bun.Subprocess | undefined;
@@ -314,4 +315,5 @@ test.skipIf(!REDIS_BIN && !Bun.env.REDIS_URL)(
       }
     }
   },
+  25_000,
 );

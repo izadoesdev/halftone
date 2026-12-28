@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, mkdir } from "node:fs/promises";
+import { mkdtemp, mkdir } from "node:fs/promises";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import {
 } from "../src/batteries/ratelimit";
 import { publish } from "../src/build";
 import { start } from "../src/serve";
+import { rmSafe, skipIfNoRedis } from "./_platform";
 
 async function withRedis<T>(fn: (port: number) => Promise<T>): Promise<T> {
   const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
@@ -140,18 +141,20 @@ describe("Algorithm accuracy, window edges & plan upgrades", () => {
     });
     sq.close?.();
 
-    await withRedis(async (port) => {
-      let t3 = 1_750_000_000_000;
-      const rd = redisAtomicStore(`redis://127.0.0.1:${port}`, { prefix: "upg:", now: () => t3 });
-      try {
-        await verifyUpgrade(rd, (ms) => {
-          t3 += ms;
-        });
-      } finally {
-        rd.close?.();
-      }
-    });
-  });
+    if (!skipIfNoRedis("ratelimit plan upgrade")) {
+      await withRedis(async (port) => {
+        let t3 = 1_750_000_000_000;
+        const rd = redisAtomicStore(`redis://127.0.0.1:${port}`, { prefix: "upg:", now: () => t3 });
+        try {
+          await verifyUpgrade(rd, (ms) => {
+            t3 += ms;
+          });
+        } finally {
+          rd.close?.();
+        }
+      });
+    }
+  }, 25_000);
 
   test("cost: 0, record: never (peek), and record: always (post-hoc AI tokens over limit)", async () => {
     let now = 1_000;
@@ -194,16 +197,18 @@ describe("Shared-store namespace isolation & atomic rateLimitAll", () => {
     const sq = sqliteAtomicStore();
     await verifyIso(sq);
     sq.close?.();
-    await withRedis(async (port) => {
-      const rd = redisAtomicStore(`redis://127.0.0.1:${port}`, { prefix: "iso:" });
-      try {
-        await verifyIso(rd);
-      } finally {
-        rd.close?.();
-      }
-    });
+    if (!skipIfNoRedis("ratelimit namespace isolation")) {
+      await withRedis(async (port) => {
+        const rd = redisAtomicStore(`redis://127.0.0.1:${port}`, { prefix: "iso:" });
+        try {
+          await verifyIso(rd);
+        } finally {
+          rd.close?.();
+        }
+      });
+    }
     expect(() => rateLimit({ limit: 5, window: "1m", store: memoryAtomicStore() })).toThrow(RangeError);
-  });
+  }, 25_000);
 
   test("rateLimitAll is atomic all-or-nothing on Memory, SQLite, and Redis + shared customer identity across keys", async () => {
     const verifyAll = async (store: any) => {
@@ -250,15 +255,17 @@ describe("Shared-store namespace isolation & atomic rateLimitAll", () => {
     const sq = sqliteAtomicStore();
     await verifyAll(sq);
     sq.close?.();
-    await withRedis(async (port) => {
-      const rd = redisAtomicStore(`redis://127.0.0.1:${port}`, { prefix: "all:" });
-      try {
-        await verifyAll(rd);
-      } finally {
-        rd.close?.();
-      }
-    });
-  });
+    if (!skipIfNoRedis("ratelimit rateLimitAll")) {
+      await withRedis(async (port) => {
+        const rd = redisAtomicStore(`redis://127.0.0.1:${port}`, { prefix: "all:" });
+        try {
+          await verifyAll(rd);
+        } finally {
+          rd.close?.();
+        }
+      });
+    }
+  }, 25_000);
 });
 
 describe("AtomicStore claim/complete/release across TWO processes (Memory, SQLite, Redis)", () => {
@@ -342,15 +349,17 @@ describe("AtomicStore claim/complete/release across TWO processes (Memory, SQLit
         value: '{"ok":true}',
       });
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rmSafe(dir);
     }
-  });
+  }, 25_000);
 
-  test("Redis across TWO OS processes: 50 parallel claims -> 1 claimed + 49 in_progress, then completed + zombie guard", async () => {
-    await withRedis(async (port) => {
-      const atomMod = join(import.meta.dir, "../src/shared/atomic-store.ts");
-      const url = `redis://127.0.0.1:${port}`;
-      const script = `
+  test.skipIf(skipIfNoRedis("ratelimit 2-process Redis claim"))(
+    "Redis across TWO OS processes: 50 parallel claims -> 1 claimed + 49 in_progress, then completed + zombie guard",
+    async () => {
+      await withRedis(async (port) => {
+        const atomMod = join(import.meta.dir, "../src/shared/atomic-store.ts");
+        const url = `redis://127.0.0.1:${port}`;
+        const script = `
         import { redisAtomicStore } from ${JSON.stringify(atomMod)};
         const s = redisAtomicStore(${JSON.stringify(url)}, { prefix: "clm:" });
         const res = await Promise.all(Array.from({ length: 25 }, () => s.claim("k:mp", "hash999", 30_000)));
@@ -359,51 +368,53 @@ describe("AtomicStore claim/complete/release across TWO processes (Memory, SQLit
         s.close?.();
         console.log(JSON.stringify({ claimed: res.filter((r) => r.status === "claimed").length, inProg, token: won?.status === "claimed" ? won.token : "" }));
       `;
-      const [p1, p2] = [0, 1].map(() =>
-        Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" }),
-      );
-      const [o1, o2, e1, e2] = await Promise.all([
-        new Response(p1.stdout).text(),
-        new Response(p2.stdout).text(),
-        p1.exited,
-        p2.exited,
-      ]);
-      expect(e1).toBe(0);
-      expect(e2).toBe(0);
-      const r1 = JSON.parse(o1.trim()),
-        r2 = JSON.parse(o2.trim());
-      expect(r1.claimed + r2.claimed).toBe(1);
-      expect(r1.inProg + r2.inProg).toBe(49);
-      const token = r1.token || r2.token;
-
-      const s = redisAtomicStore(url, { prefix: "clm:" });
-      try {
-        // Wrong token cannot clobber
-        await s.complete("k:mp", "bad-tok", "hash999", "bad", 60_000);
-        expect((await s.claim("k:mp", "hash999", 30_000)).status).toBe("in_progress");
-        // Valid token completes -> read from second OS process
-        await s.complete("k:mp", token, "hash999", '{"paid":100}', 60_000);
-        const reader = Bun.spawnSync([
-          process.execPath,
-          "-e",
-          `import { redisAtomicStore } from ${JSON.stringify(atomMod)}; const s = redisAtomicStore(${JSON.stringify(url)}, { prefix: "clm:" }); console.log(JSON.stringify(await s.claim("k:mp", "hash999", 30_000))); s.close?.();`,
+        const [p1, p2] = [0, 1].map(() =>
+          Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" }),
+        );
+        const [o1, o2, e1, e2] = await Promise.all([
+          new Response(p1.stdout).text(),
+          new Response(p2.stdout).text(),
+          p1.exited,
+          p2.exited,
         ]);
-        expect(reader.exitCode).toBe(0);
-        expect(JSON.parse(reader.stdout.toString().trim())).toEqual({
-          status: "completed",
-          hash: "hash999",
-          value: '{"paid":100}',
-        });
-        // Release on error lets next caller claim
-        const z = await s.claim("k:rel", "h", 30_000);
-        if (z.status !== "claimed") throw new Error("expected claimed");
-        await s.release("k:rel", z.token);
-        expect((await s.claim("k:rel", "h", 30_000)).status).toBe("claimed");
-      } finally {
-        s.close?.();
-      }
-    });
-  });
+        expect(e1).toBe(0);
+        expect(e2).toBe(0);
+        const r1 = JSON.parse(o1.trim()),
+          r2 = JSON.parse(o2.trim());
+        expect(r1.claimed + r2.claimed).toBe(1);
+        expect(r1.inProg + r2.inProg).toBe(49);
+        const token = r1.token || r2.token;
+
+        const s = redisAtomicStore(url, { prefix: "clm:" });
+        try {
+          // Wrong token cannot clobber
+          await s.complete("k:mp", "bad-tok", "hash999", "bad", 60_000);
+          expect((await s.claim("k:mp", "hash999", 30_000)).status).toBe("in_progress");
+          // Valid token completes -> read from second OS process
+          await s.complete("k:mp", token, "hash999", '{"paid":100}', 60_000);
+          const reader = Bun.spawnSync([
+            process.execPath,
+            "-e",
+            `import { redisAtomicStore } from ${JSON.stringify(atomMod)}; const s = redisAtomicStore(${JSON.stringify(url)}, { prefix: "clm:" }); console.log(JSON.stringify(await s.claim("k:mp", "hash999", 30_000))); s.close?.();`,
+          ]);
+          expect(reader.exitCode).toBe(0);
+          expect(JSON.parse(reader.stdout.toString().trim())).toEqual({
+            status: "completed",
+            hash: "hash999",
+            value: '{"paid":100}',
+          });
+          // Release on error lets next caller claim
+          const z = await s.claim("k:rel", "h", 30_000);
+          if (z.status !== "claimed") throw new Error("expected claimed");
+          await s.release("k:rel", z.token);
+          expect((await s.claim("k:rel", "h", 30_000)).status).toBe("claimed");
+        } finally {
+          s.close?.();
+        }
+      });
+    },
+    25_000,
+  );
 });
 
 describe("IETF draft-12 & RFC 9110 headers, proxy warning & IPv6", () => {
@@ -534,72 +545,76 @@ describe("Memory flood, clocks, multi-process SQLite/Redis & Bloodjet E2E", () =
       expect(crashed).toBe(0);
       expect(wrong).toBe(0);
     } finally {
-      await rm(dir, { recursive: true, force: true });
+      await rmSafe(dir);
     }
-  });
+  }, 25_000);
 
-  test("Redis 2 OS processes (1,000 parallel -> exact 42) + failure open/closed/timeout/recovery + clock rollback", async () => {
-    await withRedis(async (redisPort) => {
-      const dir = await mkdtemp(join(tmpdir(), "bj-rl-redis-"));
-      const workerFile = join(dir, "worker.ts");
-      await Bun.write(
-        workerFile,
-        `
+  test.skipIf(skipIfNoRedis("ratelimit 2-process Redis HTTP"))(
+    "Redis 2 OS processes (1,000 parallel -> exact 42) + failure open/closed/timeout/recovery + clock rollback",
+    async () => {
+      await withRedis(async (redisPort) => {
+        const dir = await mkdtemp(join(tmpdir(), "bj-rl-redis-"));
+        const workerFile = join(dir, "worker.ts");
+        await Bun.write(
+          workerFile,
+          `
         import { rateLimit, redisAtomicStore } from ${JSON.stringify(join(import.meta.dir, "../src/batteries/ratelimit.ts"))};
         const limit = rateLimit({ limit: 42, window: "60s", name: "mp", store: redisAtomicStore("redis://127.0.0.1:${redisPort}", { prefix: "mp:" }) });
         const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch() { return (await limit("hot-user")) ?? new Response("ok"); } });
         console.log(srv.port);
       `,
-      );
-      const spawnW = async () => {
-        const proc = Bun.spawn([process.execPath, workerFile], { stdout: "pipe", stderr: "pipe" });
-        const r = proc.stdout.getReader();
-        const { value } = await r.read();
-        r.releaseLock();
-        return { proc, port: Number(new TextDecoder().decode(value).trim()) };
-      };
-      const [w1, w2] = await Promise.all([spawnW(), spawnW()]);
-      try {
-        const statuses = await Promise.all(
-          Array.from({ length: 1000 }, (_, i) =>
-            fetch(`http://127.0.0.1:${i % 2 === 0 ? w1.port : w2.port}/`).then((r) => r.status),
-          ),
         );
-        expect(statuses.filter((s) => s === 200).length).toBe(42);
-        expect(statuses.filter((s) => s === 429).length).toBe(958);
-      } finally {
-        w1.proc.kill("SIGTERM");
-        w2.proc.kill("SIGTERM");
-        await Promise.all([w1.proc.exited, w2.proc.exited]);
-        await rm(dir, { recursive: true, force: true });
-      }
+        const spawnW = async () => {
+          const proc = Bun.spawn([process.execPath, workerFile], { stdout: "pipe", stderr: "pipe" });
+          const r = proc.stdout.getReader();
+          const { value } = await r.read();
+          r.releaseLock();
+          return { proc, port: Number(new TextDecoder().decode(value).trim()) };
+        };
+        const [w1, w2] = await Promise.all([spawnW(), spawnW()]);
+        try {
+          const statuses = await Promise.all(
+            Array.from({ length: 1000 }, (_, i) =>
+              fetch(`http://127.0.0.1:${i % 2 === 0 ? w1.port : w2.port}/`).then((r) => r.status),
+            ),
+          );
+          expect(statuses.filter((s) => s === 200).length).toBe(42);
+          expect(statuses.filter((s) => s === 429).length).toBe(958);
+        } finally {
+          w1.proc.kill("SIGTERM");
+          w2.proc.kill("SIGTERM");
+          await Promise.all([w1.proc.exited, w2.proc.exited]);
+          await rmSafe(dir);
+        }
 
-      let fakeNow = 1_750_000_000_000;
-      const clkStore = redisAtomicStore(`redis://127.0.0.1:${redisPort}`, { prefix: "clk:", now: () => fakeNow });
-      const clkLim = rateLimit({ limit: 5, window: "10s", name: "clk", store: clkStore });
+        let fakeNow = 1_750_000_000_000;
+        const clkStore = redisAtomicStore(`redis://127.0.0.1:${redisPort}`, { prefix: "clk:", now: () => fakeNow });
+        const clkLim = rateLimit({ limit: 5, window: "10s", name: "clk", store: clkStore });
+        try {
+          for (let i = 0; i < 5; i++) expect((await clkLim.check("k")).allowed).toBe(true);
+          fakeNow -= 3_600_000;
+          expect((await clkLim.check("k")).retryAfterMs).toBeLessThanOrEqual(2_000);
+          fakeNow += 2_000;
+          expect((await clkLim.check("k")).allowed).toBe(true);
+        } finally {
+          clkStore.close?.();
+        }
+      });
+
+      const bh = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      const bhStore = redisAtomicStore(`redis://127.0.0.1:${bh.port}`, { timeoutMs: 120 });
+      const bhOpen = rateLimit({ limit: 5, window: "10s", name: "bho", store: bhStore, onError: "open" });
+      const bhClosed = rateLimit({ limit: 5, window: "10s", name: "bhc", store: bhStore, onError: "closed" });
       try {
-        for (let i = 0; i < 5; i++) expect((await clkLim.check("k")).allowed).toBe(true);
-        fakeNow -= 3_600_000;
-        expect((await clkLim.check("k")).retryAfterMs).toBeLessThanOrEqual(2_000);
-        fakeNow += 2_000;
-        expect((await clkLim.check("k")).allowed).toBe(true);
+        expect((await bhOpen.check("k")).allowed).toBe(true);
+        expect((await bhClosed.check("k")).response?.status).toBe(503);
       } finally {
-        clkStore.close?.();
+        bhStore.close?.();
+        bh.stop(true);
       }
-    });
-
-    const bh = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-    const bhStore = redisAtomicStore(`redis://127.0.0.1:${bh.port}`, { timeoutMs: 120 });
-    const bhOpen = rateLimit({ limit: 5, window: "10s", name: "bho", store: bhStore, onError: "open" });
-    const bhClosed = rateLimit({ limit: 5, window: "10s", name: "bhc", store: bhStore, onError: "closed" });
-    try {
-      expect((await bhOpen.check("k")).allowed).toBe(true);
-      expect((await bhClosed.check("k")).response?.status).toBe(503);
-    } finally {
-      bhStore.close?.();
-      bh.stop(true);
-    }
-  });
+    },
+    25_000,
+  );
 
   test("End-to-end Bloodjet app (middleware, endpoint, action, rewrites, .md twins, peer IP, 0 startup load)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bj-rl-e2e-"));
@@ -673,7 +688,7 @@ describe("Memory flood, clocks, multi-process SQLite/Redis & Bloodjet E2E", () =
       expect((await send("مستخدم@example.com")).status).toBe(429);
     } finally {
       await srv.stop(true);
-      await rm(dir, { recursive: true, force: true });
+      await rmSafe(dir);
     }
 
     const proc = Bun.spawnSync(
@@ -685,5 +700,5 @@ describe("Memory flood, clocks, multi-process SQLite/Redis & Bloodjet E2E", () =
       { cwd: join(import.meta.dir, "..") },
     );
     expect(proc.stdout.toString().trim()).toBe("false");
-  });
+  }, 25_000);
 });

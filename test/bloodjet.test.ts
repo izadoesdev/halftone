@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
+import { rmSafe, skipIfNoSymlinks } from "./_platform";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);
@@ -14,7 +15,7 @@ beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
 afterEach(async () => {
-  await Bun.$`rm -rf ${root}`;
+  await rmSafe(root);
 });
 
 test("builds an escaped static page and hydrates only the pages with islands", async () => {
@@ -276,13 +277,16 @@ test("a script over budget cannot replace the published site", async () => {
   expect(await home()).toBe(original);
 });
 
-test("does not publish a public symlink to a file outside the site", async () => {
-  await site("null");
-  await write("public/ok.txt", "ok");
-  await Bun.$`ln -s ${import.meta.path} ${root + "/public/private.txt"}`;
-  await publish(root);
-  expect(await Bun.file(root + "/dist/private.txt").exists()).toBe(false);
-});
+test.skipIf(skipIfNoSymlinks("public symlink guard"))(
+  "does not publish a public symlink to a file outside the site",
+  async () => {
+    await site("null");
+    await write("public/ok.txt", "ok");
+    await Bun.$`ln -s ${import.meta.path} ${root + "/public/private.txt"}`;
+    await publish(root);
+    expect(await Bun.file(root + "/dist/private.txt").exists()).toBe(false);
+  },
+);
 
 test("the CLI reports its version, suggests command typos, and rejects unknown flags", async () => {
   const cli = (...args: string[]) => Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", ...args]);

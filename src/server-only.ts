@@ -1,10 +1,18 @@
+import { realpathSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 
 const EXP = /^((bloodjet\/)?server-only|bloodjet\/(env|server|build))$/;
 const OWN = /(^|\/)src\/(server-only|env)\.ts$/;
 const CONV = /(^|\/)server\/|\.server(\.[^/]+)*$/;
 const norm = (p: string) => p.replaceAll("\\", "/").split(/[?#]/, 1)[0];
-const rel = (p: string, r: string) => (isAbsolute(p) ? relative(r, p).replaceAll("\\", "/") : p);
+const real = (p: string) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+const rel = (p: string, r: string) => (isAbsolute(p) ? relative(real(r), real(p)).replaceAll("\\", "/") : p);
 const deny = (p: string, by?: string): never => {
   throw new Error(`Server-only "${p}" in browser${by ? ` (${by})` : ""}`);
 };

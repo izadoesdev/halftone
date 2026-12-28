@@ -769,7 +769,7 @@ describe("bloodjet/realtime Bloodjet site integration (<Live>, zero JS on unused
     writeFileSync(
       join(dir, "channels.ts"),
       `
-import { createRealtime } from "${process.cwd()}/src/batteries/realtime";
+import { createRealtime } from ${JSON.stringify(process.cwd() + "/src/batteries/realtime")};
 export const rt = createRealtime();
 export const ticker = rt.channel<{ sym: string }, { html?: string; action?: string; target?: string }>("ticker:[sym]", { history: 10 });
 `,
@@ -788,7 +788,7 @@ export async function POST(req: Request) {
     writeFileSync(
       join(dir, "site.tsx"),
       `
-import { Live } from "${process.cwd()}/src/batteries/realtime";
+import { Live } from ${JSON.stringify(process.cwd() + "/src/batteries/realtime")};
 import { rt, ticker } from "./channels";
 export default {
   realtime: rt,
@@ -895,8 +895,8 @@ export default {
       process.execPath,
       "-e",
       `
-      import { publish } from "${process.cwd()}/src/build.tsx";
-      import { start } from "${process.cwd()}/src/serve.ts";
+      import { publish } from ${JSON.stringify(process.cwd() + "/src/build.tsx")};
+      import { start } from ${JSON.stringify(process.cwd() + "/src/serve.ts")};
       await publish(${JSON.stringify(dir)}, { json: true });
       const s = await start(${JSON.stringify(dir)}, 0);
       await fetch("http://127.0.0.1:" + s.port + "/");

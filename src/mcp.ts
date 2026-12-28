@@ -77,7 +77,8 @@ export function pageResources(options: {
     const twinPath = toMarkdownPath(cleanPath);
     if (twinPath.includes("..") || twinPath.includes("\\")) throw new Error(`Unsafe page path: "${p.path}"`);
     const filePath = resolve(dir, "." + twinPath);
-    if (!filePath.startsWith(dir + "/")) throw new Error(`Unsafe page path: "${p.path}"`);
+    if (!filePath.replaceAll("\\", "/").startsWith(dir.replaceAll("\\", "/") + "/"))
+      throw new Error(`Unsafe page path: "${p.path}"`);
     return defineResource({
       uri: options.origin ? new URL(cleanPath, options.origin).href : `bloodjet://page${cleanPath}`,
       name: p.name ?? cleanPath,

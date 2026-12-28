@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdir, rm, symlink } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
+import { linkDir } from "./_platform";
 import { publish } from "../src/build";
 import { auditSite } from "../src/check";
 import { dev } from "../src/dev-server";
@@ -28,9 +29,9 @@ export default island(import.meta, Isle);\n`;
 let root: string;
 async function setupDir(dir: string) {
   await mkdir(dir + "/node_modules", { recursive: true });
-  await symlink(REPO, dir + "/node_modules/bloodjet");
-  await symlink(REPO + "/node_modules/preact", dir + "/node_modules/preact");
-  await symlink(REPO + "/node_modules/@types", dir + "/node_modules/@types");
+  await linkDir(REPO, dir + "/node_modules/bloodjet");
+  await linkDir(REPO + "/node_modules/preact", dir + "/node_modules/preact");
+  await linkDir(REPO + "/node_modules/@types", dir + "/node_modules/@types");
   await Bun.write(
     dir + "/tsconfig.json",
     JSON.stringify({

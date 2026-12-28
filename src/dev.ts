@@ -130,7 +130,11 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
     if (valid && current && !changed.size) return current;
     if (failure && !changed.size && !retry) throw failure.error;
     failure = undefined;
-    const isPublic = (path: string) => path === root + "/public" || path.startsWith(root + "/public/");
+    const normRoot = root.replaceAll("\\", "/");
+    const isPublic = (path: string) => {
+      const p = path.replaceAll("\\", "/");
+      return p === normRoot + "/public" || p.startsWith(normRoot + "/public/");
+    };
     const initial = !current;
     const edited = new Set<string>();
     const prefix = root.endsWith("/") ? root : root + "/";
