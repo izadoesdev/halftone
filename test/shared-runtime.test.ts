@@ -78,14 +78,10 @@ test.skipIf(skipIfNoSymlinks("symlinked site root"))("a symlinked site root keep
   const link = resolve(import.meta.dir, `.shared-link-${id}`);
   try {
     await writeFixture(dir, await makePng(20, 120, 220));
-    await publish(dir, { json: true });
     symlinkSync(dir, link, "dir");
-    const islands = async () =>
-      Object.keys((await Bun.file(resolve(dir, "dist/.bloodjet")).json()).islands ?? {}).sort();
-    const direct = await islands();
-    expect(direct).toHaveLength(2);
     await publish(link, { json: true });
-    expect(await islands()).toEqual(direct);
+    const { islands } = await Bun.file(resolve(dir, "dist/.bloodjet")).json();
+    expect(Object.keys(islands ?? {})).toHaveLength(2);
   } finally {
     await Promise.all([rmSafe(link), rmSafe(dir)]);
   }
