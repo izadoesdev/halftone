@@ -371,6 +371,12 @@ function dispatchDynamic(dynamic: Route[], req: Request, pathname: string, ci: C
   return handle ? handle(req, found.params, undefined, ci) : methodNotAllowed(req, found.route.methods);
 }
 
+/** Prefetching an unknown URL gets an empty reply, so the browser asks again on click and then sees the real 404. */
+const missing = <T>(req: Request, notFound: (req: Request) => T): T | Response =>
+  isPrefetchRequest(req)
+    ? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
+    : notFound(req);
+
 function createUnifiedDispatcher(
   config: ResolvedConfig,
   rules: CompiledRules,
@@ -449,11 +455,7 @@ function createUnifiedDispatcher(
     }
     const prev = await tryPrev(effectiveReq, effectivePath);
     if (prev) return finish(prev);
-    const miss = () =>
-      isPrefetchRequest(effectiveReq)
-        ? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
-        : fallback(effectiveReq);
-    return finish(await guard.run(effectivePath, effectiveReq, miss, ci));
+    return finish(await guard.run(effectivePath, effectiveReq, () => missing(effectiveReq, fallback), ci));
   };
 }
 
@@ -549,15 +551,7 @@ function createHttpDispatcher(
       if (prevDir && pathname.startsWith(config.localAssetPrefix)) {
         return tryPrev(req, pathname).then((prev) => prev ?? guard.run(pathname, req, () => fallback(req), ci));
       }
-      return guard.run(
-        pathname,
-        req,
-        () =>
-          isPrefetchRequest(req)
-            ? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
-            : fallback(req),
-        ci,
-      );
+      return guard.run(pathname, req, () => missing(req, fallback), ci);
     }
     return methodNotAllowed(req);
   };

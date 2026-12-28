@@ -87,6 +87,8 @@ export const prefetchLinks = (
     { not: { href_matches: "/*\\?*bj_locale=*" } },
     { not: { selector_matches: "[download],[data-no-prefetch]" } },
   ];
+  // `/*/` never matches files, but `/*` would also prefetch links such as /report.pdf.
+  if (!config.trailingSlash) excludes.push({ not: { href_matches: bp + "/*.*" } });
   const add = (pat: string) => {
     if (!seen.has(pat)) seen.add(pat), excludes.push({ not: { href_matches: pat } });
   };

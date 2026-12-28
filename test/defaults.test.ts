@@ -1106,6 +1106,7 @@ test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailing
   expect(allowed("/app/articles/export")).toBe(false);
   expect(allowed("/app/articles/export/")).toBe(false);
   expect(allowed("/app/api/ping")).toBe(false);
+  expect(allowed("/app/report.pdf")).toBe(false);
 
   using srv = await start(dir, 0);
   expect(
