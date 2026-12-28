@@ -20,6 +20,12 @@ const TSCONFIG =
         noEmit: true,
         skipLibCheck: true,
         types: ["bun"],
+        paths: {
+          react: ["./node_modules/preact/compat/"],
+          "react-dom": ["./node_modules/preact/compat/"],
+          "react-dom/*": ["./node_modules/preact/compat/*"],
+          "react/jsx-runtime": ["./node_modules/preact/jsx-runtime/"],
+        },
       },
     },
     null,

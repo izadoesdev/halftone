@@ -1270,7 +1270,9 @@ export async function runCheckCli(rawArgs: string[]) {
                 sourceFile: m[1],
                 line: Number(m[2]),
                 detail: m[3],
-                fix: "Fix the TypeScript error.",
+                fix: /TS2307:.*['"]react(?:-dom)?(?:\/[^'"]*)?['"]/.test(m[3])
+                  ? 'Add "paths": { "react": ["./node_modules/preact/compat/"], "react-dom": ["./node_modules/preact/compat/"], "react-dom/*": ["./node_modules/preact/compat/*"], "react/jsx-runtime": ["./node_modules/preact/jsx-runtime/"] } to tsconfig.json, or import from "preact" / "preact/hooks".'
+                  : "Fix the TypeScript error.",
               });
           }
           if (!typeIssues.length)

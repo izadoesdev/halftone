@@ -138,6 +138,12 @@ export function rewriteRemoteImage(
   extraTags: string[],
 ) {
   const src = decodeEntities(el.getAttribute("src")!);
+  if (
+    /^(?:https?:)?\/\//i.test(src) &&
+    !(Number(el.getAttribute("width")) > 0 && Number(el.getAttribute("height")) > 0)
+  ) {
+    throw new Error(`<Image src="${src}">: remote images require positive width and height.`);
+  }
   const extra = el.getAttribute("data-widths") ?? "";
   const layout = el.getAttribute("data-layout") as ImageLayout | null;
   const qAttr = el.getAttribute("data-quality");

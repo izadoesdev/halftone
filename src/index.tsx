@@ -366,7 +366,7 @@ type BaseImageProps = JSX.IntrinsicElements["img"] & {
 type ImageProps =
   | (BaseImageProps & { src: `./${string}` | `/${string}` })
   | (BaseImageProps & {
-      src: `http://${string}` | `https://${string}`;
+      src: `http://${string}` | `https://${string}` | `//${string}`;
       width: number | string;
       height: number | string;
     });
