@@ -57,15 +57,37 @@ interface HtmlIssueInput {
 
 type ReportHtml = (issue: HtmlIssueInput) => void;
 
-interface PageMetaFlags {
+interface HtmlScanState {
+  rel: string;
+  page: string;
+  bytes: number;
   isError: boolean;
   isLive: boolean;
+  origin?: string;
+  ldIds: Set<string>;
   hasCharset: boolean;
   hasViewport: boolean;
+  lang: string | null;
   langLine: number;
+  title: string | null;
+  titleLine: number;
+  description: string | null;
+  descLine: number;
+  noindex: boolean;
   h1Count: number;
-  ogUrl: [string, number] | null;
-  origin?: string;
+  lastHeading: number;
+  ogUrl: { url: string; line: number } | null;
+  hasOg: boolean;
+  canonicals: PageScan["canonicals"];
+  hreflangs: PageScan["hreflangs"];
+  socialImages: PageScan["socialImages"];
+  imgs: PageScan["imgs"];
+  bcUrls: [string, number][];
+  ldRefs: [string, number][];
+  ids: Set<string>;
+  refs: PageRef[];
+  issues: CheckFinding[];
+  report: ReportHtml;
 }
 
 export function resolveRef(
@@ -134,16 +156,9 @@ function collectLdIds(
   for (const child of Object.values(obj)) collectLdIds(child, line, ids, refs, breadcrumbs);
 }
 
-function auditJsonLd(
-  inner: string,
-  line: number,
-  report: ReportHtml,
-  ids: Set<string>,
-  refs: [string, number][],
-  breadcrumbs: [string, number][],
-) {
+function auditJsonLd(inner: string, line: number, state: HtmlScanState) {
   if (inner.includes("</script")) {
-    report({
+    state.report({
       kind: "invalid-jsonld",
       severity: "error",
       line,
@@ -154,7 +169,7 @@ function auditJsonLd(
   try {
     const parsed = JSON.parse(inner);
     if (!parsed || typeof parsed !== "object") {
-      report({
+      state.report({
         kind: "invalid-jsonld",
         severity: "error",
         line,
@@ -164,7 +179,7 @@ function auditJsonLd(
       return;
     }
     if (!parsed["@context"]) {
-      report({
+      state.report({
         kind: "invalid-jsonld",
         severity: "error",
         line,
@@ -172,11 +187,11 @@ function auditJsonLd(
         fix: 'Set "@context": "https://schema.org".',
       });
     }
-    collectLdIds(parsed, line, ids, refs, breadcrumbs);
+    collectLdIds(parsed, line, state.ldIds, state.ldRefs, state.bcUrls);
     const nodes = Array.isArray(parsed["@graph"]) ? parsed["@graph"] : [parsed];
     for (const node of nodes) {
       if (!node?.["@type"]) {
-        report({
+        state.report({
           kind: "invalid-jsonld",
           severity: "error",
           line,
@@ -187,7 +202,7 @@ function auditJsonLd(
       }
       for (const type of Array.isArray(node["@type"]) ? node["@type"] : [node["@type"]]) {
         if (DEPRECATED_LD.has(String(type))) {
-          report({
+          state.report({
             kind: "deprecated-jsonld",
             severity: "warning",
             line,
@@ -199,7 +214,7 @@ function auditJsonLd(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    report({
+    state.report({
       kind: "invalid-jsonld",
       severity: "error",
       line,
@@ -209,25 +224,167 @@ function auditJsonLd(
   }
 }
 
-function checkPageMeta(scan: PageScan, meta: PageMetaFlags, report: ReportHtml) {
-  const { isError, isLive, hasCharset, hasViewport, langLine, h1Count, ogUrl, origin } = meta;
-  if (!scan.lang)
+function collectSrcsetRefs(srcset: string, line: number, refs: PageRef[]) {
+  for (const part of srcset.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed.startsWith("data:")) continue;
+    const url = trimmed.split(/\s+/, 1)[0];
+    if (url) refs.push({ kind: "asset", raw: url, line });
+  }
+}
+
+function handleRawTextTag(
+  tag: string,
+  attrs: Record<string, string>,
+  inner: string,
+  line: number,
+  state: HtmlScanState,
+) {
+  if (tag === "title" && state.title === null) {
+    state.title = inner.trim();
+    state.titleLine = line;
+  } else if (tag === "script") {
+    if (attrs.src) state.refs.push({ kind: "initial", raw: attrs.src, line });
+    if ((attrs.type ?? "").trim().toLowerCase() === "application/ld+json") auditJsonLd(inner, line, state);
+  }
+}
+
+function handleMetaTag(attrs: Record<string, string>, line: number, state: HtmlScanState) {
+  if (attrs.charset?.trim()) state.hasCharset = true;
+  const name = attrs.name?.trim().toLowerCase() ?? "";
+  const prop = attrs.property?.trim().toLowerCase() ?? "";
+  const content = attrs.content?.trim() ?? "";
+  if (name === "viewport" && content) state.hasViewport = true;
+  if (name === "description") {
+    state.description = content;
+    state.descLine = line;
+  }
+  if (name === "robots" && /\b(?:noindex|none)\b/i.test(content)) state.noindex = true;
+  if (prop.startsWith("og:")) state.hasOg = true;
+  if ((prop === "og:image" || name === "twitter:image") && content) {
+    state.socialImages.push({ prop: prop || name, url: content, line });
+  } else if (prop === "og:url" && content) {
+    state.ogUrl = { url: content, line };
+  }
+}
+
+function handleLinkTag(attrs: Record<string, string>, line: number, state: HtmlScanState) {
+  const rels = (attrs.rel ?? "").toLowerCase().split(/\s+/);
+  const href = attrs.href?.trim() ?? "";
+  if (rels.includes("canonical") && href) {
+    state.canonicals.push({ href, line });
+  } else if (rels.includes("alternate") && attrs.hreflang) {
+    state.hreflangs.push({ code: attrs.hreflang.trim(), href, line });
+  } else if (href && !rels.includes("preconnect") && !rels.includes("dns-prefetch") && !rels.includes("alternate")) {
+    state.refs.push({
+      kind: rels.includes("stylesheet") || rels.includes("modulepreload") ? "initial" : "asset",
+      raw: href,
+      line,
+    });
+  }
+}
+
+function handleImgTag(attrs: Record<string, string>, present: Set<string>, line: number, state: HtmlScanState) {
+  if (!present.has("alt")) {
+    state.report({
+      kind: "missing-alt",
+      severity: "error",
+      line,
+      detail: "<img> missing alt",
+      fix: 'Add alt="..." or alt="".',
+    });
+  }
+  const srcVal = attrs.src?.trim() ?? "";
+  const srcsetUrls: string[] = [];
+  if (srcVal) state.refs.push({ kind: "asset", raw: srcVal, line });
+  if (attrs.srcset) {
+    collectSrcsetRefs(attrs.srcset, line, state.refs);
+    for (const part of attrs.srcset.split(",")) {
+      const url = part.trim().split(/\s+/)[0];
+      if (url) srcsetUrls.push(url);
+    }
+  }
+  state.imgs.push({
+    src: srcVal,
+    srcset: srcsetUrls,
+    hasWidth: present.has("width") && Number(attrs.width) > 0,
+    hasHeight: present.has("height") && Number(attrs.height) > 0,
+    line,
+  });
+}
+
+function handleOpenTag(
+  tag: string,
+  attrs: Record<string, string>,
+  present: Set<string>,
+  line: number,
+  state: HtmlScanState,
+) {
+  if (attrs.id) {
+    if (state.ids.has(attrs.id)) {
+      state.report({
+        kind: "duplicate-id",
+        severity: "error",
+        line,
+        detail: `Duplicate id "#${attrs.id}"`,
+        fix: `Make id="${attrs.id}" unique.`,
+      });
+    } else {
+      state.ids.add(attrs.id);
+    }
+  }
+  if (tag === "html") {
+    state.lang = attrs.lang?.trim() ?? null;
+    state.langLine = line;
+  } else if (tag === "meta") {
+    handleMetaTag(attrs, line, state);
+  } else if (tag === "link") {
+    handleLinkTag(attrs, line, state);
+  } else if (tag === "a" && present.has("href")) {
+    state.refs.push({ kind: "link", raw: attrs.href, line });
+  } else if (tag === "form" && present.has("action") && attrs.action.trim()) {
+    state.refs.push({ kind: "link", raw: attrs.action, line });
+  } else if (tag === "img") {
+    handleImgTag(attrs, present, line, state);
+  } else if (tag === "source" || tag === "video" || tag === "audio" || tag === "iframe") {
+    if (attrs.src) state.refs.push({ kind: "asset", raw: attrs.src, line });
+    if (attrs.srcset) collectSrcsetRefs(attrs.srcset, line, state.refs);
+    if (tag === "video" && attrs.poster) state.refs.push({ kind: "asset", raw: attrs.poster, line });
+  } else if (/^h[1-6]$/.test(tag)) {
+    const level = Number(tag[1]);
+    if (level === 1) state.h1Count++;
+    if (!state.noindex && !state.isLive && state.lastHeading > 0 && level > state.lastHeading + 1) {
+      state.report({
+        kind: "skipped-heading",
+        severity: "warning",
+        line,
+        detail: `Heading jumped <h${state.lastHeading}> to <h${level}>`,
+        fix: `Use <h${state.lastHeading + 1}>.`,
+      });
+    }
+    state.lastHeading = level;
+  }
+}
+
+function checkPageMeta(state: HtmlScanState) {
+  const { report } = state;
+  if (!state.lang)
     report({
       kind: "missing-lang",
       severity: "error",
-      line: langLine,
+      line: state.langLine,
       detail: "Missing <html lang>",
       fix: "Set meta.lang.",
     });
-  else if (!BCP47_RE.test(scan.lang))
+  else if (!BCP47_RE.test(state.lang))
     report({
       kind: "invalid-lang",
       severity: "error",
-      line: langLine,
-      detail: `Invalid lang "${scan.lang}"`,
+      line: state.langLine,
+      detail: `Invalid lang "${state.lang}"`,
       fix: 'Use BCP-47 like "en".',
     });
-  if (!hasCharset)
+  if (!state.hasCharset)
     report({
       kind: "missing-meta",
       severity: "error",
@@ -235,7 +392,7 @@ function checkPageMeta(scan: PageScan, meta: PageMetaFlags, report: ReportHtml) 
       detail: "Missing <meta charset>",
       fix: 'Include <meta charset="utf-8"/>.',
     });
-  if (!hasViewport)
+  if (!state.hasViewport)
     report({
       kind: "missing-meta",
       severity: "error",
@@ -243,40 +400,41 @@ function checkPageMeta(scan: PageScan, meta: PageMetaFlags, report: ReportHtml) 
       detail: 'Missing <meta name="viewport">',
       fix: "Keep default viewport or set meta.viewport.",
     });
-  const skipSeo = isError || isLive || scan.noindex;
-  if (!isLive && !scan.title)
+
+  const skipSeo = state.isError || state.isLive || state.noindex;
+  if (!state.isLive && !state.title)
     report({
       kind: "missing-title",
       severity: "error",
-      line: scan.titleLine,
+      line: state.titleLine,
       detail: "Missing <title>",
-      fix: `Set meta.title on ${scan.page}.`,
+      fix: `Set meta.title on ${state.page}.`,
     });
-  if (!skipSeo && !scan.description)
+  if (!skipSeo && !state.description)
     report({
       kind: "missing-description",
       severity: "warning",
-      line: scan.descLine,
+      line: state.descLine,
       detail: 'Missing <meta name="description">',
-      fix: `Set meta.description on ${scan.page}.`,
+      fix: `Set meta.description on ${state.page}.`,
     });
-  if (!skipSeo && h1Count === 0)
+  if (!skipSeo && state.h1Count === 0)
     report({
       kind: "missing-h1",
       severity: "warning",
       line: 1,
       detail: "No <h1> heading",
-      fix: `Add one <h1> on ${scan.page}.`,
+      fix: `Add one <h1> on ${state.page}.`,
     });
-  if (!skipSeo && h1Count > 1)
+  if (!skipSeo && state.h1Count > 1)
     report({
       kind: "multiple-h1",
       severity: "warning",
       line: 1,
-      detail: `${h1Count} <h1> headings`,
+      detail: `${state.h1Count} <h1> headings`,
       fix: "Keep one <h1> per page.",
     });
-  if (origin && !scan.canonicals.length && !scan.noindex)
+  if (state.origin && !state.canonicals.length && !state.noindex)
     report({
       kind: "missing-canonical",
       severity: "warning",
@@ -284,7 +442,8 @@ function checkPageMeta(scan: PageScan, meta: PageMetaFlags, report: ReportHtml) 
       detail: "Missing canonical link",
       fix: "Keep Site.origin set.",
     });
-  for (const img of scan.imgs) {
+
+  for (const img of state.imgs) {
     if (!img.hasWidth || !img.hasHeight) {
       report({
         kind: "missing-image-dimensions",
@@ -295,64 +454,34 @@ function checkPageMeta(scan: PageScan, meta: PageMetaFlags, report: ReportHtml) 
       });
     }
   }
-  if (scan.canonicals.length > 1)
+  if (state.canonicals.length > 1) {
     report({
       kind: "bad-canonical",
       severity: "error",
-      line: scan.canonicals[1].line,
-      detail: `${scan.canonicals.length} canonical tags`,
+      line: state.canonicals[1].line,
+      detail: `${state.canonicals.length} canonical tags`,
       fix: "Emit one canonical via meta.canonical.",
     });
-  if (!skipSeo && ogUrl && scan.canonicals[0]) {
-    const og = decodeEntities(ogUrl[0]),
-      canon = decodeEntities(scan.canonicals[0].href);
-    if (og !== canon)
+  }
+  if (!skipSeo && state.ogUrl && state.canonicals[0]) {
+    const og = decodeEntities(state.ogUrl.url);
+    const canon = decodeEntities(state.canonicals[0].href);
+    if (og !== canon) {
       report({
         kind: "social-mismatch",
         severity: "warning",
-        line: ogUrl[1],
+        line: state.ogUrl.line,
         detail: `og:url "${og}" differs from canonical "${canon}"`,
         fix: "Remove meta.openGraph.url to inherit canonical, or set both to the same URL.",
       });
+    }
   }
 }
 
-export function scanHtml(rel: string, buf: Uint8Array, options: ScanHtmlOptions): PageScan;
-export function scanHtml(
-  rel: string,
-  buf: Uint8Array,
-  sourceFile: string,
-  maxHtml: number,
-  trailingSlash?: boolean,
-  isLive?: boolean,
-  ldIds?: Set<string>,
-  origin?: string,
-): PageScan;
-export function scanHtml(
-  rel: string,
-  buf: Uint8Array,
-  optionsOrSource: ScanHtmlOptions | string,
-  maxHtmlArg = 0,
-  trailingSlashArg = true,
-  isLiveArg = false,
-  ldIdsArg?: Set<string>,
-  originArg?: string,
-): PageScan {
-  const opts: ScanHtmlOptions =
-    typeof optionsOrSource === "string"
-      ? {
-          sourceFile: optionsOrSource,
-          maxHtml: maxHtmlArg,
-          trailingSlash: trailingSlashArg,
-          isLive: isLiveArg,
-          ldIds: ldIdsArg,
-          origin: originArg,
-        }
-      : optionsOrSource;
-  const { sourceFile, maxHtml = 0, trailingSlash = true, isLive = false, ldIds = new Set<string>(), origin } = opts;
+function createScanState(rel: string, buf: Uint8Array, options: ScanHtmlOptions): HtmlScanState {
+  const { sourceFile, maxHtml = 0, trailingSlash = true, isLive = false, ldIds = new Set<string>(), origin } = options;
   const page = pagePathOf(rel, trailingSlash);
   const isError = ERROR_FILES.has(rel);
-  const text = new TextDecoder().decode(buf);
   const issues: CheckFinding[] = [];
   const report: ReportHtml = (issue) => issues.push({ page, file: rel, sourceFile, ...issue });
 
@@ -366,38 +495,45 @@ export function scanHtml(
     });
   }
 
-  let hasCharset = false,
-    hasViewport = false,
-    lang: string | null = null,
-    langLine = 1,
-    title: string | null = null,
-    titleLine = 1,
-    description: string | null = null,
-    descLine = 1,
-    noindex = isError,
-    h1Count = 0,
-    lastHeading = 0,
-    line = 1,
-    lastIdx = 0,
-    ogUrl: [string, number] | null = null,
-    hasOg = false;
-  const canonicals: PageScan["canonicals"] = [],
-    hreflangs: PageScan["hreflangs"] = [],
-    socialImages: PageScan["socialImages"] = [],
-    imgs: PageScan["imgs"] = [],
-    bcUrls: [string, number][] = [],
-    ldRefs: [string, number][] = [],
-    ids = new Set<string>(),
-    refs: PageRef[] = [];
-
-  const addSrcset = (srcset: string, atLine: number) => {
-    for (const part of srcset.split(",")) {
-      const trimmed = part.trim();
-      if (!trimmed || trimmed.startsWith("data:")) continue;
-      const url = trimmed.split(/\s+/, 1)[0];
-      if (url) refs.push({ kind: "asset", raw: url, line: atLine });
-    }
+  return {
+    rel,
+    page,
+    bytes: buf.byteLength,
+    isError,
+    isLive,
+    origin,
+    ldIds,
+    hasCharset: false,
+    hasViewport: false,
+    lang: null,
+    langLine: 1,
+    title: null,
+    titleLine: 1,
+    description: null,
+    descLine: 1,
+    noindex: isError,
+    h1Count: 0,
+    lastHeading: 0,
+    ogUrl: null,
+    hasOg: false,
+    canonicals: [],
+    hreflangs: [],
+    socialImages: [],
+    imgs: [],
+    bcUrls: [],
+    ldRefs: [],
+    ids: new Set(),
+    refs: [],
+    issues,
+    report,
   };
+}
+
+export function scanHtml(rel: string, buf: Uint8Array, options: ScanHtmlOptions): PageScan {
+  const state = createScanState(rel, buf, options);
+  const text = new TextDecoder().decode(buf);
+  let line = 1;
+  let lastIdx = 0;
 
   TAG_RE.lastIndex = 0;
   for (let match: RegExpExecArray | null; (match = TAG_RE.exec(text)); ) {
@@ -408,7 +544,6 @@ export function scanHtml(
     const startLine = line;
     const tag = match[2].toLowerCase();
     const { attrs, present } = parseAttributes(match[3]);
-
     if (tag === "title" || tag === "script" || tag === "style") {
       const closeIdx = text.toLowerCase().indexOf(`</${tag}`, TAG_RE.lastIndex);
       const inner = closeIdx >= 0 ? text.slice(TAG_RE.lastIndex, closeIdx) : "";
@@ -416,130 +551,32 @@ export function scanHtml(
         const gt = text.indexOf(">", closeIdx);
         TAG_RE.lastIndex = gt >= 0 ? gt + 1 : text.length;
       }
-      if (tag === "title" && title === null) {
-        title = inner.trim();
-        titleLine = startLine;
-      } else if (tag === "script") {
-        if (attrs.src) refs.push({ kind: "initial", raw: attrs.src, line: startLine });
-        if ((attrs.type ?? "").trim().toLowerCase() === "application/ld+json")
-          auditJsonLd(inner, startLine, report, ldIds, ldRefs, bcUrls);
-      }
+      handleRawTextTag(tag, attrs, inner, startLine, state);
       continue;
     }
-
-    if (attrs.id) {
-      if (ids.has(attrs.id))
-        report({
-          kind: "duplicate-id",
-          severity: "error",
-          line: startLine,
-          detail: `Duplicate id "#${attrs.id}"`,
-          fix: `Make id="${attrs.id}" unique.`,
-        });
-      else ids.add(attrs.id);
-    }
-
-    if (tag === "html") {
-      lang = attrs.lang?.trim() ?? null;
-      langLine = startLine;
-    } else if (tag === "meta") {
-      if (attrs.charset?.trim()) hasCharset = true;
-      const name = attrs.name?.trim().toLowerCase() ?? "",
-        prop = attrs.property?.trim().toLowerCase() ?? "",
-        content = attrs.content?.trim() ?? "";
-      if (name === "viewport" && content) hasViewport = true;
-      if (name === "description") {
-        description = content;
-        descLine = startLine;
-      }
-      if (name === "robots" && /\b(?:noindex|none)\b/i.test(content)) noindex = true;
-      if (prop.startsWith("og:")) hasOg = true;
-      if ((prop === "og:image" || name === "twitter:image") && content)
-        socialImages.push({ prop: prop || name, url: content, line: startLine });
-      else if (prop === "og:url" && content) ogUrl = [content, startLine];
-    } else if (tag === "link") {
-      const rels = (attrs.rel ?? "").toLowerCase().split(/\s+/),
-        href = attrs.href?.trim() ?? "";
-      if (rels.includes("canonical") && href) canonicals.push({ href, line: startLine });
-      else if (rels.includes("alternate") && attrs.hreflang)
-        hreflangs.push({ code: attrs.hreflang.trim(), href, line: startLine });
-      else if (href && !rels.includes("preconnect") && !rels.includes("dns-prefetch") && !rels.includes("alternate")) {
-        refs.push({
-          kind: rels.includes("stylesheet") || rels.includes("modulepreload") ? "initial" : "asset",
-          raw: href,
-          line: startLine,
-        });
-      }
-    } else if (tag === "a" && present.has("href")) refs.push({ kind: "link", raw: attrs.href, line: startLine });
-    else if (tag === "form" && present.has("action") && attrs.action.trim())
-      refs.push({ kind: "link", raw: attrs.action, line: startLine });
-    else if (tag === "img") {
-      if (!present.has("alt"))
-        report({
-          kind: "missing-alt",
-          severity: "error",
-          line: startLine,
-          detail: "<img> missing alt",
-          fix: 'Add alt="..." or alt="".',
-        });
-      const srcVal = attrs.src?.trim() ?? "",
-        srcsetUrls: string[] = [];
-      if (srcVal) refs.push({ kind: "asset", raw: srcVal, line: startLine });
-      if (attrs.srcset) {
-        addSrcset(attrs.srcset, startLine);
-        for (const part of attrs.srcset.split(",")) {
-          const u = part.trim().split(/\s+/)[0];
-          if (u) srcsetUrls.push(u);
-        }
-      }
-      imgs.push({
-        src: srcVal,
-        srcset: srcsetUrls,
-        hasWidth: present.has("width") && Number(attrs.width) > 0,
-        hasHeight: present.has("height") && Number(attrs.height) > 0,
-        line: startLine,
-      });
-    } else if (tag === "source" || tag === "video" || tag === "audio" || tag === "iframe") {
-      if (attrs.src) refs.push({ kind: "asset", raw: attrs.src, line: startLine });
-      if (attrs.srcset) addSrcset(attrs.srcset, startLine);
-      if (tag === "video" && attrs.poster) refs.push({ kind: "asset", raw: attrs.poster, line: startLine });
-    } else if (/^h[1-6]$/.test(tag)) {
-      const level = Number(tag[1]);
-      if (level === 1) h1Count++;
-      if (!noindex && !isLive && lastHeading > 0 && level > lastHeading + 1) {
-        report({
-          kind: "skipped-heading",
-          severity: "warning",
-          line: startLine,
-          detail: `Heading jumped <h${lastHeading}> to <h${level}>`,
-          fix: `Use <h${lastHeading + 1}>.`,
-        });
-      }
-      lastHeading = level;
-    }
+    handleOpenTag(tag, attrs, present, startLine, state);
   }
 
-  const scan: PageScan = {
-    rel,
-    page,
-    lang,
-    bytes: buf.byteLength,
-    noindex,
-    title,
-    titleLine,
-    description,
-    descLine,
-    canonicals,
-    hreflangs,
-    socialImages,
-    imgs,
-    hasOg,
-    bcUrls,
-    ldRefs,
-    ids,
-    refs,
-    issues,
+  checkPageMeta(state);
+  return {
+    rel: state.rel,
+    page: state.page,
+    lang: state.lang,
+    bytes: state.bytes,
+    noindex: state.noindex,
+    title: state.title,
+    titleLine: state.titleLine,
+    description: state.description,
+    descLine: state.descLine,
+    canonicals: state.canonicals,
+    hreflangs: state.hreflangs,
+    socialImages: state.socialImages,
+    imgs: state.imgs,
+    hasOg: state.hasOg,
+    bcUrls: state.bcUrls,
+    ldRefs: state.ldRefs,
+    ids: state.ids,
+    refs: state.refs,
+    issues: state.issues,
   };
-  checkPageMeta(scan, { isError, isLive, hasCharset, hasViewport, langLine, h1Count, ogUrl, origin }, report);
-  return scan;
 }

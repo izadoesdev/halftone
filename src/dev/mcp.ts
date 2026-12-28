@@ -242,16 +242,13 @@ async function inspectDevPage(state: DevMcpState, rawPath: string, summary = fal
   const problems: PagePanelData["problems"] = [];
   if (snap && htmlBytes?.length && status < 400) {
     problems.push(
-      ...scanHtml(
-        outputPath.slice(1),
-        htmlBytes,
+      ...scanHtml(outputPath.slice(1), htmlBytes, {
         sourceFile,
-        0,
-        snap.config.trailingSlash,
-        Boolean(page?.render),
-        undefined,
-        site?.origin,
-      ).issues,
+        maxHtml: 0,
+        trailingSlash: snap.config.trailingSlash,
+        isLive: Boolean(page?.render),
+        origin: site?.origin,
+      }).issues,
     );
   }
 
