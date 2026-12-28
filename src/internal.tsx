@@ -30,7 +30,7 @@ export type IslandRegister = (
 ) => [number | string, [string, number], number, string];
 export const registeredClients = /* @__PURE__ */ new Map<
   string,
-  { path: string; mode: Mode; suffix?: string; exportName?: string; ref?: unknown; name?: string }
+  { path: string; mode: Mode; suffix?: string; exportName?: string; wantsProps?: boolean; ref?: unknown; name?: string }
 >();
 
 /** @internal One registry per document, including concurrent server renders. */

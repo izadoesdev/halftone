@@ -41,32 +41,39 @@ const SCOPE_CLASS = "class $s extends Component{render(){return(this.__m??=[this
 // Preact 11 parentDom adapter that hydrates/renders strictly between two HTML comment markers.
 const ISLAND_ROOT_HELPER = [
   "const $f=(s,e)=>{const p=s.parentNode;return{",
-  "nodeType:1,namespaceURI:p.namespaceURI,ownerDocument:p.ownerDocument,",
+  "nodeType:1,namespaceURI:p.namespaceURI,",
   "get firstChild(){return s.nextSibling===e?null:s.nextSibling},",
   "get childNodes(){const a=[];for(let n=s.nextSibling;n&&n!==e;n=n.nextSibling)a.push(n);return a},",
-  "insertBefore(n,r){return p.insertBefore(n,r&&r.parentNode===p?r:e)}}};",
+  "insertBefore(n,r){return p.insertBefore(n,r?.parentNode===p?r:e)}}};",
 ].join("");
 
 // Walks comment markers <!--$i:id:propIdx:scope:bag-->...<!--/$i--> in one pass (islands never nest markers).
-const FIND_ISLANDS_HELPER = [
-  "const $g=(r)=>{const o={},w=document.createTreeWalker(r,128);let n,c;",
-  "while(n=w.nextNode()){const d=n.data;",
-  'if(d[0]=="$"&&d[1]=="i")c=[n,...d.slice(3).split(":")];',
-  'else if(d=="/$i"&&c){(o[c[1]]||=[]).push([c[0],n,+c[2],c[3],c[4]||""]);c=0}}',
-  "return o};",
-].join("");
+const findIslandsHelper = (live: boolean) =>
+  `const $g=r=>{const o={},w=document.createTreeWalker(r,128);let n,c;while(n=w.nextNode()){const d=n.data;if(d[0]=="$"&&d[1]=="i")c=[n,...d.slice(3).split(":")];else if(d=="/$i"&&c){(o[c[1]]||=[]).push([c[0],n,+c[2],c[3]${live ? ',c[4]||""' : ""}]);c=0}}return o};`;
 
-const ENHANCE_EL_HELPER =
-  "const $el=(s,e)=>{for(let n=s.nextSibling;n&&n!==e;n=n.nextSibling)if(n.nodeType===1)return n;return s.parentElement};";
+function detectEnhanceWantsProps(src: string): boolean {
+  if (/\barguments\b/.test(src)) return true;
+  const fn =
+    /export\s+default\s+(?:async\s+)?function(?:\s+[\w$]+)?\s*\(([^)]*)\)/.exec(src) ??
+    /export\s+default\s+(?:async\s+)?\(([^)]*)\)\s*(?::[^=]+)?=>/.exec(src);
+  if (fn) {
+    const params = fn[1].trim();
+    return params.includes(",") || params.includes("...");
+  }
+  if (/export\s+default\s+(?:async\s+)?[\w$]+\s*=>/.test(src)) return false;
+  return true;
+}
 
 function bootstrap(entry: string, clients: Client[], live = false, ids?: (number | string)[]) {
   const modules: Record<string, string> = {};
+  const hasPreact = clients.some((c) => c.mode !== "enhance");
   const hasLoad = clients.some((c) => c.mode === "load");
   const hasOnly = clients.some((c) => c.mode === "only");
-  const hasEnhance = clients.some((c) => c.mode === "enhance");
+  const hasEnhanceProps = clients.some((c) => c.mode === "enhance" && c.wantsProps !== false);
   const hasEagerPreact = hasLoad || hasOnly;
-  const eagerDecode = clients.some((c) => c.typed);
-  const lazyDecode = live && !eagerDecode;
+  const needsProps = hasPreact || hasEnhanceProps;
+  const eagerDecode = clients.some((c) => c.typed && (c.mode !== "enhance" || c.wantsProps !== false));
+  const lazyDecode = live && needsProps && !eagerDecode;
   const preactFns = [...(hasLoad ? ["hydrate"] : []), ...(hasOnly ? ["render"] : [])];
 
   let imports = preactFns.length
@@ -84,47 +91,75 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
   }
 
   const parseFn = eagerDecode || lazyDecode ? "$d" : "JSON.parse";
-  const bagsHelper = live
-    ? `const $b={};const $lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){` +
-      `$b[s.dataset.bjP||""]=${parseFn}(s.dataset.props);s.remove()}};`
-    : `const $p=(()=>{const s=document.querySelector("template[data-bj-p]");` +
-      `const a=s?${parseFn}(s.dataset.props):[];s&&s.remove();return a})();`;
-
-  const runHelper = lazyDecode
-    ? `const $h=new WeakSet(),$r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);try{const b=$b[m[4]];` +
-      `if(b&&b.then)b.then(a=>{try{f(m,a[m[2]])}catch(x){console.error(x)}},console.error);` +
-      `else f(m,b?b[m[2]]:{})}catch(x){console.error(x)}};`
+  const bagsHelper = !hasPreact
+    ? ""
     : live
-      ? `const $h=new WeakSet(),$r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);` +
-        `try{const b=$b[m[4]];f(m,b?b[m[2]]:{})}catch(x){console.error(x)}};`
-      : `const $r=(m,f)=>{try{f(m,$p[m[2]])}catch(x){console.error(x)}};`;
+      ? `const $b={},$lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){$b[s.dataset.bjP]=${parseFn}(s.dataset.props);s.remove()}};`
+      : `let $t=document.querySelector("template[data-bj-p]"),$p=$t?${parseFn}($t.dataset.props):[];$t&&$t.remove();`;
+
+  const seenHelper = live ? "const $h=new WeakSet();" : "";
+  const hasLazyPreact = clients.some((c) => c.mode !== "enhance" && c.mode !== "load" && c.mode !== "only");
+  const runHelper =
+    !hasPreact || (!live && !hasLazyPreact)
+      ? ""
+      : lazyDecode
+        ? `const $r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);const g=a=>{try{f(m,a?a[m[2]]:{})}catch(x){console.error(x)}},b=$b[m[4]];b?.then?b.then(g,console.error):g(b)};`
+        : live
+          ? `const $r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);try{const b=$b[m[4]];f(m,b?b[m[2]]:{})}catch(x){console.error(x)}};`
+          : `const $r=(m,f)=>{try{f(m,$p[m[2]])}catch(x){console.error(x)}};`;
+
+  const enhancePropsHelper = !hasEnhanceProps
+    ? ""
+    : lazyDecode
+      ? `const $e=(e,f)=>{if($h.has(e))return;$h.add(e);try{const p=${parseFn}(e.dataset.props||"{}");` +
+        `if(p&&p.then)p.then(v=>{try{f(e.firstElementChild||e,v)}catch(x){console.error(x)}},console.error);` +
+        `else f(e.firstElementChild||e,p)}catch(x){console.error(x)}};`
+      : live
+        ? `const $e=(e,f)=>{if($h.has(e))return;$h.add(e);try{f(e.firstElementChild||e,${parseFn}(e.dataset.props||"{}"))}catch(x){console.error(x)}};`
+        : `const $e=(e,f)=>{try{f(e.firstElementChild||e,${parseFn}(e.dataset.props||"{}"))}catch(x){console.error(x)}};`;
 
   const preamble =
     (hasEagerPreact ? SCOPE_CLASS + ISLAND_ROOT_HELPER : "") +
-    (hasEnhance ? ENHANCE_EL_HELPER : "") +
-    FIND_ISLANDS_HELPER +
+    (hasPreact ? findIslandsHelper(live) : "") +
     decodeDecl +
     bagsHelper +
-    runHelper;
+    seenHelper +
+    runHelper +
+    enhancePropsHelper;
 
   const rootArg = live ? "root" : "document";
-  let body = (live ? `$lb(${rootArg});` : "") + `const $m=$g(${rootArg});`;
+  let body = hasPreact ? (live ? `$lb(${rootArg});` : "") + `const $m=$g(${rootArg});` : "";
   const importSpec = (exp: string | undefined, alias: string, spec: string) =>
     exp && exp !== "default" ? `import {${exp} as ${alias}} from ${spec};` : `import ${alias} from ${spec};`;
-  for (const [idx, { path, mode, exportName }] of clients.entries()) {
+  for (const [idx, { path, mode, exportName, wantsProps }] of clients.entries()) {
     const domId = ids ? ids[idx] : idx;
     const id = idx;
     const spec = JSON.stringify(path);
-    if (mode === "enhance" || mode === "load" || mode === "only") {
+    if (mode === "enhance") {
       imports += importSpec(exportName, `C${id}`, spec);
+      const sel = `${rootArg}.querySelectorAll('[data-e="${domId}"]')`;
+      if (wantsProps === false) {
+        body += live
+          ? `for(const e of ${sel})if(!$h.has(e)){$h.add(e);try{C${id}(e.firstElementChild||e)}catch(x){console.error(x)}}`
+          : `for(const e of ${sel})try{C${id}(e.firstElementChild||e)}catch(x){console.error(x)}`;
+      } else {
+        body += `for(const e of ${sel})$e(e,C${id});`;
+      }
+      continue;
+    }
+    const keyLit = JSON.stringify(domId);
+    if (mode === "load" || mode === "only") {
+      imports += importSpec(exportName, `C${id}`, spec);
+      const pExpr = live || hasLazyPreact ? "p" : "$p[m[2]]";
       const mount =
-        mode === "enhance"
-          ? `C${id}($el(m[0],m[1]),p)`
-          : mode === "only"
-            ? `(()=>{while(m[0].nextSibling&&m[0].nextSibling!==m[1])m[0].nextSibling.remove();` +
-              `render(jsx($s,{p:m[3],c:jsx(C${id},p)}),$f(m[0],m[1]))})()`
-            : `hydrate(jsx($s,{p:m[3],c:jsx(C${id},p)}),$f(m[0],m[1]))`;
-      body += `for(const m of $m[${id}]||[])$r(m,(m,p)=>${mount});`;
+        mode === "only"
+          ? `(()=>{while(m[0].nextSibling&&m[0].nextSibling!==m[1])m[0].nextSibling.remove();` +
+            `render(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))})()`
+          : `hydrate(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))`;
+      body +=
+        live || hasLazyPreact
+          ? `for(const m of $m[${keyLit}]||[])$r(m,(m,p)=>${mount});`
+          : `for(const m of $m[${keyLit}]||[])try{${mount}}catch(x){console.error(x)}`;
       continue;
     }
 
@@ -139,7 +174,7 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
 
     const lazySpec = JSON.stringify(lazy);
     body +=
-      `{const list=$m[${id}]||[];if(list.length){const mount=m=>$r(m,async(m,p)=>{try{` +
+      `{const list=$m[${keyLit}]||[];if(list.length){const mount=m=>$r(m,async(m,p)=>{try{` +
       `(await import(${lazySpec})).default(m[0],m[1],m[3],p)}catch(x){console.error(x)}});` +
       `const all=()=>list.forEach(mount);`;
     if (mode === "idle") {
@@ -200,6 +235,7 @@ async function resolveClientExports(root: string, clients: Client[]) {
         throw new Error(`Enhance client "${rel}" must have a default export function (element, props) => void.`);
       }
       client.exportName = "default";
+      client.wantsProps = detectEnhanceWantsProps(src);
       continue;
     }
     const mod = (await import(client.path)) as Record<string, unknown>;
@@ -651,13 +687,13 @@ export async function compile(
     const islandEntries: string[] = [];
     const islandCode: Record<string, string> = {};
     const keyByEntry = new Map<string, string>();
-    for (const { path, mode, exportName, suffix } of autoClients) {
+    for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
       const relPath = path.slice(root.length);
       const key = hash(mode + ":" + relPath + (suffix ?? ""));
       const entryFile = `${root}/.bloodjet-island-${key}.js`;
       islandEntries.push(entryFile);
       keyByEntry.set(entryFile, key);
-      Object.assign(islandCode, bootstrap(entryFile, [{ path, mode, exportName }], true, [key]));
+      Object.assign(islandCode, bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key]));
     }
     const cacheKey = "islands:" + JSON.stringify([...keyByEntry.values()].sort());
     const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;

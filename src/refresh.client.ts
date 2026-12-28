@@ -105,7 +105,7 @@ function findIslandMarkers(root: ParentNode): Map<number, IslandMarker[]> {
 export default function start(modules: Record<string, unknown>) {
   const { __PREFRESH__: refresh } = globalThis as unknown as { __PREFRESH__: Refresh };
   const mounted = new Set<number>();
-  const mountedMarkers = new WeakSet<Comment>();
+  const mountedMarkers = new WeakSet<Node>();
   const propsBags: Record<string, unknown[]> = {};
   const enhanced = new Map<number, Map<HTMLElement, { cleanup: (() => void) | null; props: unknown }>>();
   let clients: Client[] = [];
@@ -160,10 +160,36 @@ export default function start(modules: Record<string, unknown>) {
     }
   }
 
+  async function mountEnhance(id: number, wrapper: HTMLElement) {
+    if (mountedMarkers.has(wrapper)) return;
+    mountedMarkers.add(wrapper);
+    try {
+      let current = clients[id];
+      const props = decodeProps(wrapper.dataset.props || "{}") as Record<string, unknown>;
+      mounted.add(id);
+      let Loaded = await current.load();
+      while (clients[id] !== current) {
+        current = clients[id];
+        Loaded = await current.load();
+      }
+      const el = (wrapper.firstElementChild as HTMLElement | null) ?? wrapper;
+      const cleanup = (Loaded as Enhance)(el, props);
+      let instances = enhanced.get(id);
+      if (!instances) enhanced.set(id, (instances = new Map()));
+      instances.set(el, { cleanup: typeof cleanup === "function" ? cleanup : null, props });
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
   function mountAll(root: ParentNode) {
     loadPropsBags(root);
     const markers = findIslandMarkers(root);
     for (const [id, { mode }] of clients.entries()) {
+      if (mode === "enhance") {
+        for (const el of root.querySelectorAll<HTMLElement>(`[data-e="${id}"]`)) void mountEnhance(id, el);
+        continue;
+      }
       const list = markers.get(id);
       if (!list || list.length === 0) continue;
       const all = () => list.forEach((marker) => void mount(id, marker));

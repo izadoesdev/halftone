@@ -182,13 +182,13 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
     expect(acct.headers.get("cache-control")).toContain("no-store");
     const acctHtml = await acct.text();
     expect(acctHtml).toContain("Signed in as Ada Lovelace");
-    // / stays 0 B JS; /login/ ships only the tiny enhance() passkey client (~1.75 KB br with wrapperless markers, 0 B Preact)
+    // / stays 0 B JS; /login/ ships only the tiny enhance() passkey client (~1.2-1.5 KB br, 0 B Preact)
     const loginHtml = await Bun.file(resolve(APP_DIR, "dist/login/index.html")).text();
     const loginJs = loginHtml.match(/\/_bloodjet\/([^"]+\.js)/);
     expect(loginJs).not.toBeNull();
     const loginRaw = await Bun.file(resolve(APP_DIR, "dist/_bloodjet", loginJs![1]!)).bytes();
     const loginBr = zlib.brotliCompressSync(loginRaw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } });
-    expect(loginBr.byteLength).toBeLessThanOrEqual(1850);
+    expect(loginBr.byteLength).toBeLessThanOrEqual(1536);
 
     // Protected /api/me returns user JSON
     const me = await fetch(`${base}/api/me`, { headers: { Cookie: adaCookie } });

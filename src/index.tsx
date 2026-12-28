@@ -483,13 +483,20 @@ function interactive<P extends object>(
     const isEnhance = mode === "enhance";
     const isOnly = mode === "only";
     const inner = isOnly ? (fallback ?? null) : <Component {...(value as P)} />;
-    const scope = isEnhance ? "" : mask[0];
+    if (isEnhance) {
+      return (
+        <div data-e={id} data-props={data === "{}" ? undefined : data} style="display:contents">
+          <Islands.Provider value={null}>{inner}</Islands.Provider>
+        </div>
+      );
+    }
+    const scope = mask[0];
     const startMarker = `$i:${id}:${propIdx}:${scope}:${bagId}`;
     return (
       <Fragment>
         {h(Fragment, { key: "s", UNSTABLE_comment: startMarker } as never)}
-        <Islands.Provider value={isEnhance || isOnly ? null : "nested"}>
-          {isEnhance || isOnly ? inner : <IdScope mask={mask}>{inner}</IdScope>}
+        <Islands.Provider value={isOnly ? null : "nested"}>
+          {isOnly ? inner : <IdScope mask={mask}>{inner}</IdScope>}
         </Islands.Provider>
         {h(Fragment, { key: "e", UNSTABLE_comment: "/$i" } as never)}
       </Fragment>

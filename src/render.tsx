@@ -226,7 +226,15 @@ export async function mapPool<T>(items: T[], limit: number, fn: (item: T, index:
   );
 }
 
-export type Client = { path: string; mode: Mode; typed?: boolean; exportName?: string; ref?: unknown; name?: string };
+export type Client = {
+  path: string;
+  mode: Mode;
+  typed?: boolean;
+  wantsProps?: boolean;
+  exportName?: string;
+  ref?: unknown;
+  name?: string;
+};
 type Route = { urls: string[]; clients: string[]; personal?: boolean };
 export type Manifest = {
   routes: Record<string, Route>;
@@ -771,7 +779,7 @@ export async function document(
       const id = registerId(path, mode, typed, ref, name, suffix);
       const maskPrefix = asyncScope ?? `${scope}I${id}-${counts.get(id) ?? 0}`;
       if (!asyncScope) counts.set(id, (counts.get(id) ?? 0) + 1);
-      const propIdx = propsBag.push(propsJson) - 1;
+      const propIdx = mode === "enhance" ? -1 : propsBag.push(propsJson) - 1;
       return [id, [maskPrefix, 0], propIdx, bagId];
     };
     const register = hookState ? Object.assign(rawRegister, { __bjGuard: hookState }) : rawRegister;
@@ -883,15 +891,20 @@ export async function document(
   if (bodyWasAsync || hadStaticDefer) {
     if (build && clients.length > 1) {
       const idMap = new Map<number, number>();
-      bodyHtml = bodyHtml.replace(/<!--\$i:(\d+):(\d+):([^:>]*):([^>]*)-->/g, (_full, rawId, idx, scope, bag) => {
+      const remap = (rawId: string) => {
         const oldId = Number(rawId);
         let newId = idMap.get(oldId);
         if (newId === undefined) {
           newId = idMap.size;
           idMap.set(oldId, newId);
         }
-        return `<!--$i:${newId}:${idx}:${scope}:${bag}-->`;
-      });
+        return newId;
+      };
+      bodyHtml = bodyHtml.replace(
+        /<!--\$i:(\d+):(\d+):([^:>]*):([^>]*)-->|data-e="(\d+)"/g,
+        (_full, rawId, idx, scope, bag, enhId) =>
+          enhId !== undefined ? `data-e="${remap(enhId)}"` : `<!--$i:${remap(rawId)}:${idx}:${scope}:${bag}-->`,
+      );
       if (idMap.size > 0) {
         for (let i = 0; i < clients.length; i++) {
           if (!idMap.has(i)) idMap.set(i, idMap.size);
