@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { linkDirSync, rmSafe } from "./_platform";
 
 test("route-reuse: content edits stay O(1) across 51 & 500 routes while add/rename/delete, middleware.ts, and content-driven staticParams() always update HTML, sitemap, llms.txt, .md, and types", async () => {

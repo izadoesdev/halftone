@@ -7,7 +7,7 @@ import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { publish } from "./node_modules/bloodjet/src/build/build";
 import { start } from "./node_modules/bloodjet/src/server/serve";
-import { dev } from "./node_modules/bloodjet/src/dev/dev-server";
+import { dev } from "./node_modules/bloodjet/src/dev/server";
 
 const enc = new TextEncoder();
 const APP_DIR = import.meta.dir;

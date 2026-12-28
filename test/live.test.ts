@@ -3,7 +3,7 @@ import { rmSafe } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 
 let root: string;

@@ -4,7 +4,7 @@ import { prepareBloodIndex } from "../src/server/blood";
 import { createMiddlewareMatcher } from "../src/routing/rules";
 import { auditSite } from "../src/check/check";
 import { publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 
 let root: string;

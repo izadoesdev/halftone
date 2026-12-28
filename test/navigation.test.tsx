@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
 import { renderToString } from "preact-render-to-string";
 import { compile, publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import {
   BUILD_HEADER,

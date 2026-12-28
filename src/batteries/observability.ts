@@ -791,7 +791,7 @@ export async function initObservability(
       path: string,
       fn: (req: Request) => Promise<Response | undefined>,
       onErr: (err: unknown) => Response,
-      // TODO(dx): narrow response in src/dev/dev-server.ts:323 so devFetch can return Promise<Response>.
+      // TODO(dx): narrow response in src/dev/server.ts:323 so devFetch can return Promise<Response>.
       // biome-ignore lint/suspicious/noExplicitAny: dev-server.ts relies on devFetch return type until narrowed
     ): Promise<any> =>
       runtime.wrap(

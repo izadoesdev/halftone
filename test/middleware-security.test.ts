@@ -7,7 +7,7 @@ import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { applyNonceToHtml, csp, DEFAULT_CSP_DIRECTIVES, generateNonce, isValidNonce } from "../src/server/csp";
 import { asset, mergeVary } from "../src/http/delivery";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { redirect } from "../src/index";
 import { negotiateAccept } from "../src/routing/negotiate";
 import { checkOrigin } from "../src/routing/origin";

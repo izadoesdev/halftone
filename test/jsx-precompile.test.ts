@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { Fragment, h } from "preact";
 import { renderToString } from "preact-render-to-string";
 import { publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { attr, attrEnum, attrStyle, escapeHtml, expr, precompileJsx, tpl } from "../src/core/jsx-precompile";
 

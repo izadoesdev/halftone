@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { resolve } from "node:path";
 import { version } from "../package.json";
-import { checkBunVersion, cliFixFor, formatDevError } from "./dev/dev-errors";
+import { checkBunVersion, cliFixFor, formatDevError } from "./dev/errors";
 import { serverLine } from "./core/terminal";
 
 const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow", "typegen"] as const;
@@ -261,7 +261,7 @@ async function main() {
         await (await import("./server/blood")).resolveBloodBinary(root);
       }
     } else if (command === "dev") {
-      const server = (await import("./dev/dev-server")).dev(root, port, { logBuilds: true });
+      const server = (await import("./dev/server")).dev(root, port, { logBuilds: true });
       console.log(serverLine("dev", server.url));
     } else if (command === "start") {
       if (engine !== "bun" && engine !== "blood") {

@@ -11,9 +11,9 @@ import {
 } from "node:fs";
 import { resolve } from "node:path";
 import { compile } from "../src/build/build";
-import { devSite } from "../src/dev/dev";
+import { devSite } from "../src/dev/site";
 import { liveReload } from "../src/client/live-reload";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { launchChrome } from "./_chrome";
 import { createDashboardFixture } from "./fixtures/dashboard-200";
 

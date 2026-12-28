@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { devSite } from "../src/dev/dev";
-import { dev } from "../src/dev/dev-server";
+import { devSite } from "../src/dev/site";
+import { dev } from "../src/dev/server";
 import { linkDirSync, rmSafe } from "./_platform";
 
 test("content edit is correct by construction across edit, add, rename, delete, cross-page title, closure, Date.now(), external file read, 2-hop helper, throw->fix, and fresh module state (no stale memo)", async () => {
@@ -393,7 +393,7 @@ export default {
 test("full-reload + on-demand never serves stale content across 0ms cold-start data edit, aliases, package-reader, dynamic-dep, memo, shared-store, .env, symlinks, workspace packages outside root, and MDX collections", async () => {
   const { rmSync, symlinkSync } = await import("node:fs");
   const { join } = await import("node:path");
-  const { dev } = await import("../src/dev/dev-server");
+  const { dev } = await import("../src/dev/server");
   const makeDir = (tag: string) => {
     const d = join(import.meta.dir, `.${tag}-${Bun.randomUUIDv7()}`);
     mkdirSync(d, { recursive: true });

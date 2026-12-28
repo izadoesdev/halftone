@@ -13,9 +13,8 @@ export interface PagePanelData {
 // Serialized into the dev script. Keep every runtime dependency inside this function.
 export function mountDevPanel(base = "") {
   if (document.documentElement.hasAttribute("data-bloodjet-error")) return;
-  const el = (t: string) => document.createElement(t),
-    host = el("bloodjet-panel"),
-    root = host.attachShadow({ mode: "open" });
+  const host = document.createElement("bloodjet-panel");
+  const root = host.attachShadow({ mode: "open" });
   host.id = "bloodjet-dev-panel";
   root.innerHTML = `<style>
 :host{all:initial;position:fixed;bottom:14px;right:14px;z-index:2147483647;color-scheme:light dark;font:13px/1.4 system-ui;--ink:light-dark(#961027,#ff8796);--rule:#85919845}
@@ -41,95 +40,114 @@ button:hover{color:var(--ink)}
 button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 
 </style><button id=t aria-expanded=false aria-controls=p><svg width=24 viewBox="-16 -16 32 32">${Array.from({ length: 24 }, (_, i) => `<path transform="rotate(${i * 15})" d="M0-3Q-4-10 0-16H3Q-2-10 0-3"/>`).join("")}<circle r="3"/></svg><span aria-live=polite>…</span></button><section id=p aria-label=Bloodjet hidden><header><button>Hide</button>Bloodjet &nbsp; <strong></strong></header><div></div></section>`;
-  const [, toggle, panel] = root.children as unknown as [Element, HTMLButtonElement, HTMLElement],
-    [header, body] = panel.children,
-    [hide, title] = header.children as unknown as [HTMLButtonElement, HTMLElement],
-    badge = toggle.lastElementChild!,
-    join = (...a: unknown[]) => a.filter(Boolean).join(" · "),
-    size = (n: number) => (n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB"),
-    ep = base + "/_bloodjet/panel";
-  let seq = 0,
-    full = false;
+  const [, toggle, panel] = root.children as unknown as [Element, HTMLButtonElement, HTMLElement];
+  const [header, body] = panel.children as unknown as [HTMLElement, HTMLElement];
+  const [hideButton, title] = header.children as unknown as [HTMLButtonElement, HTMLElement];
+  const badge = toggle.lastElementChild!;
+  const joinParts = (...parts: unknown[]) => parts.filter(Boolean).join(" · ");
+  const formatBytes = (bytes: number) => (bytes < 1024 ? bytes + " B" : (bytes / 1024).toFixed(1) + " KB");
+  const panelUrl = base + "/_bloodjet/panel";
+  let requestSeq = 0;
+  let loadedDetails = false;
+
   async function load() {
     if (!host.isConnected) return;
-    const id = ++seq,
-      path = location.pathname + location.search,
-      want = !panel.hidden;
-    full = want;
+    const id = ++requestSeq;
+    const path = location.pathname + location.search;
+    const includeDetails = !panel.hidden;
+    loadedDetails = includeDetails;
+
     try {
-      const res = await fetch(ep + "?path=" + encodeURIComponent(path) + (want ? "" : "&summary=1"));
+      const query = "?path=" + encodeURIComponent(path) + (includeDetails ? "" : "&summary=1");
+      const res = await fetch(panelUrl + query);
       if (!res.ok) throw res;
       const {
         path: route,
         mode,
         reason,
         source,
-        cache: c,
+        cache,
         js,
         problems,
         error,
         status,
       } = (await res.json()) as PagePanelData;
-      if (id !== seq) return;
-      const n = problems.length,
-        isErr = mode === "error",
-        resText = isErr ? "HTTP " + status : n ? n + " problem" + (n > 1 ? "s" : "") : "No problems";
-      badge.textContent = isErr ? "!" : n ? String(n) : "✓";
-      badge.className = n || isErr ? "warn" : "";
-      toggle.ariaLabel = "Bloodjet · " + resText;
+      if (id !== requestSeq) return;
+
+      const problemCount = problems.length;
+      const summaryText =
+        mode === "error"
+          ? "HTTP " + status
+          : problemCount
+            ? problemCount + (problemCount === 1 ? " problem" : " problems")
+            : "No problems";
+      badge.textContent = mode === "error" ? "!" : problemCount ? String(problemCount) : "✓";
+      badge.className = problemCount || mode === "error" ? "warn" : "";
+      toggle.ariaLabel = "Bloodjet · " + summaryText;
       body.replaceChildren();
-      if (!want) return;
+      if (!includeDetails) return;
+
       title.textContent = route;
-      const group = (label: string, sub?: string, value?: string) => {
-        const row = body.appendChild(el("article")),
-          put = (t: string, s?: string) => {
-            if (s) row.appendChild(el(t)).textContent = s;
-          },
-          line = (t: string, d?: string, a?: string) => {
-            put("code", a);
-            put("b", t);
-            put("small", d);
-          };
-        line(label, sub, value);
-        return line;
+      const addGroup = (label: string, subtitle?: string, amount?: string) => {
+        const row = body.appendChild(document.createElement("article"));
+        const appendText = (tag: string, text?: string) => {
+          if (text) row.appendChild(document.createElement(tag)).textContent = text;
+        };
+        const addLine = (text: string, detail?: string, value?: string) => {
+          appendText("code", value);
+          appendText("b", text);
+          appendText("small", detail);
+        };
+        addLine(label, subtitle, amount);
+        return addLine;
       };
-      if (isErr) group(join(status, error?.message || reason), join(source, error?.fix));
-      else {
-        const add = group(resText);
-        for (const p of problems) add(p.detail, p.fix);
-        group({ static: "Built once", live: "On each visit", shared: "Shared page" }[mode], join(reason, source));
+
+      if (mode === "error") {
+        addGroup(joinParts(status, error?.message || reason), joinParts(source, error?.fix));
+      } else {
+        const addProblem = addGroup(summaryText);
+        for (const problem of problems) addProblem(problem.detail, problem.fix);
+        const modeLabel = { static: "Built once", live: "On each visit", shared: "Shared page" }[mode];
+        addGroup(modeLabel, joinParts(reason, source));
       }
-      group(
+
+      addGroup(
         "Cache",
-        join(
-          c.reason !== reason && c.reason,
-          c.ttl && c.ttl + "s",
-          c.ageMs != null && Math.round(c.ageMs / 1000) + "s old",
-          ...c.tags,
-          ...(c.data || []),
+        joinParts(
+          cache.reason !== reason && cache.reason,
+          cache.ttl && cache.ttl + "s",
+          cache.ageMs != null && Math.round(cache.ageMs / 1000) + "s old",
+          ...cache.tags,
+          ...(cache.data || []),
         ),
-        c.outcome,
+        cache.outcome,
       );
-      const item = group("JavaScript", "", size(js.total));
-      for (const x of js.items) item(x.name, join(x.when, x.file), size(x.bytes));
+
+      const addJsItem = addGroup("JavaScript", "", formatBytes(js.total));
+      for (const item of js.items) {
+        addJsItem(item.name, joinParts(item.when, item.file), formatBytes(item.bytes));
+      }
     } catch {
-      if (seq === id) {
+      if (requestSeq === id) {
         title.textContent = path;
         body.textContent = toggle.ariaLabel = "Inspector unavailable";
         badge.textContent = "?";
       }
     }
   }
+
   function flip() {
     panel.hidden = !panel.hidden;
     toggle.ariaExpanded = String(!panel.hidden);
     toggle.focus();
-    if (!panel.hidden && !full) load();
+    if (!panel.hidden && !loadedDetails) load();
   }
+
   toggle.onclick = flip;
-  hide.onclick = () => {
+  hideButton.onclick = () => {
     host.remove();
-    fetch(ep, { method: "POST" }).catch(() => {});
+    // Best-effort hide notification; panel is already removed from the page.
+    fetch(panelUrl, { method: "POST" }).catch(() => undefined);
   };
   addEventListener("keydown", (e) => {
     if ((e as KeyboardEvent).key === "Escape" && !panel.hidden) flip();

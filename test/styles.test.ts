@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { compile, publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { extractFontMetrics, googleFont, localFont, resolveFont } from "../src/styles/fonts";
 import { auditSite } from "../src/check/check";
 import { start } from "../src/server/serve";

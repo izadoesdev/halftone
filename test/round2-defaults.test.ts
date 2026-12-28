@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { linkDirSync, rmSafe } from "./_platform";
 import { compile } from "../src/build/build";
 import { auditSite } from "../src/check/check";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { actions, formAction } from "../src/batteries/forms";
 import { init } from "../src/build/init";
 import { onServerRenderIssue } from "../src/render/hook-guard";

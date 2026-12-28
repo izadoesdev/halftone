@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { createI18n, createTranslator, extractLocale, localeDir, negotiateLocale } from "../src/batteries/i18n";
 import { start } from "../src/server/serve";
 

@@ -94,7 +94,7 @@ export default {
   // Run in an isolated subprocess to verify cold-start compat without mutating parent Preact global options.
   const script = `
     import { compile, publish } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
-    import { dev } from ${JSON.stringify(import.meta.dir + "/../src/dev/dev-server.ts")};
+    import { dev } from ${JSON.stringify(import.meta.dir + "/../src/dev/server.ts")};
     import { start } from ${JSON.stringify(import.meta.dir + "/../src/server/serve.ts")};
     const dir = ${JSON.stringify(tmpDir)};
     await publish(dir);

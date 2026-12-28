@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
-import { devSite } from "../src/dev/dev";
+import { dev } from "../src/dev/server";
+import { devSite } from "../src/dev/site";
 
 let root: string;
 const write = (name: string, body: string) => Bun.write(root + "/" + name, body);

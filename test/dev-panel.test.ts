@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { launchChrome } from "./_chrome";
 import { rmSafe, skipIfNoChromium } from "./_platform";
 

@@ -4,9 +4,9 @@ import { join, relative, resolve } from "node:path";
 import { brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { version } from "../../package.json";
 import { auditSite, scanHtml } from "../check/check";
-import type { PagePanelData } from "./dev-panel";
+import type { PagePanelData } from "./panel";
 import { filename } from "../routing/route-match";
-import type { Snapshot } from "./dev";
+import type { Snapshot } from "./site";
 import { createMcpHandler, defineTool } from "../batteries/mcp";
 
 export interface DevRequestLog {
@@ -118,8 +118,8 @@ const buildGz = async (o: Parameters<typeof Bun.build>[0]) => {
   const r = await Bun.build({ target: "browser", minify: true, ...o }).catch(() => null);
   return r?.outputs[0] ? gzipSync(await r.outputs[0].arrayBuffer()).byteLength : 0;
 };
-let rtP: Promise<number> | undefined;
-const CMSG: Record<string, string> = {
+let preactRuntimeBytes: Promise<number> | undefined;
+const CACHE_LABELS: Record<string, string> = {
   hit: "Served from cache",
   stale: "Served stale",
   miss: "Rendered fresh",
@@ -129,141 +129,166 @@ const CMSG: Record<string, string> = {
   error: "Error",
 };
 
+const stripTrailingSlash = (path: string) => path.replace(/\/+$/, "") || "/";
+
 async function inspectDevPage(state: DevMcpState, rawPath: string, summary = false): Promise<PagePanelData> {
-  const path = rawPath.split("?")[0] || "/",
-    snap = await state.getSnapshot(false, new Set([path])),
-    last = state.lastPages?.get(path),
-    bp = snap?.config.basePath,
-    tr = (p: string) => p.replace(/\/+$/, "") || "/",
-    eff = bp && path.startsWith(bp) ? path.slice(bp.length) || "/" : path,
-    e0 = tr(eff);
-  if (snap?.ensure && !(last && last.s >= 400)) await snap.ensure(eff);
-  const site = snap?.site,
-    page = site?.pages?.find((p) => {
-      const a = tr(p.path);
-      return a === e0 || (a.includes("[") && RegExp("^" + a.replace(/\[.*?\]/g, "[^/]+") + "$").test(e0));
-    }),
-    out = filename(page?.path ?? e0),
-    pm = snap?.pageMeta?.get(out),
-    fr = page && snap?.modeReasons?.get(page.path),
-    rFile = snap?.routeManifest?.routes.find((r) => r.id === page?.path)?.file,
-    errR = !snap
-      ? "Build error"
-      : last && last.s >= 400
-        ? last.err
-          ? "Runtime error"
-          : "HTTP " + last.s
-        : !page && !snap.files.has(out)
-          ? "Not found"
-          : "",
-    liveR = fr?.startsWith("live")
-      ? fr.slice(6)
-      : page?.render
-        ? "render()"
-        : pm?.personal
-          ? "<Personal>"
-          : snap?.middleware && snap.mwMatches?.(eff)
-            ? "middleware"
-            : "",
-    [mode, reason]: [PagePanelData["mode"], string] = errR
-      ? ["error", errR]
-      : page?.revalidate
-        ? ["shared", `Every ${page.revalidate} s`]
-        : liveR
-          ? ["live", liveR]
-          : ["static", ""],
-    error = last?.err ?? (!snap || (last && last.s >= 500) ? state.getBuildError() : null),
-    rel = (p: string) => relative(state.root, p).replace(/\\/g, "/"),
-    sf = error?.file ? rel(error.file) : (rFile ?? (snap?.entry ? rel(snap.entry) : "")),
-    sl =
-      error?.line ||
-      (!summary && sf && (rFile || page)
-        ? (
-            await Bun.file(join(state.root, sf))
-              .text()
-              .catch(() => "")
-          )
-            .split("\n")
-            .findIndex((l) => {
-              const p = page?.path ?? "";
-              return rFile
-                ? /revalidate|live|render|action|default|<Personal/.test(l)
-                : l.includes("path:") && (l.includes(`"${p}"`) || l.includes(`'${p}'`));
-            }) + 1 || undefined
-        : undefined),
-    evs = last?.ev ?? [],
-    pEv = evs.findLast((x) => x.kind === "page"),
-    data = evs.flatMap((x) =>
-      x.kind === "data"
-        ? [
-            `${x.key}: ${CMSG[x.outcome] ?? x.outcome}${x.ageMs != null && x.outcome !== "miss" ? `, ${Math.round(x.ageMs / 1e3)}s` : ""}`,
-          ]
-        : [],
-    ),
-    clients = summary ? [] : (pm?.clients ?? []),
-    items = await Promise.all(
-      clients.map(async (c) => {
-        const f = rel(c.path);
-        return {
-          name: c.name || f.split("/").pop()!,
-          file: f,
-          when: c.mode,
-          bytes: await buildGz({ entrypoints: [c.path], external: ["preact", "preact/*"] }),
-        };
-      }),
+  const path = rawPath.split("?")[0] || "/";
+  const snap = await state.getSnapshot(false, new Set([path]));
+  const last = state.lastPages?.get(path);
+  const basePath = snap?.config.basePath;
+  const effectivePath = basePath && path.startsWith(basePath) ? path.slice(basePath.length) || "/" : path;
+  const normalizedPath = stripTrailingSlash(effectivePath);
+  if (snap?.ensure && !(last && last.s >= 400)) await snap.ensure(effectivePath);
+
+  const site = snap?.site;
+  const page = site?.pages?.find((candidate) => {
+    const pattern = stripTrailingSlash(candidate.path);
+    return (
+      pattern === normalizedPath ||
+      (pattern.includes("[") && RegExp("^" + pattern.replace(/\[.*?\]/g, "[^/]+") + "$").test(normalizedPath))
     );
-  if (clients.some((c) => c.mode !== "enhance")) {
-    const f = join(state.root, ".bj.js");
+  });
+  const outputPath = filename(page?.path ?? normalizedPath);
+  const pageMeta = snap?.pageMeta?.get(outputPath);
+  const modeReason = page && snap?.modeReasons?.get(page.path);
+  const routeFile = snap?.routeManifest?.routes.find((route) => route.id === page?.path)?.file;
+  const errorReason = !snap
+    ? "Build error"
+    : last && last.s >= 400
+      ? last.err
+        ? "Runtime error"
+        : "HTTP " + last.s
+      : !page && !snap.files.has(outputPath)
+        ? "Not found"
+        : "";
+  const liveReason = modeReason?.startsWith("live")
+    ? modeReason.slice(6)
+    : page?.render
+      ? "render()"
+      : pageMeta?.personal
+        ? "<Personal>"
+        : snap?.middleware && snap.mwMatches?.(effectivePath)
+          ? "middleware"
+          : "";
+  const [mode, reason]: [PagePanelData["mode"], string] = errorReason
+    ? ["error", errorReason]
+    : page?.revalidate
+      ? ["shared", `Every ${page.revalidate} s`]
+      : liveReason
+        ? ["live", liveReason]
+        : ["static", ""];
+  const error = last?.err ?? (!snap || (last && last.s >= 500) ? state.getBuildError() : null);
+  const toRelative = (filePath: string) => relative(state.root, filePath).replace(/\\/g, "/");
+  const sourceFile = error?.file ? toRelative(error.file) : (routeFile ?? (snap?.entry ? toRelative(snap.entry) : ""));
+  let sourceLine = error?.line;
+  if (!sourceLine && !summary && sourceFile && (routeFile || page)) {
+    const sourceText = await Bun.file(join(state.root, sourceFile))
+      .text()
+      .catch(() => "");
+    const pagePath = page?.path ?? "";
+    const matchIndex = sourceText
+      .split("\n")
+      .findIndex((line) =>
+        routeFile
+          ? /revalidate|live|render|action|default|<Personal/.test(line)
+          : line.includes("path:") && (line.includes(`"${pagePath}"`) || line.includes(`'${pagePath}'`)),
+      );
+    sourceLine = matchIndex + 1 || undefined;
+  }
+
+  const events = last?.ev ?? [];
+  const pageEvent = events.findLast((event) => event.kind === "page");
+  const dataEvents = events.flatMap((event) => {
+    if (event.kind !== "data") return [];
+    const label = CACHE_LABELS[event.outcome] ?? event.outcome;
+    const age = event.ageMs != null && event.outcome !== "miss" ? `, ${Math.round(event.ageMs / 1e3)}s` : "";
+    return [`${event.key}: ${label}${age}`];
+  });
+
+  const clients = summary ? [] : (pageMeta?.clients ?? []);
+  const items = await Promise.all(
+    clients.map(async (client) => {
+      const file = toRelative(client.path);
+      return {
+        name: client.name || file.split("/").pop()!,
+        file,
+        when: client.mode,
+        bytes: await buildGz({ entrypoints: [client.path], external: ["preact", "preact/*"] }),
+      };
+    }),
+  );
+  if (clients.some((client) => client.mode !== "enhance")) {
+    const runtimeEntry = join(state.root, ".bj.js");
     items.push({
       name: "Preact runtime",
       file: "",
       when: "shared",
-      bytes: await (rtP ??= buildGz({
-        entrypoints: [f],
-        files: { [f]: `export*from"preact";export*from"preact/hooks";export*from"preact/jsx-runtime"` },
+      bytes: await (preactRuntimeBytes ??= buildGz({
+        entrypoints: [runtimeEntry],
+        files: { [runtimeEntry]: `export*from"preact";export*from"preact/hooks";export*from"preact/jsx-runtime"` },
       })),
     });
   }
-  const ab = await (last ? last.raw : snap?.files.get(out)?.arrayBuffer()),
-    buf =
-      ab && (last?.enc === "br" ? brotliDecompressSync(ab) : last?.enc === "gzip" ? gunzipSync(ab) : Buffer.from(ab)),
-    status = !snap ? 500 : (last?.s ?? (mode === "error" ? 404 : 200)),
-    problems: PagePanelData["problems"] = [];
-  if (snap && buf?.length && status < 400) {
+
+  const rawHtml = await (last ? last.raw : snap?.files.get(outputPath)?.arrayBuffer());
+  const htmlBytes =
+    rawHtml &&
+    (last?.enc === "br"
+      ? brotliDecompressSync(rawHtml)
+      : last?.enc === "gzip"
+        ? gunzipSync(rawHtml)
+        : Buffer.from(rawHtml));
+  const status = !snap ? 500 : (last?.s ?? (mode === "error" ? 404 : 200));
+  const problems: PagePanelData["problems"] = [];
+  if (snap && htmlBytes?.length && status < 400) {
     problems.push(
-      ...scanHtml(out.slice(1), buf, sf, 0, snap.config.trailingSlash, Boolean(page?.render), undefined, site?.origin)
-        .issues,
+      ...scanHtml(
+        outputPath.slice(1),
+        htmlBytes,
+        sourceFile,
+        0,
+        snap.config.trailingSlash,
+        Boolean(page?.render),
+        undefined,
+        site?.origin,
+      ).issues,
     );
   }
+
   return {
     path,
     status,
     mode,
     reason,
-    source: sf ? sf + (sl ? ":" + sl : "") : undefined,
+    source: sourceFile ? sourceFile + (sourceLine ? ":" + sourceLine : "") : undefined,
     cache: {
-      outcome: pEv ? pEv.outcome[0]!.toUpperCase() + pEv.outcome.slice(1) : mode === "static" ? "Static" : "None",
-      reason: CMSG[pEv?.outcome ?? mode] ?? mode,
-      ttl: page?.revalidate ?? (pEv?.ttlMs && Math.round(pEv.ttlMs / 1e3)),
-      ageMs: pEv?.ageMs,
-      tags: [...new Set([...(page?.tags ?? []), ...(pEv?.tags ?? [])])],
-      data: data.length ? data : undefined,
+      outcome: pageEvent
+        ? pageEvent.outcome[0]!.toUpperCase() + pageEvent.outcome.slice(1)
+        : mode === "static"
+          ? "Static"
+          : "None",
+      reason: CACHE_LABELS[pageEvent?.outcome ?? mode] ?? mode,
+      ttl: page?.revalidate ?? (pageEvent?.ttlMs && Math.round(pageEvent.ttlMs / 1e3)),
+      ageMs: pageEvent?.ageMs,
+      tags: [...new Set([...(page?.tags ?? []), ...(pageEvent?.tags ?? [])])],
+      data: dataEvents.length ? dataEvents : undefined,
     },
-    js: { total: items.reduce((n, c) => n + c.bytes, 0), items },
+    js: { total: items.reduce((sum, item) => sum + item.bytes, 0), items },
     problems,
     error: error && { ...error, message: error.message.split("\n")[0]! },
   };
 }
 
-export const devPanelResponse = async (req: Request, state: DevMcpState): Promise<Response> =>
-  !isLoopbackDevRequest(req, state.port)
-    ? new Response("Forbidden", { status: 403 })
-    : req.method === "POST"
-      ? (state.hidePanel?.(), new Response(null, { status: 204 }))
-      : (() => {
-          const sp = new URL(req.url).searchParams;
-          return inspectDevPage(state, sp.get("path") ?? "/", sp.has("summary")).then(Response.json);
-        })();
+export async function devPanelResponse(req: Request, state: DevMcpState): Promise<Response> {
+  if (!isLoopbackDevRequest(req, state.port)) return new Response("Forbidden", { status: 403 });
+  if (req.method === "POST") {
+    state.hidePanel?.();
+    return new Response(null, { status: 204 });
+  }
+  const searchParams = new URL(req.url).searchParams;
+  const data = await inspectDevPage(state, searchParams.get("path") ?? "/", searchParams.has("summary"));
+  return Response.json(data);
+}
 
 export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promise<Response> {
   const mcp = createMcpHandler({

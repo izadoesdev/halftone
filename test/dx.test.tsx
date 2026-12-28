@@ -3,7 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { linkDir } from "./_platform";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { errorPage } from "../src/core/error-page";
 import type { Context, Handler, RouteParams, Site } from "../src/index";
 import { start } from "../src/server/serve";

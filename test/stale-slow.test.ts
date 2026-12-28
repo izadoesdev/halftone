@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { devSite } from "../src/dev/dev";
+import { devSite } from "../src/dev/site";
 import { createFileWatch } from "../src/dev/file-watch";
 import { linkDirSync, rmSafe } from "./_platform";
 

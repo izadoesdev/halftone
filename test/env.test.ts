@@ -438,7 +438,7 @@ describe("bloodjet/server-only", () => {
 });
 
 import { compile, publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { readdirSync, readFileSync } from "node:fs";
 

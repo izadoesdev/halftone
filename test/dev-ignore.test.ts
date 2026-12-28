@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createFileWatch, isIgnoredDevPath } from "../src/dev/file-watch";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { type ChromeInstance, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 

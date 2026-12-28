@@ -3,7 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { init } from "../src/build/init";
 import { MCP_PROTOCOL_VERSION } from "../src/batteries/mcp";
 import { publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 
 let root: string;

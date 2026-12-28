@@ -17,7 +17,7 @@ import {
 } from "../src/content/index";
 import { renderMdx } from "../src/content/mdx";
 import { searchContent } from "../src/content/search";
-import { devSite } from "../src/dev/dev";
+import { devSite } from "../src/dev/site";
 import { start } from "../src/server/serve";
 
 let root: string;

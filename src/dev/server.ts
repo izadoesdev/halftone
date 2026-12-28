@@ -1,16 +1,16 @@
 import { isPrefetchRequest } from "../render/navigation";
 import { watch, type FSWatcher } from "node:fs";
 import { asset, fileHeaders } from "../http/delivery";
-import { devSite } from "./dev";
+import { devSite } from "./site";
 import { liveReload } from "../client/live-reload";
-import { mountDevPanel } from "./dev-panel";
-import { formatDevError } from "./dev-errors";
+import { mountDevPanel } from "./panel";
+import { formatDevError } from "./errors";
 import { secretGuard } from "../core/internal";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { notFound, type RealtimeServer, type Site } from "../index";
 import { match, setPeer } from "../server/live";
 import { decodePathname } from "../routing/route-match";
-import type { DevCacheEvent, DevErrorEntry, DevRequestLog, LastDevPage } from "./mcp-dev";
+import type { DevCacheEvent, DevErrorEntry, DevRequestLog, LastDevPage } from "./mcp";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "../routing/negotiate";
 import { assetPrefix, devScript, errorOutputs, manifestPath, mdPagePath } from "../core/constants";
 import { mdHeaders } from "../render/head";
@@ -286,11 +286,11 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         bp = site.config()?.basePath ?? "",
         sub = bp && urlPath.startsWith(bp) ? urlPath.slice(bp.length) : urlPath;
       if (urlPath === "/_bloodjet/cache" || sub === "/_bloodjet/panel") {
-        const m = await import("./mcp-dev");
+        const m = await import("./mcp");
         return sub === "/_bloodjet/panel" ? m.devPanelResponse(req, mcpState) : m.devCacheView(req);
       }
       if (sub === "/_bloodjet/mcp") {
-        devMcpPromise ??= import("./mcp-dev").then(({ createDevMcpHandler }) => createDevMcpHandler(mcpState));
+        devMcpPromise ??= import("./mcp").then(({ createDevMcpHandler }) => createDevMcpHandler(mcpState));
         return (await devMcpPromise)(req);
       }
       const obs =

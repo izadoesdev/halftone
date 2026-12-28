@@ -9,7 +9,7 @@ import { createRealtime, isAllowedOrigin, sse } from "../src/batteries/realtime"
 import { createSession } from "../src/batteries/session";
 import { connect } from "../src/batteries/realtime.client";
 import { publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 
 const dirs: string[] = [];

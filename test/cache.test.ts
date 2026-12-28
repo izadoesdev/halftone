@@ -19,7 +19,7 @@ import {
 import { sqliteCacheStore } from "../src/batteries/cache-sqlite";
 import { redisCacheStore } from "../src/batteries/cache-redis";
 import { publish } from "../src/build/build";
-import { dev } from "../src/dev/dev-server";
+import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { REDIS_BIN, rmSafe, skipIfNoRedis } from "./_platform";
 
