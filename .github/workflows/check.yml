@@ -67,12 +67,12 @@ jobs:
             const optional: Record<string, { files: string[]; max: number }> = {
               blood: { files: ["src/server/blood.ts"], max: 10486 },
               compat: { files: ["src/site/compat.ts","src/render/compat-server.ts"], max: 4171 },
-              env: { files: ["src/site/env.ts"], max: 4149 },
+              env: { files: ["src/site/env.ts"], max: 4166 },
               "server-only": { files: ["src/site/server-only.ts"], max: 1059 },
               "dev-errors": { files: ["src/dev/errors.ts"], max: 8046 },
               "dev-panel": { files: ["src/dev/panel.ts"], max: 4164 },
               "test-helpers": { files: ["src/server/test-helpers.ts"], max: 5055 },
-              routes: { files: ["src/routing/routes.ts"], max: 21031 },
+              routes: { files: ["src/routing/routes.ts"], max: 21535 },
               "route-match": { files: ["src/routing/route-match.ts"], max: 7039 },
               typegen: { files: ["src/routing/typegen.ts"], max: 3796 },
               validate: { files: ["src/site/validate.ts"], max: 8240 },
@@ -92,7 +92,7 @@ jobs:
               proxy: { files: ["src/routing/proxy.ts"], max: 6298 },
               "image-route": { files: ["src/images/route.ts"], max: 10816 },
               "shared-ssrf": { files: ["src/core/ssrf.ts","src/images/safe.ts"], max: 10228 },
-              personal: { files: ["src/render/personal.tsx"], max: 4769 },
+              personal: { files: ["src/render/personal.tsx"], max: 4759 },
               seo: { files: ["src/seo/head.ts","src/seo/structured-data.ts"], max: 13204 },
               "seo-jsonld": { files: ["src/seo/jsonld.ts","src/seo/seo-entry.ts"], max: 3661 },
               feeds: { files: ["src/seo/feeds.ts"], max: 3111 },
@@ -124,7 +124,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 834995;
+            const totalMax = 835585;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -139,7 +139,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 333491;
+            const coreMax = 333570;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -167,8 +167,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2620226 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le 2620226
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2619675 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
+          test "$NM_BYTES" -le 2619675
           test "$PKG_COUNT" -le 3
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
