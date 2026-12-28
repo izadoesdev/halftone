@@ -108,6 +108,8 @@ const TAG_ATTRS: Record<string, ReadonlySet<string>> = {
 };
 
 const SAFE_PREFIX_ATTR_RE = /^(?:aria-[a-z0-9-]+|data-[a-z0-9_-]+)$/i;
+const FRAMEWORK_DATA_ATTR_RE =
+  /^data-(?:bj-|bloodjet|island$|e$|props$|scope$|defer$|personal$|no-prefetch$|cache$|live|error-summary$|field-error$|submitting$|ai-only$|ai-ignore$|avif$|retry$|remote$|widths?$|layout$|placeholder$|quality$)/i;
 
 function decodeUrlEntities(input: string): string {
   let out = input;
@@ -170,7 +172,10 @@ function sanitizePass(
         const drop: string[] = [];
         for (const [rawName, val] of [...el.attributes]) {
           const name = rawName.toLowerCase();
-          if (!GLOBAL_ATTRS.has(name) && !extra?.has(name) && !SAFE_PREFIX_ATTR_RE.test(name)) {
+          if (
+            FRAMEWORK_DATA_ATTR_RE.test(name) ||
+            (!GLOBAL_ATTRS.has(name) && !extra?.has(name) && !SAFE_PREFIX_ATTR_RE.test(name))
+          ) {
             drop.push(rawName);
             removed.add(`attribute "${rawName}" on <${tag}>`);
             continue;

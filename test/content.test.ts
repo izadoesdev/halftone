@@ -826,6 +826,11 @@ test("F-05: strict allowlist sanitizeHtml blocks all mXSS/HTML vectors and warns
     expect(sanitizeHtml('<p class="ok"><strong id="x">Hi</strong> <a href="https://example.com">link</a></p>')).toBe(
       '<p class="ok"><strong id="x">Hi</strong> <a href="https://example.com">link</a></p>',
     );
+    expect(
+      sanitizeHtml(
+        '<div data-user="42" data-bj-reload="" data-bj-outlet="0" data-island="x" data-e="0" data-props="{}" data-live-id="1" data-bloodjet-css="a" data-defer="1" data-no-prefetch="" data-error-summary="" data-field-error="a" data-ai-only="">hi</div>',
+      ),
+    ).toBe('<div data-user="42">hi</div>');
     expect(warns.some((w) => w.includes("[bloodjet/sanitize] Removed"))).toBe(true);
   } finally {
     console.warn = origWarn;
