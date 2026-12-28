@@ -1,14 +1,18 @@
 import { Fragment, h, isValidElement, options, type VNode } from "preact";
 import { forbidden, notFound, unauthorized } from "./index";
 import {
+  attr,
+  attrEnum,
+  attrStyle,
   ENUM_ATTRS,
   escapeHtml,
+  getTplNode,
   HTML_LOWER,
   INVALID_NAME,
   styleObjToCss,
   SVG_CAMEL,
+  type TplOp,
   unwrapSignal,
-  VNODE_SYMBOL,
   VOID_TAGS,
   XML_NS,
 } from "./jsx-precompile";
@@ -488,6 +492,11 @@ function renderNode(
   vnode[VNODE_PARENT] = parent;
   if (hooks.beforeDiff) hooks.beforeDiff(vnode as unknown as VNode);
 
+  const tplNode = getTplNode(vnode);
+  if (tplNode) {
+    return renderTplFull(tplNode._s!, tplNode._e, tplNode._o, context, isSvgMode, selectValue, vnode, hooks);
+  }
+
   const type = vnode.type;
   const props = vnode.props as Record<string, unknown>;
 
@@ -809,45 +818,148 @@ function retrySuspended(
  * Returns a plain `string` synchronously when no async components or Promise children are encountered,
  * or a `Promise<string>` resolving parallel async subtrees in exact document order.
  */
-type TplProps = { tpl?: readonly string[]; exprs?: unknown[] };
-const getTpl = (v: unknown): TplProps | null => {
-  if (!v || typeof v !== "object") return null;
-  const vn = v as { constructor?: unknown; type?: unknown; props?: TplProps };
-  return vn.constructor === VNODE_SYMBOL && vn.type === Fragment && vn.props?.tpl !== undefined ? vn.props : null;
-};
+function formatTplOp(op: string, value: unknown): string {
+  const ch = op.charCodeAt(0);
+  if (ch === 58) return attrStyle(value);
+  if (ch === 61) return attrEnum(op.slice(1), value);
+  return attr(op, value);
+}
 
-function renderTplFast(strings: readonly string[], exprs?: unknown[]): string | null {
+function renderTplFull(
+  strings: readonly string[],
+  exprs: unknown[] | undefined,
+  ops: readonly TplOp[] | undefined,
+  context: Record<string, unknown>,
+  isSvgMode: boolean,
+  selectValue: unknown,
+  parent: Record<string, unknown>,
+  hooks: CapturedHooks,
+): RenderOutput {
+  if (!exprs) return strings[0] ?? "";
+  let text = strings[0] ?? "";
+  let mixed: RenderOutput[] | undefined;
+  const elen = exprs.length;
+  const multi = !hooks.bailOnAsync && elen > 1;
+  const path = hooks.path;
+  const depth = path.length;
+  if (multi) path.push(0);
+  for (let i = 0; i < elen; i++) {
+    const op = ops ? ops[i] : 0;
+    const tail = strings[i + 1] ?? "";
+    if (op === 1) {
+      text += tail;
+      continue;
+    }
+    const value = exprs[i];
+    if (typeof op === "string") {
+      text += formatTplOp(op, value) + tail;
+      continue;
+    }
+    if (value == null || typeof value === "boolean") {
+      text += tail;
+      continue;
+    }
+    if (typeof value === "string") {
+      text += escapeHtml(value) + tail;
+      continue;
+    }
+    if (typeof value === "number" || typeof value === "bigint") {
+      text += value + tail;
+      continue;
+    }
+    if (multi) path[depth] = i;
+    const part = renderNode(value, context, isSvgMode, selectValue, parent, hooks);
+    if (typeof part === "string") {
+      text += part + tail;
+    } else {
+      if (!mixed) mixed = [];
+      if (text) {
+        mixed.push(text);
+        text = "";
+      }
+      if (Array.isArray(part)) mixed.push(...part);
+      else mixed.push(part);
+      if (tail) text = tail;
+    }
+  }
+  if (multi) path.length = depth;
+  if (mixed) {
+    if (text) mixed.push(text);
+    return mixed;
+  }
+  return text;
+}
+
+function fastPrim(v: unknown): string | null {
+  if (v == null || typeof v === "boolean") return "";
+  if (typeof v === "string") return escapeHtml(v);
+  if (typeof v === "number" || typeof v === "bigint") return "" + v;
+  return null;
+}
+
+function renderTplFast(strings: readonly string[], exprs?: unknown[], ops?: readonly TplOp[]): string | null {
   if (!exprs) return strings[0] ?? "";
   const elen = exprs.length;
-  if (elen <= 6 && strings.length === elen + 1) {
-    let allStr = true;
-    for (let i = 0; i < elen; i++) {
-      const v = exprs[i];
-      if (v != null && typeof v !== "string") {
-        allStr = false;
-        break;
+  if (!ops && elen <= 6 && strings.length === elen + 1) {
+    const p0 = fastPrim(exprs[0]);
+    if (p0 !== null) {
+      if (elen === 1) return strings[0] + p0 + strings[1];
+      const p1 = fastPrim(exprs[1]);
+      if (p1 !== null) {
+        if (elen === 2) return strings[0] + p0 + strings[1] + p1 + strings[2];
+        const p2 = fastPrim(exprs[2]);
+        if (p2 !== null) {
+          if (elen === 3) return strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3];
+          const p3 = fastPrim(exprs[3]);
+          if (p3 !== null) {
+            if (elen === 4) return strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3] + p3 + strings[4];
+            const p4 = fastPrim(exprs[4]);
+            if (p4 !== null) {
+              if (elen === 5)
+                return (
+                  strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3] + p3 + strings[4] + p4 + strings[5]
+                );
+              const p5 = fastPrim(exprs[5]);
+              if (p5 !== null)
+                return (
+                  strings[0] +
+                  p0 +
+                  strings[1] +
+                  p1 +
+                  strings[2] +
+                  p2 +
+                  strings[3] +
+                  p3 +
+                  strings[4] +
+                  p4 +
+                  strings[5] +
+                  p5 +
+                  strings[6]
+                );
+            }
+          }
+        }
       }
-    }
-    if (allStr) {
-      const [a = "", b = "", c = "", d = "", e = "", f = ""] = exprs as string[];
-      if (elen === 1) return strings[0] + a + strings[1];
-      if (elen === 2) return strings[0] + a + strings[1] + b + strings[2];
-      if (elen === 3) return strings[0] + a + strings[1] + b + strings[2] + c + strings[3];
-      if (elen === 4) return strings[0] + a + strings[1] + b + strings[2] + c + strings[3] + d + strings[4];
-      if (elen === 5)
-        return strings[0] + a + strings[1] + b + strings[2] + c + strings[3] + d + strings[4] + e + strings[5];
-      return (
-        strings[0] + a + strings[1] + b + strings[2] + c + strings[3] + d + strings[4] + e + strings[5] + f + strings[6]
-      );
     }
   }
   let out = strings[0] ?? "";
   for (let i = 0; i < elen; i++) {
-    const val = exprs[i];
+    const op = ops ? ops[i] : 0;
     const tail = strings[i + 1] ?? "";
-    if (val == null) {
+    if (op === 1) {
+      out += tail;
+      continue;
+    }
+    const val = exprs[i];
+    if (typeof op === "string") {
+      out += formatTplOp(op, val) + tail;
+      continue;
+    }
+    if (val == null || typeof val === "boolean") {
       out += tail;
     } else if (typeof val === "string") {
+      out += escapeHtml(val) + tail;
+    } else if (typeof val === "number" || typeof val === "bigint") {
       out += val + tail;
     } else if (Array.isArray(val)) {
       for (let j = 0; j < val.length; j++) {
@@ -857,18 +969,18 @@ function renderTplFast(strings: readonly string[], exprs?: unknown[]): string | 
         if (kind === "string") out += escapeHtml(item as string);
         else if (kind === "number" || kind === "bigint") out += item;
         else {
-          const tp = getTpl(item);
+          const tp = getTplNode(item);
           if (!tp) return null;
-          const sub = renderTplFast(tp.tpl!, tp.exprs);
+          const sub = renderTplFast(tp._s!, tp._e, tp._o);
           if (sub === null) return null;
           out += sub;
         }
       }
       out += tail;
     } else {
-      const tp = getTpl(val);
+      const tp = getTplNode(val);
       if (!tp) return null;
-      const sub = renderTplFast(tp.tpl!, tp.exprs);
+      const sub = renderTplFast(tp._s!, tp._e, tp._o);
       if (sub === null) return null;
       out += sub + tail;
     }
@@ -879,9 +991,9 @@ function renderTplFast(strings: readonly string[], exprs?: unknown[]): string | 
 export function renderServer(vnode: unknown, context?: object, bailOnAsync = false): string | Promise<string> {
   if (bailOnAsync) {
     const opts = options as Record<string, unknown>;
-    const tp = !opts[OPT_DIFF] && !opts[OPT_ROOT] ? getTpl(vnode) : null;
+    const tp = !opts[OPT_DIFF] && !opts[OPT_ROOT] ? getTplNode(vnode) : null;
     if (tp) {
-      const fast = renderTplFast(tp.tpl!, tp.exprs);
+      const fast = renderTplFast(tp._s!, tp._e, tp._o);
       if (fast !== null) return fast;
     }
   }

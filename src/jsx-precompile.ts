@@ -149,25 +149,109 @@ export function expr(raw: unknown): unknown {
 export const VNODE_SYMBOL = Symbol.for("pv");
 let vnodeCounter = 0;
 
-export function tpl(strings: readonly string[], exprs?: unknown[]): VNode {
-  const id = --vnodeCounter;
-  const vnode = {
-    type: Fragment,
-    props: exprs ? { tpl: strings, exprs } : { tpl: strings },
-    key: id,
-    ref: undefined,
-    __k: null,
-    __: null,
-    __b: 0,
-    __e: null,
-    __c: null,
-    constructor: VNODE_SYMBOL,
-    __v: id,
-    __i: -1,
-    __u: 0,
-  } as unknown as VNode;
-  if (options.vnode) options.vnode(vnode);
-  return vnode;
+export type TplOp = 0 | 1 | string;
+export type TplMaterializer = (exprs?: unknown[]) => VNode;
+
+function materializeTpl(node: TplVNode): VNode {
+  const build = node._m;
+  const strings = node._s!;
+  const rawExprs = node._e;
+  // Clear template metadata first so Bloodjet SSR renders the materialized (and possibly mutated) real VNode.
+  node._s = null;
+  node._e = undefined;
+  node._o = undefined;
+  node._m = undefined;
+  const real = build
+    ? build(rawExprs)
+    : (h(
+        Fragment,
+        (rawExprs ? { tpl: strings, exprs: rawExprs } : { tpl: strings }) as Record<string, unknown>,
+      ) as VNode);
+  Object.defineProperty(node, "type", { value: real.type, enumerable: true, writable: true, configurable: true });
+  Object.defineProperty(node, "props", { value: real.props, enumerable: true, writable: true, configurable: true });
+  if (node.key === undefined && real.key !== undefined) node.key = real.key;
+  if (node.ref === undefined && real.ref !== undefined) node.ref = real.ref;
+  return real;
+}
+
+export class TplVNode {
+  _s: readonly string[] | null;
+  _e: unknown[] | undefined;
+  _o: readonly TplOp[] | undefined;
+  _m: TplMaterializer | undefined;
+  key: unknown;
+  ref: unknown;
+  __k: unknown = null;
+  __: unknown = null;
+  __b = 0;
+  __e: unknown = null;
+  __c: unknown = null;
+  __v: number;
+  __i = -1;
+  __u = 0;
+
+  constructor(
+    strings: readonly string[],
+    exprs: unknown[] | undefined,
+    mat: TplMaterializer | undefined,
+    ops: readonly TplOp[] | undefined,
+    key: unknown,
+    ref: unknown,
+  ) {
+    this._s = strings;
+    this._e = exprs;
+    this._o = ops;
+    this._m =
+      mat ??
+      ((e) => h(Fragment, (e ? { tpl: strings, exprs: e } : { tpl: strings }) as Record<string, unknown>) as VNode);
+    this.key = key;
+    this.ref = ref;
+    this.__v = --vnodeCounter;
+  }
+
+  get type(): unknown {
+    return materializeTpl(this).type;
+  }
+  set type(value: unknown) {
+    materializeTpl(this);
+    Object.defineProperty(this, "type", { value, enumerable: true, writable: true, configurable: true });
+  }
+  get props(): unknown {
+    return materializeTpl(this).props;
+  }
+  set props(value: unknown) {
+    materializeTpl(this);
+    Object.defineProperty(this, "props", { value, enumerable: true, writable: true, configurable: true });
+  }
+}
+
+const REACT_ELEMENT_SYMBOL = Symbol.for("react.element");
+Object.defineProperty(TplVNode.prototype, "constructor", {
+  value: VNODE_SYMBOL,
+  writable: true,
+  configurable: true,
+});
+Object.defineProperty(TplVNode.prototype, "$$typeof", {
+  value: REACT_ELEMENT_SYMBOL,
+  writable: true,
+  configurable: true,
+});
+
+export function getTplNode(value: unknown): TplVNode | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as TplVNode & { constructor?: unknown };
+  return v.constructor === VNODE_SYMBOL && v._s != null ? v : null;
+}
+
+export function tpl(
+  strings: readonly string[],
+  exprs?: unknown[],
+  mat?: TplMaterializer,
+  ops?: readonly TplOp[],
+  key?: unknown,
+  ref?: unknown,
+): VNode {
+  return new TplVNode(strings, exprs, mat, ops, key, ref) as unknown as VNode;
 }
 
 export { Fragment, h };
@@ -477,15 +561,30 @@ function parsePropsObject(propsSrc: string): { key: string; valSrc: string }[] |
   return [...byKey].map(([key, valSrc]) => ({ key, valSrc }));
 }
 
-type TemplateBuf = { strings: string[]; exprs: string[] };
+type TemplateBuf = {
+  strings: string[];
+  exprs: string[];
+  ops: TplOp[];
+  hasSpecialOp: boolean;
+};
+
+type InlineResult = {
+  mat: string;
+  keySrc?: string;
+  refSrc?: string;
+};
 
 function appendStatic(buf: TemplateBuf, text: string) {
   buf.strings[buf.strings.length - 1] += text;
 }
 
-function appendExpr(buf: TemplateBuf, code: string) {
+function addSlot(buf: TemplateBuf, code: string, op: TplOp): number {
+  const idx = buf.exprs.length;
   buf.exprs.push(code);
+  buf.ops.push(op);
+  if (op !== 0) buf.hasSpecialOp = true;
   buf.strings.push("");
+  return idx;
 }
 
 function mapHtmlAttrName(raw: string, hasFor: boolean, hasClass: boolean): string | null {
@@ -519,11 +618,11 @@ function mapHtmlAttrName(raw: string, hasFor: boolean, hasClass: boolean): strin
 class Compiler {
   templates: string[][] = [];
   templateMap = new Map<string, string>();
+  opsLists: TplOp[][] = [];
+  opsMap = new Map<string, string>();
+  materializers: string[] = [];
+  matMap = new Map<string, string>();
   used = false;
-  usedAttr = false;
-  usedAttrEnum = false;
-  usedAttrStyle = false;
-  usedExpr = false;
 
   internTemplate(strings: string[]): string {
     const key = JSON.stringify(strings);
@@ -536,52 +635,108 @@ class Compiler {
     return name;
   }
 
-  tryInlineCall(args: string[], buf: TemplateBuf): boolean {
-    if (args.length < 2) return false;
+  internOps(ops: TplOp[]): string {
+    const key = JSON.stringify(ops);
+    let name = this.opsMap.get(key);
+    if (!name) {
+      name = "__bj_o" + this.opsLists.length;
+      this.opsLists.push(ops);
+      this.opsMap.set(key, name);
+    }
+    return name;
+  }
+
+  internMat(body: string, hasExprs: boolean): string {
+    const fnCode = hasExprs ? `(e) => ${body}` : `() => ${body}`;
+    let name = this.matMap.get(fnCode);
+    if (!name) {
+      name = "__bj_m" + this.materializers.length;
+      this.materializers.push(fnCode);
+      this.matMap.set(fnCode, name);
+    }
+    return name;
+  }
+
+  tryInlineCall(args: string[], buf: TemplateBuf, isRoot: boolean): InlineResult | null {
+    if (args.length < 2) return null;
     const [tagRaw, propsRaw] = args;
     const childArgs = args.slice(2);
 
     if (tagRaw === "__bj_f") {
-      if (propsRaw !== "null" && propsRaw !== "undefined" && propsRaw !== "void 0") return false;
-      for (const child of childArgs) this.emitChild(child, buf);
-      return true;
+      if (propsRaw !== "null" && propsRaw !== "undefined" && propsRaw !== "void 0") return null;
+      const matChildren: string[] = [];
+      for (const child of childArgs) matChildren.push(this.emitChild(child, buf));
+      const mat = matChildren.length ? `__bj_h(__bj_f, null, ${matChildren.join(", ")})` : `__bj_h(__bj_f, null)`;
+      return { mat };
     }
 
     const tag = parseStringLiteral(tagRaw);
-    if (tag === null || INVALID_NAME.test(tag) || BAIL_TAGS.has(tag) || /^fe[A-Z]/.test(tag)) return false;
+    if (tag === null || INVALID_NAME.test(tag) || BAIL_TAGS.has(tag) || /^fe[A-Z]/.test(tag)) return null;
 
     const entries = parsePropsObject(propsRaw);
-    if (!entries) return false;
+    if (!entries) return null;
 
     let hasFor = false;
     let hasClass = false;
+    let hasValue = false;
+    let hasDefaultValue = false;
+    let hasChecked = false;
+    let hasDefaultChecked = false;
     for (const { key } of entries) {
-      if (key === "dangerouslySetInnerHTML" || key === "children") return false;
+      if (key === "dangerouslySetInnerHTML" || key === "children") return null;
       if (
         key === "panose1" ||
         (/[A-Z]/.test(key) && SVG_CAMEL.test(key) && !HTML_LOWER.test(key) && !XML_NS.test(key))
       ) {
-        return false;
+        return null;
       }
       if (key === "for") hasFor = true;
       else if (key === "class") hasClass = true;
+      else if (key === "value") hasValue = true;
+      else if (key === "defaultValue") hasDefaultValue = true;
+      else if (key === "checked") hasChecked = true;
+      else if (key === "defaultChecked") hasDefaultChecked = true;
     }
+    if ((hasValue && hasDefaultValue) || (hasChecked && hasDefaultChecked)) return null;
 
     const isVoid = VOID_TAGS.has(tag);
     if (isVoid && childArgs.length > 0) {
       for (const child of childArgs) {
         const lit = parseStaticLiteral(child);
-        if (!lit.ok || (lit.value != null && typeof lit.value !== "boolean" && lit.value !== "")) return false;
+        if (!lit.ok || (lit.value != null && typeof lit.value !== "boolean" && lit.value !== "")) return null;
       }
     }
 
+    let keySrc: string | undefined;
+    let refSrc: string | undefined;
+    const matProps: string[] = [];
+
     appendStatic(buf, "<" + tag);
     for (const { key, valSrc } of entries) {
+      if (isRoot && key === "key") {
+        keySrc = this.transformCode(valSrc, false, true);
+        continue;
+      }
+      if (isRoot && key === "ref") {
+        refSrc = this.transformCode(valSrc, false, true);
+        continue;
+      }
       const mapped = mapHtmlAttrName(key, hasFor, hasClass);
-      if (mapped === null) continue;
-      const isEnum = key !== "httpEquiv" && (mapped[4] === "-" || ENUM_ATTRS.has(mapped));
       const lit = parseStaticLiteral(valSrc);
+      if (mapped === null) {
+        // SSR-ignored props (onClick, nested key/ref, __source, etc.) are still preserved for lazy materialization.
+        if (lit.ok) {
+          matProps.push(`${JSON.stringify(key)}: ${valSrc}`);
+        } else {
+          const idx = addSlot(buf, this.transformCode(valSrc, false, true), 1);
+          matProps.push(`${JSON.stringify(key)}: e[${idx}]`);
+        }
+        continue;
+      }
+
+      const isEnum = key !== "httpEquiv" && (mapped[4] === "-" || ENUM_ATTRS.has(mapped));
       if (lit.ok) {
+        matProps.push(`${JSON.stringify(key)}: ${valSrc}`);
         const val = lit.value;
         if (val == null) continue;
         if (isEnum) {
@@ -592,57 +747,59 @@ class Compiler {
           appendStatic(buf, formatted);
         }
       } else {
-        const transformedVal = this.transformCode(valSrc, false, false);
-        if (mapped === "style") {
-          this.usedAttrStyle = true;
-          appendExpr(buf, `__bj_s(${transformedVal})`);
-        } else if (isEnum) {
-          this.usedAttrEnum = true;
-          appendExpr(buf, `__bj_ae(${JSON.stringify(mapped)}, ${transformedVal})`);
-        } else {
-          this.usedAttr = true;
-          appendExpr(buf, `__bj_a(${JSON.stringify(mapped)}, ${transformedVal})`);
-        }
+        const op: TplOp = mapped === "style" ? ":style" : isEnum ? "=" + mapped : mapped;
+        const idx = addSlot(buf, this.transformCode(valSrc, false, false), op);
+        matProps.push(`${JSON.stringify(key)}: e[${idx}]`);
       }
     }
 
+    const propsCode = matProps.length ? `{ ${matProps.join(", ")} }` : "null";
     if (isVoid) {
       appendStatic(buf, "/>");
-      return true;
+      return { mat: `__bj_h(${JSON.stringify(tag)}, ${propsCode})`, keySrc, refSrc };
     }
 
     appendStatic(buf, ">");
-    for (const child of childArgs) this.emitChild(child, buf);
+    const matChildren: string[] = [];
+    for (const child of childArgs) matChildren.push(this.emitChild(child, buf));
     appendStatic(buf, "</" + tag + ">");
-    return true;
+    const mat = matChildren.length
+      ? `__bj_h(${JSON.stringify(tag)}, ${propsCode}, ${matChildren.join(", ")})`
+      : `__bj_h(${JSON.stringify(tag)}, ${propsCode})`;
+    return { mat, keySrc, refSrc };
   }
 
-  emitChild(childSrc: string, buf: TemplateBuf) {
+  emitChild(childSrc: string, buf: TemplateBuf): string {
     const lit = parseStaticLiteral(childSrc);
     if (lit.ok) {
       const val = lit.value;
       if (val != null && typeof val !== "boolean") {
         appendStatic(buf, typeof val === "number" ? "" + val : escapeHtml(val));
       }
-      return;
+      return childSrc;
     }
     if (childSrc.startsWith("__bj_h(") && skipBalanced(childSrc, 6, 40, 41) === childSrc.length) {
       const savedLen = buf.strings.length;
       const savedTail = buf.strings[savedLen - 1];
       const savedExpr = buf.exprs.length;
-      if (this.tryInlineCall(splitTopLevel(childSrc, 6, childSrc.length), buf)) return;
+      const savedHasSpecial = buf.hasSpecialOp;
+      const inlined = this.tryInlineCall(splitTopLevel(childSrc, 6, childSrc.length), buf, false);
+      if (inlined) return inlined.mat;
       buf.strings.length = savedLen;
       buf.strings[savedLen - 1] = savedTail;
       buf.exprs.length = savedExpr;
+      buf.ops.length = savedExpr;
+      buf.hasSpecialOp = savedHasSpecial;
     }
-    this.usedExpr = true;
-    appendExpr(buf, `__bj_e(${this.transformCode(childSrc, false, true)})`);
+    const idx = addSlot(buf, this.transformCode(childSrc, false, true), 0);
+    return `e[${idx}]`;
   }
 
   /**
-   * Transform JSX calls to tpl(). When `allowTopLevel` is false (component props/children or variable
-   * assignments), the outermost element stays a real VNode so libraries can cloneElement/filter/count/inspect
-   * it, while inner children of intrinsic HTML tags are still precompiled.
+   * Transform JSX calls to lazy-materializing tpl() VNodes.
+   * Direct component props/children stay eager h() calls; every other JSX shape (functions, arrays,
+   * objects, spreads, variables, lists) emits a TplVNode that renders via the fast template path in
+   * Bloodjet SSR and lazily materializes to the exact real VNode on first `.type`/`.props` read.
    */
   transformCode(src: string, inSvg: boolean, allowTopLevel: boolean): string {
     if (!src.includes("__bj_h(")) return src;
@@ -666,33 +823,40 @@ class Compiler {
           const callEnd = skipBalanced(src, parenPos, 40, 41);
           const args = splitTopLevel(src, parenPos, callEnd);
           const tagLit = args.length > 0 ? parseStringLiteral(args[0]) : null;
-          const isComponent = tagLit === null && args[0] !== "__bj_f";
           const childSvg = inSvg ? tagLit !== "foreignObject" : tagLit === "svg";
-          // Variable assignments (`const el = <button/>`) may be passed to components that clone/inspect them.
-          const canInlineHere = allowTopLevel && prevToken !== "=" && !inSvg;
+          const canInlineHere = allowTopLevel && !inSvg;
 
           if (canInlineHere) {
-            const buf: TemplateBuf = { strings: [""], exprs: [] };
-            if (this.tryInlineCall(args, buf)) {
+            const buf: TemplateBuf = { strings: [""], exprs: [], ops: [], hasSpecialOp: false };
+            const inlined = this.tryInlineCall(args, buf, true);
+            if (inlined) {
               this.used = true;
               const tplName = this.internTemplate(buf.strings);
-              const replacement = buf.exprs.length
-                ? `__bj_t(${tplName}, [${buf.exprs.join(", ")}])`
-                : `__bj_t(${tplName})`;
-              out += src.slice(last, start) + replacement;
+              const hasExprs = buf.exprs.length > 0;
+              const matName = this.internMat(inlined.mat, hasExprs);
+              const callArgs = [tplName, hasExprs ? `[${buf.exprs.join(", ")}]` : "undefined", matName];
+              if (buf.hasSpecialOp || inlined.keySrc !== undefined || inlined.refSrc !== undefined) {
+                callArgs.push(buf.hasSpecialOp ? this.internOps(buf.ops) : "undefined");
+              }
+              if (inlined.keySrc !== undefined || inlined.refSrc !== undefined) {
+                callArgs.push(inlined.keySrc ?? "undefined");
+              }
+              if (inlined.refSrc !== undefined) {
+                callArgs.push(inlined.refSrc);
+              }
+              out += src.slice(last, start) + `__bj_t(${callArgs.join(", ")})`;
               last = index = callEnd;
               prevToken = ")";
               continue;
             }
           }
 
-          // Keep component props/children and outer Fragment children real; intrinsic HTML children stay precompiled.
+          // Keep direct component props/children eager; intrinsic HTML children and helpers stay precompiled.
+          const isComponent = tagLit === null && args[0] !== "__bj_f";
           const mappedArgs = args.map((arg, argIdx) => {
             if (argIdx === 0) return arg;
-            const isComponent = tagLit === null && args[0] !== "__bj_f";
             if (isComponent) return this.transformCode(arg, childSvg, false);
             if (args[0] === "__bj_f") return this.transformCode(arg, childSvg, allowTopLevel);
-            // Intrinsic HTML element: props stay real, children are safe to precompile.
             return this.transformCode(arg, childSvg, argIdx >= 2);
           });
           out += src.slice(last, start) + `__bj_h(${mappedArgs.join(", ")})`;
@@ -732,13 +896,15 @@ export function precompileJsx(source: string, isTsx: boolean): string | null {
   const body = compiler.transformCode(lowered, false, true);
   const imports = ["h as __bj_h", "Fragment as __bj_f"];
   if (compiler.used) imports.push("tpl as __bj_t");
-  if (compiler.usedAttr) imports.push("attr as __bj_a");
-  if (compiler.usedAttrEnum) imports.push("attrEnum as __bj_ae");
-  if (compiler.usedAttrStyle) imports.push("attrStyle as __bj_s");
-  if (compiler.usedExpr) imports.push("expr as __bj_e");
   let header = `${shebang}import { ${imports.join(", ")} } from ${RUNTIME_SPECIFIER};\n`;
   for (let i = 0; i < compiler.templates.length; i++) {
     header += `const __bj_t${i} = ${JSON.stringify(compiler.templates[i])};\n`;
+  }
+  for (let i = 0; i < compiler.opsLists.length; i++) {
+    header += `const __bj_o${i} = ${JSON.stringify(compiler.opsLists[i])};\n`;
+  }
+  for (let i = 0; i < compiler.materializers.length; i++) {
+    header += `const __bj_m${i} = ${compiler.materializers[i]};\n`;
   }
   return header + body;
 }

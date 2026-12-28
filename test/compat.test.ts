@@ -250,7 +250,7 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
             render: () => {
               const mk = () => <section class="ok"><span>from-site</span></section>;
               const vnode = mk();
-              const precompiled = Array.isArray((vnode as { props?: { tpl?: unknown } }).props?.tpl);
+              const precompiled = Array.isArray((vnode as { _s?: unknown })._s) && vnode.type === "section";
               return <main data-site-precompiled={String(precompiled)}>{vnode}</main>;
             },
           },
@@ -264,7 +264,7 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
       export default function Page() {
         const mk = () => <article class="ok"><h2>from-route</h2></article>;
         const vnode = mk();
-        const precompiled = Array.isArray((vnode as { props?: { tpl?: unknown } }).props?.tpl);
+        const precompiled = Array.isArray((vnode as { _s?: unknown })._s) && vnode.type === "article";
         return <main data-route-precompiled={String(precompiled)}>{vnode}</main>;
       }`,
     );

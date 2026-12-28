@@ -546,3 +546,103 @@ test("differential parity: component children & props work with cloneElement, fi
   expect(preHtml).toContain('aria-label="item-2" data-tag="li" data-cls="row-a"');
   expect(preHtml).not.toContain("<del>");
 });
+
+test("lazy TplVNode materializes identically across every JS shape, preserves key/ref/events/mutations, and rejects spoofed objects", async () => {
+  const { cloneElement, Fragment, h, isValidElement, toChildArray } = await import("preact");
+  const { renderServer } = await import("../src/ssr");
+
+  // Compile a module containing all shapes: helper fn, rows.map(row), early return, object prop, array literal,
+  // .push(), spread props, wrapper component, Fragment, key, ref, and onClick handler.
+  const src = `
+    export const mkBtn = (cls: string, onClick?: () => void, ref?: any) => (
+      <button key="k-btn" ref={ref} className={cls} onClick={onClick} data-kind="act">Go <span>now</span></button>
+    );
+    export const row = (t: string, i: number) => <li key={i} class="r">{t}</li>;
+    export const map = { a: <a href="/go" class="m">link</a> };
+    export const pick = (flag: boolean) => { if (flag) return <button class="p">pick</button>; return null; };
+    export const makeList = () => {
+      const items: any[] = [];
+      for (const t of ["x", "y"]) items.push(<li key={t}>{t}</li>);
+      return items;
+    };
+    export const makeFrag = () => <><p>one</p><p>two</p></>;
+    export const makeSimple = () => <div class="orig">hi</div>;
+  `;
+  const compiled = precompileJsx(src, true)!;
+  expect(compiled).toContain("__bj_t(");
+
+  const tmpMod = `${import.meta.dir}/.lazy-tpl-${Bun.randomUUIDv7()}.mjs`;
+  await Bun.write(tmpMod, compiled);
+  try {
+    const mod = await import(tmpMod);
+
+    // 0) preact/compat React.isValidElement / React.cloneElement / React.Children (Radix Slot & Base UI path!)
+    const compat = await import("preact/compat");
+    const compatBtn = mod.mkBtn("compat-cls");
+    expect(compat.isValidElement(compatBtn)).toBe(true);
+    expect(compat.Children.count(compatBtn)).toBe(1);
+    const compatCloned = compat.cloneElement(compatBtn, { "data-slot": "ok" });
+    expect(String(renderServer(compatCloned, undefined, true))).toContain('data-slot="ok"');
+
+    // 1) isValidElement, key, ref, type, props, onClick preserved without breaking fast SSR
+    const refObj = { current: null };
+    const handler = () => {};
+    const btn = mod.mkBtn("primary", handler, refObj);
+    expect(isValidElement(btn)).toBe(true);
+    expect(btn.key).toBe("k-btn");
+    expect(btn.ref).toBe(refObj);
+    expect(btn.type).toBe("button");
+    expect(btn.props.className).toBe("primary");
+    expect(btn.props.onClick).toBe(handler);
+    expect(btn.props["data-kind"]).toBe("act");
+
+    // cloneElement merges attrs cleanly onto materialized TplVNode
+    const cloned = cloneElement(btn, { "aria-haspopup": "menu" });
+    const expectedCloned = cloneElement(
+      h("button", { className: "primary", onClick: handler, "data-kind": "act" }, "Go ", h("span", null, "now")),
+      { "aria-haspopup": "menu" },
+    );
+    expect(String(renderServer(cloned, undefined, true))).toBe(String(renderServer(expectedCloned, undefined, true)));
+
+    // 2) List keys preserved (key is real user key, not internal negative counter!)
+    const mapped = ["a", "b"].map(mod.row);
+    expect(mapped.map((el: any) => el.key)).toEqual([0, 1]);
+    const clonedList = toChildArray(mapped).map((c: any, idx) => cloneElement(c, { "data-i": idx }));
+    const expectedList = ["a", "b"].map((t, idx) =>
+      cloneElement(h("li", { key: idx, class: "r" }, t), { "data-i": idx }),
+    );
+    expect(String(renderServer(h("ul", null, clonedList), undefined, true))).toBe(
+      String(renderServer(h("ul", null, expectedList), undefined, true)),
+    );
+
+    // 3) Object prop, early return, items.push(), and Fragment inspection
+    expect(mod.map.a.type).toBe("a");
+    expect(mod.map.a.props.href).toBe("/go");
+    expect(mod.pick(true).type).toBe("button");
+    const pushed = mod.makeList();
+    expect(pushed.map((el: any) => el.key)).toEqual(["x", "y"]);
+    expect(pushed.map((el: any) => el.type)).toEqual(["li", "li"]);
+    const frag = mod.makeFrag();
+    expect(frag.type).toBe(Fragment);
+    expect(toChildArray(frag.props.children).map((c: any) => c.type)).toEqual(["p", "p"]);
+
+    // 4) In-place props mutation after inspection renders mutated props (never stale template!)
+    const mut = mod.makeSimple();
+    mut.props.class = "mutated";
+    expect(String(renderServer(mut, undefined, true))).toBe('<div class="mutated">hi</div>');
+
+    // 5) Uninspected TplVNode still takes fast path and renders identical HTML
+    const fast = mod.makeSimple();
+    expect(Array.isArray(fast._s)).toBe(true);
+    expect(String(renderServer(fast, undefined, true))).toBe('<div class="orig">hi</div>');
+
+    // 6) Plain user object with `_s` property is NOT mistaken for TplVNode
+    expect(() => renderServer(h("div", null, { _s: ["<b>spoof</b>"] } as any), undefined, true)).toThrow(
+      /Objects are not valid JSX children/,
+    );
+  } finally {
+    await Bun.file(tmpMod)
+      .delete()
+      .catch(() => {});
+  }
+});
