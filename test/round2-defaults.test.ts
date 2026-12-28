@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { linkDirSync, rmSafe } from "./_platform";
 import { compile } from "../src/build";
 import { auditSite } from "../src/check";
 import { dev } from "../src/dev-server";
@@ -14,8 +15,8 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
 const CLI = join(REPO_ROOT, "src/cli.ts");
 const tmpDirs: string[] = [];
 
-afterAll(() => {
-  for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
+afterAll(async () => {
+  for (const d of tmpDirs) await rmSafe(d);
 });
 
 function makeSite(files: Record<string, string | Uint8Array>, linkBloodjet = false): string {
@@ -23,11 +24,11 @@ function makeSite(files: Record<string, string | Uint8Array>, linkBloodjet = fal
   tmpDirs.push(dir);
   if (linkBloodjet) {
     mkdirSync(join(dir, "node_modules"), { recursive: true });
-    symlinkSync(join(REPO_ROOT, "node_modules/preact"), join(dir, "node_modules/preact"));
-    symlinkSync(join(REPO_ROOT, "node_modules/@types"), join(dir, "node_modules/@types"));
-    symlinkSync(REPO_ROOT, join(dir, "node_modules/bloodjet"));
+    linkDirSync(join(REPO_ROOT, "node_modules/preact"), join(dir, "node_modules/preact"));
+    linkDirSync(join(REPO_ROOT, "node_modules/@types"), join(dir, "node_modules/@types"));
+    linkDirSync(REPO_ROOT, join(dir, "node_modules/bloodjet"));
   } else {
-    symlinkSync(join(REPO_ROOT, "node_modules"), join(dir, "node_modules"));
+    linkDirSync(join(REPO_ROOT, "node_modules"), join(dir, "node_modules"));
   }
   for (const [rel, content] of Object.entries(files)) {
     const abs = join(dir, rel);
@@ -479,9 +480,9 @@ describe("Round 2 Item 8: import from react types in init tsconfig + clear messa
     tmpDirs.push(dir);
     await init(dir);
     mkdirSync(join(dir, "node_modules"), { recursive: true });
-    symlinkSync(join(REPO_ROOT, "node_modules/preact"), join(dir, "node_modules/preact"));
-    symlinkSync(join(REPO_ROOT, "node_modules/@types"), join(dir, "node_modules/@types"));
-    symlinkSync(REPO_ROOT, join(dir, "node_modules/bloodjet"));
+    linkDirSync(join(REPO_ROOT, "node_modules/preact"), join(dir, "node_modules/preact"));
+    linkDirSync(join(REPO_ROOT, "node_modules/@types"), join(dir, "node_modules/@types"));
+    linkDirSync(REPO_ROOT, join(dir, "node_modules/bloodjet"));
 
     writeFileSync(
       join(dir, "counter.tsx"),

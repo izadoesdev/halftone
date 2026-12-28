@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
 import { compile, publish } from "../src/build";
@@ -8,6 +8,7 @@ import { createI18n } from "../src/i18n";
 import { resolveMetadata } from "../src/seo";
 import { start } from "../src/serve";
 import { findChrome, launchChrome } from "./_chrome";
+import { rmSafe } from "./_platform";
 
 const root = resolve("test", `.r2-content-${Bun.randomUUIDv7()}`);
 let heroPng: Buffer;
@@ -47,7 +48,12 @@ async function openCdp(wsUrl: string) {
   const waitFor = async (expression: string, timeoutMs = 5000) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (await evalJs<boolean>(`Boolean(${expression})`)) return;
+      try {
+        if (await evalJs<boolean>(`Boolean(${expression})`)) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/navigated|Execution context was destroyed|Cannot find context/i.test(msg)) throw err;
+      }
       await Bun.sleep(40);
     }
     throw new Error(`Timed out waiting for: ${expression}`);
@@ -64,8 +70,8 @@ beforeAll(async () => {
     .toBuffer();
 });
 
-afterAll(() => {
-  rmSync(root, { recursive: true, force: true });
+afterAll(async () => {
+  await rmSafe(root);
 });
 
 describe("Round 2 fix 1: public middleware preserves /llms.txt and /llms-full.txt while private middleware hides protected pages", () => {
