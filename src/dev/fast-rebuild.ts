@@ -1,11 +1,11 @@
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { rebuildStyle, type createBuildCache } from "../build/build";
-
-type BuildCache = ReturnType<typeof createBuildCache>;
 import { refreshBundle } from "../build/refresh";
 import type { Files } from "../core/constants";
 import type { Snapshot } from "./snapshot";
+
+type BuildCache = ReturnType<typeof createBuildCache>;
 
 export type CssSwap = [oldUrl: string, newUrl: string, inlineCss?: string];
 

@@ -997,7 +997,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
     }
   });
 
-  test("start() never loads src/validate.ts or src/dev-errors.ts", async () => {
+  test("start() never loads src/site/validate.ts or src/dev/ files", async () => {
     const root = makeSite({
       "site.tsx": `export default {
         pages: [
@@ -1017,7 +1017,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
         await (await fetch(srv.url.origin + "/live")).text();
         await srv.stop(true);
         const loaded = Object.keys(require.cache || {});
-        console.log(JSON.stringify(loaded.filter((p) => p.includes("validate.ts") || p.includes("dev-errors.ts"))));`,
+        console.log(JSON.stringify(loaded.filter((p) => /[\\\\/]src[\\\\/](?:dev[\\\\/]|site[\\\\/]validate)/.test(p))));`,
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
