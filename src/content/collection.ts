@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { h, type ComponentChildren, type ComponentType } from "preact";
 import type { FeedItem } from "../feeds";
 import type { Page } from "../index";
-import type { Metadata } from "../seo";
+import { inferTextDir, type Metadata } from "../seo";
 import type { ComponentsMap, MdxHook } from "./mdx";
 import {
   assertSafeObject,
@@ -122,7 +122,6 @@ type CacheRecord = {
   validated?: unknown;
 };
 
-const RTL_LANG = /^(?:ar|he|fa|ur|yi|ps|sd|ug)(?:-|$)/i;
 const PUB_KEYS = ["date", "pubDate", "pubDatetime", "publishedAt"];
 const MOD_KEYS = ["updated", "updatedAt", "updatedDate", "modDatetime", "lastmod"];
 const BUILD_CTX = Symbol.for("bloodjet.build");
@@ -408,7 +407,9 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
         const title = strField(d, "title");
         const description = strField(d, "description", "summary");
         const lang = strField(d, "lang");
-        const dirAttr = strField(d, "dir") ?? (lang && RTL_LANG.test(lang) ? "rtl" : undefined);
+        const rawDir = strField(d, "dir");
+        const dirAttr =
+          rawDir === "ltr" || rawDir === "rtl" || rawDir === "auto" ? rawDir : lang ? inferTextDir(lang) : undefined;
         const pub = pickDate(d, PUB_KEYS);
         const mod = pickDate(d, MOD_KEYS);
         const tags = Array.isArray(d.tags) ? d.tags.map(String) : undefined;
@@ -441,6 +442,7 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
           title,
           description,
           lang,
+          dir: dirAttr,
           canonical: strField(d, "canonical", "canonicalURL"),
           robots: hidden ? { index: false } : undefined,
           openGraph: og,

@@ -265,13 +265,21 @@ export async function importSiteEntry(directory: string, validate = false) {
   const resolved = resolveSiteEntry(directory);
   enableJsxPrecompile();
   enableReactCompat(resolved.root);
-  let site: Site = {};
-  if (resolved.entry) {
-    const raw: unknown = (await import(resolved.entry)).default;
-    if (validate) assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
-    site = (raw ?? {}) as Site;
+  const key = Symbol.for("bloodjet.build");
+  const g = globalThis as Record<symbol, unknown>;
+  const prev = g[key] as { root?: string; dev?: boolean } | undefined;
+  g[key] = { root: resolved.root, dev: Boolean(prev?.dev) };
+  try {
+    let site: Site = {};
+    if (resolved.entry) {
+      const raw: unknown = (await import(resolved.entry)).default;
+      if (validate) assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
+      site = (raw ?? {}) as Site;
+    }
+    return { ...resolved, site };
+  } finally {
+    g[key] = prev;
   }
-  return { ...resolved, site };
 }
 
 export async function loadSite(directory: string, dev = false) {

@@ -295,6 +295,20 @@ export interface ResolvedMetadata {
 }
 
 const CTRL = /[\x00-\x1f\x7f]/;
+const RTL_LANG_RE = /^(?:ar|he|iw|fa|ur|dv|ckb|ps|yi|syr|nqo|sd|ug|ks)(?:[-_]|$)/i;
+const RTL_SCRIPT_RE = /^(?:Arab|Hebr|Syrc|Thaa|Nkoo|Adlm|Rohg)$/i;
+const SCRIPT_TAG_RE = /[-_][a-z]{4}(?:[-_]|$)/i;
+
+/** Infer "rtl" for RTL languages and scripts (e.g. "ar", "he-IL", "az-Arab"), otherwise undefined. */
+export function inferTextDir(lang: string): "rtl" | undefined {
+  if (!lang) return undefined;
+  if (!SCRIPT_TAG_RE.test(lang) && RTL_LANG_RE.test(lang)) return "rtl";
+  try {
+    const script = new Intl.Locale(lang.replaceAll("_", "-")).maximize().script;
+    if (script && RTL_SCRIPT_RE.test(script)) return "rtl";
+  } catch {}
+  return undefined;
+}
 const asList = <T>(v: T | readonly T[] | undefined): T[] =>
   v === undefined ? [] : Array.isArray(v) ? [...v] : [v as T];
 const esc = (v: string) => (v ? Bun.escapeHTML(v) : "");
@@ -388,7 +402,14 @@ export function resolveMetadata(opts: {
       }
     }
     if (l.description !== undefined) description = l.description;
-    if (l.lang !== undefined) lang = l.lang;
+    if (l.lang !== undefined) {
+      lang = l.lang;
+      if (l.dir === undefined) {
+        const inferred = inferTextDir(l.lang);
+        if (inferred) dir = inferred;
+        else if (dir === "rtl") dir = undefined;
+      }
+    }
     if (l.dir !== undefined) dir = l.dir;
     if (l.canonical !== undefined) canonical = l.canonical;
     if (l.robots !== undefined) robotsRaw = l.robots;
