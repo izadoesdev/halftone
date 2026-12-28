@@ -234,11 +234,9 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
   await write("site.tsx", source);
   const server = dev(root, 0);
   try {
-    let build = "";
     for (const path of ["/", "/live/"]) {
       const res = await fetch(new URL(path, server.url));
       expect(await res.text()).toContain('src="/_bloodjet/dev.js"');
-      build = res.headers.get("server-timing")!;
     }
     const url = new URL("/_bloodjet/dev.js", server.url);
     const open = (origin: string) => {
@@ -247,24 +245,34 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
       socket.onmessage = ({ data }) => messages.push(JSON.parse(data));
       return { socket, messages };
     };
-    const until = async (ready: () => boolean) => {
-      for (let i = 0; i < 100 && !ready(); i++) await Bun.sleep(30);
-      expect(ready()).toBe(true);
+    const until = async (ready: () => boolean | Promise<boolean>) => {
+      for (let i = 0; i < 100; i++) {
+        if (await ready()) return;
+        await Bun.sleep(30);
+      }
+      throw new Error(`Tab only received ${JSON.stringify(messages)}`);
     };
+    const servesLatest = async () => {
+      const timing = (await fetch(server.url)).headers.get("server-timing");
+      return timing === `bloodjet;desc="${messages.at(-1)?.id}"`;
+    };
+    const errors = () => messages.filter((message) => message.error);
     const stranger = open("https://evil.example");
     const { socket, messages } = open(url.origin);
-    await until(() => messages.length === 1);
-    const first = messages[0].id;
-    expect(build).toBe(`bloodjet;desc="${first}"`);
+    // macOS can report the save from before the server started, which rebuilds once more.
+    await until(servesLatest);
+    await Bun.sleep(300);
+    await until(servesLatest);
+    const first = messages.at(-1)!.id;
     await write("site.tsx", "export default {");
-    await until(() => messages.length === 2);
-    expect(messages[1].error).toContain("site.tsx");
+    await until(() => errors().length > 0);
+    expect(errors()[0].error).toContain("site.tsx");
     await Bun.sleep(700);
-    expect(messages).toHaveLength(2);
+    expect(errors()).toHaveLength(1);
     expect(log).toHaveBeenCalledTimes(1);
     await write("site.tsx", source.replace("Ready", "Fixed"));
-    await until(() => messages.length === 3);
-    expect(messages[2].id).not.toBe(first);
+    await until(servesLatest);
+    expect(messages.at(-1)!.id).not.toBe(first);
     expect(stranger.messages).toEqual([]);
     socket.close();
   } finally {
