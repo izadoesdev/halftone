@@ -894,7 +894,10 @@ test("200 mixed edits match fresh build, live open page & flat memory", async ()
         if (i % 50 === 0) {
           await assertSnapshotMatchesFreshBuild(dir, snap.files);
           if (cdp) {
-            await cdp.waitFor(`document.querySelector("#art")?.textContent === "Checkpoint ${i}"`);
+            await cdp.waitFor(
+              `document.querySelector("#art")?.textContent === "Checkpoint ${i}" && ` +
+                `document.querySelector("#i1")?.textContent === "v${i - 7}:shared-${i - 6}:0"`,
+            );
             const openArt = await cdp.evalJs<string>('document.querySelector("#art")?.textContent');
             const openLbl = await cdp.evalJs<string>('document.querySelector("#lbl")?.textContent');
             const openIsl = await cdp.evalJs<string>('document.querySelector("#i1")?.textContent');
@@ -911,7 +914,10 @@ test("200 mixed edits match fresh build, live open page & flat memory", async ()
     const finalSnap = await site.load();
     await assertSnapshotMatchesFreshBuild(dir, finalSnap.files);
     if (cdp) {
-      await cdp.waitFor('document.querySelector("#art")?.textContent === "Checkpoint 200"');
+      await cdp.waitFor(
+        'document.querySelector("#art")?.textContent === "Checkpoint 200" && ' +
+          'document.querySelector("#i1")?.textContent === "v193:shared-194:0"',
+      );
       const openArt = await cdp.evalJs<string>('document.querySelector("#art")?.textContent');
       const openLbl = await cdp.evalJs<string>('document.querySelector("#lbl")?.textContent');
       const openIsl = await cdp.evalJs<string>('document.querySelector("#i1")?.textContent');

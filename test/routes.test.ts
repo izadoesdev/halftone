@@ -206,8 +206,9 @@ test("live file pages and layouts hydrate load, visible, idle, and only islands 
         returnByValue: true,
         expression: `(async () => {
           const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-          for (let i = 0; i < 30 && !document.getElementById("btn-only"); i++) await wait(50);
-          for (const id of ["btn-layout", "btn-load", "btn-visible", "btn-idle", "btn-only"]) {
+          const ids = ["btn-layout", "btn-load", "btn-visible", "btn-idle", "btn-only"];
+          for (let i = 0; i < 60 && !ids.every((id) => document.getElementById(id)?.__e); i++) await wait(50);
+          for (const id of ids) {
             document.getElementById(id)?.click();
           }
           await wait(100);
