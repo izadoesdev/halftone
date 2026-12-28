@@ -224,6 +224,37 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
     changed = new Set<string>();
     return updates;
   };
+  poll.recheck = (paths: Iterable<string>): Set<string> => {
+    const updates = new Set<string>();
+    for (const path of paths) {
+      const input = inputs.get(path);
+      if (!input || input.children) return poll();
+      const current = statSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!current || current.isDirectory()) return poll();
+      const old = input.stat;
+      const statSame =
+        old?.ino === current.ino &&
+        old?.size === current.size &&
+        old?.nlink === current.nlink &&
+        old?.mode === current.mode &&
+        old?.mtimeNs === current.mtimeNs &&
+        old?.ctimeNs === current.ctimeNs;
+      input.stat = current;
+      if (!statSame) {
+        if (isWin) input.hash = fileHash(path);
+        updates.add(path);
+      } else if (isWin) {
+        const h = fileHash(path);
+        if (h !== input.hash) {
+          input.hash = h;
+          updates.add(path);
+        }
+      }
+    }
+    for (const p of changed) updates.add(p);
+    if (changed.size) changed = new Set<string>();
+    return updates;
+  };
   return poll;
 }
 
@@ -743,7 +774,7 @@ export function devSite(
         syncImportedDbs();
         const obs = await getObs?.(observability);
         const routes = await graph.run(serverRoutes, root, files, true, undefined, obs, loadedOut.value);
-        changed = fastHit && !poll.hasHinted() ? new Set<string>() : poll();
+        changed = fastHit && !poll.hasHinted() ? poll.recheck(fastHit) : poll();
         valid = true;
         if (changed.size) {
           fastHit = null;
@@ -963,8 +994,10 @@ export function devSite(
         return current?.files.get(path) ?? previous.get(path);
     },
     build: () => (failure ? "" : (current?.id ?? "")),
-    load: (priority?: ReadonlySet<string>) =>
-      (pending ??= refresh(true, false, priority).finally(() => (pending = undefined))),
+    load: async (priority?: ReadonlySet<string>) => {
+      if (pending) await pending.catch(() => {});
+      return (pending ??= refresh(true, false, priority).finally(() => (pending = undefined)));
+    },
     isIgnored: (path: string) => isIgnoredDevPath(path, distDir, false, isImported),
     touch: (path: string) => {
       bgGen++;
