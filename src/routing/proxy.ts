@@ -221,7 +221,7 @@ export function resolveClient(req: Request, peerIp: string | undefined, trusted:
         const hop = items[idx]!;
         const p = hop.proto?.toLowerCase();
         if (p === "http" || p === "https") proto = p;
-        if (hop.host && isValidHost(hop.host)) host = hop.host;
+        if (trusted.trustHost && hop.host && isValidHost(hop.host)) host = hop.host;
       }
     }
     return { ip, proto, host, origin: `${proto}://${host}` };

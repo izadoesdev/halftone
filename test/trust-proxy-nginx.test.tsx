@@ -80,9 +80,16 @@ test("resolveClient ignores Forwarded, X-Real-IP, X-Forwarded-Host, and X-Forwar
     origin: "https://app.example.com",
   });
 
-  // 4) Explicit opt-in to RFC 7239 Forwarded parses Forwarded ONLY (and rejects short chains for proto/host too).
+  // 4) Explicit opt-in to RFC 7239 Forwarded parses Forwarded ONLY (host= requires host: true; rejects short chains).
   const fwdHops1 = compileTrustProxy({ hops: 1, header: "forwarded" })!;
   expect(resolveClient(reqWithAll, "127.0.0.1", fwdHops1)).toEqual({
+    ip: "1.2.3.4",
+    proto: "http",
+    host: "app.example.com",
+    origin: "http://app.example.com",
+  });
+  const fwdHops1Host = compileTrustProxy({ hops: 1, header: "forwarded", host: true })!;
+  expect(resolveClient(reqWithAll, "127.0.0.1", fwdHops1Host)).toEqual({
     ip: "1.2.3.4",
     proto: "http",
     host: "spoof.attacker:8443",

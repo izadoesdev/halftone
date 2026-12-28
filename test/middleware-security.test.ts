@@ -564,7 +564,7 @@ test("unified Site.trustProxy: hops, named header, CIDRs, { cidrs, header }, Env
 
   const hops1 = compileTrustProxy(1)!,
     hops1Host = compileTrustProxy({ hops: 1, host: true })!,
-    hops1Fwd = compileTrustProxy({ hops: 1, header: "forwarded" })!,
+    hops1Fwd = compileTrustProxy({ hops: 1, header: "forwarded", host: true })!,
     hops2 = compileTrustProxy(2)!;
   expect(
     resolveClient(
