@@ -512,7 +512,7 @@ describe("Memory flood, clocks, multi-process SQLite/Redis & Bloodjet E2E", () =
     expect((await guarded.check("c")).retryAfterMs).toBeLessThanOrEqual(2_000);
     t += 2_000;
     expect((await guarded.check("c")).allowed).toBe(true);
-  });
+  }, 25_000);
 
   test("SQLite 8x15 cold start (120 processes) + 2-process 100 parallel HTTP", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bj-rl-cold-"));

@@ -1186,7 +1186,7 @@ export async function publish(
       }
       if (!moved) {
         await cp(dist, temp + "-previous", { recursive: true, force: true });
-        await rm(dist, { recursive: true, force: true }).catch(() => {});
+        if (process.platform !== "win32") await rm(dist, { recursive: true, force: true }).catch(() => {});
       }
     }
     try {
@@ -1194,7 +1194,14 @@ export async function publish(
     } catch (error) {
       const code = (error as Bun.SystemError)?.code;
       if ((code === "EPERM" || code === "EBUSY" || code === "ENOTEMPTY") && process.platform === "win32") {
-        await Promise.all([...files].map(([name, data]) => Bun.write(dist + name, data)));
+        await Promise.all(
+          [...files].map(([name, data]) =>
+            Bun.write(dist + name, data).catch(async (e) => {
+              if (name.startsWith(config.localAssetPrefix) && (await Bun.file(dist + name).exists())) return;
+              throw e;
+            }),
+          ),
+        );
         if (!files.has(manifestPath)) await Bun.write(dist + manifestPath, "");
       } else {
         if (replace) await rename(temp + "-previous", dist);
