@@ -904,3 +904,35 @@ test.skipIf(!HAS_CHROME)(
   },
   45_000,
 );
+
+test.skipIf(!HAS_CHROME)(
+  "browser check: GET search form navigating on submit never crashes diffFromMark on null markedSnapshot",
+  async () => {
+    await write("public/favicon.ico", new Uint8Array([0, 0, 1, 0]));
+    await write(
+      "site.tsx",
+      `import type { Site } from ${BJ};
+      export default {
+        meta: { title: "Shop", description: "Catalog search" },
+        pages: [{
+          path: "/",
+          meta: { title: "Catalog", description: "Shop catalog" },
+          render: ({ searchParams }) => (
+            <main>
+              <h1>Catalog</h1>
+              <form method="get" action="/" role="search">
+                <label for="q">Search</label>
+                <input id="q" name="q" type="search" value={String(searchParams.q ?? "")} />
+                <button type="submit">Find</button>
+              </form>
+              <p>Query: {String(searchParams.q ?? "all")}</p>
+            </main>
+          ),
+        }],
+      } satisfies Site;`,
+    );
+    await publish(root);
+    const report = await auditSite(root, { browser: true });
+    expect(report.errors).toBe(0);
+  },
+);

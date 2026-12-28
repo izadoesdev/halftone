@@ -437,6 +437,7 @@ export async function diffFromMark(
   controlsId?: string,
   bottom?: number,
 ): Promise<DiffResult> {
+  if (!markedSnapshot) return { moves: [], openedOverlays: [] };
   const trigger = triggerSel ? query(triggerSel) : null;
   const own = kind === "open" ? new Set<Element>(queryAll(OVERLAY_SEL)) : undefined;
   if (own && trigger) {
