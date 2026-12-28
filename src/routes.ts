@@ -44,11 +44,21 @@ export interface FileEndpoint {
   originCheck?: boolean | readonly string[];
 }
 
+export interface LazyFileRoutes {
+  remainingCount: () => number;
+  discoveredPaths: readonly string[];
+  discoveredEndpoints: readonly string[];
+  ensurePath: (effPath: string) => Promise<{ pages: Page[]; endpoints: FileEndpoint[]; matched: boolean }>;
+  compileBatch: (limit: number) => Promise<{ pages: Page[]; endpoints: FileEndpoint[]; done: boolean }>;
+  finalize: () => void;
+}
+
 export interface CompiledFileRoutes {
   pages: Page[];
   endpoints: FileEndpoint[];
   manifest: RouteManifest;
   modeReasons: Map<string, string>;
+  lazy?: LazyFileRoutes;
 }
 
 type ErrorCode = "401" | "403" | "404" | "500";
@@ -551,9 +561,31 @@ function createLivePage(
 // Main Entrypoint: compileFileRoutes
 // ---------------------------------------------------------------------------
 
+function matchNodeSegments(segments: readonly RouteSegment[], pathParts: readonly string[]): boolean {
+  const walk = (si: number, pi: number): boolean => {
+    if (si === segments.length) return pi === pathParts.length;
+    const seg = segments[si]!;
+    if (seg.kind === "static") {
+      if (pi >= pathParts.length) return false;
+      return normalizeNfc(pathParts[pi]!) === normalizeNfc(seg.value) && walk(si + 1, pi + 1);
+    }
+    if (seg.kind === "dynamic") {
+      return pi < pathParts.length && pathParts[pi]!.length > 0 && walk(si + 1, pi + 1);
+    }
+    if (seg.kind === "optional") {
+      return (pi < pathParts.length && pathParts[pi]!.length > 0 && walk(si + 1, pi + 1)) || walk(si + 1, pi);
+    }
+    if (seg.kind === "catchAll") {
+      return pi < pathParts.length && si === segments.length - 1;
+    }
+    return si === segments.length - 1;
+  };
+  return walk(0, 0);
+}
+
 export async function compileFileRoutes(
   root: string,
-  options?: { trailingSlash?: boolean; basePath?: string },
+  options?: { trailingSlash?: boolean; basePath?: string; priorityPaths?: ReadonlySet<string> },
 ): Promise<CompiledFileRoutes> {
   const trailingSlash = options?.trailingSlash ?? true;
   const basePath = options?.basePath ?? "";
@@ -578,10 +610,14 @@ export async function compileFileRoutes(
   const orderedLayouts: { order: number; layout: { id: string; scope: string; file: string } }[] = [];
   const orderedClaims: { order: number; sub: number; path: string; file: string }[] = [];
   const nodeOrder = new Map<DirectoryNode, number>();
+  const nodeParent = new Map<DirectoryNode, DirectoryNode>();
+  const allNodes: DirectoryNode[] = [];
   let nextOrder = 1;
-  const assignOrder = (n: DirectoryNode) => {
+  const assignOrder = (n: DirectoryNode, parent?: DirectoryNode) => {
     nodeOrder.set(n, nextOrder++);
-    for (const c of n.children) assignOrder(c);
+    if (parent) nodeParent.set(n, parent);
+    allNodes.push(n);
+    for (const c of n.children) assignOrder(c, n);
   };
 
   const candidates: CandidateRouteFile[] = [];
@@ -714,221 +750,483 @@ export async function compileFileRoutes(
     ["forbidden", "403", "Forbidden", "forbidden"],
   ] as const;
 
-  const compileNode = async (node: DirectoryNode, parent: InheritedScope): Promise<void> => {
-    let currentLayouts = parent.layouts;
-    if (node.files.layout) {
-      const mod = (await import(node.files.layout)) as { default?: unknown; meta?: Metadata };
-      const id = relPath(node.files.layout);
-      validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
-      if (typeof mod.default !== "function") {
-        throw new Error(`Layout "${id}" must default-export a component`);
+  const scopeMemo = new Map<DirectoryNode, Promise<{ scope: InheritedScope; boundaries: Record<string, string> }>>();
+  const rootErrorPages: Page[] = [];
+  const getScope = (node: DirectoryNode): Promise<{ scope: InheritedScope; boundaries: Record<string, string> }> => {
+    let p = scopeMemo.get(node);
+    if (p) return p;
+    p = (async () => {
+      const parentNode = nodeParent.get(node);
+      const parent: InheritedScope = parentNode ? (await getScope(parentNode)).scope : { layouts: [] };
+      const prevLen = orderedPages.length;
+      let currentLayouts = parent.layouts;
+      if (node.files.layout) {
+        const mod = (await import(node.files.layout)) as { default?: unknown; meta?: Metadata };
+        const id = relPath(node.files.layout);
+        validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
+        if (typeof mod.default !== "function") {
+          throw new Error(`Layout "${id}" must default-export a component`);
+        }
+        const component = mod.default as Layout;
+        if (mod.meta) component.meta = mod.meta;
+        orderedLayouts.push({
+          order: nodeOrder.get(node)!,
+          layout: { id, scope: formatRoutePath(node.segments, trailingSlash), file: id },
+        });
+        currentLayouts = [...parent.layouts, { id, file: node.files.layout, component }];
       }
-      const component = mod.default as Layout;
-      if (mod.meta) component.meta = mod.meta;
-      orderedLayouts.push({
-        order: nodeOrder.get(node)!,
-        layout: { id, scope: formatRoutePath(node.segments, trailingSlash), file: id },
-      });
-      currentLayouts = [...parent.layouts, { id, file: node.files.layout, component }];
-    }
 
-    const scope: InheritedScope = { ...parent, layouts: currentLayouts };
-    if (node.files.error) {
-      scope.error = {
-        id: relPath(node.files.error),
-        file: node.files.error,
-        component: await loadComponent(node.files.error, "Error"),
+      const scope: InheritedScope = { ...parent, layouts: currentLayouts };
+      if (node.files.error) {
+        scope.error = {
+          id: relPath(node.files.error),
+          file: node.files.error,
+          component: await loadComponent(node.files.error, "Error"),
+        };
+        if (node.isRoot) {
+          await compileRootError(node.files.error, "500", currentLayouts, "Internal Server Error", true);
+        }
+      }
+      for (const [key, code, title, field] of statusFiles) {
+        const file = node.files[key];
+        if (!file) continue;
+        if (node.isRoot) {
+          await compileRootError(file, code, currentLayouts, title, false);
+        } else {
+          scope[field] = { id: relPath(file), file, component: await loadComponent(file, key) };
+        }
+      }
+
+      const boundaries = {
+        ...(scope.error ? { error: scope.error.id } : {}),
+        ...(scope.notFound ? { notFound: scope.notFound.id } : {}),
+        ...(scope.unauthorized ? { unauthorized: scope.unauthorized.id } : {}),
+        ...(scope.forbidden ? { forbidden: scope.forbidden.id } : {}),
       };
-      if (node.isRoot) {
-        await compileRootError(node.files.error, "500", currentLayouts, "Internal Server Error", true);
+      if (node.isRoot && orderedPages.length > prevLen) {
+        for (let i = prevLen; i < orderedPages.length; i++) rootErrorPages.push(orderedPages[i]!.page);
       }
-    }
-    for (const [key, code, title, field] of statusFiles) {
-      const file = node.files[key];
-      if (!file) continue;
-      if (node.isRoot) {
-        await compileRootError(file, code, currentLayouts, title, false);
-      } else {
-        scope[field] = { id: relPath(file), file, component: await loadComponent(file, key) };
-      }
-    }
-
-    const boundaries = {
-      ...(scope.error ? { error: scope.error.id } : {}),
-      ...(scope.notFound ? { notFound: scope.notFound.id } : {}),
-      ...(scope.unauthorized ? { unauthorized: scope.unauthorized.id } : {}),
-      ...(scope.forbidden ? { forbidden: scope.forbidden.id } : {}),
-    };
-
-    if (node.files.page) {
-      const pageFile = node.files.page;
-      const rel = relPath(pageFile);
-      const mod = (await import(pageFile)) as PageModule;
-      validatePageExports(mod as Record<string, unknown>, rel, HTTP_METHODS);
-      if (mod.default === undefined && mod.render === undefined) {
-        throw new Error(`Page "${rel}" must export default or render`);
-      }
-      const urlPath = formatRoutePath(node.segments, trailingSlash);
-      if (urlPath.startsWith("/api/")) {
-        throw new Error(`Page "${rel}" cannot live under /api/ (use route.ts for API endpoints)`);
-      }
-      if (
-        node.segments.length === 1 &&
-        node.segments[0].kind === "static" &&
-        RESERVED_ERROR_NAMES.has(node.segments[0].value)
-      ) {
-        throw new Error(`Page "${rel}" uses reserved error path "${urlPath}"`);
-      }
-
-      const resolvedLayout = resolvePageLayouts(mod.layout, scope.layouts, rel);
-      const hasDynamic = node.segments.some((s) => s.kind !== "static");
-      const defaultFn = typeof mod.default === "function" ? (mod.default as (...a: unknown[]) => unknown) : undefined;
-      const hasRender = typeof mod.render === "function";
-      const invoke = (req: Request, ctx: Context) =>
-        hasRender ? mod.render!(req, ctx) : defaultFn ? defaultFn(req, ctx) : mod.default;
-
-      const sourceFiles = [
-        pageFile,
-        ...resolvedLayout.files,
-        ...(scope.error ? [scope.error.file] : []),
-        ...(scope.notFound ? [scope.notFound.file] : []),
-        ...(scope.unauthorized ? [scope.unauthorized.file] : []),
-        ...(scope.forbidden ? [scope.forbidden.file] : []),
-      ];
-
-      let staticPaths: string[] | undefined;
-      let mode: "static" | "live" = "static";
-      let modeReason = "static";
-
-      const ord = nodeOrder.get(node)!;
-      let sub = 0;
-      if (typeof mod.staticParams === "function") {
-        if (!hasDynamic) {
-          throw new Error(`"${rel}" exports staticParams() without dynamic segments`);
-        }
-        const rawList = await mod.staticParams();
-        if (!Array.isArray(rawList)) {
-          throw new Error(`staticParams() in "${rel}" must return an array`);
-        }
-        staticPaths = [];
-        for (const item of rawList) {
-          if (!item || typeof item !== "object" || Array.isArray(item)) {
-            throw new Error(`staticParams() in "${rel}" must return plain param objects`);
-          }
-          const { concretePath, params } = materializeStaticParam(
-            node.segments,
-            item as Record<string, unknown>,
-            trailingSlash,
-            rel,
-          );
-          const sIdx = sub++;
-          recordClaim(ord, sIdx, concretePath, rel);
-          staticPaths.push(concretePath);
-          const req = new Request("http://bloodjet.local" + encodeURI(concretePath));
-          const ctx = { params, cookies: new Bun.CookieMap(), locals: {} } as unknown as Context;
-          const reply = await invoke(req, ctx);
-          if (reply instanceof Response || typeof reply === "symbol") {
-            throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
-          }
-          orderedPages.push({
-            order: ord,
-            sub: sIdx,
-            page: createStaticPage(concretePath, mod, reply, params, resolvedLayout.layout),
-          });
-          modeReasons.set(concretePath, "static: staticParams");
-        }
-        if (mod.dynamicParams !== false && mod.live !== false) {
-          const sIdx = sub++;
-          recordClaim(ord, sIdx, urlPath, rel);
-          orderedPages.push({
-            order: ord,
-            sub: sIdx,
-            page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
-          });
-          mode = "live";
-          modeReason = "live: dynamic";
-          modeReasons.set(urlPath, modeReason);
-        } else {
-          modeReason = "static: staticParams";
-        }
-      } else {
-        const classified = classifyPageMode(mod, hasDynamic, defaultFn, rel);
-        modeReason = classified.reason;
-        const sIdx = sub++;
-        recordClaim(ord, sIdx, urlPath, rel);
-        if (classified.isLive) {
-          mode = "live";
-          orderedPages.push({
-            order: ord,
-            sub: sIdx,
-            page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
-          });
-        } else {
-          const reply = defaultFn ? defaultFn() : mod.default;
-          orderedPages.push({
-            order: ord,
-            sub: sIdx,
-            page: createStaticPage(urlPath, mod, reply, {}, resolvedLayout.layout),
-          });
-        }
-        modeReasons.set(urlPath, modeReason);
-      }
-
-      const methods = mod.action ? ["GET", "POST"] : ["GET"];
-      recordManifest(
-        urlPath,
-        "page",
-        mode,
-        modeReason,
-        node.segments,
-        resolvedLayout.ids,
-        boundaries,
-        methods,
-        rel,
-        staticPaths,
-      );
-    }
-
-    if (node.files.route) {
-      const routeFile = node.files.route;
-      const rel = relPath(routeFile);
-      const mod = (await import(routeFile)) as Record<string, unknown>;
-      assertEndpointMethodNames(Object.keys(mod), rel, typeof mod.default === "function");
-      const handlers: FileEndpoint["handlers"] = {};
-      const allowed: string[] = [];
-      for (const verb of HTTP_METHODS) {
-        if (mod[verb] === undefined) continue;
-        if (typeof mod[verb] !== "function") {
-          throw new Error(`Route handler "${rel}" exported non-function "${verb}"`);
-        }
-        handlers[verb] = mod[verb] as FileEndpoint["handlers"][HttpMethod];
-        allowed.push(verb);
-      }
-      if (allowed.length === 0) {
-        throw new Error(`Route handler "${rel}" must export at least one HTTP method`);
-      }
-      if (handlers.GET) allowed.push("HEAD");
-      const endpointPath = formatRoutePath(node.segments, false, true);
-      const epOrd = nodeOrder.get(node)!;
-      recordClaim(epOrd, 100_000, endpointPath, rel);
-      orderedEndpoints.push({
-        order: epOrd,
-        ep: {
-          path: endpointPath,
-          routePath: toLiveSyntax(endpointPath),
-          handlers,
-          allow: allowed.join(", "),
-          sourceFile: routeFile,
-          originCheck: mod.originCheck as boolean | readonly string[] | undefined,
-        },
-      });
-      recordManifest(endpointPath, "endpoint", "live", "live: endpoint", node.segments, [], {}, allowed, rel);
-    }
-
-    await Promise.all(node.children.map((child) => compileNode(child, scope)));
+      return { scope, boundaries };
+    })();
+    scopeMemo.set(node, p);
+    return p;
   };
 
-  await compileNode(rootNode, { layouts: [] });
+  const nodeMemo = new Map<DirectoryNode, Promise<{ pages: Page[]; endpoints: FileEndpoint[] }>>();
+  const compileSingleNode = (node: DirectoryNode): Promise<{ pages: Page[]; endpoints: FileEndpoint[] }> => {
+    let p = nodeMemo.get(node);
+    if (p) return p;
+    p = (async () => {
+      const nodePages: Page[] = [];
+      const nodeEndpoints: FileEndpoint[] = [];
+      const pushPage = (entry: { order: number; sub: number; page: Page }) => {
+        orderedPages.push(entry);
+        nodePages.push(entry.page);
+      };
+      const pushEndpoint = (entry: { order: number; ep: FileEndpoint }) => {
+        orderedEndpoints.push(entry);
+        nodeEndpoints.push(entry.ep);
+      };
+      if (!node.files.page && !node.files.route) {
+        if (node.isRoot) await getScope(node);
+        return { pages: nodePages, endpoints: nodeEndpoints };
+      }
+      const { scope, boundaries } = await getScope(node);
+      if (node.files.page) {
+        const pageFile = node.files.page;
+        const rel = relPath(pageFile);
+        const mod = (await import(pageFile)) as PageModule;
+        validatePageExports(mod as Record<string, unknown>, rel, HTTP_METHODS);
+        if (mod.default === undefined && mod.render === undefined) {
+          throw new Error(`Page "${rel}" must export default or render`);
+        }
+        const urlPath = formatRoutePath(node.segments, trailingSlash);
+        if (urlPath.startsWith("/api/")) {
+          throw new Error(`Page "${rel}" cannot live under /api/ (use route.ts for API endpoints)`);
+        }
+        if (
+          node.segments.length === 1 &&
+          node.segments[0].kind === "static" &&
+          RESERVED_ERROR_NAMES.has(node.segments[0].value)
+        ) {
+          throw new Error(`Page "${rel}" uses reserved error path "${urlPath}"`);
+        }
+
+        const resolvedLayout = resolvePageLayouts(mod.layout, scope.layouts, rel);
+        const hasDynamic = node.segments.some((s) => s.kind !== "static");
+        const defaultFn = typeof mod.default === "function" ? (mod.default as (...a: unknown[]) => unknown) : undefined;
+        const hasRender = typeof mod.render === "function";
+        const invoke = (req: Request, ctx: Context) =>
+          hasRender ? mod.render!(req, ctx) : defaultFn ? defaultFn(req, ctx) : mod.default;
+
+        const sourceFiles = [
+          pageFile,
+          ...resolvedLayout.files,
+          ...(scope.error ? [scope.error.file] : []),
+          ...(scope.notFound ? [scope.notFound.file] : []),
+          ...(scope.unauthorized ? [scope.unauthorized.file] : []),
+          ...(scope.forbidden ? [scope.forbidden.file] : []),
+        ];
+
+        let staticPaths: string[] | undefined;
+        let mode: "static" | "live" = "static";
+        let modeReason = "static";
+
+        const ord = nodeOrder.get(node)!;
+        let sub = 0;
+        if (typeof mod.staticParams === "function") {
+          if (!hasDynamic) {
+            throw new Error(`"${rel}" exports staticParams() without dynamic segments`);
+          }
+          const rawList = await mod.staticParams();
+          if (!Array.isArray(rawList)) {
+            throw new Error(`staticParams() in "${rel}" must return an array`);
+          }
+          staticPaths = [];
+          for (const item of rawList) {
+            if (!item || typeof item !== "object" || Array.isArray(item)) {
+              throw new Error(`staticParams() in "${rel}" must return plain param objects`);
+            }
+            const { concretePath, params } = materializeStaticParam(
+              node.segments,
+              item as Record<string, unknown>,
+              trailingSlash,
+              rel,
+            );
+            const sIdx = sub++;
+            recordClaim(ord, sIdx, concretePath, rel);
+            staticPaths.push(concretePath);
+            const req = new Request("http://bloodjet.local" + encodeURI(concretePath));
+            const ctx = { params, cookies: new Bun.CookieMap(), locals: {} } as unknown as Context;
+            const reply = await invoke(req, ctx);
+            if (reply instanceof Response || typeof reply === "symbol") {
+              throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
+            }
+            pushPage({
+              order: ord,
+              sub: sIdx,
+              page: createStaticPage(concretePath, mod, reply, params, resolvedLayout.layout),
+            });
+            modeReasons.set(concretePath, "static: staticParams");
+          }
+          if (mod.dynamicParams !== false && mod.live !== false) {
+            const sIdx = sub++;
+            recordClaim(ord, sIdx, urlPath, rel);
+            pushPage({
+              order: ord,
+              sub: sIdx,
+              page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
+            });
+            mode = "live";
+            modeReason = "live: dynamic";
+            modeReasons.set(urlPath, modeReason);
+          } else {
+            modeReason = "static: staticParams";
+          }
+        } else {
+          const classified = classifyPageMode(mod, hasDynamic, defaultFn, rel);
+          modeReason = classified.reason;
+          const sIdx = sub++;
+          recordClaim(ord, sIdx, urlPath, rel);
+          if (classified.isLive) {
+            mode = "live";
+            pushPage({
+              order: ord,
+              sub: sIdx,
+              page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
+            });
+          } else {
+            const reply = defaultFn ? defaultFn() : mod.default;
+            pushPage({
+              order: ord,
+              sub: sIdx,
+              page: createStaticPage(urlPath, mod, reply, {}, resolvedLayout.layout),
+            });
+          }
+          modeReasons.set(urlPath, modeReason);
+        }
+
+        const methods = mod.action ? ["GET", "POST"] : ["GET"];
+        recordManifest(
+          urlPath,
+          "page",
+          mode,
+          modeReason,
+          node.segments,
+          resolvedLayout.ids,
+          boundaries,
+          methods,
+          rel,
+          staticPaths,
+        );
+      }
+
+      if (node.files.route) {
+        const routeFile = node.files.route;
+        const rel = relPath(routeFile);
+        const mod = (await import(routeFile)) as Record<string, unknown>;
+        assertEndpointMethodNames(Object.keys(mod), rel, typeof mod.default === "function");
+        const handlers: FileEndpoint["handlers"] = {};
+        const allowed: string[] = [];
+        for (const verb of HTTP_METHODS) {
+          if (mod[verb] === undefined) continue;
+          if (typeof mod[verb] !== "function") {
+            throw new Error(`Route handler "${rel}" exported non-function "${verb}"`);
+          }
+          handlers[verb] = mod[verb] as FileEndpoint["handlers"][HttpMethod];
+          allowed.push(verb);
+        }
+        if (allowed.length === 0) {
+          throw new Error(`Route handler "${rel}" must export at least one HTTP method`);
+        }
+        if (handlers.GET) allowed.push("HEAD");
+        const endpointPath = formatRoutePath(node.segments, false, true);
+        const epOrd = nodeOrder.get(node)!;
+        recordClaim(epOrd, 100_000, endpointPath, rel);
+        pushEndpoint({
+          order: epOrd,
+          ep: {
+            path: endpointPath,
+            routePath: toLiveSyntax(endpointPath),
+            handlers,
+            allow: allowed.join(", "),
+            sourceFile: routeFile,
+            originCheck: mod.originCheck as boolean | readonly string[] | undefined,
+          },
+        });
+        recordManifest(endpointPath, "endpoint", "live", "live: endpoint", node.segments, [], {}, allowed, rel);
+      }
+      return { pages: nodePages, endpoints: nodeEndpoints };
+    })();
+    nodeMemo.set(node, p);
+    return p;
+  };
+
+  const compileNode = async (node: DirectoryNode): Promise<void> => {
+    await compileSingleNode(node);
+    await Promise.all(node.children.map((child) => compileNode(child)));
+  };
+
+  if (options?.priorityPaths?.size) {
+    // Phase 1 (sync fs only): validate route shapes/clashes & build lookup tables
+    const fsClaimed = new Map<string, { path: string; file: string }>();
+    const fsClaimedCi = new Map<string, { path: string; file: string }>();
+    const fsClaim = (path: string, file: string) => {
+      const shape = routeShape(path);
+      const ex = fsClaimed.get(shape);
+      if (ex) throw new Error(`Clashing routes for "${path}": "${ex.file}" and "${file}"`);
+      const low = normalizeNfc(shape).toLowerCase();
+      const ci = fsClaimedCi.get(low);
+      if (ci) throw new Error(`Case-insensitive route clash: "${ci.path}" (${ci.file}) and "${path}" (${file})`);
+      fsClaimed.set(shape, { path, file });
+      fsClaimedCi.set(low, { path, file });
+    };
+    const discoveredPaths: string[] = [];
+    const discoveredEndpoints: string[] = [];
+    const staticNodes = new Map<string, DirectoryNode[]>();
+    const addStatic = (key: string, node: DirectoryNode) => {
+      const normKey = normalizeNfc(key).replace(/\/+$/, "") || "/";
+      let arr = staticNodes.get(normKey);
+      if (!arr) staticNodes.set(normKey, (arr = []));
+      if (!arr.includes(node)) arr.push(node);
+    };
+    const dynamicNodes: DirectoryNode[] = [];
+    const pendingNodes = new Set<DirectoryNode>();
+
+    if (rootNode.files.error) fsClaim("/500", relPath(rootNode.files.error));
+    for (const [key, code] of statusFiles) {
+      const f = rootNode.files[key];
+      if (f) fsClaim(`/${code}`, relPath(f));
+    }
+
+    for (const node of allNodes) {
+      if (node.files.page || node.files.route) pendingNodes.add(node);
+      const hasDyn = node.segments.some((s) => s.kind !== "static");
+      if (node.files.page) {
+        const rel = relPath(node.files.page);
+        const urlPath = formatRoutePath(node.segments, trailingSlash);
+        if (urlPath.startsWith("/api/")) {
+          throw new Error(`Page "${rel}" cannot live under /api/ (use route.ts for API endpoints)`);
+        }
+        if (
+          node.segments.length === 1 &&
+          node.segments[0]!.kind === "static" &&
+          RESERVED_ERROR_NAMES.has(node.segments[0]!.value)
+        ) {
+          throw new Error(`Page "${rel}" uses reserved error path "${urlPath}"`);
+        }
+        fsClaim(urlPath, rel);
+        discoveredPaths.push(urlPath);
+        if (hasDyn) {
+          if (!dynamicNodes.includes(node)) dynamicNodes.push(node);
+        } else {
+          addStatic(urlPath, node);
+        }
+      }
+      if (node.files.route) {
+        const rel = relPath(node.files.route);
+        const epPath = formatRoutePath(node.segments, false, true);
+        fsClaim(epPath, rel);
+        discoveredEndpoints.push(epPath);
+        if (hasDyn) {
+          if (!dynamicNodes.includes(node)) dynamicNodes.push(node);
+        } else {
+          addStatic(epPath, node);
+        }
+      }
+    }
+
+    const pages: Page[] = [];
+    const endpoints: FileEndpoint[] = [];
+    const layouts: { id: string; scope: string; file: string }[] = [];
+    const manifest: RouteManifest = { version: 1, basePath, trailingSlash, routes, layouts, errorPages };
+    let rootErrorsEmitted = false;
+    let claimsChecked = 0;
+
+    const flushDelta = (addedPages: Page[], addedEndpoints: FileEndpoint[]) => {
+      if (!rootErrorsEmitted && rootErrorPages.length) {
+        rootErrorsEmitted = true;
+        for (const ep of rootErrorPages) {
+          if (!pages.includes(ep)) {
+            pages.push(ep);
+            addedPages.push(ep);
+          }
+        }
+      }
+      for (const p of addedPages) if (!pages.includes(p)) pages.push(p);
+      for (const e of addedEndpoints) if (!endpoints.includes(e)) endpoints.push(e);
+      while (claimsChecked < orderedClaims.length) {
+        const c = orderedClaims[claimsChecked++]!;
+        claimRoute(c.path, c.file);
+      }
+      layouts.length = 0;
+      for (const l of orderedLayouts) layouts.push(l.layout);
+      routes.sort((a, b) => {
+        const rankA = rankSegments(a.segments);
+        const rankB = rankSegments(b.segments);
+        if (rankA !== rankB) return rankA < rankB ? -1 : 1;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+    };
+
+    const matchNodes = (rawPath: string): { nodes: DirectoryNode[]; matched: boolean } => {
+      let clean = rawPath.split("?")[0]!.split("#")[0]!;
+      if (basePath && (clean === basePath || clean.startsWith(basePath + "/"))) {
+        clean = clean.slice(basePath.length) || "/";
+      }
+      try {
+        clean = decodeURIComponent(clean);
+      } catch {}
+      const normKey = normalizeNfc(clean).replace(/\/+$/, "") || "/";
+      const hit: DirectoryNode[] = [];
+      let matched = false;
+      const staticHits = staticNodes.get(normKey);
+      if (staticHits) {
+        matched = true;
+        for (const n of staticHits) if (!hit.includes(n)) hit.push(n);
+      }
+      const parts = normKey === "/" ? [] : normKey.slice(1).split("/");
+      for (const n of dynamicNodes) {
+        if (matchNodeSegments(n.segments, parts)) {
+          matched = true;
+          if (!hit.includes(n)) hit.push(n);
+        }
+      }
+      if (
+        errorPages[normKey.slice(1) as ErrorCode] ||
+        normKey === "/404" ||
+        normKey === "/401" ||
+        normKey === "/403" ||
+        normKey === "/500"
+      ) {
+        matched = true;
+      }
+      return { nodes: hit, matched };
+    };
+
+    const runNodes = async (nodes: readonly DirectoryNode[]) => {
+      const addedPages: Page[] = [];
+      const addedEndpoints: FileEndpoint[] = [];
+      const results = await Promise.all(
+        nodes.map(async (n) => {
+          const res = await compileSingleNode(n);
+          pendingNodes.delete(n);
+          return res;
+        }),
+      );
+      for (const res of results) {
+        addedPages.push(...res.pages);
+        addedEndpoints.push(...res.endpoints);
+      }
+      flushDelta(addedPages, addedEndpoints);
+      return { pages: addedPages, endpoints: addedEndpoints };
+    };
+
+    // Compile root scope (root layout + error/404/401/403 boundaries) + matched priority nodes
+    await getScope(rootNode);
+    const initNodes: DirectoryNode[] = [];
+    for (const p of options.priorityPaths) {
+      for (const n of matchNodes(p).nodes) if (!initNodes.includes(n)) initNodes.push(n);
+    }
+    await runNodes(initNodes);
+
+    const ensurePath = async (effPath: string) => {
+      const { nodes, matched } = matchNodes(effPath);
+      if (!nodes.length) return { pages: [] as Page[], endpoints: [] as FileEndpoint[], matched };
+      const res = await runNodes(nodes);
+      return { ...res, matched: true };
+    };
+
+    const compileBatch = async (limit: number) => {
+      const batch: DirectoryNode[] = [];
+      for (const n of pendingNodes) {
+        batch.push(n);
+        if (batch.length >= limit) break;
+      }
+      if (!batch.length) return { pages: [] as Page[], endpoints: [] as FileEndpoint[], done: true };
+      const res = await runNodes(batch);
+      return { ...res, done: pendingNodes.size === 0 };
+    };
+
+    const finalize = () => {
+      claimedShapes.clear();
+      claimedCaseInsensitive.clear();
+      orderedClaims.sort((a, b) => a.order - b.order || a.sub - b.sub);
+      for (const c of orderedClaims) claimRoute(c.path, c.file);
+      orderedPages.sort((a, b) => a.order - b.order || a.sub - b.sub);
+      orderedEndpoints.sort((a, b) => a.order - b.order);
+      orderedLayouts.sort((a, b) => a.order - b.order);
+      pages.length = 0;
+      for (const x of orderedPages) pages.push(x.page);
+      endpoints.length = 0;
+      for (const x of orderedEndpoints) endpoints.push(x.ep);
+      layouts.length = 0;
+      for (const x of orderedLayouts) layouts.push(x.layout);
+      routes.sort((a, b) => {
+        const rankA = rankSegments(a.segments);
+        const rankB = rankSegments(b.segments);
+        if (rankA !== rankB) return rankA < rankB ? -1 : 1;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+    };
+
+    return {
+      pages,
+      endpoints,
+      modeReasons,
+      manifest,
+      lazy: {
+        remainingCount: () => pendingNodes.size,
+        discoveredPaths,
+        discoveredEndpoints,
+        ensurePath,
+        compileBatch,
+        finalize,
+      },
+    };
+  }
+
+  await compileNode(rootNode);
   orderedClaims.sort((a, b) => a.order - b.order || a.sub - b.sub);
   for (const c of orderedClaims) claimRoute(c.path, c.file);
   orderedPages.sort((a, b) => a.order - b.order || a.sub - b.sub);

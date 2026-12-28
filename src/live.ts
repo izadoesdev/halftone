@@ -1564,6 +1564,7 @@ export async function serverRoutes(
   dev = !!files,
   preloaded?: { site: Site; endpoints?: PreloadedEndpoint[] },
   obs?: ObservabilityRuntime,
+  loadedSite?: Awaited<ReturnType<typeof loadSite>>,
 ) {
   const {
     root: projectRoot,
@@ -1575,7 +1576,7 @@ export async function serverRoutes(
     fileRoutes,
   } = preloaded
     ? { root, srcDir: root, site: preloaded.site, fileRoutes: undefined, ...resolveSiteRuntime(preloaded.site) }
-    : await loadSite(root);
+    : (loadedSite ?? (await loadSite(root)));
   const isDev = dev && !preloaded;
   setCacheStore(site.cache ?? memoryCacheStore());
   if (isDev) setCacheTrace(true);

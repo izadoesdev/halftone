@@ -581,6 +581,13 @@ export const createBuildCache = () => ({
 type BuildCache = ReturnType<typeof createBuildCache>;
 export type LazyBuild = {
   remaining: Set<string>;
+  hasPendingRoutes?: () => boolean;
+  routesVersion?: () => number;
+  liveOutputs?: ReadonlySet<string>;
+  hasAutoIslands?: () => boolean;
+  isLiveOutput?: (output: string) => boolean;
+  awaitPage?: (output: string) => Promise<void> | undefined;
+  ensurePath?: (effPath: string) => Promise<{ matched: boolean; routesChanged: boolean }>;
   ensurePage: (output: string) => Promise<void>;
   finish: (isCancelled: () => boolean) => Promise<boolean>;
 };
@@ -610,9 +617,21 @@ export async function compile(
     lazyOut?: { value?: LazyBuild };
   } = {},
 ): Promise<Files> {
-  const loadedSite = await loadSite(directory, !!cache);
+  const useLazy = Boolean(priorityPaths?.size && lazyOut && cache && !report);
+  const loadedSite = await loadSite(directory, !!cache, useLazy ? priorityPaths : undefined);
   if (loadedOut) loadedOut.value = loadedSite;
-  const { root, entry: siteEntry, srcDir, routesDir, site, config, preview, mwMatches, fileRoutes } = loadedSite;
+  const {
+    root,
+    entry: siteEntry,
+    srcDir,
+    routesDir,
+    site,
+    rawSitePages,
+    config,
+    preview,
+    mwMatches,
+    fileRoutes,
+  } = loadedSite;
   const valMod = await import("./validate");
   if (siteEntry) valMod.validateSiteKeys((await import(siteEntry)).default, siteEntry, Boolean(routesDir));
   const mwProtects = Boolean(site.middleware && !isPublicMiddleware(site.middleware));
@@ -963,7 +982,11 @@ export async function compile(
     config,
     nav: navBuild,
     mwMatches,
-    endpointPaths: [...(fileRoutes?.endpoints.map((e) => e.path) ?? []), ...legacyEps.map((e) => e.routePath)],
+    endpointPaths: [
+      ...(fileRoutes?.lazy ? fileRoutes.lazy.discoveredEndpoints : (fileRoutes?.endpoints.map((e) => e.path) ?? [])),
+      ...legacyEps.map((e) => e.routePath),
+    ],
+    discoveredPaths: fileRoutes?.lazy?.discoveredPaths,
     checkDocTags: valMod.checkNestedDocTags,
     scanCache,
     publicPaths: report ? new Set(files.keys()) : undefined,
@@ -1145,7 +1168,7 @@ export async function compile(
     shapes = new Map<string, string>(),
     ciShapes = new Map<string, string>(),
     patterns: Files = new Map();
-  const validatedPages = site.pages.map((page) => {
+  const registerPage = (page: Page) => {
     const output = filename(page.path);
     const shape = routeShape(page.path);
     const twin = shapes.get(shape);
@@ -1161,18 +1184,28 @@ export async function compile(
     if ((page.action || output.includes("[")) && !page.render)
       throw new Error(`${page.path} needs render to use an action or a [name] segment`);
     return { page, output };
-  });
-  if (publicHtml.length) {
+  };
+  const validatedPages = site.pages.map(registerPage);
+  const checkPublicHtmlCollisions = () => {
+    if (!publicHtml.length) return;
     const owned = new Map(
       validatedPages.filter((v) => !v.output.includes("[")).map((v) => [v.output.toLowerCase(), v.page.path]),
     );
+    for (const p of fileRoutes?.lazy?.discoveredPaths ?? []) {
+      if (!p.includes("[")) {
+        try {
+          owned.set(filename(p).toLowerCase(), p);
+        } catch {}
+      }
+    }
     for (const ep of build.endpointPaths) if (!/[[:*]/.test(ep)) owned.set(ep.toLowerCase(), ep);
     for (const p of publicHtml) {
       const low = p.toLowerCase();
       const hit = errorOutputs.has(low) ? low : owned.get(low);
       if (hit) throw new Error(`Public file "${p}" collides with "${hit}". Remove it or use meta.verification.`);
     }
-  }
+  };
+  checkPublicHtmlCollisions();
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
   const outputToPathMap = new Map<string, string>();
@@ -1198,9 +1231,14 @@ export async function compile(
     if (routesDir || legacyEps.length > 0) {
       const { writeRouteTypes } = await import("./typegen");
       const typePaths = [
-        ...(fileRoutes?.manifest.routes
-          .filter((r) => r.kind !== "error")
-          .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
+        ...(fileRoutes?.lazy
+          ? [
+              ...fileRoutes.lazy.discoveredPaths.map((p) => ({ path: p, kind: "page" as const })),
+              ...fileRoutes.lazy.discoveredEndpoints.map((p) => ({ path: p, kind: "endpoint" as const })),
+            ]
+          : (fileRoutes?.manifest.routes
+              .filter((r) => r.kind !== "error")
+              .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? [])),
         ...legacyEps.map((e) => ({ path: e.routePath, kind: "endpoint" as const })),
         ...site.pages.map((p) => ({
           path: p.path,
@@ -1345,6 +1383,7 @@ export async function compile(
   };
 
   const finishTail = async () => {
+    checkPublicHtmlCollisions();
     const autoClients = [...registeredClients.values()].filter(
       (c) =>
         siteRelPath(root, c.path) !== null ||
@@ -1352,7 +1391,8 @@ export async function compile(
         (c.builtin === "realtime" && Boolean(site.realtime)),
     );
     const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
-    const needsAuto = autoClients.length > 0 && (siteHasLive || hasAnyPersonal);
+    const needsAuto =
+      autoClients.length > 0 && (siteHasLive || site.pages.some((p) => Boolean(p.render)) || hasAnyPersonal);
     if (sharedQueue.size > 0 || (!cache && needsAuto)) {
       const nav = !!site.navigation;
       const byKey = new Map<string, string[]>();
@@ -1868,6 +1908,9 @@ export async function compile(
     const norm = (p: string) => {
       let s = p.split("?")[0]!.split("#")[0]!;
       if (config.basePath && s.startsWith(config.basePath)) s = s.slice(config.basePath.length) || "/";
+      try {
+        s = decodeURIComponent(s);
+      } catch {}
       return s;
     };
     const rawWants = [...priorityPaths].map(norm);
@@ -1877,9 +1920,17 @@ export async function compile(
         wanted.add(filename(p));
       } catch {}
     }
-    const priorityEntries = validatedPages.filter((v) => wanted.has(v.output) || Boolean(v.page.render));
-    const restEntries = validatedPages.filter((v) => !wanted.has(v.output) && !v.page.render);
-    if (priorityEntries.length > 0 && restEntries.length > 0) {
+    const lazyRoutes = fileRoutes?.lazy;
+    const priorityEntries = validatedPages.filter(
+      (v) => wanted.has(v.output) || Boolean(v.page.render) || errorOutputs.has(v.output),
+    );
+    const restEntries = validatedPages.filter(
+      (v) => !wanted.has(v.output) && !v.page.render && !errorOutputs.has(v.output),
+    );
+    if (
+      (priorityEntries.length > 0 || (lazyRoutes && lazyRoutes.remainingCount() > 0)) &&
+      (restEntries.length > 0 || (lazyRoutes && lazyRoutes.remainingCount() > 0))
+    ) {
       const syncPartial = () => {
         if (!next) return;
         for (const [k, v] of next.bundles) cache.bundles.set(k, v);
@@ -1923,6 +1974,60 @@ export async function compile(
       const restMap = new Map(restEntries.map((v) => [v.output, v]));
       const remaining = new Set(restMap.keys());
       const inflight = new Map<string, Promise<void>>();
+      const registeredSet = new Set(validatedPages.map((v) => v.output));
+      const liveOutputs = new Set(validatedPages.filter((v) => Boolean(v.page.render)).map((v) => v.output));
+      let routesVer = 0;
+      const pageTasks = new Map<string, Promise<void>>();
+      const addCompiledPages = async (added: readonly Page[]) => {
+        const built: (typeof validatedPages)[number][] = [];
+        const waitTasks: Promise<void>[] = [];
+        for (const p of added) {
+          const out = filename(p.path);
+          const existing = pageTasks.get(out);
+          if (existing) {
+            waitTasks.push(existing);
+            continue;
+          }
+          if (registeredSet.has(out)) continue;
+          registeredSet.add(out);
+          site.pages.push(p);
+          const v = registerPage(p);
+          if (p.render) liveOutputs.add(out);
+          validatedPages.push(v);
+          built.push(v);
+          const task = (async () => {
+            await buildPage(v);
+            await finalizePartial([v]);
+            if (p.render || manifest.routes[out]?.personal) {
+              liveOutputs.add(out);
+              routesVer++;
+            }
+          })();
+          pageTasks.set(out, task);
+          waitTasks.push(task);
+        }
+        if (waitTasks.length) await Promise.all(waitTasks);
+        if (built.length) {
+          if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length) {
+            files.set(manifestPath, textBlob(JSON.stringify(manifest)));
+          }
+          syncPartial();
+        }
+        return built;
+      };
+      const ensurePath = lazyRoutes
+        ? async (effPath: string) => {
+            const prevMan = files.get(manifestPath);
+            const delta = await lazyRoutes.ensurePath(effPath);
+            if (delta.endpoints.length) routesVer++;
+            const built = await addCompiledPages(delta.pages);
+            const routesChanged =
+              delta.endpoints.length > 0 ||
+              built.some((v) => Boolean(v.page.render)) ||
+              files.get(manifestPath) !== prevMan;
+            return { matched: delta.matched, routesChanged };
+          }
+        : undefined;
       const ensurePage = async (output: string) => {
         const pending = inflight.get(output);
         if (pending) return pending;
@@ -1942,6 +2047,27 @@ export async function compile(
         return p;
       };
       const finish = async (isCancelled: () => boolean): Promise<boolean> => {
+        if (lazyRoutes) {
+          while (lazyRoutes.remainingCount() > 0) {
+            if (isCancelled()) return false;
+            const batch = await lazyRoutes.compileBatch(8);
+            if (isCancelled()) return false;
+            if (batch.endpoints.length) routesVer++;
+            await addCompiledPages(batch.pages);
+            if (isCancelled()) return false;
+            await new Promise((r) => setTimeout(r, 0));
+          }
+          if (isCancelled()) return false;
+          lazyRoutes.finalize();
+          // Re-order site.pages & validatedPages into exact deterministic DFS order before finishTail()
+          site.pages = [...fileRoutes!.pages, ...rawSitePages];
+          const byPage = new Map(validatedPages.map((v) => [v.page, v]));
+          validatedPages.length = 0;
+          for (const p of site.pages) {
+            const v = byPage.get(p);
+            if (v) validatedPages.push(v);
+          }
+        }
         while (remaining.size > 0) {
           if (isCancelled()) return false;
           const batch: string[] = [];
@@ -1957,7 +2083,18 @@ export async function compile(
         await finishTail();
         return !isCancelled();
       };
-      lazyOut.value = { remaining, ensurePage, finish };
+      lazyOut.value = {
+        remaining,
+        hasPendingRoutes: lazyRoutes ? () => lazyRoutes.remainingCount() > 0 : undefined,
+        routesVersion: lazyRoutes ? () => routesVer : undefined,
+        liveOutputs,
+        hasAutoIslands: () => registeredClients.size > 0,
+        isLiveOutput: (out: string) => liveOutputs.has(out) || Boolean(manifest.routes[out]?.personal),
+        awaitPage: (out: string) => pageTasks.get(out),
+        ensurePath,
+        ensurePage,
+        finish,
+      };
       return files;
     }
   }

@@ -424,8 +424,20 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const isPagePath =
       Boolean(match(snapshot.routes, effectivePath)?.route.page) ||
       (config.trailingSlash ? effectivePath.endsWith("/") : effectivePath === "/" || !effectivePath.endsWith("/"));
-    const live = site.render(snapshot, effectivePath, effectiveReq, client);
+    let live = site.render(snapshot, effectivePath, effectiveReq, client);
     if (live && !(inspect && isPagePath)) return finish(await live);
+    if (!live && snapshot.liveOutputs?.size) {
+      let decKey = effectivePath;
+      try {
+        decKey = decodeURIComponent(effectivePath);
+      } catch {}
+      const outKey = decKey === "/" ? "/index.html" : decKey.replace(/\/?$/, "/index.html");
+      if (snapshot.liveOutputs.has(outKey) && snapshot.complete) {
+        await snapshot.complete();
+        live = site.render(snapshot, effectivePath, effectiveReq, client);
+        if (live && !(inspect && isPagePath)) return finish(await live);
+      }
+    }
 
     const guard = createStaticGuard(
       config,

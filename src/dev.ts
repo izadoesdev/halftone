@@ -215,6 +215,7 @@ export type Snapshot = {
   css?: [string, string, string?][];
   hmr?: [string, string][];
   hasLlms?: boolean;
+  liveOutputs?: ReadonlySet<string>;
   ensure?: (path: string, req?: Request) => Promise<void>;
   complete?: () => Promise<boolean>;
 };
@@ -698,7 +699,7 @@ export function devSite(
         distDir = config.distDir;
         syncImportedDbs();
         const obs = await getObs?.(observability);
-        const routes = await graph.run(serverRoutes, root, files, true, undefined, obs);
+        const routes = await graph.run(serverRoutes, root, files, true, undefined, obs, loadedOut.value);
         changed = poll();
         valid = true;
         if (changed.size) continue;
@@ -744,6 +745,13 @@ export function devSite(
         if (lazy) {
           let bgPromise: Promise<boolean> | undefined;
           let finished = false;
+          let snapRoutesVer = 0;
+          const syncRoutes = async (force = false) => {
+            const curVer = lazy.routesVersion?.() ?? 0;
+            if (!force && curVer === snapRoutesVer) return;
+            snapRoutesVer = curVer;
+            snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs, loadedOut.value));
+          };
           const isCancelled = () => closed || mySeq !== buildSeq;
           const withGraph = async <T>(fn: () => Promise<T>): Promise<T> => {
             snap.rendering++;
@@ -762,7 +770,9 @@ export function devSite(
               : (bgPromise ??= withGraph(() => lazy.finish(isCancelled)).then(
                   async (ok) => {
                     if (ok && !isCancelled()) {
-                      snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs));
+                      snap.routes = await withGraph(() =>
+                        serverRoutes(root, files, true, undefined, obs, loadedOut.value),
+                      );
                       syncImportedDbs();
                       finished = true;
                       snap.ensure = undefined;
@@ -772,16 +782,21 @@ export function devSite(
                     return ok;
                   },
                   (err) => {
-                    if (!isCancelled()) {
-                      valid = false;
-                      failure = { error: err };
+                    if (isCancelled()) return false;
+                    const newer = poll();
+                    if (newer.size) {
+                      for (const p of newer) poll.touch(p);
+                      return false;
                     }
+                    valid = false;
+                    failure = { error: err };
                     throw err;
                   },
                 ));
           const isDerived = (p: string, req?: Request) =>
             (req && wantsMarkdown(req, detector)) ||
             /\.(?:md|xml)$|^\/(?:llms(?:-full)?\.txt|feed\.json|robots\.txt|manifest\.webmanifest)$/.test(p);
+          snap.liveOutputs = lazy.liveOutputs;
           snap.complete = complete;
           snap.ensure = async (effPath: string, req?: Request) => {
             if (finished) return;
@@ -789,20 +804,72 @@ export function devSite(
               await complete();
               return;
             }
+            let decodedEff = effPath;
+            try {
+              decodedEff = decodeURIComponent(effPath);
+            } catch {}
             let out = "";
             try {
-              out = filename(effPath);
+              out = filename(decodedEff);
             } catch {}
+            if (isCancelled()) return;
+            const ensureLiveMounted = async () => {
+              if (!out || !lazy.isLiveOutput?.(out)) return true;
+              const pendingTask = lazy.awaitPage?.(out);
+              if (pendingTask) await pendingTask;
+              if (isCancelled()) return true;
+              if (!match(snap.routes, effPath)) await syncRoutes(true);
+              return Boolean(match(snap.routes, effPath));
+            };
+            if (lazy.ensurePath && lazy.hasPendingRoutes?.()) {
+              const res = await withGraph(() => lazy.ensurePath!(effPath));
+              if (isCancelled()) return;
+              if (out) {
+                const pendingTask = lazy.awaitPage?.(out);
+                if (pendingTask) await pendingTask;
+              }
+              if (isCancelled()) return;
+              await syncRoutes(res.routesChanged);
+              if (out && lazy.remaining.has(out)) {
+                const prevMan = files.get(manifestPath);
+                await withGraph(() => lazy.ensurePage(out));
+                if (!isCancelled() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
+              }
+              if (!(await ensureLiveMounted())) {
+                await complete();
+                return;
+              }
+              const isLive = Boolean(out && lazy.isLiveOutput?.(out));
+              const matchedRoute = match(snap.routes, effPath);
+              if (matchedRoute?.route.page && lazy.hasAutoIslands?.()) {
+                await complete();
+                return;
+              }
+              if (res.matched && (matchedRoute || (!isLive && out && files.has(out)))) return;
+              await complete();
+              return;
+            }
+            if (out) {
+              const pendingTask = lazy.awaitPage?.(out);
+              if (pendingTask) await pendingTask;
+            }
+            if (isCancelled()) return;
+            await syncRoutes(false);
             if (isCancelled()) return;
             if (out && lazy.remaining.has(out)) {
               const prevMan = files.get(manifestPath);
               await withGraph(() => lazy.ensurePage(out));
-              if (!isCancelled() && files.get(manifestPath) !== prevMan) {
-                snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs));
-              }
+              if (!isCancelled() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
+              if (!(await ensureLiveMounted())) await complete();
               return;
             }
-            if (out && files.has(out) && !match(snap.routes, effPath)) return;
+            if (!(await ensureLiveMounted())) {
+              await complete();
+              return;
+            }
+            const matchedRoute = match(snap.routes, effPath);
+            if (out && files.has(out) && !lazy.isLiveOutput?.(out) && !matchedRoute) return;
+            if (matchedRoute && !(matchedRoute.route.page && lazy.hasAutoIslands?.())) return;
             await complete();
           };
         }
@@ -811,10 +878,16 @@ export function devSite(
         return current;
       } catch (error) {
         valid = false;
-        if (!poll().size) {
+        let afterErr = poll();
+        if (!afterErr.size && attempt < 2) {
+          await Bun.sleep(10);
+          afterErr = poll();
+        }
+        if (!afterErr.size) {
           failure = { error };
           throw error;
         }
+        changed = afterErr;
       } finally {
         if (current?.graph !== graph || (!current.routes.length && !current.complete && !current.rendering))
           graph.dispose();
