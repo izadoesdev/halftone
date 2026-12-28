@@ -52,9 +52,21 @@ async function openCdp(url: string) {
     const match = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
     if (match) wsUrl = match[1];
   }
+  void (async () => {
+    try {
+      while (!(await reader.read()).done) {}
+    } catch {}
+  })();
   const listUrl = wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*/, "/json/list");
-  const targets = (await (await fetch(listUrl)).json()) as { webSocketDebuggerUrl: string }[];
-  const ws = new WebSocket(targets[0].webSocketDebuggerUrl);
+  let pageTarget: { webSocketDebuggerUrl: string } | undefined;
+  for (let i = 0; i < 40 && !pageTarget; i++) {
+    const targets = (await (await fetch(listUrl)).json()) as { type?: string; webSocketDebuggerUrl?: string }[];
+    pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl) as
+      | { webSocketDebuggerUrl: string }
+      | undefined;
+    if (!pageTarget) await Bun.sleep(25);
+  }
+  const ws = new WebSocket(pageTarget!.webSocketDebuggerUrl);
   await new Promise((r) => (ws.onopen = r));
   let seq = 1;
   const pending = new Map<number, (v: { result?: { result?: { value?: unknown } } }) => void>();
@@ -84,6 +96,7 @@ async function openCdp(url: string) {
     }
     throw new Error(`Timed out waiting for: ${expr}`);
   };
+  await fetch(url);
   await send("Page.enable");
   await send("Page.navigate", { url });
   return {

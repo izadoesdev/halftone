@@ -208,6 +208,8 @@ export async function refreshBundle(
     const key = mode === "enhance" ? "" : `, key: ${JSON.stringify(`${path}:${exportName ?? "default"}`)}`;
     return `{ mode: "${mode}"${ver}${key}, load: async () => ${load} }`;
   });
+  const slash = (s: string) => s.replaceAll("\\", "/");
+  const entryNorm = slash(entry);
   const name = "[hash].[ext]";
   const { outputs, metafile } = await Bun.build({
     entrypoints: [entry],
@@ -289,13 +291,14 @@ export async function refreshBundle(
           });
           // Bun 1.4 and 1.5 declare a default-exported function with hooks twice.
           build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async ({ path }) => {
-            if (path === entry || path.includes("/node_modules/") || path.includes("\\node_modules\\")) return;
-            const raw = assets[path] ?? (await Bun.file(path).text());
+            const p = slash(path);
+            if (p === entryNorm || p.includes("/node_modules/")) return;
+            const raw = assets[path] ?? assets[p] ?? (await Bun.file(path).text());
             const isJsx = /\.[jt]sx$/.test(path);
             const isTs = /\.m?tsx?$|\.cts$/.test(path);
             let contents = raw;
             if (isJsx) contents = rewriteDefaultFunction(contents, isTs ? "tsx" : "jsx");
-            contents = rewriteCreateContext(contents, relative(root, path).replaceAll("\\", "/"));
+            contents = rewriteCreateContext(contents, slash(relative(root, path)));
             if (contents === raw) return;
             const loader = isJsx ? (isTs ? "tsx" : "jsx") : isTs ? "ts" : "js";
             return { contents, loader };
@@ -305,7 +308,7 @@ export async function refreshBundle(
     ],
   });
   if (!metafile) return none;
-  const inputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name).replaceAll("\\", "/")));
+  const inputs = new Set(Object.keys(metafile.inputs).map((name) => slash(resolve(name))));
   const versions = clients.some((c) => c.mode === "enhance")
     ? await enhanceVersions(clients, metafile, assets)
     : undefined;
