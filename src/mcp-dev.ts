@@ -65,7 +65,7 @@ export interface LastDevPage {
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
 export function parseErrorLocation(text: string): { file?: string; line?: number; column?: number } {
-  const m = text.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+  const m = text.match(/(?:at\s+.*?\(?|^\s*)((?:[A-Za-z]:)?[^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
   return m ? { file: m[1], line: Number(m[2]), column: m[3] ? Number(m[3]) : undefined } : {};
 }
 

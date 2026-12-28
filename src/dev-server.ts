@@ -126,7 +126,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
   function recordError(kind: "build" | "runtime", error: unknown) {
     const rawMsg = formatDevError(error, root);
     const message = secretGuard()?.redact(rawMsg) ?? rawMsg;
-    const m = message.match(/(?:at\s+.*?\(?|^\s*)([^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+    const m = message.match(/(?:at\s+.*?\(?|^\s*)((?:[A-Za-z]:)?[^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
     const entry: DevErrorEntry = {
       kind,
       ts: new Date().toISOString(),

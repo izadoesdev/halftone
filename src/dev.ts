@@ -799,7 +799,8 @@ export function devSite(
             snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs, loadedOut.value));
           };
           const myBgGen = bgGen;
-          const isCancelled = () => closed || mySeq !== buildSeq || myBgGen !== bgGen;
+          const isStale = () => closed || mySeq !== buildSeq;
+          const isBgCancelled = () => isStale() || myBgGen !== bgGen;
           const withGraph = async <T>(fn: () => Promise<T>): Promise<T> => {
             snap.rendering++;
             try {
@@ -811,44 +812,54 @@ export function devSite(
               }
             }
           };
-          const complete = () =>
-            isCancelled()
-              ? Promise.resolve(false)
-              : (bgPromise ??= withGraph(() => lazy.finish(isCancelled)).then(
-                  async (ok) => {
-                    if (ok && !isCancelled()) {
-                      snap.routes = await withGraph(() =>
-                        serverRoutes(root, files, true, undefined, obs, loadedOut.value),
-                      );
-                      syncImportedDbs();
-                      finished = true;
-                      snap.ensure = undefined;
-                      snap.complete = undefined;
-                      if (!snap.rendering && !snap.routes.length) snap.graph.dispose();
-                    }
-                    return ok;
-                  },
-                  (err) => {
-                    if (isCancelled()) return false;
-                    const newer = poll();
-                    if (newer.size) {
-                      for (const p of newer) poll.touch(p);
-                      return false;
-                    }
-                    valid = false;
-                    failure = { error: err };
-                    throw err;
-                  },
-                ));
+          const complete = (bgOnly = false) => {
+            const checkCancel = bgOnly ? isBgCancelled : isStale;
+            if (checkCancel()) return Promise.resolve(false);
+            if (!bgPromise) {
+              bgPromise = withGraph(() => lazy.finish(checkCancel)).then(
+                async (ok) => {
+                  if (ok && !isStale()) {
+                    snap.routes = await withGraph(() =>
+                      serverRoutes(root, files, true, undefined, obs, loadedOut.value),
+                    );
+                    syncImportedDbs();
+                    finished = true;
+                    snap.ensure = undefined;
+                    snap.complete = undefined;
+                    if (!snap.rendering && !snap.routes.length) snap.graph.dispose();
+                  } else if (!finished) {
+                    bgPromise = undefined;
+                  }
+                  return ok;
+                },
+                (err) => {
+                  bgPromise = undefined;
+                  if (checkCancel()) return false;
+                  const newer = poll();
+                  if (newer.size) {
+                    for (const p of newer) poll.touch(p);
+                    return false;
+                  }
+                  valid = false;
+                  failure = { error: err };
+                  throw err;
+                },
+              );
+            }
+            return bgPromise;
+          };
           const isDerived = (p: string, req?: Request) =>
             (req && wantsMarkdown(req, detector)) ||
             /\.(?:md|xml)$|^\/(?:llms(?:-full)?\.txt|feed\.json|robots\.txt|manifest\.webmanifest)$/.test(p);
+          const finishFg = async () => {
+            if (!(await complete(false)) && !finished && !isStale()) await complete(false);
+          };
           snap.liveOutputs = lazy.liveOutputs;
-          snap.complete = complete;
+          snap.complete = () => complete(true);
           snap.ensure = async (effPath: string, req?: Request) => {
             if (finished) return;
             if (isDerived(effPath, req)) {
-              await complete();
+              await finishFg();
               return;
             }
             let decodedEff = effPath;
@@ -859,65 +870,65 @@ export function devSite(
             try {
               out = filename(decodedEff);
             } catch {}
-            if (isCancelled()) return;
+            if (isStale()) return;
             const ensureLiveMounted = async () => {
               if (!out || !lazy.isLiveOutput?.(out)) return true;
               const pendingTask = lazy.awaitPage?.(out);
               if (pendingTask) await pendingTask;
-              if (isCancelled()) return true;
+              if (isStale()) return true;
               if (!match(snap.routes, effPath)) await syncRoutes(true);
               return Boolean(match(snap.routes, effPath));
             };
             if (lazy.ensurePath && lazy.hasPendingRoutes?.()) {
               const res = await withGraph(() => lazy.ensurePath!(effPath));
-              if (isCancelled()) return;
+              if (isStale()) return;
               if (out) {
                 const pendingTask = lazy.awaitPage?.(out);
                 if (pendingTask) await pendingTask;
               }
-              if (isCancelled()) return;
+              if (isStale()) return;
               await syncRoutes(res.routesChanged);
               if (out && lazy.remaining.has(out)) {
                 const prevMan = files.get(manifestPath);
                 await withGraph(() => lazy.ensurePage(out));
-                if (!isCancelled() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
+                if (!isStale() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
               }
               if (!(await ensureLiveMounted())) {
-                await complete();
+                await finishFg();
                 return;
               }
               const isLive = Boolean(out && lazy.isLiveOutput?.(out));
               const matchedRoute = match(snap.routes, effPath);
               if (matchedRoute?.route.page && lazy.hasAutoIslands?.()) {
-                await complete();
+                await finishFg();
                 return;
               }
               if (res.matched && (matchedRoute || (!isLive && out && files.has(out)))) return;
-              await complete();
+              await finishFg();
               return;
             }
             if (out) {
               const pendingTask = lazy.awaitPage?.(out);
               if (pendingTask) await pendingTask;
             }
-            if (isCancelled()) return;
+            if (isStale()) return;
             await syncRoutes(false);
-            if (isCancelled()) return;
+            if (isStale()) return;
             if (out && lazy.remaining.has(out)) {
               const prevMan = files.get(manifestPath);
               await withGraph(() => lazy.ensurePage(out));
-              if (!isCancelled() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
-              if (!(await ensureLiveMounted())) await complete();
+              if (!isStale() && files.get(manifestPath) !== prevMan) await syncRoutes(true);
+              if (!(await ensureLiveMounted())) await finishFg();
               return;
             }
             if (!(await ensureLiveMounted())) {
-              await complete();
+              await finishFg();
               return;
             }
             const matchedRoute = match(snap.routes, effPath);
             if (out && files.has(out) && !lazy.isLiveOutput?.(out) && !matchedRoute) return;
             if (matchedRoute && !(matchedRoute.route.page && lazy.hasAutoIslands?.())) return;
-            await complete();
+            await finishFg();
           };
         }
         current = snap;

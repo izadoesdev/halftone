@@ -1330,10 +1330,16 @@ async function createWorker(origin: string, hasNav: boolean, siteHasRtl: boolean
     await recCls(ld, "load");
     if (!brkSrcs.size || ld.cls[0] >= 0.1) await addMvs(ld.moves, "load");
 
-    const [pr, unEnh, unDef, hasN, visB, textOn] =
+    let [pr, unEnh, unDef, hasN, visB, textOn] =
       await call<
         [[string, string, boolean, boolean, string, boolean][], string[], string[], boolean, string[], number]
       >("isl");
+    if (!findings.some((f) => f.kind === "console-error" || f.kind === "failed-request")) {
+      for (let t = 0; t < 16 && pr.some((i) => i[3] && !i[2]); t++) {
+        await sl(50);
+        [pr, unEnh, unDef, hasN, visB, textOn] = await call("isl");
+      }
+    }
     visited.push("islands");
     for (const i of pr) if (i[3] && !i[2]) push("island-not-started", "error", i[1], `Island ${i[0]} never hydrated`);
     if (!hasNav && !hasN) for (const s of unEnh) push("island-not-started", "error", s, `enhance() ${s} never mounted`);
@@ -1706,8 +1712,8 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       const loc = parseErrorLocation(st);
       const file = loc.file
         ? loc.file.startsWith(root)
-          ? relative(root, loc.file)
-          : loc.file
+          ? relative(root, loc.file).replaceAll("\\", "/")
+          : loc.file.replaceAll("\\", "/")
         : (srcMap.get(p) ?? defSrc);
       const fix = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed|Unable to connect/i.test(msg)
         ? "Start the upstream service or check its URL/env config, and handle connection errors."

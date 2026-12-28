@@ -1553,7 +1553,7 @@ export async function createPageStyles(options: {
           // Distinguish a genuinely missing CSS module from a deliberately empty class (e.g. .empty {})
           const modCss = await readModCompiledCss(modPath);
           if (hasCssClassRule(modCss, cls)) {
-            const label = relative(options.root, modPath) || modPath;
+            const label = (relative(options.root, modPath) || modPath).replaceAll("\\", "/");
             throw new Error(
               `Page "${pagePath}" uses CSS module class "${cls}" from "${label}", ` +
                 `but its rules are missing from the CSS output.`,
