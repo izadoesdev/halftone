@@ -291,6 +291,7 @@ function safeRedirectTarget(raw: string | null): string | null {
   return null;
 }
 
+const hasFormFlash = (r: Request) => r.method === "GET" && !!r.headers.get("cookie")?.includes("_bj_form=");
 function wantsFormJson(request: Request) {
   return (
     request.headers.get("x-bloodjet-form") === "1" ||
@@ -1048,16 +1049,26 @@ function pageRoute(
     const usePrebaked = includeLink && !reply.headers && !isDraft && !!prebakedHtml;
     const extraHeaders = usePrebaked ? undefined : htmlExtras(reply.headers, pagePath, includeLink, isDraft);
     const baked = usePrebaked ? prebakedHtml : undefined;
-    const sendHtml = async (doc: { html: string; parts?: Parts; status?: number }) =>
-      out(
+    const failForm =
+      statusOverride &&
+      current.value.result &&
+      typeof current.value.result === "object" &&
+      "errors" in current.value.result
+        ? current.value.result
+        : null;
+    const sendHtml = async (doc: { html: string; parts?: Parts; status?: number }) => {
+      let body = await stripAi(doc.html);
+      if (failForm) body = (await import("./forms")).fillFailedForms(body, failForm as never);
+      return out(
         privatePage(
           visitor,
-          { html: await stripAi(doc.html), parts: doc.parts },
+          { html: body, parts: doc.parts },
           doc.status ?? reply.status ?? statusOverride,
           extraHeaders,
           baked,
         ),
       );
+    };
     if ("then" in rendered) {
       return rendered.then(sendHtml, (err) => {
         const ctrl = toControlFlow(err);
@@ -1065,7 +1076,11 @@ function pageRoute(
         throw err;
       });
     }
-    if (rendered.hasAiOnly === true || (rendered.hasAiOnly === undefined && rendered.html.includes("data-ai-only")))
+    if (
+      failForm ||
+      rendered.hasAiOnly === true ||
+      (rendered.hasAiOnly === undefined && rendered.html.includes("data-ai-only"))
+    )
       return sendHtml(rendered);
     return out(
       privatePage(visitor, rendered, rendered.status ?? reply.status ?? statusOverride, extraHeaders, baked),
@@ -1082,6 +1097,13 @@ function pageRoute(
     const explicitMd = explicitMdRequests.has(visitor);
     const negotiatedMd = !explicitMd && mdEnabled && wantsMarkdown(visitor, detector);
     const canStream = request.method !== "HEAD" && !page.revalidate && !explicitMd && !negotiatedMd;
+    if (current.value.result === undefined && hasFormFlash(request)) {
+      const flash = current.value.cookies.get("_bj_form");
+      if (flash) {
+        current.value.cookies.delete("_bj_form", { path: new URL(request.url).pathname });
+        current.value.result = flash === "1" ? { ok: true } : { ok: true, action: flash };
+      }
+    }
     const reply = render(request, current.value, canStream);
     if ("then" in reply)
       return reply.then((r) =>
@@ -1135,7 +1157,12 @@ function pageRoute(
       : undefined;
   const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
   const baseGet: Handler =
-    sharedGet ??
+    (sharedGet
+      ? (req, params = emptyParams, passed, client, srv, rawReq) =>
+          hasFormFlash(req)
+            ? withScope(req, params, passed, client, (cur) => fresh(req, cur, !passed), clientResolver, srv, rawReq)
+            : sharedGet(req, params, passed, client, srv, rawReq)
+      : undefined) ??
     (obs
       ? (request, params = emptyParams, passed, client, srv, rawReq) => {
           obs.setMeta({ route: routePattern, render: "live" });
@@ -1174,7 +1201,9 @@ function pageRoute(
   const { action } = page;
   if (action)
     methods.POST = (request, params = {}, passed, client, srv, rawReq) => {
-      const json = wantsFormJson(request);
+      const formMode = request.headers.get("x-bloodjet-form");
+      const json = formMode !== "html" && wantsFormJson(request);
+      const jsonRedir = json || formMode === "html";
       const ci = resolveClientNow(request, passed, client, clientResolver, srv, rawReq);
       if (!checkOrigin(request, { origin: site.origin, allowedOrigins: site.allowedOrigins, client: ci })) {
         return json
@@ -1214,7 +1243,7 @@ function pageRoute(
           const statusRes = toStatusResponse(result);
           if (statusRes) return finish(statusRes);
           if (result instanceof Response) {
-            if (json && result.status >= 300 && result.status < 400) {
+            if (jsonRedir && result.status >= 300 && result.status < 400) {
               const location = result.headers.get("location");
               if (location)
                 return finish(Response.json({ ok: true, redirect: location }, { status: 200, headers: noStore }));
@@ -1226,7 +1255,7 @@ function pageRoute(
             const target = url.pathname + (url.searchParams.size ? "?" + url.searchParams.toString() : "");
             return replyNav(
               finish(
-                json
+                jsonRedir
                   ? Response.json({ ok: true, redirect: target }, { status: 200, headers: noStore })
                   : redirect(target as never),
               ),
