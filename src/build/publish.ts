@@ -2,8 +2,7 @@ import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { errorOutputs, errorPages, manifestPath, type Files, type Manifest } from "../core/constants";
 import { filename } from "../routing/route-match";
-import { isPublicMiddleware } from "../routing/rules";
-import type { ResolvedConfig } from "../routing/rules";
+import { isPublicMiddleware, type ResolvedConfig } from "../routing/rules";
 import { diffCreatedSqliteFiles, listSqliteFiles, type loadSite } from "../site/load";
 import type { DeployResult } from "./deploy";
 
