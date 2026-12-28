@@ -111,11 +111,8 @@ export default {
       path: "/leak-check/",
       meta: { title: "Leak", description: "d" },
       body: null,
-      render: async (
-        _req: Request,
-        ctx: { cookies: { get: (k: string) => string | undefined }; locals: Record<string, unknown> },
-      ) => {
-        const v = await cached("bad", () => ctx.cookies.get("u") ?? String(ctx.locals.x ?? "none"));
+      render: async (ctx: { cookies: { get: (k: string) => string | undefined } }) => {
+        const v = await cached("bad", () => ctx.cookies.get("u") ?? "none");
         return <p>{v}</p>;
       },
     },
@@ -136,7 +133,9 @@ export default {
       const rt1 = await (await fetch(`${base}/live-rt/`)).text();
       expect(rt1).toContain("cached-v1");
       expect(rt1).toContain('data-live-id="rt-box"');
-      expect((await fetch(`${base}/leak-check/`, { headers: { Cookie: "u=alice" } })).status).toBe(500);
+      const leak = await fetch(`${base}/leak-check/`, { headers: { Cookie: "u=alice" } });
+      expect(leak.status).toBe(500);
+      expect(await leak.text()).toContain("cached()");
 
       rmSync(join(dir, "Counter.tsx"));
       rmSync(join(dir, "api/ping.ts"));
@@ -203,6 +202,11 @@ export const NmReactCtx = r.createContext("nm-react-default");
 export const nmRefs = { p, h, r, bj };
 export function useNm() { return h.useContext(NmCtx) + ":" + r.useContext(NmReactCtx); }
 `,
+    );
+    symlinkSync(
+      resolve(import.meta.dir, ".."),
+      join(dir, "node_modules/bloodjet"),
+      process.platform === "win32" ? "junction" : "dir",
     );
     write(
       wsPkg,
