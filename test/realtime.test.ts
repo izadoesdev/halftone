@@ -1013,4 +1013,32 @@ export default {
       s.close();
     }
   });
+
+  test("<Live> makes params optional when channel pattern has no [param] segments", async () => {
+    const { h } = await import("preact");
+    const { Live } = await import("../src/batteries/realtime");
+    const { Islands } = await import("../src/core/internal");
+    const { renderServer } = await import("../src/render/ssr");
+
+    const rt = createRealtime();
+    const board = rt.channel("status", { public: true });
+    const room = rt.channel("room:[id]", { public: true });
+
+    // Parameterless channel works without `params` prop (and also with `params={{}}`)
+    const reg = () => ["isl-0", ["", 0], 0, ""] as [string, [string, number], number, string];
+    const html = renderServer(
+      h(
+        Islands.Provider,
+        { value: reg },
+        h(Live, { channel: board, mode: "replace" }, h("p", null, "Operational")),
+        h(Live, { channel: board, params: {} }, h("p", null, "Also ok")),
+        h(Live, { channel: room, params: { id: "lobby" } }, h("p", null, "Room")),
+      ),
+    );
+    expect(html).toContain('data-live-id="status"');
+    expect(html).toContain('data-live-id="room:lobby"');
+
+    // @ts-expect-error parameterized channel still requires `params`
+    void h(Live, { channel: room });
+  });
 });

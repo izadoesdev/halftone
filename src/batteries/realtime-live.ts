@@ -13,9 +13,8 @@ if (!process.browser) {
   }
 }
 
-export type LiveProps<Params> = {
+type BaseLiveProps<Params> = {
   channel: Channel<Params, never, unknown>;
-  params: Params;
   mode?: LiveAction | "text";
   max?: number;
   rewind?: number;
@@ -24,6 +23,10 @@ export type LiveProps<Params> = {
   class?: string;
   children?: ComponentChildren;
 };
+
+export type LiveProps<Params> = [keyof Params] extends [never]
+  ? BaseLiveProps<Params> & { params?: Params }
+  : BaseLiveProps<Params> & { params: Params };
 
 /** Server-rendered live fragment (<1.5 KB compressed in browser, 0 B client code written by you). */
 export function Live<Params>({
@@ -41,7 +44,7 @@ export function Live<Params>({
   if (!register || register === "nested") {
     throw new Error(ISLAND_OUTSIDE_PAGE_ERROR);
   }
-  const topic = channel.topic(params);
+  const topic = channel.topic((params ?? {}) as Params);
   const [islandId] = register(transport === "sse" ? SSE_CLIENT : WS_CLIENT, "enhance");
   const liveId = id ?? topic;
   const props = { u: channel.path, c: topic, m: mode, n: max, w: rewind, l: liveId };

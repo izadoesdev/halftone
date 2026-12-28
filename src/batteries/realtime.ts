@@ -58,8 +58,22 @@ export type Channel<Params = Record<string, string>, Out = unknown, In = unknown
   subscribers(params: Params): number;
 };
 
+type ChannelParamNames<S extends string> = S extends `${string}[${infer P}]${infer Rest}`
+  ? P | ChannelParamNames<Rest>
+  : never;
+
+export type ChannelParams<S extends string> = string extends S
+  ? Record<string, string>
+  : [ChannelParamNames<S>] extends [never]
+    ? Record<never, never>
+    : { [K in ChannelParamNames<S>]: string };
+
 export type Realtime<Auth = unknown> = RealtimeServer & {
-  channel<Params = Record<string, string>, Out = unknown, In = unknown>(
+  channel<Pattern extends string, Out = unknown, In = unknown>(
+    pattern: Pattern,
+    opts?: ChannelOptions<Auth, ChannelParams<Pattern>, Out, In>,
+  ): Channel<ChannelParams<Pattern>, Out, In>;
+  channel<Params, Out = unknown, In = unknown>(
     pattern: string,
     opts?: ChannelOptions<Auth, Params, Out, In>,
   ): Channel<Params, Out, In>;
