@@ -1,5 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+  symlinkSync,
+} from "node:fs";
 import { resolve } from "node:path";
 import { compile } from "../src/build";
 import { devSite, liveReload } from "../src/dev";
@@ -1657,3 +1666,192 @@ test("500 consecutive dev edits keep server memory flat and output fresh", async
     site.close();
   }
 }, 60_000);
+
+test("dev createContext rewrite emits plain JS for .mjs files and linked workspace packages", async () => {
+  const dir = makeTmp("mjs-ctx");
+  const pkgDir = makeTmp("mjs-pkg");
+  writeFileSync(
+    resolve(pkgDir, "index.mjs"),
+    ['import { createContext } from "preact";', 'export const PkgCtx = createContext("pkg-ctx");'].join("\n"),
+  );
+  writeFileSync(
+    resolve(dir, "ctx.mjs"),
+    ['import { createContext } from "preact";', 'export const LocalCtx = createContext("mjs-ctx");'].join("\n"),
+  );
+  symlinkSync(pkgDir, resolve(dir, "linked-pkg"), "dir");
+  const makeIsle = (tag: string) =>
+    [
+      'import { createContext } from "preact";',
+      'import { useContext, useState } from "preact/hooks";',
+      'import { island } from "bloodjet";',
+      'import { LocalCtx } from "./ctx.mjs";',
+      'import { PkgCtx } from "./linked-pkg/index.mjs";',
+      'const TsCtx = createContext<string>("ts-ctx");',
+      "export default island(import.meta, function CtxIsle() {",
+      "  const [n, setN] = useState(0);",
+      "  const a = useContext(LocalCtx), b = useContext(PkgCtx), c = useContext(TsCtx);",
+      `  return <button id="ctx-btn" type="button" onClick={() => setN(n + 1)}>${tag}:{a}:{b}:{c}:{n}</button>;`,
+      '}, "load");',
+    ].join("\n");
+  writeFileSync(resolve(dir, "CtxIsle.tsx"), makeIsle("v1"));
+  writeFileSync(
+    resolve(dir, "site.tsx"),
+    [
+      'import CtxIsle from "./CtxIsle";',
+      'export default { pages: [{ path: "/", meta: { title: "Ctx" }, body: <main><CtxIsle /></main> }] };',
+    ].join("\n"),
+  );
+
+  const server = await dev(dir, 0);
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.port}/`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("v1:mjs-ctx:pkg-ctx:ts-ctx:0");
+
+    if (findChromium()) {
+      const cdp = await openCdp(`http://127.0.0.1:${server.port}/`);
+      if (cdp) {
+        try {
+          await cdp.waitFor('!!document.getElementById("ctx-btn")?.__e');
+          await cdp.evalJs('window.__alive = "ctx-stay"; document.getElementById("ctx-btn").click();');
+          expect(await cdp.evalJs('document.getElementById("ctx-btn").textContent')).toBe(
+            "v1:mjs-ctx:pkg-ctx:ts-ctx:1",
+          );
+          writeFileSync(resolve(dir, "CtxIsle.tsx"), makeIsle("v2"));
+          await cdp.waitFor('document.getElementById("ctx-btn")?.textContent?.startsWith("v2:")');
+          expect(await cdp.evalJs('[window.__alive, document.getElementById("ctx-btn").textContent]')).toEqual([
+            "ctx-stay",
+            "v2:mjs-ctx:pkg-ctx:ts-ctx:1",
+          ]);
+        } finally {
+          await cdp.close();
+        }
+      }
+    }
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("Chromium: enhance() page text edits apply without reload and keep form, scroll & enhanced state", async () => {
+  if (!findChromium()) return;
+  const dir = makeTmp("enhance-morph");
+  writeFileSync(
+    resolve(dir, "copy.client.ts"),
+    [
+      "export default function (el: HTMLElement) {",
+      "  el.dataset.mounted = '1';",
+      "  const btn = el.querySelector('button')!;",
+      "  let clicks = 0;",
+      "  btn.addEventListener('click', () => {",
+      "    clicks++;",
+      "    btn.textContent = 'Copied ' + clicks;",
+      "    el.dataset.copied = String(clicks);",
+      "  });",
+      "}",
+    ].join("\n"),
+  );
+  writeFileSync(
+    resolve(dir, "copy.tsx"),
+    [
+      'import { enhance } from "bloodjet";',
+      "function CopyBox({ label }: { label: string }) {",
+      '  return <div class="copy-box"><button id="copy-btn" type="button">{label}</button></div>;',
+      "}",
+      'export default enhance(import.meta, CopyBox, "./copy.client.ts");',
+    ].join("\n"),
+  );
+  writeFileSync(resolve(dir, "article.tsx"), 'export const Article = () => <p id="art">Article v1</p>;\n');
+  writeFileSync(
+    resolve(dir, "counter.tsx"),
+    [
+      'import { useState } from "preact/hooks";',
+      'import { island } from "bloodjet";',
+      "export default island(import.meta, function Counter() {",
+      "  const [n, setN] = useState(0);",
+      '  return <button id="isle-btn" type="button" onClick={() => setN(n + 1)}>isle:{n}</button>;',
+      '}, "load");',
+    ].join("\n"),
+  );
+  const makeSite = (label: string) =>
+    [
+      'import CopyBox from "./copy";',
+      'import Counter from "./counter";',
+      'import { Article } from "./article";',
+      "export default {",
+      "  pages: [",
+      "    {",
+      '      path: "/",',
+      '      meta: { title: "EnhOnly" },',
+      `      body: <main style="min-height: 2400px"><Article /><input id="note" /><CopyBox label="${label}" /></main>,`,
+      "    },",
+      "    {",
+      '      path: "/mixed/",',
+      '      meta: { title: "EnhMixed" },',
+      `      body: <main style="min-height: 2400px"><Article /><input id="note" /><CopyBox label="${label}" /><Counter /></main>,`,
+      "    },",
+      "  ],",
+      "};",
+    ].join("\n");
+  writeFileSync(resolve(dir, "site.tsx"), makeSite("Copy"));
+
+  const server = await dev(dir, 0);
+  try {
+    // 1. Enhance-only page: text edit keeps alive, form input, scroll, and enhanced state; props & code edits reload.
+    const cdp = await openCdp(`http://127.0.0.1:${server.port}/`);
+    if (!cdp) return;
+    try {
+      await cdp.waitFor('document.querySelector(".copy-box")?.dataset.mounted === "1"');
+      await cdp.evalJs(
+        'window.__alive = "enh-stay"; document.getElementById("note").value = "draft"; window.scrollTo(0, 300); document.getElementById("copy-btn").click();',
+      );
+      writeFileSync(resolve(dir, "article.tsx"), 'export const Article = () => <p id="art">Article v2</p>;\n');
+      await cdp.waitFor('document.getElementById("art")?.textContent === "Article v2"');
+      await cdp.evalJs('document.getElementById("copy-btn").click();');
+      expect(
+        await cdp.evalJs(
+          '({ alive: window.__alive, note: document.getElementById("note").value, y: window.scrollY, btn: document.getElementById("copy-btn").textContent, copied: document.querySelector(".copy-box").dataset.copied })',
+        ),
+      ).toEqual({ alive: "enh-stay", note: "draft", y: 300, btn: "Copied 2", copied: "2" });
+
+      // Enhancer props changed -> reloads cleanly.
+      writeFileSync(resolve(dir, "site.tsx"), makeSite("Copy v2"));
+      await cdp.waitFor('document.getElementById("copy-btn")?.textContent === "Copy v2"');
+      expect(await cdp.evalJs('window.__alive ?? "reloaded"')).toBe("reloaded");
+
+      // Enhancer client code changed -> reloads cleanly.
+      await cdp.evalJs('window.__alive = "before-code";');
+      writeFileSync(
+        resolve(dir, "copy.client.ts"),
+        "export default function (el: HTMLElement) { el.dataset.mounted = '2'; }\n",
+      );
+      await cdp.waitFor('document.querySelector(".copy-box")?.dataset.mounted === "2"');
+      expect(await cdp.evalJs('window.__alive ?? "reloaded"')).toBe("reloaded");
+    } finally {
+      await cdp.close();
+    }
+
+    // 2. Mixed enhance() + Preact island page (refresh.client.ts): text edit keeps BOTH island and enhanced state.
+    const cdp2 = await openCdp(`http://127.0.0.1:${server.port}/mixed/`);
+    if (!cdp2) return;
+    try {
+      await cdp2.waitFor(
+        'document.querySelector(".copy-box")?.dataset.mounted === "2" && !!document.getElementById("isle-btn")?.__e',
+      );
+      await cdp2.evalJs(
+        'window.__alive = "mix-stay"; document.getElementById("note").value = "keep"; document.getElementById("isle-btn").click();',
+      );
+      writeFileSync(resolve(dir, "article.tsx"), 'export const Article = () => <p id="art">Article v3</p>;\n');
+      await cdp2.waitFor('document.getElementById("art")?.textContent === "Article v3"');
+      expect(
+        await cdp2.evalJs(
+          '({ alive: window.__alive, note: document.getElementById("note").value, isle: document.getElementById("isle-btn").textContent, mounted: document.querySelector(".copy-box").dataset.mounted })',
+        ),
+      ).toEqual({ alive: "mix-stay", note: "keep", isle: "isle:1", mounted: "2" });
+    } finally {
+      await cdp2.close();
+    }
+  } finally {
+    await server.stop(true);
+  }
+});

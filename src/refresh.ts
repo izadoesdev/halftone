@@ -178,8 +178,7 @@ function rewriteCreateContext(source: string, relPath: string): string {
     prevTok = source[i++];
   }
   if (!count) return source;
-  const helper =
-    "const __bjCtx = (k: string, fn: any) => <T,>(v?: T) => " + "(globalThis as any).$bloodjet.ctx(k, v, fn);\n";
+  const helper = "const __bjCtx = (k, fn) => (v) => globalThis.$bloodjet.ctx(k, v, fn);\n";
   return helper + out + source.slice(last);
 }
 

@@ -304,6 +304,14 @@ export function devSite(
     for (const f of files) {
       if (!affected.some((m) => m.inputs.has(f))) return;
     }
+    for (const [bundleKey, bundle] of cache.bundles) {
+      if (
+        !bundleKey.startsWith("islands:") &&
+        !cache.refreshEntries.has(bundleKey) &&
+        files.some((f) => bundle.inputs.has(f))
+      )
+        return;
+    }
 
     const hmrPairs: [string, string][] = [];
     const cssPairs: [string, string, string?][] = [];
@@ -577,6 +585,13 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     if (activeTheme.attr) parsed.removeAttribute(activeTheme.attr);
   }
   let source = Promise.resolve(parsed);
+  type EnhEntry = { sig: string; tpl: HTMLElement; host: HTMLElement | null };
+  const captureEnh = () =>
+    [...document.body.querySelectorAll<HTMLElement>("template[data-e]")].map((tpl) => {
+      const host = tpl.nextElementSibling as HTMLElement | null;
+      if (host) host.setAttribute("data-bj-eh", "");
+      return { sig: islandSig(tpl), tpl, host };
+    });
 
   function styleError(box: HTMLElement) {
     box.style.cssText =
@@ -690,6 +705,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     const props = el.getAttribute("data-props") ?? "";
     return `${id}\0${enh}\0${scope}\0${props}`;
   };
+  let liveEnh: EnhEntry[] = document.body ? captureEnh() : [];
   const propsBagsSig = (root: Element) =>
     [...root.querySelectorAll("template[data-bj-p]")]
       .map((el) => `${el.getAttribute("data-bj-p") ?? ""}=${el.getAttribute("data-props") ?? ""}`)
@@ -764,6 +780,18 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     copy.querySelector("#bloodjet-error")?.remove();
     for (const el of copy.querySelectorAll('[aria-live="polite"][role="status"]')) el.remove();
     for (const el of copy.querySelectorAll("[data-bj-p]")) el.remove();
+    for (const tpl of copy.querySelectorAll("template[data-e]")) {
+      const host = tpl.nextElementSibling;
+      if (host) {
+        host.textContent = "";
+        for (const attr of [...host.attributes]) host.removeAttribute(attr.name);
+      }
+      tpl.remove();
+    }
+    for (const el of copy.querySelectorAll("[data-bj-eh]")) {
+      el.textContent = "";
+      for (const attr of [...el.attributes]) el.removeAttribute(attr.name);
+    }
     for (const el of copy.querySelectorAll("[data-island],[data-e],noscript")) el.textContent = "";
     for (const el of copy.querySelectorAll("details,dialog")) el.removeAttribute("open");
     if (typeof document.createTreeWalker === "function") {
@@ -815,9 +843,9 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       return "inline body script changed";
     }
 
-    // 1. Match legacy [data-island] wrappers.
-    const liveIslands = [...document.body.querySelectorAll<HTMLElement>("[data-island],[data-e]")];
-    const nextIslands = [...nextBody.querySelectorAll<HTMLElement>("[data-island],[data-e]")];
+    // 1. Match legacy [data-island] wrappers and enhance() template[data-e] markers (+ preserved host elements).
+    const liveIslands = [...document.body.querySelectorAll<HTMLElement>("[data-island]")];
+    const nextIslands = [...nextBody.querySelectorAll<HTMLElement>("[data-island]")];
     if (liveIslands.length !== nextIslands.length) return "island count changed";
     const liveBuckets = new Map<string, HTMLElement[]>();
     for (const el of liveIslands) {
@@ -831,6 +859,25 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       const list = liveBuckets.get(islandSig(placeholder));
       if (!list?.length) return "island props or order changed";
       matchedEl.set(placeholder, list.shift()!);
+    }
+    const nextEnh = [...nextBody.querySelectorAll<HTMLElement>("template[data-e]")];
+    const activeEnh = liveEnh.filter((e) => e.tpl.isConnected || e.host?.isConnected);
+    if (activeEnh.length !== nextEnh.length) return "island count changed";
+    const enhBuckets = new Map<string, EnhEntry[]>();
+    for (const e of activeEnh) {
+      let list = enhBuckets.get(e.sig);
+      if (!list) enhBuckets.set(e.sig, (list = []));
+      list.push(e);
+    }
+    const skipNextEnh = new Set<Element>();
+    for (const placeholder of nextEnh) {
+      const list = enhBuckets.get(islandSig(placeholder));
+      if (!list?.length) return "island props or order changed";
+      const hit = list.shift()!;
+      if (hit.tpl.isConnected) matchedEl.set(placeholder, hit.tpl);
+      else skipNextEnh.add(placeholder);
+      const nextHost = placeholder.nextElementSibling as HTMLElement | null;
+      if (nextHost && hit.host) matchedEl.set(nextHost, hit.host);
     }
 
     // 2. Match wrapperless comment-marker islands (<!--$i:...-->...<!--/$i-->) & props bags.
@@ -949,7 +996,8 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         const child = kids[i];
         if (
           child.nodeType === 1 &&
-          ((child as Element).hasAttribute("data-bj-p") ||
+          (skipNextEnh.has(child as Element) ||
+            (child as Element).hasAttribute("data-bj-p") ||
             ((child as Element).getAttribute("role") === "status" &&
               (child as Element).getAttribute("aria-live") === "polite"))
         ) {
@@ -993,7 +1041,11 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       const kids = [...parent.childNodes];
       for (let i = 0; i < kids.length; i++) {
         const child = kids[i];
-        if (child.nodeType === 1 && (child as Element).hasAttribute("data-bj-p")) continue;
+        if (
+          child.nodeType === 1 &&
+          ((child as Element).hasAttribute("data-bj-p") || (isNext && skipNextEnh.has(child as Element)))
+        )
+          continue;
         if (child.nodeType === 8) {
           if (isNext) {
             const hit = matchedRange.get(child as Comment);
@@ -1234,6 +1286,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       for (const el of page.querySelectorAll("style[data-bloodjet-live-css]")) el.remove();
       const html = (ev as CustomEvent<{ html?: string }>).detail?.html;
       if (html) source = Promise.resolve(parse(html));
+      liveEnh = captureEnh();
     });
     addEventListener("error", (event: ErrorEvent) => {
       const loc = event.filename ? ` (${event.filename}:${event.lineno}:${event.colno})` : "";
