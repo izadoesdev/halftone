@@ -224,28 +224,27 @@ const SCRIPT_PROBE_CP: [FontScript, number][] = [
   ["japanese", 0x4e00],
 ];
 
+const LANG_SCRIPTS: [FontScript, RegExp][] = [
+  ["arabic", /^(?:ar|fa|ur)$/],
+  ["hebrew", /^(?:he|iw)$/],
+  ["cyrillic", /^(?:ru|uk|bg|sr|be)$/],
+  ["greek", /^el$/],
+  ["devanagari", /^(?:hi|mr|ne|sa)$/],
+  ["japanese", /^ja$/],
+];
+
 export function scriptFromLang(lang?: string): FontScript {
-  const c = (lang ?? "").trim().toLowerCase().slice(0, 2);
-  if (c === "ar" || c === "fa" || c === "ur") return "arabic";
-  if (c === "he" || c === "iw") return "hebrew";
-  if (c === "ru" || c === "uk" || c === "bg" || c === "sr" || c === "be") return "cyrillic";
-  if (c === "el") return "greek";
-  if (c === "hi" || c === "mr" || c === "ne" || c === "sa") return "devanagari";
-  if (c === "ja") return "japanese";
-  return "latin";
+  const code = (lang ?? "").trim().toLowerCase().slice(0, 2);
+  return LANG_SCRIPTS.find(([, re]) => re.test(code))?.[0] ?? "latin";
 }
+
+const SUBSET_SCRIPTS: FontScript[] = ["arabic", "hebrew", "cyrillic", "greek", "devanagari", "japanese", "latin"];
 
 export function scriptFromSubset(subset?: string): FontScript | undefined {
   if (!subset) return undefined;
-  const s = subset.toLowerCase();
-  if (s.startsWith("arabic")) return "arabic";
-  if (s.startsWith("hebrew")) return "hebrew";
-  if (s.startsWith("cyrillic")) return "cyrillic";
-  if (s.startsWith("greek")) return "greek";
-  if (s.startsWith("devanagari")) return "devanagari";
-  if (s.startsWith("japanese") || s === "cjk") return "japanese";
-  if (s.startsWith("latin")) return "latin";
-  return undefined;
+  const lower = subset.toLowerCase();
+  if (lower === "cjk") return "japanese";
+  return SUBSET_SCRIPTS.find((sc) => lower.startsWith(sc));
 }
 
 const WOFF2_KNOWN_TAGS = ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post"];
@@ -654,6 +653,7 @@ export function extractFontMetrics(
       metrics: buildMetrics(system, SYSTEM_FALLBACKS[system].ratio),
     };
   } catch {
+    // Corrupt or unsupported font binaries skip fallback metrics rather than blocking builds.
     return null;
   }
 }
@@ -792,6 +792,255 @@ async function resolveLocalFilePath(rawPath: string, root: string, srcDir: strin
   throw new Error(`Local font not found: "${rawPath}" (checked ${fromRoot})`);
 }
 
+const cacheHint = (dir: string) => `Populate "${dir}" online once (or commit it for offline CI), or use localFont().`;
+
+async function resolveLocal(
+  spec: FontSpec,
+  localOpts: LocalFontOptions,
+  root: string,
+  srcDir: string,
+  nameSlug: string,
+  publicPrefix: string,
+  localPrefix: string,
+  files: Map<string, Uint8Array>,
+  cssBlocks: string[],
+  faces: FontFaceEntry[],
+): Promise<void> {
+  for (const source of normalizeLocalSources(localOpts.src)) {
+    const ext = extname(source.path).slice(1).toLowerCase();
+    const fmt = FONT_FORMATS[ext]!;
+    const bytes = await Bun.file(await resolveLocalFilePath(source.path, root, srcDir)).bytes();
+    const fileName = `${nameSlug}-${hash(bytes)}.${ext}`;
+    const publicUrl = publicPrefix + fileName;
+    files.set(localPrefix + fileName, bytes);
+
+    const weight = String(source.weight ?? localOpts.weight ?? "400").replace(/\.\./, " ");
+    const style = source.style ?? localOpts.style ?? "normal";
+    const range = source.unicodeRange ?? localOpts.unicodeRange;
+    const decls = [
+      `font-family:'${escapeCssString(spec.name)}'`,
+      `src:url('${publicUrl}') format('${fmt.format}')`,
+      `font-weight:${weight}`,
+      `font-style:${style}`,
+      `font-display:${localOpts.display ?? "swap"}`,
+      ...(range ? [`unicode-range:${range}`] : []),
+    ];
+    cssBlocks.push(`@font-face{${decls.join(";")}}`);
+    faces.push({ url: publicUrl, mime: fmt.mime, weight, style, bytes });
+  }
+}
+
+async function fetchGoogle(
+  targetUrl: string,
+  specName: string,
+  cacheDir: string,
+  options: ResolveFontOptions,
+): Promise<Response> {
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  if (!options.fetch && !/^https:\/\/fonts\.(?:googleapis|gstatic)\.com\//.test(targetUrl)) {
+    throw new Error(`Refusing non-Google font URL: ${targetUrl}`);
+  }
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetchFn(targetUrl, {
+        headers: { "User-Agent": MODERN_CHROME_UA },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (response.ok) return response;
+      if (response.status < 500) {
+        throw new Error(`Google Fonts HTTP ${response.status} for "${specName}" (${targetUrl})`);
+      }
+      lastError = new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("Google Fonts HTTP 4")) throw error;
+      lastError = error;
+    }
+    if (attempt < 2) await Bun.sleep(150 * (attempt + 1));
+  }
+  const reason = lastError instanceof Error ? lastError.message : String(lastError);
+  throw new Error(`Failed to fetch Google Font "${specName}" (${reason}). ${cacheHint(cacheDir)}`);
+}
+
+async function resolveGoogle(
+  spec: FontSpec,
+  googleOpts: GoogleFontOptions,
+  options: ResolveFontOptions,
+  root: string,
+  nameSlug: string,
+  publicPrefix: string,
+  localPrefix: string,
+  files: Map<string, Uint8Array>,
+  cssBlocks: string[],
+  faces: FontFaceEntry[],
+): Promise<void> {
+  const cacheDir = resolve(
+    options.cacheDir ?? join(root, Bun.env.VERCEL === "1" ? ".vercel/cache/bloodjet/fonts" : ".bloodjet-cache/fonts"),
+  );
+  const cssUrl = buildGoogleCssUrl(spec.name, googleOpts);
+  const subsetFilter = googleOpts.subsets?.length
+    ? new Set(googleOpts.subsets.map((item) => item.trim().toLowerCase()))
+    : null;
+  const manifestPath = join(
+    cacheDir,
+    `m-${hash(JSON.stringify([cssUrl, subsetFilter ? [...subsetFilter].sort() : null]))}.json`,
+  );
+  let rawCss: string | null = null;
+  const assetsByUrl = new Map<string, { bytes: Uint8Array; digest: string; ext: string }>();
+
+  if (await Bun.file(manifestPath).exists()) {
+    try {
+      const cached = (await Bun.file(manifestPath).json()) as {
+        cssUrl: string;
+        rawCss: string;
+        assets: [string, string, string][];
+      };
+      if (cached?.cssUrl === cssUrl && typeof cached.rawCss === "string" && Array.isArray(cached.assets)) {
+        let valid = true;
+        for (const [remoteUrl, digest, ext] of cached.assets) {
+          const blobFile = Bun.file(join(cacheDir, `${digest}.${ext}`));
+          const bytes = (await blobFile.exists()) ? await blobFile.bytes() : null;
+          if (!bytes || hash(bytes) !== digest) {
+            valid = false;
+            break;
+          }
+          assetsByUrl.set(remoteUrl, { bytes, digest, ext });
+        }
+        if (valid) rawCss = cached.rawCss;
+        else assetsByUrl.clear();
+      }
+    } catch {
+      // Corrupt cache manifest is discarded and re-fetched.
+      assetsByUrl.clear();
+    }
+  }
+
+  let selectedBlocks: ParsedCssBlock[];
+  if (rawCss === null) {
+    if (options.offline) {
+      throw new Error(`Offline build cannot fetch uncached Google Font "${spec.name}". ${cacheHint(cacheDir)}`);
+    }
+    rawCss = await (await fetchGoogle(cssUrl, spec.name, cacheDir, options)).text();
+    selectedBlocks = parseAndFilterGoogleCss(rawCss, spec.name, subsetFilter);
+    try {
+      await mkdir(cacheDir, { recursive: true });
+    } catch {
+      // Ignore read-only cache directory creation failures.
+    }
+    const manifestAssets: [string, string, string][] = [];
+    for (const remoteUrl of [...new Set(selectedBlocks.flatMap((item) => item.urls))]) {
+      const bytes = new Uint8Array(await (await fetchGoogle(remoteUrl, spec.name, cacheDir, options)).arrayBuffer());
+      const digest = hash(bytes);
+      const ext = detectFontExtension(remoteUrl, bytes);
+      const blobPath = join(cacheDir, `${digest}.${ext}`);
+      if (!(await Bun.file(blobPath).exists())) await tryWriteAtomic(blobPath, bytes);
+      assetsByUrl.set(remoteUrl, { bytes, digest, ext });
+      manifestAssets.push([remoteUrl, digest, ext]);
+    }
+    await tryWriteAtomic(manifestPath, JSON.stringify({ cssUrl, rawCss, assets: manifestAssets }));
+  } else {
+    selectedBlocks = parseAndFilterGoogleCss(rawCss, spec.name, subsetFilter);
+  }
+
+  for (const item of selectedBlocks) {
+    let rewritten = item.block;
+    for (const remoteUrl of item.urls) {
+      const asset = assetsByUrl.get(remoteUrl);
+      if (!asset) continue;
+      const fileName = `${nameSlug}-${asset.digest}.${asset.ext}`;
+      const publicUrl = publicPrefix + fileName;
+      files.set(localPrefix + fileName, asset.bytes);
+      rewritten = rewritten.split(remoteUrl).join(publicUrl);
+      faces.push({
+        url: publicUrl,
+        mime: FONT_FORMATS[asset.ext]?.mime ?? "font/woff2",
+        weight: item.weight,
+        style: item.style,
+        subset: item.subset,
+        bytes: asset.bytes,
+      });
+    }
+    cssBlocks.push(rewritten);
+  }
+}
+
+function appendFallbacks(spec: FontSpec, faces: FontFaceEntry[], cssBlocks: string[]) {
+  const adjust = spec.options.adjustFontFallback;
+  const guessed = guessSystemFallback(spec.name, spec.options);
+  const preferred = typeof adjust === "string" ? adjust : guessed === "Arial" ? undefined : guessed;
+  const byScript = new Map<FontScript, FontFaceEntry[]>();
+  const faceMeta: ResolvedFontFace[] = [];
+  for (const face of faces) {
+    const script = scriptFromSubset(face.subset) ?? extractFontMetrics(face.bytes, preferred)?.script ?? "latin";
+    (byScript.get(script) ?? byScript.set(script, []).get(script)!).push(face);
+    faceMeta.push({
+      url: face.url,
+      mime: face.mime,
+      weight: face.weight,
+      style: face.style,
+      subset: face.subset,
+      script,
+    });
+  }
+
+  const multiScript = byScript.size > 1;
+  const fallbackFamily = adjust === false ? undefined : `${spec.name} Fallback`;
+  let system: SystemFallback = guessed;
+  let hasAny = false;
+  let hasAlt = false;
+
+  if (adjust !== false && fallbackFamily) {
+    for (const [script, list] of byScript) {
+      const sample =
+        list.find((f) => f.style === "normal" && weightMatches(f.weight, 400)) ??
+        list.find((f) => f.style === "normal") ??
+        list[0];
+      const extracted = sample ? extractFontMetrics(sample.bytes, preferred, script) : null;
+      if (extracted) system = extracted.system;
+      let metrics: Required<FontMetrics> | null = null;
+      if (typeof adjust === "object") {
+        metrics = {
+          ...(extracted?.metrics ?? {
+            fallbackFont: system,
+            ascentOverride: "90.52%",
+            descentOverride: "21.19%",
+            lineGapOverride: "0.00%",
+            sizeAdjust: "100.00%",
+          }),
+          ...adjust,
+        };
+        if (metrics.fallbackFont in SYSTEM_FALLBACKS) system = metrics.fallbackFont as SystemFallback;
+      } else if (extracted) {
+        metrics = extracted.metrics;
+      }
+      if (!metrics) continue;
+      hasAny = true;
+      const ur = multiScript
+        ? script === "latin"
+          ? "U+0000-00FF,U+0100-02BA,U+2000-206F"
+          : SCRIPT_FALLBACKS[script].range
+        : undefined;
+      cssBlocks.push(
+        formatFallbackFontFace(fallbackFamily, metrics, typeof adjust === "object" ? undefined : extracted?.locals, ur),
+      );
+      if (typeof adjust !== "object" && extracted?.alt) {
+        hasAlt = true;
+        cssBlocks.push(
+          formatFallbackFontFace(`${fallbackFamily} Alt`, extracted.alt.metrics, extracted.alt.locals, ur),
+        );
+      }
+    }
+  }
+
+  const emitted = hasAny ? fallbackFamily : undefined;
+  let family = buildFontStack(spec.name, emitted, spec.options, system);
+  if (hasAlt && emitted) {
+    const tok = `'${escapeCssString(emitted)}'`;
+    family = family.replace(tok, `${tok}, '${escapeCssString(`${emitted} Alt`)}'`);
+  }
+  return { family, fallbackFamily: emitted, faceMeta };
+}
+
 /** Resolve a `googleFont()` or `localFont()` spec into self-hosted files, CSS, and preload links. */
 export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = {}): Promise<ResolvedFont> {
   const root = resolve(options.root ?? process.cwd());
@@ -802,240 +1051,50 @@ export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = 
   const files = new Map<string, Uint8Array>();
   const cssBlocks: string[] = [];
   const faces: FontFaceEntry[] = [];
-  let hasTextSubset = false;
+  const hasText = spec.kind === "google" && !!(spec.options as GoogleFontOptions).text;
 
   if (spec.kind === "local") {
-    const localOpts = spec.options as LocalFontOptions;
-    const sources = normalizeLocalSources(localOpts.src);
-    for (const source of sources) {
-      const ext = extname(source.path).slice(1).toLowerCase();
-      const formatInfo = FONT_FORMATS[ext]!;
-      const absPath = await resolveLocalFilePath(source.path, root, srcDir);
-      const bytes = await Bun.file(absPath).bytes();
-      const fileName = `${nameSlug}-${hash(bytes)}.${ext}`;
-      const publicUrl = publicPrefix + fileName;
-      files.set(localPrefix + fileName, bytes);
-
-      const weight = String(source.weight ?? localOpts.weight ?? "400").replace(/\.\./, " ");
-      const style = source.style ?? localOpts.style ?? "normal";
-      const display = localOpts.display ?? "swap";
-      const range = source.unicodeRange ?? localOpts.unicodeRange;
-      const decls = [
-        `font-family:'${escapeCssString(spec.name)}'`,
-        `src:url('${publicUrl}') format('${formatInfo.format}')`,
-        `font-weight:${weight}`,
-        `font-style:${style}`,
-        `font-display:${display}`,
-        ...(range ? [`unicode-range:${range}`] : []),
-      ];
-      cssBlocks.push(`@font-face{${decls.join(";")}}`);
-      faces.push({ url: publicUrl, mime: formatInfo.mime, weight, style, bytes });
-    }
+    await resolveLocal(
+      spec,
+      spec.options as LocalFontOptions,
+      root,
+      srcDir,
+      nameSlug,
+      publicPrefix,
+      localPrefix,
+      files,
+      cssBlocks,
+      faces,
+    );
   } else {
-    const googleOpts = spec.options as GoogleFontOptions;
-    const fetchFn = options.fetch ?? globalThis.fetch;
-    hasTextSubset = !!googleOpts.text;
-    const defaultCache = Bun.env.VERCEL === "1" ? ".vercel/cache/bloodjet/fonts" : ".bloodjet-cache/fonts";
-    const cacheDir = resolve(options.cacheDir ?? join(root, defaultCache));
-    const cssUrl = buildGoogleCssUrl(spec.name, googleOpts);
-    const subsetFilter = googleOpts.subsets?.length
-      ? new Set(googleOpts.subsets.map((item) => item.trim().toLowerCase()))
-      : null;
-    const manifestKey = hash(JSON.stringify([cssUrl, subsetFilter ? [...subsetFilter].sort() : null]));
-    const manifestPath = join(cacheDir, `m-${manifestKey}.json`);
-
-    let rawCss: string | null = null;
-    const assetsByUrl = new Map<string, { bytes: Uint8Array; digest: string; ext: string }>();
-
-    if (await Bun.file(manifestPath).exists()) {
-      try {
-        const cached = (await Bun.file(manifestPath).json()) as {
-          cssUrl: string;
-          rawCss: string;
-          assets: [string, string, string][];
-        };
-        if (cached?.cssUrl === cssUrl && typeof cached.rawCss === "string" && Array.isArray(cached.assets)) {
-          let valid = true;
-          for (const [remoteUrl, digest, ext] of cached.assets) {
-            const blobFile = Bun.file(join(cacheDir, `${digest}.${ext}`));
-            const bytes = (await blobFile.exists()) ? await blobFile.bytes() : null;
-            if (!bytes || hash(bytes) !== digest) {
-              valid = false;
-              break;
-            }
-            assetsByUrl.set(remoteUrl, { bytes, digest, ext });
-          }
-          if (valid) rawCss = cached.rawCss;
-          else assetsByUrl.clear();
-        }
-      } catch {
-        assetsByUrl.clear();
-      }
-    }
-
-    let selectedBlocks: ParsedCssBlock[];
-    if (rawCss === null) {
-      const hint = `Populate "${cacheDir}" online once (or commit it for offline CI), or use localFont().`;
-      if (options.offline) {
-        throw new Error(`Offline build cannot fetch uncached Google Font "${spec.name}". ${hint}`);
-      }
-      const fetchWithRetry = async (targetUrl: string): Promise<Response> => {
-        if (!options.fetch && !/^https:\/\/fonts\.(?:googleapis|gstatic)\.com\//.test(targetUrl)) {
-          throw new Error(`Refusing non-Google font URL: ${targetUrl}`);
-        }
-        let lastError: unknown;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const response = await fetchFn(targetUrl, {
-              headers: { "User-Agent": MODERN_CHROME_UA },
-              signal: AbortSignal.timeout(15_000),
-            });
-            if (response.ok) return response;
-            if (response.status < 500) {
-              throw new Error(`Google Fonts HTTP ${response.status} for "${spec.name}" (${targetUrl})`);
-            }
-            lastError = new Error(`HTTP ${response.status}`);
-          } catch (error) {
-            if (error instanceof Error && error.message.startsWith("Google Fonts HTTP 4")) throw error;
-            lastError = error;
-          }
-          if (attempt < 2) await Bun.sleep(150 * (attempt + 1));
-        }
-        const reason = lastError instanceof Error ? lastError.message : String(lastError);
-        throw new Error(`Failed to fetch Google Font "${spec.name}" (${reason}). ${hint}`);
-      };
-
-      rawCss = await (await fetchWithRetry(cssUrl)).text();
-      selectedBlocks = parseAndFilterGoogleCss(rawCss, spec.name, subsetFilter);
-      try {
-        await mkdir(cacheDir, { recursive: true });
-      } catch {
-        // Ignore read-only cache directory creation failures.
-      }
-      const manifestAssets: [string, string, string][] = [];
-      for (const remoteUrl of [...new Set(selectedBlocks.flatMap((item) => item.urls))]) {
-        const bytes = new Uint8Array(await (await fetchWithRetry(remoteUrl)).arrayBuffer());
-        const digest = hash(bytes);
-        const ext = detectFontExtension(remoteUrl, bytes);
-        const blobPath = join(cacheDir, `${digest}.${ext}`);
-        if (!(await Bun.file(blobPath).exists())) await tryWriteAtomic(blobPath, bytes);
-        assetsByUrl.set(remoteUrl, { bytes, digest, ext });
-        manifestAssets.push([remoteUrl, digest, ext]);
-      }
-      await tryWriteAtomic(manifestPath, JSON.stringify({ cssUrl, rawCss, assets: manifestAssets }));
-    } else {
-      selectedBlocks = parseAndFilterGoogleCss(rawCss, spec.name, subsetFilter);
-    }
-
-    for (const item of selectedBlocks) {
-      let rewritten = item.block;
-      for (const remoteUrl of item.urls) {
-        const asset = assetsByUrl.get(remoteUrl);
-        if (!asset) continue;
-        const fileName = `${nameSlug}-${asset.digest}.${asset.ext}`;
-        const publicUrl = publicPrefix + fileName;
-        files.set(localPrefix + fileName, asset.bytes);
-        rewritten = rewritten.split(remoteUrl).join(publicUrl);
-        faces.push({
-          url: publicUrl,
-          mime: FONT_FORMATS[asset.ext]?.mime ?? "font/woff2",
-          weight: item.weight,
-          style: item.style,
-          subset: item.subset,
-          bytes: asset.bytes,
-        });
-      }
-      cssBlocks.push(rewritten);
-    }
+    await resolveGoogle(
+      spec,
+      spec.options as GoogleFontOptions,
+      options,
+      root,
+      nameSlug,
+      publicPrefix,
+      localPrefix,
+      files,
+      cssBlocks,
+      faces,
+    );
   }
 
-  // Group faces by script so each script subset gets fallback metrics calibrated to its own glyphs & local fonts
-  const adjust = spec.options.adjustFontFallback;
-  const g = guessSystemFallback(spec.name, spec.options);
-  const preferredSystem = typeof adjust === "string" ? adjust : g === "Arial" ? undefined : g;
-  const byScript = new Map<FontScript, FontFaceEntry[]>();
-  const faceMeta: ResolvedFontFace[] = [];
-  for (const face of faces) {
-    const hinted = scriptFromSubset(face.subset);
-    const sc = hinted ?? extractFontMetrics(face.bytes, preferredSystem)?.script ?? "latin";
-    (byScript.get(sc) ?? byScript.set(sc, []).get(sc)!).push(face);
-    faceMeta.push({
-      url: face.url,
-      mime: face.mime,
-      weight: face.weight,
-      style: face.style,
-      subset: face.subset,
-      script: sc,
-    });
-  }
-
-  const multiScript = byScript.size > 1;
-  const fallbackFamily = adjust === false ? undefined : `${spec.name} Fallback`;
-  let system: SystemFallback = g;
-  let hasAnyFallback = false;
-  let hasAltFallback = false;
-
-  if (adjust !== false && fallbackFamily) {
-    for (const [sc, list] of byScript) {
-      const sample =
-        list.find((f) => f.style === "normal" && weightMatches(f.weight, 400)) ??
-        list.find((f) => f.style === "normal") ??
-        list[0];
-      const extracted = sample ? extractFontMetrics(sample.bytes, preferredSystem, sc) : null;
-      if (extracted) system = extracted.system;
-      let metrics: Required<FontMetrics> | null = null;
-      if (typeof adjust === "object") {
-        const defaults: Required<FontMetrics> = extracted?.metrics ?? {
-          fallbackFont: system,
-          ascentOverride: "90.52%",
-          descentOverride: "21.19%",
-          lineGapOverride: "0.00%",
-          sizeAdjust: "100.00%",
-        };
-        metrics = { ...defaults, ...adjust };
-        if (metrics.fallbackFont in SYSTEM_FALLBACKS) system = metrics.fallbackFont as SystemFallback;
-      } else if (extracted) {
-        metrics = extracted.metrics;
-      }
-      if (!metrics) continue;
-      hasAnyFallback = true;
-      const ur = multiScript
-        ? sc === "latin"
-          ? "U+0000-00FF,U+0100-02BA,U+2000-206F"
-          : SCRIPT_FALLBACKS[sc].range
-        : undefined;
-      cssBlocks.push(
-        formatFallbackFontFace(fallbackFamily, metrics, typeof adjust === "object" ? undefined : extracted?.locals, ur),
-      );
-      if (typeof adjust !== "object" && extracted?.alt) {
-        hasAltFallback = true;
-        cssBlocks.push(
-          formatFallbackFontFace(`${fallbackFamily} Alt`, extracted.alt.metrics, extracted.alt.locals, ur),
-        );
-      }
-    }
-  }
-
-  const emittedFallback = hasAnyFallback ? fallbackFamily : undefined;
-  let family = buildFontStack(spec.name, emittedFallback, spec.options, system);
-  if (hasAltFallback && emittedFallback) {
-    const fbTok = `'${escapeCssString(emittedFallback)}'`;
-    family = family.replace(fbTok, `${fbTok}, '${escapeCssString(`${emittedFallback} Alt`)}'`);
-  }
+  const { family, fallbackFamily, faceMeta } = appendFallbacks(spec, faces, cssBlocks);
   if (spec.variable) cssBlocks.push(`:root{${spec.variable}:${family}}`);
-  const varDecl = spec.variable ? `;${spec.variable}:${family}` : "";
-  cssBlocks.push(`.${spec.className}{font-family:${family}${varDecl}}`);
+  cssBlocks.push(`.${spec.className}{font-family:${family}${spec.variable ? `;${spec.variable}:${family}` : ""}}`);
 
   return {
     name: spec.name,
     family,
-    fallbackFamily: emittedFallback,
+    fallbackFamily,
     className: spec.className,
     variable: spec.variable,
     css: cssBlocks.join("\n"),
-    preloadLinks: selectPreloadLinks(faces, spec.options.preload, hasTextSubset),
+    preloadLinks: selectPreloadLinks(faces, spec.options.preload, hasText),
     faces: faceMeta,
-    hasExplicitPreload: spec.options.preload !== undefined || hasTextSubset,
+    hasExplicitPreload: spec.options.preload !== undefined || hasText,
     files,
   };
 }
