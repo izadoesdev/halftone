@@ -199,7 +199,10 @@ export async function reportBuild(
     const text = htmlTexts?.get(name) ?? (await file.text());
     for (const [path] of text.matchAll(/\/(?:[\w-]+\/)*[\w.-]+\.\w+/g)) publicPaths.delete(path);
   }
-  if (images) console.log("  Image files across all widths and formats", images, bytes, "B");
+  if (images)
+    console.log(
+      `  Image files across all widths and formats: ${images} ${images === 1 ? "file" : "files"} (${bytes} B)`,
+    );
   for (const path of [...publicPaths].sort())
     console.log("  No static reference to public file", path, files.get(path)!.size, "B");
 }

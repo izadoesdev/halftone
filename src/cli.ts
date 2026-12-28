@@ -15,7 +15,7 @@ const HELP = `Bloodjet ${version}
 
 Usage: bloodjet <command> [dir] [options]
 
-  init      Scaffold a starter site (--agents adds AGENTS.md only)
+  init      Scaffold a starter site (--agents adds AGENTS.md and CLAUDE.md)
   dev       Live-reload dev server (default 127.0.0.1:4381)
   build     Write dist/ (--target static|server|docker|binary|vercel, --fast)
   start     Serve dist/ (WORKERS=N|max on Linux, --engine bun|blood)

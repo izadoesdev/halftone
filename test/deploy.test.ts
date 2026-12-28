@@ -711,3 +711,35 @@ test("native <Personal> pages route to function in Vercel config.json, work in b
     await proc.exited;
   }
 }, 25000);
+
+test("CLI DX: --target docker prints output path, image summary formats file count cleanly, and top-level SQLite warns during build", async () => {
+  const dir = await makeSite({
+    "site.tsx": [
+      'import { Database } from "bun:sqlite";',
+      'import type { Site } from "bloodjet";',
+      'const db = new Database(import.meta.dir + "/opened-at-build.sqlite");',
+      'db.run("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY)");',
+      "export default {",
+      '  meta: { title: "DX", description: "DX" },',
+      '  pages: [{ path: "/", meta: { title: "Home", description: "Home" }, body: <main><h1>DX</h1><img src="./pic.svg" alt="p" width={20} height={20} /></main> }],',
+      "} satisfies Site;",
+    ].join("\n"),
+    "pic.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>',
+  });
+  const logs: string[] = [];
+  const warns: string[] = [];
+  const origLog = console.log;
+  const origWarn = console.warn;
+  console.log = (...a: unknown[]) => logs.push(a.map(String).join(" "));
+  console.warn = (...a: unknown[]) => warns.push(a.map(String).join(" "));
+  try {
+    await publish(dir, { target: "docker" });
+  } finally {
+    console.log = origLog;
+    console.warn = origWarn;
+  }
+  const out = logs.join("\n");
+  expect(out).toContain("Deploy target docker -> .bloodjet/docker/Dockerfile");
+  expect(out).toMatch(/Image files across all widths and formats: 1 file \(\d+ B\)/);
+  expect(warns.some((w) => w.includes("opened-at-build.sqlite") && w.includes("lazily"))).toBe(true);
+});
