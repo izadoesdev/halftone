@@ -242,7 +242,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     if (Number.isFinite(contentLen) && contentLen > bodyLimit) {
       return new Response("Payload Too Large", { status: 413 });
     }
-    const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
+    const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix, req);
     const client = snapshot.resolveClient(req, peerIp);
     const prepared = await prepareRequest(req, url, config, rules, client.host);
     if (prepared.kind === "miss") {
