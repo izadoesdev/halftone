@@ -1830,7 +1830,14 @@ export async function compile(
       const textRe = /\.(?:m?[jt]s|cjs|css|map|json|html|md|txt|xml|webmanifest)$/i;
       for (const [filePath, blob] of files) {
         if (!textRe.test(filePath)) continue;
-        const leaked = guard.find(await blob.text());
+        let text: string;
+        try {
+          text = await blob.text();
+        } catch (err) {
+          if (cache && (err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+          throw err;
+        }
+        const leaked = guard.find(text);
         if (leaked)
           throw new Error(
             `Build blocked: "${filePath}" contains server secret "${leaked}". Remove it from client or static output.`,

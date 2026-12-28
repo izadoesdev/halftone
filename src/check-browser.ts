@@ -1656,7 +1656,8 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       srcMap = new Map<string, string>();
     let siteHasRtl = false;
     try {
-      for (const rel of [...new Bun.Glob("**/*.html").scanSync({ cwd: distDir })].sort()) {
+      for (const raw of [...new Bun.Glob("**/*.html").scanSync({ cwd: distDir })].sort()) {
+        const rel = raw.replaceAll("\\", "/");
         const text = await Bun.file(join(distDir, rel)).text(),
           hTag = text.match(/<html\b[^>]*>/i)?.[0] ?? "";
         if (/\bdir\s*=\s*["']?rtl/i.test(hTag) || RTL_RE.test(hTag.match(/\blang\s*=\s*["']([^"']+)/i)?.[1] ?? ""))
@@ -1842,6 +1843,7 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
     const sources = merged.size
       ? await Promise.all(
           [...new Bun.Glob("**/*.{tsx,ts,jsx,js,css}").scanSync({ cwd: root })]
+            .map((p) => p.replaceAll("\\", "/"))
             .filter((p) => !/^(?:node_modules|dist|\.bloodjet|test|tests)\/|\.test\.|\.spec\.|\.d\.ts$/.test(p))
             .slice(0, 60)
             .map(
@@ -1876,7 +1878,7 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
           ) + ".webp",
         );
         await Bun.write(abs, Buffer.from(_a, "base64"));
-        clean.shot = relative(root, abs);
+        clean.shot = relative(root, abs).replaceAll("\\", "/");
       }
       if (!_loc && clean.element) [clean.sourceFile, clean.line] = locateSrc(sources, clean.element, clean.sourceFile);
       if (clean.pages && clean.pages.length > 1) clean.detail += ` (${clean.pages.length} pages)`;
@@ -1895,7 +1897,7 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       issues_count: issues.length,
       elapsed_ms: Number((performance.now() - started).toFixed(2)),
       issues,
-      browser: { pages: covPages, ...(wrote ? { shotsDir: relative(root, shotsDir) } : {}) },
+      browser: { pages: covPages, ...(wrote ? { shotsDir: relative(root, shotsDir).replaceAll("\\", "/") } : {}) },
     };
   } finally {
     built?.cleanup();

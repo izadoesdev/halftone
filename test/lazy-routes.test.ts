@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { devSite } from "../src/dev";
 import { dev } from "../src/dev-server";
+import { linkDirSync, rmSafe } from "./_platform";
 
 test("lazy routes/: only imports open route on priority pass, surfaces unopened route errors (bad export, throw, clash, unused) and clears on fix", async () => {
   const dir = join(import.meta.dir, `.lazy-routes-err-${Bun.randomUUIDv7()}`);
@@ -11,7 +12,7 @@ test("lazy routes/: only imports open route on priority pass, surfaces unopened 
   let ws: WebSocket | undefined;
   try {
     mkdirSync(join(dir, "routes"), { recursive: true });
-    symlinkSync(nm, join(dir, "node_modules"));
+    linkDirSync(nm, join(dir, "node_modules"));
     writeFileSync(join(dir, "package.json"), `{"type":"module"}`);
     writeFileSync(join(dir, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     writeFileSync(
@@ -133,7 +134,7 @@ export default () => <h1>Page ${i}</h1>;\n`,
       ws?.close();
     } catch {}
     await srv?.stop(true);
-    rmSync(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 }, 25000);
 
@@ -148,7 +149,7 @@ test("lazy routes/: unloaded pages, API routes, dynamic/catch-all, nested layout
     mkdirSync(join(dir, "routes/es/about"), { recursive: true });
     mkdirSync(join(dir, "routes/admin/panel"), { recursive: true });
     mkdirSync(join(dir, "routes/members"), { recursive: true });
-    symlinkSync(nm, join(dir, "node_modules"));
+    linkDirSync(nm, join(dir, "node_modules"));
     writeFileSync(join(dir, "package.json"), `{"type":"module"}`);
     writeFileSync(join(dir, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     writeFileSync(
@@ -286,7 +287,7 @@ test("lazy routes/: unloaded pages, API routes, dynamic/catch-all, nested layout
     expect(mcpTxt).toContain("/es/about");
   } finally {
     await srv?.stop(true);
-    rmSync(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 }, 25000);
 
@@ -297,7 +298,7 @@ test("lazy routes/: a live page shell is NEVER served as static HTML even when r
   try {
     mkdirSync(join(dir, "routes/live"), { recursive: true });
     mkdirSync(join(dir, "routes/z-slow"), { recursive: true });
-    symlinkSync(nm, join(dir, "node_modules"));
+    linkDirSync(nm, join(dir, "node_modules"));
     writeFileSync(join(dir, "package.json"), `{"type":"module"}`);
     writeFileSync(join(dir, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     writeFileSync(
@@ -334,6 +335,6 @@ export default () => <h1>SlowDone</h1>;\n`,
   } finally {
     delete (globalThis as any).__bjLiveShellBarrier;
     await srv?.stop(true);
-    rmSync(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 }, 20000);

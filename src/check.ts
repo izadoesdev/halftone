@@ -125,7 +125,8 @@ function decodeHtmlAttr(value: string): string {
     .replaceAll("&gt;", ">");
 }
 
-export function pagePathOf(rel: string, trailingSlash = true): string {
+export function pagePathOf(rawRel: string, trailingSlash = true): string {
+  const rel = rawRel.replaceAll("\\", "/");
   if (ERROR_FILES.has(rel)) return "/" + rel.slice(0, -5);
   if (rel === "index.html") return "/";
   if (rel.endsWith("/index.html"))
