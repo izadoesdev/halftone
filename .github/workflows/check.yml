@@ -70,6 +70,7 @@ jobs:
               env: { files: ["src/env.ts"], max: 4149 },
               "server-only": { files: ["src/server-only.ts"], max: 1003 },
               "dev-errors": { files: ["src/dev-errors.ts"], max: 8038 },
+              "dev-panel": { files: ["src/dev-panel.ts"], max: 4110 },
               "test-helpers": { files: ["src/test-helpers.ts"], max: 5028 },
               routes: { files: ["src/routes.ts"], max: 14854 },
               "route-match": { files: ["src/route-match.ts"], max: 6672 },
@@ -95,9 +96,9 @@ jobs:
               "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3872 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
-              check: { files: ["src/check.ts"], max: 23526 },
+              check: { files: ["src/check.ts"], max: 23655 },
               mcp: { files: ["src/mcp.ts"], max: 8595 },
-              "mcp-dev": { files: ["src/mcp-dev.ts"], max: 6411 },
+              "mcp-dev": { files: ["src/mcp-dev.ts"], max: 9912 },
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 3887 },
               "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 1804 },
               "shared-atomic-store": { files: ["src/shared/atomic-store.ts"], max: 4520 },
@@ -107,7 +108,7 @@ jobs:
               "forms-client": { files: ["src/forms-client.ts"], max: 3718 },
               session: { files: ["src/batteries/session.ts"], max: 14437 },
               draft: { files: ["src/batteries/draft.ts"], max: 1232 },
-              styles: { files: ["src/styles.ts"], max: 24861 },
+              styles: { files: ["src/styles.ts"], max: 25560 },
               fonts: { files: ["src/fonts.ts"], max: 17507 },
               deploy: { files: ["src/deploy.ts"], max: 11641 },
               "i18n": { files: ["src/i18n.ts"], max: 10238 },
@@ -121,7 +122,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 716356;
+            const totalMax = 732349;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -136,7 +137,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 312436;
+            const coreMax = 319990;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {

@@ -3,7 +3,7 @@ import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { devSite } from "../src/dev";
 import { dev } from "../src/dev-server";
-import { rmSafe } from "./_platform";
+import { linkDirSync, rmSafe } from "./_platform";
 
 test("content edit is correct by construction across edit, add, rename, delete, cross-page title, closure, Date.now(), external file read, 2-hop helper, throw->fix, and fresh module state (no stale memo)", async () => {
   const dir = resolve(import.meta.dir, `.content-edit-${Bun.randomUUIDv7()}`);
@@ -472,9 +472,9 @@ export default { meta: { title: "Race", description: "d" }, pages: [
       writeFileSync(join(outer, "packages/acme-ui/index.ts"), `export const acmePkg = "acme-v1";`);
       writeFileSync(join(outer, "sym-target.ts"), `export const symFile = "symfile-v1";`);
       writeFileSync(join(outer, "sym-dir/item.ts"), `export const symDir = "symdir-v1";`);
-      symlinkSync(join(outer, "packages/acme-ui"), join(d, "node_modules/@acme/ui"));
-      symlinkSync(join(outer, "sym-target.ts"), join(d, "lib/sym-file.ts"));
-      symlinkSync(join(outer, "sym-dir"), join(d, "lib/sym-dir"));
+      linkDirSync(join(outer, "packages/acme-ui"), join(d, "node_modules/@acme/ui"));
+      symlinkSync(join(outer, "sym-target.ts"), join(d, "lib/sym-file.ts"), "file");
+      linkDirSync(join(outer, "sym-dir"), join(d, "lib/sym-dir"));
 
       writeFileSync(join(d, "package.json"), `{"type":"module"}`);
       writeFileSync(
@@ -613,7 +613,7 @@ void unused;`,
     }
   } finally {
     for (const s of servers) await s.stop(true);
-    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    for (const d of dirs) await rmSafe(d);
     delete process.env.PUBLIC_CE_SHELL;
     delete process.env.PUBLIC_CE_TEST;
     delete process.env.PUBLIC_CE_DEL;
@@ -621,7 +621,6 @@ void unused;`,
 }, 25000);
 
 test("real CLI bloodjet dev reloads .env (change, add, remove, $VAR, quotes, .env.local, shell wins, no preload) and close() restores original values", async () => {
-  const { rmSync, symlinkSync } = await import("node:fs");
   const { join } = await import("node:path");
   const d = join(import.meta.dir, `.ce-cli-env-${Bun.randomUUIDv7()}`);
   mkdirSync(d, { recursive: true });
@@ -629,7 +628,7 @@ test("real CLI bloodjet dev reloads .env (change, add, remove, $VAR, quotes, .en
   const nm = resolve(import.meta.dir, "../node_modules");
   let proc: ReturnType<typeof Bun.spawn> | undefined;
   try {
-    symlinkSync(nm, join(d, "node_modules"));
+    linkDirSync(nm, join(d, "node_modules"));
     writeFileSync(join(d, "package.json"), `{"type":"module"}`);
     writeFileSync(join(d, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     // Project bunfig preload must NOT run during .env probing
@@ -751,6 +750,6 @@ test("real CLI bloodjet dev reloads .env (change, add, remove, $VAR, quotes, .en
       proc.kill();
       await proc.exited.catch(() => {});
     }
-    rmSync(d, { recursive: true, force: true });
+    await rmSafe(d);
   }
 }, 25000);
