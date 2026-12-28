@@ -31,7 +31,7 @@ import { registeredClients } from "../core/internal";
 import { scanEndpoints } from "../routing/endpoints";
 import { reportBuild } from "./report";
 import { isPublicMiddleware } from "../routing/rules";
-import { isNoindex, resolveMetadata, serializeManifest } from "../seo/seo";
+import { isNoindex, resolveMetadata, serializeManifest } from "../seo/head";
 import { bootstrap, detectEnhanceWantsProps, resolveClientExports } from "./bootstrap";
 import {
   buildAutoIslandEntries,

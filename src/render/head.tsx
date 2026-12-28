@@ -19,13 +19,13 @@ import { markdownLinkHeader, toMarkdownPath } from "../routing/negotiate";
 import type { ResolvedConfig } from "../routing/rules";
 import {
   buildCanonicalUrl,
-  createSitePageChecker,
   type Metadata,
   renderSeoHead,
   resolveMetadata,
   type ResolvedMetadata,
   type SocialImage,
-} from "../seo/seo";
+} from "../seo/head";
+import { createSitePageChecker } from "../seo/structured-data";
 import { isExactLivePage } from "../site/load";
 import { renderServer } from "./ssr";
 

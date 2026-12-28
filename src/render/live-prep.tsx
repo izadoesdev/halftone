@@ -5,7 +5,7 @@ import { ISLAND_OUTSIDE_PAGE_ERROR, Islands, propsTag, type Mode } from "../core
 import type { Context, Layout, Page, Site, View } from "../index";
 import { filename } from "../routing/route-match";
 import { resolveConfig, type ResolvedConfig } from "../routing/rules";
-import { isPreviewDeployment, type SocialImage } from "../seo/seo";
+import { isPreviewDeployment, type SocialImage } from "../seo/head";
 import {
   bodyOpenTag,
   headTags,

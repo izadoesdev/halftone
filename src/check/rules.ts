@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { probeImageFile } from "../images/optimize";
 import type { Site } from "../index";
 import { resolveMiddleware } from "../routing/rules";
-import { routePatternToRegex } from "../seo/seo";
+import { routePatternToRegex } from "../seo/structured-data";
 import { type PageScan, resolveRef } from "./html";
 import { BCP47_RE, type CheckSeverity, ERROR_FILES, safeDecode } from "./shared";
 

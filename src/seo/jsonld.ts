@@ -48,6 +48,9 @@ const asAuthor = (a: AuthorInput): JsonLdNode | JsonLdRef =>
       : { "@type": a.type ?? "Person", name: a.name, url: a.url };
 const asOrg = (o: string | Record<string, unknown>) =>
   typeof o === "string" ? { "@type": "Organization", name: o } : isNode(o) ? o : { "@type": "Organization", ...o };
+const asAddress = (address: PostalAddress) => ({ "@type": "PostalAddress", ...address });
+const asOffer = (offer: OfferInput) => ({ "@type": "Offer", ...offer });
+const asRating = (rating: RatingInput) => ({ "@type": "AggregateRating", ...rating });
 
 export function ref(target: string | { "@id"?: string }): JsonLdRef {
   const id = typeof target === "string" ? target : target["@id"];
@@ -98,7 +101,7 @@ export const organization = (i: {
     sameAs: i.sameAs,
     email: i.email,
     telephone: i.telephone,
-    address: i.address && { "@type": "PostalAddress", ...i.address },
+    address: i.address && asAddress(i.address),
   });
 
 export const person = (i: {
@@ -168,10 +171,8 @@ export const product = (i: {
     sku: i.sku,
     url: i.url,
     brand: typeof i.brand === "string" ? { "@type": "Brand", name: i.brand } : i.brand,
-    offers: Array.isArray(i.offers)
-      ? i.offers.map((o) => ({ "@type": "Offer", ...o }))
-      : i.offers && { "@type": "Offer", ...i.offers },
-    aggregateRating: i.aggregateRating && { "@type": "AggregateRating", ...i.aggregateRating },
+    offers: Array.isArray(i.offers) ? i.offers.map(asOffer) : i.offers && asOffer(i.offers),
+    aggregateRating: i.aggregateRating && asRating(i.aggregateRating),
   });
 
 export const softwareApplication = (i: {
@@ -186,8 +187,8 @@ export const softwareApplication = (i: {
 }) =>
   ld("SoftwareApplication", {
     ...i,
-    offers: i.offers && { "@type": "Offer", ...i.offers },
-    aggregateRating: i.aggregateRating && { "@type": "AggregateRating", ...i.aggregateRating },
+    offers: i.offers && asOffer(i.offers),
+    aggregateRating: i.aggregateRating && asRating(i.aggregateRating),
   });
 
 export const event = (i: {
@@ -213,12 +214,9 @@ export const event = (i: {
           : {
               "@type": "Place",
               name: i.location.name,
-              address:
-                typeof i.location.address === "object"
-                  ? { "@type": "PostalAddress", ...i.location.address }
-                  : i.location.address,
+              address: typeof i.location.address === "object" ? asAddress(i.location.address) : i.location.address,
             },
-    offers: i.offers && { "@type": "Offer", ...i.offers },
+    offers: i.offers && asOffer(i.offers),
     organizer: i.organizer && asOrg(i.organizer),
   });
 
@@ -240,7 +238,7 @@ export const jobPosting = (i: {
   ld("JobPosting", {
     ...i,
     hiringOrganization: asOrg(i.hiringOrganization),
-    jobLocation: i.jobLocation && { "@type": "Place", address: { "@type": "PostalAddress", ...i.jobLocation } },
+    jobLocation: i.jobLocation && { "@type": "Place", address: asAddress(i.jobLocation) },
     baseSalary: i.baseSalary && {
       "@type": "MonetaryAmount",
       currency: i.baseSalary.currency,
@@ -267,7 +265,7 @@ export const localBusiness = (i: {
     image: i.image,
     telephone: i.telephone,
     priceRange: i.priceRange,
-    address: { "@type": "PostalAddress", ...i.address },
+    address: asAddress(i.address),
     geo: i.geo && { "@type": "GeoCoordinates", ...i.geo },
   });
 
@@ -300,7 +298,7 @@ export const recipe = (i: {
     recipeInstructions: i.recipeInstructions.map((s) =>
       typeof s === "string" ? { "@type": "HowToStep", text: s } : { "@type": "HowToStep", ...s },
     ),
-    aggregateRating: i.aggregateRating && { "@type": "AggregateRating", ...i.aggregateRating },
+    aggregateRating: i.aggregateRating && asRating(i.aggregateRating),
   });
 
 export const review = (i: {

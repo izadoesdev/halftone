@@ -6,7 +6,7 @@ import { auditSite } from "../src/check/check";
 import { dev } from "../src/dev/dev-server";
 import { organization, person, profilePage, ref, webSite } from "../src/seo/jsonld";
 import { createMcpHandler, defineTool } from "../src/batteries/mcp";
-import { resolveMetadata } from "../src/seo/seo";
+import { resolveMetadata } from "../src/seo/head";
 import { start } from "../src/server/serve";
 import { linkDirSync, rmSafe, CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
 

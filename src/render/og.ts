@@ -7,7 +7,7 @@ import { safeLocalPath, SsrfError, type SafeFetchOptions } from "../core/ssrf";
 import { loadSafeImage } from "../images/safe";
 import type { Page, Site } from "../index";
 import type { ResolvedConfig } from "../routing/rules";
-import type { ResolvedMetadata } from "../seo/seo";
+import type { ResolvedMetadata } from "../seo/head";
 import { renderServer } from "./ssr";
 
 export { SsrfError };

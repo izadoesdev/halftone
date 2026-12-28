@@ -35,7 +35,7 @@ import {
   wantsMarkdown,
   type AgentDetector,
 } from "../routing/negotiate";
-import { buildCanonicalUrl, isNoindex, resolveMetadata } from "../seo/seo";
+import { buildCanonicalUrl, isNoindex, resolveMetadata } from "../seo/head";
 
 import { parseEndpointPath, scanEndpoints } from "../routing/endpoints";
 import { createRouteMatcher, type RouteMatcher, type RouteParamsRecord } from "../routing/route-match";

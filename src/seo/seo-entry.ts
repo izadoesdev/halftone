@@ -1,4 +1,5 @@
-export * from "./seo";
+export * from "./head";
+export * from "./structured-data";
 export * from "./jsonld";
 export * from "./sitemaps";
 export * from "./feeds";

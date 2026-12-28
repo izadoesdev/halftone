@@ -61,7 +61,7 @@ export type RobotsConfig = {
   host?: string;
 };
 
-const W3C_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+export const W3C_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
 
 export const escapeXml = (v: string) =>
   v
@@ -77,7 +77,7 @@ export function normalizeLastmod(value: string | Date): string {
     return value.toISOString();
   }
   const t = value.trim();
-  if (!W3C_DATE.test(t))
+  if (!W3C_DATE_RE.test(t))
     throw new Error(`Invalid sitemap lastmod "${value}". Use YYYY-MM-DD or ISO-8601 with explicit timezone.`);
   return t;
 }

@@ -1,6 +1,6 @@
 import type { Media } from "../images/optimize";
 import type { Layout } from "../index";
-import type { SocialImage } from "../seo/seo";
+import type { SocialImage } from "../seo/head";
 import type { Mode } from "./internal";
 
 export type FormValues = Record<string, string | string[]>;

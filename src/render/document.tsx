@@ -37,7 +37,7 @@ import { probeImageFile, type ImageLayout } from "../images/optimize";
 import type { Layout, Page, Site, View } from "../index";
 import { filename } from "../routing/route-match";
 import { resolveConfig, type MiddlewareMatcher, type ResolvedConfig } from "../routing/rules";
-import { isPreviewDeployment, pickDefaultSocialImage, type ResolvedMetadata, type SocialImage } from "../seo/seo";
+import { isPreviewDeployment, pickDefaultSocialImage, type ResolvedMetadata, type SocialImage } from "../seo/head";
 import {
   bodyOpenTag,
   deferredTail,

@@ -31,7 +31,7 @@ import {
   validateUnusedRouteFiles,
   type CandidateRouteFile,
 } from "../site/validate";
-import type { Metadata } from "../seo/seo";
+import type { Metadata } from "../seo/head";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] as const;
 export type HttpMethod = (typeof HTTP_METHODS)[number];

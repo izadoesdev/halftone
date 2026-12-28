@@ -12,7 +12,7 @@ import { start } from "../src/server/serve";
 import { formatDevError } from "../src/dev/dev-errors";
 import { resolveConfig } from "../src/routing/rules";
 import { auditSite } from "../src/check/check";
-import { buildCanonicalUrl } from "../src/seo/seo";
+import { buildCanonicalUrl } from "../src/seo/head";
 import { enhance, Image, island } from "../src/index";
 
 const dirs: string[] = [];

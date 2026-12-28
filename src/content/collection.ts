@@ -3,7 +3,8 @@ import { dirname, join, resolve } from "node:path";
 import { h, type ComponentChildren, type ComponentType } from "preact";
 import type { Page } from "../index";
 import type { FeedItem } from "../seo/feeds";
-import { inferTextDir, type Metadata } from "../seo/seo";
+import { W3C_DATE_RE } from "../seo/sitemaps";
+import { inferTextDir, type Metadata } from "../seo/head";
 import type { ComponentsMap, MdxHook } from "./mdx";
 import {
   assertSafeObject,
@@ -141,7 +142,7 @@ function toIsoDate(value: unknown): string | undefined {
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
   if (typeof value !== "string" || !value.trim()) return undefined;
   const s = value.trim();
-  if (/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(s)) return s;
+  if (W3C_DATE_RE.test(s)) return s;
   const d = new Date(s);
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
 }

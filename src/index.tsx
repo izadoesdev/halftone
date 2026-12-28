@@ -24,7 +24,7 @@ import type { FeedItem, SiteFeedsConfig } from "./seo/feeds";
 import type { LlmsConfig } from "./seo/llms";
 import type { UserAgentDetectionConfig } from "./routing/negotiate";
 import type { OgConfig, OgPageConfig, OgRenderer } from "./render/og";
-import type { Metadata, WebManifest } from "./seo/seo";
+import type { Metadata, WebManifest } from "./seo/head";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./seo/sitemaps";
 import type { FontSpec } from "./styles/fonts";
 import type { DarkModeOption } from "./styles";
@@ -52,7 +52,7 @@ export type {
   UserAgentDetectionConfig,
   WebManifest,
 };
-export { withMeta } from "./seo/seo";
+export { withMeta } from "./seo/head";
 export type StyleInput = string | readonly string[];
 export function withStyle<L extends Function>(layout: L, style: StyleInput): L & { style: StyleInput } {
   return Object.assign(layout, { style });

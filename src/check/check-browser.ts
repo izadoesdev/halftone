@@ -16,7 +16,7 @@ export type { BrowserCheckSummary, BrowserPageCoverage };
 import { parseErrorLocation } from "../core/constants";
 import { loadSite } from "../site/load";
 import { onServerRenderIssue } from "../render/hook-guard";
-import { routePatternToRegex } from "../seo/seo";
+import { routePatternToRegex } from "../seo/structured-data";
 import { pageHelper } from "../client/page-probe";
 import { start } from "../server/serve";
 

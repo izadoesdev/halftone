@@ -16,7 +16,7 @@ import {
   type ResolvedConfig,
 } from "../routing/rules";
 import { clearLoadedCssForRoot, enableCssModuleTracking, getCssLog, normDir } from "../styles/loaded-css";
-import { isPreviewDeployment } from "../seo/seo";
+import { isPreviewDeployment } from "../seo/head";
 import { enableReactCompat } from "./compat";
 
 export type SiteRuntime = {

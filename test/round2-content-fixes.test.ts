@@ -5,7 +5,7 @@ import sharp from "sharp";
 import { compile, publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
 import { createI18n } from "../src/batteries/i18n";
-import { resolveMetadata } from "../src/seo/seo";
+import { resolveMetadata } from "../src/seo/head";
 import { start } from "../src/server/serve";
 import { findChrome, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
