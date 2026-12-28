@@ -171,7 +171,16 @@ export async function writeRouteTypes(
     const tempPath = `${outPath}.${Bun.randomUUIDv7()}.tmp`;
     try {
       await Bun.write(tempPath, nextContent);
-      await rename(tempPath, outPath);
+      try {
+        await rename(tempPath, outPath);
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+          await Bun.write(outPath, nextContent);
+        } else {
+          throw err;
+        }
+      }
     } finally {
       await rm(tempPath, { force: true }).catch(() => {});
     }
