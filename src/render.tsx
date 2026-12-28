@@ -287,7 +287,13 @@ export type NavBuild = { buildId: string; navUrl: string; layoutIds: Map<Layout,
 export const NAV_BUILD_TOKEN = "__BLOODJET_BUILD__";
 export const NAV_URL_TOKEN = "__BLOODJET_NAV_URL__";
 export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
-export type CachedPage = { signature: string; blob: Blob; inlineBytes: number; refs: Map<string, OptimizedAsset> };
+export type CachedPage = {
+  signature: string;
+  contentSig: string;
+  blob: Blob;
+  inlineBytes: number;
+  refs: Map<string, OptimizedAsset>;
+};
 export type RenderCache = {
   images: Map<string, { asset: Media; files: Files }>;
   pages: Map<string, CachedPage>;
@@ -1275,9 +1281,10 @@ export async function document(
   }
   const html = headBase + "</head>" + bodyTag + bodyHtml + "</body></html>";
   // Site modules can read arbitrary inputs. Always run them, then reuse the rewrite only for identical markup.
+  const contentSig = build?.next ? Bun.hash(html).toString(36) : "";
   const signature = build?.next
-    ? hash(
-        html +
+    ? Bun.hash(
+        contentSig +
           JSON.stringify([
             route.urls,
             route.darkHead,
@@ -1290,7 +1297,7 @@ export async function document(
             config.basePath,
             config.trailingSlash,
           ]),
-      )
+      ).toString(36)
     : "";
   const previous = build?.before?.pages.get(output);
   if (
@@ -1503,6 +1510,6 @@ export async function document(
   const htmlText = hasPersonal ? stripPersonalMarkers(finish(result)) : finish(result);
   if (live) return { html: htmlText };
   const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
-  build?.next?.pages.set(output, { signature, blob, inlineBytes, refs });
+  build?.next?.pages.set(output, { signature, contentSig, blob, inlineBytes, refs });
   return { blob, urls, inlineBytes };
 }

@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { hash } from "./cache";
@@ -293,6 +293,25 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
 
 type TailwindTracker = { value: boolean; deps: Set<string> };
 export type Bundle = { urls: string[]; files: Files; inputs: Set<string>; tailwind?: boolean };
+export type StyleEntryMeta = {
+  entry: string;
+  url: string;
+  inputs: Set<string>;
+  options: BundleOptions;
+  assets: Record<string, string>;
+};
+export type RefreshEntryMeta = {
+  key: string;
+  entry: string;
+  clients: Client[];
+  url: string;
+  css?: string;
+  inputs: Set<string>;
+  assets: Record<string, string>;
+  publicDefines?: Record<string, string>;
+  plugins?: Bun.BunPlugin[];
+};
+const exportByRef = new WeakMap<Function, string>();
 type BundleOptions = {
   root?: string;
   publicAssetPrefix?: string;
@@ -353,6 +372,10 @@ async function resolveClientExports(root: string, clients: Client[]) {
       `Island "${cname}" in ${rel} is not exported. Export it as default (export default island(import.meta, ${cname})) or by name (export const ${cname} = island(import.meta, ${cname})).`,
     );
   }
+}
+
+export function rebuildStyle(meta: StyleEntryMeta, root: string) {
+  return bundle(meta.entry, meta.assets, undefined, false, meta.options, root);
 }
 
 async function bundle(
@@ -522,8 +545,17 @@ export const createBuildCache = () => ({
   bundles: new Map<string, Bundle>(),
   refresh: undefined as Awaited<ReturnType<typeof refreshRuntime>> | undefined,
   pages: new Map<string, CachedPage>(),
+  markdown: new Map<string, { sig: string; md: string; llms?: import("./llms").LlmsPageEntry }>(),
+  exports: new Map<string, string[]>(),
+  llmsTxt: undefined as Blob | undefined,
+  llmsFullTxt: undefined as Blob | undefined,
+  styleEntries: new Map<string, StyleEntryMeta>(),
+  refreshEntries: new Map<string, RefreshEntryMeta>(),
+  pageInputs: new Set<string>(),
+  importScan: new Map<string, string[]>(),
   publicFiles: new Map<string, Blob>(),
   styles: undefined as import("./styles").StyleCache | undefined,
+  routeTypesKey: "",
   assets: "",
 });
 type BuildCache = ReturnType<typeof createBuildCache>;
@@ -536,9 +568,16 @@ export async function compile(
   {
     cache,
     changed,
+    ssrChanged,
     report,
     fast,
-  }: { cache?: BuildCache; changed?: ReadonlySet<string>; report?: boolean; fast?: boolean } = {},
+  }: {
+    cache?: BuildCache;
+    changed?: ReadonlySet<string>;
+    ssrChanged?: ReadonlySet<string>;
+    report?: boolean;
+    fast?: boolean;
+  } = {},
 ): Promise<Files> {
   const {
     root,
@@ -559,6 +598,9 @@ export async function compile(
       : url;
   const next = cache && createBuildCache();
   const updates = changed ? [...changed].map((p) => p.replaceAll("\\", "/")) : [];
+  const allChanged = ssrChanged
+    ? new Set([...updates, ...[...ssrChanged].map((p) => p.replaceAll("\\", "/"))])
+    : changed;
   const before = changed && cache;
   const normRoot = root.replaceAll("\\", "/");
   const reusePublic =
@@ -694,6 +736,7 @@ export async function compile(
         statSync(p, { throwIfNoEntry: false })?.isDirectory(),
     );
   const bundles = new Map<string, Promise<string[]>>();
+  const devPlugins = new Map<string, Bun.BunPlugin[]>();
   const link = (entry: string, clients?: Client[], live?: boolean, runtime?: { url: string; shared: string[] }) => {
     const key = clients ? JSON.stringify([clients, live, runtime?.url]) : entry;
     return bundles.getOrInsertComputed(key, async () => {
@@ -731,6 +774,26 @@ export async function compile(
           for (const dep of usedTailwind.deps) built.inputs.add(dep.replaceAll("\\", "/"));
         }
       }
+      if (useDevRefresh) devPlugins.set(key, plugins);
+      if (
+        next &&
+        !clients &&
+        entry.endsWith(".css") &&
+        !built.tailwind &&
+        !site.inlineStyles &&
+        !entry.endsWith(".module.css")
+      ) {
+        const cssUrl = built.urls.find((u) => u.endsWith(".css"));
+        if (cssUrl) {
+          next.styleEntries.set(entry, {
+            entry,
+            url: cssUrl,
+            inputs: built.inputs,
+            options: { ...bundleOptions, plugins },
+            assets,
+          });
+        }
+      }
       next?.bundles.set(key, built);
       for (const [u, f] of built.files) files.set(u, f);
       return built.urls;
@@ -741,12 +804,17 @@ export async function compile(
       ? files
       : ({ set: (p: string, b: Blob) => files.set(toLocalKey(p), b) } as Files);
   const images = media(root, config.publicAssetPrefix, imageFiles, cache?.images, next?.images, srcDir);
+  const stylePathCache = new Map<string, string>();
   const resolveStyle = (sp: string) => {
+    let hit = stylePathCache.get(sp);
+    if (hit) return hit;
     if (srcDir !== root) {
       const fromSrc = resolve(srcDir, sp);
-      if (statSync(fromSrc, { throwIfNoEntry: false })?.isFile()) return fromSrc;
+      if (statSync(fromSrc, { throwIfNoEntry: false })?.isFile()) hit = fromSrc;
     }
-    return resolve(root, sp);
+    hit ??= resolve(root, sp);
+    stylePathCache.set(sp, hit);
+    return hit;
   };
   const entrySource = siteEntry ? (assets[siteEntry] ?? (await Bun.file(siteEntry).text())) : "";
   const needsPageStyles = Boolean(
@@ -807,20 +875,36 @@ export async function compile(
   const routeJsUrls = new Map<string, string[]>();
   const shouldShare = (clients: Client[]) =>
     !cache && (!!site.navigation || clients.some((c) => c.mode === "load" || c.mode === "only"));
+  const scanCache = new Map<string, string[]>();
+  if (before?.exports.size) {
+    for (const [k, v] of before.exports) if (!updates.includes(k)) scanCache.set(k, v);
+  }
   const build = {
     og,
     optimize: images.optimize,
     before,
     next,
-    changed: changed ? new Set(updates) : undefined,
+    changed: allChanged ? new Set([...allChanged]) : undefined,
     config,
     nav: navBuild,
     mwMatches,
     endpointPaths: [...(fileRoutes?.endpoints.map((e) => e.path) ?? []), ...legacyEps.map((e) => e.routePath)],
-    scanCache: new Map<string, string[]>(),
+    scanCache,
     publicPaths: report ? new Set(files.keys()) : undefined,
     async links(clients: Client[], page: Page, hasPersonal?: boolean, layouts: Layout[] = [], bodyHtml = "") {
-      if (clients.length) await resolveClientExports(root, clients);
+      if (clients.length) {
+        const unresolved: Client[] = [];
+        for (const c of clients) {
+          if (c.exportName) continue;
+          const hit = c.ref ? exportByRef.get(c.ref as Function) : undefined;
+          if (hit) c.exportName = hit;
+          else unresolved.push(c);
+        }
+        if (unresolved.length) {
+          await resolveClientExports(root, unresolved);
+          for (const c of unresolved) if (c.ref && c.exportName) exportByRef.set(c.ref as Function, c.exportName);
+        }
+      }
       const entry = root + "/.bloodjet.js";
       const pageStyleState = pageStyles ? await pageStyles.forPage(page, layouts, bodyHtml) : null;
       const [siteUrls, pageUrls] = pageStyleState
@@ -868,6 +952,49 @@ export async function compile(
           inlineCss,
         };
       }
+      const canRefresh =
+        !!next && config.publicAssetPrefix === assetPrefix && clients.some((c) => c.mode !== "enhance");
+      const recordRefresh = (devResult: string[]) => {
+        const devKey = JSON.stringify([clients, true, next!.refresh!.url]);
+        const built = next!.bundles.get(devKey);
+        const jsUrl = devResult.find((u) => u.endsWith(".js"));
+        if (built && jsUrl && !built.tailwind) {
+          next!.refreshEntries.set(devKey, {
+            key: devKey,
+            entry,
+            clients,
+            url: jsUrl,
+            css: devResult.find((u) => u.endsWith(".css")),
+            inputs: built.inputs,
+            assets,
+            publicDefines,
+            plugins: devPlugins.get(devKey),
+          });
+        }
+      };
+      // Dev skips redundant minified prod bundles unless a client JS budget is configured.
+      if (canRefresh && budget === undefined) {
+        next!.refresh ??= await (cache!.refresh ?? refreshRuntime(root));
+        files.set(next!.refresh.url, next!.refresh.file);
+        const devResult = await link(entry, clients, true, next!.refresh);
+        recordRefresh(devResult);
+        if (navBuild && devResult.length) {
+          routeJsUrls.set(
+            filename(page.path),
+            devResult.filter((u) => u.endsWith(".js")),
+          );
+        }
+        const devUrls = devResult.length ? orderUrls(devResult) : undefined;
+        const urls = devUrls ?? orderUrls([]);
+        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : undefined;
+        return {
+          urls,
+          dev: devUrls,
+          darkHead: pageStyleState?.darkHead,
+          fontHead: pageStyleState?.fontHead,
+          inlineCss,
+        };
+      }
       const clientUrls = clients.length ? await link(entry, clients, isLive) : [];
       if (navBuild && clientUrls.length) {
         routeJsUrls.set(
@@ -877,10 +1004,11 @@ export async function compile(
       }
       const urls = orderUrls(clientUrls);
       let devUrls: string[] | undefined;
-      if (next && config.publicAssetPrefix === assetPrefix && clients.some((c) => c.mode !== "enhance")) {
-        next.refresh ??= await (cache.refresh ?? refreshRuntime(root));
-        files.set(next.refresh.url, next.refresh.file);
-        const devResult = await link(entry, clients, true, next.refresh);
+      if (canRefresh) {
+        next!.refresh ??= await (cache!.refresh ?? refreshRuntime(root));
+        files.set(next!.refresh.url, next!.refresh.file);
+        const devResult = await link(entry, clients, true, next!.refresh);
+        recordRefresh(devResult);
         if (navBuild && devResult.length) {
           routeJsUrls.set(
             filename(page.path),
@@ -1032,7 +1160,11 @@ export async function compile(
         .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
       ...site.pages.map((p) => p.path),
     ];
-    await writeRouteTypes(root, typePaths, { basePath: config.basePath, trailingSlash: config.trailingSlash });
+    const typesKey = JSON.stringify([typePaths, config.basePath, config.trailingSlash]);
+    if (!before || before.routeTypesKey !== typesKey) {
+      await writeRouteTypes(root, typePaths, { basePath: config.basePath, trailingSlash: config.trailingSlash });
+    }
+    if (next) next.routeTypesKey = typesKey;
   }
   if (navBuild) {
     const navCfg = typeof site.navigation === "object" ? site.navigation : {};
@@ -1154,82 +1286,103 @@ export async function compile(
     const { htmlToMarkdown, stripAgentOnlyHtml } = await import("./markdown");
     const mdFrontmatter = typeof site.markdown === "object" && !!site.markdown.frontmatter;
     const llmsPages: import("./llms").LlmsPageEntry[] = [];
+    const mdCount = validatedPages.filter((v) => !errorOutputs.has(v.output) && !v.output.includes("[")).length;
+    let mdDirty = !before || before.markdown.size !== mdCount;
     for (const { page, output } of validatedPages) {
       if (errorOutputs.has(output) || output.includes("[")) continue;
       const htmlBlob = files.get(output);
       if (!htmlBlob) continue;
-      const rawHtml = await htmlBlob.text(),
-        resolved = resolvePageMeta(site, page, config);
-      if (page.markdown !== false && !isNoindex(resolved, false, false) && !page.render) {
+      const contentSig = next?.pages.get(output)?.contentSig;
+      const cachedMd = before && contentSig ? before.markdown.get(output) : undefined;
+      if (cachedMd && cachedMd.sig === contentSig && page.markdown !== false && !page.render) {
         const twinPath = toMarkdownPath(page.path);
-        const canonical = site.origin ? buildCanonicalUrl(page.path, site.origin, config) : config.basePath + page.path;
+        if (!files.has(twinPath)) files.set(twinPath, textBlob(cachedMd.md, "text/markdown; charset=utf-8"));
+        if (cachedMd.llms) llmsPages.push(cachedMd.llms);
+        next?.markdown.set(output, cachedMd);
+        continue;
+      }
+      mdDirty = true;
+      const rawHtml = await htmlBlob.text();
+      const resolved = resolvePageMeta(site, page, config);
+      if (page.markdown !== false && !isNoindex(resolved, false, false) && !page.render) {
+        const canonical = (site.origin ? site.origin.replace(/\/+$/, "") : "") + config.basePath + page.path;
         const mdText =
           typeof page.markdown === "string"
             ? withNewline(page.markdown)
             : typeof page.markdown === "function"
               ? withNewline(await page.markdown({ path: page.path, html: rawHtml, params: {} }))
               : htmlToMarkdown(rawHtml, {
-                  origin: site.origin,
-                  pagePath: config.basePath + page.path,
                   title: resolved.title,
                   description: resolved.description,
                   canonicalUrl: canonical,
                   frontmatter: mdFrontmatter,
                 });
+        const twinPath = toMarkdownPath(page.path);
         if (!files.has(twinPath)) files.set(twinPath, textBlob(mdText, "text/markdown; charset=utf-8"));
-        if (
-          site.llms !== false &&
-          page.llms !== false &&
-          !preview &&
-          (!mwProtects || !mwMatches || !mwMatches(page.path))
-        ) {
+        let llmsEntry: import("./llms").LlmsPageEntry | undefined;
+        if (site.llms !== false && page.llms !== false && !preview && (!mwMatches || !mwMatches(page.path))) {
           const pLlms = typeof page.llms === "object" ? page.llms : undefined;
-          llmsPages.push({
+          llmsEntry = {
             path: page.path,
             title: resolved.title || page.path,
-            description: mwProtects ? undefined : (pLlms?.description ?? resolved.description),
+            description: site.middleware ? undefined : (pLlms?.description ?? resolved.description),
             section: pLlms?.section,
             markdown: mdText,
             canonicalUrl: canonical,
-          });
+          };
+          llmsPages.push(llmsEntry);
         }
+        if (next && contentSig) next.markdown.set(output, { sig: contentSig, md: mdText, llms: llmsEntry });
       }
-      if (rawHtml.includes("data-ai-only"))
+      if (rawHtml.includes("data-ai-only")) {
         files.set(output, textBlob(stripAgentOnlyHtml(rawHtml), "text/html;charset=utf-8"));
+      }
     }
     if (site.llms !== false && llmsPages.length > 0 && !preview) {
-      const { generateLlmsFullTxt, generateLlmsTxt } = await import("./llms");
       const llmsCfg = typeof site.llms === "object" ? site.llms : undefined;
-      const includeFull = mwProtects ? llmsCfg?.full === true : llmsCfg?.full !== false;
-      const siteMeta = resolveMetadata({ layers: [site.meta] });
-      if (!files.has("/llms.txt")) {
-        files.set(
-          "/llms.txt",
-          textBlob(
+      const includeFull = site.middleware ? llmsCfg?.full === true : llmsCfg?.full !== false;
+      if (!mdDirty && before?.llmsTxt) {
+        if (!files.has("/llms.txt")) files.set("/llms.txt", before.llmsTxt);
+        if (includeFull && before.llmsFullTxt && !files.has("/llms-full.txt")) {
+          files.set("/llms-full.txt", before.llmsFullTxt);
+        }
+        if (next) {
+          next.llmsTxt = before.llmsTxt;
+          next.llmsFullTxt = before.llmsFullTxt;
+        }
+      } else {
+        const { generateLlmsFullTxt, generateLlmsTxt } = await import("./llms");
+        const siteMeta = resolveMetadata({ layers: [site.meta] });
+        if (!files.has("/llms.txt")) {
+          const blob = textBlob(
             generateLlmsTxt({
               title: llmsCfg?.title ?? (siteMeta.title || "Site"),
-              description: mwProtects ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
+              description: site.middleware ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
               origin: site.origin,
               basePath: config.basePath,
               pages: llmsPages,
               config: { ...llmsCfg, full: includeFull },
             }),
             "text/plain; charset=utf-8",
-          ),
-        );
-      }
-      if (includeFull && !files.has("/llms-full.txt")) {
-        const fullTxt = generateLlmsFullTxt(llmsPages);
-        const maxFull = llmsCfg?.maxFullBytes ?? 1_048_576;
-        const fullBytes = Buffer.byteLength(fullTxt);
-        if (maxFull > 0 && fullBytes > maxFull) {
-          const mb = (fullBytes / 1_048_576).toFixed(2);
-          console.warn(
-            `[bloodjet] /llms-full.txt is ${mb} MiB (${fullBytes} B > ${maxFull} B). ` +
-              `Set llms: { full: false } or exclude large sections with page.llms: false.`,
           );
+          files.set("/llms.txt", blob);
+          if (next) next.llmsTxt = blob;
         }
-        files.set("/llms-full.txt", textBlob(fullTxt, "text/plain; charset=utf-8"));
+        if (includeFull && !files.has("/llms-full.txt")) {
+          const fullTxt = generateLlmsFullTxt(llmsPages);
+          const maxFull = llmsCfg?.maxFullBytes ?? 1_048_576;
+          const fullBytes = Buffer.byteLength(fullTxt);
+          if (maxFull > 0 && fullBytes > maxFull) {
+            const mb = (fullBytes / 1_048_576).toFixed(2);
+            console.warn(
+              `[bloodjet] /llms-full.txt is ${mb} MiB (${fullBytes} B > ${maxFull} B). ` +
+                `Set llms: { full: false } or exclude large sections with page.llms: false.`,
+            );
+          }
+          const fullBlob = textBlob(fullTxt, "text/plain; charset=utf-8");
+          files.set("/llms-full.txt", fullBlob);
+          if (next) next.llmsFullTxt = fullBlob;
+        }
       }
     }
   }
@@ -1459,6 +1612,60 @@ export async function compile(
   if (!cache) {
     await images.prune();
     await og?.prune();
+  }
+  if (next) {
+    next.exports = scanCache;
+    const islandFiles = new Set<string>();
+    for (const meta of next.refreshEntries.values()) {
+      for (const c of meta.clients) islandFiles.add(resolve(c.path).replaceAll("\\", "/"));
+    }
+    const transpiler = new Bun.Transpiler({ loader: "tsx" });
+    const scanMap = next.importScan;
+    if (before?.importScan.size) {
+      for (const [k, v] of before.importScan) if (!updates.includes(k)) scanMap.set(k, v);
+    }
+    const queue: string[] = [];
+    const seen = new Set<string>();
+    const addEntry = (p: string) => {
+      const rp = resolve(p).replaceAll("\\", "/");
+      if (!seen.has(rp) && statSync(rp, { throwIfNoEntry: false })?.isFile()) {
+        seen.add(rp);
+        queue.push(rp);
+      }
+    };
+    addEntry(resolve(srcDir, "site.tsx"));
+    addEntry(resolve(srcDir, "site.ts"));
+    addEntry(resolve(root, "site.tsx"));
+    addEntry(resolve(root, "site.ts"));
+    for (const r of fileRoutes?.manifest.routes ?? []) if (r.file) addEntry(r.file);
+    const rootPrefix = (root.endsWith("/") ? root : root + "/").replaceAll("\\", "/");
+    while (queue.length) {
+      const file = queue.pop()!;
+      if (islandFiles.has(file)) continue;
+      next.pageInputs.add(file);
+      let deps = scanMap.get(file);
+      if (!deps) {
+        deps = [];
+        try {
+          const text = readFileSync(file, "utf8");
+          const dir = dirname(file);
+          for (const imp of transpiler.scanImports(text)) {
+            if (!imp.path.startsWith(".") && !imp.path.startsWith("/")) continue;
+            try {
+              const resolved = Bun.resolveSync(imp.path, dir).replaceAll("\\", "/");
+              if (resolved.startsWith(rootPrefix) && !resolved.includes("/node_modules/")) deps.push(resolved);
+            } catch {}
+          }
+        } catch {}
+        scanMap.set(file, deps);
+      }
+      for (const dep of deps) {
+        if (!seen.has(dep)) {
+          seen.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
   }
   if (cache && next) Object.assign(cache, next);
   return files;
