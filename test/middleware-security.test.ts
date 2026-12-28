@@ -621,7 +621,7 @@ test("leaders (Helmet/Cloudflare/Envoy), default security headers, ALS concurren
          await Bun.sleep(Math.floor(Math.random() * 12));
          const afterSleepId = getRequest().headers.get("x-req-id");
          after(() => {
-           const log = (globalThis as any)["${root}"] as string[];
+           const log = (globalThis as any)[${JSON.stringify(root)}] as string[];
            log.push("w1:" + getRequest().headers.get("x-req-id"));
            after(() => log.push("w2:" + getClient().ip));
          });

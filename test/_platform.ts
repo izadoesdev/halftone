@@ -76,6 +76,15 @@ export function skipIfNoSymlinks(label = "symlink tests"): boolean {
   return recordSkip(`symlink:${label}`, `${label}: unprivileged symlinks require Developer Mode on Windows`);
 }
 
+/** Skip raw-TCP loopback sock.pause() backpressure tests on Windows (Winsock IOCP auto-tunes loopback receive windows). */
+export function skipIfNoTcpPause(label = "raw-TCP pause backpressure test"): boolean {
+  if (!IS_WIN) return false;
+  return recordSkip(
+    `tcp-pause:${label}`,
+    `${label}: Windows Winsock loopback ignores Node net.Socket.pause() for kernel window stalling`,
+  );
+}
+
 /** Create a directory symlink (uses NTFS junction on Windows so no Developer Mode is required). */
 export const linkDir = (target: string, dest: string) => symlink(target, dest, IS_WIN ? "junction" : "dir");
 export const linkDirSync = (target: string, dest: string) => symlinkSync(target, dest, IS_WIN ? "junction" : "dir");

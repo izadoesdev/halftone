@@ -1136,7 +1136,7 @@ export async function document(
   if (
     previous?.signature === signature &&
     build?.next &&
-    ![...previous.refs.values()].some((ref) => build.changed?.has(ref.path))
+    ![...previous.refs.values()].some((ref) => build.changed?.has(ref.path.replaceAll("\\", "/")))
   ) {
     for (const [key, ref] of previous.refs) {
       if (page.render) manifest.assets[key] = ref.asset;

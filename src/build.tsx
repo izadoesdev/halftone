@@ -648,7 +648,7 @@ export async function compile(
     optimize: images.optimize,
     before,
     next,
-    changed,
+    changed: changed ? new Set(updates) : undefined,
     config,
     scanCache: new Map<string, string[]>(),
     publicPaths: report ? new Set(files.keys()) : undefined,
@@ -1185,16 +1185,16 @@ export async function publish(
         }
       }
       if (!moved) {
-        await cp(dist, temp + "-previous", { recursive: true });
-        await rm(dist, { recursive: true, force: true });
+        await cp(dist, temp + "-previous", { recursive: true, force: true });
+        await rm(dist, { recursive: true, force: true }).catch(() => {});
       }
     }
     try {
       await rename(temp, dist);
     } catch (error) {
       const code = (error as Bun.SystemError)?.code;
-      if ((code === "EPERM" || code === "EBUSY") && process.platform === "win32") {
-        await cp(temp, dist, { recursive: true });
+      if ((code === "EPERM" || code === "EBUSY" || code === "ENOTEMPTY") && process.platform === "win32") {
+        await cp(temp, dist, { recursive: true, force: true });
       } else {
         if (replace) await rename(temp + "-previous", dist);
         throw error;
@@ -1202,10 +1202,10 @@ export async function publish(
     }
     if (replace) {
       await preservePrevAssets(root, temp + "-previous", files, config.localAssetPrefix);
-      await rm(temp + "-previous", { recursive: true, force: true });
+      await rm(temp + "-previous", { recursive: true, force: true }).catch(() => {});
     }
   } finally {
-    await rm(temp, { recursive: true, force: true });
+    await rm(temp, { recursive: true, force: true }).catch(() => {});
   }
   const deploy = options?.target
     ? await (await import("./deploy")).runDeployTarget({

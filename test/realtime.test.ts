@@ -1,3 +1,4 @@
+import { skipIfNoTcpPause } from "./_platform";
 import net from "node:net";
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
@@ -396,52 +397,55 @@ describe("bloodjet/realtime floods, size limits, backpressure, sleeping laptop &
     }
   });
 
-  test("slow raw-TCP WS reader is closed on backpressureLimit while fast subscribers keep receiving", async () => {
-    const rt = createRealtime({ backpressureLimit: 16_384 });
-    const ch = rt.channel<{ id: string }, { pad: string }>("bp:[id]");
-    let closedCount = 0;
-    const origClose = rt.websocket.close!;
-    rt.websocket.close = (ws, code, reason) => {
-      closedCount++;
-      origClose.call(rt.websocket, ws, code, reason);
-    };
-    const s = serveRt(rt);
-    try {
-      const fast = openWs(s.ws);
-      await fast.ready;
-      await fast.nextJson();
-      fast.ws.send(JSON.stringify({ t: "j", c: "bp:1" }));
-      expect((await fast.nextJson()).t).toBe("ok");
+  test.skipIf(skipIfNoTcpPause("realtime raw-TCP backpressure"))(
+    "slow raw-TCP WS reader is closed on backpressureLimit while fast subscribers keep receiving",
+    async () => {
+      const rt = createRealtime({ backpressureLimit: 16_384 });
+      const ch = rt.channel<{ id: string }, { pad: string }>("bp:[id]");
+      let closedCount = 0;
+      const origClose = rt.websocket.close!;
+      rt.websocket.close = (ws, code, reason) => {
+        closedCount++;
+        origClose.call(rt.websocket, ws, code, reason);
+      };
+      const s = serveRt(rt);
+      try {
+        const fast = openWs(s.ws);
+        await fast.ready;
+        await fast.nextJson();
+        fast.ws.send(JSON.stringify({ t: "j", c: "bp:1" }));
+        expect((await fast.nextJson()).t).toBe("ok");
 
-      const sock = net.createConnection({ host: "127.0.0.1", port: s.server.port! });
-      await new Promise<void>((res) => sock.once("connect", res));
-      sock.write(
-        `GET /_bloodjet/rt HTTP/1.1\r\nHost: 127.0.0.1:${s.server.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
-      );
-      await new Promise<void>((res) => sock.once("data", () => res()));
-      const p = Buffer.from(JSON.stringify({ t: "j", c: "bp:1" }));
-      const mask = Buffer.from([1, 2, 3, 4]);
-      const masked = Buffer.alloc(p.length);
-      for (let i = 0; i < p.length; i++) masked[i] = p[i] ^ mask[i & 3];
-      sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | p.length, ...mask]), masked]));
-      await Bun.sleep(30);
-      sock.pause();
+        const sock = net.createConnection({ host: "127.0.0.1", port: s.server.port! });
+        await new Promise<void>((res) => sock.once("connect", res));
+        sock.write(
+          `GET /_bloodjet/rt HTTP/1.1\r\nHost: 127.0.0.1:${s.server.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+        await new Promise<void>((res) => sock.once("data", () => res()));
+        const p = Buffer.from(JSON.stringify({ t: "j", c: "bp:1" }));
+        const mask = Buffer.from([1, 2, 3, 4]);
+        const masked = Buffer.alloc(p.length);
+        for (let i = 0; i < p.length; i++) masked[i] = p[i] ^ mask[i & 3];
+        sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | p.length, ...mask]), masked]));
+        await Bun.sleep(30);
+        sock.pause();
 
-      const big = "A".repeat(65_536);
-      const maxMsgs = process.platform === "win32" ? 2500 : 400;
-      for (let i = 0; i < maxMsgs && closedCount === 0; i++) {
-        await ch.publish({ id: "1" }, { pad: big });
-        if (i % 10 === 0) await Bun.sleep(1);
+        const big = "A".repeat(65_536);
+        const maxMsgs = process.platform === "win32" ? 2500 : 400;
+        for (let i = 0; i < maxMsgs && closedCount === 0; i++) {
+          await ch.publish({ id: "1" }, { pad: big });
+          if (i % 10 === 0) await Bun.sleep(1);
+        }
+        await Bun.sleep(60);
+        expect(closedCount).toBeGreaterThanOrEqual(1);
+        expect(ch.subscribers({ id: "1" })).toBe(1);
+        sock.destroy();
+        fast.ws.close();
+      } finally {
+        s.close();
       }
-      await Bun.sleep(60);
-      expect(closedCount).toBeGreaterThanOrEqual(1);
-      expect(ch.subscribers({ id: "1" })).toBe(1);
-      sock.destroy();
-      fast.ws.close();
-    } finally {
-      s.close();
-    }
-  });
+    },
+  );
 
   test("sleeping laptop: stale connection detects expired heartbeat on send(), queues, reconnects & flushes", async () => {
     const received: string[] = [];
