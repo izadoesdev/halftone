@@ -404,23 +404,14 @@ export default () => <h1>Page ${i}</h1>;\n`,
     expect(r2.status).toBe(200);
     expect(await r2.text()).toContain("Page 2");
 
-    // Release barrier after 400ms so background compilation can finish cleanly after our 404 check.
-    const timer = setTimeout(() => releaseBarrier(), 400);
-    try {
-      // 2. Hit an unknown URL /nope/ while p1 is blocked on barrier — must return custom 404 immediately without waiting for p1 or compiling p3..p30!
-      const t0 = performance.now();
-      const r404 = await fetch(base + "/nope/", { headers: { accept: "text/html" } });
-      const elapsed = performance.now() - t0;
-      expect(r404.status).toBe(404);
-      expect(await r404.text()).toContain("Custom Missing");
-      expect(elapsed).toBeLessThan(350);
-      const loadedAfter404 = [...((globalThis as Record<string, unknown>).__bj404Loaded as string[])];
-      expect(loadedAfter404).not.toContain("p1");
-      expect(loadedAfter404).not.toContain("p30");
-    } finally {
-      clearTimeout(timer);
-      releaseBarrier();
-    }
+    // 2. p1 is still blocked, so this only answers if nothing unrelated is compiled first.
+    const missing = await fetch(base + "/nope/", { headers: { accept: "text/html" } });
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toContain("Custom Missing");
+    const loaded = (globalThis as Record<string, unknown>).__bj404Loaded as string[];
+    expect(loaded).not.toContain("p1");
+    expect(loaded).not.toContain("p30");
+    releaseBarrier();
 
     // 3. Matching dynamic route still compiles on demand
     const rDyn = await fetch(base + "/blog/hello/");
@@ -439,3 +430,29 @@ export default () => <h1>Page ${i}</h1>;\n`,
     await rmSafe(dir);
   }
 }, 20000);
+
+test("lazy routes/: a sharing image with its own path opens before its page has been visited", async () => {
+  const dir = join(import.meta.dir, ".lazy-card-" + Bun.randomUUIDv7());
+  mkdirSync(join(dir, "routes/about"), { recursive: true });
+  writeFileSync(
+    join(dir, "routes/page.tsx"),
+    'export const meta = { title: "Home" }; export default () => <h1>Home</h1>;',
+  );
+  writeFileSync(
+    join(dir, "routes/about/page.tsx"),
+    'export const meta = { title: "About" }; export default () => <h1>About</h1>;',
+  );
+  writeFileSync(
+    join(dir, "site.tsx"),
+    'export default { origin: "https://x.test", og: { path: (c: any) => "/cards" + (c.path === "/" ? "/home" : c.path.slice(0, -1)) + ".png" } };',
+  );
+  const server = dev(dir, 0, { logBuilds: false });
+  try {
+    const card = await fetch(`http://127.0.0.1:${server.port}/cards/about.png`);
+    expect(card.status).toBe(200);
+    expect(card.headers.get("content-type")).toBe("image/png");
+  } finally {
+    await server.stop(true);
+    await rmSafe(dir);
+  }
+});

@@ -192,7 +192,9 @@ export function attachLazyLifecycle(
 
     const matchedRoute = match(snap.routes, effPath);
     if (matchedRoute?.route.page && lazy.hasAutoIslands?.()) return finishFg();
-    if (effPath.startsWith(snap.config.localAssetPrefix) && !snap.files.has(effPath)) return finishFg();
+    // Pages emit hashed assets and sharing images, whose own path can be anywhere on the site.
+    const emitted = effPath.startsWith(snap.config.localAssetPrefix) || /\.(?:png|jpe?g|webp)$/i.test(effPath);
+    if (emitted && !snap.files.has(effPath)) return finishFg();
     return !isStale();
   };
 }
