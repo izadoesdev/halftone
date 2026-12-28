@@ -321,8 +321,9 @@ describe("memory & SQLite limits, O(1) full-store writes, and cold-start concurr
     expect(await cached("k3", () => "MISS")).toBe("v3");
     await bounded.close?.();
 
-    // O(1) write benchmark at 10,000 entries (must stay well under 0.5 ms/write, vs 1.8 ms with full-table COUNT/SUM)
-    const big = sqliteCacheStore(join(tmpDir, "big10k.sqlite"), { maxEntries: 10_000 });
+    // Prove O(1) indexed lookups/eviction and bounded 1-row-per-write deletion at 10,000 entries (clock-independent)
+    const bigPath = join(tmpDir, "big10k.sqlite");
+    const big = sqliteCacheStore(bigPath, { maxEntries: 10_000 });
     const now = Date.now();
     const make = (i: number) => ({
       value: "x".repeat(200),
@@ -332,11 +333,38 @@ describe("memory & SQLite limits, O(1) full-store writes, and cold-start concurr
       expireAt: now + 125_000,
     });
     for (let i = 0; i < 10_000; i++) await big.set(`k:${i}`, make(i));
-    const t0 = performance.now();
-    for (let i = 0; i < 500; i++) await big.set(`new:${i}`, make(i));
-    const msPerWrite = (performance.now() - t0) / 500;
-    expect(msPerWrite).toBeLessThan(process.platform === "win32" ? 20 : process.platform === "darwin" ? 1.5 : 0.5);
-    await big.close?.();
+
+    const inspect = new Database(bigPath, { readonly: true });
+    try {
+      const plan = (sql: string) =>
+        inspect
+          .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+          .all()
+          .map((r) => r.detail)
+          .join(" | ");
+      expect(plan("SELECT entry_count, total_bytes, tag_floor, tag_count FROM meta WHERE id = 1")).toContain(
+        "SEARCH meta USING INTEGER PRIMARY KEY",
+      );
+      expect(plan("SELECT bytes FROM entries WHERE key = 'k:0'")).toContain("SEARCH entries USING INDEX");
+      expect(plan("DELETE FROM entries WHERE key = 'k:0'")).toContain("SEARCH entries USING INDEX");
+      expect(plan("SELECT key, bytes FROM entries ORDER BY seq ASC LIMIT 1")).not.toContain("TEMP B-TREE");
+      expect(plan("SELECT 1 FROM entry_tags WHERE key = 'k:0'")).toContain("idx_entry_tags_key");
+
+      for (let i = 0; i < 500; i++) await big.set(`new:${i}`, make(i));
+      const meta = inspect.query<{ entry_count: number }, []>("SELECT entry_count FROM meta WHERE id = 1").get()!;
+      const actual = inspect.query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM entries").get()!;
+      const oldest = inspect.query<{ key: string }, []>("SELECT key FROM entries ORDER BY seq ASC LIMIT 1").get()!;
+      expect(meta.entry_count).toBe(10_000);
+      expect(actual.cnt).toBe(10_000);
+      expect(oldest.key).toBe("k:500");
+      expect(await big.get("k:0")).toBeUndefined();
+      expect(await big.get("k:499")).toBeUndefined();
+      expect(await big.get("k:500")).toBeDefined();
+      expect(await big.get("new:499")).toBeDefined();
+    } finally {
+      inspect.close();
+      await big.close?.();
+    }
   }, 90_000);
 
   test("8 processes opening a brand-new SQLite file simultaneously across 12 rounds (96 procs) suffer 0 crashes", async () => {

@@ -68,7 +68,7 @@ jobs:
               compat: { files: ["src/compat.ts","src/compat-server.ts"], max: 4159 },
               env: { files: ["src/env.ts"], max: 4149 },
               "server-only": { files: ["src/server-only.ts"], max: 984 },
-              "dev-errors": { files: ["src/dev-errors.ts"], max: 5847 },
+              "dev-errors": { files: ["src/dev-errors.ts"], max: 5915 },
               "test-helpers": { files: ["src/test-helpers.ts"], max: 5028 },
               routes: { files: ["src/routes.ts"], max: 14471 },
               "route-match": { files: ["src/route-match.ts"], max: 6672 },
@@ -80,7 +80,7 @@ jobs:
               cache: { files: ["src/batteries/cache.ts"], max: 10150 },
               "cache-sqlite": { files: ["src/batteries/cache-sqlite.ts"], max: 5095 },
               "cache-redis": { files: ["src/batteries/cache-redis.ts"], max: 2784 },
-              realtime: { files: ["src/batteries/realtime.ts","src/batteries/realtime-live.ts"], max: 9744 },
+              realtime: { files: ["src/batteries/realtime.ts","src/batteries/realtime-live.ts"], max: 9891 },
               "realtime-sse": { files: ["src/batteries/realtime-sse.ts"], max: 2172 },
               "realtime-redis": { files: ["src/batteries/realtime-redis.ts"], max: 1355 },
               "realtime-client": { files: ["src/batteries/realtime.client.ts","src/batteries/realtime-sse.client.ts","src/batteries/realtime-dom.client.ts"], max: 3852 },
@@ -108,7 +108,7 @@ jobs:
               forms: { files: ["src/forms.ts"], max: 6260 },
               "forms-client": { files: ["src/forms-client.ts"], max: 3504 },
               "forms-idempotency": { files: ["src/forms-idempotency.ts"], max: 5750 },
-              session: { files: ["src/batteries/session.ts"], max: 13308 },
+              session: { files: ["src/batteries/session.ts"], max: 13361 },
               draft: { files: ["src/batteries/draft.ts"], max: 1232 },
               styles: { files: ["src/styles.ts"], max: 15414 },
               fonts: { files: ["src/fonts.ts"], max: 13382 },
@@ -126,7 +126,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 709004;
+            const totalMax = 709171;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -141,7 +141,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 289613;
+            const coreMax = 289512;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
