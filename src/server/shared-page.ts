@@ -48,6 +48,7 @@ type SharedPair = {
   personal?: (request: Request, params: Params, current?: RequestContext) => Response | Promise<Response>;
   plainBytes: Uint8Array<ArrayBuffer>;
   markdown?: Handler;
+  mdBytes?: Uint8Array<ArrayBuffer>;
   markdownExplicit?: Handler;
 };
 
@@ -59,7 +60,9 @@ type StoredPage = {
   mdExpHeaders?: Record<string, string>;
 };
 
-type SecondBake = { sec: number; plain?: Response; gzip?: Response; br?: Response };
+type Encoding = "plain" | "br" | "gzip";
+/** Ready replies for the current second, whose `Age` header they carry. */
+type SecondBake = { sec: number } & Partial<Record<Encoding | `md-${Encoding}`, Response>>;
 type FastPageSlot = {
   store: CacheStore;
   storeVersion: number;
@@ -98,7 +101,7 @@ const mdLinkHdr = (ok: boolean, vary: string, twin: string, base: string, llms?:
 const EMPTY = new Uint8Array(0) as Uint8Array<ArrayBuffer>;
 const bypassPair = (html: Handler, bypass: string) => ({ value: { html, plainBytes: EMPTY }, bypass });
 
-function pickEncoding(req: Request, compress: boolean): "plain" | "br" | "gzip" | null {
+function pickEncoding(req: Request, compress: boolean): Encoding | null {
   if (!compress) return "plain";
   const ae = req.headers.get("accept-encoding");
   if (!ae) return "plain";
@@ -118,17 +121,19 @@ function buildPair(store: CacheStore, key: string, raw: string): SharedPair | Pr
     const html = await asset(uncached, new Blob([plainBytes], { type: "text/html;charset=utf-8" }), s.headers, 200);
     let markdown: Handler | undefined;
     let markdownExplicit: Handler | undefined;
+    let mdBytes: Uint8Array<ArrayBuffer> | undefined;
     if (s.md !== undefined && s.mdHeaders && s.mdExpHeaders) {
+      mdBytes = new TextEncoder().encode(s.md) as Uint8Array<ArrayBuffer>;
       [markdown, markdownExplicit] = await Promise.all([
         asset(uncached, new Blob([s.md], { type: MD_TYPE }), s.mdHeaders, 200),
         asset(uncached, new Blob([s.md], { type: MD_TYPE }), s.mdExpHeaders, 200),
       ]);
     }
-    return { html, plainBytes, markdown, markdownExplicit };
+    return { html, plainBytes, markdown, mdBytes, markdownExplicit };
   });
 }
 
-function tryFastHtml(
+function tryFast(
   slot: FastPageSlot | undefined,
   store: CacheStore,
   req: Request,
@@ -141,28 +146,29 @@ function tryFastHtml(
   const accept = req.headers.get("accept");
   const checkMd =
     pair.markdown !== undefined && ((accept !== null && accept.includes("markdown")) || detector !== null);
-  if (checkMd && wantsMarkdown(req, detector)) return null;
+  const asMd = checkMd && wantsMarkdown(req, detector);
   if (req.method !== "GET" || hasPrecondition(req.headers)) return null;
   const enc = pickEncoding(req, true);
   if (enc === null) return null;
   const ageSec = (ageMs / 1000) | 0;
   if (slot.bake.sec !== ageSec) slot.bake = { sec: ageSec };
-  let baked = slot.bake[enc];
+  const variant = asMd ? (`md-${enc}` as const) : enc;
+  let baked = slot.bake[variant];
   if (!baked) {
-    const base = pair.html(req) as Response;
+    const base = (asMd ? pair.markdown! : pair.html)(req) as Response;
     const hdrs = Object.fromEntries(base.headers);
     hdrs["cache-status"] = formatCacheStatus("hit", "fresh", ttlMs, ageMs);
     hdrs.age = String(ageSec);
     if (enc === "plain") {
-      baked = new Response(pair.plainBytes, { status: base.status, headers: hdrs });
-      slot.bake.plain = baked;
+      baked = new Response(asMd ? pair.mdBytes : pair.plainBytes, { status: base.status, headers: hdrs });
+      slot.bake[variant] = baked;
     } else {
       const target = slot.bake;
       void base
         .clone()
         .bytes()
         .then((bytes) => {
-          target[enc] = new Response(bytes, { status: base.status, headers: hdrs });
+          target[variant] = new Response(bytes, { status: base.status, headers: hdrs });
         });
       return patchHeaders(base, (h) => {
         h.set("Cache-Status", hdrs["cache-status"]);
@@ -289,7 +295,7 @@ export function shared(
     const url = req.url;
     const canFast = !isCacheTraceOn() && !store.shared && !!store.version && !explicitMd;
     if (canFast) {
-      const hit = tryFastHtml(urlFast.get(url), store, req, detector);
+      const hit = tryFast(urlFast.get(url), store, req, detector);
       if (hit) return hit;
     }
 
@@ -301,7 +307,7 @@ export function shared(
     const key = `p:${normPath}\0${canonicalSearch}`;
     const anonUrl = safeOrigin + pathname + canonicalSearch;
     if (canFast) {
-      const hit = tryFastHtml(fastSlots.get(key), store, req, detector);
+      const hit = tryFast(fastSlots.get(key), store, req, detector);
       if (hit) return hit;
     }
 

@@ -678,3 +678,32 @@ See [intro](/docs/intro/) and [targets](#t).
   expect(html.match(/<ol/g)?.length).toBe(2);
   expect(html).toContain("<h3>Pick</h3>");
 });
+
+test("saved pages answer repeat Markdown requests from memory with the right body, headers and refresh", async () => {
+  await write(
+    "site.tsx",
+    `let n = 0;
+    export default { origin: "https://saved.example", meta: { title: "Saved", description: "Saved" }, pages: [
+      { path: "/", revalidate: 300, render: () => <main><h1>Saved {++n}</h1></main> },
+    ] };`,
+  );
+  await publish(root);
+  using srv = await start(root, 0);
+  const get = (headers: Record<string, string>) => fetch(srv.url.origin + "/", { headers });
+  for (let i = 0; i < 3; i++) {
+    for (const encoding of ["identity", "br", "gzip"]) {
+      const md = await get({ Accept: "text/markdown", "Accept-Encoding": encoding });
+      expect(md.headers.get("content-type")).toContain("text/markdown");
+      expect(md.headers.get("vary")).toContain("Accept");
+      expect(md.headers.get("cache-status")).toContain(i ? "hit" : "");
+      expect(await md.text()).toBe("# Saved 1\n");
+      const html = await get({ Accept: "text/html", "Accept-Encoding": encoding });
+      expect(html.headers.get("content-type")).toContain("text/html");
+      expect(await html.text()).toContain("<h1>Saved 1</h1>");
+    }
+  }
+  const etag = (await get({ Accept: "text/markdown" })).headers.get("etag")!;
+  expect((await get({ Accept: "text/markdown", "If-None-Match": etag })).status).toBe(304);
+  await revalidate("/");
+  expect(await (await get({ Accept: "text/markdown" })).text()).toBe("# Saved 2\n");
+});
