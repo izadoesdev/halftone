@@ -29,7 +29,7 @@ import {
   slashRedirectPath,
   wirePath,
 } from "./request-guard";
-import { attachShutdown, installSignalHandlers, isDraining, runWithHookBucket, type ShutdownHook } from "./shutdown";
+import { attachShutdown, isDraining, runWithHookBucket, type ShutdownHook } from "./shutdown";
 import { loadStatusResponder, statusResponse } from "./status";
 
 export {
@@ -719,10 +719,6 @@ export async function createFetch(root: string, files?: Files): Promise<(req: Re
       return app.serverError(req);
     }
   };
-}
-
-export function attachGracefulShutdown(server: Bun.Server<unknown>) {
-  installSignalHandlers(server);
 }
 
 export async function start(

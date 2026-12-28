@@ -1,33 +1,6 @@
+import { worker, type WorkerMessage } from "../batteries/worker-sync";
 import { serverLine } from "../core/terminal";
-type Message = { ready?: true; clear?: string; mode?: "expire" | "stale"; id?: number; cleared?: number };
-
-/** Whether this process is one of several behind the same port. */
-export const worker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;
-
-const waiting = new Map<number, () => void>();
-let ids = 0;
-
-if (worker)
-  process.on("message", async ({ clear: tag, mode, id, cleared }: Message) => {
-    if (cleared !== undefined) {
-      waiting.get(cleared)?.();
-      waiting.delete(cleared);
-    }
-    if (tag === undefined) return;
-    const { applyLocalInvalidation } = await import("../batteries/cache");
-    await applyLocalInvalidation(tag, mode ?? "expire");
-    process.send!({ cleared: id });
-  });
-
-/** Wait until every other worker has dropped its shared copies of a page. */
-export function tellWorkers(tag: string, mode: "expire" | "stale" = "expire") {
-  if (!worker) return;
-  const { promise, resolve } = Promise.withResolvers<void>();
-  const id = ids++;
-  waiting.set(id, resolve);
-  process.send!({ clear: tag, mode, id });
-  return promise;
-}
+import { installSignalHandlers } from "./shutdown";
 
 /** Parse WORKERS (positive integer or "max") and cap to 1 on non-Linux hosts. */
 export function parseWorkerCount(setting: string): number {
@@ -42,8 +15,28 @@ export function parseWorkerCount(setting: string): number {
   return count;
 }
 
+/** Serve from this process, or from several when WORKERS is set. */
+export async function serve(port: number, boot: (reusePort: boolean) => Promise<Bun.Server<unknown>>) {
+  if (!worker && Bun.env.WORKERS) return runWorkers(Bun.env.WORKERS, port);
+  let server: Bun.Server<unknown>;
+  try {
+    server = await boot(worker || Bun.env.REUSE_PORT === "1");
+  } catch (error) {
+    // The open channel to the main process would keep a failed worker alive.
+    if (worker) process.disconnect!();
+    throw error;
+  }
+  installSignalHandlers(server);
+  if (!worker) return console.log(serverLine("start", server.url));
+  // Never outlive the main process: an orphan would keep answering with an old build.
+  const quit = () => process.kill(process.pid, "SIGTERM");
+  if (!process.connected) return quit();
+  process.once("disconnect", quit);
+  process.send!({ ready: true });
+}
+
 /** Start one server process per CPU, replace any that crash and stop them together. */
-export async function runWorkers(setting: string, port: number) {
+async function runWorkers(setting: string, port: number) {
   const total = parseWorkerCount(setting);
   if (!port) throw new Error("WORKERS needs a fixed PORT");
 
@@ -76,7 +69,7 @@ export async function runWorkers(setting: string, port: number) {
     const child: Child = Bun.spawn(cmd, {
       env: { ...process.env, BLOODJET_WORKER: "1" },
       stdio: ["ignore", "inherit", "inherit"],
-      async ipc(m: Message) {
+      async ipc(m: WorkerMessage) {
         if (m.ready) {
           ready = true;
           resolve();
@@ -122,25 +115,28 @@ export async function runWorkers(setting: string, port: number) {
     forceTimer = setTimeout(
       () => {
         for (const child of children) child.kill("SIGKILL");
-        process.exit(0);
+        process.exit();
       },
       (Math.max(0, Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 10_000)) || 10_000) + 5_000,
     );
     forceTimer.unref();
     void Promise.allSettled([...children].map((c) => c.exited)).then(() => {
       if (forceTimer) clearTimeout(forceTimer);
-      process.exit(0);
+      process.exit();
     });
   }
   process.on("SIGTERM", () => stop("SIGTERM"));
   process.on("SIGINT", () => stop("SIGINT"));
+  const h = Bun.env.HOST ?? "127.0.0.1";
+  // Report a taken port once instead of once per worker.
+  await Bun.serve({ hostname: h, port, reusePort: true, fetch: () => new Response() }).stop(true);
   try {
     await Promise.all(Array.from({ length: total }, launch));
-    const h = Bun.env.HOST ?? "127.0.0.1";
     const host = h.includes(":") && !h.startsWith("[") ? `[${h}]` : h;
     console.log(serverLine("start", `http://${host}:${port}/`, total));
   } catch (error) {
-    await stop();
+    process.exitCode = 1;
+    stop();
     throw error;
   }
 }

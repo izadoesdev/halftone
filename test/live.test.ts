@@ -761,7 +761,7 @@ test.skipIf(process.platform !== "linux")("workers share a port and clear each o
       { path: "/crash/", meta: { title: "" }, body: null, render: () => process.exit(1) }] }`,
   );
   await publish(root);
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const port = 10000 + Math.floor(Math.random() * 20000); // below the range Linux hands out
   const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
     env: { ...process.env, PORT: String(port), WORKERS: "3" },
     stdout: "pipe",

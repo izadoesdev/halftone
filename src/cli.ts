@@ -282,14 +282,9 @@ async function main() {
         const stop = () => void server.stop().then(() => process.exit());
         process.once("SIGTERM", stop);
         process.once("SIGINT", stop);
-      } else if (!isWorker && Bun.env.WORKERS) {
-        await (await import("./build/workers")).runWorkers(Bun.env.WORKERS, port);
       } else {
-        const { start } = await import("./server/serve");
-        const server = await start(root, port, isWorker || Bun.env.REUSE_PORT === "1");
-        if (isWorker) process.send!({ ready: true });
-        else console.log(serverLine("start", server.url));
-        (await import("./server/shutdown")).installSignalHandlers(server);
+        const { serve } = await import("./server/workers");
+        await serve(port, async (reusePort) => (await import("./server/serve")).start(root, port, reusePort));
       }
     } else {
       const hint = (await import("./site/validate")).nearestName(command, COMMANDS);

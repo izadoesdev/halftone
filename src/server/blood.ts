@@ -11,7 +11,7 @@ import { errorOutputs, manifestPath, mapPool } from "../core/constants";
 import { importSiteEntry } from "../site/load";
 import { compileRules, resolveConfig } from "../routing/rules";
 import { serverLine } from "../core/terminal";
-import { parseWorkerCount } from "../build/workers";
+import { parseWorkerCount } from "./workers";
 
 const nativeDir = resolve(import.meta.dir, "../../native");
 const staticPkgDir = resolve(nativeDir, "static");

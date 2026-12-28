@@ -222,32 +222,18 @@ async function bundleEntry(
   if (!res.success) throw new Error(`${name} target failed:\n${res.logs.map((l) => l.message).join("\n")}`);
 }
 
-function serverEntrySource(
-  entry: string,
-  info: Info,
-  label: string,
-  rootExpr: string,
-  extra: string[],
-  filesField: string,
-): string {
+function serverEntrySource(entry: string, info: Info, rootExpr: string, extra: string[], filesField: string): string {
   const { lines, siteRef, epsExpr } = moduleImports(entry, info);
   const serveSpec = JSON.stringify(relImport(entry, resolve(import.meta.dir, "../server/serve.ts")));
-  const workersSpec = JSON.stringify(relImport(entry, resolve(import.meta.dir, "workers.ts")));
+  const workersSpec = JSON.stringify(relImport(entry, resolve(import.meta.dir, "../server/workers.ts")));
   return [
-    `import { attachGracefulShutdown, start } from ${serveSpec};`,
+    `import { start } from ${serveSpec};`,
+    `import { serve } from ${workersSpec};`,
     ...lines,
     ...extra,
     `const port = Number(Bun.env.PORT ?? 4381);`,
-    `const isWorker = Bun.env.BLOODJET_WORKER === "1" && !!process.send;`,
-    `if (!isWorker && Bun.env.WORKERS) {`,
-    `  await (await import(${workersSpec})).runWorkers(Bun.env.WORKERS, port);`,
-    `} else {`,
-    `  const reuse = isWorker || Bun.env.REUSE_PORT === "1";`,
-    `  const server = await start(${rootExpr}, port, reuse, { site: ${siteRef}, ${filesField}endpoints: ${epsExpr} });`,
-    `  if (isWorker) process.send!({ ready: true });`,
-    `  else console.log(${JSON.stringify(label)} + " listening on " + server.url);`,
-    `  attachGracefulShutdown(server);`,
-    `}`,
+    `await serve(port, (reuse) =>`,
+    `  start(${rootExpr}, port, reuse, { site: ${siteRef}, ${filesField}endpoints: ${epsExpr} }));`,
     ``,
   ].join("\n");
 }
@@ -262,7 +248,6 @@ async function buildDocker(o: DeployOptions, info: Info): Promise<DeployResult> 
   const src = serverEntrySource(
     entry,
     info,
-    "Bloodjet docker",
     rootExpr,
     ['import { existsSync } from "node:fs";', 'import { resolve } from "node:path";'],
     "",
@@ -318,7 +303,6 @@ async function buildBinary(o: DeployOptions, info: Info): Promise<DeployResult> 
   const src = serverEntrySource(
     entry,
     info,
-    "Bloodjet binary",
     `""`,
     [...imps, `const files = new Map<string, Blob>([${pairs}]);`],
     "files, ",

@@ -11,7 +11,7 @@ import {
   type PageCacheCollector,
   type RequestScope,
 } from "../core/request-scope";
-import { tellWorkers } from "../build/workers";
+import { tellWorkers } from "./worker-sync";
 
 export {
   after,

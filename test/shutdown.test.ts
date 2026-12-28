@@ -277,3 +277,59 @@ test.skipIf(skipIfNoUnixSignals("WORKERS SIGTERM drain"))(
   },
   25_000,
 );
+
+test("WORKERS exits 1 when the port is taken or the site cannot start", async () => {
+  await write(
+    "site.tsx",
+    `if (process.env.BREAK) throw new Error("site-broke");
+    export default { pages: [{ path: "/", meta: { title: "W" }, body: "ok" }] };`,
+  );
+  await publish(root);
+  const run = async (port: number, env: Record<string, string> = {}) => {
+    const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
+      env: { ...process.env, ...env, WORKERS: "2", PORT: String(port) },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const stderr = await new Response(proc.stderr).text();
+    return { code: await proc.exited, stderr };
+  };
+  const taken = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+  const port = taken.port!;
+  const busy = await run(port);
+  expect(busy.code).toBe(1);
+  expect(busy.stderr.match(/in use/g)).toHaveLength(1);
+  await taken.stop(true);
+  const broken = await run(port, { BREAK: "1" });
+  expect(broken.code).toBe(1);
+  expect(broken.stderr).toContain("site-broke");
+}, 20_000);
+
+test.skipIf(skipIfNoUnixSignals("WORKERS main process killed"))(
+  "workers stop answering when the main process is killed",
+  async () => {
+    await write("site.tsx", `export default { pages: [{ path: "/", meta: { title: "W" }, body: "ok" }] };`);
+    await publish(root);
+    const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    const port = probe.port!;
+    const url = `http://127.0.0.1:${port}/`;
+    await probe.stop(true);
+    const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
+      env: { ...process.env, WORKERS: "2", PORT: String(port) },
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const reader = proc.stdout.getReader();
+    expect((await reader.read()).done).toBe(false);
+    expect((await fetch(url, { keepalive: false })).status).toBe(200);
+    proc.kill("SIGKILL");
+    await proc.exited;
+    const answers = () =>
+      fetch(url, { keepalive: false }).then(
+        () => true,
+        () => false,
+      );
+    while (await answers()) await Bun.sleep(20);
+  },
+  20_000,
+);
