@@ -22,6 +22,7 @@ import { tag } from "./content/other";
 ${extraSite}
 export default {
   origin: "https://example.com",
+  meta: { openGraph: false },
   pages: [
     { path: "/", meta: { title: "Home" }, body: <main><h1>Home v{ver} {tag}</h1></main> },
     { path: "/p4/", meta: { title: "P4" }, body: <main><h1>Page 4 v{ver} {tag}</h1></main> },

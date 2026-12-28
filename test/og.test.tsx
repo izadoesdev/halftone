@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { linkDir } from "./_platform";
 import { compile } from "../src/build/build";
 import { auditSite } from "../src/check/check";
@@ -731,5 +731,45 @@ test("og: Site.og works with zero font config and automatically inherits Site.fo
   } finally {
     rmSync(root1, { recursive: true, force: true });
     rmSync(root2, { recursive: true, force: true });
+  }
+});
+
+test("a renderer that cannot load skips automatic cards and fails requested ones", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bloodjet-og-load-"));
+  // A fresh process, because the renderer stays loaded once any other test has used it.
+  const build = async (og: string) => {
+    await Bun.write(
+      root + "/site.tsx",
+      `export default { ${og} pages: [{ path: "/", meta: { title: "${root}" }, body: <h1>H</h1> }] };`,
+    );
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `Object.defineProperty(process, "platform", { value: "unknown" });
+        const { publish } = await import(${JSON.stringify(resolve(import.meta.dir, "../src/build/publish.ts"))});
+        await publish(${JSON.stringify(root)});`,
+      ],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    const [err, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    return { err, code };
+  };
+  try {
+    mkdirSync(root + "/node_modules");
+    for (const name of ["@takumi-rs", "preact"]) {
+      linkDir(resolve(import.meta.dir, "../node_modules", name), join(root, "node_modules", name));
+    }
+    await Bun.write(root + "/tsconfig.json", '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+    const automatic = await build("");
+    expect(automatic.code).toBe(0);
+    expect(automatic.err).toContain("Built without automatic sharing images");
+    expect(await Bun.file(root + "/dist/index.html").text()).not.toContain("og:image");
+
+    const requested = await build("og: {},");
+    expect(requested.code).not.toBe(0);
+    expect(requested.err).toContain("could not load on unknown-");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

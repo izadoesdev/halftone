@@ -91,7 +91,7 @@ const SAFE_PATH = /^\/(?!\/|api\/|\.bloodjet$)(?!.*(?:^|\/)\.\.?(?:\/|$))[^?#\\\
 const LOCAL_REF = /(?:src=|url\()(?:"|'|&quot;)?(\.\/[^"')\s&]+|\/[^/"')\s&][^"')\s&]*)/g;
 const TOK_RE = /\/([\w-]+\.[\w-]+)\.(?:png|jpe?g|webp)$/i;
 const pool = new Map<string, Promise<ReadyRenderer>>();
-let coreMod: Promise<CoreMod | null> | undefined;
+let coreMod: Promise<CoreMod> | undefined;
 
 const list = (secret: Secrets) => (typeof secret === "string" ? [secret] : secret);
 const bytes = (data: Uint8Array | ArrayBuffer) => (data instanceof Uint8Array ? data : new Uint8Array(data));
@@ -111,11 +111,27 @@ function dims(options: OgOptions) {
   return { width, height, format, quality };
 }
 
+const missingRenderer = () => fail("MISSING_PEER", `Run: bun add ${TAKUMI}@2.23.2`, 500);
+
+// A failed load is not kept, so installing the package fixes a running dev server.
+function loadCore() {
+  return (coreMod ??= (import(TAKUMI) as Promise<CoreMod>).catch((error) => {
+    coreMod = undefined;
+    if (error?.name === "ResolveMessage" && error.specifier === TAKUMI) throw missingRenderer();
+    const reason = String(error?.message ?? error).split("\n")[0];
+    throw fail(
+      "MISSING_PEER",
+      `${TAKUMI} could not load on ${process.platform}-${process.arch}. Run "bun install" on this machine. ${reason}`,
+      500,
+    );
+  }));
+}
+
 function getRenderer(opts: OgOptions): Promise<ReadyRenderer> {
   const fonts = opts.fonts ?? [];
   const create = async (): Promise<ReadyRenderer> => {
-    const core = await (opts._loadCore?.() ?? (coreMod ??= (import(TAKUMI) as Promise<CoreMod>).catch(() => null)));
-    if (!core) throw fail("MISSING_PEER", `Run: bun add ${TAKUMI}@2.23.2`, 500);
+    const core = await (opts._loadCore?.() ?? loadCore());
+    if (!core) throw missingRenderer();
     const renderer = new core.Renderer() as TakumiRenderer;
     if (!renderer.inner?.needs || !renderer.inner?.render) {
       throw fail("MISSING_PEER", `Need ${TAKUMI} >=2.23.2 <2.25.0`, 500);
@@ -386,6 +402,7 @@ export function createSiteOgBuilder(
 ) {
   const disk = contentCache(root, "og", "*.{png,jpg,webp}");
   const loadFonts = siteFonts(site, root, srcDir);
+  let unavailable = false;
   async function attach(page: Page, meta: ResolvedMetadata, skip: boolean, out: string, hasImage = false) {
     const config = out.includes("[") ? null : activeOg(site, page, meta, skip);
     if (!config || (!config.render && (hasImage || page.render || (!site.og && !page.og && !meta.title)))) return;
@@ -409,7 +426,14 @@ export function createSiteOgBuilder(
     const hit = await disk.read(key, ext);
     let bytes = hit?.bytes;
     if (!bytes) {
-      const rendered = await renderOg(html, { ...config, ...size, root, lang: meta.lang, fonts });
+      const automatic = !site.og && !page.og;
+      if (automatic && unavailable) return;
+      const rendered = await renderOg(html, { ...config, ...size, root, lang: meta.lang, fonts }).catch((error) => {
+        if (!automatic || error.code !== "MISSING_PEER") throw error;
+        if (!unavailable) console.warn(`Built without automatic sharing images. ${error.message}`);
+        unavailable = true;
+      });
+      if (!rendered) return;
       if (rendered.warnings.length) {
         logWarn(page.path, rendered.warnings);
         if (!config.render) return;
