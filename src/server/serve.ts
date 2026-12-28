@@ -1,6 +1,6 @@
 import { loadBuiltCssModules } from "../styles/loaded-css";
-import { readdirSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { readdirSync, realpathSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { assetPrefix, errorOutputs, type Files, manifestPath, mapPool, mdPagePath } from "../core/constants";
 import { redactError } from "../core/internal";
@@ -143,13 +143,32 @@ function hasFileRouteEndpoints(routesDir?: string): boolean {
   return false;
 }
 
-function walkDistDir(dir: string, rel: string, out: { name: string; size: number; mtimeNs: bigint; ino: bigint }[]) {
+const tryRealpath = (p: string): string | null => {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return null;
+  }
+};
+
+const confinedRealpath = (target: string, realRoot: string): string | null => {
+  const real = tryRealpath(target);
+  return real && (real === realRoot || real.startsWith(realRoot + sep)) ? real : null;
+};
+
+function walkDistDir(
+  dir: string,
+  rel: string,
+  out: { name: string; size: number; mtimeNs: bigint; ino: bigint }[],
+  realRoot: string,
+) {
   for (const d of readdirSync(dir, { withFileTypes: true })) {
     if (d.name[0] === "." && !(rel === "" && d.name === ".well-known")) continue;
     const childRel = rel ? `${rel}/${d.name}` : d.name;
     const full = `${dir}/${d.name}`;
+    if (d.isSymbolicLink() && !confinedRealpath(full, realRoot)) continue;
     if (d.isDirectory() || (d.isSymbolicLink() && statSync(full, { throwIfNoEntry: false })?.isDirectory())) {
-      walkDistDir(full, childRel, out);
+      walkDistDir(full, childRel, out, realRoot);
     } else {
       const st = statSync(full, { bigint: true, throwIfNoEntry: false });
       if (st?.isFile()) out.push({ name: childRel, size: Number(st.size), mtimeNs: st.mtimeNs, ino: st.ino });
@@ -166,7 +185,8 @@ function scanDistEntries(files: Files | undefined, dir: string | undefined, trai
       if (k !== manifestPath) items.push({ name: k.slice(1), size: f.size, mtimeNs: 0n, ino: 0n });
     }
   } else {
-    walkDistDir(dir!, "", items);
+    const realRoot = tryRealpath(dir!);
+    if (realRoot) walkDistDir(dir!, "", items, realRoot);
   }
   for (const item of items) {
     const nfcName = /[^\x00-\x7f]/.test(item.name) ? item.name.normalize("NFC") : item.name;
@@ -310,13 +330,16 @@ function createStaticStore(
     lru.set(slot, bytes);
     return true;
   };
+  const realDist = !files && dir ? tryRealpath(dir) : null;
   const readDisk = async (entry: DiskEntry): Promise<RawAsset | null> => {
     if (files) {
       const b = files.get("/" + entry.name);
       return b ? readRawAsset(b) : null;
     }
     const full = `${dir}/${entry.name}`;
-    const st = statSync(full, { bigint: true, throwIfNoEntry: false });
+    const realFile = realDist ? confinedRealpath(full, realDist) : null;
+    if (!realFile) return null;
+    const st = statSync(realFile, { bigint: true, throwIfNoEntry: false });
     const hashed = entry.path.startsWith(localAssetPrefix);
     if (
       !st?.isFile() ||
@@ -326,7 +349,7 @@ function createStaticStore(
       return null;
     }
     try {
-      const raw = await readRawAsset(Bun.file(full));
+      const raw = await readRawAsset(Bun.file(realFile));
       return raw.bytes.byteLength === entry.size ? raw : null;
     } catch {
       return null;
@@ -507,13 +530,12 @@ function createPrevAssetLookup(
     const file = rel && !/[\\\0]|\.\./.test(rel) ? resolve(prevDir, rel) : "";
     let h = prevCache.get(path);
     if (!h) {
-      if (
-        !file.replaceAll("\\", "/").startsWith(prevDir.replaceAll("\\", "/") + "/") ||
-        !(await Bun.file(file).exists())
-      ) {
+      const realPrev = tryRealpath(prevDir);
+      const realFile = realPrev && file ? confinedRealpath(file, realPrev) : null;
+      if (!realFile || !statSync(realFile, { throwIfNoEntry: false })?.isFile()) {
         return;
       }
-      h = await asset(cache, Bun.file(file), fileHeaders(path, localAssetPrefix, "no-cache", preview), 200);
+      h = await asset(cache, Bun.file(realFile), fileHeaders(path, localAssetPrefix, "no-cache", preview), 200);
       if (prevCache.size < 256) prevCache.set(path, h);
     }
     return h(req);
