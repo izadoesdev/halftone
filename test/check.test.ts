@@ -485,3 +485,24 @@ test("bloodjet check does not emit false missing-h1 warning on live pages author
   expect(report.issues.filter((i) => i.kind === "missing-h1")).toHaveLength(0);
   expect(report.errors).toBe(0);
 });
+
+test("bloodjet check accepts external https:// og:image when Site.origin is unset", async () => {
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      meta: {
+        title: "Landing",
+        description: "Landing page",
+        openGraph: { images: ["https://cdn.example.com/social-card.png"] },
+      },
+      pages: [
+        { path: "/", meta: { title: "Landing", description: "Landing page" }, body: <main><h1>Landing</h1></main> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const report = await auditSite(root);
+  expect(report.issues.filter((i) => i.kind === "unusable-social-image")).toHaveLength(0);
+  expect(report.errors).toBe(0);
+});

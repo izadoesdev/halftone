@@ -293,7 +293,7 @@ async function checkSocialImages(ctx: SiteCheckContext) {
         });
         continue;
       }
-      if (!origin || parsed.origin === origin) {
+      if (origin && parsed.origin === origin) {
         const imgPath = stripBase(safeDecode(parsed.pathname));
         if (!files.has(imgPath)) {
           reportPage(page, {
