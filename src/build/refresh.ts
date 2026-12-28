@@ -1,7 +1,7 @@
 import { dirname, relative, resolve } from "node:path";
-import type { Bundle } from "./build";
+import type { Bundle } from "../core/constants";
 import { checkIncompatiblePackage, INCOMPATIBLE_SPECIFIER, REACT_COMPAT_MAP, REACT_SPECIFIER } from "../site/compat";
-import { assetPrefix, type Client } from "../render/render";
+import { assetPrefix, type Client } from "../core/constants";
 import { hash } from "../core/cache";
 import { serverOnlyPlugin } from "../site/server-only";
 import { scanNonPunct } from "../core/jsx-precompile";

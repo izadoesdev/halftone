@@ -1,6 +1,6 @@
 /// <reference path="../assets.d.ts" />
 export { cacheJSON } from "../core/cache";
-export type { Files } from "../render/render";
+export type { Files } from "../core/constants";
 
 /** Compile a Bloodjet site directory into an in-memory map of output files. */
 export async function compile(

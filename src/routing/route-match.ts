@@ -1,3 +1,4 @@
+import { errorPages } from "../core/constants";
 export type SegmentKind = "static" | "dynamic" | "optional" | "catchAll" | "optionalCatchAll";
 export type RouteParamValue = string | string[];
 export type RouteParamsRecord = Record<string, RouteParamValue>;
@@ -429,3 +430,13 @@ export function createRouteMatcher<T>(entries: readonly { path: string; value: T
     },
   };
 }
+
+export function filename(path: string) {
+  if (path === "/") return "/index.html";
+  if (errorPages.has(path)) return path + ".html";
+  if (!isValidRoutePath(path)) throw new Error(`Invalid route: ${path}`);
+  return path.replace(/\/?$/, "/index.html");
+}
+
+export const outputToPath = (output: string, trailingSlash: boolean) =>
+  output === "/index.html" ? "/" : output.slice(0, trailingSlash ? -10 : -11);

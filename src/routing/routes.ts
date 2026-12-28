@@ -12,7 +12,7 @@ import {
   type View,
 } from "../index";
 import { islandRegistry, pageSources, type Mode } from "../core/internal";
-import { setCssLoading } from "../render/render";
+import { setCssLoading } from "../styles/loaded-css";
 import {
   isValidStaticSegment,
   normalizeNfc,

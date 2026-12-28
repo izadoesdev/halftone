@@ -215,9 +215,9 @@ async function main() {
   try {
     if (command === "typegen") {
       const [{ isExactLivePage, loadSite }, { writeRouteTypes }, { scanEndpoints }] = await Promise.all([
-        import("./render/render"),
+        import("./site/load"),
         import("./routing/typegen"),
-        import("./server/live"),
+        import("./routing/endpoints"),
       ]);
       const { site, config, fileRoutes, srcDir } = await loadSite(root);
       const paths = [

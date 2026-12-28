@@ -1,7 +1,8 @@
 import { isPrefetchRequest } from "../render/navigation";
 import { watch, type FSWatcher } from "node:fs";
 import { asset, fileHeaders } from "../core/delivery";
-import { devSite, liveReload } from "./dev";
+import { devSite } from "./dev";
+import { liveReload } from "../client/live-reload";
 import { mountDevPanel } from "./dev-panel";
 import { formatDevError } from "./dev-errors";
 import { secretGuard } from "../core/internal";
@@ -11,7 +12,8 @@ import { match, setPeer } from "../server/live";
 import { decodePathname } from "../routing/route-match";
 import type { DevCacheEvent, DevErrorEntry, DevRequestLog, LastDevPage } from "./mcp-dev";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "../routing/negotiate";
-import { assetPrefix, devScript, errorOutputs, manifestPath, mdHeaders, mdPagePath } from "../render/render";
+import { assetPrefix, devScript, errorOutputs, manifestPath, mdPagePath } from "../core/constants";
+import { mdHeaders } from "../render/head";
 import { waterfall } from "../build/report";
 import { applyHeaders, isAllowedDevOrigin, normalizeHostRequest, type ResolvedConfig } from "../routing/rules";
 import {

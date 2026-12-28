@@ -8,7 +8,7 @@ import { auditSite } from "../src/check/check";
 import { dev } from "../src/dev/dev-server";
 import { actions, formAction } from "../src/batteries/forms";
 import { init } from "../src/build/init";
-import { onServerRenderIssue } from "../src/render/render";
+import { onServerRenderIssue } from "../src/render/hook-guard";
 import { start } from "../src/server/serve";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");

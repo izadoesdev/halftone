@@ -7,7 +7,8 @@ import { rename, rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/dev-server";
 import { start } from "../src/server/serve";
-import { inputChanges, liveReload } from "../src/dev/dev";
+import { inputChanges } from "../src/dev/dev";
+import { liveReload } from "../src/client/live-reload";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);

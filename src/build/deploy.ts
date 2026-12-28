@@ -4,19 +4,13 @@ import { mkdir, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { Site } from "../index";
 import { jsxPrecompilePlugin } from "../core/jsx-precompile";
-import { scanEndpoints } from "../server/live";
+import { scanEndpoints } from "../routing/endpoints";
 import { toMarkdownPath } from "../routing/negotiate";
-import {
-  errorOutputs,
-  errorPages,
-  filename,
-  manifestPath,
-  outputToPath,
-  resolveSiteEntry,
-  type Manifest,
-} from "../render/render";
+import { errorOutputs, errorPages, manifestPath, type Manifest } from "../core/constants";
+import { filename, outputToPath } from "../routing/route-match";
+import { resolveSiteEntry } from "../site/load";
 import { createMiddlewareMatcher, type ResolvedConfig } from "../routing/rules";
-import { isStaticProtected } from "../server/serve";
+import { isStaticProtected } from "../core/constants";
 
 const TARGETS = ["static", "server", "docker", "binary", "vercel"] as const;
 export type DeployTarget = (typeof TARGETS)[number];

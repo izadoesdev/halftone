@@ -4,14 +4,8 @@ import { Resolver } from "node:dns/promises";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  fetchPublicUrl,
-  isPrivateIp,
-  loadSafeImage,
-  matchesRemotePattern,
-  safeLocalPath,
-  SsrfError,
-} from "../src/core/ssrf";
+import { fetchPublicUrl, isPrivateIp, matchesRemotePattern, safeLocalPath, SsrfError } from "../src/core/ssrf";
+import { loadSafeImage } from "../src/images/safe-image";
 
 /** Minimal real RFC 1035 UDP DNS server that answers A records dynamically per query. */
 async function startLocalDns(answerForQuery: (queryNum: number, name: string) => string) {

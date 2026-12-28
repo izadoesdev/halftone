@@ -711,7 +711,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
     const clear = () => {
       for (const k of keys) delete Bun.env[k];
     };
-    const { inferOrigin } = await import("../src/render/render");
+    const { inferOrigin } = await import("../src/site/load");
     try {
       clear();
       Bun.env.VERCEL_URL = "my-app-abc123.vercel.app";

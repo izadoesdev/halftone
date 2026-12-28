@@ -1,5 +1,5 @@
 import { buildLine } from "../core/terminal";
-import type { Files } from "../render/render";
+import type { Files } from "../core/constants";
 import { prepare } from "../core/delivery";
 import type { Site } from "../index";
 

@@ -13,7 +13,8 @@ export interface StandardSchemaV1<I = unknown, O = I> {
     readonly types?: { input: I; output: O };
   };
 }
-export type FormValues = Record<string, string | string[]>;
+import type { ActionBrand, FormValues } from "../core/constants";
+export type { ActionBrand, FormValues };
 export type FormFailure = {
   ok: false;
   status: number;
@@ -26,7 +27,6 @@ export type FormResult<T = unknown> = { ok: true; action?: string; data?: T } | 
 export type FormActionReturn = void | undefined | FormFailure | Response | StatusSymbol;
 export type Validator<O = any> =
   StandardSchemaV1<unknown, O> | ((raw: Record<string, unknown>) => O | FormFailure | Promise<any>);
-export type ActionBrand<I, O> = { readonly "~action"?: { input: I; output: O } };
 type In<S> = S extends StandardSchemaV1<infer I, any> ? I : Record<string, unknown>;
 type Out<S> =
   S extends StandardSchemaV1<any, infer O>

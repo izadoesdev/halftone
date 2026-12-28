@@ -6,27 +6,16 @@ import { errorPage } from "../core/error-page";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import type { Middleware, Site } from "../index";
 import { redactError } from "../core/internal";
-import { match, scanEndpoints, serverRoutes, setPeer, type PreloadedEndpoint, type Route } from "./live";
+import { match, serverRoutes, setPeer, type PreloadedEndpoint, type Route } from "./live";
+import { scanEndpoints } from "../routing/endpoints";
 import { attachShutdown, installSignalHandlers, isDraining, runWithHookBucket, type ShutdownHook } from "./shutdown";
 import { decodePathname, hasDotTraversal } from "../routing/route-match";
 import { canonicalMarkdownRedirect, htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "../routing/negotiate";
-import {
-  assetPrefix,
-  errorOutputs,
-  manifestPath,
-  importSiteEntry,
-  loadStatusResponder,
-  mapPool,
-  mdHeaders,
-  mdPagePath,
-  noLog,
-  outputToPath,
-  resolveSiteRuntime,
-  STATUS_PAGES,
-  type Files,
-  type SiteRuntime,
-  type StatusResponder,
-} from "../render/render";
+import { assetPrefix, errorOutputs, manifestPath, mapPool, mdPagePath, noLog, type Files } from "../core/constants";
+import { importSiteEntry, resolveSiteRuntime, type SiteRuntime } from "../site/load";
+import { loadStatusResponder, STATUS_PAGES, type StatusResponder } from "./status";
+import { mdHeaders } from "../render/head";
+import { outputToPath } from "../routing/route-match";
 import {
   applyHeaders,
   canonicalMiddlewareRequest,
@@ -240,16 +229,8 @@ async function runStaticMiddleware(
   );
 }
 
-const PUBLIC_STATIC_EXT =
-  /\.(?:css|m?js|map|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg|wav|pdf|zip|gz|wasm|json|xml|webmanifest)$/i;
-export const isStaticProtected = (p: string, localPrefix: string) =>
-  !p.startsWith(localPrefix) &&
-  !p.startsWith(assetPrefix) &&
-  (p === "/llms.txt" ||
-    p === "/llms-full.txt" ||
-    p.endsWith(".md") ||
-    p.endsWith(".html") ||
-    !PUBLIC_STATIC_EXT.test(p));
+import { isStaticProtected } from "../core/constants";
+export { isStaticProtected };
 
 export function createStaticGuard(
   config: ResolvedConfig,

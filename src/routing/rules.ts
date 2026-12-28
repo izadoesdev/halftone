@@ -1,4 +1,5 @@
-export { stripHopByHop } from "./proxy";
+import { isValidHost } from "./proxy";
+export { isValidHost, stripHopByHop } from "./proxy";
 import { isAbsolute, resolve, sep } from "node:path";
 import { mergeVary } from "../core/delivery";
 import type { Middleware, Site } from "../index";
@@ -50,7 +51,8 @@ export interface ResolvedConfig {
   trustProxy?: TrustProxyConfig;
 }
 
-export const assetPrefix = "/_bloodjet/";
+import { assetPrefix } from "../core/constants";
+export { assetPrefix };
 /** Internal marker for handlers (e.g. createMcpHandler) that run the shared origin check themselves. */
 export const OWN_ORIGIN_CHECK = Symbol.for("bloodjet.ownOriginCheck");
 
@@ -94,31 +96,6 @@ function posInt(v: unknown, name: string): void {
 }
 
 /** Validate HTTP Host header (allows underscores and WHATWG empty port; rejects /, ?, #, @, \, spaces, bad ports). */
-export function isValidHost(raw: string | null): boolean {
-  if (!raw || raw.length > 255 || CTRL.test(raw)) return false;
-  let host = raw;
-  let port: string | undefined;
-  if (raw.startsWith("[")) {
-    const close = raw.indexOf("]");
-    if (close === -1) return false;
-    const bracketed = raw.slice(0, close + 1);
-    if (!/^\[[0-9a-f:.]+\]$/i.test(bracketed) || !URL.parse(`http://${bracketed}`)) return false;
-    const rest = raw.slice(close + 1);
-    if (rest) {
-      if (!rest.startsWith(":")) return false;
-      port = rest.slice(1);
-    }
-  } else {
-    const colon = raw.indexOf(":");
-    if (colon !== -1) {
-      if (raw.indexOf(":", colon + 1) !== -1) return false;
-      host = raw.slice(0, colon);
-      port = raw.slice(colon + 1);
-    }
-    if (!HOST_NAME_RE.test(host)) return false;
-  }
-  return port === undefined || port === "" || (PORT_RE.test(port) && Number(port) <= 65535);
-}
 
 let cachedOriginPrefix = "";
 

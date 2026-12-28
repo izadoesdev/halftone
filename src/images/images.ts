@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { contentCache, hash } from "../core/cache";
-import type { Files } from "../render/render";
+import type { Files } from "../core/constants";
 
 export type ImageFormat = "webp" | "avif" | "png" | "jpeg";
 export type RasterFormat = ImageFormat | "gif";

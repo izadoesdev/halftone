@@ -5,7 +5,7 @@ import { brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { version } from "../../package.json";
 import { auditSite, scanHtml } from "../check/check";
 import type { PagePanelData } from "./dev-panel";
-import { filename } from "../render/render";
+import { filename } from "../routing/route-match";
 import type { Snapshot } from "./dev";
 import { createMcpHandler, defineTool } from "../batteries/mcp";
 
@@ -64,10 +64,8 @@ export interface LastDevPage {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-export function parseErrorLocation(text: string): { file?: string; line?: number; column?: number } {
-  const m = text.match(/(?:at\s+.*?\(?|^\s*)((?:[A-Za-z]:)?[^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
-  return m ? { file: m[1], line: Number(m[2]), column: m[3] ? Number(m[3]) : undefined } : {};
-}
+import { formatServerTiming, parseErrorLocation } from "../core/constants";
+export { formatServerTiming, parseErrorLocation };
 
 const isLoopbackUrl = (raw: string, expectedPort: number, requireHttp = false) => {
   const u = URL.parse(raw);
@@ -461,23 +459,4 @@ export function devCacheView(req: Request): Response {
     `<table><thead><tr><th>Time</th><th>Kind</th><th>Outcome</th><th>Key</th>` +
     `<th>Why</th><th>Age ms</th><th>TTL ms</th><th>Tags</th></tr></thead><tbody>${rows}</tbody></table>`;
   return new Response(html, { headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } });
-}
-
-export function formatServerTiming(events: { kind: string; key: string; outcome: string; reason: string }[]): string {
-  let hits = 0;
-  let stales = 0;
-  let misses = 0;
-  let bypasses = 0;
-  let notes = "";
-  for (const event of events) {
-    if (event.outcome === "hit" || event.outcome === "coalesced") hits++;
-    else if (event.outcome === "stale") stales++;
-    else if (event.outcome === "miss") misses++;
-    else if (event.outcome === "bypass") bypasses++;
-    if (notes.length < 96 && event.kind !== "invalidate") {
-      notes += ` ${event.key}:${event.outcome}(${event.reason})`;
-    }
-  }
-  const desc = `${hits}h ${stales}s ${misses}m ${bypasses}b${notes}`.replace(/"/g, "'");
-  return `bj-cache;desc="${desc}"`;
 }

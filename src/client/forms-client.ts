@@ -1,4 +1,4 @@
-import type { ActionBrand, FormValues } from "../batteries/forms";
+import type { ActionBrand, FormValues } from "../core/constants";
 
 export type ActionInput<A> = A extends ActionBrand<infer I, unknown> ? I : unknown;
 export type ActionOutput<A> = A extends ActionBrand<unknown, infer O> ? O : unknown;

@@ -4,7 +4,7 @@ import { chmod, cp, mkdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { publish } from "../src/build/build";
 import { runDeployTarget } from "../src/build/deploy";
-import { loadSite } from "../src/render/render";
+import { loadSite } from "../src/site/load";
 import { start } from "../src/server/serve";
 import { rmSafe, skipIfNoUnixSignals } from "./_platform";
 

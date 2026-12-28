@@ -7,7 +7,8 @@ import type { Page, Site } from "../index";
 import type { ResolvedConfig } from "../routing/rules";
 import type { ResolvedMetadata } from "../seo/seo";
 import { randomId, signValue, validateSecrets, verifyValue } from "../core/crypto";
-import { loadSafeImage, safeLocalPath, SsrfError, type SafeFetchOptions } from "../core/ssrf";
+import { loadSafeImage } from "../images/safe-image";
+import { safeLocalPath, SsrfError, type SafeFetchOptions } from "../core/ssrf";
 
 export { SsrfError };
 export type OgFormat = "png" | "jpeg" | "webp";

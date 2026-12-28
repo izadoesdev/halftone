@@ -926,7 +926,7 @@ test("rendering guards: class props, Defer inside island, request abort & stream
   expect(() => encodeProps({ box: new CustomBox() }, "box.tsx")).toThrow("JSON data");
 
   // 2. $defer swap script is null-safe when target template/div is absent (kills render-swap-null-guard)
-  const { swap } = await import("../src/render/render");
+  const { swap } = await import("../src/render/head");
   const swapCode = swap.replace(/^<script>|<\/script>$/g, "");
   const fakeDoc = { querySelector: () => null, currentScript: null };
   const runSwap = new Function("document", "window", `${swapCode}; $defer(999);`);

@@ -1,5 +1,5 @@
 import { BlockList, isIP } from "node:net";
-import { isValidHost, type TrustProxyConfig } from "./rules";
+import type { TrustProxyConfig } from "./rules";
 import type { ClientInfo } from "../core/request-scope";
 import type { DnsLookup } from "../core/ssrf";
 
@@ -277,4 +277,32 @@ export async function proxyRewrite(
     statusText: upstream.statusText,
     headers,
   });
+}
+
+const CTRL = /[\x00-\x1f\x7f]/;
+const HOST_NAME_RE = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i;
+export function isValidHost(raw: string | null): boolean {
+  if (!raw || raw.length > 255 || CTRL.test(raw)) return false;
+  let host = raw;
+  let port: string | undefined;
+  if (raw.startsWith("[")) {
+    const close = raw.indexOf("]");
+    if (close === -1) return false;
+    const bracketed = raw.slice(0, close + 1);
+    if (!/^\[[0-9a-f:.]+\]$/i.test(bracketed) || !URL.parse(`http://${bracketed}`)) return false;
+    const rest = raw.slice(close + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return false;
+      port = rest.slice(1);
+    }
+  } else {
+    const colon = raw.indexOf(":");
+    if (colon !== -1) {
+      if (raw.indexOf(":", colon + 1) !== -1) return false;
+      host = raw.slice(0, colon);
+      port = raw.slice(colon + 1);
+    }
+    if (!HOST_NAME_RE.test(host)) return false;
+  }
+  return port === undefined || port === "" || (PORT_RE.test(port) && Number(port) <= 65535);
 }

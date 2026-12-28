@@ -14,30 +14,25 @@ import { scanNonPunct } from "../core/jsx-precompile";
 import { serverOnlyPlugin } from "../site/server-only";
 import {
   assetPrefix,
-  document,
   errorOutputs,
   errorPages,
-  filename,
-  hasLoadedCssForRoot,
-  isExactLivePage,
-  loadSite,
   manifestPath,
-  prefetchLinks,
   mapPool,
   NAV_BUILD_TOKEN,
   NAV_URL_TOKEN,
-  resolvePageMeta,
-  siteLayoutIds,
-  islandKey,
-  siteRelPath,
   type CachedPage,
   type Client,
   type Files,
   type Manifest,
   type NavBuild,
-} from "../render/render";
+} from "../core/constants";
+import { document } from "../render/render";
+import { filename } from "../routing/route-match";
+import { hasLoadedCssForRoot } from "../styles/loaded-css";
+import { isExactLivePage, loadSite } from "../site/load";
+import { prefetchLinks, resolvePageMeta, siteLayoutIds, islandKey, siteRelPath } from "../render/head";
 import { registeredClients } from "../core/internal";
-import { scanEndpoints } from "../server/live";
+import { scanEndpoints } from "../routing/endpoints";
 import { reportBuild } from "./report";
 import { isPublicMiddleware } from "../routing/rules";
 import { buildSummary } from "../core/terminal";
@@ -300,7 +295,8 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
 }
 
 type TailwindTracker = { value: boolean; deps: Set<string> };
-export type Bundle = { urls: string[]; files: Files; inputs: Set<string>; tailwind?: boolean };
+import type { Bundle } from "../core/constants";
+export type { Bundle };
 export type StyleEntryMeta = {
   entry: string;
   url: string;
@@ -2255,8 +2251,8 @@ export async function publish(
   {
     using graph = new Bun.ModuleGraph();
     const { compile: runCompile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
-    const { loadSite: runLoadSite } = await graph.import<typeof import("../render/render")>(
-      resolve(import.meta.dir, "../render/render.tsx"),
+    const { loadSite: runLoadSite } = await graph.import<typeof import("../site/load")>(
+      resolve(import.meta.dir, "../site/load.ts"),
     );
     const loaded = await graph.run(runLoadSite, root);
     ({ site, config } = loaded);
