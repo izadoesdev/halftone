@@ -598,9 +598,10 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         const target = (id && doc.getElementById(id)) || queryAll(swapTarget, tag)[index];
         if (target && "selectionStart" in target) {
           const input = target as HTMLInputElement;
-          input.value = value;
           input.focus({ preventScroll: true });
           try {
+            // Throws for file inputs and for types without a caret, such as email.
+            input.value = value;
             if (start != null) input.setSelectionRange(start, end);
           } catch {}
         }
