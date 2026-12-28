@@ -1,14 +1,13 @@
 /** Typed schema.org JSON-LD builders for types actively consumed by search engines. */
-import type { JsonLdNode } from "./seo";
+import type { JsonLdNode } from "./structured-data";
 export {
   breadcrumbs,
   breadcrumbsFromPath,
-  jsonLdScript,
   serializeJsonLd,
   type BreadcrumbItem,
   type BreadcrumbsFromPathOptions,
   type JsonLdNode,
-} from "./seo";
+} from "./structured-data";
 
 export type PostalAddress = {
   streetAddress?: string;
