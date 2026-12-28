@@ -605,6 +605,8 @@ export function island<P extends object>(
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */
 export function enhance<P extends object>(meta: ImportMeta, Component: ComponentType<P>, client: string) {
   if (!meta?.dir) throw new TypeError("enhance() needs import.meta");
-  const target = client.startsWith("/") ? client : Bun.resolveSync(client, meta.dir);
+  // Bundled servers (docker, binary, vercel) carry their client files' ids; the files themselves aren't shipped.
+  const bundled = (meta as ImportMeta & { clients?: Record<string, string> }).clients?.[client];
+  const target = bundled ?? (client.startsWith("/") ? client : Bun.resolveSync(client, meta.dir));
   return interactive(Component, target, "enhance", undefined, meta.path);
 }

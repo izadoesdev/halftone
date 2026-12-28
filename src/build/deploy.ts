@@ -87,6 +87,14 @@ function toVercelDest(tpl: string, bp: string): string {
   return (bp && tpl[0] === "/" ? bp + tpl : tpl).replace(/:([a-zA-Z_]\w*)/g, "$$$1");
 }
 
+// Everything but `path` and the bare object keeps Bun's own value inside the bundle.
+const ownMeta = Object.fromEntries(
+  ["dir", "dirname", "env", "file", "filename", "main", "require", "resolve", "resolveSync", "url"].map((key) => [
+    `import.meta.${key}`,
+    `import.meta.${key}`,
+  ]),
+);
+
 /** Fix `island()` / `enhance()` IDs to site-relative paths at bundle/compile time. */
 function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
   const normRoot = realpathSync(root).replaceAll("\\", "/");
@@ -116,24 +124,24 @@ function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
         const text = await Bun.file(args.path).text();
         if (!text.includes("import.meta")) return;
         const id = toStable(args.path);
-        const dir = dirname(id);
-        const meta = `({path:${JSON.stringify(id)},dir:${JSON.stringify(dir)}})`;
-        const rewritten = text
-          .replace(
-            /\benhance\s*\(\s*import\.meta\s*,([^,]+),\s*(["'])([^"']+)\2\s*\)/g,
-            (full, comp: string, _q: string, spec: string) => {
-              try {
-                const resolved = toStable(Bun.resolveSync(spec, dirname(args.path)));
-                return `enhance(${meta},${comp},${JSON.stringify(resolved)})`;
-              } catch {
-                return full;
-              }
-            },
-          )
-          .replace(/\bimport\.meta\.path\b/g, JSON.stringify(id))
-          .replace(/\bimport\.meta\b(?!\s*\.)/g, meta);
+        const clients: Record<string, string> = {};
+        for (const [, , spec] of text.matchAll(/,\s*(["'])([^"'\n]+)\1\s*,?\s*\)/g)) {
+          try {
+            clients[spec] = toStable(Bun.resolveSync(spec, dirname(args.path)));
+          } catch {
+            // The last string argument of some other call, not a file.
+          }
+        }
+        const meta = JSON.stringify({ path: id, dir: dirname(id), clients });
         const ext = p.slice(p.lastIndexOf(".") + 1);
-        return { contents: rewritten, loader: ext === "tsx" || ext === "ts" || ext === "jsx" ? ext : "js" };
+        const code = new Bun.Transpiler({
+          loader: ext === "tsx" || ext === "ts" || ext === "jsx" ? ext : "js",
+          target: "bun",
+          define: { ...ownMeta, "import.meta.path": JSON.stringify(id), "import.meta": "__bj_meta" },
+          tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } },
+        }).transformSync(text);
+        const jsx = 'import { h as __bj_h, Fragment as __bj_f } from "preact";\n';
+        return { contents: `${jsx}const __bj_meta = ${meta};\n${code}`, loader: "js" };
       });
     },
   };

@@ -435,6 +435,43 @@ test("docker target emits Dockerfile.dockerignore, slim runner (dist + server.js
   expect(await health.text()).toBe("ok");
 });
 
+test("bundled server runs without its sources, and leaves import.meta inside strings alone", async () => {
+  const dir = await makeSite({
+    "ui/tap.client.ts": `export default (el: Element) => { el.textContent = "on"; };`,
+    "ui/tap.tsx": `import { enhance } from "bloodjet";
+    export const sample = "export default island(import.meta, Counter);";
+    export default enhance(import.meta, ({ a, b }: { a: string; b: string }) => <button title={a}>{[a, b].join(",")}</button>, "./tap.client.ts");`,
+    "site.tsx": `import type { Site } from "bloodjet";
+    import Tap, { sample } from "./ui/tap";
+    export default { pages: [
+      { path: "/", body: <h1>Home</h1> },
+      { path: "/live/", render: () => <main><Tap a="x" b="y" /><code>{sample}</code></main> },
+    ] } satisfies Site;`,
+  });
+  await publish(dir, { target: "docker", json: true });
+
+  const image = await makeSite({});
+  await cp(resolve(dir, "dist"), resolve(image, "dist"), { recursive: true });
+  await cp(resolve(dir, ".bloodjet/docker/server.js"), resolve(image, "server.js"));
+  await using server = Bun.spawn([process.execPath, "server.js"], {
+    cwd: image,
+    env: { ...process.env, PORT: "0", HOST: "127.0.0.1", WORKERS: "" },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  let log = "";
+  for await (const chunk of server.stdout.pipeThrough(new TextDecoderStream())) {
+    log += chunk;
+    if (/http:\S+/.test(log)) break;
+  }
+  const base = /http:\S+/.exec(log)![0];
+  const html = await (await fetch(new URL("/live/", base))).text();
+  expect(html).toContain('<button title="x">x,y</button>');
+  expect(html).toContain("island(import.meta, Counter)");
+  const script = /<script type="module"[^>]* src="([^"]+)"/.exec(html)![1];
+  expect(await (await fetch(new URL(script, base))).text()).toContain('textContent="on"');
+}, 45_000);
+
 test("binary target compiles standalone executable serving live islands, streaming, API, middleware, and WORKERS", async () => {
   const dir = await makeSite({
     ".env": "DB_PASSWORD=ENVSECRET123\n",
