@@ -2050,7 +2050,7 @@ export async function compile(
         if (lazyRoutes) {
           while (lazyRoutes.remainingCount() > 0) {
             if (isCancelled()) return false;
-            const batch = await lazyRoutes.compileBatch(8);
+            const batch = await lazyRoutes.compileBatch(1);
             if (isCancelled()) return false;
             if (batch.endpoints.length) routesVer++;
             await addCompiledPages(batch.pages);
@@ -2070,12 +2070,9 @@ export async function compile(
         }
         while (remaining.size > 0) {
           if (isCancelled()) return false;
-          const batch: string[] = [];
-          for (const out of remaining.keys()) {
-            batch.push(out);
-            if (batch.length >= 4) break;
-          }
-          await Promise.all(batch.map((out) => ensurePage(out)));
+          const first = remaining.values().next().value;
+          if (!first) break;
+          await ensurePage(first);
           if (isCancelled()) return false;
           await new Promise((r) => setTimeout(r, 0));
         }

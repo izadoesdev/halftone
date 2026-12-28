@@ -112,6 +112,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
   const runBg = (bgId: string, complete?: () => Promise<boolean>) => {
     if (!complete) return;
     clearTimeout(bgTimer);
+    const bgDelay = activeTabs()?.size ? 60 : 180;
     bgTimer = setTimeout(() => {
       void complete().catch((error) => {
         if (site.build() === bgId || !site.build()) {
@@ -119,7 +120,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
           if (msg !== status) server.publish(channel, (status = msg));
         }
       });
-    }, 0);
+    }, bgDelay);
   };
 
   function recordError(kind: "build" | "runtime", error: unknown) {

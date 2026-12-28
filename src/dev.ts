@@ -320,6 +320,7 @@ export function devSite(
   let ssrDirty = false;
   let closed = false;
   let buildSeq = 0;
+  let bgGen = 0;
   const startupEnv: Record<string, string | undefined> = { ...process.env };
   const shellEnv: Record<string, string> = {};
   const shellNorm = new Set<string>();
@@ -752,7 +753,8 @@ export function devSite(
             snapRoutesVer = curVer;
             snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs, loadedOut.value));
           };
-          const isCancelled = () => closed || mySeq !== buildSeq;
+          const myBgGen = bgGen;
+          const isCancelled = () => closed || mySeq !== buildSeq || myBgGen !== bgGen;
           const withGraph = async <T>(fn: () => Promise<T>): Promise<T> => {
             snap.rendering++;
             try {
@@ -908,7 +910,10 @@ export function devSite(
     load: (priority?: ReadonlySet<string>) =>
       (pending ??= refresh(true, false, priority).finally(() => (pending = undefined))),
     isIgnored: (path: string) => isIgnoredDevPath(path, distDir, false, isImported),
-    touch: (path: string) => poll.touch(resolve(root, path)),
+    touch: (path: string) => {
+      bgGen++;
+      poll.touch(resolve(root, path));
+    },
     check: (priority?: ReadonlySet<string>) =>
       (pending ??= refresh(false, true, priority).finally(() => (pending = undefined))),
     render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
