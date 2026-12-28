@@ -266,11 +266,29 @@ const CSS_ROOT_KEY = Symbol.for("bloodjet.cssRoot");
 const CSS_GRAPH_ID = Symbol("bloodjet.cssGraph");
 
 type CssEntry = { importers: Set<string>; roots: Set<string> };
-type CssLog = { modules: Map<string, CssEntry>; plain: Map<string, CssEntry>; graphs: Map<string, symbol> };
+type CssLog = {
+  modules: Map<string, CssEntry>;
+  plain: Map<string, CssEntry>;
+  graphs: Map<string, symbol>;
+  devRoots: Set<string>;
+  warned: Set<string>;
+  loading: number;
+};
 const normDir = (p: string) => p.replaceAll("\\", "/").replace(/\/+$/, "");
 const getCssLog = (): CssLog => {
   const g = globalThis as Record<symbol, unknown>;
-  return (g[CSS_LOG_KEY] ??= { modules: new Map(), plain: new Map(), graphs: new Map() }) as CssLog;
+  return (g[CSS_LOG_KEY] ??= {
+    modules: new Map(),
+    plain: new Map(),
+    graphs: new Map(),
+    devRoots: new Set(),
+    warned: new Set(),
+    loading: 0,
+  }) as CssLog;
+};
+
+export const setCssLoading = (delta: 1 | -1): void => {
+  getCssLog().loading += delta;
 };
 
 export function clearLoadedCssForRoot(root: string): void {
@@ -282,7 +300,10 @@ export function clearLoadedCssForRoot(root: string): void {
   for (const map of [log.modules, log.plain]) {
     for (const [k, e] of map) {
       e.roots.delete(norm);
-      if (k.startsWith(norm + "/") || !e.roots.size) map.delete(k);
+      if (k.startsWith(norm + "/") || !e.roots.size) {
+        map.delete(k);
+        log.warned.delete(k);
+      }
     }
   }
 }
@@ -312,10 +333,22 @@ function enableCssModuleTracking(root: string): void {
     const log = getCssLog();
     const map = norm.endsWith(".module.css") ? log.modules : log.plain;
     let e = map.get(norm);
+    const isNew = !e;
     if (!e) map.set(norm, (e = { importers: new Set(), roots: new Set() }));
-    const active = ((g[Symbol.for("bloodjet.build")] as { root?: string } | undefined)?.root ??
-      (g[CSS_ROOT_KEY] as string | undefined)) as string | undefined;
-    if (active) e.roots.add(normDir(active));
+    const buildCtx = g[Symbol.for("bloodjet.build")] as { root?: string } | undefined;
+    const active = (buildCtx?.root ?? (g[CSS_ROOT_KEY] as string | undefined)) as string | undefined;
+    const activeNorm = active ? normDir(active) : undefined;
+    if (activeNorm) {
+      e.roots.add(activeNorm);
+      if (isNew && !buildCtx && !log.loading && log.devRoots.has(activeNorm) && !log.warned.has(norm)) {
+        log.warned.add(norm);
+        const rel = norm.startsWith(activeNorm + "/") ? norm.slice(activeNorm.length + 1) : norm;
+        console.warn(
+          `[bloodjet] CSS "${rel}" was loaded by a dynamic import() during a request; ` +
+            `import it at the top of the page so its styles are included.`,
+        );
+      }
+    }
     if (imp) e.importers.add(imp.replaceAll("\\", "/"));
   };
   Bun.plugin({
@@ -373,6 +406,7 @@ export async function loadSite(
   const resolved = resolveSiteEntry(directory);
   clearLoadedCssForRoot(resolved.root);
   enableCssModuleTracking(resolved.root);
+  if (dev) getCssLog().devRoots.add(normDir(resolved.root));
   const key = Symbol.for("bloodjet.build");
   const prev = (globalThis as Record<symbol, unknown>)[key];
   (globalThis as Record<symbol, unknown>)[key] = { root: resolved.root, dev };

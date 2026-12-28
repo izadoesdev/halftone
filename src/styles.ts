@@ -50,7 +50,7 @@ export interface StyleCache {
   assets: Map<string, CssAssetCacheEntry>;
   serverStyles: Map<
     string,
-    { sig: string; isIsland: boolean; imports: string[]; siteCss: string[]; moduleCss: string[] }
+    { sig: string; isIsland: boolean; hasDyn: boolean; imports: string[]; siteCss: string[]; moduleCss: string[] }
   >;
   moduleClasses: Map<string, { sig: string; classes: string[] }>;
 }
@@ -629,6 +629,7 @@ function fileSig(filePath: string): string | undefined {
 const SKIP_SPEC_RE = /^(?:node:|bun:|bloodjet(?:\/|$)|preact(?:\/|$)|react(?:-dom)?(?:\/|$))/;
 const LAYOUT_FILE_RE = /[\\/]layout\.[cm]?[jt]sx?$/;
 const ROUTE_BOUNDARY_RE = /[\\/](?:not-found|error|unauthorized|forbidden|layout|page)\.[cm]?[jt]sx?$/;
+const NM_PKG_RE = /^(.*[\\/]node_modules[\\/](?:@[^\\/]+[\\/])?[^\\/]+[\\/])/;
 
 function compareRouteFiles(a: string, b: string): number {
   const an = a.replaceAll("\\", "/");
@@ -707,20 +708,36 @@ export async function discoverServerStyles(
   root?: string,
 ) {
   const entries = (Array.isArray(entry) ? entry : entry ? [entry] : []).filter(Boolean);
+  const runtime = getRuntimeLoadedCss(root);
+  const cssPkgDirs = new Set<string>();
+  for (const map of [runtime.modules, runtime.plain]) {
+    for (const [k, imps] of map) {
+      const m = k.match(NM_PKG_RE);
+      if (m) cssPkgDirs.add(m[1]!);
+      for (const imp of imps) {
+        const im = imp.match(NM_PKG_RE);
+        if (im) cssPkgDirs.add(im[1]!);
+      }
+    }
+  }
+  const cssPkgSig = [...cssPkgDirs].sort().join("|");
   const siteCss: string[] = [];
   const moduleCss: string[] = [];
   const seenSiteCss = new Set<string>();
   const seenModules = new Set<string>();
+  const seenPlain = new Set<string>();
   const serverFiles = new Set<string>();
   const perEntryModules = new Map<string, string[]>();
   const perEntryPlain = new Map<string, string[]>();
+  const perEntryHasDyn = new Map<string, boolean>();
   const rootOwnedModules = new Set<string>();
   const transpiler = new Bun.Transpiler({ loader: "tsx" });
   const islandFiles = getIslandFileSet();
 
   const scanFile = async (filePath: string) => {
     const norm = filePath.replaceAll("\\", "/");
-    const sig = assets[filePath] === undefined ? fileSig(filePath) : undefined;
+    const rawSig = assets[filePath] === undefined ? fileSig(filePath) : undefined;
+    const sig = rawSig ? `${rawSig}|${cssPkgSig}` : undefined;
     let rec = sig && cache?.serverStyles.get(norm)?.sig === sig ? cache.serverStyles.get(norm) : undefined;
     if (!rec) {
       let source: string;
@@ -730,6 +747,7 @@ export async function discoverServerStyles(
         return null;
       }
       const isIsland = islandFiles.has(norm) || /\b(?:island|enhance)\s*\(\s*import\.meta\b/.test(source);
+      const hasDyn = /\bimport\s*\(/.test(source);
       const nextImports: string[] = [];
       const localSiteCss: string[] = [];
       const localModules: string[] = [];
@@ -746,34 +764,41 @@ export async function discoverServerStyles(
           return undefined;
         }
       };
+      const hasFile = (p?: string): p is string =>
+        Boolean(p && (assets[p] !== undefined || statSync(p, { throwIfNoEntry: false })?.isFile()));
       for (const imp of imports) {
         if (!imp.path || SKIP_SPEC_RE.test(imp.path)) continue;
         if (imp.path.endsWith(".module.css")) {
           const modPath = resolveCss(imp.path);
-          if (modPath && (assets[modPath] !== undefined || statSync(modPath, { throwIfNoEntry: false })?.isFile())) {
-            localModules.push(modPath);
-          }
+          if (hasFile(modPath)) localModules.push(modPath);
         } else if (imp.path.endsWith(".css")) {
           const cssPath = resolveCss(imp.path);
-          if (cssPath && (assets[cssPath] !== undefined || statSync(cssPath, { throwIfNoEntry: false })?.isFile())) {
-            localSiteCss.push(cssPath);
-          }
+          if (hasFile(cssPath)) localSiteCss.push(cssPath);
         } else {
           try {
             const nextPath = Bun.resolveSync(imp.path, baseDir);
-            let isWorkspacePkg = false;
-            if (IN_NODE_MODULES.test(nextPath)) {
-              try {
-                isWorkspacePkg = !IN_NODE_MODULES.test(realpathSync.native(nextPath));
-              } catch {}
-            }
-            if ((!IN_NODE_MODULES.test(nextPath) || isWorkspacePkg) && /\.[cm]?[jt]sx?$/.test(nextPath)) {
-              nextImports.push(nextPath);
+            if (nextPath.endsWith(".module.css")) {
+              if (hasFile(nextPath)) localModules.push(nextPath);
+            } else if (nextPath.endsWith(".css")) {
+              if (hasFile(nextPath)) localSiteCss.push(nextPath);
+            } else {
+              const inNm = IN_NODE_MODULES.test(nextPath);
+              let okNm = false;
+              if (inNm) {
+                const pm = nextPath.replaceAll("\\", "/").match(NM_PKG_RE);
+                okNm = Boolean(pm && cssPkgDirs.has(pm[1]!));
+                if (!okNm) {
+                  try {
+                    okNm = !IN_NODE_MODULES.test(realpathSync.native(nextPath));
+                  } catch {}
+                }
+              }
+              if ((!inNm || okNm) && /\.[cm]?[jt]sx?$/.test(nextPath)) nextImports.push(nextPath);
             }
           } catch {}
         }
       }
-      rec = { sig: sig ?? "", isIsland, imports: nextImports, siteCss: localSiteCss, moduleCss: localModules };
+      rec = { sig: sig ?? "", isIsland, hasDyn, imports: nextImports, siteCss: localSiteCss, moduleCss: localModules };
       if (sig && cache) cache.serverStyles.set(norm, rec);
     }
     return rec;
@@ -781,13 +806,14 @@ export async function discoverServerStyles(
 
   const walkRoot = async (
     rootEntry: string,
-    opts: { isSiteEntry: boolean; markRootOwned: boolean; targetDynamic?: string[] },
+    opts: { isSiteEntry: boolean; markRootOwned: boolean; targetDynamic?: string[]; targetDynamicPlain?: string[] },
   ) => {
     const visited = new Set<string>();
     const entryMods: string[] = [];
     const entryPlain: string[] = [];
     const seenEM = new Set<string>();
     const seenEP = new Set<string>();
+    let entryHasDyn = false;
 
     const walk = async (filePath: string, isRoot: boolean): Promise<void> => {
       const norm = filePath.replaceAll("\\", "/");
@@ -796,16 +822,21 @@ export async function discoverServerStyles(
       const rec = await scanFile(filePath);
       if (!rec) return;
       if (!isRoot && rec.isIsland) return;
+      if (rec.hasDyn) entryHasDyn = true;
       serverFiles.add(norm);
       for (const nextPath of rec.imports) await walk(nextPath, false);
       // Imported files first (post-order DFS prevents Vite #3924 order inversion)
       for (const cssPath of rec.siteCss) {
         const cn = cssPath.replaceAll("\\", "/");
-        if (isRoot && !seenEP.has(cn)) {
+        if (!seenEP.has(cn)) {
           seenEP.add(cn);
           entryPlain.push(cssPath);
         }
-        if (isRoot && opts.isSiteEntry && !seenSiteCss.has(cn)) {
+        if (!seenPlain.has(cn)) {
+          seenPlain.add(cn);
+          opts.targetDynamicPlain?.push(cssPath);
+        }
+        if (opts.isSiteEntry && !seenSiteCss.has(cn)) {
           seenSiteCss.add(cn);
           siteCss.push(cssPath);
         }
@@ -826,8 +857,10 @@ export async function discoverServerStyles(
     };
 
     await walk(rootEntry, true);
-    perEntryModules.set(rootEntry.replaceAll("\\", "/"), entryMods);
-    perEntryPlain.set(rootEntry.replaceAll("\\", "/"), entryPlain);
+    const rn = rootEntry.replaceAll("\\", "/");
+    perEntryModules.set(rn, entryMods);
+    perEntryPlain.set(rn, entryPlain);
+    perEntryHasDyn.set(rn, entryHasDyn);
   };
 
   for (let idx = 0; idx < entries.length; idx++) {
@@ -839,10 +872,9 @@ export async function discoverServerStyles(
     });
   }
 
-  // Union with every runtime-loaded .module.css (guarantees aliases, workspace pkgs, dynamic import(),
-  // root error/not-found routes, and lazy routes cannot be missed), skipping island-only modules.
-  const runtime = getRuntimeLoadedCss(root);
+  // Union with runtime-loaded .module.css and plain .css not statically reached (computed import())
   const dynamicModules: string[] = [];
+  const dynamicPlain: string[] = [];
   // Exact island-reachable set: only skip runtime modules whose importers are exclusively island-side files
   const islandReachable = new Set<string>(islandFiles);
   if (islandFiles.size > 0) {
@@ -865,8 +897,12 @@ export async function discoverServerStyles(
   // First walk unvisited non-island importers so imported-files-first order holds for error pages & dynamic chunks too
   const boundaryImporters = new Set<string>();
   const otherImporters = new Set<string>();
-  for (const [modPath, importers] of runtime.modules) {
-    if (seenModules.has(modPath) || isIslandOnly(importers)) continue;
+  for (const [cssPath, importers] of [...runtime.modules, ...runtime.plain]) {
+    if (
+      (cssPath.endsWith(".module.css") ? seenModules.has(cssPath) : seenPlain.has(cssPath)) ||
+      isIslandOnly(importers)
+    )
+      continue;
     for (const imp of importers) {
       if (serverFiles.has(imp) || islandFiles.has(imp)) continue;
       if (ROUTE_BOUNDARY_RE.test(imp)) boundaryImporters.add(imp);
@@ -878,7 +914,12 @@ export async function discoverServerStyles(
   }
   for (const imp of [...otherImporters].sort()) {
     if (!serverFiles.has(imp)) {
-      await walkRoot(imp, { isSiteEntry: false, markRootOwned: false, targetDynamic: dynamicModules });
+      await walkRoot(imp, {
+        isSiteEntry: false,
+        markRootOwned: false,
+        targetDynamic: dynamicModules,
+        targetDynamicPlain: dynamicPlain,
+      });
     }
   }
   // Catch any directly dynamically imported .module.css (e.g. await import(variable))
@@ -891,12 +932,28 @@ export async function discoverServerStyles(
     dynamicModules.push(modPath);
   }
 
+  for (const cssPath of [...runtime.plain.keys()].sort()) {
+    if (seenPlain.has(cssPath) || isIslandOnly(runtime.plain.get(cssPath)!)) continue;
+    if (assets[cssPath] === undefined && !statSync(cssPath, { throwIfNoEntry: false })?.isFile()) continue;
+    seenPlain.add(cssPath);
+    dynamicPlain.push(cssPath);
+  }
   // Read live exported class tokens directly from the active ModuleGraph (fresh on composes edits)
   const moduleClasses = new Map<string, string[]>();
   for (const modPath of moduleCss) {
     moduleClasses.set(modPath, await readModuleClassTokens(modPath));
   }
-  return { siteCss, moduleCss, moduleClasses, perEntryModules, perEntryPlain, dynamicModules, rootOwnedModules };
+  return {
+    siteCss,
+    moduleCss,
+    moduleClasses,
+    perEntryModules,
+    perEntryPlain,
+    perEntryHasDyn,
+    dynamicModules,
+    dynamicPlain,
+    rootOwnedModules,
+  };
 }
 
 function detectPageScriptAndWeights(bodyHtml: string, cssText: string, lang?: string) {
@@ -1334,23 +1391,26 @@ export async function createPageStyles(options: {
   };
 
   let discoveredRootsSig = "";
-  let discoveredRuntimeCount = -1;
+  let discoveredRuntimeSig = "";
   let discovered = {
     siteCss: [] as string[],
     moduleCss: [] as string[],
     moduleClasses: new Map<string, string[]>(),
     perEntryModules: new Map<string, string[]>(),
     perEntryPlain: new Map<string, string[]>(),
+    perEntryHasDyn: new Map<string, boolean>(),
     dynamicModules: [] as string[],
+    dynamicPlain: [] as string[],
     rootOwnedModules: new Set<string>(),
   };
   const refreshDiscovered = async () => {
     const roots = collectRoots();
     const rt = getRuntimeLoadedCss(options.root);
     const sig = roots.join("|");
-    if (sig === discoveredRootsSig && rt.modules.size === discoveredRuntimeCount) return discovered;
+    const rtSig = `${rt.modules.size}:${rt.plain.size}`;
+    if (sig === discoveredRootsSig && rtSig === discoveredRuntimeSig) return discovered;
     discoveredRootsSig = sig;
-    discoveredRuntimeCount = rt.modules.size;
+    discoveredRuntimeSig = rtSig;
     discovered = await discoverServerStyles(roots, assets, options.getCache(), options.root);
     return discovered;
   };
@@ -1408,13 +1468,26 @@ export async function createPageStyles(options: {
   return {
     async forPage(page: Page, layouts: Layout[], bodyHtml: string) {
       const disc = await refreshDiscovered();
-      const sitePaths = [...disc.siteCss, ...asStyleList(site.style).map(options.resolveStyle)];
-      const layoutPaths = layouts.flatMap((layout) => asStyleList(layout.style).map(options.resolveStyle));
+      const seenPlain = new Set<string>();
+      const pushPlain = (target: string[], list: readonly string[]) => {
+        for (const p of list) {
+          const k = resolve(p).replaceAll("\\", "/");
+          if (!seenPlain.has(k)) {
+            seenPlain.add(k);
+            target.push(p);
+          }
+        }
+      };
+      const sitePaths: string[] = [];
+      pushPlain(sitePaths, disc.siteCss);
+      pushPlain(sitePaths, asStyleList(site.style).map(options.resolveStyle));
+      const layoutPaths: string[] = [];
+      const pagePaths: string[] = [];
       const isLiveRoute = Boolean(page.render);
       const srcs = pageSources.get(page);
+      const siteNorm = options.siteEntry?.replaceAll("\\", "/");
 
       let modPaths: string[];
-      const routePlainCss: string[] = [];
       if (srcs?.length) {
         const ordered: string[] = [];
         const seenOrd = new Set<string>();
@@ -1425,22 +1498,35 @@ export async function createPageStyles(options: {
             ordered.push(m);
           }
         };
-        if (options.siteEntry) {
-          for (const m of disc.perEntryModules.get(options.siteEntry.replaceAll("\\", "/")) ?? []) addOrd(m);
-        }
-        // Preserve exact outer-to-inner layout order from routes.ts, then the page file, then scoped boundaries
+        if (siteNorm) for (const m of disc.perEntryModules.get(siteNorm) ?? []) addOrd(m);
+        // Exact order: outer-to-inner layouts -> page -> scoped boundaries
         const layoutSrcs = srcs.filter((f) => LAYOUT_FILE_RE.test(f));
         const pageSrc = srcs[0]!;
-        const boundarySrcs = srcs.slice(1).filter((f) => !LAYOUT_FILE_RE.test(f));
-        const orderedSrcs = [...layoutSrcs, ...(LAYOUT_FILE_RE.test(pageSrc) ? [] : [pageSrc]), ...boundarySrcs];
-        for (const f of orderedSrcs) {
+        const restSrcs = [
+          ...(LAYOUT_FILE_RE.test(pageSrc) ? [] : [pageSrc]),
+          ...srcs.slice(1).filter((f) => !LAYOUT_FILE_RE.test(f)),
+        ];
+        let routeHasDyn = Boolean(siteNorm && disc.perEntryHasDyn.get(siteNorm));
+        for (const f of layoutSrcs) {
           const fn = f.replaceAll("\\", "/");
-          const plainList = disc.perEntryPlain.get(fn) ?? [];
-          if (LAYOUT_FILE_RE.test(f)) layoutPaths.push(...plainList);
-          else routePlainCss.push(...plainList);
+          if (disc.perEntryHasDyn.get(fn)) routeHasDyn = true;
+          pushPlain(layoutPaths, disc.perEntryPlain.get(fn) ?? []);
           for (const m of disc.perEntryModules.get(fn) ?? []) addOrd(m);
         }
-        for (const m of disc.dynamicModules) addOrd(m);
+        pushPlain(
+          layoutPaths,
+          layouts.flatMap((l) => asStyleList(l.style).map(options.resolveStyle)),
+        );
+        for (const f of restSrcs) {
+          const fn = f.replaceAll("\\", "/");
+          if (disc.perEntryHasDyn.get(fn)) routeHasDyn = true;
+          pushPlain(pagePaths, disc.perEntryPlain.get(fn) ?? []);
+          for (const m of disc.perEntryModules.get(fn) ?? []) addOrd(m);
+        }
+        if (routeHasDyn) {
+          pushPlain(pagePaths, disc.dynamicPlain);
+          for (const m of disc.dynamicModules) addOrd(m);
+        }
         if (isLiveRoute) {
           modPaths = ordered;
         } else {
@@ -1453,7 +1539,16 @@ export async function createPageStyles(options: {
           });
         }
       } else {
-        modPaths = disc.moduleCss.filter((modPath) => {
+        pushPlain(
+          layoutPaths,
+          layouts.flatMap((l) => asStyleList(l.style).map(options.resolveStyle)),
+        );
+        const siteMods = siteNorm ? [...(disc.perEntryModules.get(siteNorm) ?? [])] : [...disc.moduleCss];
+        if (siteNorm && disc.perEntryHasDyn.get(siteNorm)) {
+          for (const m of disc.dynamicModules) if (!siteMods.includes(m)) siteMods.push(m);
+          pushPlain(pagePaths, disc.dynamicPlain);
+        }
+        modPaths = siteMods.filter((modPath) => {
           if (isLiveRoute) return true;
           const classes = disc.moduleClasses.get(modPath) ?? [];
           if (!classes.length) return disc.rootOwnedModules.has(modPath.replaceAll("\\", "/"));
@@ -1461,7 +1556,7 @@ export async function createPageStyles(options: {
         });
       }
 
-      const pagePaths = [...routePlainCss, ...asStyleList(page.style).map(options.resolveStyle)];
+      pushPlain(pagePaths, asStyleList(page.style).map(options.resolveStyle));
       const pageFonts = [...(site.fonts ?? []), ...(page.fonts ?? [])];
       await checkVars([...sitePaths, ...layoutPaths, ...pagePaths], pageFonts);
 

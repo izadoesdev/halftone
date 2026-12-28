@@ -12,6 +12,7 @@ import {
   type View,
 } from "./index";
 import { islandRegistry, pageSources, type Mode } from "./internal";
+import { setCssLoading } from "./render";
 import {
   isValidStaticSegment,
   normalizeNfc,
@@ -494,11 +495,12 @@ function createStaticPage(
   reply: unknown,
   params: Record<string, string | string[]>,
   layout: Page["layout"],
+  sourceFiles?: readonly string[],
 ): Page {
   const view = isViewObject(reply) ? reply : undefined;
   const metaVal = typeof mod.meta === "function" ? mod.meta(params) : mod.meta;
   const headVal = typeof mod.head === "function" ? mod.head(params) : mod.head;
-  return {
+  const page: Page = {
     path,
     style: mod.style,
     layout,
@@ -509,6 +511,8 @@ function createStaticPage(
     head: view?.head ?? headVal,
     body: view ? view.body : (reply as ComponentChildren),
   };
+  if (sourceFiles) pageSources.set(page, sourceFiles);
+  return page;
 }
 
 function createLivePage(
@@ -785,7 +789,7 @@ export async function compileFileRoutes(
     const errSub = code === "500" ? 0 : code === "404" ? 1 : code === "401" ? 2 : 3;
     recordClaim(0, errSub, `/${code}`, rel);
     errorPages[code] = rel;
-    const page = createStaticPage(`/${code}`, mod, body, {}, resolvedLayout.layout);
+    const page = createStaticPage(`/${code}`, mod, body, {}, resolvedLayout.layout, [file, ...resolvedLayout.files]);
     page.meta = typeof mod.meta === "object" && mod.meta ? mod.meta : { title: defaultTitle };
     orderedPages.push({ order: 0, sub: errSub, page });
     recordManifest(
@@ -874,186 +878,192 @@ export async function compileFileRoutes(
     let p = nodeMemo.get(node);
     if (p) return p;
     p = (async () => {
-      const nodePages: Page[] = [];
-      const nodeEndpoints: FileEndpoint[] = [];
-      const pushPage = (entry: { order: number; sub: number; page: Page }) => {
-        orderedPages.push(entry);
-        nodePages.push(entry.page);
-      };
-      const pushEndpoint = (entry: { order: number; ep: FileEndpoint }) => {
-        orderedEndpoints.push(entry);
-        nodeEndpoints.push(entry.ep);
-      };
-      if (!node.files.page && !node.files.route) {
-        if (node.isRoot) await getScope(node);
-        return { pages: nodePages, endpoints: nodeEndpoints };
-      }
-      const { scope, boundaries } = await getScope(node);
-      if (node.files.page) {
-        const pageFile = node.files.page;
-        const rel = relPath(pageFile);
-        const mod = (await import(pageFile)) as PageModule;
-        validatePageExports(mod as Record<string, unknown>, rel, HTTP_METHODS);
-        if (mod.default === undefined && mod.render === undefined) {
-          throw new Error(`Page "${rel}" must export default or render`);
+      setCssLoading(1);
+      try {
+        const nodePages: Page[] = [];
+        const nodeEndpoints: FileEndpoint[] = [];
+        const pushPage = (entry: { order: number; sub: number; page: Page }) => {
+          orderedPages.push(entry);
+          nodePages.push(entry.page);
+        };
+        const pushEndpoint = (entry: { order: number; ep: FileEndpoint }) => {
+          orderedEndpoints.push(entry);
+          nodeEndpoints.push(entry.ep);
+        };
+        if (!node.files.page && !node.files.route) {
+          if (node.isRoot) await getScope(node);
+          return { pages: nodePages, endpoints: nodeEndpoints };
         }
-        const urlPath = formatRoutePath(node.segments, trailingSlash);
-        if (urlPath.startsWith("/api/")) {
-          throw new Error(`Page "${rel}" cannot live under /api/ (use route.ts for API endpoints)`);
-        }
-        if (
-          node.segments.length === 1 &&
-          node.segments[0].kind === "static" &&
-          RESERVED_ERROR_NAMES.has(node.segments[0].value)
-        ) {
-          throw new Error(`Page "${rel}" uses reserved error path "${urlPath}"`);
-        }
-
-        const resolvedLayout = resolvePageLayouts(mod.layout, scope.layouts, rel);
-        const hasDynamic = node.segments.some((s) => s.kind !== "static");
-        const defaultFn = typeof mod.default === "function" ? (mod.default as (...a: unknown[]) => unknown) : undefined;
-        const hasRender = typeof mod.render === "function";
-        const invoke = (req: Request, ctx: Context) =>
-          hasRender ? mod.render!(req, ctx) : defaultFn ? defaultFn(req, ctx) : mod.default;
-
-        const sourceFiles = [
-          pageFile,
-          ...resolvedLayout.files,
-          ...(scope.error ? [scope.error.file] : []),
-          ...(scope.notFound ? [scope.notFound.file] : []),
-          ...(scope.unauthorized ? [scope.unauthorized.file] : []),
-          ...(scope.forbidden ? [scope.forbidden.file] : []),
-        ];
-
-        let staticPaths: string[] | undefined;
-        let mode: "static" | "live" = "static";
-        let modeReason = "static";
-
-        const ord = nodeOrder.get(node)!;
-        let sub = 0;
-        if (typeof mod.staticParams === "function") {
-          if (!hasDynamic) {
-            throw new Error(`"${rel}" exports staticParams() without dynamic segments`);
+        const { scope, boundaries } = await getScope(node);
+        if (node.files.page) {
+          const pageFile = node.files.page;
+          const rel = relPath(pageFile);
+          const mod = (await import(pageFile)) as PageModule;
+          validatePageExports(mod as Record<string, unknown>, rel, HTTP_METHODS);
+          if (mod.default === undefined && mod.render === undefined) {
+            throw new Error(`Page "${rel}" must export default or render`);
           }
-          const rawList = await mod.staticParams();
-          if (!Array.isArray(rawList)) {
-            throw new Error(`staticParams() in "${rel}" must return an array`);
+          const urlPath = formatRoutePath(node.segments, trailingSlash);
+          if (urlPath.startsWith("/api/")) {
+            throw new Error(`Page "${rel}" cannot live under /api/ (use route.ts for API endpoints)`);
           }
-          staticPaths = [];
-          for (const item of rawList) {
-            if (!item || typeof item !== "object" || Array.isArray(item)) {
-              throw new Error(`staticParams() in "${rel}" must return plain param objects`);
+          if (
+            node.segments.length === 1 &&
+            node.segments[0].kind === "static" &&
+            RESERVED_ERROR_NAMES.has(node.segments[0].value)
+          ) {
+            throw new Error(`Page "${rel}" uses reserved error path "${urlPath}"`);
+          }
+
+          const resolvedLayout = resolvePageLayouts(mod.layout, scope.layouts, rel);
+          const hasDynamic = node.segments.some((s) => s.kind !== "static");
+          const defaultFn =
+            typeof mod.default === "function" ? (mod.default as (...a: unknown[]) => unknown) : undefined;
+          const hasRender = typeof mod.render === "function";
+          const invoke = (req: Request, ctx: Context) =>
+            hasRender ? mod.render!(req, ctx) : defaultFn ? defaultFn(req, ctx) : mod.default;
+
+          const sourceFiles = [
+            pageFile,
+            ...resolvedLayout.files,
+            ...(scope.error ? [scope.error.file] : []),
+            ...(scope.notFound ? [scope.notFound.file] : []),
+            ...(scope.unauthorized ? [scope.unauthorized.file] : []),
+            ...(scope.forbidden ? [scope.forbidden.file] : []),
+          ];
+
+          let staticPaths: string[] | undefined;
+          let mode: "static" | "live" = "static";
+          let modeReason = "static";
+
+          const ord = nodeOrder.get(node)!;
+          let sub = 0;
+          if (typeof mod.staticParams === "function") {
+            if (!hasDynamic) {
+              throw new Error(`"${rel}" exports staticParams() without dynamic segments`);
             }
-            const { concretePath, params } = materializeStaticParam(
-              node.segments,
-              item as Record<string, unknown>,
-              trailingSlash,
-              rel,
-            );
-            const sIdx = sub++;
-            recordClaim(ord, sIdx, concretePath, rel);
-            staticPaths.push(concretePath);
-            const req = new Request("http://bloodjet.local" + encodeURI(concretePath));
-            const ctx = { params, cookies: new Bun.CookieMap(), locals: {} } as unknown as Context;
-            const reply = await invoke(req, ctx);
-            if (reply instanceof Response || typeof reply === "symbol") {
-              throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
+            const rawList = await mod.staticParams();
+            if (!Array.isArray(rawList)) {
+              throw new Error(`staticParams() in "${rel}" must return an array`);
             }
-            pushPage({
-              order: ord,
-              sub: sIdx,
-              page: createStaticPage(concretePath, mod, reply, params, resolvedLayout.layout),
-            });
-            modeReasons.set(concretePath, "static: staticParams");
-          }
-          if (mod.dynamicParams !== false && mod.live !== false) {
+            staticPaths = [];
+            for (const item of rawList) {
+              if (!item || typeof item !== "object" || Array.isArray(item)) {
+                throw new Error(`staticParams() in "${rel}" must return plain param objects`);
+              }
+              const { concretePath, params } = materializeStaticParam(
+                node.segments,
+                item as Record<string, unknown>,
+                trailingSlash,
+                rel,
+              );
+              const sIdx = sub++;
+              recordClaim(ord, sIdx, concretePath, rel);
+              staticPaths.push(concretePath);
+              const req = new Request("http://bloodjet.local" + encodeURI(concretePath));
+              const ctx = { params, cookies: new Bun.CookieMap(), locals: {} } as unknown as Context;
+              const reply = await invoke(req, ctx);
+              if (reply instanceof Response || typeof reply === "symbol") {
+                throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
+              }
+              pushPage({
+                order: ord,
+                sub: sIdx,
+                page: createStaticPage(concretePath, mod, reply, params, resolvedLayout.layout, sourceFiles),
+              });
+              modeReasons.set(concretePath, "static: staticParams");
+            }
+            if (mod.dynamicParams !== false && mod.live !== false) {
+              const sIdx = sub++;
+              recordClaim(ord, sIdx, urlPath, rel);
+              pushPage({
+                order: ord,
+                sub: sIdx,
+                page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
+              });
+              mode = "live";
+              modeReason = "live: dynamic";
+              modeReasons.set(urlPath, modeReason);
+            } else {
+              modeReason = "static: staticParams";
+            }
+          } else {
+            const classified = classifyPageMode(mod, hasDynamic, defaultFn, rel);
+            modeReason = classified.reason;
             const sIdx = sub++;
             recordClaim(ord, sIdx, urlPath, rel);
-            pushPage({
-              order: ord,
-              sub: sIdx,
-              page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
-            });
-            mode = "live";
-            modeReason = "live: dynamic";
+            if (classified.isLive) {
+              mode = "live";
+              pushPage({
+                order: ord,
+                sub: sIdx,
+                page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
+              });
+            } else {
+              const reply = defaultFn ? defaultFn() : mod.default;
+              pushPage({
+                order: ord,
+                sub: sIdx,
+                page: createStaticPage(urlPath, mod, reply, {}, resolvedLayout.layout, sourceFiles),
+              });
+            }
             modeReasons.set(urlPath, modeReason);
-          } else {
-            modeReason = "static: staticParams";
           }
-        } else {
-          const classified = classifyPageMode(mod, hasDynamic, defaultFn, rel);
-          modeReason = classified.reason;
-          const sIdx = sub++;
-          recordClaim(ord, sIdx, urlPath, rel);
-          if (classified.isLive) {
-            mode = "live";
-            pushPage({
-              order: ord,
-              sub: sIdx,
-              page: createLivePage(urlPath, mod, invoke, scope, resolvedLayout.layout, sourceFiles),
-            });
-          } else {
-            const reply = defaultFn ? defaultFn() : mod.default;
-            pushPage({
-              order: ord,
-              sub: sIdx,
-              page: createStaticPage(urlPath, mod, reply, {}, resolvedLayout.layout),
-            });
-          }
-          modeReasons.set(urlPath, modeReason);
+
+          const methods = mod.action ? ["GET", "POST"] : ["GET"];
+          recordManifest(
+            urlPath,
+            "page",
+            mode,
+            modeReason,
+            node.segments,
+            resolvedLayout.ids,
+            boundaries,
+            methods,
+            rel,
+            staticPaths,
+          );
         }
 
-        const methods = mod.action ? ["GET", "POST"] : ["GET"];
-        recordManifest(
-          urlPath,
-          "page",
-          mode,
-          modeReason,
-          node.segments,
-          resolvedLayout.ids,
-          boundaries,
-          methods,
-          rel,
-          staticPaths,
-        );
-      }
-
-      if (node.files.route) {
-        const routeFile = node.files.route;
-        const rel = relPath(routeFile);
-        const mod = (await import(routeFile)) as Record<string, unknown>;
-        assertEndpointMethodNames(Object.keys(mod), rel, typeof mod.default === "function");
-        const handlers: FileEndpoint["handlers"] = {};
-        const allowed: string[] = [];
-        for (const verb of HTTP_METHODS) {
-          if (mod[verb] === undefined) continue;
-          if (typeof mod[verb] !== "function") {
-            throw new Error(`Route handler "${rel}" exported non-function "${verb}"`);
+        if (node.files.route) {
+          const routeFile = node.files.route;
+          const rel = relPath(routeFile);
+          const mod = (await import(routeFile)) as Record<string, unknown>;
+          assertEndpointMethodNames(Object.keys(mod), rel, typeof mod.default === "function");
+          const handlers: FileEndpoint["handlers"] = {};
+          const allowed: string[] = [];
+          for (const verb of HTTP_METHODS) {
+            if (mod[verb] === undefined) continue;
+            if (typeof mod[verb] !== "function") {
+              throw new Error(`Route handler "${rel}" exported non-function "${verb}"`);
+            }
+            handlers[verb] = mod[verb] as FileEndpoint["handlers"][HttpMethod];
+            allowed.push(verb);
           }
-          handlers[verb] = mod[verb] as FileEndpoint["handlers"][HttpMethod];
-          allowed.push(verb);
+          if (allowed.length === 0) {
+            throw new Error(`Route handler "${rel}" must export at least one HTTP method`);
+          }
+          if (handlers.GET) allowed.push("HEAD");
+          const endpointPath = formatRoutePath(node.segments, false, true);
+          const epOrd = nodeOrder.get(node)!;
+          recordClaim(epOrd, 100_000, endpointPath, rel);
+          pushEndpoint({
+            order: epOrd,
+            ep: {
+              path: endpointPath,
+              routePath: toLiveSyntax(endpointPath),
+              handlers,
+              allow: allowed.join(", "),
+              sourceFile: routeFile,
+              originCheck: mod.originCheck as boolean | readonly string[] | undefined,
+            },
+          });
+          recordManifest(endpointPath, "endpoint", "live", "live: endpoint", node.segments, [], {}, allowed, rel);
         }
-        if (allowed.length === 0) {
-          throw new Error(`Route handler "${rel}" must export at least one HTTP method`);
-        }
-        if (handlers.GET) allowed.push("HEAD");
-        const endpointPath = formatRoutePath(node.segments, false, true);
-        const epOrd = nodeOrder.get(node)!;
-        recordClaim(epOrd, 100_000, endpointPath, rel);
-        pushEndpoint({
-          order: epOrd,
-          ep: {
-            path: endpointPath,
-            routePath: toLiveSyntax(endpointPath),
-            handlers,
-            allow: allowed.join(", "),
-            sourceFile: routeFile,
-            originCheck: mod.originCheck as boolean | readonly string[] | undefined,
-          },
-        });
-        recordManifest(endpointPath, "endpoint", "live", "live: endpoint", node.segments, [], {}, allowed, rel);
+        return { pages: nodePages, endpoints: nodeEndpoints };
+      } finally {
+        setCssLoading(-1);
       }
-      return { pages: nodePages, endpoints: nodeEndpoints };
     })();
     nodeMemo.set(node, p);
     return p;

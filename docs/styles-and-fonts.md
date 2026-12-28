@@ -24,7 +24,7 @@ For Tailwind CSS v4, run `bun add tailwindcss` and add `@import "tailwindcss";` 
 
 | Feature | Behavior |
 | --- | --- |
-| Cascade order | 1. Fonts → 2. Site CSS (`import "./globals.css"`, `Site.style`) → 3. Layout CSS (`withStyle(Layout, "x.css")`) → 4. Component `.module.css` → 5. Island CSS → 6. `Page.style`. |
+| Cascade order | 1. Fonts → 2. Site CSS → 3. Layouts (outer→inner) → 4. Component `.css`/`.module.css` → 5. Island CSS → 6. Page CSS (`import "./x.css"`, `Page.style`). |
 | Paths & `url()` | `./` resolves from `src/` first when using `src/site.tsx`, else project root. Relative `url(...)` assets emit hashed files under `/_bloodjet/`. |
 | `inlineStyles` | Stylesheets up to **8 KB gzipped** per page inline into `<style>` by default (`false` disables, or pass a gzipped byte limit). |
 | CSS Modules | Import `*.module.css` in server components or islands; shipped only on pages that use it. |

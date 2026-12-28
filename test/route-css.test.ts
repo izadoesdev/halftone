@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { publish } from "../src/build";
@@ -660,6 +660,384 @@ export default () => <article class={s.post}>Post</article>;\n`,
         expect(nfStyles.shellBg).toBe("rgb(11, 22, 33)");
         expect(nfStyles.nfColor).toBe("rgb(180, 30, 90)");
         expect(nfStyles.nfPad).toBe("4px");
+      } finally {
+        ws?.close();
+        await chrome.close();
+      }
+    },
+    30_000,
+  );
+
+  test("routes/ live pages only receive CSS from their own files, layouts, and boundaries, and dev warns once on request-time computed import() CSS", async () => {
+    const dir = makeDir("bj-rc-live-iso-");
+    mkdirSync(join(dir, "routes/b"), { recursive: true });
+    mkdirSync(join(dir, "routes/c"), { recursive: true });
+    mkdirSync(join(dir, "routes/e/[id]"), { recursive: true });
+    mkdirSync(join(dir, "routes/dyn/[id]"), { recursive: true });
+    mkdirSync(join(dir, "ui"), { recursive: true });
+    mkdirSync(join(dir, "node_modules/kit"), { recursive: true });
+
+    writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://iso.test", meta: { title: "Iso" } };\n`);
+    writeFileSync(join(dir, "routes/l.module.css"), ".k { margin: 1.125px; }\n");
+    writeFileSync(
+      join(dir, "routes/layout.tsx"),
+      `import s from "./l.module.css";
+export default ({ children }: any) => <main id="shell" class={s.k}>{children}</main>;\n`,
+    );
+    writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1>Home</h1>;\n`);
+
+    // /b/ uses alias barrel -> ui/card.module.css (4.125px)
+    writeFileSync(join(dir, "ui/card.module.css"), ".k { margin: 4.125px; }\n");
+    writeFileSync(
+      join(dir, "ui/card.tsx"),
+      `import s from "./card.module.css"; export const Card = () => <i class={s.k}>c</i>;\n`,
+    );
+    writeFileSync(join(dir, "ui/index.ts"), `export * from "./card";\n`);
+    writeFileSync(join(dir, "routes/b/page.tsx"), `import { Card } from "@/ui"; export default () => <Card />;\n`);
+
+    // /c/ uses non-symlink node_modules/kit -> kit/k.module.css (5.125px)
+    writeFileSync(
+      join(dir, "node_modules/kit/package.json"),
+      JSON.stringify({ name: "kit", type: "module", exports: "./i.js" }),
+    );
+    writeFileSync(join(dir, "node_modules/kit/k.module.css"), ".k { margin: 5.125px; }\n");
+    writeFileSync(
+      join(dir, "node_modules/kit/i.js"),
+      `import s from "./k.module.css"; import { h } from "preact"; export const Kit = () => h("b", { class: s.k }, "k");\n`,
+    );
+    writeFileSync(join(dir, "routes/c/page.tsx"), `import { Kit } from "kit"; export default () => <Kit />;\n`);
+
+    // /e/[id]/ (live) uses ONLY root layout + ../e.module.css (7.125px)
+    writeFileSync(join(dir, "routes/e/e.module.css"), ".k { margin: 7.125px; }\n");
+    writeFileSync(
+      join(dir, "routes/e/[id]/page.tsx"),
+      `import s from "../e.module.css";
+export default (_: Request, { params }: any) => <h1 class={s.k}>{params.id}</h1>;\n`,
+    );
+
+    // /dyn/[id]/ loads CSS via request-time computed import() -> dev must warn once naming the file & fix
+    writeFileSync(join(dir, "ui/late.module.css"), ".late { margin: 11.125px; }\n");
+    writeFileSync(
+      join(dir, "ui/late.tsx"),
+      `import s from "./late.module.css"; export const Late = () => <div class={s.late}>Late</div>;\n`,
+    );
+    writeFileSync(
+      join(dir, "routes/dyn/[id]/page.tsx"),
+      `export default async function Dyn(_: Request, { params }: any) {
+  const m = await import(["..", "..", "..", "ui", params.id + ".tsx"].join("/"));
+  return <m.Late />;
+}\n`,
+    );
+
+    await publish(dir);
+
+    // Both start and dev isolate /e/9/ to 1.125px + 7.125px only
+    for (const mode of ["start", "dev"] as const) {
+      using srv = mode === "start" ? await start(dir, 0) : dev(dir, 0);
+      const eRes = await fetchPageCss(srv.url.origin, "/e/9/");
+      expect(eRes.status).toBe(200);
+      expect(eRes.css).toContain("1.125px");
+      expect(eRes.css).toContain("7.125px");
+      expect(eRes.css).not.toContain("4.125px");
+      expect(eRes.css).not.toContain("5.125px");
+
+      if (mode === "dev") {
+        const warns: string[] = [];
+        const origWarn = console.warn;
+        console.warn = (...args: unknown[]) => warns.push(args.map(String).join(" "));
+        try {
+          expect((await fetch(`${srv.url.origin}/dyn/late/`)).status).toBe(200);
+          expect((await fetch(`${srv.url.origin}/dyn/late/`)).status).toBe(200);
+        } finally {
+          console.warn = origWarn;
+        }
+        const hits = warns.filter((w) => w.includes("ui/late.module.css"));
+        expect(hits.length).toBe(1);
+        expect(hits[0]).toContain("import it at the top of the page");
+      }
+    }
+  });
+
+  test("plain import './x.css' and package CSS work across routes/ layouts, pages, components, error, live, basePath, Site.style dedupe, @import, url(), fonts, Tailwind, and site.tsx components", async () => {
+    const dir = makeDir("bj-rc-plain-");
+    mkdirSync(join(dir, "routes/sec/a"), { recursive: true });
+    mkdirSync(join(dir, "routes/live-p/[id]"), { recursive: true });
+    mkdirSync(join(dir, "ui"), { recursive: true });
+    mkdirSync(join(dir, "node_modules/pkglib"), { recursive: true });
+
+    const TINY_PNG = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    writeFileSync(join(dir, "dot.png"), TINY_PNG);
+    writeFileSync(join(dir, "hanken.woff2"), readFileSync(resolve(REPO, "example/public/hanken.woff2")));
+    writeFileSync(join(dir, "partial.css"), ".from-import { margin: 21.125px; }\n");
+    writeFileSync(
+      join(dir, "globals.css"),
+      `@import "./partial.css";
+@font-face { font-family: "HankenPlain"; src: url("./hanken.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+.cascade { --layer: site; color: rgb(10, 10, 10); background-image: url("./dot.png"); font-family: "HankenPlain", sans-serif; }\n`,
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `export default { origin: "https://plain.test", basePath: "/bp", style: "globals.css", meta: { title: "Plain" } };\n`,
+    );
+
+    // Root layout ALSO imports ../globals.css (deduped with Site.style) + ./root-plain.css
+    writeFileSync(join(dir, "routes/root-plain.css"), ".cascade { --layer: root-layout; color: rgb(20, 20, 20); }\n");
+    writeFileSync(
+      join(dir, "routes/layout.tsx"),
+      `import "../globals.css"; import "./root-plain.css"; export default ({ children }: any) => <main>{children}</main>;\n`,
+    );
+    writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1 class="cascade">Home</h1>;\n`);
+
+    writeFileSync(join(dir, "routes/sec/sec-plain.css"), ".cascade { --layer: sec-layout; color: rgb(30, 30, 30); }\n");
+    writeFileSync(
+      join(dir, "routes/sec/layout.tsx"),
+      `import "./sec-plain.css"; export default ({ children }: any) => <section>{children}</section>;\n`,
+    );
+
+    writeFileSync(join(dir, "node_modules/pkglib/package.json"), JSON.stringify({ name: "pkglib", type: "module" }));
+    writeFileSync(join(dir, "node_modules/pkglib/style.css"), ".pkg-rule { margin: 22.125px; }\n");
+    writeFileSync(join(dir, "ui/box.css"), ".box-rule { margin: 23.125px; }\n");
+    writeFileSync(
+      join(dir, "ui/box.tsx"),
+      `import "pkglib/style.css"; import "./box.css"; export const Box = () => <div class="box-rule pkg-rule cascade">Box</div>;\n`,
+    );
+
+    writeFileSync(join(dir, "routes/sec/a/page-plain.css"), ".cascade { --layer: page; color: rgb(40, 40, 40); }\n");
+    writeFileSync(
+      join(dir, "routes/sec/a/page.tsx"),
+      `import "./page-plain.css"; import { Box } from "../../../ui/box"; export default () => <Box />;\n`,
+    );
+
+    writeFileSync(join(dir, "routes/live-p/live.css"), ".live-plain { margin: 24.125px; }\n");
+    writeFileSync(
+      join(dir, "routes/live-p/[id]/page.tsx"),
+      `import "../live.css"; export default (_: Request, { params }: any) => <p class="live-plain">{params.id}</p>;\n`,
+    );
+
+    writeFileSync(join(dir, "routes/nf-plain.css"), ".nf-plain { margin: 25.125px; }\n");
+    writeFileSync(
+      join(dir, "routes/not-found.tsx"),
+      `import "./nf-plain.css"; export default () => <h1 class="nf-plain">404</h1>;\n`,
+    );
+
+    await publish(dir);
+    const dist = join(dir, "dist");
+
+    // 1. /sec/a/: exact cascade order & zero duplicate globals.css
+    const aHtml = readFileSync(join(dist, "sec/a/index.html"), "utf8");
+    const aCss = readPageCss(dist, aHtml, "/bp").css;
+    expect(aCss.match(/--layer:site/g)?.length).toBe(1);
+    expect(aCss).toContain("21.125px");
+    expect(aCss).toContain("22.125px");
+    expect(aCss).toContain("23.125px");
+    expect(aCss).not.toContain("24.125px");
+    expect(aCss).not.toContain("25.125px");
+    expect(aCss.indexOf("--layer:site")).toBeLessThan(aCss.indexOf("--layer:root-layout"));
+    expect(aCss.indexOf("--layer:root-layout")).toBeLessThan(aCss.indexOf("--layer:sec-layout"));
+    expect(aCss.indexOf("--layer:sec-layout")).toBeLessThan(aCss.indexOf("--layer:page"));
+
+    const pngMatch = aCss.match(/url\((\/bp\/_bloodjet\/[a-z0-9]+\.png)\)/);
+    expect(pngMatch).toBeTruthy();
+    expect(aCss).toMatch(/\/bp\/_bloodjet\/[a-z0-9]+\.woff2/);
+    expect(aHtml).toContain("HankenPlain Fallback");
+
+    // 2. Home / and /404 stay isolated
+    const homeCss = readPageCss(dist, readFileSync(join(dist, "index.html"), "utf8"), "/bp").css;
+    expect(homeCss.match(/--layer:site/g)?.length).toBe(1);
+    expect(homeCss).toContain("--layer:root-layout");
+    expect(homeCss).not.toContain("--layer:sec-layout");
+    expect(homeCss).not.toContain("22.125px");
+
+    const nfCss = readPageCss(dist, readFileSync(join(dist, "404.html"), "utf8"), "/bp").css;
+    expect(nfCss).toContain("25.125px");
+    expect(nfCss).not.toContain("--layer:page");
+
+    // 3. Live route + hashed asset under basePath via start()
+    using srv = await start(dir, 0);
+    expect((await fetch(`${srv.url.origin}${pngMatch![1]}`)).status).toBe(200);
+    const liveRes = await fetchPageCss(srv.url.origin, "/bp/live-p/7/");
+    expect(liveRes.status).toBe(200);
+    expect(liveRes.css).toContain("24.125px");
+    expect(liveRes.css).not.toContain("--layer:page");
+
+    // 4. Plain CSS imported by a component in a site.tsx project
+    const sDir = makeDir("bj-rc-site-plain-");
+    mkdirSync(join(sDir, "ui"), { recursive: true });
+    writeFileSync(join(sDir, "ui/hero.css"), ".hero-plain { margin: 26.125px; }\n");
+    writeFileSync(
+      join(sDir, "ui/hero.tsx"),
+      `import "./hero.css"; export const Hero = () => <h1 class="hero-plain">H</h1>;\n`,
+    );
+    writeFileSync(
+      join(sDir, "site.tsx"),
+      `import { Hero } from "./ui/hero";
+export default { origin: "https://sp.test", pages: [{ path: "/", meta: { title: "H" }, body: <Hero /> }] };\n`,
+    );
+    await publish(sDir);
+    const sCss = readPageCss(join(sDir, "dist"), readFileSync(join(sDir, "dist/index.html"), "utf8")).css;
+    expect(sCss).toContain("26.125px");
+
+    // 5. Tailwind v4 via import "./globals.css" in routes/layout.tsx (when tailwindcss is installed)
+    const REAL_TAILWIND = [resolve(REPO, "node_modules/tailwindcss"), "/tmp/bench-deps/node_modules/tailwindcss"].find(
+      (c) => existsSync(c),
+    );
+    if (REAL_TAILWIND) {
+      const twDir = makeDir("bj-rc-tw-");
+      linkDirSync(REAL_TAILWIND, join(twDir, "node_modules/tailwindcss"));
+      mkdirSync(join(twDir, "routes"), { recursive: true });
+      writeFileSync(join(twDir, "site.tsx"), `export default { origin: "https://tw.test" };\n`);
+      writeFileSync(join(twDir, "routes/globals.css"), `@import "tailwindcss";\n`);
+      writeFileSync(
+        join(twDir, "routes/layout.tsx"),
+        `import "./globals.css"; export default ({ children }: any) => <main>{children}</main>;\n`,
+      );
+      writeFileSync(join(twDir, "routes/page.tsx"), `export default () => <div class="text-[#123456]">TW</div>;\n`);
+      await publish(twDir);
+      const twCss = readPageCss(join(twDir, "dist"), readFileSync(join(twDir, "dist/index.html"), "utf8")).css;
+      expect(twCss.toLowerCase()).toContain("#123456");
+    }
+  });
+
+  test("dev mode handles add, edit, and delete of plain import './x.css' in routes/", async () => {
+    const dir = makeDir("bj-rc-dev-plain-");
+    mkdirSync(join(dir, "routes/d"), { recursive: true });
+    writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://dev-plain.test" };\n`);
+    writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1>Home</h1>;\n`);
+    writeFileSync(join(dir, "routes/d/page.tsx"), `export default () => <p class="plainbox">Init</p>;\n`);
+
+    using srv = dev(dir, 0);
+    expect((await fetch(`${srv.url.origin}/`)).status).toBe(200);
+    expect((await fetchPageCss(srv.url.origin, "/d/")).css).toBe("");
+
+    writeFileSync(join(dir, "routes/d/plain.css"), ".plainbox { color: rgb(11, 222, 33); }\n");
+    writeFileSync(
+      join(dir, "routes/d/page.tsx"),
+      `import "./plain.css";\nexport default () => <p class="plainbox">Added</p>;\n`,
+    );
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/d/");
+      return hasColor(r.css, 11, 222, 33) ? r : false;
+    });
+    expect(hasColor((await fetchPageCss(srv.url.origin, "/")).css, 11, 222, 33)).toBe(false);
+
+    writeFileSync(join(dir, "routes/d/plain.css"), ".plainbox { color: rgb(222, 33, 11); }\n");
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/d/");
+      return hasColor(r.css, 222, 33, 11) ? r : false;
+    });
+
+    rmSync(join(dir, "routes/d/plain.css"));
+    writeFileSync(join(dir, "routes/d/page.tsx"), `export default () => <p class="plainbox">Deleted</p>;\n`);
+    await waitFor(async () => {
+      const r = await fetchPageCss(srv.url.origin, "/d/");
+      return r.status === 200 && r.html.includes("Deleted") && !hasColor(r.css, 222, 33, 11) ? r : false;
+    });
+  });
+
+  test.skipIf(skipIfNoChromium())(
+    "real Chromium E2E verifies getComputedStyle for plain CSS cascade order and routes/ live isolation",
+    async () => {
+      const dir = makeDir("bj-rc-chrome-0002-");
+      mkdirSync(join(dir, "routes/sec/a"), { recursive: true });
+      mkdirSync(join(dir, "routes/b"), { recursive: true });
+      mkdirSync(join(dir, "routes/e/[id]"), { recursive: true });
+      mkdirSync(join(dir, "node_modules/pkgui"), { recursive: true });
+
+      writeFileSync(join(dir, "globals.css"), ".casc { color: rgb(1, 2, 3); padding-left: 10px; }\n");
+      writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://e2e2.test", style: "globals.css" };\n`);
+      writeFileSync(join(dir, "routes/root.css"), ".casc { color: rgb(20, 30, 40); padding-top: 14px; }\n");
+      writeFileSync(
+        join(dir, "routes/layout.tsx"),
+        `import "../globals.css"; import "./root.css"; export default ({ children }: any) => <main>{children}</main>;\n`,
+      );
+      writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1>Home</h1>;\n`);
+      writeFileSync(join(dir, "routes/sec/sec.css"), ".casc { color: rgb(50, 60, 70); padding-right: 18px; }\n");
+      writeFileSync(
+        join(dir, "routes/sec/layout.tsx"),
+        `import "./sec.css"; export default ({ children }: any) => <section>{children}</section>;\n`,
+      );
+      writeFileSync(join(dir, "node_modules/pkgui/package.json"), JSON.stringify({ name: "pkgui", type: "module" }));
+      writeFileSync(join(dir, "node_modules/pkgui/style.css"), ".pkg { border-top: 4px solid rgb(12, 134, 56); }\n");
+      writeFileSync(join(dir, "routes/sec/a/page.css"), ".casc { color: rgb(210, 45, 90); }\n");
+      writeFileSync(
+        join(dir, "routes/sec/a/page.tsx"),
+        `import "pkgui/style.css"; import "./page.css"; export default () => <div id="target" class="casc pkg">A</div>;\n`,
+      );
+
+      writeFileSync(join(dir, "routes/b/b.css"), ".only-b { color: rgb(99, 88, 77); }\n");
+      writeFileSync(
+        join(dir, "routes/b/page.tsx"),
+        `import "./b.css"; export default () => <p class="only-b">B</p>;\n`,
+      );
+      writeFileSync(join(dir, "routes/e/e.module.css"), ".e { color: rgb(15, 160, 220); }\n");
+      writeFileSync(
+        join(dir, "routes/e/[id]/page.tsx"),
+        `import s from "../e.module.css"; export default (_: Request, { params }: any) => <div id="e-box" class={s.e + " only-b"}>{params.id}</div>;\n`,
+      );
+
+      await publish(dir);
+      using srv = await start(dir, 0);
+      const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
+      let ws: WebSocket | undefined;
+      try {
+        ws = new WebSocket(await chrome.firstPageWsUrl());
+        await new Promise<void>((res) => {
+          ws!.onopen = () => res();
+        });
+        let seq = 0;
+        const pending = new Map<number, { res(v: any): void; rej(e: any): void }>();
+        let onLoad: (() => void) | undefined;
+        ws.onmessage = (event) => {
+          const msg = JSON.parse(String(event.data));
+          if (msg.id && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!;
+            pending.delete(msg.id);
+            if (msg.error) p.rej(new Error(msg.error.message));
+            else p.res(msg.result);
+          } else if (msg.method === "Page.loadEventFired" && onLoad) {
+            const cb = onLoad;
+            onLoad = undefined;
+            cb();
+          }
+        };
+        const send = (method: string, params?: Record<string, unknown>) =>
+          new Promise<any>((res, rej) => {
+            const id = ++seq;
+            pending.set(id, { res, rej });
+            ws!.send(JSON.stringify({ id, method, params }));
+          });
+        const evalJs = async <T>(expression: string): Promise<T> => {
+          const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+          if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails));
+          return r.result.value as T;
+        };
+        const goto = async (url: string) => {
+          const loaded = new Promise<void>((res) => {
+            onLoad = res;
+          });
+          await send("Page.navigate", { url });
+          await loaded;
+        };
+        await send("Page.enable");
+
+        await goto(`${srv.url.origin}/sec/a/`);
+        const aStyle = await evalJs<{ color: string; pl: string; pt: string; pr: string; bt: string }>(`(() => {
+          const cs = getComputedStyle(document.getElementById("target"));
+          return { color: cs.color, pl: cs.paddingLeft, pt: cs.paddingTop, pr: cs.paddingRight, bt: cs.borderTopColor };
+        })()`);
+        expect(aStyle.color).toBe("rgb(210, 45, 90)");
+        expect(aStyle.pl).toBe("10px");
+        expect(aStyle.pt).toBe("14px");
+        expect(aStyle.pr).toBe("18px");
+        expect(aStyle.bt).toBe("rgb(12, 134, 56)");
+
+        await goto(`${srv.url.origin}/e/9/`);
+        expect(await evalJs<string>(`getComputedStyle(document.getElementById("e-box")).color`)).toBe(
+          "rgb(15, 160, 220)",
+        );
       } finally {
         ws?.close();
         await chrome.close();
