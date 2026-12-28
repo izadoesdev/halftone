@@ -33,7 +33,7 @@ Define pages and HTTP endpoints in `routes/` (or `src/routes/`). Keep `site.tsx`
 ## Routes & Typed Params
 
 - Define pages in `site.tsx` (or `src/site.tsx`) under `pages: Page[]`. Every site requires a `/` page.
-- Fixed segments use lowercase letters, digits, and hyphens (`/blog/first/`).
+- Fixed segments can use letters from any language, digits, hyphens, underscores and dots (`/blog/first/`, `/عن/`). Write the characters themselves, not `%` codes. Lowercase is a convention, not a requirement.
 - Dynamic segments: `[slug]`, catch-all `[...path]`, optional catch-all `[[...slug]]`. Dynamic routes require `render`.
 - `Context<Params = string, Result = unknown, Locals = Record<string, unknown>>`: pass a route pattern (`Context<"/posts/[slug]/", string>`), segment pattern (`Context<"[...key]">` → `string[]`, `Context<"[[lang]]">` → `string | undefined`, `Context<"[key]">` → `string`), or param name union (`Context<"slug", string>`). `Result` is optional when there is no `action`.
 - `render(request, ctx)` returns JSX, a `View` (`{ body, meta?, head?, status?, headers? }`), a `Response`, `redirect(url, status = 303)`, `notFound`, `unauthorized`, or `forbidden` — return them as plain values, never throw them.

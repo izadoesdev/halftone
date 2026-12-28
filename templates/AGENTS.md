@@ -10,7 +10,7 @@ Read `node_modules/bloodjet/docs/index.md` (`routing-and-forms.md`, `seo-and-age
 ## Conventions
 - Entry: `site.tsx` (or `src/site.tsx`), default-exporting `{ pages, ... } satisfies Site`.
 - Metadata: ONE `meta: Metadata` on `Site`, `Layout` (`withMeta`), `Page`, and `View` (never top-level `title`/`description`).
-- Routes: lowercase/digits/hyphens (`/about/`); dynamic `[id]`, `[...slug]`, `[[...slug]]` require `render`.
+- Routes: prefer lowercase and hyphens (`/about/`); other letters work unencoded (`/عن/`); dynamic `[id]`, `[...slug]`, `[[...slug]]` require `render`.
 - Control flow: return `redirect("/...")`, `notFound`, `unauthorized`, or `forbidden` (never throw).
 - Forms: `action(req, ctx)` on a live page; return validation data for `ctx.result`, `redirect(...)`, or `undefined` (303 PRG).
 - Islands: hook components live in their own `.tsx` file exporting `island(import.meta, Comp, "load"|"visible"|"idle"|"only")`; islands imported anywhere in the site are discovered automatically on live pages too.
