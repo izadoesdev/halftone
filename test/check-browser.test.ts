@@ -508,7 +508,7 @@ test.skipIf(!HAS_CHROME)(
       const r = await auditSiteBrowser(root, { pages: ["/"] });
       sigs.push(JSON.stringify(r.issues.map((x) => `${x.kind}|${x.page}|${x.width}|${x.state}|${x.element}`)));
     }
-    expect(new Set(sigs).size).toBe(1);
+    expect([...new Set(sigs)]).toEqual([sigs[0]]);
   },
   90_000,
 );

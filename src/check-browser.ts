@@ -1335,7 +1335,7 @@ async function createWorker(origin: string, hasNav: boolean, siteHasRtl: boolean
         [[string, string, boolean, boolean, string, boolean][], string[], string[], boolean, string[], number]
       >("isl");
     if (!findings.some((f) => f.kind === "console-error" || f.kind === "failed-request")) {
-      for (let t = 0; t < 16 && pr.some((i) => i[3] && !i[2]); t++) {
+      for (let t = 0; t < 16 && (pr.some((i) => i[3] && !i[2]) || (!hasNav && !hasN && unEnh.length > 0)); t++) {
         await sl(50);
         [pr, unEnh, unDef, hasN, visB, textOn] = await call("isl");
       }
