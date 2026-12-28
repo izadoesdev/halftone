@@ -1,27 +1,25 @@
 # Images
 
-Generate several sizes of a local image so the browser can choose one that fits. Use a responsive image when a photograph fills different amounts of space on a phone and a desktop.
+Plain `<img>` tags work out of the box with Bun's built-in `Bun.Image` — zero extra packages required.
 
 ## Run an example
 
-Run `bun add sharp` and put a photograph named `show.jpg` beside `site.tsx` in a fresh starter. Replace `site.tsx` with the following code and run `bun run build`.
+Put a photograph named `show.jpg` beside `site.tsx` in a fresh starter, replace `site.tsx`, and run `bun run build`:
 
 ```tsx
-import { Image } from "bloodjet";
-
 export default {
   pages: [{
     path: "/",
-    body: <Image src="./show.jpg" alt="Show in Amman"
-      widths={[320, 640]} sizes="100vw" priority />,
+    body: <img src="./show.jpg" alt="Show in Amman" fetchpriority="high" />,
   }],
 };
 ```
 
-Look for `srcset` in `dist/index.html`. The build generates the local image sizes.
+Look for `srcset`, `sizes`, `width`, and `height` in `dist/index.html`. Bloodjet encodes responsive WebP variants, fills intrinsic dimensions, and preloads `fetchpriority="high"` images automatically.
 
-## Local and remote images
+## Local, `public/`, and remote images
 
-Local paths begin with `./`. Set `widths` to the pixel widths to generate and `sizes` to the display width. Remote URLs require both `width` and `height`. Give each image meaningful alternative text.
-
-Use `priority` for the main image above the fold. Use `ImagePreload` to preload a local image.
+- **Local `./` images** (`<img>` or `<Image>`): optimized at build time into responsive WebP variants with `srcset`, `sizes`, and EXIF-oriented `width`/`height` (including SVG `viewBox` dimensions).
+- **`public/` raster images** (`<img src="/photo.jpg">`): missing `width` and `height` are filled at build time without overwriting explicit attributes.
+- **`<Image>` component**: adds opt-in AVIF `<picture>` wrapping, `placeholder="blur"`, `layout` (`constrained` | `full-width` | `fixed`), `priority`, `widths`, and remote `/_bloodjet/image` or CDN `Site.images.loader` rewriting (remote URLs require `width` and `height`).
+- **AVIF note**: Bun 1.5.0 encodes WebP/JPEG/PNG everywhere natively. On Linux and pre-M3 macOS, `Bun.Image` lacks an OS AV1 encoder; install optional `sharp` only if you want AVIF on those platforms.

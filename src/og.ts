@@ -137,7 +137,7 @@ export async function renderOg(el: Node, opts: OgOptions = {}) {
   const warnings: string[] = [];
   if (needs.missingCharacters.length && opts.onMissingGlyph !== "ignore") {
     const chars = needs.missingCharacters.slice(0, 12).join(" ");
-    const msg = `Missing glyphs (${chars}). Add a font to site.og.fonts or page.og.fonts.`;
+    const msg = `Missing glyphs (${chars}). Add a font to site.fonts or site.og.fonts.`;
     if (opts.onMissingGlyph === "error") throw fail("MISSING_GLYPH", msg, 422);
     warnings.push(msg);
   }
@@ -294,6 +294,19 @@ function siteSecrets(site: Site, dev: boolean) {
   throw fail("INVALID_OPTIONS", "Set site.og.secret or BLOODJET_OG_SECRET", 500);
 }
 
+async function loadSiteFonts(site: Site, root: string, srcDir = root): Promise<OgFontInput[]> {
+  if (!site.fonts?.length) return [];
+  const { resolveFont } = await import("./fonts");
+  const out: OgFontInput[] = [];
+  for (const spec of site.fonts) {
+    try {
+      const resolved = await resolveFont(spec, { root, srcDir });
+      for (const data of resolved.files.values()) out.push({ name: resolved.name, data });
+    } catch {}
+  }
+  return out;
+}
+
 const logWarn = (p: string, w: string[]) => console.warn(`[bloodjet/og] ${p}: ${w.join(" ")}`);
 
 function setTag(meta: ResolvedMetadata, url: string, c: OgConfig, path: string, d = dims(c)) {
@@ -302,8 +315,16 @@ function setTag(meta: ResolvedMetadata, url: string, c: OgConfig, path: string, 
   meta.openGraph = { ...meta.openGraph, images: [img] };
 }
 
-export function createSiteOgBuilder(root: string, site: Site, cfg: ResolvedConfig, files: Map<string, Blob>) {
+export function createSiteOgBuilder(
+  root: string,
+  site: Site,
+  cfg: ResolvedConfig,
+  files: Map<string, Blob>,
+  srcDir = root,
+) {
   const disk = contentCache(root, "og", "*.{png,jpg,webp}");
+  let inheritedFonts: Promise<OgFontInput[]> | undefined;
+  const getSiteFonts = () => (inheritedFonts ??= loadSiteFonts(site, root, srcDir));
   async function attach(page: Page, meta: ResolvedMetadata, skip: boolean, out: string) {
     const c = out.includes("[") ? null : activeOg(site, page, meta, skip);
     if (!c) return;
@@ -326,11 +347,14 @@ export function createSiteOgBuilder(root: string, site: Site, cfg: ResolvedConfi
         return p;
       }
     });
-    const key = hash(JSON.stringify([html, d, c.debug, c.css, meta.lang, stamps]));
+    const siteFonts = await getSiteFonts();
+    const fonts = [...(c.fonts ?? []), ...siteFonts];
+    const fontKey = fonts.map((f) => (typeof f === "string" ? f : f.data ? hash(u8(f.data)) : (f.path ?? "")));
+    const key = hash(JSON.stringify([html, d, c.debug, c.css, meta.lang, stamps, fontKey]));
     const hit = await disk.read(key, ext);
     let bytes = hit?.bytes;
     if (!bytes) {
-      const res = await renderOg(html, { ...c, ...d, root, lang: meta.lang });
+      const res = await renderOg(html, { ...c, ...d, root, lang: meta.lang, fonts });
       if (res.warnings.length) logWarn(page.path, res.warnings);
       else await disk.write(key, ext, res.bytes);
       bytes = res.bytes;
@@ -373,6 +397,8 @@ export async function attachLiveOg(
 
 export function createSiteOgRoute(root: string, site: Site, dev: boolean) {
   const warned = new Set<string>();
+  let inheritedFonts: Promise<OgFontInput[]> | undefined;
+  const getSiteFonts = () => (inheritedFonts ??= loadSiteFonts(site, root));
   const GET = createOgHandler({
     secret: siteSecrets(site, dev),
     root,
@@ -398,7 +424,8 @@ export function createSiteOgRoute(root: string, site: Site, dev: boolean) {
         meta,
         origin: site.origin,
       };
-      return { element: await c.render(ctx), options: { ...c, lang: meta.lang, root } };
+      const fonts = [...(c.fonts ?? []), ...(await getSiteFonts())];
+      return { element: await c.render(ctx), options: { ...c, lang: meta.lang, root, fonts } };
     },
   });
   return { path: "/_bloodjet/og/[token]", methods: { GET } };
