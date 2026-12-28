@@ -48,7 +48,9 @@ export async function reportBuild(
           const target = toLocal(imp.path, k);
           if (target && target !== k) deps.push(target);
         }
-      } catch {}
+      } catch {
+        // Non-ESM or user public/*.js scripts may not parse as modules; skip transitive import edges.
+      }
       if (deps.length) jsDeps.set(k, deps);
     }),
   );

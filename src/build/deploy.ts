@@ -1,4 +1,3 @@
-import { resolveMiddleware } from "../routing/rules";
 import { realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
@@ -6,11 +5,10 @@ import type { Site } from "../index";
 import { jsxPrecompilePlugin } from "../core/jsx-precompile";
 import { scanEndpoints } from "../routing/endpoints";
 import { toMarkdownPath } from "../routing/negotiate";
-import { errorOutputs, errorPages, manifestPath, type Manifest } from "../core/constants";
+import { errorOutputs, errorPages, isStaticProtected, manifestPath, type Manifest } from "../core/constants";
 import { filename, outputToPath } from "../routing/route-match";
 import { resolveSiteEntry } from "../site/load";
-import { createMiddlewareMatcher, type ResolvedConfig } from "../routing/rules";
-import { isStaticProtected } from "../core/constants";
+import { createMiddlewareMatcher, resolveMiddleware, type ResolvedConfig } from "../routing/rules";
 
 const TARGETS = ["static", "server", "docker", "binary", "vercel"] as const;
 export type DeployTarget = (typeof TARGETS)[number];
@@ -50,21 +48,18 @@ const scanDist = (cwd: string) =>
 const copyKeys = (src: string, dst: string, keys: string[]) =>
   Promise.all(keys.map((k) => Bun.write(resolve(dst, k.slice(1)), Bun.file(resolve(src, k.slice(1))))));
 
+function realPathOrSelf(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    // Path may not exist on disk yet (e.g. generated entry file); fall back to logical path.
+    return p;
+  }
+}
+
 function relImport(fromFile: string, toFile: string): string {
-  const realDir = (() => {
-    try {
-      return realpathSync(dirname(fromFile));
-    } catch {
-      return dirname(fromFile);
-    }
-  })();
-  const realTarget = (() => {
-    try {
-      return realpathSync(toFile);
-    } catch {
-      return toFile;
-    }
-  })();
+  const realDir = realPathOrSelf(dirname(fromFile));
+  const realTarget = realPathOrSelf(toFile);
   const rel = relative(realDir, realTarget).replaceAll("\\", "/");
   if (isAbsolute(rel) || /^[a-zA-Z]:\//.test(rel)) return realTarget.replaceAll("\\", "/");
   return rel.startsWith(".") ? rel : "./" + rel;
@@ -142,7 +137,9 @@ async function analyze(root: string, distDir: string, site: Site, config: Resolv
   let srcDir = root;
   try {
     ({ entry, srcDir } = resolveSiteEntry(root));
-  } catch {}
+  } catch {
+    // routes/-only sites have no site.tsx entry; fall back to root as srcDir.
+  }
   const endpoints = scanEndpoints(root, srcDir);
   const pages = site.pages ?? [];
   const livePages = pages.filter((p) => typeof p.render === "function").map((p) => p.path);
@@ -166,7 +163,9 @@ async function analyze(root: string, distDir: string, site: Site, config: Resolv
           personalPages.push(outputToPath(out, config.trailingSlash));
         }
       }
-    } catch {}
+    } catch {
+      // Static-only or corrupt manifest JSON has no <Personal> routes to classify.
+    }
   }
   const runtimeOutputs = new Set<string>(personalOutputs);
   for (const page of pages) {
