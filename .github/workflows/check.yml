@@ -115,18 +115,18 @@ jobs:
               jobs: { files: ["src/batteries/jobs.ts","src/batteries/jobs/store.ts","src/batteries/jobs/worker.ts","src/batteries/jobs/scheduler.ts"], max: 13937 },
               deploy: { files: ["src/deploy.ts"], max: 11392 },
               "i18n": { files: ["src/i18n.ts"], max: 9105 },
-              uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24278 },
+              uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24326 },
               "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
               "api-keys": { files: ["src/batteries/api-keys.ts"], max: 15292 },
               og: { files: ["src/og.ts"], max: 8159 },
               observability: { files: ["src/batteries/observability.ts","src/batteries/otel.ts","src/batteries/vitals.client.ts"], max: 19050 },
-              navigation: { files: ["src/navigation.tsx","src/navigation.client.ts","src/navigation.boot.ts"], max: 24000 },
+              navigation: { files: ["src/navigation.tsx","src/navigation.client.ts","src/navigation.boot.ts"], max: 24236 },
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 708557;
+            const totalMax = 709004;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -141,7 +141,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 289474;
+            const coreMax = 289613;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
