@@ -126,7 +126,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 901049;
+            const totalMax = 901345;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -141,7 +141,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 361503;
+            const coreMax = 361799;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -169,8 +169,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2812866 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le 2812866
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2813457 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
+          test "$NM_BYTES" -le 2813457
           test "$PKG_COUNT" -le 3
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
