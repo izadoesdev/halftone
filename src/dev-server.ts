@@ -138,22 +138,15 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       checking = false;
     }
   }
-  const ignoredWatch =
-    /^(?:dist|\.bloodjet(?:-|$|[/\\])|bloodjet-env\.d\.ts$|\.vercel|\.git|node_modules|\.DS_Store)(?:[/\\]|$)/;
-  const isIgnoredWatch = (name: string) => {
-    if (ignoredWatch.test(name)) return true;
-    const distDir = site.config()?.distDir;
-    if (!distDir || distDir === "dist") return false;
-    const n = name.replaceAll("\\", "/");
-    return n === distDir || n.startsWith(distDir + "/");
-  };
   const startWatching = () => {
     timer ??= setInterval(check, 1000);
     if (!watcher)
       try {
         watcher = watch(root, { recursive: true }, (_, name) => {
-          if (name && isIgnoredWatch(name)) return;
-          if (name) site.touch(String(name));
+          if (name) {
+            if (site.isIgnored(name)) return;
+            site.touch(String(name));
+          }
           void check();
         });
         watcher.on("error", () => {});

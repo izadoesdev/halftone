@@ -11,10 +11,55 @@ import { decodePathname, type RouteManifest } from "./route-match";
 import { loadClientResolver, type CompiledRules, type MiddlewareMatcher, type ResolvedConfig } from "./rules";
 import type { ClientInfo } from "./shared/request-scope";
 
+const DB_FILE_RE = /(?:\.(?:sqlite3?|db3?)|-(?:wal|shm|journal))$/i;
+const DB_SIDECAR_RE = /-(?:wal|shm|journal)$/i;
+const IGNORED_SEGMENTS = new Set(["node_modules", ".git", ".DS_Store", ".uploads"]);
+const trimRel = (p: string) => p.replaceAll("\\", "/").replace(/^(?:\.\/)+|^\/+|\/+$/g, "");
+
+export function isIgnoredDevPath(
+  relPath: string,
+  distDir = "dist",
+  isDir = false,
+  isImported?: (relPath: string) => boolean,
+): boolean {
+  const norm = trimRel(relPath);
+  if (!norm || norm === ".") return false;
+  const normDist = trimRel(distDir) || "dist";
+  if (norm === normDist || norm.startsWith(normDist + "/")) return true;
+  const parts = norm.split("/");
+  const rootSeg = parts[0]!;
+  if (
+    rootSeg === ".bloodjet" ||
+    rootSeg.startsWith(".bloodjet-") ||
+    rootSeg === ".vercel" ||
+    rootSeg === "bloodjet-env.d.ts"
+  ) {
+    return true;
+  }
+  if (parts.some((seg) => IGNORED_SEGMENTS.has(seg))) return true;
+  if (!isDir && DB_FILE_RE.test(parts[parts.length - 1]!)) {
+    return !(isImported?.(norm) || isImported?.(norm.replace(DB_SIDECAR_RE, "")));
+  }
+  return false;
+}
+
 // Retain directory listings and check each known file without rescanning or sorting the tree.
-export function inputChanges(root: string, getDistDir?: () => string) {
+export function inputChanges(root: string, getDistDir?: () => string, isImported?: (relPath: string) => boolean) {
   const isWin = process.platform === "win32";
+  const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+  const rootPrefix = normRoot + "/";
+  const toRel = (p: string) => {
+    const n = p.replaceAll("\\", "/");
+    return n.startsWith(rootPrefix) ? n.slice(rootPrefix.length) : n;
+  };
+  const currentDist = () => {
+    const raw = getDistDir?.();
+    if (!raw) return "dist";
+    const resolved = resolve(root, raw).replaceAll("\\", "/");
+    return resolved.startsWith(rootPrefix) ? resolved.slice(rootPrefix.length) : raw;
+  };
   const inputs = new Map<string, { stat?: BigIntStats; hash?: bigint | number; children?: Set<string> }>();
+  const extra = new Set<string>();
   inputs.set(root, { children: new Set() });
 
   let changed = new Set<string>();
@@ -49,7 +94,7 @@ export function inputChanges(root: string, getDistDir?: () => string) {
   const poll = () => {
     for (const p of hinted) changed.add(p);
     hinted.clear();
-    const distPath = (getDistDir ? resolve(root, getDistDir()) : resolve(root, "dist")).replaceAll("\\", "/");
+    const distRel = currentDist();
     for (const [path, input] of inputs) {
       const current = statSync(path, { bigint: true, throwIfNoEntry: false }),
         old = input.stat;
@@ -87,22 +132,12 @@ export function inputChanges(root: string, getDistDir?: () => string) {
         const next = new Set<string>();
         for (const entry of isDir ? readdirSync(path, { withFileTypes: true }) : []) {
           const name = entry.name;
-
-          if (
-            name === "node_modules" ||
-            name === ".git" ||
-            name === ".DS_Store" ||
-            (path === root && (name === ".bloodjet" || name === "bloodjet-env.d.ts")) ||
-            /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i.test(name)
-          )
-            continue;
           const child = path + "/" + name;
+          const rel = toRel(child);
           const link = entry.isSymbolicLink() ? linkKind(child) : undefined;
           if (link === "loop") continue;
           const isChildDir = entry.isDirectory() || link === "dir";
-          const ignoredRootDir =
-            path === root && (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"));
-          if (isChildDir && (child.replaceAll("\\", "/") === distPath || ignoredRootDir)) continue;
+          if (isIgnoredDevPath(rel, distRel, isChildDir, isImported)) continue;
           next.add(child);
           if (input.children.delete(child)) {
             if (isChildDir === !!inputs.get(child)?.children) continue;
@@ -125,7 +160,27 @@ export function inputChanges(root: string, getDistDir?: () => string) {
     changed = new Set<string>();
     return updates;
   };
-  poll.touch = (path: string) => hinted.add(path);
+  poll.touch = (path: string) => {
+    if (path === root || inputs.get(path)?.children) return;
+    if (isIgnoredDevPath(toRel(path), currentDist(), false, isImported)) return;
+    hinted.add(path);
+  };
+  poll.watch = (paths: Iterable<string>) => {
+    const next = new Set(paths);
+    for (const p of extra) {
+      if (!next.has(p)) {
+        extra.delete(p);
+        inputs.delete(p);
+      }
+    }
+    for (const p of next) {
+      extra.add(p);
+      if (!inputs.has(p)) {
+        const stat = statSync(p, { bigint: true, throwIfNoEntry: false });
+        inputs.set(p, { stat, hash: isWin && stat ? fileHash(p) : undefined });
+      }
+    }
+  };
   return poll;
 }
 
@@ -213,7 +268,40 @@ export function devSite(
   let closed = false;
   const ssrDirtyFiles = new Set<string>();
   const cssSwaps: [string, string, string?][] = [];
-  const poll = inputChanges(root, () => distDir);
+  const importedDbs = new Set<string>();
+  const normRootPath = root.replaceAll("\\", "/").replace(/\/+$/, "");
+  const normRootPrefix = normRootPath + "/";
+  const isImported = (rel: string) => importedDbs.has(resolve(root, rel).replaceAll("\\", "/"));
+  const poll = inputChanges(root, () => distDir, isImported);
+
+  function syncImportedDbs() {
+    importedDbs.clear();
+    const consider = (p: string) => {
+      const n = p.replaceAll("\\", "/");
+      if (n.startsWith(normRootPrefix) && DB_FILE_RE.test(n)) importedDbs.add(n);
+    };
+    for (const p of cache.pageInputs) consider(p);
+    for (const b of cache.bundles.values()) for (const p of b.inputs) consider(p);
+    if (statSync(join(root, "api"), { throwIfNoEntry: false })?.isDirectory()) {
+      const transpiler = new Bun.Transpiler({ loader: "tsx" });
+      for (const rel of new Bun.Glob("api/**/*.{ts,tsx,js,jsx,mts,mjs}").scanSync({ cwd: root })) {
+        if (isIgnoredDevPath(rel, distDir)) continue;
+        const full = join(root, rel);
+        try {
+          const text = readFileSync(full, "utf8");
+          if (!/\.(?:sqlite3?|db3?)/i.test(text)) continue;
+          for (const imp of transpiler.scanImports(text)) {
+            if (imp.path.startsWith(".") || imp.path.startsWith("/")) {
+              try {
+                consider(Bun.resolveSync(imp.path, dirname(full)));
+              } catch {}
+            }
+          }
+        } catch {}
+      }
+    }
+    poll.watch(importedDbs);
+  }
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
   let failure: { error: unknown } | undefined;
@@ -470,6 +558,7 @@ export function devSite(
               })
             : undefined;
         distDir = config.distDir;
+        syncImportedDbs();
         const obs = await getObs?.(observability);
         const routes = await graph.run(serverRoutes, root, files, true, undefined, obs);
         changed = poll();
@@ -533,6 +622,7 @@ export function devSite(
     },
     build: () => (failure ? "" : (current?.id ?? "")),
     load: () => (pending ??= refresh(true, false).finally(() => (pending = undefined))),
+    isIgnored: (path: string) => isIgnoredDevPath(path, distDir, false, isImported),
     touch: (path: string) => poll.touch(resolve(root, path)),
     check: () => (pending ??= refresh(false, true).finally(() => (pending = undefined))),
     render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
