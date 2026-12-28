@@ -1382,7 +1382,7 @@ export async function document(
   }
   let defaultSocialImage: SocialImage | undefined;
   if (!errPage && resolvedMeta.openGraph !== false && resolvedMeta.openGraph.images === undefined) {
-    if (!build || page.render) {
+    if (!build || (page.render && page.path !== "/")) {
       defaultSocialImage = manifest.socialImage;
     } else {
       const realRoot = realpathSync.native(root);
