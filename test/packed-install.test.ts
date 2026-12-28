@@ -89,7 +89,7 @@ test("shipped src/ files only import required dependencies, peer deps, or Bun/No
 
   for (const file of walkSource(join(repoRoot, "src"))) {
     const rel = file.slice(repoRoot.length + 1).replaceAll("\\", "/");
-    const raw = readFileSync(file, "utf8").replace(/^#!.*\n/, "\n");
+    const raw = readFileSync(file, "utf8").replace(/^#![^\n]*\r?\n/, "\n");
     const tr = new Bun.Transpiler({
       loader: file.endsWith(".tsx") ? "tsx" : "ts",
       tsconfig: { compilerOptions: { jsxImportSource: "preact" } },

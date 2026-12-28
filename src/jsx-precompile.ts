@@ -918,7 +918,7 @@ export function jsxPrecompilePlugin(): Bun.BunPlugin {
       build.onLoad({ filter: /\.[jt]sx$/ }, async (args) => {
         const isTsx = args.path.endsWith(".tsx");
         const source = await Bun.file(args.path).text();
-        if (args.path.includes("/node_modules/")) return { contents: source, loader: isTsx ? "tsx" : "jsx" };
+        if (/[\\/]node_modules[\\/]/.test(args.path)) return { contents: source, loader: isTsx ? "tsx" : "jsx" };
         const compiled = precompileJsx(source, isTsx);
         return compiled === null
           ? { contents: source, loader: isTsx ? "tsx" : "jsx" }
