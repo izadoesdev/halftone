@@ -704,7 +704,7 @@ export async function compile(
         });
       });
       pluginBuild.onLoad({ filter: /\.css$/ }, async ({ path }) => {
-        if (path.includes("/node_modules/")) return;
+        if (/[\\/]node_modules[\\/]/.test(path)) return;
         const rawSource = assets[path] ?? (await Bun.file(path).text());
         if (!mayNeedCssProcessing(rawSource)) return;
         const mod = await loadStyles();

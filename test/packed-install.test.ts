@@ -483,7 +483,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
       }
       const rawCode = body.join("\n");
       blockCount++;
-      const slug = `${String(blockCount).padStart(3, "0")}_${relDoc.replace(/[/.]/g, "_")}_L${startLine}`;
+      const slug = `${String(blockCount).padStart(3, "0")}_${relDoc.replace(/[/\\.]/g, "_")}_L${startLine}`;
 
       // Place relative-path recipe blocks at the depth matching their `../` or `../../` imports!
       const depth = rawCode.includes('"../../') ? 2 : rawCode.includes('"../') ? 1 : 0;

@@ -33,6 +33,7 @@ const SCAN_EXTENSIONS = new Set([
   ".svg",
   ".json",
 ]);
+const IN_NODE_MODULES = /[\\/]node_modules[\\/]/;
 const SKIP_DIR_RE = /(?:^|\/)(?:node_modules|\.git|\.vercel|\.bloodjet-[^/]*|dist)(?:\/|$)/;
 
 export interface TailwindCompiler {
@@ -446,7 +447,7 @@ export async function processCssFile(
     usedTailwind: { value: boolean; deps: Set<string> };
   },
 ): Promise<string | undefined> {
-  if (!filePath.includes("/node_modules/")) {
+  if (!IN_NODE_MODULES.test(filePath)) {
     validateCssSyntax(filePath, rawSource, options.root);
   }
   if (!TAILWIND_DIRECTIVE_RE.test(rawSource)) return undefined;
@@ -499,7 +500,7 @@ export async function processCssFile(
           deps.push(resolvedPath);
           options.usedTailwind.deps.add(resolvedPath);
           let content = options.assets[resolvedPath] ?? (await Bun.file(resolvedPath).text());
-          if (!resolvedPath.includes("/node_modules/")) {
+          if (!IN_NODE_MODULES.test(resolvedPath)) {
             validateCssSyntax(resolvedPath, content, options.root);
             loadedSheets.push({ file: resolvedPath, content });
           }
@@ -509,7 +510,7 @@ export async function processCssFile(
               const [cleanRef, tail = ""] = ref.split(/(?=[?#])/);
               const targetAbs = resolve(sheetDir, cleanRef);
               if (
-                !resolvedPath.includes("/node_modules/") &&
+                !IN_NODE_MODULES.test(resolvedPath) &&
                 options.assets[targetAbs] === undefined &&
                 !statSync(targetAbs, { throwIfNoEntry: false })?.isFile()
               ) {
@@ -607,7 +608,7 @@ export async function discoverServerStyles(entry: string, assets: Record<string,
       } else {
         try {
           const nextPath = Bun.resolveSync(imp.path, baseDir);
-          if (!nextPath.includes("/node_modules/") && /\.[cm]?[jt]sx?$/.test(nextPath)) {
+          if (!IN_NODE_MODULES.test(nextPath) && /\.[cm]?[jt]sx?$/.test(nextPath)) {
             await walk(nextPath, false);
           }
         } catch {}

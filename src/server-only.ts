@@ -16,7 +16,7 @@ const rel = (p: string, r: string) => (isAbsolute(p) ? relative(real(r), real(p)
 const deny = (p: string, by?: string): never => {
   throw new Error(`Server-only "${p}" in browser${by ? ` (${by})` : ""}`);
 };
-const conv = (p: string, r: string) => !p.includes("node_modules/") && CONV.test(rel(p, r));
+const conv = (p: string, r: string) => !/(?:^|\/)node_modules\//.test(p) && CONV.test(rel(p, r));
 
 export const assertServerOnly = () => {
   if ((process as any).browser || (typeof window !== "undefined" && typeof Bun === "undefined"))

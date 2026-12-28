@@ -110,6 +110,14 @@ try {
   }
   rmSync(join(appDir, "_all-exports.ts"));
 
+  // 1c. Build the untouched starter first (exercises real Counter island, CSS, and default site.tsx)
+  const starterBuild = runCli(appDir, ["build"]);
+  if (starterBuild.exitCode !== 0) {
+    throw new Error(
+      `untouched starter build failed (${starterBuild.exitCode}): ${starterBuild.stderr.toString()}${starterBuild.stdout.toString()}`,
+    );
+  }
+
   // Add a live page and an api/ endpoint alongside the static home page
   mkdirSync(join(appDir, "api"), { recursive: true });
   writeFileSync(

@@ -403,6 +403,38 @@ describe("bloodjet/server-only", () => {
       rmSync(outer, { recursive: true, force: true });
     }
   });
+
+  test("serverOnlyPlugin blocks Windows backslash server paths and spoofed my_node_modules while allowing real node_modules", () => {
+    const resolves: { filter: RegExp; cb: (args: { path: string; importer: string }) => unknown }[] = [];
+    const loads: { filter: RegExp; cb: (args: { path: string }) => unknown }[] = [];
+    serverOnlyPlugin("C:\\app\\site").setup({
+      onResolve: (opts: { filter: RegExp }, cb: (args: { path: string; importer: string }) => unknown) =>
+        resolves.push({ filter: opts.filter, cb }),
+      onLoad: (opts: { filter: RegExp }, cb: (args: { path: string }) => unknown) =>
+        loads.push({ filter: opts.filter, cb }),
+    } as never);
+    const runResolve = (path: string, importer: string) => {
+      for (const h of resolves) if (h.filter.test(path)) h.cb({ path, importer });
+    };
+    const runLoad = (path: string) => {
+      for (const h of loads) if (h.filter.test(path)) h.cb({ path });
+    };
+
+    expect(() => runResolve(".\\server\\db.ts", "C:\\app\\site\\island.tsx")).toThrow(/Server-only/);
+    expect(() => runResolve("C:\\app\\site\\secret.server.ts", "C:\\app\\site\\island.tsx")).toThrow(/Server-only/);
+    expect(() => runResolve("C:\\app\\site\\my_node_modules\\secret.server.ts", "C:\\app\\site\\island.tsx")).toThrow(
+      /Server-only/,
+    );
+    expect(() => runLoad("C:\\app\\site\\server\\db.ts")).toThrow(/Server-only/);
+    expect(() => runLoad("C:\\app\\site\\my_node_modules\\secret.server.ts")).toThrow(/Server-only/);
+    expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\env.ts")).toThrow(/Server-only/);
+    expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\server-only.ts")).toThrow(/Server-only/);
+
+    expect(() =>
+      runResolve(".\\server\\internal.ts", "C:\\app\\site\\node_modules\\third-party\\index.ts"),
+    ).not.toThrow();
+    expect(() => runLoad("C:\\app\\site\\node_modules\\third-party\\server\\index.ts")).not.toThrow();
+  });
 });
 
 import { compile, publish } from "../src/build";

@@ -114,9 +114,6 @@ export function enableReactCompat(root?: string) {
         checkIncompatiblePackage(path);
         return undefined;
       });
-      build.onResolve({ filter: /^(?:preact|bloodjet)(?:\/|$)/ }, ({ path }) => ({
-        path: resolveFrom(path, resolve(import.meta.dir, ".."), activeRoot),
-      }));
       build.onResolve({ filter: REACT_SPECIFIER }, ({ path }) => {
         const mapped = REACT_COMPAT_MAP[path];
         if (!mapped) return;

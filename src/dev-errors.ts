@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
-const FRAMEWORK_DIR = import.meta.dir + "/";
-const FRAME_RE = /(?:at\s+(?:([^\n(]+?)\s+\()?|^\s+)([^\s():]+\.(?:[cm]?[jt]sx?|css)):(\d+)(?::(\d+))?\)?/gm;
+const FRAMEWORK_DIR = import.meta.dir.replaceAll("\\", "/") + "/";
+const FRAME_RE =
+  /(?:at\s+(?:([^\n(]+?)\s+\()?|^\s+)((?:[a-zA-Z]:)?[^\s():]+\.(?:[cm]?[jt]sx?|css)):(\d+)(?::(\d+))?\)?/gm;
 const ENTRIES = ["site.tsx", "src/site.tsx", "index.tsx", "app.tsx", "src/index.tsx", "src/app.tsx"];
 
 type Hint = { message?: string; fix: string; file?: string; needles?: (string | RegExp)[] };
@@ -57,16 +58,18 @@ function defaultEntryFile(root?: string): string | undefined {
 }
 
 function findUserFrame(text: string, root?: string): Frame | undefined {
-  const prefix = root ? (root.endsWith("/") ? root : root + "/") : undefined;
+  const normRoot = root?.replaceAll("\\", "/");
+  const prefix = normRoot ? (normRoot.endsWith("/") ? normRoot : normRoot + "/") : undefined;
   FRAME_RE.lastIndex = 0;
   let fallback: Frame | undefined;
   for (let match: RegExpExecArray | null; (match = FRAME_RE.exec(text)); ) {
     const file = match[2];
-    if (file.includes("/node_modules/") || file.startsWith(FRAMEWORK_DIR) || /^(?:node|bun):/.test(file)) {
+    const norm = file.replaceAll("\\", "/");
+    if (norm.includes("/node_modules/") || norm.startsWith(FRAMEWORK_DIR) || /^(?:node|bun):/.test(norm)) {
       continue;
     }
     const frame: Frame = { fn: match[1]?.trim(), file, line: Number(match[3]), col: Number(match[4] ?? 1) };
-    if (prefix && file.startsWith(prefix)) return frame;
+    if (prefix && norm.startsWith(prefix)) return frame;
     fallback ??= frame;
   }
   return fallback;
