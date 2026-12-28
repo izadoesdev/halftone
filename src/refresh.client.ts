@@ -162,7 +162,8 @@ export default function start(modules: Record<string, unknown>) {
   const mountedMarkers = new WeakSet<Node>();
   const roots = new Map<number, Set<IdScope>>();
   const contexts = new Map<string, unknown>();
-  const propsBags: Record<string, unknown[]> = {};
+  const propsBags: Record<string, unknown[]> = ((globalThis as unknown as Record<string, unknown>).$bjP ??=
+    {}) as Record<string, unknown[]>;
   const enhanced = new Map<number, Map<HTMLElement, { cleanup: (() => void) | null; props: unknown }>>();
   let clients: Client[] = [];
   let updating = false;

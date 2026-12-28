@@ -156,7 +156,7 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
   const bagsHelper = !hasPreact
     ? ""
     : multi
-      ? `const $b={},$lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){` +
+      ? `const $b=(globalThis.$bjP||={}),$lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){` +
         `$b[s.dataset.bjP]=${parseFn}(s.dataset.props);s.remove()}};`
       : `let $t=document.querySelector("template[data-bj-p]"),$p=$t?${parseFn}($t.dataset.props):[];$t&&$t.remove();`;
 
@@ -281,11 +281,11 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
   }
 
   // A streamed part calls $mount once its islands are in the document.
+  const chain = "const $pm=globalThis.$mount;globalThis.$mount=r=>{$pm&&$pm(r);$run(r)};";
   const mountTail = nav
-    ? `const $run=root=>{${body}};${live ? "globalThis.$mount=$run;" : ""}` +
-      `if(!globalThis.$bjSoft)$run(document);export default $run;`
+    ? `const $run=root=>{${body}};${live ? chain : ""}` + `if(!globalThis.$bjSoft)$run(document);export default $run;`
     : live
-      ? `(globalThis.$mount=root=>{${body}})(document);`
+      ? `const $run=root=>{${body}};${chain}$run(document);`
       : body;
   modules[entry] = imports + preamble + mountTail;
   return modules;
