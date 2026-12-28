@@ -643,9 +643,11 @@ test("basePath + trailingSlash: false, optional catch-all API, and Blood guard",
     expect(await (await get("/app/api/files/a/b/c")).json()).toEqual({ path: ["a", "b", "c"] });
   });
 
-  // Blood engine rejects sites using basePath / non-default delivery options
-  const { prepareBloodIndex } = await import("../src/server/blood");
-  await expect(prepareBloodIndex(root)).rejects.toThrow("default static sites only");
+  // Blood engine handles basePath + trailingSlash: false natively, and runs hybrid when optional catch-all API exists.
+  const { buildBloodTable } = await import("../src/blood/table");
+  const built = await buildBloodTable(root);
+  expect(built.hybrid).toBe(true);
+  expect(built.routeCount).toBeGreaterThan(0);
 });
 
 test("trailingSlash: false prints route paths without trailing slashes in build report", async () => {

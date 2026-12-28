@@ -89,12 +89,30 @@ export const stripAgentOnly = async (s: string) =>
   s.includes("data-ai-only") ? (await import("../seo/markdown")).stripAgentOnlyHtml(s) : s;
 
 const peerSockets = new WeakMap<Request, [Bun.Server<unknown>, Request]>();
+const trustedPeers = new WeakMap<Request, string>();
 let peerOn = false;
 export const enablePeers = () => {
   peerOn = true;
 };
 
+/** Bind a verified peer IP from Blood's private Unix-socket upstream and strip the internal header. */
+export function bindInternalPeer(req: Request, headerName: string): Request {
+  const raw = req.headers.get(headerName);
+  if (raw !== null) {
+    req.headers.delete(headerName);
+    const trimmed = raw.trim();
+    if (/^[0-9a-fA-F:.]+$/.test(trimmed)) trustedPeers.set(req, trimmed);
+  }
+  return req;
+}
+
+export const internalPeerOf = (req: Request): string | undefined => trustedPeers.get(req);
+
 export function setPeer(req: Request, src: Bun.Server<unknown> | Request): Request {
+  if (src instanceof Request) {
+    const trusted = trustedPeers.get(src);
+    if (trusted) trustedPeers.set(req, trusted);
+  }
   if (!peerOn) return req;
   const entry = src instanceof Request ? peerSockets.get(src) : ([src, req] as [Bun.Server<unknown>, Request]);
   if (entry) peerSockets.set(req, entry);
@@ -102,12 +120,16 @@ export function setPeer(req: Request, src: Bun.Server<unknown> | Request): Reque
 }
 
 export function requestIp(req: Request): string | undefined {
+  const trusted = trustedPeers.get(req);
+  if (trusted) return trusted;
   const p = peerOn ? peerSockets.get(req) : undefined;
   return p ? p[0].requestIP(p[1])?.address : undefined;
 }
 
 const peerOf = (req: Request, srv?: Bun.Server<unknown>, rawReq?: Request) =>
-  srv ? srv.requestIP(rawReq ?? req)?.address : requestIp(req);
+  trustedPeers.get(rawReq ?? req) ??
+  trustedPeers.get(req) ??
+  (srv ? srv.requestIP(rawReq ?? req)?.address : requestIp(req));
 
 export function resolveClientNow(
   req: Request,

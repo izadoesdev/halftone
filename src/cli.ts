@@ -4,7 +4,7 @@ import { version } from "../package.json";
 import { checkBunVersion, cliFixFor, formatDevError } from "./dev/errors";
 import { serverLine } from "./core/terminal";
 
-const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow", "typegen"] as const;
+const COMMANDS = ["init", "dev", "build", "start", "pack", "check", "indexnow", "typegen"] as const;
 const redactCli = (msg: string) =>
   (globalThis as Record<symbol, { redact(s: string): string } | undefined>)[Symbol.for("bloodjet.secrets")]?.redact(
     msg,
@@ -19,6 +19,7 @@ Usage: bloodjet <command> [dir] [options]
   dev       Live-reload dev server (default 127.0.0.1:4381)
   build     Write dist/ (--target static|server|docker|binary|vercel, --fast)
   start     Serve dist/ (WORKERS=N|max on Linux, --engine bun|blood)
+  pack      Bundle a static dist/ into one native Blood executable (-o out)
   check     Type-check and audit links, SEO, and headings (--browser for live UI)
   typegen   Generate .bloodjet/routes.d.ts without building
   indexnow  Submit URLs to IndexNow (--key <key>)
@@ -63,6 +64,21 @@ async function main() {
   }
 
   const sub = argv[0];
+  if (sub === "pack") {
+    try {
+      await (await import("./blood/pack")).runPackCli(argv.slice(1));
+    } catch (err) {
+      emitError(
+        "bloodjet pack",
+        err,
+        errorReason(err instanceof Error ? err.message : String(err)),
+        cliFixFor(err),
+        undefined,
+        2,
+      );
+    }
+    process.exit(process.exitCode ?? 0);
+  }
   if ((sub === "check" || sub === "indexnow") && !argv.includes("--help") && !argv.includes("-h")) {
     try {
       if (sub === "check") await (await import("./check/check")).runCheckCli(argv.slice(1));
@@ -266,7 +282,7 @@ async function main() {
         allowStaticFallback,
       });
       if (engine === "blood") {
-        await (await import("./server/blood")).resolveBloodBinary(root);
+        await (await import("./blood/compiler")).resolveBloodBinary(root);
       }
     } else if (command === "dev") {
       const server = (await import("./dev/server")).dev(root, port, { logBuilds: true });
@@ -275,13 +291,24 @@ async function main() {
       if (engine !== "bun" && engine !== "blood") {
         fail(`Unknown engine: ${engine} (expected "bun" or "blood")`, "Pass --engine bun or --engine blood.");
       } else if (engine === "blood") {
-        const { execBlood, startBlood } = await import("./server/blood");
-        if (!Bun.env.WORKERS || Bun.env.WORKERS === "1") await execBlood(root, port);
-        const server = await startBlood(root, port, Bun.env.WORKERS);
-        console.log(serverLine("start (blood)", server.url, server.workers));
-        const stop = () => void server.stop().then(() => process.exit());
-        process.once("SIGTERM", stop);
-        process.once("SIGINT", stop);
+        const [{ BloodUnavailableError }, { execBlood, startBlood }] = await Promise.all([
+          import("./blood/compiler"),
+          import("./blood/start"),
+        ]);
+        try {
+          if (!Bun.env.WORKERS || Bun.env.WORKERS === "1") await execBlood(root, port);
+          const server = await startBlood(root, port, Bun.env.WORKERS, () => process.exit(1));
+          console.log(serverLine("start (blood)", server.url, server.workers));
+          server.installSignals();
+        } catch (err) {
+          if (err instanceof BloodUnavailableError) {
+            console.warn(`bloodjet start: ${err.message} Falling back to the default Bun engine.`);
+            const { serve } = await import("./server/workers");
+            await serve(port, async (reusePort) => (await import("./server/serve")).start(root, port, reusePort));
+          } else {
+            throw err;
+          }
+        }
       } else {
         const { serve } = await import("./server/workers");
         await serve(port, async (reusePort) => (await import("./server/serve")).start(root, port, reusePort));

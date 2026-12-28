@@ -16,6 +16,7 @@ const TIER: Record<string, number> = {
   render: 2,
   build: 3,
   server: 4,
+  blood: 5,
   dev: 5,
   check: 5,
   cli: 6,

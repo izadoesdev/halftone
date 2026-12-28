@@ -15,7 +15,7 @@ import { decodePathname, hasDotTraversal, outputToPath } from "../routing/route-
 import { type CompiledRules, loadClientResolver, normalizeHostRequest, type ResolvedConfig } from "../routing/rules";
 import { importSiteEntry, resolveSiteRuntime, type SiteRuntime } from "../site/load";
 import { match, type PreloadedEndpoint, type Route, serverRoutes } from "./live";
-import { pathnameOf, setPeer } from "./request-context";
+import { bindInternalPeer, internalPeerOf, pathnameOf, setPeer } from "./request-context";
 import {
   acceptHostRequest,
   createStaticGuard,
@@ -468,6 +468,7 @@ function createHttpDispatcher(
   clientFor: (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) => ClientInfo,
   useNativeRoutes: boolean,
   softRedir?: (res: Response, req: Request) => Response,
+  internalPeerHeader?: string,
 ) {
   const malformed = (path: string, req: Request, ci: ClientInfo) =>
     isReadMethod(req.method)
@@ -489,6 +490,7 @@ function createHttpDispatcher(
   // Bun's own router already answers these on sites small enough to use it.
   const servesOpenFiles = !useNativeRoutes && !rules.hasAny && !config.basePath;
   return function fetchHttp(rawReq: Request, s?: Bun.Server<unknown>): Response | Promise<Response> {
+    if (internalPeerHeader) bindInternalPeer(rawReq, internalPeerHeader);
     if (s) setPeer(rawReq, s);
     const req = s || rawReq.headers.has("host") ? normalizeHostRequest(rawReq, origin) : rawReq;
     if (req instanceof Response) return req;
@@ -556,6 +558,10 @@ export interface AppHandlerOptions {
   endpoints?: PreloadedEndpoint[];
   nativeRoutes?: boolean;
   onError?: (error: unknown, path: string) => void;
+  /** Bind to a private Unix domain socket instead of a TCP host/port (used by hybrid Blood engine). */
+  unix?: string;
+  /** Internal trusted header carrying the real peer IP from a local reverse proxy on a private socket. */
+  internalPeerHeader?: string;
 }
 
 export async function createAppHandler(options: AppHandlerOptions) {
@@ -616,8 +622,10 @@ export async function createAppHandler(options: AppHandlerOptions) {
   if (obs) {
     hooks.add(() => obs.shutdown(+Bun.env.SHUTDOWN_TIMEOUT_MS! >= 0 ? +Bun.env.SHUTDOWN_TIMEOUT_MS! : undefined));
   }
-  const clientFor = (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) =>
-    resolveClient(srv ? setPeer(req, srv) : req, srv?.requestIP(rawReq)?.address);
+  const clientFor = (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) => {
+    const trustedPeer = internalPeerOf(rawReq) ?? internalPeerOf(req);
+    return resolveClient(srv ? setPeer(req, srv) : req, trustedPeer ?? srv?.requestIP(rawReq)?.address);
+  };
   const globalMw = Boolean(middleware && mwMatches?.("/"));
   const status = await loadStatusResponder(blob, !!files);
   const guard = createStaticGuard(config, status, middleware, mwMatches, resolveClient, obs, softRedir);
@@ -639,6 +647,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
   const { allDisk, diskEntries } = scanDistEntries(files, dir, config.trailingSlash);
   const useNativeRoutes =
     options.nativeRoutes !== false &&
+    !options.internalPeerHeader &&
     !rules.hasAny &&
     !config.basePath &&
     config.trailingSlash &&
@@ -731,6 +740,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
     clientFor,
     useNativeRoutes,
     softRedir,
+    options.internalPeerHeader,
   );
 
   const onErr = (_error: unknown, req: Request) => serverError(req);
@@ -773,19 +783,18 @@ export async function start(
       ? { ...preloaded, root: root || undefined, ...(preloaded.onError ? { nativeRoutes: false } : {}) }
       : { root },
   );
-  const baseServe = {
-    hostname: Bun.env.HOST ?? "127.0.0.1",
-    port,
-    reusePort,
+  const commonServe = {
     ...(app.useNativeRoutes ? { routes: app.routes } : {}),
     ...(app.config.maxRequestBodySize !== undefined ? { maxRequestBodySize: app.config.maxRequestBodySize } : {}),
-    idleTimeout: 60,
     development: false,
     error(error: Error) {
       console.error(redactError(error));
       return app.serverError();
     },
   };
+  const baseServe = preloaded?.unix
+    ? { ...commonServe, unix: preloaded.unix }
+    : { ...commonServe, hostname: Bun.env.HOST ?? "127.0.0.1", port, reusePort, idleTimeout: 60 };
   const { realtime, rtPath, origin } = app;
   // Bun's last-resort error hook has no request. Negotiate before losing the Accept header.
   function recover(error: unknown, req: Request) {

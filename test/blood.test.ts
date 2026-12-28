@@ -2,14 +2,9 @@ import { connect as connectRealtime } from "../src/batteries/realtime.client";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, rm, symlink } from "node:fs/promises";
-import {
-  bloodCacheDir,
-  bloodVersion,
-  execBlood,
-  prepareBloodIndex,
-  resolveBloodBinary,
-  startBlood,
-} from "../src/server/blood";
+import { bloodCacheDir, bloodVersion, resolveBloodBinary } from "../src/blood/compiler";
+import { execBlood, startBlood } from "../src/blood/start";
+import { prepareBloodIndex } from "../src/blood/table";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
 
@@ -40,12 +35,12 @@ test("CLI rejects unknown engines and --engine blood rejects live sites and miss
     'export default { pages: [{ path: "/", meta: { title: "Live" }, body: "Home", render: () => "Now" }] }',
   );
   await publish(root);
-  expect(await prepareBloodIndex(root)).toContain("index.json");
+  expect(await prepareBloodIndex(root)).toContain("table.bjtb");
 
   await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Static" }, body: "Home" }] }');
   await write("api/ping.ts", 'export const GET = () => new Response("ok")');
   await publish(root);
-  expect(await prepareBloodIndex(root)).toContain("index.json");
+  expect(await prepareBloodIndex(root)).toContain("table.bjtb");
 
   await rm(root + "/api", { recursive: true, force: true });
   const prevBin = Bun.env.BLOODJET_BLOOD_BIN;
@@ -387,8 +382,8 @@ export default {
       path: "/live/",
       meta: { title: "Live" },
       body: <p>Fallback</p>,
-      render({ request: req }) {
-        return <main><p data-xff={req.headers.get("x-forwarded-for") ?? ""} data-xrip={req.headers.get("x-real-ip") ?? ""} data-big={String((req.headers.get("x-big-header") ?? "").length)}>Live OK</p></main>;
+      render({ request: req, client }: { request: Request; client: { ip: string } }) {
+        return <main><p data-xff={req.headers.get("x-forwarded-for") ?? ""} data-peer={client.ip} data-internal={req.headers.get("x-bloodjet-peer") ?? "none"} data-big={String((req.headers.get("x-big-header") ?? "").length)}>Live OK</p></main>;
       },
     },
     {
@@ -413,14 +408,14 @@ export default {
   );
   await write(
     "api/upload.ts",
-    `export async function POST(req: Request) {
+    `export async function POST(req: Request, { client }: { client: { ip: string } }) {
   const bytes = new Uint8Array(await req.arrayBuffer());
   const hash = Bun.hash(bytes).toString(36);
   return Response.json({
     size: bytes.byteLength,
     hash,
-    xff: req.headers.get("x-forwarded-for"),
-    xrip: req.headers.get("x-real-ip"),
+    peerIp: client.ip,
+    internalHdr: req.headers.get("x-bloodjet-peer"),
     bigLen: (req.headers.get("x-big-header") ?? "").length,
   });
 }`,
@@ -462,16 +457,17 @@ export function HEAD() { return new Response("hello-head-body", { status: 200 })
   expect(staticRes.headers.get("etag")).toBeTruthy();
   expect(await staticRes.text()).toContain("Static Native");
 
-  // B) Live /live/ with real visitor IP (appending to existing X-Forwarded-For) & 12 KiB large header
+  // B) Live /live/ preserves visitor X-Forwarded-For verbatim, passes real peer IP via private Unix socket, strips internal header, & handles 12 KiB header
   const bigValue = "H".repeat(12_000);
   const liveRes = await fetch(new URL("/live/", server.url), {
-    headers: { "X-Forwarded-For": "203.0.113.9", "X-Big-Header": bigValue },
+    headers: { "X-Forwarded-For": "203.0.113.9", "X-Bloodjet-Peer": "6.6.6.6", "X-Big-Header": bigValue },
   });
   expect(liveRes.status).toBe(200);
   const liveHtml = await liveRes.text();
   expect(liveHtml).toContain("Live OK");
-  expect(liveHtml).toContain(`data-xff="203.0.113.9, 127.0.0.1"`);
-  expect(liveHtml).toContain(`data-xrip="127.0.0.1"`);
+  expect(liveHtml).toContain(`data-xff="203.0.113.9"`);
+  expect(liveHtml).toContain(`data-peer="127.0.0.1"`);
+  expect(liveHtml).toContain(`data-internal="none"`);
   expect(liveHtml).toContain(`data-big="12000"`);
   const tooBigRes = await fetch(new URL("/live/", server.url), { headers: { "X-Huge": "Z".repeat(70_000) } });
   expect(tooBigRes.status).toBe(431);
@@ -526,14 +522,14 @@ export function HEAD() { return new Response("hello-head-body", { status: 200 })
   const uploadJson = (await uploadRes.json()) as {
     size: number;
     hash: string;
-    xff: string;
-    xrip: string;
+    peerIp: string;
+    internalHdr: string | null;
     bigLen: number;
   };
   expect(uploadJson.size).toBe(uploadPayload.byteLength);
   expect(uploadJson.hash).toBe(expectedHash);
-  expect(uploadJson.xff).toBe("127.0.0.1");
-  expect(uploadJson.xrip).toBe("127.0.0.1");
+  expect(uploadJson.peerIp).toBe("127.0.0.1");
+  expect(uploadJson.internalHdr).toBeNull();
   expect(uploadJson.bigLen).toBe(12_000);
 
   // Chunked POST upload followed by GET on the SAME keep-alive TCP socket!
@@ -927,7 +923,6 @@ const rt = createRealtime();
 const chatCh = rt.channel<{ r: string }, { text: string }>("chat:[r]");
 Reflect.set(globalThis, "__bjBloodChatCh", chatCh);
 export default {
-  trustProxy: 1,
   realtime: rt,
   pages: [
     { path: "/", meta: { title: "Home" }, body: <p>STATIC</p> },
@@ -976,7 +971,7 @@ export default {
     const fakeUpg = await rawExchange(
       port,
       `GET /no-ws HTTP/1.1\r\n${H}Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n` +
-        `GET /ip/ HTTP/1.1\r\n${H}X-Forwarded-For: 6.6.6.6\r\nX-Real-IP: 6.6.6.6\r\n\r\n`,
+        `GET /ip/ HTTP/1.1\r\n${H}X-Forwarded-For: 6.6.6.6\r\nX-Bloodjet-Peer: 6.6.6.6\r\n\r\n`,
     );
     expect(fakeUpg).toContain("404");
     expect(fakeUpg).toContain("ip=127.0.0.1;");
@@ -986,7 +981,7 @@ export default {
     const h2cOut = await rawExchange(
       port,
       `GET /api/hdrs HTTP/1.1\r\n${H}Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n` +
-        `GET /ip/ HTTP/1.1\r\n${H}X-Forwarded-For: 6.6.6.6\r\nX-Real-IP: 6.6.6.6\r\n\r\n`,
+        `GET /ip/ HTTP/1.1\r\n${H}X-Forwarded-For: 6.6.6.6\r\nX-Bloodjet-Peer: 6.6.6.6\r\n\r\n`,
     );
     expect(h2cOut).toContain('"upgrade":null');
     expect(h2cOut).toContain('"h2":null');
@@ -1177,24 +1172,27 @@ test.skipIf(!hasPinnedBlood())(
       await proc.exited;
     }
 
-    // Site.middleware refusal Fix: line should suggest plain bloodjet start or removing Site.middleware (never clang)
+    // Site.middleware works under --engine blood by routing protected paths to Bun
     const mwRoot = `${root}/mw`;
     await mkdir(mwRoot, { recursive: true });
     await Bun.write(
       `${mwRoot}/site.tsx`,
-      `export default { origin: "http://127.0.0.1", middleware: (_req: Request, _ctx: unknown, next: () => Promise<Response>) => next(), pages: [{ path: "/", meta: { title: "H" }, body: <p>hi</p> }] };\n`,
+      `export default {
+  origin: "http://127.0.0.1",
+  middleware: (req: Request, _ctx: unknown, next: () => Promise<Response>) => {
+    if (req.headers.get("x-auth") !== "ok") return new Response("denied", { status: 401 });
+    return next();
+  },
+  pages: [{ path: "/", meta: { title: "H" }, body: <p>secret-home</p> }],
+};\n`,
     );
     const mwBuilt = Bun.spawnSync([process.execPath, cli, "build", mwRoot], { stdout: "pipe", stderr: "pipe" });
     expect(mwBuilt.exitCode).toBe(0);
-    const mwStart = Bun.spawnSync([process.execPath, cli, "start", mwRoot, "--engine", "blood"], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(mwStart.exitCode).toBe(1);
-    const mwErr = mwStart.stderr.toString();
-    expect(mwErr).toContain("bloodjet start");
-    expect(mwErr).toContain("remove Site.middleware");
-    expect(mwErr).not.toContain("clang");
+    using mwServer = await startBlood(mwRoot, 0, "1");
+    expect((await fetch(mwServer.url)).status).toBe(401);
+    const mwOk = await fetch(mwServer.url, { headers: { "x-auth": "ok" } });
+    expect(mwOk.status).toBe(200);
+    expect(await mwOk.text()).toContain("secret-home");
   },
   60_000,
 );

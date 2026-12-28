@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdir, readdir, rename, symlink } from "node:fs/promises";
-import { prepareBloodIndex } from "../src/server/blood";
+import { prepareBloodIndex } from "../src/blood/table";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { createRouteMatcher, href } from "../src/routing/route-match";

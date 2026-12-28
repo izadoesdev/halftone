@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { prepareBloodIndex } from "../src/server/blood";
+import { buildBloodTable } from "../src/blood/table";
 import { createMiddlewareMatcher } from "../src/routing/rules";
 import { auditSite } from "../src/check/check";
 import { publish } from "../src/build/build";
@@ -207,7 +207,7 @@ test("middleware protects static pages with basePath and trailingSlash: false, a
     expect(await ok.text()).toContain("Secret app members");
   }
 
-  // Static-only site with Site.middleware (no basePath/trailingSlash customization) MUST fail --engine blood cleanly!
+  // Static-only site with Site.middleware routes protected paths through Bun (hybrid) and refuses pure-static pack.
   await write(
     "site.tsx",
     `import { unauthorized, type Site } from "bloodjet";
@@ -217,7 +217,10 @@ test("middleware protects static pages with basePath and trailingSlash: false, a
     } satisfies Site;`,
   );
   await publish(root);
-  await expect(prepareBloodIndex(root)).rejects.toThrow(/Site\.middleware/);
+  const built = await buildBloodTable(root);
+  expect(built.hybrid).toBe(true);
+  expect(built.complete).toBe(false);
+  expect(built.bunReasons.some((r) => /middleware/i.test(r))).toBe(true);
 });
 
 test("static-host builds (VERCEL=1) fail with one clear line when Site.middleware covers static pages, and normal builds warn to use bloodjet start", async () => {
