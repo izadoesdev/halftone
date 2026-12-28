@@ -778,6 +778,7 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
       }
     }
     await Bun.write(dir + "/site.tsx", GOOD);
+    await rm(dir + "/style.css", { force: true });
     await rm(dir + "/src", { recursive: true, force: true });
     await rm(dir + "/api", { recursive: true, force: true });
     expect((await fetch(srv.url)).status, `recover ${item.name}`).toBe(200);

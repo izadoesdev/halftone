@@ -1942,4 +1942,49 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
     expect(store.has("ui-theme")).toBe(false);
     expect(api.get()).toBe("dark");
   });
+
+  test("auto-loads style.css beside site.tsx when Site.style is omitted across build, check, and dev; style: [] opts out", async () => {
+    const dir = makeSiteDir();
+    writeFileSync(join(dir, "style.css"), "body { background: rgb(12, 34, 56); }\n");
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        'import type { Site } from "bloodjet";',
+        'export default { pages: [{ path: "/", meta: { title: "Auto", description: "Auto" }, body: <main><h1>Auto</h1></main> }] } satisfies Site;',
+      ].join("\n"),
+    );
+
+    const built = await compile(dir);
+    expect(await built.get("/index.html")!.text()).toContain("#0c2238");
+
+    const { compileToTempDist } = await import("../src/check/check");
+    const tmp = await compileToTempDist(dir);
+    try {
+      expect(await tmp.files.get("/index.html")!.text()).toContain("#0c2238");
+      const rep = await auditSite(dir, { distDir: tmp.distDir, files: tmp.files });
+      expect(rep.errors).toBe(0);
+    } finally {
+      tmp.cleanup();
+    }
+
+    const srv = await dev(dir, 0);
+    try {
+      const devHtml = await (await fetch(srv.url)).text();
+      expect(devHtml).toContain("#0c2238");
+    } finally {
+      await srv.stop();
+    }
+
+    const optOutDir = makeSiteDir();
+    writeFileSync(join(optOutDir, "style.css"), "body { background: rgb(99, 88, 77); }\n");
+    writeFileSync(
+      join(optOutDir, "site.tsx"),
+      [
+        'import type { Site } from "bloodjet";',
+        'export default { style: [], pages: [{ path: "/", meta: { title: "None", description: "None" }, body: <main><h1>None</h1></main> }] } satisfies Site;',
+      ].join("\n"),
+    );
+    const optOutBuilt = await compile(optOutDir);
+    expect(await optOutBuilt.get("/index.html")!.text()).not.toContain("#63584d");
+  });
 });

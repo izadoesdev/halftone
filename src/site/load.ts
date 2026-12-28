@@ -211,7 +211,19 @@ export async function loadSite(
       });
       pages = [...fileRoutes.pages, ...pages];
     }
-    const site: Site & { pages: Page[] } = { ...rawSite, origin: runtime.origin, pages };
+    const defaultStyle =
+      rawSite.style === undefined &&
+      (statSync(join(resolved.srcDir, "style.css"), { throwIfNoEntry: false })?.isFile() ||
+        (resolved.srcDir !== resolved.root &&
+          statSync(join(resolved.root, "style.css"), { throwIfNoEntry: false })?.isFile()))
+        ? "style.css"
+        : undefined;
+    const site: Site & { pages: Page[] } = {
+      ...rawSite,
+      ...(defaultStyle ? { style: defaultStyle } : {}),
+      origin: runtime.origin,
+      pages,
+    };
     const routeManifest: RouteManifest | undefined = fileRoutes?.manifest;
     const rawSitePages = pages.slice(fileRoutes ? fileRoutes.pages.length : 0);
     return { ...resolved, rawSite, site, rawSitePages, ...runtime, fileRoutes, routeManifest };
