@@ -62,11 +62,8 @@ function canonicalIp(raw: string): string | null {
       .replace(/^\[|\]$/g, "")
       .split("%")[0] ?? "";
   if (!cleaned || /[\s/?#@]/.test(cleaned)) return null;
-  try {
-    const host = new URL(`http://${cleaned.includes(":") ? `[${cleaned}]` : cleaned}`).hostname;
-    if (/^(\d+\.){3}\d+$/.test(host) || /^\[[0-9a-f:]+\]$/.test(host)) return host;
-  } catch {}
-  return null;
+  const h = URL.parse(`http://${cleaned.includes(":") ? `[${cleaned}]` : cleaned}`)?.hostname;
+  return h && /^((?:\d+\.){3}\d+|\[[0-9a-f:]+\])$/.test(h) ? h : null;
 }
 
 function isPrivateIpv4(a: number, b: number, c: number): boolean {
@@ -311,27 +308,23 @@ function pinnedHttpsStream(
           resolve(new Response(null, { status, statusText: res.statusMessage, headers: resHeaders }));
           return;
         }
+        let open = true;
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             res.on("data", (chunk: Uint8Array) => {
-              controller.enqueue(chunk);
-              if (controller.desiredSize !== null && controller.desiredSize <= 0) res.pause();
+              if (open) {
+                controller.enqueue(chunk);
+                if (controller.desiredSize !== null && controller.desiredSize <= 0) res.pause();
+              }
             });
-            res.on("end", () => {
-              try {
-                controller.close();
-              } catch {}
-            });
-            res.on("error", (err) => {
-              try {
-                controller.error(err);
-              } catch {}
-            });
+            res.on("end", () => open && ((open = false), controller.close()));
+            res.on("error", (err) => open && ((open = false), controller.error(err)));
           },
           pull() {
             res.resume();
           },
           cancel() {
+            open = false;
             res.destroy();
           },
         });

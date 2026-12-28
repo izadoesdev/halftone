@@ -19,7 +19,7 @@ export interface RequestScope {
   request: Request;
   locals: Record<string, unknown>;
   cookies?: Bun.CookieMap;
-  params?: Record<string, any>;
+  params?: Record<string, string | string[]>;
   client?: ClientInfo;
   nonce?: string;
   nonceStamped?: boolean;

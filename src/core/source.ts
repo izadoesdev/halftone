@@ -7,40 +7,41 @@ export const ref = "parity";
 export const installSpec = `github:${repo}#${ref}`;
 
 const SHA40 = /^[0-9a-f]{40}$/i;
-function readGitHead(root: string): string | null {
+
+function readOptional(filePath: string): string | null {
   try {
-    let dir = resolve(root, ".git");
-    try {
-      const m = /^gitdir:\s*(.+)$/.exec(readFileSync(dir, "utf8").trim());
-      if (m) dir = resolve(root, m[1].trim());
-    } catch {}
-    const head = readFileSync(resolve(dir, "HEAD"), "utf8").trim();
-    if (SHA40.test(head)) return head;
-    const refName = /^ref:\s*(.+)$/.exec(head)?.[1].trim();
-    if (!refName) return null;
-    try {
-      const d = readFileSync(resolve(dir, refName), "utf8").trim();
-      if (SHA40.test(d)) return d;
-    } catch {}
-    for (const line of readFileSync(resolve(dir, "packed-refs"), "utf8").split(/\r?\n/)) {
-      const [sha, name] = line.split(" ");
-      if (name === refName && SHA40.test(sha)) return sha;
-    }
-  } catch {}
+    return readFileSync(filePath, "utf8");
+  } catch (err) {
+    if (/^(?:ENOENT|EISDIR|ENOTDIR)$/.test((err as NodeJS.ErrnoException)?.code ?? "")) return null;
+    throw err;
+  }
+}
+
+function readGitHead(root: string): string | null {
+  let dir = resolve(root, ".git");
+  const m = /^gitdir:\s*(.+)$/m.exec(readOptional(dir) ?? "");
+  if (m) dir = resolve(root, m[1].trim());
+  const head = readOptional(resolve(dir, "HEAD"))?.trim();
+  if (!head) return null;
+  if (SHA40.test(head)) return head;
+  const refName = /^ref:\s*(.+)$/.exec(head)?.[1].trim();
+  if (!refName) return null;
+  const loose = readOptional(resolve(dir, refName))?.trim();
+  if (loose && SHA40.test(loose)) return loose;
+  for (const line of (readOptional(resolve(dir, "packed-refs")) ?? "").split(/\r?\n/)) {
+    const [sha, name] = line.split(" ");
+    if (name === refName && SHA40.test(sha)) return sha;
+  }
   return null;
 }
 
 export function resolveInstallSpec(pkgRoot = resolve(import.meta.dir, "../.."), pkgVersion = version): string {
-  try {
-    const m = /"bloodjet@(github:[^"#\s]+#[0-9a-f]{7,40})"/i.exec(
-      readFileSync(resolve(pkgRoot, "../../bun.lock"), "utf8"),
-    );
-    if (m) return m[1];
-  } catch {}
-  try {
-    const m = /-([0-9a-f]{7,40})$/i.exec(readFileSync(resolve(pkgRoot, ".bun-tag"), "utf8").trim());
-    if (m) return `github:${repo}#${m[1]}`;
-  } catch {}
+  const lock = /"bloodjet@(github:[^"#\s]+#[0-9a-f]{7,40})"/i.exec(
+    readOptional(resolve(pkgRoot, "../../bun.lock")) ?? "",
+  );
+  if (lock) return lock[1];
+  const tag = /-([0-9a-f]{7,40})$/i.exec(readOptional(resolve(pkgRoot, ".bun-tag"))?.trim() ?? "");
+  if (tag) return `github:${repo}#${tag[1]}`;
   const sha = readGitHead(pkgRoot);
   return sha ? `github:${repo}#${sha}` : `^${pkgVersion}`;
 }

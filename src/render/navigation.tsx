@@ -160,7 +160,9 @@ function readDomState(): ResolvedState {
   if (rawParams) {
     try {
       params = JSON.parse(rawParams) as Record<string, string>;
-    } catch {}
+    } catch {
+      // Ignore malformed bloodjet-params metadata and fall back to empty params.
+    }
   }
   const p = location.pathname;
   const pathname = !basePath ? p : p === basePath ? "/" : p.startsWith(basePath + "/") ? p.slice(basePath.length) : p;

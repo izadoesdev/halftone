@@ -10,7 +10,14 @@ const CLIENT_HOOKS: Record<number, string> = {
   6: "useImperativeHandle",
 };
 const islandsCtxKey = (Islands as unknown as { __c?: string }).__c;
-const hooksOpt = options as { __h?: (comp: any, idx: number, type: number) => void; __bjHookGuard?: boolean };
+type HookComponent =
+  | {
+      context?: Record<string, { props?: { value?: unknown } }>;
+      __v?: { type?: { displayName?: string; name?: string } };
+    }
+  | null
+  | undefined;
+const hooksOpt = options as { __h?: (comp: HookComponent, idx: number, type: number) => void; __bjHookGuard?: boolean };
 let syncGuard = false,
   syncErr: Error | null = null;
 const loggedIssues = new Set<string>();
@@ -49,7 +56,7 @@ export function ensureHookGuard() {
   if (hooksOpt.__bjHookGuard) return;
   hooksOpt.__bjHookGuard = true;
   const prev = hooksOpt.__h;
-  hooksOpt.__h = (comp: any, idx: number, type: number) => {
+  hooksOpt.__h = (comp: HookComponent, idx: number, type: number) => {
     prev?.(comp, idx, type);
     const hookName = CLIENT_HOOKS[type];
     if (!hookName) return;

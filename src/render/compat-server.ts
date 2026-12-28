@@ -20,7 +20,7 @@ function assertCompatibleVNode(vnode: unknown) {
   }
 }
 
-export function renderToString(vnode: VNode<any>, context?: object): string {
+export function renderToString<P>(vnode: VNode<P>, context?: object): string {
   assertCompatibleVNode(vnode);
   const out = renderServer(vnode, context);
   if (typeof out !== "string") {
@@ -31,8 +31,8 @@ export function renderToString(vnode: VNode<any>, context?: object): string {
 
 export const renderToStaticMarkup = renderToString;
 
-export function renderToPipeableStream(
-  vnode: VNode<any>,
+export function renderToPipeableStream<P>(
+  vnode: VNode<P>,
   options?: { onShellReady?: () => void; onAllReady?: () => void; onError?: (err: unknown) => void },
 ) {
   assertCompatibleVNode(vnode);
@@ -70,8 +70,8 @@ export function renderToPipeableStream(
   };
 }
 
-export async function renderToReadableStream(
-  vnode: VNode<any>,
+export async function renderToReadableStream<P>(
+  vnode: VNode<P>,
   options?: { onError?: (err: unknown) => void },
 ): Promise<ReadableStream<Uint8Array> & { allReady: Promise<void> }> {
   assertCompatibleVNode(vnode);

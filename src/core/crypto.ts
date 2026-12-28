@@ -133,7 +133,9 @@ export async function openJson<T>(
       };
       if (parsed.exp !== undefined && Math.floor(Date.now() / 1000) >= parsed.exp) return null;
       return { data: parsed.d, exp: parsed.exp, rotated: i > 0 };
-    } catch {}
+    } catch {
+      // Try next rotated key when AES-GCM authentication or JSON parsing fails.
+    }
   }
   return null;
 }
