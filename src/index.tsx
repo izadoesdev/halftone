@@ -317,7 +317,7 @@ export interface Site {
   layout?: Layout;
   /** Runs around pages (static and live), their .md twins, llms.txt, and API endpoints. Pass { match, handle } to scope to specific paths. */
   middleware?: MiddlewareConfig;
-  /** Optional native observability (evlog, OpenTelemetry, onError, health probes, client vitals). */
+  /** Optional native observability (evlog, onError, health probes, client vitals). */
   observability?: boolean | ObservabilityConfig;
   /** Mount path prefix starting with "/" and without a trailing slash (e.g. "/app"). */
   basePath?: string;
