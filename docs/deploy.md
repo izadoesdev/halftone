@@ -30,6 +30,6 @@ docker run -p 4381:4381 my-app
 
 | Setting | Behavior |
 | --- | --- |
-| Proxies, CDN & `basePath` | Set `Site.trustProxy` (hop count `1`, header name like `"cf-connecting-ip"`, or CIDRs — never `true`). Forward `Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-For` on nginx (Caddy does this automatically). Set `Site.assetPrefix` for CDNs and `Site.basePath` (e.g. `"/app"`) for subpath mounts. |
+| Proxies, CDN & `basePath` | Set `Site.trustProxy` (hop count `1`, header name like `"cf-connecting-ip"`, or CIDRs — never `true`). Forward `Host`, `X-Forwarded-Proto`, `X-Forwarded-For` on nginx (Caddy does this automatically). `X-Forwarded-Host` and `Forwarded` are ignored, because many proxies pass a visitor's own copy through; if yours overwrites them, set `{ hops: 1, host: true }` or `{ hops: 1, header: "forwarded" }`. Set `Site.assetPrefix` for CDNs and `Site.basePath` (e.g. `"/app"`) for subpath mounts. |
 | Budgets & health | Set `Site.limits` (`{ js, transfer, body }`) to cap JS, Brotli transfer, or request body bytes. `GET <basePath>/_bloodjet/health` returns `200 ok` (bypasses middleware) and `503` on `SIGTERM`/`SIGINT` while draining (`SHUTDOWN_DRAIN_DELAY_MS`, `SHUTDOWN_TIMEOUT_MS` default `15000`). Use `REUSE_PORT=1` on Linux for rolling restarts. |
 | Asset skew | Replaced `/_bloodjet/*` assets stay in `.bloodjet-cache/prev-assets/` (`PREVIOUS_ASSETS_DIR`, `PREV_ASSETS_TTL_HOURS` default `24`) and serve `immutable` to open tabs. |

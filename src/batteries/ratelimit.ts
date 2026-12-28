@@ -119,11 +119,7 @@ export function clientIp(req: Request, opts?: ClientIpOptions): string {
     typeof trustProxy === "string"
       ? [req.headers.get(trustProxy) ?? ""]
       : trustProxy
-        ? (req.headers.get("x-forwarded-for")?.split(",") ??
-          req.headers
-            .get("forwarded")
-            ?.split(",")
-            .map((part) => /(?:^|;)\s*for=("[^"]*"|[^;\s,]+)/i.exec(part)?.[1] ?? ""))
+        ? req.headers.get("x-forwarded-for")?.split(",")
         : null;
   const hops =
     typeof trustProxy === "string" || trustProxy === true
