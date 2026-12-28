@@ -436,7 +436,8 @@ describe("bloodjet/realtime floods, size limits, backpressure, sleeping laptop &
         const maxMsgs = process.platform === "win32" ? 2500 : 400;
         for (let i = 0; i < maxMsgs && closedCount === 0; i++) {
           await ch.publish({ id: "1" }, { pad: big });
-          if (i % 10 === 0) await Bun.sleep(1);
+          // Both readers share this process, so let the fast one read before sending more.
+          expect((await fast.nextJson()).d.pad.length).toBe(big.length);
         }
         await Bun.sleep(60);
         expect(closedCount).toBeGreaterThanOrEqual(1);
