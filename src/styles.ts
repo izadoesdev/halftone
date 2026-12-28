@@ -48,10 +48,22 @@ export interface StyleCache {
   compilers: Map<string, { sig: string; deps: string[]; compile: TailwindCompiler }>;
   fonts: Map<string, Promise<ResolvedFont>>;
   assets: Map<string, CssAssetCacheEntry>;
+  serverStyles: Map<
+    string,
+    { sig: string; isIsland: boolean; imports: string[]; siteCss: string[]; moduleCss: string[] }
+  >;
+  moduleClasses: Map<string, { sig: string; classes: string[] }>;
 }
 
 export function createStyleCache(): StyleCache {
-  return { tokens: new Map(), compilers: new Map(), fonts: new Map(), assets: new Map() };
+  return {
+    tokens: new Map(),
+    compilers: new Map(),
+    fonts: new Map(),
+    assets: new Map(),
+    serverStyles: new Map(),
+    moduleClasses: new Map(),
+  };
 }
 
 export function escapeInlineCss(css: string): string {
@@ -609,7 +621,12 @@ export async function processCssFile(
 }
 
 /** Discover plain `.css` imported by `site.tsx` and server `.module.css` in post-order DFS. */
-export async function discoverServerStyles(entry: string, assets: Record<string, string>) {
+function fileSig(filePath: string): string | undefined {
+  const st = statSync(filePath, { bigint: true, throwIfNoEntry: false });
+  return st?.isFile() ? `${st.ino}:${st.size}:${st.mtimeNs}` : undefined;
+}
+
+export async function discoverServerStyles(entry: string, assets: Record<string, string>, cache?: StyleCache) {
   const siteCss: string[] = [];
   const moduleCss: string[] = [];
   const visitedFiles = new Set<string>();
@@ -620,49 +637,56 @@ export async function discoverServerStyles(entry: string, assets: Record<string,
   async function walk(filePath: string, isEntry: boolean) {
     if (visitedFiles.has(filePath)) return;
     visitedFiles.add(filePath);
-    let source: string;
-    try {
-      source = assets[filePath] ?? (await Bun.file(filePath).text());
-    } catch {
-      return;
-    }
-    if (!isEntry && /\b(?:island|enhance)\s*\(\s*import\.meta\b/.test(source)) return;
-    let imports: { path: string }[];
-    try {
-      imports = transpiler.scanImports(source);
-    } catch {
-      return;
-    }
-
-    const baseDir = dirname(filePath);
-    const localModules: string[] = [];
-    for (const imp of imports) {
-      if (!imp.path.startsWith(".") && !imp.path.startsWith("/")) continue;
-      if (imp.path.endsWith(".module.css")) {
-        const modPath = resolve(baseDir, imp.path);
-        if (assets[modPath] !== undefined || statSync(modPath, { throwIfNoEntry: false })?.isFile()) {
-          localModules.push(modPath);
-        }
-      } else if (imp.path.endsWith(".css")) {
-        if (isEntry) {
-          const cssPath = resolve(baseDir, imp.path);
-          const exists = assets[cssPath] !== undefined || statSync(cssPath, { throwIfNoEntry: false })?.isFile();
-          if (exists && !seenSiteCss.has(cssPath)) {
-            seenSiteCss.add(cssPath);
-            siteCss.push(cssPath);
-          }
-        }
-      } else {
-        try {
-          const nextPath = Bun.resolveSync(imp.path, baseDir);
-          if (!IN_NODE_MODULES.test(nextPath) && /\.[cm]?[jt]sx?$/.test(nextPath)) {
-            await walk(nextPath, false);
-          }
-        } catch {}
+    const sig = assets[filePath] === undefined ? fileSig(filePath) : undefined;
+    const norm = filePath.replaceAll("\\", "/");
+    let rec = sig && cache?.serverStyles.get(norm)?.sig === sig ? cache.serverStyles.get(norm) : undefined;
+    if (!rec) {
+      let source: string;
+      try {
+        source = assets[filePath] ?? (await Bun.file(filePath).text());
+      } catch {
+        return;
       }
+      const isIsland = /\b(?:island|enhance)\s*\(\s*import\.meta\b/.test(source);
+      const nextImports: string[] = [],
+        localSiteCss: string[] = [],
+        localModules: string[] = [];
+      let imports: { path: string }[] = [];
+      try {
+        imports = transpiler.scanImports(source);
+      } catch {}
+      const baseDir = dirname(filePath);
+      for (const imp of imports) {
+        if (!imp.path.startsWith(".") && !imp.path.startsWith("/")) continue;
+        if (imp.path.endsWith(".module.css")) {
+          const modPath = resolve(baseDir, imp.path);
+          if (assets[modPath] !== undefined || statSync(modPath, { throwIfNoEntry: false })?.isFile())
+            localModules.push(modPath);
+        } else if (imp.path.endsWith(".css")) {
+          const cssPath = resolve(baseDir, imp.path);
+          if (assets[cssPath] !== undefined || statSync(cssPath, { throwIfNoEntry: false })?.isFile())
+            localSiteCss.push(cssPath);
+        } else {
+          try {
+            const nextPath = Bun.resolveSync(imp.path, baseDir);
+            if (!IN_NODE_MODULES.test(nextPath) && /\.[cm]?[jt]sx?$/.test(nextPath)) nextImports.push(nextPath);
+          } catch {}
+        }
+      }
+      rec = { sig: sig ?? "", isIsland, imports: nextImports, siteCss: localSiteCss, moduleCss: localModules };
+      if (sig && cache) cache.serverStyles.set(norm, rec);
     }
+    if (!isEntry && rec.isIsland) return;
+    if (isEntry)
+      for (const cssPath of rec.siteCss) {
+        if (!seenSiteCss.has(cssPath)) {
+          seenSiteCss.add(cssPath);
+          siteCss.push(cssPath);
+        }
+      }
+    for (const nextPath of rec.imports) await walk(nextPath, false);
     // Push this module's CSS modules after all imported dependencies (prevents Vite #3924 inversion).
-    for (const modPath of localModules) {
+    for (const modPath of rec.moduleCss) {
       if (!seenModules.has(modPath)) {
         seenModules.add(modPath);
         moduleCss.push(modPath);
@@ -673,12 +697,20 @@ export async function discoverServerStyles(entry: string, assets: Record<string,
   await walk(entry, true);
   const moduleClasses = new Map<string, string[]>();
   for (const modPath of moduleCss) {
+    const sig = fileSig(modPath);
+    const norm = modPath.replaceAll("\\", "/");
+    const hit = sig && cache?.moduleClasses.get(norm)?.sig === sig ? cache.moduleClasses.get(norm) : undefined;
+    if (hit) {
+      moduleClasses.set(modPath, hit.classes);
+      continue;
+    }
     try {
       const mod = (await import(modPath)) as { default?: Record<string, string> };
       const values = Object.values(mod.default ?? mod).filter(
         (val): val is string => typeof val === "string" && val.length > 0,
       );
       moduleClasses.set(modPath, values);
+      if (sig && cache) cache.moduleClasses.set(norm, { sig, classes: values });
     } catch {
       moduleClasses.set(modPath, []);
     }
@@ -1102,7 +1134,7 @@ export async function createPageStyles(options: {
   const hasLocalImports = Boolean(options.siteEntry && /(?:from|import)\s+["']\./.test(entryText));
   const discovered =
     hasLocalImports && options.siteEntry
-      ? await discoverServerStyles(options.siteEntry, assets)
+      ? await discoverServerStyles(options.siteEntry, assets, options.getCache())
       : { siteCss: [] as string[], moduleCss: [] as string[], moduleClasses: new Map<string, string[]>() };
   const sitePaths = [...discovered.siteCss, ...asStyleList(site.style).map(options.resolveStyle)];
   const checkedVars = new Set<string>();

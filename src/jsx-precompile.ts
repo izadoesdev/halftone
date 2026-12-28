@@ -911,6 +911,18 @@ export function precompileJsx(source: string, isTsx: boolean): string | null {
 
 const PLUGIN_KEY = Symbol.for("bloodjet.jsxPrecompile");
 
+const precompileCache = ((globalThis as Record<symbol, Map<string, { raw: string; out: string | null }>>)[
+  Symbol.for("bloodjet.jsxPrecompileCache")
+] ??= new Map());
+export function precompileJsxCached(file: string, raw: string): string | null {
+  const hit = precompileCache.get(file);
+  if (hit && hit.raw === raw) return hit.out;
+  const out = precompileJsx(raw, file.endsWith(".tsx"));
+  if (precompileCache.size >= 2000) precompileCache.clear();
+  precompileCache.set(file, { raw, out });
+  return out;
+}
+
 export function jsxPrecompilePlugin(): Bun.BunPlugin {
   return {
     name: "bloodjet-jsx-precompile",
@@ -919,7 +931,7 @@ export function jsxPrecompilePlugin(): Bun.BunPlugin {
         const isTsx = args.path.endsWith(".tsx");
         const source = await Bun.file(args.path).text();
         if (/[\\/]node_modules[\\/]/.test(args.path)) return { contents: source, loader: isTsx ? "tsx" : "jsx" };
-        const compiled = precompileJsx(source, isTsx);
+        const compiled = precompileJsxCached(args.path, source);
         return compiled === null
           ? { contents: source, loader: isTsx ? "tsx" : "jsx" }
           : { contents: compiled, loader: "js" };

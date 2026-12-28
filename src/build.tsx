@@ -573,8 +573,16 @@ export const createBuildCache = () => ({
   styles: undefined as import("./styles").StyleCache | undefined,
   routeTypesKey: "",
   assets: "",
+  clientExports: new Map<string, { exportName: string; wantsProps?: boolean }>(),
+  socialImage: undefined as Manifest["socialImage"],
+  lastNav: undefined as { url: string; bundle: Bundle } | undefined,
 });
 type BuildCache = ReturnType<typeof createBuildCache>;
+export type LazyBuild = {
+  remaining: Set<string>;
+  ensurePage: (output: string) => Promise<void>;
+  finish: (isCancelled: () => boolean) => Promise<boolean>;
+};
 
 const withNewline = (s: string) => (s.endsWith("\n") ? s : s + "\n");
 const textBlob = (s: string, type?: string) => (type ? new Blob([s], { type }) : new Blob([s]));
@@ -587,25 +595,23 @@ export async function compile(
     ssrChanged,
     report,
     fast,
+    loadedOut,
+    priorityPaths,
+    lazyOut,
   }: {
     cache?: BuildCache;
     changed?: ReadonlySet<string>;
     ssrChanged?: ReadonlySet<string>;
     report?: boolean;
     fast?: boolean;
+    loadedOut?: { value?: Awaited<ReturnType<typeof loadSite>> };
+    priorityPaths?: ReadonlySet<string>;
+    lazyOut?: { value?: LazyBuild };
   } = {},
 ): Promise<Files> {
-  const {
-    root,
-    entry: siteEntry,
-    srcDir,
-    routesDir,
-    site,
-    config,
-    preview,
-    mwMatches,
-    fileRoutes,
-  } = await loadSite(directory, !!cache);
+  const loadedSite = await loadSite(directory, !!cache);
+  if (loadedOut) loadedOut.value = loadedSite;
+  const { root, entry: siteEntry, srcDir, routesDir, site, config, preview, mwMatches, fileRoutes } = loadedSite;
   const valMod = await import("./validate");
   if (siteEntry) valMod.validateSiteKeys((await import(siteEntry)).default, siteEntry, Boolean(routesDir));
   const mwProtects = Boolean(site.middleware && !isPublicMiddleware(site.middleware));
@@ -1183,190 +1189,35 @@ export async function compile(
     (output.includes("[") ? patterns : files).set(output, built.blob);
   };
   const homeEntry = validatedPages.find((v) => v.output === "/index.html");
-  if (homeEntry) await buildPage(homeEntry);
-  await mapPool(homeEntry ? validatedPages.filter((v) => v !== homeEntry) : validatedPages, maxConcurrency, buildPage);
-  const autoClients = [...registeredClients.values()].filter(
-    (c) =>
-      siteRelPath(root, c.path) !== null ||
-      (c.owner !== undefined && siteRelPath(root, c.owner) !== null) ||
-      (c.builtin === "realtime" && Boolean(site.realtime)),
-  );
-  const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
-  const needsAuto = autoClients.length > 0 && (siteHasLive || hasAnyPersonal);
-  if (sharedQueue.size > 0 || (!cache && needsAuto)) {
-    const nav = !!site.navigation;
-    const byKey = new Map<string, string[]>();
-    const sharedTw: TailwindTracker = { value: false, deps: new Set() };
-    const sharedCssAssets: import("./styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
-    const sharedOpts: BundleOptions = {
-      ...bundleOptions,
-      plugins: [createCssPlugin(sharedTw, sharedCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
-      usedTailwind: sharedTw,
-    };
-    const entries: MultiEntry[] = [...sharedQueue.entries()].map(([key, item]) => {
-      const entry = `${root}/.bloodjet.${item.id}.js`;
-      return { key, entry, code: bootstrap(entry, item.clients, item.live, undefined, nav) };
-    });
-    const autoKeys: string[] = [];
-    if (!cache && needsAuto) {
-      await resolveClientExports(root, autoClients);
-      for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
-        const key = islandKey(root, undefined, path, mode, suffix);
-        const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
-        autoKeys.push(key);
-        entries.push({
-          key: "isl:" + key,
-          entry: entryFile,
-          code: bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key], nav),
-        });
+  let routeTypesDone = false;
+  const emitRouteTypes = async () => {
+    if (routeTypesDone) return;
+    routeTypesDone = true;
+    if (routesDir || legacyEps.length > 0) {
+      const { writeRouteTypes } = await import("./typegen");
+      const typePaths = [
+        ...(fileRoutes?.manifest.routes
+          .filter((r) => r.kind !== "error")
+          .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
+        ...legacyEps.map((e) => ({ path: e.routePath, kind: "endpoint" as const })),
+        ...site.pages.map((p) => ({
+          path: p.path,
+          kind: "page" as const,
+          slash: isExactLivePage(site, p) ? p.path.endsWith("/") : config.trailingSlash,
+        })),
+      ];
+      const typesKey = JSON.stringify([typePaths, config.basePath, config.trailingSlash]);
+      if (!before || before.routeTypesKey !== typesKey) {
+        await writeRouteTypes(root, typePaths, { basePath: config.basePath, trailingSlash: config.trailingSlash });
+        if (cache) cache.routeTypesKey = typesKey;
       }
+      if (next) next.routeTypesKey = typesKey;
     }
-    if (entries.length === 1) {
-      const only = entries[0]!;
-      const built = await bundle(only.entry, assets, only.code, false, sharedOpts, root);
-      for (const [u, f] of built.files) files.set(u, f);
-      byKey.set(only.key, built.urls);
-    } else {
-      const built = await bundleMulti(entries, assets, false, sharedOpts, root);
-      for (const [u, f] of built.files) files.set(u, f);
-      for (const [k, urls] of built.byKey) byKey.set(k, urls);
-    }
-    if (autoKeys.length > 0) {
-      const islandMap: Record<string, string[]> = {};
-      for (const key of autoKeys) {
-        const urls = byKey.get("isl:" + key);
-        if (urls) islandMap[key] = urls;
-      }
-      manifest.islands = islandMap;
-    }
-    for (const [assetPath, blob] of sharedCssAssets.files) files.set(assetPath, blob);
-    for (const [output, info] of pendingJs) {
-      const realUrls = byKey.get(info.key)!;
-      const jsOnly = realUrls.filter((u) => u.endsWith(".js"));
-      if (navBuild && jsOnly.length) routeJsUrls.set(output, jsOnly);
-      const entryJs = jsOnly[0]!;
-      const cssOnly = realUrls.filter((u) => u.endsWith(".css"));
-      const inlinedCss = cssOnly.length ? await inlineCssFor(cssOnly) : undefined;
-      const cssTags = cssOnly
-        .map((u) =>
-          inlinedCss?.[u] !== undefined
-            ? `<style data-bloodjet-css="${u}">${inlinedCss[u]}</style>`
-            : `<link rel="stylesheet" href="${u}">`,
-        )
-        .join("");
-      const preloadTags = jsOnly
-        .filter((u) => u !== entryJs)
-        .map((u) => `<link rel="modulepreload" fetchpriority="low" href="${u}">`)
-        .join("");
-      const store = output.includes("[") ? patterns : files;
-      const blob = store.get(output);
-      if (blob) {
-        let html = await blob.text();
-        const ph = info.placeholder;
-        const scriptTag = `<script type="module" fetchpriority="low" src="${entryJs}"></script>${preloadTags}`;
-        const preloadTag = `<link rel="modulepreload" fetchpriority="low" href="${entryJs}">${preloadTags}`;
-        html = html
-          .replace(`<link rel="stylesheet" href="${info.cssPlaceholder}">`, () => cssTags)
-          .replace(`<script type="module" fetchpriority="low" src="${ph}"></script>`, () => scriptTag)
-          .replace(`<link rel="modulepreload" fetchpriority="low" href="${ph}">`, () => preloadTag)
-          .replaceAll(ph, entryJs);
-        store.set(output, new Blob([html], { type: "text/html;charset=utf-8" }));
-      }
-      const route = manifest.routes[output];
-      if (route) {
-        const cIdx = route.urls.indexOf(info.cssPlaceholder);
-        if (cIdx !== -1) route.urls.splice(cIdx, 1, ...cssOnly);
-        if (inlinedCss) route.inlineCss = { ...route.inlineCss, ...inlinedCss };
-        const idx = route.urls.indexOf(info.placeholder);
-        if (idx !== -1) route.urls.splice(idx, 1, ...jsOnly);
-      }
-      paths.set(output, info.inlineBytes);
-      if (jsOnly.length) prodJsSeeds.set(output, jsOnly.map(toLocalKey));
-    }
-  }
-  for (const key of inlinedCssKeys) {
-    if (!externalCssKeys.has(key)) {
-      files.delete(key);
-      files.delete(`${key}.map`);
-    }
-  }
-
-  if (!validatedPages.some((v) => v.output === "/index.html")) throw new Error("The site needs a home page at /");
-  if (routesDir || legacyEps.length > 0) {
-    const { writeRouteTypes } = await import("./typegen");
-    const typePaths = [
-      ...(fileRoutes?.manifest.routes
-        .filter((r) => r.kind !== "error")
-        .map((r) => ({ path: r.id, kind: r.kind as "page" | "endpoint" })) ?? []),
-      ...legacyEps.map((e) => ({ path: e.routePath, kind: "endpoint" as const })),
-      ...site.pages.map((p) => ({
-        path: p.path,
-        kind: "page" as const,
-        slash: isExactLivePage(site, p) ? p.path.endsWith("/") : config.trailingSlash,
-      })),
-    ];
-    const typesKey = JSON.stringify([typePaths, config.basePath, config.trailingSlash]);
-    if (!before || before.routeTypesKey !== typesKey) {
-      await writeRouteTypes(root, typePaths, { basePath: config.basePath, trailingSlash: config.trailingSlash });
-    }
-    if (next) next.routeTypesKey = typesKey;
-  }
-  if (navBuild) {
+  };
+  let partialNavId = "";
+  let partialNavUrl = "";
+  const compileNavBundle = async (navRoutes: unknown) => {
     const navCfg = typeof site.navigation === "object" ? site.navigation : {};
-    const routeSets: string[][] = [];
-    const routeSizes: number[] = [];
-    const setIndex = new Map<string, number>();
-    const routeMap: Record<string, number> = {};
-    const liveRoutes: string[] = [];
-    const liveScriptMap: Record<string, number> = {};
-    const normRoute = (routePath: string) =>
-      config.basePath +
-      (routePath === "/"
-        ? "/"
-        : config.trailingSlash
-          ? routePath.endsWith("/")
-            ? routePath
-            : routePath + "/"
-          : routePath.replace(/\/$/, ""));
-    const addScriptSet = (jsList: string[]) => {
-      const sk = JSON.stringify(jsList);
-      let idx = setIndex.get(sk);
-      if (idx === undefined) {
-        idx = routeSets.length;
-        setIndex.set(sk, idx);
-        routeSets.push(jsList);
-        const entryBlob = files.get(toLocalKey(jsList[0]!));
-        routeSizes.push(entryBlob ? Math.round(entryBlob.size / 3.5) : 4096);
-      }
-      return idx;
-    };
-    let staticCount = 0;
-    for (const { page, output } of validatedPages) {
-      if (errorOutputs.has(output)) continue;
-      const np = normRoute(page.path);
-      const jsList = routeJsUrls.get(output);
-      const isStaticOrShared =
-        !output.includes("[") &&
-        !manifest.routes[output]?.personal &&
-        (!page.render || !!page.revalidate) &&
-        !mwMatches?.(page.path);
-      if (isStaticOrShared) {
-        if (staticCount < 256) {
-          routeMap[np] = jsList?.length ? addScriptSet(jsList) : -1;
-          staticCount++;
-        }
-      } else if (liveRoutes.length < 128) {
-        liveRoutes.push(np);
-        if (jsList?.length && !output.includes("[")) liveScriptMap[np] = addScriptSet(jsList);
-      }
-    }
-    const navRoutes = {
-      s: routeSets,
-      r: routeMap,
-      z: routeSizes,
-      ...(liveRoutes.length ? { l: liveRoutes } : {}),
-      ...(Object.keys(liveScriptMap).length ? { ls: liveScriptMap } : {}),
-    };
     const navOpts = {
       basePath: config.basePath || undefined,
       prefetch: navCfg.prefetch,
@@ -1396,411 +1247,721 @@ export async function compile(
     next?.bundles.set(navKey, builtNav);
     for (const [u, f] of builtNav.files) files.set(u, f);
     const navUrl = builtNav.urls.find((u) => u.endsWith(".js"))!;
-    navBuild.navUrl = navUrl;
-    const navLocal = toLocalKey(navUrl);
-    for (const output of paths.keys()) {
-      const list = prodJsSeeds.get(output);
-      if (list) list.push(navLocal);
-      else prodJsSeeds.set(output, [navLocal]);
-    }
-    const parts: string[] = [navUrl];
-    for (const k of [...files.keys(), ...patterns.keys()].sort()) {
-      const f = files.get(k) ?? patterns.get(k)!;
-      parts.push(k + ":" + (k.endsWith(".html") ? hash(await f.text()) : f.size));
-    }
-    const buildId = hash(parts.join("|"));
-    manifest.buildId = buildId;
-    manifest.navUrl = navUrl;
-    for (const map of [files, patterns]) {
+    if (next) next.lastNav = { url: navUrl, bundle: builtNav };
+    if (cache) cache.lastNav = { url: navUrl, bundle: builtNav };
+    return navUrl;
+  };
+  const stampNavHtml = async (
+    maps: readonly Files[],
+    buildId: string,
+    navUrl: string,
+    prevId = "",
+    prevUrl = "",
+    onlyOutputs?: ReadonlySet<string>,
+  ) => {
+    for (const map of maps) {
       for (const [k, f] of map) {
-        if (!k.endsWith(".html")) continue;
+        if (!k.endsWith(".html") || (onlyOutputs && !onlyOutputs.has(k))) continue;
         const txt = await f.text();
-        if (txt.includes(NAV_BUILD_TOKEN) || txt.includes(NAV_URL_TOKEN)) {
-          const nextTxt = txt.replaceAll(NAV_BUILD_TOKEN, buildId).replaceAll(NAV_URL_TOKEN, navUrl);
+        if (
+          txt.includes(NAV_BUILD_TOKEN) ||
+          txt.includes(NAV_URL_TOKEN) ||
+          (prevId && prevId !== buildId && txt.includes(prevId)) ||
+          (prevUrl && prevUrl !== navUrl && txt.includes(prevUrl))
+        ) {
+          let nextTxt = txt.replaceAll(NAV_BUILD_TOKEN, buildId).replaceAll(NAV_URL_TOKEN, navUrl);
+          if (prevId && prevId !== buildId) nextTxt = nextTxt.replaceAll(prevId, buildId);
+          if (prevUrl && prevUrl !== navUrl) nextTxt = nextTxt.replaceAll(prevUrl, navUrl);
           map.set(k, new Blob([nextTxt], { type: "text/html;charset=utf-8" }));
         }
       }
     }
-  }
-
-  if (site.markdown !== false) {
-    const { htmlToMarkdown, stripAgentOnlyHtml } = await import("./markdown");
-    const mdFrontmatter = typeof site.markdown === "object" && !!site.markdown.frontmatter;
-    const llmsPages: import("./llms").LlmsPageEntry[] = [];
-    const mdCount = validatedPages.filter((v) => !errorOutputs.has(v.output) && !v.output.includes("[")).length;
-    let mdDirty = !before || before.markdown.size !== mdCount;
-    for (const { page, output } of validatedPages) {
-      if (errorOutputs.has(output) || output.includes("[")) continue;
-      const htmlBlob = files.get(output);
-      if (!htmlBlob) continue;
-      const contentSig = next?.pages.get(output)?.contentSig;
-      const cachedMd = before && contentSig ? before.markdown.get(output) : undefined;
-      if (cachedMd && cachedMd.sig === contentSig && page.markdown !== false && !page.render) {
-        const twinPath = toMarkdownPath(page.path);
-        if (!files.has(twinPath)) files.set(twinPath, textBlob(cachedMd.md, "text/markdown; charset=utf-8"));
-        if (cachedMd.llms) llmsPages.push(cachedMd.llms);
-        next?.markdown.set(output, cachedMd);
-        continue;
-      }
-      mdDirty = true;
-      const rawHtml = await htmlBlob.text();
-      const resolved = resolvePageMeta(site, page, config);
-      if (page.markdown !== false && !isNoindex(resolved, false, false) && !page.render) {
-        const canonical = (site.origin ? site.origin.replace(/\/+$/, "") : "") + config.basePath + page.path;
-        const mdText =
-          typeof page.markdown === "string"
-            ? withNewline(page.markdown)
-            : typeof page.markdown === "function"
-              ? withNewline(await page.markdown({ path: page.path, html: rawHtml, params: {} }))
-              : htmlToMarkdown(rawHtml, {
-                  title: resolved.title,
-                  description: resolved.description,
-                  canonicalUrl: canonical,
-                  frontmatter: mdFrontmatter,
-                });
-        const twinPath = toMarkdownPath(page.path);
-        if (!files.has(twinPath)) files.set(twinPath, textBlob(mdText, "text/markdown; charset=utf-8"));
-        let llmsEntry: import("./llms").LlmsPageEntry | undefined;
-        if (
-          site.llms !== false &&
-          page.llms !== false &&
-          !preview &&
-          (!mwProtects || !mwMatches || !mwMatches(page.path))
-        ) {
-          const pLlms = typeof page.llms === "object" ? page.llms : undefined;
-          llmsEntry = {
-            path: page.path,
-            title: resolved.title || page.path,
-            description: mwProtects ? undefined : (pLlms?.description ?? resolved.description),
-            section: pLlms?.section,
-            markdown: mdText,
-            canonicalUrl: canonical,
-          };
-          llmsPages.push(llmsEntry);
-        }
-        if (next && contentSig) next.markdown.set(output, { sig: contentSig, md: mdText, llms: llmsEntry });
-      }
-      if (rawHtml.includes("data-ai-only")) {
-        files.set(output, textBlob(stripAgentOnlyHtml(rawHtml), "text/html;charset=utf-8"));
-      }
+  };
+  const doneMd = new Map<string, { llms?: import("./llms").LlmsPageEntry; dirty: boolean }>();
+  let mdModPromise: Promise<typeof import("./markdown")> | undefined;
+  const getMdMod = () => (mdModPromise ??= import("./markdown"));
+  const mdFrontmatter = typeof site.markdown === "object" && !!site.markdown.frontmatter;
+  const processPageMarkdown = async ({ page, output }: (typeof validatedPages)[number]) => {
+    if (site.markdown === false || errorOutputs.has(output) || output.includes("[")) return undefined;
+    const prev = doneMd.get(output);
+    if (prev) return prev;
+    const htmlBlob = files.get(output);
+    if (!htmlBlob) return undefined;
+    const contentSig = next?.pages.get(output)?.contentSig;
+    const cachedMd = before && contentSig ? before.markdown.get(output) : undefined;
+    if (cachedMd && cachedMd.sig === contentSig && page.markdown !== false && !page.render) {
+      const twinPath = toMarkdownPath(page.path);
+      if (!files.has(twinPath)) files.set(twinPath, textBlob(cachedMd.md, "text/markdown; charset=utf-8"));
+      next?.markdown.set(output, cachedMd);
+      const res = { llms: cachedMd.llms, dirty: false };
+      doneMd.set(output, res);
+      return res;
     }
-    if (site.llms !== false && llmsPages.length > 0 && !preview) {
-      const llmsCfg = typeof site.llms === "object" ? site.llms : undefined;
-      const includeFull = mwProtects ? llmsCfg?.full === true : llmsCfg?.full !== false;
-      if (!mdDirty && before?.llmsTxt) {
-        if (!files.has("/llms.txt")) files.set("/llms.txt", before.llmsTxt);
-        if (includeFull && before.llmsFullTxt && !files.has("/llms-full.txt")) {
-          files.set("/llms-full.txt", before.llmsFullTxt);
-        }
-        if (next) {
-          next.llmsTxt = before.llmsTxt;
-          next.llmsFullTxt = before.llmsFullTxt;
-        }
-      } else {
-        const { generateLlmsFullTxt, generateLlmsTxt } = await import("./llms");
-        const siteMeta = resolveMetadata({ layers: [site.meta] });
-        if (!files.has("/llms.txt")) {
-          const blob = textBlob(
-            generateLlmsTxt({
-              title: llmsCfg?.title ?? (siteMeta.title || "Site"),
-              description: mwProtects ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
-              origin: site.origin,
-              basePath: config.basePath,
-              pages: llmsPages,
-              config: { ...llmsCfg, full: includeFull },
-            }),
-            "text/plain; charset=utf-8",
-          );
-          files.set("/llms.txt", blob);
-          if (next) next.llmsTxt = blob;
-        }
-        if (includeFull && !files.has("/llms-full.txt")) {
-          const fullTxt = generateLlmsFullTxt(llmsPages);
-          const maxFull = llmsCfg?.maxFullBytes ?? 1_048_576;
-          const fullBytes = Buffer.byteLength(fullTxt);
-          if (maxFull > 0 && fullBytes > maxFull) {
-            const mb = (fullBytes / 1_048_576).toFixed(2);
-            console.warn(
-              `[bloodjet] /llms-full.txt is ${mb} MiB (${fullBytes} B > ${maxFull} B). ` +
-                `Set llms: { full: false } or exclude large sections with page.llms: false.`,
-            );
-          }
-          const fullBlob = textBlob(fullTxt, "text/plain; charset=utf-8");
-          files.set("/llms-full.txt", fullBlob);
-          if (next) next.llmsFullTxt = fullBlob;
-        }
-      }
-    }
-  }
-  if (site.manifest && !files.has("/manifest.webmanifest"))
-    files.set(
-      "/manifest.webmanifest",
-      textBlob(serializeManifest(site.manifest, config), "application/manifest+json;charset=utf-8"),
-    );
-
-  let originUrl: URL | undefined;
-  if (site.origin) {
-    originUrl = URL.parse(site.origin) ?? undefined;
-    if (!originUrl || !/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href)
-      throw new Error("Expected an HTTP(S) origin");
-  }
-  if (originUrl) {
-    const origin = originUrl.origin;
-    let hasSitemap = files.has("/sitemap.xml");
-    if (!hasSitemap && site.sitemap !== false) {
-      const entries: SitemapEntry[] = [];
-      for (const { page, output: out } of validatedPages) {
-        if (errorOutputs.has(out) || page.sitemap === false) continue;
-        const resolved = resolvePageMeta(site, page, config);
-        if (isNoindex(resolved, false, false)) continue;
-        const imgs: string[] = [...(page.sitemap?.images ?? [])];
-        const built = files.get(out);
-        if (built)
-          for (const m of (await built.text()).matchAll(/<meta\s+property="og:image"\s+content="([^"]+)"/g))
-            if (/^https?:\/\//i.test(m[1])) imgs.push(m[1]);
-        const languages = resolved.alternates?.languages;
-        if (page.path.includes("[")) {
-          if (page.sitemap?.params) {
-            for (const row of await page.sitemap.params()) {
-              entries.push({
-                path: expandRoutePattern(page.path, row),
-                lastmod: row.lastmod ?? page.sitemap.lastmod,
-                images: row.images ? [...imgs, ...row.images] : imgs.length ? imgs : undefined,
-                languages,
-                exact: isExactLivePage(site, page),
+    const { htmlToMarkdown, stripAgentOnlyHtml } = await getMdMod();
+    const rawHtml = await htmlBlob.text();
+    const resolved = resolvePageMeta(site, page, config);
+    let llmsEntry: import("./llms").LlmsPageEntry | undefined;
+    if (page.markdown !== false && !isNoindex(resolved, false, false) && !page.render) {
+      const canonical = (site.origin ? site.origin.replace(/\/+$/, "") : "") + config.basePath + page.path;
+      const mdText =
+        typeof page.markdown === "string"
+          ? withNewline(page.markdown)
+          : typeof page.markdown === "function"
+            ? withNewline(await page.markdown({ path: page.path, html: rawHtml, params: {} }))
+            : htmlToMarkdown(rawHtml, {
+                title: resolved.title,
+                description: resolved.description,
+                canonicalUrl: canonical,
+                frontmatter: mdFrontmatter,
               });
-            }
-          }
-          continue;
-        }
-        entries.push({
+      const twinPath = toMarkdownPath(page.path);
+      if (!files.has(twinPath)) files.set(twinPath, textBlob(mdText, "text/markdown; charset=utf-8"));
+      if (
+        site.llms !== false &&
+        page.llms !== false &&
+        !preview &&
+        (!mwProtects || !mwMatches || !mwMatches(page.path))
+      ) {
+        const pLlms = typeof page.llms === "object" ? page.llms : undefined;
+        llmsEntry = {
           path: page.path,
-          lastmod: page.sitemap?.lastmod,
-          images: imgs.length ? imgs : undefined,
-          languages,
-          exact: isExactLivePage(site, page),
+          title: resolved.title || page.path,
+          description: mwProtects ? undefined : (pLlms?.description ?? resolved.description),
+          section: pLlms?.section,
+          markdown: mdText,
+          canonicalUrl: canonical,
+        };
+      }
+      if (next && contentSig) next.markdown.set(output, { sig: contentSig, md: mdText, llms: llmsEntry });
+    }
+    if (rawHtml.includes("data-ai-only")) {
+      files.set(output, textBlob(stripAgentOnlyHtml(rawHtml), "text/html;charset=utf-8"));
+    }
+    const res = { llms: llmsEntry, dirty: true };
+    doneMd.set(output, res);
+    return res;
+  };
+
+  const finishTail = async () => {
+    const autoClients = [...registeredClients.values()].filter(
+      (c) =>
+        siteRelPath(root, c.path) !== null ||
+        (c.owner !== undefined && siteRelPath(root, c.owner) !== null) ||
+        (c.builtin === "realtime" && Boolean(site.realtime)),
+    );
+    const hasAnyPersonal = Object.values(manifest.routes).some((r) => r.personal);
+    const needsAuto = autoClients.length > 0 && (siteHasLive || hasAnyPersonal);
+    if (sharedQueue.size > 0 || (!cache && needsAuto)) {
+      const nav = !!site.navigation;
+      const byKey = new Map<string, string[]>();
+      const sharedTw: TailwindTracker = { value: false, deps: new Set() };
+      const sharedCssAssets: import("./styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
+      const sharedOpts: BundleOptions = {
+        ...bundleOptions,
+        plugins: [createCssPlugin(sharedTw, sharedCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
+        usedTailwind: sharedTw,
+      };
+      const entries: MultiEntry[] = [...sharedQueue.entries()].map(([key, item]) => {
+        const entry = `${root}/.bloodjet.${item.id}.js`;
+        return { key, entry, code: bootstrap(entry, item.clients, item.live, undefined, nav) };
+      });
+      const autoKeys: string[] = [];
+      if (!cache && needsAuto) {
+        await resolveClientExports(root, autoClients);
+        for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
+          const key = islandKey(root, undefined, path, mode, suffix);
+          const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
+          autoKeys.push(key);
+          entries.push({
+            key: "isl:" + key,
+            entry: entryFile,
+            code: bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key], nav),
+          });
+        }
+      }
+      if (entries.length === 1) {
+        const only = entries[0]!;
+        const built = await bundle(only.entry, assets, only.code, false, sharedOpts, root);
+        for (const [u, f] of built.files) files.set(u, f);
+        byKey.set(only.key, built.urls);
+      } else {
+        const built = await bundleMulti(entries, assets, false, sharedOpts, root);
+        for (const [u, f] of built.files) files.set(u, f);
+        for (const [k, urls] of built.byKey) byKey.set(k, urls);
+      }
+      if (autoKeys.length > 0) {
+        const islandMap: Record<string, string[]> = {};
+        for (const key of autoKeys) {
+          const urls = byKey.get("isl:" + key);
+          if (urls) islandMap[key] = urls;
+        }
+        manifest.islands = islandMap;
+      }
+      for (const [assetPath, blob] of sharedCssAssets.files) files.set(assetPath, blob);
+      for (const [output, info] of pendingJs) {
+        const realUrls = byKey.get(info.key)!;
+        const jsOnly = realUrls.filter((u) => u.endsWith(".js"));
+        if (navBuild && jsOnly.length) routeJsUrls.set(output, jsOnly);
+        const entryJs = jsOnly[0]!;
+        const cssOnly = realUrls.filter((u) => u.endsWith(".css"));
+        const inlinedCss = cssOnly.length ? await inlineCssFor(cssOnly) : undefined;
+        const cssTags = cssOnly
+          .map((u) =>
+            inlinedCss?.[u] !== undefined
+              ? `<style data-bloodjet-css="${u}">${inlinedCss[u]}</style>`
+              : `<link rel="stylesheet" href="${u}">`,
+          )
+          .join("");
+        const preloadTags = jsOnly
+          .filter((u) => u !== entryJs)
+          .map((u) => `<link rel="modulepreload" fetchpriority="low" href="${u}">`)
+          .join("");
+        const store = output.includes("[") ? patterns : files;
+        const blob = store.get(output);
+        if (blob) {
+          let html = await blob.text();
+          const ph = info.placeholder;
+          const scriptTag = `<script type="module" fetchpriority="low" src="${entryJs}"></script>${preloadTags}`;
+          const preloadTag = `<link rel="modulepreload" fetchpriority="low" href="${entryJs}">${preloadTags}`;
+          html = html
+            .replace(`<link rel="stylesheet" href="${info.cssPlaceholder}">`, () => cssTags)
+            .replace(`<script type="module" fetchpriority="low" src="${ph}"></script>`, () => scriptTag)
+            .replace(`<link rel="modulepreload" fetchpriority="low" href="${ph}">`, () => preloadTag)
+            .replaceAll(ph, entryJs);
+          store.set(output, new Blob([html], { type: "text/html;charset=utf-8" }));
+        }
+        const route = manifest.routes[output];
+        if (route) {
+          const cIdx = route.urls.indexOf(info.cssPlaceholder);
+          if (cIdx !== -1) route.urls.splice(cIdx, 1, ...cssOnly);
+          if (inlinedCss) route.inlineCss = { ...route.inlineCss, ...inlinedCss };
+          const idx = route.urls.indexOf(info.placeholder);
+          if (idx !== -1) route.urls.splice(idx, 1, ...jsOnly);
+        }
+        paths.set(output, info.inlineBytes);
+        if (jsOnly.length) prodJsSeeds.set(output, jsOnly.map(toLocalKey));
+      }
+    }
+    for (const key of inlinedCssKeys) {
+      if (!externalCssKeys.has(key)) {
+        files.delete(key);
+        files.delete(`${key}.map`);
+      }
+    }
+
+    if (!validatedPages.some((v) => v.output === "/index.html")) throw new Error("The site needs a home page at /");
+
+    await emitRouteTypes();
+    if (navBuild) {
+      const navCfg = typeof site.navigation === "object" ? site.navigation : {};
+      const routeSets: string[][] = [];
+      const routeSizes: number[] = [];
+      const setIndex = new Map<string, number>();
+      const routeMap: Record<string, number> = {};
+      const liveRoutes: string[] = [];
+      const liveScriptMap: Record<string, number> = {};
+      const normRoute = (routePath: string) =>
+        config.basePath +
+        (routePath === "/"
+          ? "/"
+          : config.trailingSlash
+            ? routePath.endsWith("/")
+              ? routePath
+              : routePath + "/"
+            : routePath.replace(/\/$/, ""));
+      const addScriptSet = (jsList: string[]) => {
+        const sk = JSON.stringify(jsList);
+        let idx = setIndex.get(sk);
+        if (idx === undefined) {
+          idx = routeSets.length;
+          setIndex.set(sk, idx);
+          routeSets.push(jsList);
+          const entryBlob = files.get(toLocalKey(jsList[0]!));
+          routeSizes.push(entryBlob ? Math.round(entryBlob.size / 3.5) : 4096);
+        }
+        return idx;
+      };
+      let staticCount = 0;
+      for (const { page, output } of validatedPages) {
+        if (errorOutputs.has(output)) continue;
+        const np = normRoute(page.path);
+        const jsList = routeJsUrls.get(output);
+        const isStaticOrShared =
+          !output.includes("[") &&
+          !manifest.routes[output]?.personal &&
+          (!page.render || !!page.revalidate) &&
+          !mwMatches?.(page.path);
+        if (isStaticOrShared) {
+          if (staticCount < 256) {
+            routeMap[np] = jsList?.length ? addScriptSet(jsList) : -1;
+            staticCount++;
+          }
+        } else if (liveRoutes.length < 128) {
+          liveRoutes.push(np);
+          if (jsList?.length && !output.includes("[")) liveScriptMap[np] = addScriptSet(jsList);
+        }
+      }
+      const navRoutes = {
+        s: routeSets,
+        r: routeMap,
+        z: routeSizes,
+        ...(liveRoutes.length ? { l: liveRoutes } : {}),
+        ...(Object.keys(liveScriptMap).length ? { ls: liveScriptMap } : {}),
+      };
+      const navUrl = await compileNavBundle(navRoutes);
+      navBuild.navUrl = navUrl;
+      const navLocal = toLocalKey(navUrl);
+      for (const output of paths.keys()) {
+        const list = prodJsSeeds.get(output);
+        if (list) list.push(navLocal);
+        else prodJsSeeds.set(output, [navLocal]);
+      }
+      const parts: string[] = [navUrl];
+      for (const k of [...files.keys(), ...patterns.keys()].sort()) {
+        const f = files.get(k) ?? patterns.get(k)!;
+        parts.push(k + ":" + (k.endsWith(".html") ? hash(await f.text()) : f.size));
+      }
+      const buildId = partialNavId && partialNavUrl === navUrl ? partialNavId : hash(parts.join("|"));
+      manifest.buildId = buildId;
+      manifest.navUrl = navUrl;
+      await stampNavHtml([files, patterns], buildId, navUrl, partialNavId, partialNavUrl);
+    }
+
+    if (site.markdown !== false) {
+      const llmsPages: import("./llms").LlmsPageEntry[] = [];
+      const mdCount = validatedPages.filter((v) => !errorOutputs.has(v.output) && !v.output.includes("[")).length;
+      let mdDirty = !before || before.markdown.size !== mdCount;
+      for (const entry of validatedPages) {
+        const res = await processPageMarkdown(entry);
+        if (!res) continue;
+        if (res.dirty) mdDirty = true;
+        if (res.llms) llmsPages.push(res.llms);
+      }
+      if (site.llms !== false && llmsPages.length > 0 && !preview) {
+        const llmsCfg = typeof site.llms === "object" ? site.llms : undefined;
+        const includeFull = mwProtects ? llmsCfg?.full === true : llmsCfg?.full !== false;
+        if (!mdDirty && before?.llmsTxt) {
+          if (!files.has("/llms.txt")) files.set("/llms.txt", before.llmsTxt);
+          if (includeFull && before.llmsFullTxt && !files.has("/llms-full.txt")) {
+            files.set("/llms-full.txt", before.llmsFullTxt);
+          }
+          if (next) {
+            next.llmsTxt = before.llmsTxt;
+            next.llmsFullTxt = before.llmsFullTxt;
+          }
+        } else {
+          const { generateLlmsFullTxt, generateLlmsTxt } = await import("./llms");
+          const siteMeta = resolveMetadata({ layers: [site.meta] });
+          if (!files.has("/llms.txt")) {
+            const blob = textBlob(
+              generateLlmsTxt({
+                title: llmsCfg?.title ?? (siteMeta.title || "Site"),
+                description: mwProtects ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
+                origin: site.origin,
+                basePath: config.basePath,
+                pages: llmsPages,
+                config: { ...llmsCfg, full: includeFull },
+              }),
+              "text/plain; charset=utf-8",
+            );
+            files.set("/llms.txt", blob);
+            if (next) next.llmsTxt = blob;
+          }
+          if (includeFull && !files.has("/llms-full.txt")) {
+            const fullTxt = generateLlmsFullTxt(llmsPages);
+            const maxFull = llmsCfg?.maxFullBytes ?? 1_048_576;
+            const fullBytes = Buffer.byteLength(fullTxt);
+            if (maxFull > 0 && fullBytes > maxFull) {
+              const mb = (fullBytes / 1_048_576).toFixed(2);
+              console.warn(
+                `[bloodjet] /llms-full.txt is ${mb} MiB (${fullBytes} B > ${maxFull} B). ` +
+                  `Set llms: { full: false } or exclude large sections with page.llms: false.`,
+              );
+            }
+            const fullBlob = textBlob(fullTxt, "text/plain; charset=utf-8");
+            files.set("/llms-full.txt", fullBlob);
+            if (next) next.llmsFullTxt = fullBlob;
+          }
+        }
+      }
+    }
+    if (site.manifest && !files.has("/manifest.webmanifest"))
+      files.set(
+        "/manifest.webmanifest",
+        textBlob(serializeManifest(site.manifest, config), "application/manifest+json;charset=utf-8"),
+      );
+
+    let originUrl: URL | undefined;
+    if (site.origin) {
+      originUrl = URL.parse(site.origin) ?? undefined;
+      if (!originUrl || !/^https?:$/.test(originUrl.protocol) || originUrl.origin + "/" !== originUrl.href)
+        throw new Error("Expected an HTTP(S) origin");
+    }
+    if (originUrl) {
+      const origin = originUrl.origin;
+      let hasSitemap = files.has("/sitemap.xml");
+      if (!hasSitemap && site.sitemap !== false) {
+        const entries: SitemapEntry[] = [];
+        for (const { page, output: out } of validatedPages) {
+          if (errorOutputs.has(out) || page.sitemap === false) continue;
+          const resolved = resolvePageMeta(site, page, config);
+          if (isNoindex(resolved, false, false)) continue;
+          const imgs: string[] = [...(page.sitemap?.images ?? [])];
+          const built = files.get(out);
+          if (built)
+            for (const m of (await built.text()).matchAll(/<meta\s+property="og:image"\s+content="([^"]+)"/g))
+              if (/^https?:\/\//i.test(m[1])) imgs.push(m[1]);
+          const languages = resolved.alternates?.languages;
+          if (page.path.includes("[")) {
+            if (page.sitemap?.params) {
+              for (const row of await page.sitemap.params()) {
+                entries.push({
+                  path: expandRoutePattern(page.path, row),
+                  lastmod: row.lastmod ?? page.sitemap.lastmod,
+                  images: row.images ? [...imgs, ...row.images] : imgs.length ? imgs : undefined,
+                  languages,
+                  exact: isExactLivePage(site, page),
+                });
+              }
+            }
+            continue;
+          }
+          entries.push({
+            path: page.path,
+            lastmod: page.sitemap?.lastmod,
+            images: imgs.length ? imgs : undefined,
+            languages,
+            exact: isExactLivePage(site, page),
+          });
+        }
+        if (site.sitemap && site.sitemap.extra)
+          entries.push(...(typeof site.sitemap.extra === "function" ? await site.sitemap.extra() : site.sitemap.extra));
+        for (const [p, xml] of generateSitemaps(entries, origin, config, site.sitemap || undefined))
+          if (!files.has(p)) files.set(p, textBlob(xml, "application/xml;charset=utf-8"));
+        hasSitemap = true;
+      }
+      if (!files.has("/robots.txt"))
+        files.set(
+          "/robots.txt",
+          textBlob(generateRobotsTxt({ origin, config, robots: site.robots, preview, hasSitemap })),
+        );
+      if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
+        const { renderRssFeed, renderAtomFeed, renderJsonFeed } = await import("./feeds");
+        const asList = <T,>(v?: T | readonly T[]) => (!v ? [] : Array.isArray(v) ? v : [v]);
+        const matchPrefix = (pagePath: string, prefix: string) => {
+          const norm = prefix === "/" ? "/" : prefix.replace(/\/+$/, "");
+          return norm === "/" || pagePath === norm || pagePath.startsWith(norm + "/");
+        };
+        const autoFeedItems = (prefix?: string, category?: string) => {
+          const wantCat = category?.toLowerCase();
+          const out: import("./feeds").FeedItem[] = [];
+          for (const page of site.pages) {
+            if (!page.feed || errorOutputs.has(filename(page.path)) || page.path.includes("[")) continue;
+            if (prefix && !matchPrefix(page.path, prefix)) continue;
+            if (wantCat && !(page.feed.categories ?? []).some((c) => c.toLowerCase() === wantCat)) continue;
+            if (isNoindex(resolvePageMeta(site, page, config), false, false)) continue;
+            out.push({ ...page.feed, url: config.basePath + page.path });
+          }
+          return out.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        };
+        const seenFeedPaths = new Set<string>();
+        for (const [list, defPath, mime, renderFeed] of [
+          [asList(site.feeds.rss), "/rss.xml", "application/rss+xml;charset=utf-8", renderRssFeed],
+          [asList(site.feeds.atom), "/atom.xml", "application/atom+xml;charset=utf-8", renderAtomFeed],
+          [asList(site.feeds.json), "/feed.json", "application/feed+json;charset=utf-8", renderJsonFeed],
+        ] as const) {
+          for (const feed of list) {
+            const fp = feed.path ?? defPath;
+            if (seenFeedPaths.has(fp)) throw new Error(`Duplicate feed path: "${fp}"`);
+            seenFeedPaths.add(fp);
+            if (files.has(fp)) continue;
+            const items =
+              feed.items === undefined
+                ? autoFeedItems(feed.prefix, feed.category)
+                : typeof feed.items === "function"
+                  ? await feed.items()
+                  : feed.items;
+            files.set(fp, textBlob(renderFeed({ ...feed, items }, origin, config.basePath + fp), mime));
+          }
+        }
+      }
+    } else {
+      if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
+        throw new Error("Site.feeds requires Site.origin (or BLOODJET_ORIGIN / SITE_URL) so feed URLs are absolute.");
+      }
+      if ((preview || site.robots) && !files.has("/robots.txt")) {
+        files.set(
+          "/robots.txt",
+          textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })),
+        );
+      }
+    }
+    // In dev mode (where sharedQueue is unused), keep cached auto-discovered islands for live/late routes.
+    if (cache && needsAuto) {
+      await resolveClientExports(root, autoClients);
+      const islandEntries: MultiEntry[] = autoClients.map(({ path, mode, exportName, suffix, wantsProps }) => {
+        const key = islandKey(root, undefined, path, mode, suffix);
+        const entry = resolve(root, `.bloodjet-island-${key}.js`);
+        return {
+          key,
+          entry,
+          code: bootstrap(entry, [{ path, mode, exportName, wantsProps }], true, [key], !!site.navigation),
+        };
+      });
+      const cacheKey = "islands:" + JSON.stringify(islandEntries.map((e) => e.key).sort());
+      const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;
+      const staleIslandTw = Boolean(cachedIslands && cachedIslands.tailwind && updates.length > 0);
+      const islandsUnchanged = cachedIslands && !staleIslandTw && !updates.some((u) => cachedIslands.inputs.has(u));
+      if (islandsUnchanged && cachedIslands) {
+        for (const [url, file] of cachedIslands.files) files.set(url, file);
+        manifest.islands = JSON.parse(cachedIslands.urls[0]);
+        next?.bundles.set(cacheKey, cachedIslands);
+      } else {
+        const islandTw: TailwindTracker = { value: false, deps: new Set() };
+        const islandCssAssets: import("./styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
+        const islandOpts: BundleOptions = {
+          ...bundleOptions,
+          plugins: [createCssPlugin(islandTw, islandCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
+          usedTailwind: islandTw,
+        };
+        const built = await bundleMulti(islandEntries, assets, false, islandOpts, root);
+        const islandFiles: Files = new Map(built.files);
+        for (const [u, f] of built.files) files.set(u, f);
+        for (const [assetPath, blob] of islandCssAssets.files) {
+          islandFiles.set(assetPath, blob);
+          files.set(assetPath, blob);
+        }
+        const islandMap: Record<string, string[]> = Object.fromEntries(built.byKey);
+        for (const inputPath of islandCssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
+        for (const dep of islandTw.deps) built.inputs.add(dep.replaceAll("\\", "/"));
+        manifest.islands = islandMap;
+        next?.bundles.set(cacheKey, {
+          urls: [JSON.stringify(islandMap)],
+          files: islandFiles,
+          inputs: built.inputs,
+          tailwind: islandTw.value,
         });
       }
-      if (site.sitemap && site.sitemap.extra)
-        entries.push(...(typeof site.sitemap.extra === "function" ? await site.sitemap.extra() : site.sitemap.extra));
-      for (const [p, xml] of generateSitemaps(entries, origin, config, site.sitemap || undefined))
-        if (!files.has(p)) files.set(p, textBlob(xml, "application/xml;charset=utf-8"));
-      hasSitemap = true;
     }
-    if (!files.has("/robots.txt"))
-      files.set(
-        "/robots.txt",
-        textBlob(generateRobotsTxt({ origin, config, robots: site.robots, preview, hasSitemap })),
-      );
-    if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
-      const { renderRssFeed, renderAtomFeed, renderJsonFeed } = await import("./feeds");
-      const asList = <T,>(v?: T | readonly T[]) => (!v ? [] : Array.isArray(v) ? v : [v]);
-      const matchPrefix = (pagePath: string, prefix: string) => {
-        const norm = prefix === "/" ? "/" : prefix.replace(/\/+$/, "");
-        return norm === "/" || pagePath === norm || pagePath.startsWith(norm + "/");
-      };
-      const autoFeedItems = (prefix?: string, category?: string) => {
-        const wantCat = category?.toLowerCase();
-        const out: import("./feeds").FeedItem[] = [];
-        for (const page of site.pages) {
-          if (!page.feed || errorOutputs.has(filename(page.path)) || page.path.includes("[")) continue;
-          if (prefix && !matchPrefix(page.path, prefix)) continue;
-          if (wantCat && !(page.feed.categories ?? []).some((c) => c.toLowerCase() === wantCat)) continue;
-          if (isNoindex(resolvePageMeta(site, page, config), false, false)) continue;
-          out.push({ ...page.feed, url: config.basePath + page.path });
-        }
-        return out.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-      };
-      const seenFeedPaths = new Set<string>();
-      for (const [list, defPath, mime, renderFeed] of [
-        [asList(site.feeds.rss), "/rss.xml", "application/rss+xml;charset=utf-8", renderRssFeed],
-        [asList(site.feeds.atom), "/atom.xml", "application/atom+xml;charset=utf-8", renderAtomFeed],
-        [asList(site.feeds.json), "/feed.json", "application/feed+json;charset=utf-8", renderJsonFeed],
-      ] as const) {
-        for (const feed of list) {
-          const fp = feed.path ?? defPath;
-          if (seenFeedPaths.has(fp)) throw new Error(`Duplicate feed path: "${fp}"`);
-          seenFeedPaths.add(fp);
-          if (files.has(fp)) continue;
-          const items =
-            feed.items === undefined
-              ? autoFeedItems(feed.prefix, feed.category)
-              : typeof feed.items === "function"
-                ? await feed.items()
-                : feed.items;
-          files.set(fp, textBlob(renderFeed({ ...feed, items }, origin, config.basePath + fp), mime));
-        }
+    if (site.middleware) manifest.middleware = true;
+    if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
+    if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length)
+      files.set(manifestPath, textBlob(JSON.stringify(manifest)));
+    const upToSeeds = new Map<string, string[]>();
+    const isl = Object.entries(manifest.islands ?? {});
+    for (const { page, output } of isl.length ? validatedPages : []) {
+      const r = manifest.routes[output];
+      if (!page.render && !r?.personal) continue;
+      const tied = new Set(r?.clients);
+      const seeds: string[] = [];
+      for (const [k, urls] of isl) {
+        if (!tied.has(k)) for (const u of urls) if (u.endsWith(".js")) seeds.push(toLocalKey(u));
       }
+      if (seeds.length) upToSeeds.set(output, seeds);
     }
-  } else {
-    if (site.feeds?.rss || site.feeds?.atom || site.feeds?.json) {
-      throw new Error("Site.feeds requires Site.origin (or BLOODJET_ORIGIN / SITE_URL) so feed URLs are absolute.");
-    }
-    if ((preview || site.robots) && !files.has("/robots.txt")) {
-      files.set(
-        "/robots.txt",
-        textBlob(generateRobotsTxt({ config, robots: site.robots, preview, hasSitemap: false })),
-      );
-    }
-  }
-  // In dev mode (where sharedQueue is unused), keep cached auto-discovered islands for live/late routes.
-  if (cache && needsAuto) {
-    await resolveClientExports(root, autoClients);
-    const islandEntries: MultiEntry[] = autoClients.map(({ path, mode, exportName, suffix, wantsProps }) => {
-      const key = islandKey(root, undefined, path, mode, suffix);
-      const entry = resolve(root, `.bloodjet-island-${key}.js`);
-      return {
-        key,
-        entry,
-        code: bootstrap(entry, [{ path, mode, exportName, wantsProps }], true, [key], !!site.navigation),
-      };
-    });
-    const cacheKey = "islands:" + JSON.stringify(islandEntries.map((e) => e.key).sort());
-    const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;
-    const staleIslandTw = Boolean(cachedIslands && cachedIslands.tailwind && updates.length > 0);
-    const islandsUnchanged = cachedIslands && !staleIslandTw && !updates.some((u) => cachedIslands.inputs.has(u));
-    if (islandsUnchanged && cachedIslands) {
-      for (const [url, file] of cachedIslands.files) files.set(url, file);
-      manifest.islands = JSON.parse(cachedIslands.urls[0]);
-      next?.bundles.set(cacheKey, cachedIslands);
-    } else {
-      const islandTw: TailwindTracker = { value: false, deps: new Set() };
-      const islandCssAssets: import("./styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
-      const islandOpts: BundleOptions = {
-        ...bundleOptions,
-        plugins: [createCssPlugin(islandTw, islandCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
-        usedTailwind: islandTw,
-      };
-      const built = await bundleMulti(islandEntries, assets, false, islandOpts, root);
-      const islandFiles: Files = new Map(built.files);
-      for (const [u, f] of built.files) files.set(u, f);
-      for (const [assetPath, blob] of islandCssAssets.files) {
-        islandFiles.set(assetPath, blob);
-        files.set(assetPath, blob);
-      }
-      const islandMap: Record<string, string[]> = Object.fromEntries(built.byKey);
-      for (const inputPath of islandCssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
-      for (const dep of islandTw.deps) built.inputs.add(dep.replaceAll("\\", "/"));
-      manifest.islands = islandMap;
-      next?.bundles.set(cacheKey, {
-        urls: [JSON.stringify(islandMap)],
-        files: islandFiles,
-        inputs: built.inputs,
-        tailwind: islandTw.value,
-      });
-    }
-  }
-  if (site.middleware) manifest.middleware = true;
-  if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
-  if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length)
-    files.set(manifestPath, textBlob(JSON.stringify(manifest)));
-  const upToSeeds = new Map<string, string[]>();
-  const isl = Object.entries(manifest.islands ?? {});
-  for (const { page, output } of isl.length ? validatedPages : []) {
-    const r = manifest.routes[output];
-    if (!page.render && !r?.personal) continue;
-    const tied = new Set(r?.clients);
-    const seeds: string[] = [];
-    for (const [k, urls] of isl) {
-      if (!tied.has(k)) for (const u of urls) if (u.endsWith(".js")) seeds.push(toLocalKey(u));
-    }
-    if (seeds.length) upToSeeds.set(output, seeds);
-  }
-  if (next)
-    for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
-  const outputModes = new Map(
-    validatedPages.map(({ page, output }) => [
-      output,
-      fileRoutes?.modeReasons.get(page.path) ?? (page.render ? "live" : "static"),
-    ]),
-  );
-  if (report || site.limits?.js !== undefined || (!cache && site.limits?.transfer !== undefined))
-    await reportBuild(
-      root,
-      new Map([...files, ...patterns]),
-      paths,
-      site,
-      build.publicPaths,
-      fast ? 9 : 11,
-      outputModes,
-      upToSeeds,
-      config.localAssetPrefix,
-      outputToPathMap,
-      config.publicAssetPrefix,
-      prodJsSeeds,
+    if (next)
+      for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
+    const outputModes = new Map(
+      validatedPages.map(({ page, output }) => [
+        output,
+        fileRoutes?.modeReasons.get(page.path) ?? (page.render ? "live" : "static"),
+      ]),
     );
-  if (!cache) await images.prune();
-  const guard = secretGuard();
-  if (guard) {
-    const textRe = /\.(?:m?[jt]s|cjs|css|map|json|html|md|txt|xml|webmanifest)$/i;
-    for (const [filePath, blob] of files) {
-      if (!textRe.test(filePath)) continue;
-      const leaked = guard.find(await blob.text());
-      if (leaked)
-        throw new Error(
-          `Build blocked: "${filePath}" contains server secret "${leaked}". Remove it from client or static output.`,
-        );
-    }
-  }
-  if (!cache) {
-    await images.prune();
-    await og?.prune();
-  }
-  if (next) {
-    next.exports = scanCache;
-    const islandFiles = new Set<string>();
-    for (const meta of next.refreshEntries.values()) {
-      for (const c of meta.clients) islandFiles.add(resolve(c.path).replaceAll("\\", "/"));
-    }
-    const transpiler = new Bun.Transpiler({ loader: "tsx" });
-    const scanMap = next.importScan;
-    if (before?.importScan.size) {
-      for (const [k, v] of before.importScan) if (!updates.includes(k)) scanMap.set(k, v);
-    }
-    const queue: string[] = [];
-    const seen = new Set<string>();
-    const addEntry = (p: string) => {
-      const rp = resolve(p).replaceAll("\\", "/");
-      if (!seen.has(rp) && statSync(rp, { throwIfNoEntry: false })?.isFile()) {
-        seen.add(rp);
-        queue.push(rp);
+    if (report || site.limits?.js !== undefined || (!cache && site.limits?.transfer !== undefined))
+      await reportBuild(
+        root,
+        new Map([...files, ...patterns]),
+        paths,
+        site,
+        build.publicPaths,
+        fast ? 9 : 11,
+        outputModes,
+        upToSeeds,
+        config.localAssetPrefix,
+        outputToPathMap,
+        config.publicAssetPrefix,
+        prodJsSeeds,
+      );
+    if (!cache) await images.prune();
+    const guard = secretGuard();
+    if (guard) {
+      const textRe = /\.(?:m?[jt]s|cjs|css|map|json|html|md|txt|xml|webmanifest)$/i;
+      for (const [filePath, blob] of files) {
+        if (!textRe.test(filePath)) continue;
+        const leaked = guard.find(await blob.text());
+        if (leaked)
+          throw new Error(
+            `Build blocked: "${filePath}" contains server secret "${leaked}". Remove it from client or static output.`,
+          );
       }
-    };
-    addEntry(resolve(srcDir, "site.tsx"));
-    addEntry(resolve(srcDir, "site.ts"));
-    addEntry(resolve(root, "site.tsx"));
-    addEntry(resolve(root, "site.ts"));
-    for (const r of fileRoutes?.manifest.routes ?? []) if (r.file) addEntry(r.file);
-    const rootPrefix = (root.endsWith("/") ? root : root + "/").replaceAll("\\", "/");
-    while (queue.length) {
-      const file = queue.pop()!;
-      if (islandFiles.has(file)) continue;
-      next.pageInputs.add(file);
-      let deps = scanMap.get(file);
-      if (!deps) {
-        deps = [];
-        try {
-          const text = readFileSync(file, "utf8");
-          const dir = dirname(file);
-          for (const imp of transpiler.scanImports(text)) {
-            if (!imp.path.startsWith(".") && !imp.path.startsWith("/")) continue;
-            try {
-              const resolved = Bun.resolveSync(imp.path, dir).replaceAll("\\", "/");
-              if (resolved.startsWith(rootPrefix) && !resolved.includes("/node_modules/")) deps.push(resolved);
-            } catch {}
+    }
+    if (!cache) {
+      await images.prune();
+      await og?.prune();
+    }
+    if (next) {
+      next.exports = scanCache;
+      const islandFiles = new Set<string>();
+      for (const meta of next.refreshEntries.values()) {
+        for (const c of meta.clients) islandFiles.add(resolve(c.path).replaceAll("\\", "/"));
+      }
+      const transpiler = new Bun.Transpiler({ loader: "tsx" });
+      const scanMap = next.importScan;
+      if (before?.importScan.size) {
+        for (const [k, v] of before.importScan) if (!updates.includes(k)) scanMap.set(k, v);
+      }
+      const queue: string[] = [];
+      const seen = new Set<string>();
+      const addEntry = (p: string) => {
+        const rp = resolve(p).replaceAll("\\", "/");
+        if (!seen.has(rp) && statSync(rp, { throwIfNoEntry: false })?.isFile()) {
+          seen.add(rp);
+          queue.push(rp);
+        }
+      };
+      addEntry(resolve(srcDir, "site.tsx"));
+      addEntry(resolve(srcDir, "site.ts"));
+      addEntry(resolve(root, "site.tsx"));
+      addEntry(resolve(root, "site.ts"));
+      for (const r of fileRoutes?.manifest.routes ?? []) if (r.file) addEntry(r.file);
+      const rootPrefix = (root.endsWith("/") ? root : root + "/").replaceAll("\\", "/");
+      while (queue.length) {
+        const file = queue.pop()!;
+        if (islandFiles.has(file)) continue;
+        next.pageInputs.add(file);
+        let deps = scanMap.get(file);
+        if (!deps) {
+          deps = [];
+          try {
+            const text = readFileSync(file, "utf8");
+            const dir = dirname(file);
+            const selfDir = import.meta.dir.replaceAll("\\", "/") + "/";
+            for (const imp of transpiler.scanImports(text)) {
+              if (imp.path.startsWith("node:") || imp.path === "bun" || imp.path.startsWith("bun:")) continue;
+              try {
+                const resolved = Bun.resolveSync(imp.path, dir).replaceAll("\\", "/");
+                let real = resolved;
+                try {
+                  real = realpathSync(resolved).replaceAll("\\", "/");
+                } catch {}
+                if (!real.includes("/node_modules/") && !real.startsWith(selfDir)) deps.push(real);
+              } catch {}
+            }
+          } catch {}
+          scanMap.set(file, deps);
+        }
+        for (const dep of deps) {
+          if (!seen.has(dep)) {
+            seen.add(dep);
+            queue.push(dep);
           }
-        } catch {}
-        scanMap.set(file, deps);
-      }
-      for (const dep of deps) {
-        if (!seen.has(dep)) {
-          seen.add(dep);
-          queue.push(dep);
         }
       }
     }
+
+    if (cache && next) Object.assign(cache, next);
+  };
+
+  if (priorityPaths?.size && lazyOut && cache && !report) {
+    const norm = (p: string) => {
+      let s = p.split("?")[0]!.split("#")[0]!;
+      if (config.basePath && s.startsWith(config.basePath)) s = s.slice(config.basePath.length) || "/";
+      return s;
+    };
+    const rawWants = [...priorityPaths].map(norm);
+    const wanted = new Set<string>();
+    for (const p of rawWants) {
+      try {
+        wanted.add(filename(p));
+      } catch {}
+    }
+    const priorityEntries = validatedPages.filter((v) => wanted.has(v.output) || Boolean(v.page.render));
+    const restEntries = validatedPages.filter((v) => !wanted.has(v.output) && !v.page.render);
+    if (priorityEntries.length > 0 && restEntries.length > 0) {
+      const syncPartial = () => {
+        if (!next) return;
+        for (const [k, v] of next.bundles) cache.bundles.set(k, v);
+        for (const [k, v] of next.styleEntries) cache.styleEntries.set(k, v);
+        for (const [k, v] of next.refreshEntries) cache.refreshEntries.set(k, v);
+        for (const [k, v] of next.pages) cache.pages.set(k, v);
+        for (const [k, v] of next.markdown) cache.markdown.set(k, v);
+        if (next.refresh) cache.refresh = next.refresh;
+        if (next.styles) cache.styles = next.styles;
+      };
+      if (navBuild) {
+        partialNavId = Bun.randomUUIDv7().slice(-12);
+        if (before?.lastNav && !updates.some((p) => before.lastNav!.bundle.inputs.has(p))) {
+          partialNavUrl = before.lastNav.url;
+          for (const [u, f] of before.lastNav.bundle.files) files.set(u, f);
+          if (next) next.lastNav = before.lastNav;
+        } else {
+          partialNavUrl = await compileNavBundle({ s: [], r: {}, z: [] });
+        }
+        navBuild.buildId = partialNavId;
+        navBuild.navUrl = partialNavUrl;
+        manifest.buildId = partialNavId;
+        manifest.navUrl = partialNavUrl;
+      }
+      const finalizePartial = async (built: readonly (typeof validatedPages)[number][]) => {
+        const builtSet = new Set(built.map((v) => v.output));
+        if (partialNavId) await stampNavHtml([files, patterns], partialNavId, partialNavUrl, "", "", builtSet);
+        for (const v of built) await processPageMarkdown(v);
+      };
+      await mapPool(priorityEntries, maxConcurrency, buildPage);
+      await finalizePartial(priorityEntries);
+      if (site.middleware) manifest.middleware = true;
+      if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
+      if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length) {
+        files.set(manifestPath, textBlob(JSON.stringify(manifest)));
+      }
+      await emitRouteTypes();
+      syncPartial();
+
+      const restMap = new Map(restEntries.map((v) => [v.output, v]));
+      const remaining = new Set(restMap.keys());
+      const inflight = new Map<string, Promise<void>>();
+      const ensurePage = async (output: string) => {
+        const pending = inflight.get(output);
+        if (pending) return pending;
+        const entry = restMap.get(output);
+        if (!entry) return;
+        const p = (async () => {
+          await buildPage(entry);
+          await finalizePartial([entry]);
+          restMap.delete(output);
+          remaining.delete(output);
+          if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length) {
+            files.set(manifestPath, textBlob(JSON.stringify(manifest)));
+          }
+          syncPartial();
+        })().finally(() => inflight.delete(output));
+        inflight.set(output, p);
+        return p;
+      };
+      const finish = async (isCancelled: () => boolean): Promise<boolean> => {
+        while (remaining.size > 0) {
+          if (isCancelled()) return false;
+          const batch: string[] = [];
+          for (const out of remaining.keys()) {
+            batch.push(out);
+            if (batch.length >= 4) break;
+          }
+          await Promise.all(batch.map((out) => ensurePage(out)));
+          if (isCancelled()) return false;
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        if (isCancelled()) return false;
+        await finishTail();
+        return !isCancelled();
+      };
+      lazyOut.value = { remaining, ensurePage, finish };
+      return files;
+    }
   }
-  if (cache && next) Object.assign(cache, next);
+
+  if (homeEntry) await buildPage(homeEntry);
+  await mapPool(homeEntry ? validatedPages.filter((v) => v !== homeEntry) : validatedPages, maxConcurrency, buildPage);
+  await finishTail();
   return files;
 }
 

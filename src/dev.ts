@@ -1,12 +1,13 @@
 import { type BigIntStats, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { createBuildCache, rebuildStyle } from "./build";
+import { createBuildCache, rebuildStyle, type LazyBuild } from "./build";
 import { refreshBundle } from "./refresh";
 import type { ObservabilityRuntime } from "./batteries/observability";
 import type { Middleware, RealtimeServer, Site } from "./index";
 import { match, type Route } from "./live";
 import type { AgentDetector } from "./negotiate";
-import { assetPrefix, type Files } from "./render";
+import { wantsMarkdown } from "./negotiate";
+import { assetPrefix, filename, manifestPath, type Files } from "./render";
 import { decodePathname, type RouteManifest } from "./route-match";
 import { loadClientResolver, type CompiledRules, type MiddlewareMatcher, type ResolvedConfig } from "./rules";
 import type { ClientInfo } from "./shared/request-scope";
@@ -209,6 +210,9 @@ export type Snapshot = {
   navigation: boolean;
   css?: [string, string, string?][];
   hmr?: [string, string][];
+  hasLlms?: boolean;
+  ensure?: (path: string, req?: Request) => Promise<void>;
+  complete?: () => Promise<boolean>;
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
@@ -252,6 +256,32 @@ async function rewriteHtmlUrls(files: Files, swaps: [string, string, string?][])
   return next;
 }
 
+const ENV_FILES = [".env", ".env.local", ".env.development", ".env.development.local"];
+const ENV_FILE_RE = /(?:^|\/)\.env(?:\.(?:local|development(?:\.local)?))?$/;
+const NULL_CFG = process.platform === "win32" ? "NUL" : "/dev/null";
+
+function hasAnyDotEnv(root: string): boolean {
+  for (const name of ENV_FILES) {
+    if (statSync(join(root, name), { throwIfNoEntry: false })?.isFile()) return true;
+  }
+  return false;
+}
+
+/** Load .env* in root using Bun's own exact parser/precedence/expansion, without running project preload. */
+function probeBunEnv(root: string, baseEnv: Record<string, string>): Record<string, string> | undefined {
+  try {
+    const proc = Bun.spawnSync(
+      [process.execPath, `--config=${NULL_CFG}`, "-e", "process.stdout.write(JSON.stringify(process.env))"],
+      { cwd: root, env: baseEnv, stdout: "pipe", stderr: "ignore" },
+    );
+    if (proc.exitCode !== 0) return undefined;
+    const parsed = JSON.parse(proc.stdout.toString()) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function devSite(
   root: string,
   onBuild?: (info: BuildInfo) => void,
@@ -268,6 +298,57 @@ export function devSite(
   let publicTouched = false;
   let ssrDirty = false;
   let closed = false;
+  let buildSeq = 0;
+  const startupEnv: Record<string, string | undefined> = { ...process.env };
+  const shellEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(startupEnv)) if (v !== undefined) shellEnv[k] = v;
+  const managedEnv = new Set<string>();
+  const origEnv = new Map<string, string | undefined>();
+  const rememberOrig = (k: string) => {
+    if (!origEnv.has(k)) origEnv.set(k, startupEnv[k]);
+  };
+  function syncDevEnv() {
+    const loaded = probeBunEnv(root, shellEnv);
+    if (!loaded) return;
+    const nextDotEnv = new Map<string, string>();
+    for (const [k, v] of Object.entries(loaded)) {
+      if (!(k in shellEnv)) nextDotEnv.set(k, v);
+    }
+    for (const k of [...managedEnv]) {
+      if (!nextDotEnv.has(k)) {
+        rememberOrig(k);
+        delete process.env[k];
+        managedEnv.delete(k);
+      }
+    }
+    for (const [k, v] of nextDotEnv) {
+      rememberOrig(k);
+      process.env[k] = v;
+      managedEnv.add(k);
+    }
+  }
+  if (hasAnyDotEnv(root)) {
+    const sameCwd = resolve(process.cwd()) === resolve(root);
+    if (sameCwd) {
+      const dotenvOnly = probeBunEnv(root, {});
+      if (dotenvOnly) {
+        const dotenvKeys = Object.keys(dotenvOnly);
+        if (dotenvKeys.length) {
+          const withoutDotenv: Record<string, string> = { ...shellEnv };
+          for (const k of dotenvKeys) delete withoutDotenv[k];
+          const expanded = probeBunEnv(root, withoutDotenv) ?? dotenvOnly;
+          for (const k of dotenvKeys) {
+            if (startupEnv[k] === undefined || startupEnv[k] === expanded[k]) {
+              delete shellEnv[k];
+              managedEnv.add(k);
+            }
+          }
+        }
+      }
+    } else {
+      syncDevEnv();
+    }
+  }
   const ssrDirtyFiles = new Set<string>();
   const cssSwaps: [string, string, string?][] = [];
   const importedDbs = new Set<string>();
@@ -278,9 +359,17 @@ export function devSite(
 
   function syncImportedDbs() {
     importedDbs.clear();
+    const extraWatched = new Set<string>();
     const consider = (p: string) => {
       const n = p.replaceAll("\\", "/");
-      if (n.startsWith(normRootPrefix) && DB_FILE_RE.test(n)) importedDbs.add(n);
+      if (n.startsWith(normRootPrefix)) {
+        if (DB_FILE_RE.test(n)) {
+          importedDbs.add(n);
+          extraWatched.add(n);
+        }
+      } else if (n && !n.includes("/node_modules/")) {
+        extraWatched.add(n);
+      }
     };
     for (const p of cache.pageInputs) consider(p);
     for (const b of cache.bundles.values()) for (const p of b.inputs) consider(p);
@@ -302,7 +391,7 @@ export function devSite(
         } catch {}
       }
     }
-    poll.watch(importedDbs);
+    poll.watch(extraWatched);
   }
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
@@ -331,7 +420,7 @@ export function devSite(
   const normPath = (p: string) => p.replaceAll("\\", "/");
 
   async function tryCssFastPath(changed: Set<string>, started: number): Promise<Snapshot | undefined> {
-    if (!current || !cache.styleEntries.size) return;
+    if (!current || current.complete || !cache.styleEntries.size) return;
     const files = [...changed].filter((p) => p !== root).map(normPath);
     if (!files.length || files.some((f) => !f.endsWith(".css"))) return;
 
@@ -391,7 +480,7 @@ export function devSite(
   }
 
   async function tryIslandFastPath(changed: Set<string>, started: number): Promise<Snapshot | undefined> {
-    if (!current || !cache.refresh || !cache.refreshEntries.size) return;
+    if (!current || current.complete || !cache.refresh || !cache.refreshEntries.size) return;
     const files = [...changed].filter((p) => p !== root).map(normPath);
     if (!files.length) return;
     const isCode = (p: string) => /\.(?:[cm]?[jt]sx?|css)$/.test(p);
@@ -474,7 +563,7 @@ export function devSite(
     return current;
   }
 
-  async function refresh(retry: boolean, allowFastPath: boolean) {
+  async function refresh(retry: boolean, allowFastPath: boolean, priorityPaths?: ReadonlySet<string>) {
     if (closed && current) return current;
     let changed = poll();
     if (!allowFastPath && cssSwaps.length && current && !changed.size && !ssrDirty) {
@@ -493,6 +582,8 @@ export function devSite(
     failure = undefined;
     const started = performance.now();
 
+    buildSeq++;
+    if ([...changed].some((p) => ENV_FILE_RE.test(p.replaceAll("\\", "/")))) syncDevEnv();
     if (allowFastPath && valid && current && changed.size) {
       try {
         const fastCss = await tryCssFastPath(changed, started);
@@ -523,20 +614,26 @@ export function devSite(
     const initial = !current;
     const edited = new Set<string>();
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       for (const path of changed) {
         if (path !== root) edited.add(path.startsWith(prefix) ? path.slice(prefix.length) : path);
       }
       if (current && [...changed].some(isPublic)) publicTouched = true;
+      const mySeq = buildSeq;
       const graph = session.run(() => new Bun.ModuleGraph());
       try {
         const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
         const { loadSite } = await graph.import<typeof import("./render")>(import.meta.dir + "/render.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
+        const loadedOut: { value?: Awaited<ReturnType<typeof loadSite>> } = {};
+        const lazyOut: { value?: LazyBuild } = {};
         const files = await graph.run(compile, root, {
           cache,
           changed: valid ? changed : undefined,
           ssrChanged: valid ? pendingSsr : undefined,
+          loadedOut,
+          priorityPaths: priorityPaths?.size ? priorityPaths : undefined,
+          lazyOut,
         });
         const {
           config,
@@ -551,7 +648,7 @@ export function devSite(
           images,
           observability,
           navigation,
-        } = await graph.run(loadSite, root);
+        } = loadedOut.value ?? (await graph.run(loadSite, root));
         const imageHandler =
           images && !images.loader
             ? (await import("./image-route")).createImageRoute({
@@ -574,10 +671,10 @@ export function devSite(
         if (current) {
           const prevPrefix = current.config.localAssetPrefix;
           for (const [p, f] of current.files) if (p.startsWith(prevPrefix) && !files.has(p)) previous.set(p, f);
-          if (current.routes.length && !current.rendering) current.graph.dispose();
+          if (!current.rendering) current.graph.dispose();
         }
         const resolveClient = await loadClientResolver(config.trustProxy);
-        current = {
+        const snap: Snapshot = {
           id: Bun.randomUUIDv7(),
           pub,
           files,
@@ -598,7 +695,75 @@ export function devSite(
           imageHandler,
           observability,
           navigation,
+          hasLlms: !preview && loadedOut.value?.site.markdown !== false && loadedOut.value?.site.llms !== false,
         };
+        const lazy = lazyOut.value;
+        if (lazy) {
+          let bgPromise: Promise<boolean> | undefined;
+          let finished = false;
+          const isCancelled = () => closed || mySeq !== buildSeq;
+          const withGraph = async <T>(fn: () => Promise<T>): Promise<T> => {
+            snap.rendering++;
+            try {
+              return await graph.run(fn);
+            } finally {
+              snap.rendering--;
+              if (!snap.rendering && (snap.graph !== current?.graph || (finished && !snap.routes.length))) {
+                snap.graph.dispose();
+              }
+            }
+          };
+          const complete = () =>
+            isCancelled()
+              ? Promise.resolve(false)
+              : (bgPromise ??= withGraph(() => lazy.finish(isCancelled)).then(
+                  async (ok) => {
+                    if (ok && !isCancelled()) {
+                      snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs));
+                      syncImportedDbs();
+                      finished = true;
+                      snap.ensure = undefined;
+                      snap.complete = undefined;
+                      if (!snap.rendering && !snap.routes.length) snap.graph.dispose();
+                    }
+                    return ok;
+                  },
+                  (err) => {
+                    if (!isCancelled()) {
+                      valid = false;
+                      failure = { error: err };
+                    }
+                    throw err;
+                  },
+                ));
+          const isDerived = (p: string, req?: Request) =>
+            (req && wantsMarkdown(req, detector)) ||
+            /\.(?:md|xml)$|^\/(?:llms(?:-full)?\.txt|feed\.json|robots\.txt|manifest\.webmanifest)$/.test(p);
+          snap.complete = complete;
+          snap.ensure = async (effPath: string, req?: Request) => {
+            if (finished) return;
+            if (isDerived(effPath, req)) {
+              await complete();
+              return;
+            }
+            let out = "";
+            try {
+              out = filename(effPath);
+            } catch {}
+            if (isCancelled()) return;
+            if (out && lazy.remaining.has(out)) {
+              const prevMan = files.get(manifestPath);
+              await withGraph(() => lazy.ensurePage(out));
+              if (!isCancelled() && files.get(manifestPath) !== prevMan) {
+                snap.routes = await withGraph(() => serverRoutes(root, files, true, undefined, obs));
+              }
+              return;
+            }
+            if (out && files.has(out) && !match(snap.routes, effPath)) return;
+            await complete();
+          };
+        }
+        current = snap;
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
       } catch (error) {
@@ -608,7 +773,8 @@ export function devSite(
           throw error;
         }
       } finally {
-        if (current?.graph !== graph || !current.routes.length) graph.dispose();
+        if (current?.graph !== graph || (!current.routes.length && !current.complete && !current.rendering))
+          graph.dispose();
       }
     }
     valid = false;
@@ -623,10 +789,12 @@ export function devSite(
         return current?.files.get(path) ?? previous.get(path);
     },
     build: () => (failure ? "" : (current?.id ?? "")),
-    load: () => (pending ??= refresh(true, false).finally(() => (pending = undefined))),
+    load: (priority?: ReadonlySet<string>) =>
+      (pending ??= refresh(true, false, priority).finally(() => (pending = undefined))),
     isIgnored: (path: string) => isIgnoredDevPath(path, distDir, false, isImported),
     touch: (path: string) => poll.touch(resolve(root, path)),
-    check: () => (pending ??= refresh(false, true).finally(() => (pending = undefined))),
+    check: (priority?: ReadonlySet<string>) =>
+      (pending ??= refresh(false, true, priority).finally(() => (pending = undefined))),
     render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
       const found = match(snapshot.routes, path);
       const dec = path.includes("%") ? decodePathname(path) : null;
@@ -670,6 +838,13 @@ export function devSite(
     },
     close() {
       closed = true;
+      buildSeq++;
+      for (const [k, orig] of origEnv) {
+        if (orig === undefined) delete process.env[k];
+        else process.env[k] = orig;
+      }
+      origEnv.clear();
+      managedEnv.clear();
       session.dispose();
       current = undefined;
       pending = undefined;
@@ -1519,9 +1694,14 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     fastChain = fastChain.then(task, task);
   };
 
+  const sendPath = () => {
+    if (activeSocket?.readyState === 1) activeSocket.send(JSON.stringify({ path: location.pathname }));
+  };
+  if (typeof addEventListener === "function") addEventListener("bloodjet:nav", sendPath);
   function connect() {
     const socket = new WebSocket(new URL(devUrl, location.href));
     activeSocket = socket;
+    socket.onopen = sendPath;
     socket.onmessage = (event) => {
       const { id, pub, error, css, hmr } = JSON.parse(event.data) as {
         id?: string;

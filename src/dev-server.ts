@@ -75,6 +75,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     recheck = false,
     status = "",
     timer: Timer | undefined,
+    bgTimer: Timer | undefined,
     watcher: FSWatcher | undefined,
     logged = "",
     loggedBuild = "";
@@ -83,6 +84,20 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
   const runtimeErrors: DevErrorEntry[] = [];
   const recentRequests: DevRequestLog[] = [];
   let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
+  const tabPaths = new Map<unknown, string>();
+  const activeTabs = () => (tabPaths.size ? new Set(tabPaths.values()) : undefined);
+  const runBg = (bgId: string, complete?: () => Promise<boolean>) => {
+    if (!complete) return;
+    clearTimeout(bgTimer);
+    bgTimer = setTimeout(() => {
+      void complete().catch((error) => {
+        if (site.build() === bgId || !site.build()) {
+          const msg = JSON.stringify({ error: log(error) });
+          if (msg !== status) server.publish(channel, (status = msg));
+        }
+      });
+    }, 0);
+  };
 
   function recordError(kind: "build" | "runtime", error: unknown) {
     const rawMsg = formatDevError(error, root);
@@ -119,20 +134,23 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     try {
       do {
         recheck = false;
+        let bg: { id: string; complete: () => Promise<boolean> } | undefined;
         const next = JSON.stringify(
-          await site.check().then(
-            ({ id, pub, css, hmr }) => {
+          await site.check(activeTabs()).then(
+            ({ id, pub, css, hmr, complete }) => {
               lastBuildError = null;
               if (id !== loggedBuild) {
                 logged = "";
                 loggedBuild = id;
               }
+              if (complete) bg = { id, complete };
               return { id, pub, ...(css?.length ? { css } : {}), ...(hmr?.length ? { hmr } : {}) };
             },
             (error) => ({ error: log(error) }),
           ),
         );
         if (next !== status) server.publish(channel, (status = next));
+        if (bg) runBg(bg.id, bg.complete);
       } while (recheck);
     } finally {
       checking = false;
@@ -153,6 +171,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       } catch {}
   };
   const stopWatching = () => {
+    clearTimeout(bgTimer);
+    bgTimer = undefined;
     clearInterval(timer);
     timer = undefined;
     watcher?.close();
@@ -184,6 +204,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         if (activeRt?.owns?.(ws)) return activeRt.websocket.message?.(ws, raw);
         try {
           const parsed = JSON.parse(String(raw));
+          if (typeof parsed?.path === "string" && parsed.path.startsWith("/")) {
+            tabPaths.set(ws, parsed.path);
+            return;
+          }
           if (typeof parsed?.reloadReason === "string" && parsed.reloadReason.trim()) {
             if (options?.logBuilds) console.log(`  reloaded (${parsed.reloadReason.slice(0, 200)})`);
             return;
@@ -200,6 +224,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         } catch {}
       },
       close(ws, code, reason) {
+        tabPaths.delete(ws);
         if (ws.data !== undefined) {
           if (activeRt?.owns?.(ws)) return activeRt.websocket.close?.(ws, code, reason);
           return;
@@ -236,7 +261,11 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
               port: boundPort,
               getSnapshot: () =>
                 site.load().then(
-                  (s) => ((lastBuildError = null), s),
+                  async (s) => {
+                    lastBuildError = null;
+                    if (s.complete) await s.complete();
+                    return s;
+                  },
                   (e) => (recordError("build", e), null),
                 ),
               getBuildError: () => lastBuildError,
@@ -250,8 +279,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       const obs =
         devObs ??
         (!site.build()
-          ? await site.load().then(
-              (x) => getObs(x.observability),
+          ? await site.load(new Set([urlPath, ...(activeTabs() ?? [])])).then(
+              (x) => (runBg(x.id, x.complete), getObs(x.observability)),
               () => undefined,
             )
           : undefined);
@@ -323,7 +352,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       return knownRules ? applyHeaders(res, knownRules, req, url, stripped) : res;
     }
 
-    const snapshot = await site.load();
+    const reqTabs = activeTabs();
+    const loadPriority = new Set([path, ...(reqTabs ?? [])]);
+    const snapshot = await site.load(loadPriority);
+    runBg(snapshot.id, snapshot.complete);
     lastBuildError = null;
     if (snapshot.id !== loggedBuild) {
       logged = "";
@@ -339,7 +371,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const statusRes = buildStatusResponder((p) => snapshot.files.get(p), config.localAssetPrefix);
     const client = snapshot.resolveClient(req, peerIp);
     const prepared = await prepareRequest(req, url, config, rules, client.host);
-    if (prepared.kind === "miss") return statusRes(notFound)!;
+    if (prepared.kind === "miss") {
+      if (snapshot.ensure) await snapshot.ensure("/404");
+      return statusRes(notFound)!;
+    }
     const softRedir = snapshot.navigation ? (await import("./navigation")).softNavRedirect : undefined;
     if (prepared.kind === "response") return softRedir ? softRedir(prepared.response, req) : prepared.response;
     const { originalPath, effectivePath, effectiveReq, effectiveUrl } = prepared;
@@ -357,6 +392,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     if (assetAfterLoad)
       return finish(reads ? await serve(effectiveReq, effectivePath, assetAfterLoad, config) : methodError.clone());
 
+    if (snapshot.ensure) await snapshot.ensure(effectivePath, effectiveReq);
     const inspect = req.method === "GET" && searchParams.has("__bloodjet");
     if (inspect) effectiveReq.headers.set("accept-encoding", "identity");
     const isPagePath =
@@ -433,7 +469,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const file = staticKey && !errorOutputs.has(staticKey) ? snapshot.files.get(staticKey) : undefined;
     if (file) {
       const vary = snapshot.detector ? "Accept, User-Agent" : "Accept";
-      const llmsPath = snapshot.files.has("/llms.txt") ? "/llms.txt" : undefined;
+      const llmsPath =
+        snapshot.files.has("/llms.txt") || Boolean(snapshot.complete && snapshot.hasLlms) ? "/llms.txt" : undefined;
       const mdOpts = { config, origin: snapshot.origin, vary, llmsPath, preview: snapshot.preview };
       if (staticKey!.endsWith(".html")) {
         const twinPath = toMarkdownPath(effectivePath),
