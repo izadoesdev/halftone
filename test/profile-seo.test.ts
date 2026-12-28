@@ -17,7 +17,8 @@ function makeProject(name: string, siteTsx: string) {
   const dir = resolve(import.meta.dir, `.prof-${name}-${Bun.randomUUIDv7()}`);
   dirs.push(dir);
   mkdirSync(dir, { recursive: true });
-  linkDirSync(repoRoot + "/node_modules", dir + "/node_modules");
+  mkdirSync(dir + "/node_modules");
+  linkDirSync(repoRoot + "/node_modules/preact", dir + "/node_modules/preact");
   writeFileSync(dir + "/package.json", JSON.stringify({ name: "t", private: true, type: "module" }));
   writeFileSync(
     dir + "/tsconfig.json",

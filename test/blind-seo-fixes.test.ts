@@ -14,7 +14,8 @@ function makeProject(name: string, siteTsx: string) {
   const dir = resolve(import.meta.dir, `.blind-${name}-${Bun.randomUUIDv7()}`);
   dirs.push(dir);
   mkdirSync(dir, { recursive: true });
-  symlinkSync(repoRoot + "/node_modules", dir + "/node_modules");
+  mkdirSync(dir + "/node_modules");
+  symlinkSync(repoRoot + "/node_modules/preact", dir + "/node_modules/preact");
   writeFileSync(dir + "/package.json", JSON.stringify({ name: "t", private: true, type: "module" }));
   writeFileSync(
     dir + "/tsconfig.json",
@@ -404,6 +405,14 @@ test("Social image: build-time static guess skips icons/logos/tiny/SVG/traversal
   expect(missingWarnings.length).toBe(1);
   expect(missingWarnings[0].page).toBe("/");
   expect(missingWarnings[0].detail).toContain("3 indexable page(s)");
+
+  symlinkSync(repoRoot + "/node_modules/@takumi-rs", noImgDir + "/node_modules/@takumi-rs");
+  await publish(noImgDir);
+  const html = await Bun.file(noImgDir + "/dist/index.html").text();
+  const card = html.match(/property="og:image" content="([^"]+)"/)?.[1];
+  expect(card).toBeDefined();
+  expect(await Bun.file(noImgDir + "/dist" + new URL(card!).pathname).exists()).toBe(true);
+  expect((await auditSite(noImgDir)).issues.some((i) => i.kind === "missing-social-image")).toBe(false);
 });
 
 test("Home page gets default WebSite JSON-LD when origin is set, respects user WebSite without duplicates, and never invents Organization/Person", async () => {
