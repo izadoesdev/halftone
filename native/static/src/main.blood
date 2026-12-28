@@ -1,5 +1,10 @@
 namespace bloodjet_static
 
+extern service PeerLibc {
+    fn getpeername(fd: i32, @ptr mut addr: [u8], mut len: u32) -> i32 = "getpeername"
+    fn setsockopt(fd: i32, level: i32, optname: i32, @ptr optval: [u8], optlen: u32) -> i32 = "setsockopt"
+}
+
 @derive(std.Json)
 pub struct Source {
     encoding: str,
@@ -30,17 +35,148 @@ pub struct Asset {
     br: u64 = 0,
     gz: u64 = 0,
     missing: bool,
+    has_md_twin: bool = false,
+}
+
+const EMPTY_SLOT: u64 = 0xffff_ffff_ffff_ffff
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+const MAX_PROXY_HEAD: u64 = 65536
+const MAX_PROXY_HEADERS: u64 = 128
+const MAX_BUF_BYTES: u64 = 65536
+const LISTENER_TOKEN: u64 = 1
+const SIGNAL_TOKEN: u64 = 2
+const FD_TOKEN_BASE: u64 = 16
+const MAX_IDLE_POOL: u64 = 128
+const IDLE_TIMEOUT_SECS: i64 = 8
+
+/// Zero-allocation open-addressed hash table keyed by raw `[u8]` path bytes.
+pub struct RouteTable {
+    keys: Vec<std.bytes.Bytes>,
+    values: Vec<Asset>,
+    hashes: Vec<u64>,
+    slots: Vec<u64>,
+    mask: u64,
+    fallback: u64 = EMPTY_SLOT,
+}
+
+fn hash_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = FNV_OFFSET
+    for b in bytes {
+        h = (h ^ b.to_u64()).wrapping_mul(FNV_PRIME)
+    }
+    h
+}
+
+fn hash_bytes_with_slash(bytes: [u8]) -> u64 {
+    let h = hash_bytes(bytes)
+    (h ^ 47u64).wrapping_mul(FNV_PRIME)
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn bytes_eq_with_slash(stored: [u8], prefix: [u8]) -> bool {
+    if stored.len() != prefix.len() + 1 { return false }
+    if stored[prefix.len()] != 47u8 { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if stored[i] != prefix[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn RouteTable.build(move keys: Vec<std.bytes.Bytes>, move values: Vec<Asset>, fallback: u64) -> RouteTable {
+    let cap: u64 = 16
+    while cap < keys.len() * 2 + 4 {
+        cap = cap * 2
+    }
+    let slots: Vec<u64> = Vec.with_capacity(cap)
+    let i: u64 = 0
+    while i < cap {
+        slots.push(EMPTY_SLOT)
+        i = i + 1
+    }
+    let mask = cap - 1
+    let hashes: Vec<u64> = Vec.with_capacity(keys.len())
+    let idx: u64 = 0
+    while idx < keys.len() {
+        let h = hash_bytes(keys[idx].view_of())
+        hashes.push(h)
+        let pos = h & mask
+        while slots[pos] != EMPTY_SLOT {
+            pos = (pos + 1) & mask
+        }
+        slots[pos] = idx
+        idx = idx + 1
+    }
+    RouteTable { keys: move keys, values: move values, hashes: move hashes, slots: move slots, mask, fallback }
+}
+
+fn RouteTable.find(t: RouteTable, path: [u8]) -> u64 {
+    if t.keys.is_empty() { return EMPTY_SLOT }
+    let h = hash_bytes(path)
+    let pos = h & t.mask
+    loop {
+        let slot = t.slots[pos]
+        if slot == EMPTY_SLOT { return EMPTY_SLOT }
+        if t.hashes[slot] == h && bytes_eq(t.keys[slot].view_of(), path) { return slot }
+        pos = (pos + 1) & t.mask
+    }
+}
+
+fn RouteTable.has_with_slash(t: RouteTable, path: [u8]) -> bool {
+    if t.keys.is_empty() { return false }
+    let h = hash_bytes_with_slash(path)
+    let pos = h & t.mask
+    loop {
+        let slot = t.slots[pos]
+        if slot == EMPTY_SLOT { return false }
+        if t.hashes[slot] == h && bytes_eq_with_slash(t.keys[slot].view_of(), path) { return true }
+        pos = (pos + 1) & t.mask
+    }
 }
 
 pub struct Site {
-    files: Map<str, Asset>,
+    table: RouteTable,
+    trailing_slash: bool = true,
 }
 
 pub fn load(index_path: str) -> Site needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let rows: Vec<Row> = std.json.decode(std.sys.Fs.read_text(index_path)?)?
-    let site = Site { files: Map.new() }
+    let keys: Vec<std.bytes.Bytes> = Vec.with_capacity(rows.len())
+    let values: Vec<Asset> = Vec.with_capacity(rows.len())
+    let fallback: u64 = EMPTY_SLOT
+    // Track which paths have a sibling .md twin in the index so Accept: text/markdown forwards to Bun in proxy mode.
+    let md_paths: Map<str, bool> = Map.new()
+    for r in rows {
+        if r.path.ends_with(".md") {
+            md_paths.insert(r.path.clone(), true)
+        }
+    }
     for row in rows {
-        let a = Asset { modified: http.parse_date(row.modified), reps: [], missing: row.path == "" }
+        let is_missing = row.path == ""
+        let twin_key = if row.path == "/" {
+            "/index.md"
+        } else if row.path.ends_with("/") {
+            "${row.path[0..row.path.len() - 1]}.md"
+        } else {
+            "${row.path}.md"
+        }
+        let a = Asset {
+            modified: http.parse_date(row.modified),
+            reps: [],
+            missing: is_missing,
+            has_md_twin: !is_missing && md_paths.contains(twin_key),
+        }
         for v in row.variants {
             let raw = std.sys.Fs.read(v.source)?
             if std.hash.crc32(raw).to_u64() != v.crc { fail std.sys.io(.Invalid, v.source) }
@@ -57,107 +193,322 @@ pub fn load(index_path: str) -> Site needs { std.sys.Fs } fails { std.sys.IoErro
             a.reps.push(Variant { data: move b, start, stamp, meta: v.clone() })
         }
         if a.reps.is_empty() || a.reps[0].meta.encoding != "identity" { fail std.sys.io(.Invalid, row.path) }
-        site.files.insert(row.path.clone(), move a)
+        if is_missing {
+            fallback = values.len()
+            let empty_k = std.bytes.Bytes.new()
+            keys.push(move empty_k)
+            values.push(move a)
+        } else {
+            let kb = std.bytes.Bytes.with_capacity(row.path.len())
+            kb.push_str(row.path)
+            keys.push(move kb)
+            values.push(move a)
+        }
     }
-    if !site.files.contains("/") { fail std.sys.io(.Invalid, "index") }
-    site
+    Site { table: RouteTable.build(move keys, move values, fallback) }
 }
 
-priv fn parse_ipv4(host: str) -> u32 fails { std.Malformed, std.Overflow } {
+fn parse_ipv4(host: str) -> u32 fails { std.Malformed } {
     if host == "localhost" { return 0x7f000001 }
-    let parts = host.split(".")
-    if parts.len() != 4 { fail std.Malformed { at: 0 } }
-    let out: u64 = 0
-    for part in parts {
-        let octet = std.num.parse_u64(part)?
-        if octet > 255 { fail std.Malformed { at: 0 } }
-        out = (out * 256) + octet
+    let value: u32 = 0
+    let parts: u64 = 0
+    let start: u64 = 0
+    for i in 0..=host.len() {
+        if i == host.len() || host.byte(i) == 46u8 {
+            if i == start || parts == 4 { fail std.Malformed { at: 0 } }
+            let octet = std.num.parse_u64(host[start..i]) catch { _ => fail std.Malformed { at: 0 } }
+            if octet > 255 { fail std.Malformed { at: 0 } }
+            value = (value << 8) | octet.to_u32()
+            parts = parts + 1
+            start = i + 1
+        }
     }
-    out.to_u32()
+    if parts != 4 { fail std.Malformed { at: 0 } }
+    value
 }
 
-priv fn choose(a: Asset, header: str) -> Option<u64> {
-    if header.is_empty() { return .Some(0) }
-    let br: f64 = -1.0
-    let gz: f64 = -1.0
-    let plain: f64 = -1.0
-    let star: f64 = -1.0
-    let at: u64 = 0
-    while at < header.len() {
-        let end = header.find_from(",", at) ?? header.len()
-        let token = header[at..end].trim_view()
-        let semi = token.find(";") ?? token.len()
-        let name = token[0..semi].trim_view()
-        let q: f64 = 1.0
-        if semi < token.len() {
-            let eq = token.find("=") ?? token.len()
-            if eq > semi && eq < token.len() && std.text.eq_ignore_ascii_case(token[semi + 1..eq].trim_view(), "q") {
-                q = std.num.parse_f64(token[eq + 1..token.len()].trim_view()) ?? 0.0
-                if !(q >= 0.0 && q <= 1.0) { q = 0.0 }
-            } else {
-                at = end + 1
-                continue
+fn parse_host_port(spec: str) -> (u32, u16) fails { std.Malformed } {
+    let colon: u64 = EMPTY_SLOT
+    let i: u64 = 0
+    while i < spec.len() {
+        if spec.byte(i) == 58u8 { colon = i }
+        i = i + 1
+    }
+    if colon == EMPTY_SLOT || colon == 0 || colon + 1 >= spec.len() { fail std.Malformed { at: 0 } }
+    let ip = parse_ipv4(spec[0..colon])?
+    let p = std.num.parse_u64(spec[colon + 1..spec.len()]) catch { _ => fail std.Malformed { at: 0 } }
+    if p == 0 || p > 65535 { fail std.Malformed { at: 0 } }
+    (ip, p.to_u16())
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn eq_ci_bytes(rx: [u8], off: u64, len: u64, target: str) -> bool {
+    if len != target.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if ascii_lower(rx[off + i]) != target.byte(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn contains_markdown_ci(rx: [u8], off: u64, len: u64) -> bool {
+    if len < 8 { return false }
+    let needle = "markdown"
+    let limit = off + len - 8
+    let i = off
+    while i <= limit {
+        let j: u64 = 0
+        while j < 8 && ascii_lower(rx[i + j]) == needle.byte(j) {
+            j = j + 1
+        }
+        if j == 8 { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Strict RFC 9110 §12.4.2 integer thousandths q-value parser (0..=1000, -1 on invalid).
+fn parse_q_millis(s: str) -> i64 {
+    let n = s.len()
+    if n == 0 || n > 5 { return -1 }
+    let b0 = s.byte(0)
+    if b0 == 49u8 {
+        if n == 1 { return 1000 }
+        if s.byte(1) != 46u8 { return -1 }
+        let i: u64 = 2
+        while i < n {
+            if s.byte(i) != 48u8 { return -1 }
+            i = i + 1
+        }
+        return 1000
+    }
+    if b0 != 48u8 { return -1 }
+    if n == 1 { return 0 }
+    if s.byte(1) != 46u8 { return -1 }
+    let val: i64 = 0
+    let scale: i64 = 100
+    let i: u64 = 2
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 { return -1 }
+        val = val + (ch - 48u8).to_i64() * scale
+        scale = scale / 10
+        i = i + 1
+    }
+    val
+}
+
+pub fn choose(a: Asset, header: str) -> Option<u64> {
+    if header.len() == 0 || header == "identity" { return .Some(0) }
+    if header == "br, gzip" || header == "gzip, deflate, br" || header == "gzip, deflate, br, zstd" || header == "br" {
+        if a.br > 0 { return .Some(a.br) }
+        if a.gz > 0 { return .Some(a.gz) }
+        return .Some(0)
+    }
+    if header == "gzip" || header == "gzip, deflate" {
+        if a.gz > 0 { return .Some(a.gz) }
+        return .Some(0)
+    }
+
+    let br_q: i64 = -1
+    let gz_q: i64 = -1
+    let id_q: i64 = -1
+    let star_q: i64 = -1
+    let i: u64 = 0
+    let len = header.len()
+    while i < len {
+        let start = i
+        while i < len && header.byte(i) != 44u8 { i = i + 1 }
+        let part = header[start..i].trim()
+        if i < len { i = i + 1 }
+        if part.len() == 0 { continue }
+
+        let semi: u64 = part.len()
+        let j: u64 = 0
+        while j < part.len() {
+            if part.byte(j) == 59u8 { semi = j; break }
+            j = j + 1
+        }
+        let name = part[0..semi].trim().lower()
+        let q: i64 = 1000
+        if semi < part.len() {
+            let p_idx = semi + 1
+            while p_idx < part.len() {
+                let p_start = p_idx
+                while p_idx < part.len() && part.byte(p_idx) != 59u8 { p_idx = p_idx + 1 }
+                let param = part[p_start..p_idx].trim()
+                if p_idx < part.len() { p_idx = p_idx + 1 }
+                if param.len() >= 2 && (param.byte(0) == 113u8 || param.byte(0) == 81u8) {
+                    let eq: u64 = 1
+                    while eq < param.len() && (param.byte(eq) == 32u8 || param.byte(eq) == 9u8) { eq = eq + 1 }
+                    if eq < param.len() && param.byte(eq) == 61u8 {
+                        let parsed = parse_q_millis(param[eq + 1..param.len()].trim())
+                        q = if parsed < 0 { 0 } else { parsed }
+                        break
+                    }
+                }
             }
         }
-        if std.text.eq_ignore_ascii_case(name, "br") { br = q }
-        if std.text.eq_ignore_ascii_case(name, "gzip") { gz = q }
-        if std.text.eq_ignore_ascii_case(name, "identity") { plain = q }
-        if name == "*" { star = q }
-        at = end + 1
+        if name == "br" { br_q = q }
+        else if name == "gzip" { gz_q = q }
+        else if name == "identity" { id_q = q }
+        else if name == "*" { star_q = q }
     }
-    if br < 0.0 { br = star }
-    if gz < 0.0 { gz = star }
-    if plain < 0.0 { plain = star }
-    if a.br == 0 { br = 0.0 }
-    if a.gz == 0 { gz = 0.0 }
-    if br > 0.0 && br >= gz && br >= plain { return .Some(a.br) }
-    if gz > 0.0 && gz >= plain { return .Some(a.gz) }
-    if plain == 0.0 { .None } else { .Some(0) }
+
+    let br_eff = if a.br > 0 { if br_q >= 0 { br_q } else if star_q >= 0 { star_q } else { 0 } } else { 0 }
+    let gz_eff = if a.gz > 0 { if gz_q >= 0 { gz_q } else if star_q >= 0 { star_q } else { 0 } } else { 0 }
+    let id_eff = if id_q >= 0 { id_q } else if star_q >= 0 { star_q } else { -1 }
+    let id_cmp = if id_eff < 0 { 0 } else { id_eff }
+
+    if br_eff > 0 && br_eff >= gz_eff && br_eff >= id_cmp { return .Some(a.br) }
+    if gz_eff > 0 && gz_eff >= id_cmp { return .Some(a.gz) }
+    if id_eff == 0 { .None } else { .Some(0) }
 }
 
-priv fn begin(mut tx: std.bytes.Bytes, status: str, date: [u8], close: bool) {
+struct ScannedHeaders {
+    ae_off: u64 = 0,
+    ae_len: u64 = 0,
+    ae_multi: bool = false,
+    has_cond: bool = false,
+    range_off: u64 = 0,
+    range_len: u64 = 0,
+    if_range_off: u64 = 0,
+    if_range_len: u64 = 0,
+    wants_md: bool = false,
+}
+
+fn scan_headers(rx: [u8], span: std.bytes.Span) -> ScannedHeaders {
+    let out = ScannedHeaders {}
+    let pos = span.off.to_u64()
+    let limit = pos + span.len.to_u64()
+    while pos < limit {
+        let line_start = pos
+        let colon = limit
+        while pos < limit && rx[pos] != 13u8 && rx[pos] != 10u8 {
+            if colon == limit && rx[pos] == 58u8 { colon = pos }
+            pos = pos + 1
+        }
+        let line_end = pos
+        if pos < limit && rx[pos] == 13u8 { pos = pos + 1 }
+        if pos < limit && rx[pos] == 10u8 { pos = pos + 1 }
+        if colon >= line_end { continue }
+
+        let name_len = colon - line_start
+        let val_start = colon + 1
+        while val_start < line_end && (rx[val_start] == 32u8 || rx[val_start] == 9u8) { val_start = val_start + 1 }
+        let val_end = line_end
+        while val_end > val_start && (rx[val_end - 1] == 32u8 || rx[val_end - 1] == 9u8) { val_end = val_end - 1 }
+        let val_len = val_end - val_start
+
+        if name_len == 15 && eq_ci_bytes(rx, line_start, 15, "accept-encoding") {
+            if out.ae_len > 0 { out.ae_multi = true } else { out.ae_off = val_start; out.ae_len = val_len }
+        } else if name_len == 6 && eq_ci_bytes(rx, line_start, 6, "accept") {
+            if contains_markdown_ci(rx, val_start, val_len) { out.wants_md = true }
+        } else if name_len == 5 && eq_ci_bytes(rx, line_start, 5, "range") {
+            out.range_off = val_start; out.range_len = val_len
+        } else if name_len == 8 && eq_ci_bytes(rx, line_start, 8, "if-range") {
+            out.if_range_off = val_start; out.if_range_len = val_len
+        } else if (name_len == 8 && eq_ci_bytes(rx, line_start, 8, "if-match"))
+            || (name_len == 13 && eq_ci_bytes(rx, line_start, 13, "if-none-match"))
+            || (name_len == 17 && eq_ci_bytes(rx, line_start, 17, "if-modified-since"))
+            || (name_len == 19 && eq_ci_bytes(rx, line_start, 19, "if-unmodified-since")) {
+            out.has_cond = true
+        }
+    }
+    out
+}
+
+fn collect_all_ae(rx: [u8], span: std.bytes.Span) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let pos = span.off.to_u64()
+    let limit = pos + span.len.to_u64()
+    while pos < limit {
+        let line_start = pos
+        let colon = limit
+        while pos < limit && rx[pos] != 13u8 && rx[pos] != 10u8 {
+            if colon == limit && rx[pos] == 58u8 { colon = pos }
+            pos = pos + 1
+        }
+        let line_end = pos
+        if pos < limit && rx[pos] == 13u8 { pos = pos + 1 }
+        if pos < limit && rx[pos] == 10u8 { pos = pos + 1 }
+        if colon >= line_end { continue }
+        if colon - line_start == 15 && eq_ci_bytes(rx, line_start, 15, "accept-encoding") {
+            let v0 = colon + 1
+            while v0 < line_end && (rx[v0] == 32u8 || rx[v0] == 9u8) { v0 = v0 + 1 }
+            let v1 = line_end
+            while v1 > v0 && (rx[v1 - 1] == 32u8 || rx[v1 - 1] == 9u8) { v1 = v1 - 1 }
+            if v1 > v0 {
+                if out.len() > 0 { out.push_str(", ") }
+                out.push_bytes(rx[v0..v1])
+            }
+        }
+    }
+    http.text(out.view_of(), 0, out.len()) catch { _ => "" }
+}
+
+fn begin(mut tx: std.bytes.Bytes, status: str, date: [u8], close: bool) {
     tx.push_str("HTTP/1.1 $status\r\n")
     tx.push_bytes(date)
     if close { tx.push_str("Connection: close\r\n") }
 }
 
-priv fn empty(mut tx: std.bytes.Bytes, status: str, fields: str, date: [u8], close: bool) {
+fn empty(mut tx: std.bytes.Bytes, status: str, headers: str, date: [u8], close: bool) {
     begin(mut tx, status, date, close)
-    tx.push_str(fields)
-    if !status.starts_with("304") { tx.push_str("Content-Length: 0\r\n") }
-    tx.push_str("\r\n")
+    tx.push_str(headers)
+    tx.push_str("Content-Length: 0\r\n\r\n")
 }
 
-priv fn plain_missing(mut tx: std.bytes.Bytes, head: bool, date: [u8], close: bool) {
+fn plain_missing(mut tx: std.bytes.Bytes, head: bool, date: [u8], close: bool) {
     begin(mut tx, "404 Not Found", date, close)
     tx.push_str("Cache-Control: no-store\r\nContent-Type: text/plain;charset=utf-8\r\nContent-Length: 14\r\n\r\n")
     if !head { tx.push_str("Page not found") }
 }
 
-priv fn reply(a: Asset, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-    let encoding = http.request_header(req, rx, "accept-encoding") ?? ""
-    let .Some(idx) = choose(a, encoding) else {
+fn reply_with_scanned(a: Asset, head: http.RequestHead, scanned: ScannedHeaders, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    let ae = if scanned.ae_multi {
+        collect_all_ae(rx, head.headers)
+    } else if scanned.ae_len > 0 {
+        http.text(rx, scanned.ae_off, scanned.ae_off + scanned.ae_len) catch { _ => "" }
+    } else {
+        ""
+    }
+    let choice = choose(a, ae)
+    if choice is .None {
         empty(mut tx, "406 Not Acceptable", "Vary: Accept-Encoding\r\n", date, close)
         return
     }
-    let .Some(v) = a.reps.get_view(idx) else { return }
+    let .Some(index) = choice else { return }
+    let v = a.reps[index]
     if !a.missing {
-        match http.check_conditions(req, rx, a.modified, .Some(v.meta.tag.clone())) {
-            .NotModified => {
-                empty(mut tx, "304 Not Modified", v.meta.validators, date, close)
-                return
-            },
-            .PreconditionFailed => {
-                empty(mut tx, "412 Precondition Failed", "", date, close)
-                return
-            },
-            .Proceed => (),
+        if scanned.has_cond {
+            match http.check_conditions(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, a.modified, .Some(v.meta.tag.clone())) {
+                .NotModified => {
+                    empty(mut tx, "304 Not Modified", v.meta.validators, date, close)
+                    return
+                },
+                .PreconditionFailed => {
+                    empty(mut tx, "412 Precondition Failed", "", date, close)
+                    return
+                },
+                .Proceed => (),
+            }
         }
-        if idx == 0 && req.head.method is .Get {
-            if http.request_header(req, rx, "range") is .Some(r) {
-                let check = http.request_header(req, rx, "if-range") ?? v.meta.tag.clone()
-                let size = v.data.len() - v.start
-                if check == v.meta.tag {
+        if index == 0 && head.method is .Get && scanned.range_len > 0 {
+            let r = http.text(rx, scanned.range_off, scanned.range_off + scanned.range_len) catch { _ => "" }
+            if r.len() > 0 {
+                let allow = if scanned.if_range_len > 0 {
+                    let ir = http.text(rx, scanned.if_range_off, scanned.if_range_off + scanned.if_range_len) catch { _ => "" }
+                    ir == v.meta.tag
+                } else {
+                    true
+                }
+                if allow {
+                    let size = v.data.len() - v.start
                     match http.parse_byte_range(r, size) {
                         .Satisfied(part) => {
                             begin(mut tx, "206 Partial Content", date, close)
@@ -177,7 +528,7 @@ priv fn reply(a: Asset, req: http.WireRequest, rx: [u8], date: [u8], close: bool
         }
     }
     let base = tx.len()
-    let end = if req.head.method is .Head { v.start } else { v.data.len() }
+    let end = if head.method is .Head { v.start } else { v.data.len() }
     if close {
         tx.push_bytes(v.data.view_of()[0..v.stamp])
         tx.push_bytes(date)
@@ -196,21 +547,1631 @@ impl http.Handler for Site {
             empty(mut tx, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", date, close)
             return
         }
-        let path = http.path(rx, req.head)
-        if h.files.get_view(path) is .Some(a) {
-            reply(a, req, rx, date, close, mut tx)
+        let path = http.path_bytes(rx, req.head)
+        let slot = h.table.find(path)
+        if slot != EMPTY_SLOT {
+            let scanned = scan_headers(rx, req.head.headers)
+            reply_with_scanned(h.table.values[slot], req.head, scanned, rx, date, close, mut tx)
             return
         }
-        if !path.ends_with("/") && h.files.contains("$path/") {
-            let target = http.target(rx, req.head)
-            let query = if target.len() <= path.len() + 1 { "" } else { target[path.len()..target.len()].clone() }
-            empty(mut tx, "308 Permanent Redirect", "Location: $path/$query\r\n", date, close)
+        if path.len() > 0 && path[path.len() - 1] != 47u8 && h.table.has_with_slash(path) {
+            let path_str = http.path(rx, req.head)
+            let q = http.query_text(rx, req.head)
+            let query = if q.len() > 0 { "?$q" } else { "" }
+            empty(mut tx, "308 Permanent Redirect", "Location: $path_str/$query\r\n", date, close)
             return
         }
-        if h.files.get_view("") is .Some(fallback) {
-            reply(fallback, req, rx, date, close, mut tx)
+        if h.table.fallback != EMPTY_SLOT {
+            let scanned = scan_headers(rx, req.head.headers)
+            reply_with_scanned(h.table.values[h.table.fallback], req.head, scanned, rx, date, close, mut tx)
         } else {
             plain_missing(mut tx, req.head.method is .Head, date, close)
+        }
+    }
+}
+
+// --- Hybrid Static + Reverse Proxy Mode (enabled when BLOODJET_UPSTREAM is set) ---
+
+fn set_tcp_nodelay(fd: i32) needs { PeerLibc } {
+    // IPPROTO_TCP = 6, TCP_NODELAY = 1 on both Linux and macOS (little-endian x64/arm64).
+    let one: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+    let _ = PeerLibc.setsockopt(fd, 6i32, 1i32, one, 4u32)
+}
+
+fn peer_ip_of(fd: i32) -> str needs { PeerLibc } {
+    let buf: [u8; 128] = [0u8; 128]
+    let len: u32 = 128u32
+    let rc = PeerLibc.getpeername(fd, mut buf, mut len)
+    if rc != 0 || len < 8 { return "127.0.0.1" }
+    // Linux: sin_family is u16 LE at bytes 0..2 (AF_INET == 2). Darwin: sin_len at 0, sin_family at 1 (AF_INET == 2).
+    let is_v4 = (buf[0] == 2u8 && buf[1] == 0u8) || (buf[1] == 2u8 && buf[0] >= 16u8)
+    if is_v4 {
+        return "${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}"
+    }
+    "127.0.0.1"
+}
+
+fn has_ci_token(bytes: [u8], start: u64, end: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    let pos = start
+    while pos < end {
+        while pos < end && (bytes[pos] == 32u8 || bytes[pos] == 9u8 || bytes[pos] == 44u8) {
+            pos = pos + 1
+        }
+        let tok_start = pos
+        while pos < end && bytes[pos] != 44u8 {
+            pos = pos + 1
+        }
+        let tok_end = pos
+        while tok_end > tok_start && (bytes[tok_end - 1] == 32u8 || bytes[tok_end - 1] == 9u8) {
+            tok_end = tok_end - 1
+        }
+        if tok_end - tok_start == nlen && eq_ci_bytes(bytes, tok_start, nlen, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_u64_strict(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let val: u64 = 0
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        if val > 1_844_674_407_370_955_161u64 { return .None }
+        val = val * 10 + (b - 48u8).to_u64()
+        i = i + 1
+    }
+    .Some(val)
+}
+
+enum ChunkPhase {
+    SizeLine,
+    Data,
+    DataCr,
+    DataLf,
+    TrailerStart,
+    TrailerLine,
+    FinalLf,
+    Done,
+    Bad,
+}
+
+struct ChunkScanner {
+    phase: ChunkPhase = .SizeLine,
+    cur_size: u64 = 0,
+    chunk_rem: u64 = 0,
+    has_hex: bool = false,
+    in_ext: bool = false,
+}
+
+fn chunk_scanner_new() -> ChunkScanner {
+    ChunkScanner {}
+}
+
+fn hex_digit_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    -1i32
+}
+
+/// Advance HTTP/1.1 chunked framing over `data[0..data.len()]`.
+/// Returns the exact number of bytes consumed belonging to the chunked body.
+fn chunk_feed(mut s: ChunkScanner, data: [u8]) -> u64 {
+    let i: u64 = 0
+    let len = data.len()
+    while i < len {
+        match s.phase {
+            .Done | .Bad => break,
+            .Data => {
+                let avail = len - i
+                let take = if avail < s.chunk_rem { avail } else { s.chunk_rem }
+                i = i + take
+                s.chunk_rem = s.chunk_rem - take
+                if s.chunk_rem == 0 {
+                    s.phase = .DataCr
+                }
+            },
+            .SizeLine => {
+                let b = data[i]
+                i = i + 1
+                if b == 10u8 {
+                    if !s.has_hex {
+                        s.phase = .Bad
+                        break
+                    }
+                    if s.cur_size == 0 {
+                        s.phase = .TrailerStart
+                    } else {
+                        s.chunk_rem = s.cur_size
+                        s.phase = .Data
+                    }
+                    s.cur_size = 0
+                    s.has_hex = false
+                    s.in_ext = false
+                } else if b == 13u8 {
+                    // Wait for LF
+                } else if b == 59u8 || b == 32u8 || b == 9u8 {
+                    s.in_ext = true
+                } else if !s.in_ext {
+                    let hv = hex_digit_val(b)
+                    if hv < 0 || s.cur_size > 68_719_476_735u64 {
+                        s.phase = .Bad
+                        break
+                    }
+                    s.cur_size = (s.cur_size << 4) | hv.to_u64()
+                    s.has_hex = true
+                }
+            },
+            .DataCr => {
+                let b = data[i]
+                i = i + 1
+                if b == 13u8 {
+                    s.phase = .DataLf
+                } else if b == 10u8 {
+                    s.phase = .SizeLine
+                } else {
+                    s.phase = .Bad
+                    break
+                }
+            },
+            .DataLf => {
+                let b = data[i]
+                i = i + 1
+                if b == 10u8 {
+                    s.phase = .SizeLine
+                } else {
+                    s.phase = .Bad
+                    break
+                }
+            },
+            .TrailerStart => {
+                let b = data[i]
+                i = i + 1
+                if b == 13u8 {
+                    s.phase = .FinalLf
+                } else if b == 10u8 {
+                    s.phase = .Done
+                    break
+                } else {
+                    s.phase = .TrailerLine
+                }
+            },
+            .TrailerLine => {
+                let b = data[i]
+                i = i + 1
+                if b == 10u8 {
+                    s.phase = .TrailerStart
+                }
+            },
+            .FinalLf => {
+                let b = data[i]
+                i = i + 1
+                if b == 10u8 {
+                    s.phase = .Done
+                    break
+                } else {
+                    s.phase = .Bad
+                    break
+                }
+            },
+        }
+    }
+    i
+}
+
+fn find_header_end(buf: [u8], mut scan: u64) -> Option<u64> {
+    let len = buf.len()
+    if len < 4 { return .None }
+    let i = if scan >= 3 { scan - 3 } else { 0 }
+    while i + 3 < len {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            scan = i + 4
+            return .Some(i + 4)
+        }
+        i = i + 1
+    }
+    scan = len
+    .None
+}
+
+enum RespKind {
+    Head,
+    Fixed,
+    Chunked,
+    UntilEof,
+    Done,
+}
+
+struct ParsedRespHead {
+    status: u16,
+    is_interim: bool,
+    is_101: bool,
+    kind: RespKind,
+    content_length: u64,
+    can_reuse: bool,
+    upstream_closed: bool,
+}
+
+fn parse_resp_head(buf: [u8], head_end: u64, req_is_head: bool) -> ParsedRespHead {
+    // Locate end of status line
+    let line_end: u64 = 0
+    while line_end < head_end && buf[line_end] != 13u8 && buf[line_end] != 10u8 {
+        line_end = line_end + 1
+    }
+    let valid_status = line_end >= 12
+        && buf[0] == 72u8 && buf[1] == 84u8 && buf[2] == 84u8 && buf[3] == 80u8
+        && buf[4] == 47u8 && buf[5] == 49u8 && buf[6] == 46u8
+        && (buf[7] == 48u8 || buf[7] == 49u8)
+        && buf[8] == 32u8
+        && buf[9] >= 48u8 && buf[9] <= 57u8
+        && buf[10] >= 48u8 && buf[10] <= 57u8
+        && buf[11] >= 48u8 && buf[11] <= 57u8
+
+    if !valid_status {
+        return ParsedRespHead {
+            status: 0u16,
+            is_interim: false,
+            is_101: false,
+            kind: .UntilEof,
+            content_length: 0,
+            can_reuse: false,
+            upstream_closed: true,
+        }
+    }
+
+    let is_http11 = buf[7] == 49u8
+    let status: u16 = ((buf[9] - 48u8).to_u16() * 100u16)
+        + ((buf[10] - 48u8).to_u16() * 10u16)
+        + (buf[11] - 48u8).to_u16()
+
+    let is_101 = status == 101u16
+    let is_interim = status >= 100u16 && status < 200u16 && !is_101
+    let no_body = req_is_head || status == 204u16 || status == 304u16
+
+    let pos = line_end
+    if pos < head_end && buf[pos] == 13u8 { pos = pos + 1 }
+    if pos < head_end && buf[pos] == 10u8 { pos = pos + 1 }
+    let limit = if head_end >= 2 { head_end - 2 } else { 0 }
+
+    let has_cl = false
+    let cl_val: u64 = 0
+    let is_chunked = false
+    let conn_close = false
+    let conn_keep = false
+    let malformed = false
+
+    while pos < limit {
+        let lstart = pos
+        let colon = limit
+        while pos < limit && buf[pos] != 13u8 && buf[pos] != 10u8 {
+            if colon == limit && buf[pos] == 58u8 { colon = pos }
+            pos = pos + 1
+        }
+        let lend = pos
+        if pos < limit && buf[pos] == 13u8 { pos = pos + 1 }
+        if pos < limit && buf[pos] == 10u8 { pos = pos + 1 }
+        if colon >= lend { continue }
+
+        let nlen = colon - lstart
+        let v0 = colon + 1
+        while v0 < lend && (buf[v0] == 32u8 || buf[v0] == 9u8) { v0 = v0 + 1 }
+        let v1 = lend
+        while v1 > v0 && (buf[v1 - 1] == 32u8 || buf[v1 - 1] == 9u8) { v1 = v1 - 1 }
+
+        if nlen == 14 && eq_ci_bytes(buf, lstart, 14, "content-length") {
+            match parse_u64_strict(buf, v0, v1) {
+                .Some(v) => {
+                    if has_cl && cl_val != v {
+                        malformed = true
+                    } else {
+                        has_cl = true
+                        cl_val = v
+                    }
+                },
+                .None => { malformed = true },
+            }
+        } else if nlen == 17 && eq_ci_bytes(buf, lstart, 17, "transfer-encoding") {
+            if has_ci_token(buf, v0, v1, "chunked") {
+                is_chunked = true
+            }
+        } else if nlen == 10 && eq_ci_bytes(buf, lstart, 10, "connection") {
+            if has_ci_token(buf, v0, v1, "close") { conn_close = true }
+            if has_ci_token(buf, v0, v1, "keep-alive") { conn_keep = true }
+        }
+    }
+
+    let can_reuse = !malformed
+        && !is_101
+        && !(is_chunked && has_cl)
+        && (if is_http11 { !conn_close } else { conn_keep && !conn_close })
+
+    if is_interim {
+        return ParsedRespHead {
+            status,
+            is_interim: true,
+            is_101: false,
+            kind: .Head,
+            content_length: 0,
+            can_reuse,
+            upstream_closed: conn_close,
+        }
+    }
+    if is_101 {
+        return ParsedRespHead {
+            status,
+            is_interim: false,
+            is_101: true,
+            kind: .UntilEof,
+            content_length: 0,
+            can_reuse: false,
+            upstream_closed: true,
+        }
+    }
+    if no_body {
+        return ParsedRespHead {
+            status,
+            is_interim: false,
+            is_101: false,
+            kind: .Done,
+            content_length: 0,
+            can_reuse,
+            upstream_closed: conn_close,
+        }
+    }
+    if is_chunked {
+        return ParsedRespHead {
+            status,
+            is_interim: false,
+            is_101: false,
+            kind: .Chunked,
+            content_length: 0,
+            can_reuse,
+            upstream_closed: conn_close,
+        }
+    }
+    if has_cl && !malformed {
+        return ParsedRespHead {
+            status,
+            is_interim: false,
+            is_101: false,
+            kind: if cl_val == 0 { .Done } else { .Fixed },
+            content_length: cl_val,
+            can_reuse,
+            upstream_closed: conn_close,
+        }
+    }
+    ParsedRespHead {
+        status,
+        is_interim: false,
+        is_101: false,
+        kind: .UntilEof,
+        content_length: 0,
+        can_reuse: false,
+        upstream_closed: true,
+    }
+}
+
+fn is_connect_method(rx: [u8]) -> bool {
+    rx.len() >= 8
+        && rx[0] == 67u8 && rx[1] == 79u8 && rx[2] == 78u8 && rx[3] == 78u8
+        && rx[4] == 69u8 && rx[5] == 67u8 && rx[6] == 84u8 && rx[7] == 32u8
+}
+
+/// Returns true ONLY when the request advertises a WebSocket upgrade (rejecting h2c or unknown protocols).
+fn is_websocket_upgrade(rx: [u8], head: http.RequestHead) -> bool {
+    if !head.is_upgrade() { return false }
+    let h_off = head.headers.off.to_u64()
+    let h_end = h_off + head.headers.len.to_u64()
+    let pos = h_off
+    let saw_ws = false
+    let saw_bad = false
+    while pos < h_end {
+        let lstart = pos
+        let colon = h_end
+        while pos < h_end && rx[pos] != 13u8 && rx[pos] != 10u8 {
+            if colon == h_end && rx[pos] == 58u8 { colon = pos }
+            pos = pos + 1
+        }
+        let lend = pos
+        if pos < h_end && rx[pos] == 13u8 { pos = pos + 1 }
+        if pos < h_end && rx[pos] == 10u8 { pos = pos + 1 }
+        if colon >= lend { continue }
+        if colon - lstart == 7 && eq_ci_bytes(rx, lstart, 7, "upgrade") {
+            let v0 = colon + 1
+            while v0 < lend && (rx[v0] == 32u8 || rx[v0] == 9u8) { v0 = v0 + 1 }
+            let v1 = lend
+            while v1 > v0 && (rx[v1 - 1] == 32u8 || rx[v1 - 1] == 9u8) { v1 = v1 - 1 }
+            if has_ci_token(rx, v0, v1, "websocket") { saw_ws = true }
+            if has_ci_token(rx, v0, v1, "h2c") { saw_bad = true }
+        }
+    }
+    saw_ws && !saw_bad
+}
+
+fn rewrite_proxy_head(
+    rx: [u8],
+    head: http.RequestHead,
+    peer_ip: str,
+    keep_alive_up: bool,
+    allow_upgrade: bool,
+    mut out: std.bytes.Bytes,
+) {
+    // Copy request line verbatim: rx[0..head.headers.off]
+    let h_off = head.headers.off.to_u64()
+    let h_end = h_off + head.headers.len.to_u64()
+    out.push_bytes(rx[0..h_off])
+
+    let pos = h_off
+    let has_xff = false
+    while pos < h_end {
+        let line_start = pos
+        let colon = h_end
+        while pos < h_end && rx[pos] != 13u8 && rx[pos] != 10u8 {
+            if colon == h_end && rx[pos] == 58u8 { colon = pos }
+            pos = pos + 1
+        }
+        let line_end = pos
+        if pos < h_end && rx[pos] == 13u8 { pos = pos + 1 }
+        if pos < h_end && rx[pos] == 10u8 { pos = pos + 1 }
+        if colon >= line_end { continue }
+
+        let name_len = colon - line_start
+        // Strip hop-by-hop Connection/Upgrade/HTTP2-Settings unless a verified WebSocket upgrade is allowed.
+        if !allow_upgrade && name_len == 10 && eq_ci_bytes(rx, line_start, 10, "connection") {
+            continue
+        }
+        if !allow_upgrade && name_len == 7 && eq_ci_bytes(rx, line_start, 7, "upgrade") {
+            continue
+        }
+        if !allow_upgrade && name_len == 14 && eq_ci_bytes(rx, line_start, 14, "http2-settings") {
+            continue
+        }
+        if name_len == 9 && eq_ci_bytes(rx, line_start, 9, "x-real-ip") {
+            continue
+        }
+        if name_len == 15 && eq_ci_bytes(rx, line_start, 15, "x-forwarded-for") {
+            let v0 = colon + 1
+            while v0 < line_end && (rx[v0] == 32u8 || rx[v0] == 9u8) { v0 = v0 + 1 }
+            let v1 = line_end
+            while v1 > v0 && (rx[v1 - 1] == 32u8 || rx[v1 - 1] == 9u8) { v1 = v1 - 1 }
+            out.push_str("X-Forwarded-For: ")
+            if v1 > v0 {
+                out.push_bytes(rx[v0..v1])
+                out.push_str(", ")
+            }
+            out.push_str("$peer_ip\r\n")
+            has_xff = true
+            continue
+        }
+        out.push_bytes(rx[line_start..line_end])
+        out.push_str("\r\n")
+    }
+    if !has_xff {
+        out.push_str("X-Forwarded-For: $peer_ip\r\n")
+    }
+    out.push_str("X-Real-IP: $peer_ip\r\n")
+    if !allow_upgrade {
+        if keep_alive_up {
+            out.push_str("Connection: keep-alive\r\n")
+        } else {
+            out.push_str("Connection: close\r\n")
+        }
+    }
+    out.push_str("\r\n")
+}
+
+enum ProxyMode {
+    HttpIdle,
+    ProxyConnecting,
+    ProxyActive,
+    TunnelActive,
+}
+
+enum ReqBodyKind {
+    None,
+    Fixed,
+    Chunked,
+}
+
+struct ProxyConn {
+    client_fd: i32,
+    upstream_fd: i32 = -1,
+    peer_ip: str,
+    mode: ProxyMode = .HttpIdle,
+    c_interest: u8 = 1u8,
+    u_interest: u8 = 0u8,
+    rx: std.bytes.Bytes,
+    last_scan: u64 = 0,
+    tx_client: std.bytes.Bytes,
+    tx_client_off: u64 = 0,
+    tx_up: std.bytes.Bytes,
+    tx_up_off: u64 = 0,
+    up_head: std.bytes.Bytes,
+    up_head_scan: u64 = 0,
+    req_kind: ReqBodyKind = .None,
+    req_rem: u64 = 0,
+    req_chunk: ChunkScanner,
+    req_done: bool = true,
+    req_is_head: bool = false,
+    req_is_upgrade: bool = false,
+    resp_head_error: bool = false,
+    client_keep_alive: bool = true,
+    resp_kind: RespKind = .Head,
+    resp_rem: u64 = 0,
+    resp_chunk: ChunkScanner,
+    resp_done: bool = false,
+    upstream_can_reuse: bool = true,
+    from_pool: bool = false,
+    up_bytes_sent: u64 = 0,
+    resp_sent_client: bool = false,
+    close_after_flush: bool = false,
+    client_eof: bool = false,
+    up_eof: bool = false,
+}
+
+fn reset_proxy_exchange(mut c: ProxyConn) {
+    c.up_head.clear()
+    c.up_head_scan = 0
+    c.tx_up.clear()
+    c.tx_up_off = 0
+    c.req_kind = .None
+    c.req_rem = 0
+    c.req_chunk = chunk_scanner_new()
+    c.req_done = true
+    c.req_is_head = false
+    c.req_is_upgrade = false
+    c.resp_head_error = false
+    c.resp_kind = .Head
+    c.resp_rem = 0
+    c.resp_chunk = chunk_scanner_new()
+    c.resp_done = false
+    c.upstream_can_reuse = true
+    c.from_pool = false
+    c.up_bytes_sent = 0
+    c.resp_sent_client = false
+    c.up_eof = false
+}
+
+fn shift_bytes(mut b: std.bytes.Bytes, consumed: u64) {
+    if consumed == 0 { return }
+    if consumed >= b.len() {
+        b.clear()
+        return
+    }
+    let rest = std.bytes.Bytes.with_capacity(b.len() - consumed)
+    rest.push_bytes(b.view_of()[consumed..b.len()])
+    b = move rest
+}
+
+fn flow_is_wouldblock(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+fn format_http_date_now() -> std.bytes.Bytes needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let formatted = http.format_date(ts)
+    let out = std.bytes.Bytes.with_capacity(37)
+    out.push_str("Date: $formatted\r\n")
+    out
+}
+
+fn compact_buf(mut b: std.bytes.Bytes, mut off: u64) {
+    if off == 0 { return }
+    if off >= b.len() {
+        b.clear()
+        off = 0
+        return
+    }
+    if off >= 4096 {
+        let rest = std.bytes.Bytes.with_capacity(b.len() - off)
+        rest.push_bytes(b.view_of()[off..b.len()])
+        b = move rest
+        off = 0
+    }
+}
+
+fn interest_from_mask(mask: u8) -> std.sys.Interest {
+    if mask == 3u8 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if mask == 2u8 {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+fn update_interests(mut poll: std.sys.Poller, mut c: ProxyConn) needs { std.sys.Poll } {
+    let c_write = c.tx_client_off < c.tx_client.len()
+    let c_read = match c.mode {
+        .HttpIdle => !c.close_after_flush && !c.client_eof && c.rx.len() < MAX_PROXY_HEAD + 16384
+            && (c.tx_client.len() - c.tx_client_off) < MAX_BUF_BYTES,
+        .ProxyConnecting => !c.client_eof && c.rx.len() < MAX_BUF_BYTES,
+        .ProxyActive => if !c.req_done {
+            !c.client_eof && (c.tx_up.len() - c.tx_up_off) < MAX_BUF_BYTES
+        } else {
+            // Keep Readable armed while waiting on upstream so client disconnects fire immediately!
+            !c.client_eof && c.rx.len() < MAX_PROXY_HEAD + 16384
+        },
+        .TunnelActive => !c.client_eof && (c.tx_up.len() - c.tx_up_off) < MAX_BUF_BYTES,
+    }
+    let want_c: u8 = (if c_read { 1u8 } else { 0u8 }) | (if c_write { 2u8 } else { 0u8 })
+    if want_c != 0u8 && want_c != c.c_interest {
+        std.sys.Poll.modify(mut poll, c.client_fd, std.sys.Token { raw: FD_TOKEN_BASE + c.client_fd.to_u64() }, interest_from_mask(want_c)) ?? ()
+        c.c_interest = want_c
+    }
+    if c.upstream_fd >= 0 {
+        let u_write = (c.mode is .ProxyConnecting) || c.tx_up_off < c.tx_up.len()
+        let u_read = (c.mode is .TunnelActive | .ProxyActive) && !c.up_eof && (c.tx_client.len() - c.tx_client_off) < MAX_BUF_BYTES
+        let want_u: u8 = (if u_read { 1u8 } else { 0u8 }) | (if u_write { 2u8 } else { 0u8 })
+        if want_u != 0u8 && want_u != c.u_interest {
+            std.sys.Poll.modify(mut poll, c.upstream_fd, std.sys.Token { raw: FD_TOKEN_BASE + c.upstream_fd.to_u64() }, interest_from_mask(want_u)) ?? ()
+            c.u_interest = want_u
+        }
+    }
+}
+
+fn close_fd_polled(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Net.close(move std.os.from_raw(fd)) ?? ()
+}
+
+fn close_conn(mut poll: std.sys.Poller, mut conns: Map<i32, ProxyConn>, mut up_to_client: Map<i32, i32>, client_fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    if conns.remove(client_fd) is .Some(c) {
+        close_fd_polled(mut poll, c.client_fd)
+        if c.upstream_fd >= 0 {
+            up_to_client.remove(c.upstream_fd)
+            close_fd_polled(mut poll, c.upstream_fd)
+        }
+    }
+}
+
+fn raw_recv(raw: i32, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.recv_upto(f, mut buf, max)?
+}
+fn raw_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.send_from(f, tx, from)?
+}
+fn raw_accept(raw: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.accept_nonblocking(f)?
+}
+fn raw_connect_finish(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.connect_finish(f)?
+}
+fn raw_shutdown_write(raw: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.shutdown_write(f) ?? ()
+}
+
+/// Non-blocking liveness probe before reusing an idle pooled socket.
+/// Returns `true` ONLY when `recv(1)` returns `WouldBlock` (socket is alive, open, and clean with 0 stray bytes).
+fn probe_idle_alive(fd: i32) -> bool needs { std.sys.Net } {
+    let probe = std.bytes.Bytes.with_capacity(1)
+    let res: i32 = try {
+        let _ = raw_recv(fd, mut probe, 1)?
+        // Either n == 0 (FIN/EOF) or n > 0 (unexpected trailing garbage on idle socket) => dead/poisoned!
+        0i32
+    } catch {
+        err => if flow_is_wouldblock(err) { 1i32 } else { 0i32 },
+    }
+    res == 1i32
+}
+
+/// Pop a live idle upstream socket from the LIFO pool, discarding expired or closed sockets before any byte is written.
+fn pool_take(
+    mut poll: std.sys.Poller,
+    mut idle_pool: Vec<i32>,
+    mut idle_since: Map<i32, i64>,
+    wall_sec: i64,
+) -> Option<i32> needs { std.sys.Net, std.sys.Poll } {
+    while idle_pool.len() > 0 {
+        let ufd = idle_pool.pop() ?? -1i32
+        if ufd < 0 { break }
+        let .Some(since) = idle_since.remove(ufd) else { continue }
+        if wall_sec - since >= IDLE_TIMEOUT_SECS {
+            close_fd_polled(mut poll, ufd)
+            continue
+        }
+        if !probe_idle_alive(ufd) {
+            close_fd_polled(mut poll, ufd)
+            continue
+        }
+        return .Some(ufd)
+    }
+    .None
+}
+
+/// Return a clean, completed upstream socket to the idle pool (or close it if pool is full or socket isn't clean).
+fn pool_put(
+    mut poll: std.sys.Poller,
+    mut idle_pool: Vec<i32>,
+    mut idle_since: Map<i32, i64>,
+    ufd: i32,
+    u_interest: u8,
+    wall_sec: i64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idle_since.len() >= MAX_IDLE_POOL || !probe_idle_alive(ufd) {
+        close_fd_polled(mut poll, ufd)
+        return
+    }
+    if u_interest != 1u8 {
+        let ok = try {
+            std.sys.Poll.modify(mut poll, ufd, std.sys.Token { raw: FD_TOKEN_BASE + ufd.to_u64() }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { _ => false }
+        if !ok {
+            close_fd_polled(mut poll, ufd)
+            return
+        }
+    }
+    idle_since.insert(ufd, wall_sec)
+    idle_pool.push(ufd)
+}
+
+fn pool_sweep_expired(
+    mut poll: std.sys.Poller,
+    mut idle_pool: Vec<i32>,
+    mut idle_since: Map<i32, i64>,
+    wall_sec: i64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if idle_pool.len() == 0 { return }
+    let kept: Vec<i32> = Vec.with_capacity(idle_pool.len())
+    for ufd in idle_pool {
+        let since = idle_since.get(ufd) ?? -1i64
+        if since >= 0 {
+            if wall_sec - since >= IDLE_TIMEOUT_SECS {
+                idle_since.remove(ufd)
+                close_fd_polled(mut poll, ufd)
+            } else {
+                kept.push(ufd)
+            }
+        }
+    }
+    idle_pool = move kept
+}
+
+fn flush_client(mut c: ProxyConn) -> bool needs { std.sys.Net } {
+    while c.tx_client_off < c.tx_client.len() {
+        let sent: Option<u64> = try {
+            .Some(raw_send(c.client_fd, c.tx_client, c.tx_client_off)?)
+        } catch { err => if flow_is_wouldblock(err) { .None } else { return false } }
+        let .Some(n) = sent else { break }
+        if n == 0 { return false }
+        c.tx_client_off = c.tx_client_off + n
+    }
+    compact_buf(mut c.tx_client, mut c.tx_client_off)
+    true
+}
+
+/// Flush pending request bytes to `c.upstream_fd`, counting exact bytes accepted by the kernel (`c.up_bytes_sent`).
+/// Returns `true` on success/wouldblock, `false` on fatal send error.
+fn flush_upstream(mut c: ProxyConn) -> bool needs { std.sys.Net } {
+    while c.tx_up_off < c.tx_up.len() {
+        let sent: Option<u64> = try {
+            .Some(raw_send(c.upstream_fd, c.tx_up, c.tx_up_off)?)
+        } catch { err => if flow_is_wouldblock(err) { .None } else { return false } }
+        let .Some(n) = sent else { break }
+        if n == 0 { return false }
+        c.tx_up_off = c.tx_up_off + n
+        c.up_bytes_sent = c.up_bytes_sent + n
+    }
+    compact_buf(mut c.tx_up, mut c.tx_up_off)
+    true
+}
+
+/// Move already-buffered request body bytes from `c.rx[body_start..]` into `c.tx_up`, leaving any pipelined tail in `c.rx`.
+fn consume_req_body_from_rx(mut c: ProxyConn, body_start: u64) {
+    let avail = if body_start < c.rx.len() { c.rx.len() - body_start } else { 0 }
+    match c.req_kind {
+        .None => {
+            c.req_done = true
+            shift_bytes(mut c.rx, body_start)
+        },
+        .Fixed => {
+            let take = if avail < c.req_rem { avail } else { c.req_rem }
+            if take > 0 {
+                c.tx_up.push_bytes(c.rx.view_of()[body_start..body_start + take])
+                c.req_rem = c.req_rem - take
+            }
+            if c.req_rem == 0 { c.req_done = true }
+            shift_bytes(mut c.rx, body_start + take)
+        },
+        .Chunked => {
+            if avail > 0 {
+                let consumed = chunk_feed(mut c.req_chunk, c.rx.view_of()[body_start..c.rx.len()])
+                if consumed > 0 {
+                    c.tx_up.push_bytes(c.rx.view_of()[body_start..body_start + consumed])
+                }
+                if c.req_chunk.phase is .Done {
+                    c.req_done = true
+                } else if c.req_chunk.phase is .Bad {
+                    c.upstream_can_reuse = false
+                    c.client_keep_alive = false
+                    c.req_done = true
+                }
+                shift_bytes(mut c.rx, body_start + consumed)
+            } else {
+                shift_bytes(mut c.rx, body_start)
+            }
+        },
+    }
+    c.last_scan = 0
+}
+
+/// Process bytes currently in `c.up_head` while `c.resp_kind` is `.Head`, forwarding parsed head + any trailing body bytes.
+fn process_resp_head(mut c: ProxyConn) {
+    while c.mode is .ProxyActive && c.resp_kind is .Head {
+        match find_header_end(c.up_head.view_of(), mut c.up_head_scan) {
+            .None => {
+                if c.up_head.len() >= MAX_PROXY_HEAD {
+                    // Over-long response head: fail closed with 502 (never drop into raw tunnel mode).
+                    c.up_head.clear()
+                    c.up_head_scan = 0
+                    c.upstream_can_reuse = false
+                    c.client_keep_alive = false
+                    c.resp_head_error = true
+                }
+                break
+            },
+            .Some(hend) => {
+                if hend > MAX_PROXY_HEAD {
+                    c.up_head.clear()
+                    c.up_head_scan = 0
+                    c.upstream_can_reuse = false
+                    c.client_keep_alive = false
+                    c.resp_head_error = true
+                    break
+                }
+                let parsed = parse_resp_head(c.up_head.view_of(), hend, c.req_is_head)
+                if parsed.is_101 && !c.req_is_upgrade {
+                    // Unsolicited 101 to a non-upgrade request: fail closed with 502.
+                    c.up_head.clear()
+                    c.up_head_scan = 0
+                    c.upstream_can_reuse = false
+                    c.client_keep_alive = false
+                    c.resp_head_error = true
+                    break
+                }
+                if !parsed.can_reuse { c.upstream_can_reuse = false }
+                if parsed.upstream_closed { c.client_keep_alive = false }
+
+                // Forward response head verbatim
+                c.tx_client.push_bytes(c.up_head.view_of()[0..hend])
+                c.resp_sent_client = true
+
+                if parsed.is_101 {
+                    // Verified 101 Switching Protocols for a WebSocket upgrade: NOW enter raw tunnel & flush held client frames!
+                    if hend < c.up_head.len() {
+                        c.tx_client.push_bytes(c.up_head.view_of()[hend..c.up_head.len()])
+                    }
+                    c.up_head.clear()
+                    c.up_head_scan = 0
+                    if c.rx.len() > 0 {
+                        c.tx_up.push_bytes(c.rx.view_of())
+                        c.rx.clear()
+                        c.last_scan = 0
+                    }
+                    c.upstream_can_reuse = false
+                    c.mode = .TunnelActive
+                    break
+                }
+                if parsed.is_interim {
+                    // 100 Continue / 103 Early Hints: stay in .Head for the final response
+                    shift_bytes(mut c.up_head, hend)
+                    c.up_head_scan = 0
+                    continue
+                }
+
+                c.resp_kind = parsed.kind
+                c.resp_rem = parsed.content_length
+                let trail_len = c.up_head.len() - hend
+
+                match c.resp_kind {
+                    .Done => {
+                        c.resp_done = true
+                        if trail_len > 0 { c.upstream_can_reuse = false }
+                        c.up_head.clear()
+                        c.up_head_scan = 0
+                    },
+                    .Fixed => {
+                        if trail_len > 0 {
+                            let take = if trail_len < c.resp_rem { trail_len } else { c.resp_rem }
+                            c.tx_client.push_bytes(c.up_head.view_of()[hend..hend + take])
+                            c.resp_rem = c.resp_rem - take
+                            if trail_len > take { c.upstream_can_reuse = false }
+                            if c.resp_rem == 0 {
+                                c.resp_kind = .Done
+                                c.resp_done = true
+                            }
+                        }
+                        c.up_head.clear()
+                        c.up_head_scan = 0
+                    },
+                    .Chunked => {
+                        c.resp_chunk = chunk_scanner_new()
+                        if trail_len > 0 {
+                            let consumed = chunk_feed(mut c.resp_chunk, c.up_head.view_of()[hend..c.up_head.len()])
+                            if consumed > 0 {
+                                c.tx_client.push_bytes(c.up_head.view_of()[hend..hend + consumed])
+                            }
+                            if consumed < trail_len { c.upstream_can_reuse = false }
+                            if c.resp_chunk.phase is .Done {
+                                c.resp_kind = .Done
+                                c.resp_done = true
+                            } else if c.resp_chunk.phase is .Bad {
+                                c.upstream_can_reuse = false
+                                c.client_keep_alive = false
+                                c.resp_kind = .UntilEof
+                            }
+                        }
+                        c.up_head.clear()
+                        c.up_head_scan = 0
+                    },
+                    .UntilEof => {
+                        if trail_len > 0 {
+                            c.tx_client.push_bytes(c.up_head.view_of()[hend..c.up_head.len()])
+                        }
+                        c.up_head.clear()
+                        c.up_head_scan = 0
+                    },
+                    .Head => {},
+                }
+                break
+            },
+        }
+    }
+}
+
+/// Complete a finished `.ProxyActive` exchange: return clean upstream socket to the pool or close it, and return client to `.HttpIdle`.
+fn finish_proxy_exchange(
+    mut poll: std.sys.Poller,
+    mut c: ProxyConn,
+    mut up_to_client: Map<i32, i32>,
+    mut idle_pool: Vec<i32>,
+    mut idle_since: Map<i32, i64>,
+    wall_sec: i64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let can_pool = c.req_done
+        && c.tx_up_off == c.tx_up.len()
+        && c.upstream_can_reuse
+        && !c.up_eof
+        && !c.client_eof
+    let keep_client = c.client_keep_alive && c.req_done && !c.client_eof
+
+    if c.upstream_fd >= 0 {
+        let ufd = c.upstream_fd
+        let ui = c.u_interest
+        up_to_client.remove(ufd)
+        c.upstream_fd = -1
+        c.u_interest = 0u8
+        if can_pool {
+            pool_put(mut poll, mut idle_pool, mut idle_since, ufd, ui, wall_sec)
+        } else {
+            close_fd_polled(mut poll, ufd)
+        }
+    }
+    reset_proxy_exchange(mut c)
+    c.mode = .HttpIdle
+    if !keep_client {
+        c.close_after_flush = true
+    }
+}
+
+/// Dial a fresh upstream socket for `c`, register it in `poll`, and enter `target_mode` (Active if immediately connected, Connecting otherwise).
+/// Returns `false` if dialing/registration failed (in which case a `502 Bad Gateway` is queued on `c`).
+fn dial_fresh_upstream(
+    mut poll: std.sys.Poller,
+    mut c: ProxyConn,
+    mut up_to_client: Map<i32, i32>,
+    up_addr: std.sys.SocketAddr,
+    date_bytes: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll, PeerLibc } {
+    let dial: Option<std.os.TcpConnectStart> = try {
+        .Some(std.sys.Net.connect_start(up_addr)?)
+    } catch { _ => .None }
+    match dial {
+        .None => {
+            empty(mut c.tx_client, "502 Bad Gateway", "", date_bytes, true)
+            c.close_after_flush = true
+            false
+        },
+        .Some(start_res) => {
+            let (ufd_owned, connected) = match start_res {
+                .Connected { fd } => (fd, true),
+                .InProgress { fd } => (fd, false),
+            }
+            let ufd = std.os.into_raw(move ufd_owned)
+            set_tcp_nodelay(ufd)
+            let init_mask: u8 = if connected { 3u8 } else { 2u8 }
+            let reg = try {
+                std.sys.Poll.register(mut poll, ufd, std.sys.Token { raw: FD_TOKEN_BASE + ufd.to_u64() }, interest_from_mask(init_mask))?
+                true
+            } catch { _ => false }
+            if !reg {
+                std.sys.Net.close(move std.os.from_raw(ufd)) ?? ()
+                empty(mut c.tx_client, "502 Bad Gateway", "", date_bytes, true)
+                c.close_after_flush = true
+                return false
+            }
+            c.upstream_fd = ufd
+            c.u_interest = init_mask
+            c.from_pool = false
+            c.up_bytes_sent = 0
+            up_to_client.insert(ufd, c.client_fd)
+            c.mode = if connected { .ProxyActive } else { .ProxyConnecting }
+            true
+        },
+    }
+}
+
+/// Handle a fatal upstream error during `.ProxyActive` / `.ProxyConnecting`.
+/// NEVER retries once `c.up_bytes_sent > 0` (the request may already have run on upstream!).
+fn fail_proxy_upstream(
+    mut poll: std.sys.Poller,
+    mut c: ProxyConn,
+    mut up_to_client: Map<i32, i32>,
+    date_bytes: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if c.upstream_fd >= 0 {
+        up_to_client.remove(c.upstream_fd)
+        close_fd_polled(mut poll, c.upstream_fd)
+        c.upstream_fd = -1
+        c.u_interest = 0u8
+    }
+    let already_sent = c.resp_sent_client
+    reset_proxy_exchange(mut c)
+    if already_sent {
+        return true // dead: client already received partial response headers/body
+    }
+    empty(mut c.tx_client, "502 Bad Gateway", "", date_bytes, true)
+    c.mode = .HttpIdle
+    c.close_after_flush = true
+    false
+}
+
+/// Read available response bytes from `c.upstream_fd` during `.ProxyActive`, advancing framing and forwarding immediately to `c.tx_client`.
+fn read_proxy_upstream(mut c: ProxyConn) -> bool needs { std.sys.Net } {
+    let spare = if c.tx_client.len() - c.tx_client_off < MAX_BUF_BYTES {
+        MAX_BUF_BYTES - (c.tx_client.len() - c.tx_client_off)
+    } else {
+        0
+    }
+    if spare == 0 || c.up_eof || c.resp_done { return true }
+
+    match c.resp_kind {
+        .Head => {
+            let got: Option<u64> = try {
+                .Some(raw_recv(c.upstream_fd, mut c.up_head, spare)?)
+            } catch { err => if flow_is_wouldblock(err) { .None } else { c.up_eof = true; return false } }
+            if got is .Some(n) {
+                if n == 0 {
+                    c.up_eof = true
+                    return false
+                }
+                process_resp_head(mut c)
+                if c.resp_head_error { return false }
+            }
+        },
+        .Fixed => {
+            let to_read = if spare < c.resp_rem { spare } else { c.resp_rem }
+            let got: Option<u64> = try {
+                .Some(raw_recv(c.upstream_fd, mut c.tx_client, to_read)?)
+            } catch { err => if flow_is_wouldblock(err) { .None } else { c.up_eof = true; return false } }
+            if got is .Some(n) {
+                if n == 0 {
+                    c.up_eof = true
+                    return false
+                }
+                c.resp_rem = c.resp_rem - n
+                if c.resp_rem == 0 {
+                    c.resp_kind = .Done
+                    c.resp_done = true
+                }
+            }
+        },
+        .Chunked => {
+            c.up_head.clear()
+            let got: Option<u64> = try {
+                .Some(raw_recv(c.upstream_fd, mut c.up_head, spare)?)
+            } catch { err => if flow_is_wouldblock(err) { .None } else { c.up_eof = true; return false } }
+            if got is .Some(n) {
+                if n == 0 {
+                    c.up_eof = true
+                    return false
+                }
+                let consumed = chunk_feed(mut c.resp_chunk, c.up_head.view_of())
+                if consumed > 0 {
+                    c.tx_client.push_bytes(c.up_head.view_of()[0..consumed])
+                }
+                if consumed < c.up_head.len() {
+                    c.upstream_can_reuse = false
+                }
+                c.up_head.clear()
+                if c.resp_chunk.phase is .Done {
+                    c.resp_kind = .Done
+                    c.resp_done = true
+                } else if c.resp_chunk.phase is .Bad {
+                    c.upstream_can_reuse = false
+                    c.client_keep_alive = false
+                    c.resp_kind = .UntilEof
+                }
+            }
+        },
+        .UntilEof => {
+            let got: Option<u64> = try {
+                .Some(raw_recv(c.upstream_fd, mut c.tx_client, spare)?)
+            } catch { err => if flow_is_wouldblock(err) { .None } else { c.up_eof = true; c.resp_done = true; return true } }
+            if got is .Some(n) && n == 0 {
+                c.up_eof = true
+                c.resp_done = true
+            }
+        },
+        .Done => {},
+    }
+    true
+}
+
+/// Process queued requests in `c.rx` while `c.mode is .HttpIdle`.
+/// Serves static hits inline and starts proxied requests using the idle upstream pool (or fresh dial).
+fn process_idle_requests(
+    mut poll: std.sys.Poller,
+    mut c: ProxyConn,
+    mut site: Site,
+    mut up_to_client: Map<i32, i32>,
+    mut idle_pool: Vec<i32>,
+    mut idle_since: Map<i32, i64>,
+    up_addr: std.sys.SocketAddr,
+    limits: http.ConnLimits,
+    date_bytes: [u8],
+    wall_sec: i64,
+) -> bool needs { std.sys.Net, std.sys.Poll, PeerLibc } {
+    let dead = false
+    while !dead && c.mode is .HttpIdle && !c.close_after_flush && c.rx.len() > 0 {
+        match http.next_head(c.rx.view_of(), mut c.last_scan, limits) {
+            .More => break,
+            .Refused { status, .. } => {
+                let label = if status == 414 {
+                    "414 URI Too Long"
+                } else if status == 431 {
+                    "431 Request Header Fields Too Large"
+                } else {
+                    "400 Bad Request"
+                }
+                empty(mut c.tx_client, label, "", date_bytes, true)
+                c.close_after_flush = true
+                break
+            },
+            .Whole { head, end } => {
+                if is_connect_method(c.rx.view_of()) {
+                    empty(mut c.tx_client, "405 Method Not Allowed", "", date_bytes, true)
+                    c.close_after_flush = true
+                    break
+                }
+                let is_read = head.method is .Get | .Head
+                let has_body = head.content_length > 0 || head.chunked
+                let path = http.path_bytes(c.rx.view_of(), head)
+                let slot = if is_read && !has_body && !head.is_upgrade() { site.table.find(path) } else { EMPTY_SLOT }
+                let can_static = if slot != EMPTY_SLOT {
+                    let scanned = scan_headers(c.rx.view_of(), head.headers)
+                    if site.table.values[slot].has_md_twin && scanned.wants_md {
+                        false
+                    } else {
+                        let close = !head.keep_alive
+                        reply_with_scanned(site.table.values[slot], head, scanned, c.rx.view_of(), date_bytes, close, mut c.tx_client)
+                        if close { c.close_after_flush = true }
+                        true
+                    }
+                } else {
+                    false
+                }
+                if can_static {
+                    shift_bytes(mut c.rx, end)
+                    c.last_scan = 0
+                    continue
+                }
+
+                // WebSocket upgrades stay in .ProxyActive until upstream answers 101 Switching Protocols!
+                // Any pipelined bytes after the upgrade head remain held in c.rx until 101 (or parsed normally on non-101).
+                let is_ws_upgrade = is_websocket_upgrade(c.rx.view_of(), head)
+                if is_ws_upgrade {
+                    if !(head.method is .Get) || has_body {
+                        empty(mut c.tx_client, "400 Bad Request", "", date_bytes, true)
+                        c.close_after_flush = true
+                        break
+                    }
+                    reset_proxy_exchange(mut c)
+                    c.req_is_upgrade = true
+                    c.upstream_can_reuse = false
+                    c.client_keep_alive = head.keep_alive
+                    c.req_kind = .None
+                    c.req_done = true
+                    c.tx_up = std.bytes.Bytes.with_capacity(end + 128)
+                    c.tx_up_off = 0
+                    rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, false, true, mut c.tx_up)
+                    shift_bytes(mut c.rx, end)
+                    c.last_scan = 0
+                    if !dial_fresh_upstream(mut poll, mut c, mut up_to_client, up_addr, date_bytes) {
+                        break
+                    }
+                    if c.mode is .ProxyActive {
+                        if !flush_upstream(mut c) {
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes)
+                            break
+                        }
+                    }
+                    break
+                }
+
+                // Standard HTTP/1.1 proxied request (non-WS upgrades like h2c have Upgrade/HTTP2-Settings stripped).
+                reset_proxy_exchange(mut c)
+                c.client_keep_alive = head.keep_alive
+                c.req_is_head = head.method is .Head
+                if head.chunked {
+                    c.req_kind = .Chunked
+                    c.req_done = false
+                } else if head.content_length > 0 {
+                    c.req_kind = .Fixed
+                    c.req_rem = head.content_length
+                    c.req_done = false
+                } else {
+                    c.req_kind = .None
+                    c.req_done = true
+                }
+
+                c.tx_up = std.bytes.Bytes.with_capacity(end + 128)
+                c.tx_up_off = 0
+                rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, true, false, mut c.tx_up)
+                consume_req_body_from_rx(mut c, end)
+
+                // Try a verified-alive pooled upstream connection first!
+                let used_pool = false
+                if pool_take(mut poll, mut idle_pool, mut idle_since, wall_sec) is .Some(ufd) {
+                    c.upstream_fd = ufd
+                    c.u_interest = 1u8
+                    c.from_pool = true
+                    c.up_bytes_sent = 0
+                    c.mode = .ProxyActive
+                    up_to_client.insert(ufd, c.client_fd)
+
+                    if flush_upstream(mut c) {
+                        used_pool = true
+                    } else if c.up_bytes_sent == 0 {
+                        // Zero bytes were accepted by the dead pooled socket -> safe to evict & dial fresh!
+                        up_to_client.remove(ufd)
+                        close_fd_polled(mut poll, ufd)
+                        c.upstream_fd = -1
+                        c.u_interest = 0u8
+                        c.from_pool = false
+                        c.mode = .HttpIdle
+                    } else {
+                        // Partial write already entered the socket -> NEVER retry!
+                        dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes)
+                        break
+                    }
+                }
+
+                if !used_pool {
+                    if !dial_fresh_upstream(mut poll, mut c, mut up_to_client, up_addr, date_bytes) {
+                        break
+                    }
+                    if c.mode is .ProxyActive {
+                        if !flush_upstream(mut c) {
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes)
+                            break
+                        }
+                    }
+                }
+                break
+            },
+        }
+    }
+    dead
+}
+
+fn serve_hybrid(
+    listener_raw: i32,
+    mut site: Site,
+    signals: view std.sys.SignalWatcher,
+    up_ip: u32,
+    up_port: u16,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, PeerLibc } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(sfd) {
+        std.sys.Poll.register_fd(mut poll, sfd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+
+    let conns: Map<i32, ProxyConn> = Map.new()
+    let up_to_client: Map<i32, i32> = Map.new()
+    let idle_pool: Vec<i32> = Vec.with_capacity(MAX_IDLE_POOL)
+    let idle_since: Map<i32, i64> = Map.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    let limits = http.ConnLimits { max_head: MAX_PROXY_HEAD, max_headers: MAX_PROXY_HEADERS }
+    let up_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(up_ip), up_port)
+
+    let date_sec: i64 = -1
+    let date_bytes = format_http_date_now()
+    let running = true
+
+    while running {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000u64)) catch {
+            err => if flow_is_wouldblock(err) { 0u64 } else { fail err },
+        }
+        let wall_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        if wall_sec != date_sec {
+            date_sec = wall_sec
+            date_bytes = format_http_date_now()
+            pool_sweep_expired(mut poll, mut idle_pool, mut idle_since, wall_sec)
+        }
+
+        for ev in events {
+            let tok = ev.token.raw
+            if tok == SIGNAL_TOKEN {
+                running = false
+                break
+            }
+            if tok == LISTENER_TOKEN {
+                loop {
+                    let accepted: Option<std.os.Fd> = try {
+                        .Some(raw_accept(listener_raw)?)
+                    } catch { _ => .None }
+                    let .Some(cfd_owned) = accepted else { break }
+                    let cfd = std.os.into_raw(move cfd_owned)
+                    set_tcp_nodelay(cfd)
+                    let peer = peer_ip_of(cfd)
+                    let reg = try {
+                        std.sys.Poll.register(mut poll, cfd, std.sys.Token { raw: FD_TOKEN_BASE + cfd.to_u64() }, std.sys.Interest.of(.Readable))?
+                        true
+                    } catch { _ => false }
+                    if !reg {
+                        std.sys.Net.close(move std.os.from_raw(cfd)) ?? ()
+                        continue
+                    }
+                    conns.insert(cfd, ProxyConn {
+                        client_fd: cfd,
+                        peer_ip: peer,
+                        rx: std.bytes.Bytes.with_capacity(4096),
+                        tx_client: std.bytes.Bytes.with_capacity(4096),
+                        tx_up: std.bytes.Bytes.new(),
+                        up_head: std.bytes.Bytes.new(),
+                        req_chunk: chunk_scanner_new(),
+                        resp_chunk: chunk_scanner_new(),
+                    })
+                }
+                continue
+            }
+
+            let fd = (tok - FD_TOKEN_BASE).to_i32()
+
+            // Evict any idle pooled upstream socket that became readable/HUP/ERR (Bun restart or idle close)!
+            if idle_since.remove(fd) is .Some(_) {
+                close_fd_polled(mut poll, fd)
+                continue
+            }
+
+            let is_upstream = up_to_client.contains(fd)
+            let client_fd = if is_upstream { up_to_client.get(fd) ?? -1 } else { fd }
+            if client_fd < 0 { continue }
+            let .Some(c) = conns.remove(client_fd) else { continue }
+            let dead = false
+
+            if is_upstream {
+                // Upstream socket event!
+                if c.mode is .ProxyConnecting {
+                    let ok = try {
+                        raw_connect_finish(c.upstream_fd)?
+                        true
+                    } catch {
+                        err => if flow_is_wouldblock(err) {
+                            false
+                        } else {
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
+                            false
+                        }
+                    }
+                    if ok { c.mode = .ProxyActive }
+                }
+
+                if !dead && c.mode is .ProxyActive {
+                    if !flush_upstream(mut c) {
+                        dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
+                    }
+                    if !dead && c.mode is .ProxyActive {
+                        let read_ok = read_proxy_upstream(mut c)
+                        if !read_ok {
+                            // Upstream closed or errored before response completed -> NEVER retry!
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
+                        }
+                    }
+                    if !dead && c.mode is .TunnelActive && c.tx_up_off < c.tx_up.len() {
+                        if !flush_upstream(mut c) { dead = true }
+                    }
+                    if !dead && !flush_client(mut c) {
+                        dead = true
+                    }
+                    if !dead && c.mode is .ProxyActive && c.resp_done {
+                        finish_proxy_exchange(mut poll, mut c, mut up_to_client, mut idle_pool, mut idle_since, wall_sec)
+                        if !flush_client(mut c) { dead = true }
+                        if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                            dead = true
+                        }
+                        // Immediately handle any pipelined next request already sitting in c.rx!
+                        if !dead && c.mode is .HttpIdle && !c.close_after_flush && c.rx.len() > 0 {
+                            dead = process_idle_requests(
+                                mut poll, mut c, mut site, mut up_to_client,
+                                mut idle_pool, mut idle_since, up_addr, limits, date_bytes.view_of(), wall_sec,
+                            )
+                            if !dead && !flush_client(mut c) { dead = true }
+                            if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                                dead = true
+                            }
+                        }
+                    }
+                } else if !dead && c.mode is .TunnelActive {
+                    if !flush_upstream(mut c) { dead = true }
+                    if !dead && c.client_eof && c.tx_up_off == c.tx_up.len() {
+                        raw_shutdown_write(c.upstream_fd)
+                    }
+                    if !dead && !c.up_eof && (c.tx_client.len() - c.tx_client_off) < MAX_BUF_BYTES {
+                        let spare = MAX_BUF_BYTES - (c.tx_client.len() - c.tx_client_off)
+                        let got: Option<u64> = try {
+                            .Some(raw_recv(c.upstream_fd, mut c.tx_client, spare)?)
+                        } catch { err => if flow_is_wouldblock(err) { .None } else { c.up_eof = true; .None } }
+                        if got is .Some(n) && n == 0 { c.up_eof = true }
+                    }
+                    if !dead && !flush_client(mut c) { dead = true }
+                    if !dead && c.up_eof && c.tx_client_off == c.tx_client.len() {
+                        dead = true
+                    }
+                } else if !dead && c.mode is .HttpIdle {
+                    // Flushes 502 error response queued by fail_proxy_upstream
+                    if !flush_client(mut c) { dead = true }
+                    if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                        dead = true
+                    }
+                }
+            } else {
+                // Client socket event!
+                if !flush_client(mut c) { dead = true }
+                if !dead && c.mode is .HttpIdle {
+                    if c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                        dead = true
+                    }
+                    if !dead && !c.close_after_flush {
+                        let got: Option<u64> = try {
+                            .Some(raw_recv(c.client_fd, mut c.rx, 16384)?)
+                        } catch { err => if flow_is_wouldblock(err) { .None } else { dead = true; .None } }
+                        if got is .Some(n) && n == 0 { dead = true }
+                    }
+                    if !dead {
+                        dead = process_idle_requests(
+                            mut poll, mut c, mut site, mut up_to_client,
+                            mut idle_pool, mut idle_since, up_addr, limits, date_bytes.view_of(), wall_sec,
+                        )
+                    }
+                    if !dead && !flush_client(mut c) { dead = true }
+                    if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                        dead = true
+                    }
+                } else if !dead && (c.mode is .ProxyConnecting | .ProxyActive) {
+                    if !c.req_done {
+                        // Stream upload body (Content-Length or chunked) with backpressure
+                        let spare = if c.tx_up.len() - c.tx_up_off < MAX_BUF_BYTES {
+                            MAX_BUF_BYTES - (c.tx_up.len() - c.tx_up_off)
+                        } else {
+                            0
+                        }
+                        if spare > 0 {
+                            match c.req_kind {
+                                .Fixed => {
+                                    let to_read = if spare < c.req_rem { spare } else { c.req_rem }
+                                    let got: Option<u64> = try {
+                                        .Some(raw_recv(c.client_fd, mut c.tx_up, to_read)?)
+                                    } catch { err => if flow_is_wouldblock(err) { .None } else { dead = true; .None } }
+                                    if got is .Some(n) {
+                                        if n == 0 {
+                                            // Client disconnected mid-upload -> abort upstream immediately!
+                                            dead = true
+                                        } else {
+                                            c.req_rem = c.req_rem - n
+                                            if c.req_rem == 0 { c.req_done = true }
+                                        }
+                                    }
+                                },
+                                .Chunked => {
+                                    let prev_len = c.rx.len()
+                                    let got: Option<u64> = try {
+                                        .Some(raw_recv(c.client_fd, mut c.rx, spare)?)
+                                    } catch { err => if flow_is_wouldblock(err) { .None } else { dead = true; .None } }
+                                    if got is .Some(n) {
+                                        if n == 0 {
+                                            dead = true
+                                        } else if c.rx.len() > prev_len {
+                                            consume_req_body_from_rx(mut c, 0)
+                                        }
+                                    }
+                                },
+                                .None => { c.req_done = true },
+                            }
+                        }
+                        if !dead && c.mode is .ProxyActive {
+                            if !flush_upstream(mut c) {
+                                dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
+                                if !dead && !flush_client(mut c) { dead = true }
+                                if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                                    dead = true
+                                }
+                            }
+                        }
+                    } else {
+                        // Request body already complete: check for client disconnect (or pipelined next request)
+                        let got: Option<u64> = try {
+                            .Some(raw_recv(c.client_fd, mut c.rx, 16384)?)
+                        } catch { err => if flow_is_wouldblock(err) { .None } else { dead = true; .None } }
+                        if got is .Some(n) && n == 0 {
+                            // Client disconnected while waiting for upstream response -> close upstream immediately so Bun aborts!
+                            c.client_eof = true
+                            dead = true
+                        }
+                    }
+                } else if !dead && c.mode is .TunnelActive {
+                    if c.up_eof && c.tx_client_off == c.tx_client.len() {
+                        dead = true
+                    }
+                    if !dead && c.mode is .TunnelActive && !c.client_eof && (c.tx_up.len() - c.tx_up_off) < MAX_BUF_BYTES {
+                        let spare = MAX_BUF_BYTES - (c.tx_up.len() - c.tx_up_off)
+                        let got: Option<u64> = try {
+                            .Some(raw_recv(c.client_fd, mut c.tx_up, spare)?)
+                        } catch { err => if flow_is_wouldblock(err) { .None } else { dead = true; .None } }
+                        if got is .Some(n) && n == 0 {
+                            c.client_eof = true
+                            dead = true
+                        }
+                        if !dead && !flush_upstream(mut c) { dead = true }
+                    }
+                }
+            }
+
+            if dead {
+                close_fd_polled(mut poll, c.client_fd)
+                if c.upstream_fd >= 0 {
+                    up_to_client.remove(c.upstream_fd)
+                    close_fd_polled(mut poll, c.upstream_fd)
+                }
+            } else {
+                update_interests(mut poll, mut c)
+                conns.insert(client_fd, move c)
+            }
+        }
+    }
+
+    // Clean shutdown of all active client + upstream + idle pooled sockets
+    let remaining: Vec<i32> = Vec.new()
+    for k in conns.keys_view() { remaining.push(k) }
+    for cf in remaining {
+        close_conn(mut poll, mut conns, mut up_to_client, cf)
+    }
+    for ufd in idle_pool {
+        if idle_since.remove(ufd) is .Some(_) {
+            close_fd_polled(mut poll, ufd)
         }
     }
 }
@@ -225,10 +2186,26 @@ pub fn main() needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.
     let reuse = (std.sys.Env.var("BLOODJET_REUSEPORT") ?? "0") == "1"
     let fd = if reuse { http.listen_reuseport_on(addr, port.to_u16())? } else { http.listen_on(addr, port.to_u16())? }
     defer std.sys.Net.close_quiet(move fd)
+    let upstream_env = std.sys.Env.var("BLOODJET_UPSTREAM") ?? ""
+    if upstream_env.len() > 0 {
+        let (up_ip, up_port) = parse_host_port(upstream_env)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        let raw_listener = fd.borrow().raw_fd()
+        let res = provide { PeerLibc } { try serve_hybrid(raw_listener, mut site, signals, up_ip, up_port) }
+        std.sys.Signals.close(move signals)?
+        res?
+        return
+    }
     let signals = std.sys.Signals.open([.Term, .Int])?
+
     let options = http.ServeOptions {
         addr,
-        config: http.Config { read_progress_ms: 15000 },
+        config: http.Config {
+            read_progress_ms: 15000,
+            max_head: MAX_PROXY_HEAD,
+            max_headers: MAX_PROXY_HEADERS,
+        },
         max_conns: 16384,
         drain_ms: 5000,
     }
@@ -248,8 +2225,69 @@ test "negotiates encodings with weights and exclusions" {
     assert choose(a, "gzip;level=5, br") == .Some(1)
 }
 
-test "parses ipv4 and localhost" {
+test "strict RFC 9110 q-values in integer thousandths" {
+    assert parse_q_millis("1") == 1000
+    assert parse_q_millis("1.000") == 1000
+    assert parse_q_millis("0.8") == 800
+    assert parse_q_millis("0.125") == 125
+    assert parse_q_millis("0") == 0
+    assert parse_q_millis("1.001") == -1
+    assert parse_q_millis("0.1234") == -1
+    assert parse_q_millis("abc") == -1
+}
+
+test "parses ipv4, localhost, and host:port" {
     assert parse_ipv4("127.0.0.1")? == 0x7f000001
     assert parse_ipv4("localhost")? == 0x7f000001
     assert parse_ipv4("0.0.0.0")? == 0
+    let (ip, p) = parse_host_port("127.0.0.1:4382")?
+    assert ip == 0x7f000001 && p == 4382u16
+}
+
+test "chunked scanner handles multi-chunk, extensions, trailers, byte-by-byte splits, and pipelining" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\n\r\nNEXT")
+    let raw = payload.view_of()
+    // Whole buffer
+    let s1 = chunk_scanner_new()
+    let n1 = chunk_feed(mut s1, raw)
+    assert s1.phase is .Done
+    assert n1 == raw.len() - 4
+    // Byte-by-byte streaming split
+    let s2 = chunk_scanner_new()
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = chunk_feed(mut s2, raw[i..i + 1])
+        total = total + c
+        if s2.phase is .Done { break }
+        i = i + 1
+    }
+    assert s2.phase is .Done
+    assert total == raw.len() - 4
+}
+
+test "response head parser classifies Content-Length, chunked, HEAD, 204, 101, and Connection: close" {
+    let b1 = std.bytes.Bytes.new()
+    b1.push_str("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n")
+    let p1 = parse_resp_head(b1.view_of(), b1.len(), false)
+    assert p1.status == 200u16 && p1.kind is .Fixed && p1.content_length == 42 && p1.can_reuse
+
+    let p1h = parse_resp_head(b1.view_of(), b1.len(), true)
+    assert p1h.kind is .Done && p1h.can_reuse
+
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let p2 = parse_resp_head(b2.view_of(), b2.len(), false)
+    assert p2.kind is .Chunked && p2.can_reuse
+
+    let b3 = std.bytes.Bytes.new()
+    b3.push_str("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    let p3 = parse_resp_head(b3.view_of(), b3.len(), false)
+    assert p3.kind is .Done && !p3.can_reuse && p3.upstream_closed
+
+    let b4 = std.bytes.Bytes.new()
+    b4.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    let p4 = parse_resp_head(b4.view_of(), b4.len(), false)
+    assert p4.is_101 && !p4.can_reuse
 }

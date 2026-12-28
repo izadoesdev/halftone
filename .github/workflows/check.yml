@@ -64,7 +64,7 @@ jobs:
               return out.stdout.byteLength;
             };
             const optional: Record<string, { files: string[]; max: number }> = {
-              blood: { files: ["src/blood.ts"], max: 7870 },
+              blood: { files: ["src/blood.ts"], max: 10450 },
               compat: { files: ["src/compat.ts","src/compat-server.ts"], max: 4159 },
               env: { files: ["src/env.ts"], max: 4149 },
               "server-only": { files: ["src/server-only.ts"], max: 984 },
@@ -77,7 +77,7 @@ jobs:
               "content-mdx": { files: ["src/content/mdx.ts"], max: 6639 },
               "content-search": { files: ["src/content/search.ts"], max: 1616 },
               "content-links": { files: ["src/content/links.ts"], max: 743 },
-              cache: { files: ["src/batteries/cache.ts"], max: 10084 },
+              cache: { files: ["src/batteries/cache.ts"], max: 10150 },
               "cache-sqlite": { files: ["src/batteries/cache-sqlite.ts"], max: 5095 },
               "cache-redis": { files: ["src/batteries/cache-redis.ts"], max: 2784 },
               realtime: { files: ["src/batteries/realtime.ts","src/batteries/realtime-live.ts"], max: 9744 },
@@ -93,7 +93,7 @@ jobs:
               proxy: { files: ["src/proxy.ts"], max: 5749 },
               "image-route": { files: ["src/image-route.ts"], max: 10662 },
               "shared-ssrf": { files: ["src/shared/ssrf.ts"], max: 10589 },
-              personal: { files: ["src/personal.tsx"], max: 3023 },
+              personal: { files: ["src/personal.tsx"], max: 3080 },
               "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3739 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
@@ -103,9 +103,9 @@ jobs:
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 3887 },
               "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 1804 },
               "shared-atomic-store": { files: ["src/shared/atomic-store.ts"], max: 9000 },
-              "shared-request-scope": { files: ["src/shared/request-scope.ts"], max: 3944 },
+              "shared-request-scope": { files: ["src/shared/request-scope.ts"], max: 4400 },
               ratelimit: { files: ["src/batteries/ratelimit.ts"], max: 5768 },
-              forms: { files: ["src/forms.ts"], max: 6208 },
+              forms: { files: ["src/forms.ts"], max: 6260 },
               "forms-client": { files: ["src/forms-client.ts"], max: 3504 },
               "forms-idempotency": { files: ["src/forms-idempotency.ts"], max: 5750 },
               session: { files: ["src/batteries/session.ts"], max: 13308 },
@@ -119,12 +119,14 @@ jobs:
               "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
               "api-keys": { files: ["src/batteries/api-keys.ts"], max: 15292 },
               og: { files: ["src/og.ts"], max: 8159 },
+              observability: { files: ["src/batteries/observability.ts","src/batteries/otel.ts","src/batteries/vitals.client.ts"], max: 19050 },
+              navigation: { files: ["src/navigation.tsx","src/navigation.client.ts","src/navigation.boot.ts"], max: 24000 },
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 622409;
+            const totalMax = 688200;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -139,7 +141,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 249285;
+            const coreMax = 268800;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -167,8 +169,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2122643 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le 2122643
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2370000 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
+          test "$NM_BYTES" -le 2370000
           test "$PKG_COUNT" -le 3
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)

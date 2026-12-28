@@ -496,7 +496,7 @@ test("precedence, optional segments, route groups, scoped boundaries, and coloca
     expect(await (await get("/api/items/42")).json()).toEqual({ id: "42" });
     expect((await get("/api/items/42", { method: "POST" })).status).toBe(405);
   });
-  await expect(prepareBloodIndex(root)).rejects.toThrow(/static sites only/);
+  expect(await prepareBloodIndex(root)).toBeTruthy();
 });
 
 test("encoded & Unicode paths across basePath and trailingSlash on/off", async () => {

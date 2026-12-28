@@ -137,12 +137,23 @@ async function main() {
     const rawMsg = error instanceof Error ? error.message : String(error);
     const message = redactCli(rawMsg);
     const resolvedReason = reason ?? errorReason(message);
-    const resolvedFix = fix ?? cliFixFor(error, command, Number.isFinite(port) ? port : 4381);
+    const isBloodMsg =
+      message.includes("--engine blood") || message.startsWith("Blood ") || message.includes("BLOODJET_BLOOD_BIN");
+    const resolvedFix =
+      fix ??
+      (isBloodMsg && message.includes("Site.middleware")
+        ? 'Run plain "bloodjet start" with Bun, or remove Site.middleware.'
+        : isBloodMsg
+          ? 'Install clang/lld and Blood (native/setup.sh), set BLOODJET_BLOOD_BIN, or omit "--engine blood" to use Bun.'
+          : cliFixFor(error, command, Number.isFinite(port) ? port : 4381));
+    const isBloodErr =
+      message.includes("--engine blood") || message.startsWith("Blood ") || message.includes("BLOODJET_BLOOD_BIN");
     const isBuildDiag =
       !wantJson &&
       error instanceof Error &&
       command === "build" &&
       resolvedReason !== "port_in_use" &&
+      !isBloodErr &&
       !message.startsWith("Site.middleware covers static");
     if (isBuildDiag) {
       console.error(redactCli(formatDevError(error, root)));
@@ -192,7 +203,7 @@ async function main() {
       import.meta.path,
       command,
       root,
-      ...(command === "start" ? ["--engine", engine] : []),
+      ...(command === "start" || (command === "build" && engineFlag) ? ["--engine", engine] : []),
       "--port",
       String(port),
       ...(target !== undefined ? ["--target", target] : []),
@@ -209,8 +220,11 @@ async function main() {
     process.exitCode = await child.exited;
     return;
   }
-  if (engineFlag && command && command !== "start") {
-    fail(`--engine is only supported on "bloodjet start"`, 'Omit --engine or use "bloodjet start --engine bun|blood".');
+  if (engineFlag && command && command !== "start" && command !== "build") {
+    fail(
+      `--engine is only supported on "bloodjet build" and "bloodjet start"`,
+      'Omit --engine or use "bloodjet build|start --engine bun|blood".',
+    );
     return;
   }
 
@@ -238,6 +252,10 @@ async function main() {
         `Pass --target with one of: ${DEPLOY_TARGETS.join(", ")}.`,
       );
     } else if (command === "build") {
+      if (engine !== "bun" && engine !== "blood") {
+        fail(`Unknown engine: ${engine} (expected "bun" or "blood")`, "Pass --engine bun or --engine blood.");
+        return;
+      }
       await (await import("./build")).publish(root, {
         fast,
         json: wantJson,
@@ -246,6 +264,9 @@ async function main() {
         cross,
         allowStaticFallback,
       });
+      if (engine === "blood") {
+        await (await import("./blood")).resolveBloodBinary(root);
+      }
     } else if (command === "dev") {
       const server = (await import("./dev-server")).dev(root, port, { logBuilds: true });
       console.log(serverLine("dev", server.url));

@@ -1,10 +1,10 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { chmod, copyFile, mkdir, rename, rm } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, rename, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import { hash } from "./cache";
 import { asset, fileHeaders, httpCache, prepare } from "./delivery";
-import type { Site } from "./index";
 import { scanEndpoints } from "./live";
 import { errorOutputs, importSiteEntry, manifestPath, mapPool } from "./render";
 import { compileRules, resolveConfig } from "./rules";
@@ -26,15 +26,17 @@ const supportedTarget =
   (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||
   (process.platform === "darwin" && process.arch === "arm64");
 
-export async function prepareBloodIndex(root: string) {
+async function prepareBloodSite(root: string): Promise<{ indexPath: string; hybrid: boolean }> {
   let config = resolveConfig({}, root),
     rules = compileRules({}),
-    srcDir = resolve(root);
+    srcDir = resolve(root),
+    hasRealtime = false;
   try {
     const resolved = await importSiteEntry(root);
     srcDir = resolved.srcDir;
     const { site } = resolved;
     if (site.middleware) throw new Error(MW_ERR);
+    hasRealtime = Boolean(site.realtime);
     config = resolveConfig(site, resolved.root);
     rules = compileRules(site);
   } catch (error) {
@@ -49,11 +51,23 @@ export async function prepareBloodIndex(root: string) {
   const dir = resolve(root, config.distDir);
   if (!(await Bun.file(dir + "/index.html").exists())) throw new Error("Build the site first");
   const manifest = Bun.file(dir + manifestPath);
-  const hasLivePages = (await manifest.exists()) && manifest.size > 0;
-  if (hasLivePages) {
+  const hasManifest = (await manifest.exists()) && manifest.size > 0;
+  const liveOutputs = new Set<string>();
+  let hasLivePages = false;
+  if (hasManifest) {
     let mw = false;
     try {
-      mw = !!(JSON.parse(await manifest.text()) as { middleware?: boolean }).middleware;
+      const parsed = JSON.parse(await manifest.text()) as {
+        middleware?: boolean;
+        routes?: Record<string, unknown>;
+      };
+      mw = !!parsed.middleware;
+      if (parsed.routes) {
+        for (const outputKey of Object.keys(parsed.routes)) {
+          liveOutputs.add(outputKey);
+          hasLivePages = true;
+        }
+      }
     } catch {}
     if (mw) throw new Error(MW_ERR);
   }
@@ -62,16 +76,15 @@ export async function prepareBloodIndex(root: string) {
     const { hasFileEndpoints } = await import("./routes");
     hasEndpoints = hasFileEndpoints(resolve(root));
   }
-  if (hasLivePages || hasEndpoints)
-    throw new Error(
-      "--engine blood serves static sites only. Use the default Bun engine for live pages and API endpoints.",
-    );
+  const hybrid = hasLivePages || hasEndpoints || hasRealtime;
 
   const distFiles = new Map<string, Blob>();
   for (const raw of new Bun.Glob("**/*").scanSync({ cwd: dir })) {
     const name = raw.replaceAll("\\", "/");
-    if (name !== "404.html" && errorOutputs.has("/" + name)) continue;
-    distFiles.set("/" + name, Bun.file(dir + "/" + name));
+    const key = "/" + name;
+    if (name !== "404.html" && errorOutputs.has(key)) continue;
+    if (hybrid && (name === "404.html" || liveOutputs.has(key) || key === manifestPath)) continue;
+    distFiles.set(key, Bun.file(dir + "/" + name));
   }
   await prepare(root, distFiles);
 
@@ -124,7 +137,11 @@ export async function prepareBloodIndex(root: string) {
   await mkdir(bloodDir, { recursive: true });
   await Bun.write(temp, JSON.stringify(rows));
   await rename(temp, indexPath);
-  return indexPath;
+  return { indexPath, hybrid };
+}
+
+export async function prepareBloodIndex(root: string) {
+  return (await prepareBloodSite(root)).indexPath;
 }
 
 function findCompiler(root: string) {
@@ -144,7 +161,57 @@ function findCompiler(root: string) {
   }
 }
 
-export async function resolveBloodBinary(root: string) {
+const BLOOD_BUILD_FLAGS = ["build", "--release", "--opt", "3"] as const;
+
+export function bloodCacheDir(root: string): string {
+  const explicit = Bun.env.BLOODJET_BLOOD_CACHE?.trim();
+  if (explicit) return resolve(explicit);
+  const xdg = Bun.env.XDG_CACHE_HOME?.trim();
+  if (xdg) return resolve(xdg, "bloodjet", "blood");
+  const home = homedir();
+  if (home) {
+    return process.platform === "darwin"
+      ? resolve(home, "Library", "Caches", "bloodjet", "blood")
+      : resolve(home, ".cache", "bloodjet", "blood");
+  }
+  return resolve(root, ".bloodjet-cache", "blood");
+}
+
+function assertOwnedNotWritableByOthers(target: string, st: { uid: number; mode: number }, kind: string) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error(`Refusing to use Blood ${kind} "${target}": not owned by current user.`);
+  }
+  if ((st.mode & 0o022) !== 0) {
+    throw new Error(`Refusing to use Blood ${kind} "${target}": writable by group or others.`);
+  }
+}
+
+async function assertSafeCacheDir(dir: string) {
+  try {
+    const st = await lstat(dir);
+    if (!st.isDirectory()) throw new Error(`Refusing to use Blood cache dir "${dir}": not a directory.`);
+    assertOwnedNotWritableByOthers(dir, st, "cache dir");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw err;
+  }
+}
+
+async function checkSafeCachedBinary(cacheDir: string, cached: string): Promise<boolean> {
+  await assertSafeCacheDir(cacheDir);
+  try {
+    const st = await lstat(cached);
+    if (!st.isFile()) throw new Error(`Refusing to run cached Blood binary "${cached}": not a regular file.`);
+    assertOwnedNotWritableByOthers(cached, st, "cached binary");
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+export async function resolveBloodBinary(root: string, options?: { onCompile?: () => void }) {
   const override = Bun.env.BLOODJET_BLOOD_BIN;
   if (override) {
     const resolved = resolve(override);
@@ -159,9 +226,12 @@ export async function resolveBloodBinary(root: string) {
   const [pkg, lock, src] = await Promise.all(
     ["package.blood", "package.lock", "src/main.blood"].map((f) => Bun.file(`${staticPkgDir}/${f}`).text()),
   );
-  const bloodDir = root + "/.bloodjet-cache/blood";
-  const cached = `${bloodDir}/bloodjet-static-${hash(`${bloodVersion}:${process.platform}:${process.arch}:${pkg}:${lock}:${src}`)}`;
-  if (await Bun.file(cached).exists()) return cached;
+  const cacheDir = bloodCacheDir(root);
+  const cacheKey = hash(
+    `${bloodVersion}:${process.platform}:${process.arch}:${BLOOD_BUILD_FLAGS.join(" ")}:${pkg}:${lock}:${src}`,
+  );
+  const cached = `${cacheDir}/bloodjet-static-${cacheKey}`;
+  if (await checkSafeCachedBinary(cacheDir, cached)) return cached;
 
   const compiler = findCompiler(root);
   if (!compiler)
@@ -169,9 +239,15 @@ export async function resolveBloodBinary(root: string) {
       `--engine blood needs a prebuilt binary (BLOODJET_BLOOD_BIN) or Blood ${bloodVersion}. Run ${nativeDir}/setup.sh to install pinned Blood ${bloodVersion}, or omit --engine blood to use the default Bun engine.`,
     );
 
-  const buildDir = `${bloodDir}/build-${Bun.randomUUIDv7()}`;
+  await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+  await assertSafeCacheDir(cacheDir);
+  options?.onCompile?.();
+
+  const tag = `${process.pid}-${Bun.randomUUIDv7()}`;
+  const buildDir = `${cacheDir}/build-${tag}`;
+  const staged = `${cached}.tmp-${tag}`;
   try {
-    await mkdir(buildDir + "/src", { recursive: true });
+    await mkdir(buildDir + "/src", { recursive: true, mode: 0o700 });
     await Promise.all(
       ["package.blood", "package.lock", "src/main.blood"].map((f) =>
         copyFile(`${staticPkgDir}/${f}`, `${buildDir}/${f}`),
@@ -180,16 +256,33 @@ export async function resolveBloodBinary(root: string) {
     const out = buildDir + "/bloodjet-static";
     for (const args of [
       ["pkg", "fetch"],
-      ["build", "--release", "--opt", "3", "-o", out],
+      [...BLOOD_BUILD_FLAGS, "-o", out],
     ]) {
       const step = Bun.spawnSync([compiler, ...args], { cwd: buildDir, stdout: "pipe", stderr: "pipe" });
-      if (step.exitCode !== 0)
-        throw new Error(`Blood ${args[0]} failed:\n${step.stderr.toString() || step.stdout.toString()}`);
+      if (step.exitCode !== 0) {
+        const detail = (step.stderr.toString() || step.stdout.toString()).trim();
+        const missingClang =
+          args[0] === "build" &&
+          (!Bun.which("clang", { PATH: Bun.env.PATH ?? "" }) || /clang|linker|\bcc\b|not found/i.test(detail));
+        if (missingClang) {
+          const installHint =
+            process.platform === "darwin"
+              ? 'Install Xcode Command Line Tools ("xcode-select --install")'
+              : 'Install clang and lld (e.g. "sudo apt install clang lld")';
+          throw new Error(
+            `--engine blood requires clang to compile the native Blood binary. ${installHint}, set BLOODJET_BLOOD_BIN to a prebuilt binary, or omit --engine blood to use the default Bun engine.`,
+          );
+        }
+        throw new Error(`Blood ${args[0]} failed:\n${detail}`);
+      }
     }
     await chmod(out, 0o755);
-    await rename(out, cached);
+    await rename(out, staged);
+    await rename(staged, cached);
+    await checkSafeCachedBinary(cacheDir, cached);
     return cached;
   } finally {
+    await rm(staged, { force: true });
     await rm(buildDir, { recursive: true, force: true });
   }
 }
@@ -224,13 +317,33 @@ async function resolveBloodHost(raw: string) {
 
 async function bootBlood(root: string, port: number) {
   const host = await resolveBloodHost(Bun.env.HOST ?? "127.0.0.1");
-  const [indexPath, binary] = [await prepareBloodIndex(root), await resolveBloodBinary(root)];
+  const [{ indexPath, hybrid }, binary] = [
+    await prepareBloodSite(root),
+    await resolveBloodBinary(root, {
+      onCompile: () => console.log(`Compiling Blood ${bloodVersion} native engine (cached for future starts)...`),
+    }),
+  ];
   const listenPort = port || freePort(host);
-  return { host, indexPath, binary, listenPort, url: new URL(`http://${host}:${listenPort}/`) };
+  return { host, indexPath, hybrid, binary, listenPort, url: new URL(`http://${host}:${listenPort}/`) };
 }
 
 export async function startBlood(root: string, port: number, workersSetting?: string): Promise<BloodServer> {
-  const { host, indexPath, binary, listenPort, url } = await bootBlood(root, port);
+  const { host, indexPath, hybrid, binary, listenPort, url } = await bootBlood(root, port);
+  let upstreamServer: Bun.Server<unknown> | undefined;
+  let upstreamAddr = "";
+  if (hybrid) {
+    const { start } = await import("./serve");
+    const prevHost = Bun.env.HOST;
+    Bun.env.HOST = "127.0.0.1";
+    try {
+      upstreamServer = await start(root, 0, false);
+    } finally {
+      if (prevHost === undefined) delete Bun.env.HOST;
+      else Bun.env.HOST = prevHost;
+    }
+    upstreamAddr = `127.0.0.1:${upstreamServer.port}`;
+  }
+
   const count = workersSetting ? parseWorkerCount(workersSetting) : 1;
   const children: Bun.Subprocess<"ignore", "inherit", "pipe">[] = [],
     errors: string[] = [];
@@ -244,6 +357,7 @@ export async function startBlood(root: string, port: number, workersSetting?: st
         PORT: String(listenPort),
         BLOODJET_INDEX: indexPath,
         BLOODJET_REUSEPORT: count > 1 ? "1" : "0",
+        ...(upstreamAddr ? { BLOODJET_UPSTREAM: upstreamAddr } : {}),
       },
       stdio: ["ignore", "inherit", "pipe"],
     });
@@ -267,6 +381,10 @@ export async function startBlood(root: string, port: number, workersSetting?: st
   const stop = async (force = false) => {
     for (const c of children) if (c.exitCode === null) c.kill(force ? "SIGKILL" : "SIGTERM");
     await Promise.all(children.map((c) => c.exited));
+    if (upstreamServer) {
+      await upstreamServer.stop(force);
+      upstreamServer = undefined;
+    }
   };
   if (!ready) {
     await stop(true);
@@ -292,7 +410,15 @@ const ptrArr = (bufs: Uint8Array[]) => {
 let _execPins: unknown[] | undefined;
 
 export async function execBlood(root: string, port: number): Promise<never | void> {
-  const { host, indexPath, binary, listenPort, url } = await bootBlood(root, port);
+  const { host, indexPath, hybrid, binary, listenPort, url } = await bootBlood(root, port);
+  if (hybrid) {
+    const server = await startBlood(root, port, "1");
+    console.log(serverLine("start (blood)", server.url));
+    const shutdown = () => void server.stop().then(() => process.exit());
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
+    await new Promise(() => {});
+  }
   const libName =
     process.platform === "darwin" ? "libSystem.B.dylib" : process.platform === "linux" ? "libc.so.6" : null;
   if (!libName) return;
