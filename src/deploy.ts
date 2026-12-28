@@ -110,7 +110,13 @@ function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
     setup(build) {
       build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         const p = args.path.replaceAll("\\", "/");
-        if (p.includes("/node_modules/") || p.includes("/.bloodjet/") || p.startsWith(normDist + "/")) return;
+        if (
+          !p.startsWith(normRoot + "/") ||
+          p.includes("/node_modules/") ||
+          p.includes("/.bloodjet/") ||
+          p.startsWith(normDist + "/")
+        )
+          return;
         const text = await Bun.file(args.path).text();
         if (!text.includes("import.meta")) return;
         const id = toStable(args.path);
@@ -252,7 +258,15 @@ async function buildDocker(o: DeployOptions, info: Info): Promise<DeployResult> 
   const port = o.port ?? 4381;
   const d = o.config.distDir;
   const entry = resolve(o.root, ".bloodjet/docker-entry.ts");
-  const src = serverEntrySource(entry, info, "Bloodjet docker", "import.meta.dir", [], "");
+  const rootExpr = `([import.meta.dir, process.cwd(), resolve(import.meta.dir, "../..")].find((p) => existsSync(resolve(p, ${JSON.stringify(d + "/index.html")}))) ?? import.meta.dir)`;
+  const src = serverEntrySource(
+    entry,
+    info,
+    "Bloodjet docker",
+    rootExpr,
+    ['import { existsSync } from "node:fs";', 'import { resolve } from "node:path";'],
+    "",
+  );
   await bundleEntry(o, "docker", src, { format: "esm", outdir: outDir, naming: "server.js" });
   const hp = JSON.stringify((o.config.basePath || "") + "/_bloodjet/health");
   const hc =
