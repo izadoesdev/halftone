@@ -73,10 +73,20 @@ export async function callAction<A>(
     const res = await fetch(url, { method: "POST", body, headers, credentials: "same-origin", signal: opts?.signal });
     if (res.redirected) return { ok: true, status: res.status, data: undefined as ActionOutput<A>, redirect: res.url };
     if ((res.headers.get("content-type") ?? "").includes("application/json")) {
-      const j = (await res.json().catch(() => null)) as Record<string, any> | null;
+      const j = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        status?: number;
+        data?: ActionOutput<A>;
+        action?: string;
+        redirect?: string;
+        errors?: Record<string, string[]>;
+        formErrors?: string[];
+        values?: FormValues;
+        message?: unknown;
+      } | null;
       if (j && typeof j.ok === "boolean") {
         return j.ok
-          ? { ok: true, status: res.status, data: j.data, action: j.action, redirect: j.redirect }
+          ? { ok: true, status: res.status, data: j.data as ActionOutput<A>, action: j.action, redirect: j.redirect }
           : {
               ok: false,
               status: j.status || res.status,

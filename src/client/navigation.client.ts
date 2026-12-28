@@ -61,7 +61,9 @@ const HEAD_SYNC_SELECTOR =
   'link[rel="canonical"],link[rel="alternate"],script[type="application/ld+json"]';
 
 const EXEC_SCRIPT_TYPE = /^(?:(?:text|application)\/(?:java|ecma)script|module)$/i;
+const ISLAND_SEL = 'script[type=module][src]:not([data-bj-nav],[src$="/dev.js"])';
 
+const noop = async () => {};
 const query = <T extends Element = Element>(root: ParentNode, selector: string) => root.querySelector<T>(selector);
 const queryAll = <T extends Element = Element>(root: ParentNode, selector: string) => [
   ...root.querySelectorAll<T>(selector),
@@ -69,12 +71,33 @@ const queryAll = <T extends Element = Element>(root: ParentNode, selector: strin
 const readAttr = (el: Element | null, name: string) => el?.getAttribute(name) ?? "";
 const readMeta = (doc: Document, name: string) => query<HTMLMetaElement>(doc, `meta[name=${name}]`)?.content ?? "";
 const parseUrl = (href: string) => URL.parse(href, location.href);
+const keyOf = (u: URL) => u.pathname + u.search;
 const styleKey = (el: Element) => readAttr(el, "href") || readAttr(el, "data-bloodjet-css");
 const mk = <K extends keyof HTMLElementTagNameMap>(t: K, p: object) => Object.assign(document.createElement(t), p);
+const altPath = (p: string) => (p === "/" ? "/" : p.endsWith("/") ? p.slice(0, -1) : p + "/");
+const sourceOf = (el: Element | null) => (el instanceof HTMLAnchorElement ? el : (el?.closest("form") ?? el));
+const emit = (name: string, detail: unknown, cancelable = false) =>
+  dispatchEvent(new CustomEvent(name, { detail, cancelable }));
+
+function capSet<V>(m: Map<string, V>, k: string, v: V, max: number) {
+  if (!m.delete(k) && m.size >= max) m.delete(m.keys().next().value!);
+  m.set(k, v);
+}
 
 function isOptedOut(el: Element | null): boolean {
   if (el?.closest("[data-bj-reload]")) return true;
   return el instanceof HTMLAnchorElement && el.relList.contains("external");
+}
+
+function findPrefetchLink(target: EventTarget | null): HTMLAnchorElement | null {
+  const a = (target as Element | null)?.closest?.("a[href]");
+  return a instanceof HTMLAnchorElement &&
+    !a.hasAttribute("download") &&
+    !isOptedOut(a) &&
+    !a.closest("[data-no-prefetch],[href*='bj_locale=']") &&
+    (!a.target || a.target === "_self")
+    ? a
+    : null;
 }
 
 const compileLivePattern = (p: string) =>
@@ -107,7 +130,9 @@ function scrollAndFocusHash(hash: string): void {
   let id = hash.slice(1);
   try {
     id = decodeURIComponent(id);
-  } catch {}
+  } catch {
+    // Keep raw fragment id when percent-encoding is malformed.
+  }
   const t = document.getElementById(id) ?? (document.getElementsByName(id)[0] as HTMLElement | undefined);
   if (!t) return;
   t.scrollIntoView();
@@ -134,10 +159,38 @@ function restoreFocus(s: EntryViewState): void {
   if (t && document.contains(t)) t.focus({ preventScroll: true });
 }
 
+function markBusy(el: Element | null, attr: string, on: boolean) {
+  if (!el) return;
+  if (on) el.setAttribute(attr, ""), el.setAttribute("aria-busy", "true");
+  else el.removeAttribute(attr), el.removeAttribute("aria-busy");
+}
+
+function hasUnknownExecutableScripts(
+  nextDoc: Document,
+  swapSource: Element,
+  islandScriptSet: Set<HTMLScriptElement>,
+): boolean {
+  const isExecutableScript = (el: HTMLScriptElement) => {
+    const t = el.type.trim();
+    return (
+      !el.hasAttribute("data-bj-nav") &&
+      (!t || EXEC_SCRIPT_TYPE.test(t)) &&
+      !islandScriptSet.has(el) &&
+      !readAttr(el, "src").endsWith("/dev.js")
+    );
+  };
+  const sk = (el: HTMLScriptElement) => readAttr(el, "src") || el.textContent || "";
+  const curHeadScripts = new Set(queryAll<HTMLScriptElement>(document.head, "script").map(sk));
+  return (
+    queryAll<HTMLScriptElement>(nextDoc.head, "script").some(
+      (el) => isExecutableScript(el) && !curHeadScripts.has(sk(el)),
+    ) || queryAll<HTMLScriptElement>(swapSource, "script").some(isExecutableScript)
+  );
+}
+
 /** Initialize Bloodjet's opt-in in-page navigation runtime. Zero bytes shipped unless enabled. */
 export function initNavigation(opts: NavigationClientOptions = {}): NavigationController {
   const basePath = (opts.basePath ?? "").replace(/\/$/, "");
-  const noop = async () => {};
   const nav = typeof window !== "undefined" ? window.navigation : undefined;
   if (!nav) {
     return new Proxy({ basePath } as NavigationController, {
@@ -159,22 +212,13 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
   const staleTimeMs = opts.staleTimeMs ?? 30_000;
   const viewTransitions = !!opts.viewTransitions;
   const routeManifest = opts.routes;
-
   const liveRegexes = (routeManifest?.l ?? []).map(compileLivePattern);
-
-  const altPath = (pathname: string) =>
-    pathname === "/" ? "/" : pathname.endsWith("/") ? pathname.slice(0, -1) : pathname + "/";
 
   const routeIdx = (map: Record<string, number> | undefined, p: string) =>
     map ? (Object.hasOwn(map, p) ? map[p] : Object.hasOwn(map, altPath(p)) ? map[altPath(p)] : undefined) : undefined;
-  const isStaticOrSharedPage = (pathname: string): boolean => routeIdx(routeManifest?.r, pathname) !== undefined;
-
-  const isKnownLivePage = (pathname: string): boolean => {
-    const alt = altPath(pathname);
-    return liveRegexes.some((rx) => rx.test(pathname) || rx.test(alt));
-  };
-  const isKnownPage = (p: string) => isStaticOrSharedPage(p) || isKnownLivePage(p);
-  const sourceOf = (el: Element | null) => (el instanceof HTMLAnchorElement ? el : (el?.closest("form") ?? el));
+  const isStaticOrSharedPage = (p: string) => routeIdx(routeManifest?.r, p) !== undefined;
+  const isKnownPage = (p: string) =>
+    isStaticOrSharedPage(p) || liveRegexes.some((rx) => rx.test(p) || rx.test(altPath(p)));
 
   // Track only initial page-owned SEO head nodes & body attrs so script/extension-added tags stay untouched.
   let managedHead = new Set<Element>(queryAll(doc.head, HEAD_SYNC_SELECTOR));
@@ -183,18 +227,14 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
   const cache = new Map<string, CacheSlot>();
   const staticCache = new Map<string, CacheSlot>();
-  const capSet = <V>(m: Map<string, V>, k: string, v: V, max: number) => {
-    if (!m.delete(k) && m.size >= max) m.delete(m.keys().next().value!);
-    m.set(k, v);
-  };
   const seenCss = new Map<string, string>();
   const scriptImports = new Map<string, Promise<{ mod: IslandMod | null; failed: boolean }>>();
   const viewStates = new Map<string, EntryViewState>();
   const idlePrefetched = new Set<string>();
   const cleanups: (() => void)[] = [];
-  const listen = (target: EventTarget, event: string, handler: EventListener, capture?: boolean) => {
-    target.addEventListener(event, handler, capture);
-    cleanups.push(() => target.removeEventListener(event, handler, capture));
+  const listen = (target: EventTarget, event: string, fn: EventListener, capture = false) => {
+    target.addEventListener(event, fn, capture);
+    cleanups.push(() => target.removeEventListener(event, fn, capture));
   };
 
   let activeSignal: AbortSignal | null = null;
@@ -214,13 +254,14 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     privateEpoch++;
     for (const [key, entry] of cache) if (entry.oneShot) cache.delete(key);
   };
-  const clearAll = () => {
-    clearPrivateCache();
+  const clearCaches = () => {
     cache.clear();
     staticCache.clear();
   };
-
-  const saveViewState = (key: string, state: EntryViewState) => capSet(viewStates, key, state, MAX_VIEW_STATES);
+  const clearAll = () => {
+    clearPrivateCache();
+    clearCaches();
+  };
 
   const inScope = (u: URL) =>
     u.origin === location.origin &&
@@ -233,8 +274,6 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     return !destroyed && navigator.onLine !== false && !c?.saveData && !c?.effectiveType?.endsWith("2g");
   };
 
-  const emit = (name: string, detail: unknown, cancelable = false) =>
-    dispatchEvent(new CustomEvent(name, { detail, cancelable }));
   const emitNav = (url: URL, status: number, title: string, params: Record<string, string>, html?: string) => {
     const pathname = url.pathname.slice(basePath.length) || "/";
     emit("bloodjet:nav", {
@@ -285,11 +324,10 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     }, 0);
   };
 
-  const markBusy = (el: Element | null, attr: string, on: boolean) => {
-    if (!el) return;
-    if (on) el.setAttribute(attr, ""), el.setAttribute("aria-busy", "true");
-    else el.removeAttribute(attr), el.removeAttribute("aria-busy");
-  };
+  const evictAndReload = (url: URL) => (
+    cache.delete(keyOf(url)), staticCache.delete(url.pathname), hardNavigate(url.href), false
+  );
+
   const setPending = (source: Element | null, busy: boolean) => {
     if (pendingEl && pendingEl !== source) markBusy(pendingEl, "data-bj-pending", false);
     pendingEl = busy ? source : null;
@@ -317,7 +355,6 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     }
   };
 
-  const evictCache = (url: URL) => (cache.delete(url.pathname + url.search), staticCache.delete(url.pathname));
   const cancelIdlePrefetch = (keep = "") => {
     pfQueue.length = 0;
     if (pfCtrl && pfKey !== keep) pfCtrl.abort(), cache.delete(pfKey), (pfCtrl = null);
@@ -325,7 +362,6 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
   const syncDocumentHeadAndAttrs = (nextDoc: Document) => {
     doc.title = nextDoc.title;
-
     for (const attr of ["lang", "dir"]) {
       const nextVal = nextDoc.documentElement.getAttribute(attr);
       if (nextVal !== null) rootEl.setAttribute(attr, nextVal), managedHtmlAttrs.add(attr);
@@ -338,7 +374,6 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       doc.body.setAttribute(attr.name, attr.value);
       managedBodyAttrs.add(attr.name);
     }
-
     for (const n of managedHead) n.remove();
     managedHead = new Set(queryAll(nextDoc.head, HEAD_SYNC_SELECTOR).map((n) => doc.head.appendChild(n)));
 
@@ -357,10 +392,9 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     isPrefetch?: boolean,
     forceFresh?: boolean,
   ): Promise<DocResult | null> => {
-    const cacheKey = url.pathname + url.search;
+    const cacheKey = keyOf(url);
     const canCache = method === "GET" && !forceFresh;
     const now = Date.now();
-
     const startPrivateEpoch = privateEpoch;
     const startRedirectEpoch = redirectEpoch;
 
@@ -381,7 +415,6 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       oneShot: !!isPrefetch,
       epoch: startPrivateEpoch,
     } as CacheSlot;
-
     const deleteSlot = () => {
       if (cache.get(cacheKey) === slot) cache.delete(cacheKey);
     };
@@ -413,10 +446,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
           clearPrivateCache();
         }
         if (redirectTarget) return (deleteSlot(), isPrefetch ? null : { redirect: redirectTarget });
-        if (isPrefetch && res.status === 204) {
-          deleteSlot();
-          return null;
-        }
+        if (isPrefetch && res.status === 204) return (deleteSlot(), null);
 
         const parsedFinal = parseUrl(res.url || url.href);
         const ct = header("content-type").toLowerCase();
@@ -431,11 +461,9 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
         const html = await res.text();
         const keep = canCache && res.ok && !res.redirected;
-        const cc = header("cache-control");
-        const vary = header("vary");
         const isPrivate =
-          (header("x-bloodjet-css") !== "1" && /no-store|private/i.test(cc)) ||
-          /\b(?:cookie|\*)\b/i.test(vary) ||
+          (header("x-bloodjet-css") !== "1" && /no-store|private/i.test(header("cache-control"))) ||
+          /\b(?:cookie|\*)\b/i.test(header("vary")) ||
           hasSetCookie;
         const isStaticPublic = keep && !isPrivate && html.includes('data-cache="1"');
 
@@ -483,11 +511,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
     const nextDoc = new DOMParser().parseFromString(entry.html, "text/html");
     const remoteBuild = readMeta(nextDoc, "bloodjet-build");
-    if (entry.status < 400 && !isDev && buildId && remoteBuild !== buildId) {
-      evictCache(finalUrl);
-      hardNavigate(finalUrl.href);
-      return false;
-    }
+    if (entry.status < 400 && !isDev && buildId && remoteBuild !== buildId) return evictAndReload(finalUrl);
 
     let swapTarget: Element = doc.body;
     let swapSource: Element = nextDoc.body;
@@ -502,30 +526,11 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       }
     }
 
-    const islandSel = 'script[type=module][src]:not([data-bj-nav],[src$="/dev.js"])';
-    const islandScripts = queryAll<HTMLScriptElement>(nextDoc, islandSel).filter((el) =>
+    const islandScripts = queryAll<HTMLScriptElement>(nextDoc, ISLAND_SEL).filter((el) =>
       readAttr(el, "src").includes("/_bloodjet/"),
     );
-    const islandScriptSet = new Set(islandScripts);
-    const isExecutableScript = (el: HTMLScriptElement) => {
-      const t = el.type.trim();
-      return (
-        !el.hasAttribute("data-bj-nav") &&
-        (!t || EXEC_SCRIPT_TYPE.test(t)) &&
-        !islandScriptSet.has(el) &&
-        !readAttr(el, "src").endsWith("/dev.js")
-      );
-    };
-    const sk = (el: HTMLScriptElement) => readAttr(el, "src") || el.textContent || "";
-    const curHeadScripts = new Set(queryAll<HTMLScriptElement>(doc.head, "script").map(sk));
-    if (
-      queryAll<HTMLScriptElement>(nextDoc.head, "script").some(
-        (el) => isExecutableScript(el) && !curHeadScripts.has(sk(el)),
-      ) ||
-      queryAll<HTMLScriptElement>(swapSource, "script").some(isExecutableScript)
-    ) {
-      hardNavigate(finalUrl.href);
-      return false;
+    if (hasUnknownExecutableScripts(nextDoc, swapSource, new Set(islandScripts))) {
+      return (hardNavigate(finalUrl.href), false);
     }
 
     const styleSel = "link[rel=stylesheet],[data-bloodjet-css]";
@@ -550,7 +555,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       if (!readAttr(el, "href")) {
         if (!el.textContent) {
           const saved = seenCss.get(k);
-          if (!saved) return (evictCache(finalUrl), hardNavigate(finalUrl.href), false);
+          if (!saved) return evictAndReload(finalUrl);
           el.textContent = saved;
         }
         if (liveNonce) el.nonce = liveNonce;
@@ -569,10 +574,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     ])) as [{ mod: IslandMod | null; failed: boolean }[], ...unknown[]];
     if (signal.aborted || islandResults.some((r) => r.failed)) {
       addedStyles.forEach((link) => link.remove());
-      if (!signal.aborted) {
-        evictCache(finalUrl);
-        hardNavigate(finalUrl.href);
-      }
+      if (!signal.aborted) evictAndReload(finalUrl);
       return false;
     }
 
@@ -589,7 +591,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       syncDocumentHeadAndAttrs(nextDoc);
       for (const style of currentStyles) if (!nextKeys.has(styleKey(style))) style.remove();
       if (scriptSrcs.length) {
-        query(doc.head, islandSel)?.setAttribute("src", scriptSrcs[0]!);
+        query(doc.head, ISLAND_SEL)?.setAttribute("src", scriptSrcs[0]!);
         for (const r of islandResults) r.mod?.default?.(swapTarget);
         if (islandResults.every((r) => !r.mod?.default)) win.$mount?.(swapTarget);
       }
@@ -603,6 +605,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         tr.finished.catch(noop);
         await tr.updateCallbackDone;
       } catch {
+        // View transition unavailable or aborted; apply DOM swap directly.
         swapDom();
       }
     } else swapDom();
@@ -617,7 +620,9 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     } else if (!isTraverse && finalUrl.hash) {
       try {
         navEvent.scroll();
-      } catch {}
+      } catch {
+        // Browser may disallow scroll() after manual scroll mode or commit.
+      }
       scrollAndFocusHash(finalUrl.hash);
     }
 
@@ -626,7 +631,9 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     let params: Record<string, string> = {};
     try {
       params = JSON.parse(readMeta(doc, "bloodjet-params") || "{}") as Record<string, string>;
-    } catch {}
+    } catch {
+      // Ignore malformed params meta; default to empty params.
+    }
 
     emitNav(finalUrl, entry.status, doc.title, params, entry.html);
     if (viewportPrefetch) setTimeout(observeVisibleLinks, 0);
@@ -664,7 +671,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         !isTraverse &&
         !info?.soft &&
         isKnownPage(destUrl.pathname);
-      const directKey = destUrl.pathname + destUrl.search;
+      const directKey = keyOf(destUrl);
       cancelIdlePrefetch(directKey);
       const directSlot = canUsePrivate ? cache.get(directKey) : undefined;
       const consumedPrivate =
@@ -678,8 +685,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       let method: "GET" | "POST" = formData ? "POST" : "GET";
       let body: BodyInit | undefined;
       if (formData) {
-        cache.clear();
-        staticCache.clear();
+        clearCaches();
         body = encodeFormBody(formData, source);
       }
 
@@ -752,11 +758,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     const navEvent = event as NavigateEvent;
     const info = navEvent.info as NavInfo | undefined;
     const navType = navEvent.navigationType;
-
-    if (bypassNext) {
-      bypassNext = false;
-      return;
-    }
+    if (bypassNext) return void (bypassNext = false);
     const destUrl =
       !destroyed &&
       navEvent.canIntercept &&
@@ -770,10 +772,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
     const rawSource = info?.source ?? navEvent.sourceElement;
     const source = sourceOf(rawSource);
-    if (isOptedOut(source)) {
-      clearPrivateCache();
-      return;
-    }
+    if (isOptedOut(source)) return clearPrivateCache();
 
     const formData = navEvent.formData ?? info?.formData ?? null;
     const keepScroll = info?.scroll === false || readAttr(source, "data-bj-scroll") === "false";
@@ -782,15 +781,11 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       void runNav(destUrl.href, "replace", { scroll: !keepScroll, source, formData: formData ?? undefined });
       return;
     }
+    if (!emit("bloodjet:nav-start", { href: destUrl.href, source }, true)) return navEvent.preventDefault();
 
-    if (!emit("bloodjet:nav-start", { href: destUrl.href, source }, true)) {
-      navEvent.preventDefault();
-      return;
-    }
-
-    const cur = nav.currentEntry,
-      fromIdx = cur?.index ?? 0;
-    if (cur) saveViewState(cur.key, { y: window.scrollY, ...captureFocus() });
+    const cur = nav.currentEntry;
+    const fromIdx = cur?.index ?? 0;
+    if (cur) capSet(viewStates, cur.key, { y: window.scrollY, ...captureFocus() }, MAX_VIEW_STATES);
     const scrollMode = keepScroll ? "manual" : "after-transition";
     const hasSavedFocus = navType === "traverse" && viewStates.has(navEvent.destination.key);
     navEvent.intercept({
@@ -807,25 +802,14 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     await fetchDoc(url, "GET", undefined, undefined, true);
   };
 
-  const findLink = (target: EventTarget | null): HTMLAnchorElement | null => {
-    const a = (target as Element | null)?.closest?.("a[href]");
-    return a instanceof HTMLAnchorElement &&
-      !a.hasAttribute("download") &&
-      !isOptedOut(a) &&
-      !a.closest("[data-no-prefetch],[href*='bj_locale=']") &&
-      (!a.target || a.target === "_self")
-      ? a
-      : null;
-  };
-
   if (intentPrefetch) {
     const warm = (a: HTMLAnchorElement | null) => a && void prefetch(readAttr(a, "href"));
     listen(
       doc,
       "pointerenter",
       (e) => {
-        const p = e as PointerEvent,
-          a = p.pointerType !== "touch" ? findLink(p.target) : null;
+        const p = e as PointerEvent;
+        const a = p.pointerType !== "touch" ? findPrefetchLink(p.target) : null;
         if (a) clearTimeout(hoverTimer), (hoverTimer = setTimeout(() => warm(a), HOVER_DELAY_MS));
       },
       true,
@@ -833,10 +817,10 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     listen(doc, "pointerleave", () => clearTimeout(hoverTimer), true);
     listen(doc, "pointerdown", (e) => {
       clearTimeout(hoverTimer);
-      if ((e as PointerEvent).pointerType === "touch") warm(findLink(e.target));
+      if ((e as PointerEvent).pointerType === "touch") warm(findPrefetchLink(e.target));
     });
     listen(doc, "focusin", (e) => {
-      const a = findLink(e.target);
+      const a = findPrefetchLink(e.target);
       if (a?.matches(":focus-visible")) warm(a);
     });
   }
@@ -852,7 +836,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       idlePrefetchedBytes += est;
       preloadRouteScripts(url.pathname);
       const ctrl = (pfCtrl = new AbortController());
-      pfKey = url.pathname + url.search;
+      pfKey = keyOf(url);
       void fetchDoc(url, "GET", undefined, ctrl.signal, true).finally(() => {
         if (pfCtrl === ctrl) pfCtrl = null;
         if (!activeSignal && pfQueue.length) setTimeout(pumpPrefetch, 0);
@@ -879,12 +863,12 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       pumpPrefetch();
     });
     for (const anchor of queryAll(doc.body, "a[href]")) {
-      if (findLink(anchor) === anchor) viewportObserver.observe(anchor);
+      if (findPrefetchLink(anchor) === anchor) viewportObserver.observe(anchor);
     }
   }
 
   const runIdle = () => {
-    if (destroyed || !canNetworkPrefetch()) return;
+    if (!canNetworkPrefetch()) return;
     const u =
       staleTimeMs > 0 &&
       query(doc.head, 'meta[name="bloodjet-build"][data-cache="1"]') &&

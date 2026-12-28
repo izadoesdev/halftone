@@ -1,5 +1,5 @@
 import "@prefresh/core";
-import { Component, h, hydrate, render, type ComponentChildren, type ComponentType } from "preact";
+import { Component, type ComponentChildren, type ComponentType, h, hydrate, render } from "preact";
 import type { Mode } from "../core/internal";
 import { decodeProps } from "../core/props";
 
@@ -29,12 +29,10 @@ type IslandMarker = {
   scope: string;
   bagId: string;
 };
-
 type DevProviderBridge = {
   p: Map<string, { host: unknown; wrap: (c: ComponentChildren) => ComponentChildren }>;
   s: Set<{ el: unknown; update: () => void }>;
 };
-
 type HostProps = {
   p: string;
   id: number;
@@ -43,6 +41,7 @@ type HostProps = {
   props: Record<string, unknown>;
   roots: Map<number, Set<IdScope>>;
 };
+type EnhancedMap = Map<number, Map<HTMLElement, { cleanup: (() => void) | null; props: unknown }>>;
 
 class IdScope extends Component<HostProps, { gen: number }> {
   __m?: [string, number];
@@ -139,10 +138,7 @@ function findIslandMarkers(root: ParentNode): Map<number, IslandMarker[]> {
       const item = stack.pop()!;
       const id = Number(item.meta[0]);
       let list = map.get(id);
-      if (!list) {
-        list = [];
-        map.set(id, list);
-      }
+      if (!list) map.set(id, (list = []));
       list.push({
         start: item.start,
         end: node as Comment,
@@ -155,6 +151,127 @@ function findIslandMarkers(root: ParentNode): Map<number, IslandMarker[]> {
   return map;
 }
 
+function attachEnhanceInstance(
+  enhanced: EnhancedMap,
+  id: number,
+  el: HTMLElement,
+  fn: Enhance,
+  props: Record<string, unknown>,
+) {
+  const cleanup = fn(el, props);
+  let instances = enhanced.get(id);
+  if (!instances) enhanced.set(id, (instances = new Map()));
+  const cleanFn = typeof cleanup === "function" ? cleanup : null;
+  instances.set(el, { cleanup: cleanFn, props });
+  if (cleanFn) {
+    el.setAttribute("data-bj-e", "");
+    const host = el as HTMLElement & { _bjUnmount?: () => void };
+    host._bjUnmount = () => {
+      host._bjUnmount = undefined;
+      instances!.delete(el);
+      cleanFn();
+    };
+  }
+}
+
+function observeVisibleMarker(marker: IslandMarker, mountOne: () => void) {
+  const targets: Element[] = [];
+  for (let node = marker.start.nextSibling; node && node !== marker.end; node = node.nextSibling) {
+    if (node.nodeType === 1) targets.push(node as Element);
+  }
+  if (
+    !targets.some((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 || r.height > 0;
+    })
+  ) {
+    if ("requestIdleCallback" in window) requestIdleCallback(mountOne, { timeout: 1500 });
+    else setTimeout(mountOne);
+    return;
+  }
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      mountOne();
+    },
+    { rootMargin: "200px" },
+  );
+  for (const target of targets) observer.observe(target);
+}
+
+function unwrapComponent(fn: unknown): unknown {
+  const obj = fn as { type?: unknown; render?: unknown } | null | undefined;
+  if (typeof obj?.type === "function") return unwrapComponent(obj.type);
+  if (typeof obj?.render === "function") return obj.render;
+  return fn;
+}
+
+function applyPrefreshUpdates(
+  refresh: Refresh,
+  roots: Map<number, Set<IdScope>>,
+  loadedRoots: [number, ComponentType<Record<string, unknown>>][],
+) {
+  const sigKey = (type: unknown) => {
+    const s = refresh.getSignature(type);
+    return s?.key && refresh.computeKey(s);
+  };
+  const updates = refresh.getPendingUpdates();
+  refresh.flush();
+  const replaced = new Set<unknown>();
+  const resetRoots = new Set<unknown>();
+
+  for (const [before, after] of updates) {
+    const beforeInner = unwrapComponent(before);
+    const afterInner = unwrapComponent(after);
+    const innerChanged = beforeInner !== before || afterInner !== after;
+    const beforeSig = sigKey(innerChanged ? beforeInner : before);
+    const afterSig = sigKey(innerChanged ? afterInner : after);
+    const reset = beforeSig !== afterSig || !!refresh.getSignature(innerChanged ? afterInner : after)?.forceReset;
+    refresh.replaceComponent(before, after, reset);
+    replaced.add(before);
+    if (reset) resetRoots.add(before);
+    if (
+      innerChanged &&
+      typeof beforeInner === "function" &&
+      typeof afterInner === "function" &&
+      beforeInner !== afterInner
+    ) {
+      refresh.replaceComponent(beforeInner, afterInner, reset);
+      replaced.add(beforeInner);
+    }
+  }
+
+  for (const [id, Loaded] of loadedRoots) {
+    for (const host of roots.get(id) ?? []) {
+      const prev = host.comp;
+      if (prev === Loaded) continue;
+      if (replaced.has(prev)) {
+        if (resetRoots.has(prev)) host.remount(Loaded);
+        else host.comp = Loaded;
+        continue;
+      }
+      const prevInner = unwrapComponent(prev);
+      const nextInner = unwrapComponent(Loaded);
+      const prevWrapped = prevInner !== prev;
+      const nextWrapped = nextInner !== Loaded;
+      const sigChanged =
+        sigKey(prevWrapped ? prevInner : prev) !== sigKey(nextWrapped ? nextInner : Loaded) ||
+        prevWrapped !== nextWrapped ||
+        !!refresh.getSignature(nextWrapped ? nextInner : Loaded)?.forceReset;
+      if (sigChanged) {
+        host.remount(Loaded);
+      } else {
+        host.comp = Loaded;
+        refresh.replaceComponent(prev, Loaded, false);
+        if (prevWrapped && nextWrapped && prevInner !== nextInner) {
+          refresh.replaceComponent(prevInner, nextInner, false);
+        }
+      }
+    }
+  }
+}
+
 /** Runs in the browser on dev pages with islands. */
 export default function start(modules: Record<string, unknown>) {
   const { __PREFRESH__: refresh } = globalThis as unknown as { __PREFRESH__: Refresh };
@@ -164,16 +281,26 @@ export default function start(modules: Record<string, unknown>) {
   const contexts = new Map<string, unknown>();
   const propsBags: Record<string, unknown[]> = ((globalThis as unknown as Record<string, unknown>).$bjP ??=
     {}) as Record<string, unknown[]>;
-  const enhanced = new Map<number, Map<HTMLElement, { cleanup: (() => void) | null; props: unknown }>>();
+  const enhanced: EnhancedMap = new Map();
   let clients: Client[] = [];
   let updating = false;
   let pending: Promise<string | null> = Promise.resolve("no refresh update ran");
   let queue: Promise<string | null> = Promise.resolve(null);
 
+  async function loadLatest(id: number): Promise<[Client, Mount]> {
+    let current = clients[id];
+    mounted.add(id);
+    let loaded = await current.load();
+    while (clients[id] !== current) {
+      current = clients[id];
+      loaded = await current.load();
+    }
+    return [current, loaded];
+  }
+
   function loadPropsBags(root: ParentNode) {
     for (const el of root.querySelectorAll<HTMLTemplateElement>("template[data-bj-p]")) {
-      const bagId = el.dataset.bjP || "";
-      propsBags[bagId] = decodeProps(el.dataset.props || "[]") as unknown as unknown[];
+      propsBags[el.dataset.bjP || ""] = decodeProps(el.dataset.props || "[]") as unknown as unknown[];
       el.remove();
     }
   }
@@ -182,61 +309,40 @@ export default function start(modules: Record<string, unknown>) {
     if (mountedMarkers.has(marker.start)) return;
     mountedMarkers.add(marker.start);
     try {
-      let current = clients[id];
       const bag = propsBags[marker.bagId];
       const props = (bag ? bag[marker.propIndex] : {}) as Record<string, unknown>;
-      mounted.add(id);
-      let Loaded = await current.load();
-      while (clients[id] !== current) {
-        current = clients[id];
-        Loaded = await current.load();
-      }
+      const [current, Loaded] = await loadLatest(id);
       if (current.mode === "enhance") {
-        const el = findEnhanceElement(marker.start, marker.end);
-        const cleanup = (Loaded as Enhance)(el, props);
-        let instances = enhanced.get(id);
-        if (!instances) enhanced.set(id, (instances = new Map()));
-        instances.set(el, { cleanup: typeof cleanup === "function" ? cleanup : null, props });
-        if (typeof cleanup === "function") {
-          el.setAttribute("data-bj-e", "");
-          const host = el as HTMLElement & { _bjUnmount?: () => void };
-          host._bjUnmount = () => {
-            host._bjUnmount = undefined;
-            instances!.delete(el);
-            cleanup();
-          };
-        }
-      } else {
-        const vnode = h(IdScope, {
-          e: marker.start,
-          p: marker.scope || `I${id}`,
-          id,
-          Comp: Loaded as ComponentType<Record<string, unknown>>,
-          props,
-          roots,
-        });
-        const container = createIslandRoot(marker.start, marker.end);
-        const g = globalThis as { __bjCur?: unknown };
-        const prevCur = g.__bjCur;
-        g.__bjCur = marker.start;
-        try {
-          if (current.mode === "only" || soft) {
-            while (marker.start.nextSibling && marker.start.nextSibling !== marker.end) {
-              marker.start.nextSibling.remove();
-            }
-            render(vnode, container);
-          } else {
-            hydrate(vnode, container);
-          }
-        } finally {
-          g.__bjCur = prevCur;
-        }
-        const host = marker.start as Comment & { _bjUnmount?: () => void };
-        host._bjUnmount = () => {
-          host._bjUnmount = undefined;
-          render(null, container);
-        };
+        attachEnhanceInstance(enhanced, id, findEnhanceElement(marker.start, marker.end), Loaded as Enhance, props);
+        return;
       }
+      const vnode = h(IdScope, {
+        e: marker.start,
+        p: marker.scope || `I${id}`,
+        id,
+        Comp: Loaded as ComponentType<Record<string, unknown>>,
+        props,
+        roots,
+      });
+      const container = createIslandRoot(marker.start, marker.end);
+      const g = globalThis as { __bjCur?: unknown };
+      const prevCur = g.__bjCur;
+      g.__bjCur = marker.start;
+      try {
+        if (current.mode === "only" || soft) {
+          while (marker.start.nextSibling && marker.start.nextSibling !== marker.end) marker.start.nextSibling.remove();
+          render(vnode, container);
+        } else {
+          hydrate(vnode, container);
+        }
+      } finally {
+        g.__bjCur = prevCur;
+      }
+      const host = marker.start as Comment & { _bjUnmount?: () => void };
+      host._bjUnmount = () => {
+        host._bjUnmount = undefined;
+        render(null, container);
+      };
     } catch (error) {
       console.error(error);
     }
@@ -249,27 +355,9 @@ export default function start(modules: Record<string, unknown>) {
     if (!el || mountedMarkers.has(el)) return;
     mountedMarkers.add(el);
     try {
-      let current = clients[id];
       const props = decodeProps(rawProps) as Record<string, unknown>;
-      mounted.add(id);
-      let Loaded = await current.load();
-      while (clients[id] !== current) {
-        current = clients[id];
-        Loaded = await current.load();
-      }
-      const cleanup = (Loaded as Enhance)(el, props);
-      let instances = enhanced.get(id);
-      if (!instances) enhanced.set(id, (instances = new Map()));
-      instances.set(el, { cleanup: typeof cleanup === "function" ? cleanup : null, props });
-      if (typeof cleanup === "function") {
-        el.setAttribute("data-bj-e", "");
-        const host = el as HTMLElement & { _bjUnmount?: () => void };
-        host._bjUnmount = () => {
-          host._bjUnmount = undefined;
-          instances!.delete(el);
-          cleanup();
-        };
-      }
+      const [, Loaded] = await loadLatest(id);
+      attachEnhanceInstance(enhanced, id, el, Loaded as Enhance, props);
     } catch (error) {
       console.error(error);
     }
@@ -280,48 +368,23 @@ export default function start(modules: Record<string, unknown>) {
     const markers = findIslandMarkers(root);
     for (const [id, { mode }] of clients.entries()) {
       if (mode === "enhance") {
-        for (const tpl of root.querySelectorAll<HTMLTemplateElement>(`template[data-e="${id}"]`))
+        for (const tpl of root.querySelectorAll<HTMLTemplateElement>(`template[data-e="${id}"]`)) {
           void mountEnhance(id, tpl);
+        }
         continue;
       }
       const list = markers.get(id);
-      if (!list || list.length === 0) continue;
+      if (!list?.length) continue;
       const soft = root !== document;
       const all = () => list.forEach((marker) => void mount(id, marker, soft));
       if (mode === "visible" && "IntersectionObserver" in window) {
-        for (const marker of list) {
-          const targets: Element[] = [];
-          for (let node = marker.start.nextSibling; node && node !== marker.end; node = node.nextSibling) {
-            if (node.nodeType === 1) targets.push(node as Element);
-          }
-          if (
-            !targets.some((el) => {
-              const r = el.getBoundingClientRect();
-              return r.width > 0 || r.height > 0;
-            })
-          ) {
-            const run = () => void mount(id, marker, soft);
-            if ("requestIdleCallback" in window) requestIdleCallback(run, { timeout: 1500 });
-            else setTimeout(run);
-            continue;
-          }
-          const observer = new IntersectionObserver(
-            (entries) => {
-              if (!entries.some((entry) => entry.isIntersecting)) return;
-              observer.disconnect();
-              void mount(id, marker, soft);
-            },
-            { rootMargin: "200px" },
-          );
-          targets.forEach((target) => observer.observe(target));
-        }
+        for (const marker of list) observeVisibleMarker(marker, () => void mount(id, marker, soft));
       } else if (mode === "idle" && "requestIdleCallback" in window) {
         requestIdleCallback(all, { timeout: 1500 });
       } else if (mode.startsWith("media:")) {
         const mq = matchMedia(mode.slice(6));
-        if (mq.matches) {
-          all();
-        } else {
+        if (mq.matches) all();
+        else {
           const onChange = (event: MediaQueryListEvent) => {
             if (!event.matches) return;
             mq.removeEventListener("change", onChange);
@@ -335,7 +398,6 @@ export default function start(modules: Record<string, unknown>) {
     }
   }
 
-  /** Load the new code for every island on screen. False means its state cannot be kept. */
   /** Load new code for mounted islands. Returns null on clean HMR, or a reload reason string. */
   async function replace(next: Client[]): Promise<string | null> {
     const previous = clients;
@@ -349,9 +411,7 @@ export default function start(modules: Record<string, unknown>) {
         if (version && version === previous[id]?.version) continue;
         const instances = enhanced.get(id);
         if (!instances?.size) continue;
-        if ([...instances.values()].some((entry) => !entry.cleanup)) {
-          return "enhance module has no cleanup function";
-        }
+        if ([...instances.values()].some((entry) => !entry.cleanup)) return "enhance module has no cleanup function";
         const attach = (await load()) as Enhance;
         for (const [el, entry] of instances) {
           entry.cleanup!();
@@ -365,70 +425,7 @@ export default function start(modules: Record<string, unknown>) {
       if (typeof fn !== "function" && (typeof fn !== "object" || fn === null)) return "invalid island export";
       loadedRoots.push([id, fn]);
     }
-    const key = (type: unknown) => {
-      const signature = refresh.getSignature(type);
-      return signature?.key && refresh.computeKey(signature);
-    };
-    const unwrap = (fn: unknown): unknown => {
-      const obj = fn as { type?: unknown; render?: unknown } | null | undefined;
-      if (typeof obj?.type === "function") return unwrap(obj.type);
-      if (typeof obj?.render === "function") return obj.render;
-      return fn;
-    };
-    const updates = refresh.getPendingUpdates();
-    refresh.flush();
-    const replaced = new Set<unknown>();
-    const resetRoots = new Set<unknown>();
-    for (const [before, after] of updates) {
-      const beforeInner = unwrap(before);
-      const afterInner = unwrap(after);
-      const innerChanged = beforeInner !== before || afterInner !== after;
-      const beforeSig = innerChanged ? key(beforeInner) : key(before);
-      const afterSig = innerChanged ? key(afterInner) : key(after);
-      const sigTarget = innerChanged ? afterInner : after;
-      const reset = beforeSig !== afterSig || !!refresh.getSignature(sigTarget)?.forceReset;
-      refresh.replaceComponent(before, after, reset);
-      replaced.add(before);
-      if (reset) resetRoots.add(before);
-      if (
-        innerChanged &&
-        typeof beforeInner === "function" &&
-        typeof afterInner === "function" &&
-        beforeInner !== afterInner
-      ) {
-        refresh.replaceComponent(beforeInner, afterInner, reset);
-        replaced.add(beforeInner);
-      }
-    }
-    for (const [id, Loaded] of loadedRoots) {
-      for (const host of roots.get(id) ?? []) {
-        const prev = host.comp;
-        if (prev === Loaded) continue;
-        if (replaced.has(prev)) {
-          if (resetRoots.has(prev)) host.remount(Loaded);
-          else host.comp = Loaded;
-          continue;
-        }
-        const prevInner = unwrap(prev);
-        const nextInner = unwrap(Loaded);
-        const prevWrapped = prevInner !== prev;
-        const nextWrapped = nextInner !== Loaded;
-        const prevSig = prevWrapped ? key(prevInner) : key(prev);
-        const nextSig = nextWrapped ? key(nextInner) : key(Loaded);
-        const sigTarget = nextWrapped ? nextInner : Loaded;
-        const sigChanged =
-          prevSig !== nextSig || prevWrapped !== nextWrapped || !!refresh.getSignature(sigTarget)?.forceReset;
-        if (sigChanged) {
-          host.remount(Loaded);
-        } else {
-          host.comp = Loaded;
-          refresh.replaceComponent(prev, Loaded, false);
-          if (prevWrapped && nextWrapped && prevInner !== nextInner) {
-            refresh.replaceComponent(prevInner, nextInner, false);
-          }
-        }
-      }
-    }
+    applyPrefreshUpdates(refresh, roots, loadedRoots);
     return null;
   }
 
@@ -452,10 +449,8 @@ export default function start(modules: Record<string, unknown>) {
       modules,
       ctx<T>(id: string, initial: T, factory: (v: T) => unknown) {
         let hit = contexts.get(id);
-        if (!hit) {
-          hit = factory(initial);
-          contexts.set(id, hit);
-        } else {
+        if (!hit) contexts.set(id, (hit = factory(initial)));
+        else {
           const box = hit as { _defaultValue?: T; __?: T };
           box._defaultValue = initial;
           box.__ = initial;
