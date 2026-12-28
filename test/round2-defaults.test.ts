@@ -12,6 +12,7 @@ import { onServerRenderIssue } from "../src/render";
 import { start } from "../src/serve";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
+const REPO_POSIX = REPO_ROOT.replaceAll("\\", "/");
 const CLI = join(REPO_ROOT, "src/cli.ts");
 const tmpDirs: string[] = [];
 
@@ -65,7 +66,7 @@ describe("Round 2 Item 1: hooks in live Page.render() (direct & custom hook)", (
   test("dev errors clearly, check-browser hook receives issue, prod never crashes and logs once per page; valid island & useContext pass silently", async () => {
     const root = makeSite({
       "use-c.ts": `import { useState } from "preact/hooks";\nexport function useC() { return useState(0); }\n`,
-      "counter.tsx": `import { useState } from "preact/hooks";\nimport { island } from "${REPO_ROOT}/src/index.tsx";\nfunction Counter() { const [n, s] = useState(0); return <button onClick={() => s(n + 1)}>{n}</button>; }\nexport default island(import.meta, Counter);\n`,
+      "counter.tsx": `import { useState } from "preact/hooks";\nimport { island } from "${REPO_POSIX}/src/index.tsx";\nfunction Counter() { const [n, s] = useState(0); return <button onClick={() => s(n + 1)}>{n}</button>; }\nexport default island(import.meta, Counter);\n`,
       "site.tsx": `
         import { createContext } from "preact";
         import { useContext, useState } from "preact/hooks";
@@ -412,10 +413,10 @@ describe("Round 2 Item 6: app/**/page.tsx and src/pages/*.tsx (aliases, tests, w
 describe("Round 2 Item 7: <form> without method on an action page (warn once, never 500)", () => {
   test("warns once on unambiguous bare <form> without 500 in dev or prod, and stays silent on role=search, islands, Defer, POST forms, or action/method=get", async () => {
     const root = makeSite({
-      "widget.tsx": `import { island } from "${REPO_ROOT}/src/index.tsx"; export default island(import.meta, () => <button>Hi</button>);`,
+      "widget.tsx": `import { island } from "${REPO_POSIX}/src/index.tsx"; export default island(import.meta, () => <button>Hi</button>);`,
       "site.tsx": `
-        import { Defer } from "${REPO_ROOT}/src/index.tsx";
-        import { Form } from "${REPO_ROOT}/src/forms.ts";
+        import { Defer } from "${REPO_POSIX}/src/index.tsx";
+        import { Form } from "${REPO_POSIX}/src/forms.ts";
         import Widget from "./widget";
         export default {
           pages: [
@@ -527,13 +528,13 @@ describe("Round 2 Item 8: import from react types in init tsconfig + clear messa
 describe("Round 2 Item 9: remote <Image> without width and height", () => {
   test("fails build on remote Image missing width/height while allowing local images and sized remote images", async () => {
     const badRemote = makeSite({
-      "site.tsx": `import { Image } from "${REPO_ROOT}/src/index.tsx";
+      "site.tsx": `import { Image } from "${REPO_POSIX}/src/index.tsx";
         export default { pages: [{ path: "/", meta: { title: "H", description: "D" }, body: <Image {...({ src: "https://example.com/a.jpg", alt: "R" } as any)} /> }] };`,
     });
     await expect(compile(badRemote)).rejects.toThrow(/remote images require positive width and height/);
 
     const badProtoRel = makeSite({
-      "site.tsx": `import { Image } from "${REPO_ROOT}/src/index.tsx";
+      "site.tsx": `import { Image } from "${REPO_POSIX}/src/index.tsx";
         export default { pages: [{ path: "/", meta: { title: "H", description: "D" }, body: <Image {...({ src: "//cdn.example.com/a.jpg", alt: "R", width: 200 } as any)} /> }] };`,
     });
     await expect(compile(badProtoRel)).rejects.toThrow(/remote images require positive width and height/);
@@ -541,7 +542,7 @@ describe("Round 2 Item 9: remote <Image> without width and height", () => {
     const good = makeSite({
       "photo.svg": TINY_SVG,
       "public/pub.svg": TINY_SVG,
-      "site.tsx": `import { Image } from "${REPO_ROOT}/src/index.tsx";
+      "site.tsx": `import { Image } from "${REPO_POSIX}/src/index.tsx";
         export default {
           pages: [{
             path: "/",
@@ -568,7 +569,7 @@ describe("Round 2 Item 10: API X-Content-Type-Options: nosniff", () => {
       "api/json.ts": `export const GET = () => Response.json({ ok: true });`,
       "api/custom.ts": `export const GET = () => new Response("ok", { headers: { "X-Content-Type-Options": "custom-opt" } });`,
       "api/redir.ts": `export const GET = () => Response.redirect("https://example.com/next", 302);`,
-      "api/throw-nf.ts": `import { notFound } from "${REPO_ROOT}/src/index.tsx"; export const GET = () => { throw notFound; };`,
+      "api/throw-nf.ts": `import { notFound } from "${REPO_POSIX}/src/index.tsx"; export const GET = () => { throw notFound; };`,
       "api/boom.ts": `export const GET = () => { throw new Error("boom-api"); };`,
       "api/stream.ts": `export const GET = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("chunk1")); c.close(); } }), { headers: { "Content-Type": "text/plain" } });`,
       "api/ws.ts": `export const GET = () => undefined as unknown as Response;`,
@@ -756,7 +757,7 @@ describe("Round 2 Item 12: bloodjet build prints authored paths and counts trans
       "public/mid.js": `import { leaf } from "./leaf.js"; export const msg = leaf + "!";`,
       "public/leaf.js": `export const leaf = "${"x".repeat(4000)}";`,
       "widget.tsx": `import { useState } from "preact/hooks";
-        import { island } from "${REPO_ROOT}/src/index.tsx";
+        import { island } from "${REPO_POSIX}/src/index.tsx";
         function Widget() { const [n, s] = useState(0); return <button onClick={() => s(n + 1)}>{n}</button>; }
         export default island(import.meta, Widget, "visible");`,
       "site.tsx": `import Widget from "./widget";

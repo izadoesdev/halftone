@@ -11,6 +11,7 @@ import { findChrome, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 
 const root = resolve("test", `.r2-content-${Bun.randomUUIDv7()}`);
+const srcPath = (p: string) => resolve(p).replaceAll("\\", "/");
 let heroPng: Buffer;
 
 function metaContent(html: string, attr: "name" | "property", key: string) {
@@ -84,8 +85,8 @@ describe("Round 2 fix 1: public middleware preserves /llms.txt and /llms-full.tx
       mkdirSync(dir, { recursive: true });
       writeFileSync(
         join(dir, "site.tsx"),
-        `import type { Site } from "${resolve("src/index.tsx")}";
-import { createI18n } from "${resolve("src/i18n.ts")}";
+        `import type { Site } from "${srcPath("src/index.tsx")}";
+import { createI18n } from "${srcPath("src/i18n.ts")}";
 
 const i18n = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en" });
 
@@ -124,7 +125,7 @@ export default {
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, "site.tsx"),
-      `import type { Site } from "${resolve("src/index.tsx")}";
+      `import type { Site } from "${srcPath("src/index.tsx")}";
 
 export default {
   origin: "https://vault.example",
@@ -159,8 +160,8 @@ describe("Round 2 fix 2: CDN-safe, prefetch-safe, no-JS language choice persiste
     writeFileSync(join(dir, "hero.png"), heroPng);
     writeFileSync(
       join(dir, "site.tsx"),
-      `import type { Site } from "${resolve("src/index.tsx")}";
-import { createI18n } from "${resolve("src/i18n.ts")}";
+      `import type { Site } from "${srcPath("src/index.tsx")}";
+import { createI18n } from "${srcPath("src/i18n.ts")}";
 
 const i18n = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en" });
 
@@ -358,8 +359,8 @@ export default {
         mkdirSync(dir, { recursive: true });
         writeFileSync(
           join(dir, "site.tsx"),
-          `import type { Site } from "${resolve("src/index.tsx")}";
-import { createI18n } from "${resolve("src/i18n.ts")}";
+          `import type { Site } from "${srcPath("src/index.tsx")}";
+import { createI18n } from "${srcPath("src/i18n.ts")}";
 
 const i18n = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en", cookie: ${JSON.stringify(variant.cookie)} });
 
@@ -531,9 +532,9 @@ describe("Round 2 fix 3: every way of setting an RTL language sets dir=rtl", () 
     );
     writeFileSync(
       join(dir, "site.tsx"),
-      `import type { Layout, Site } from "${resolve("src/index.tsx")}";
-import { withMeta } from "${resolve("src/index.tsx")}";
-import { defineCollection } from "${resolve("src/content/index.ts")}";
+      `import type { Layout, Site } from "${srcPath("src/index.tsx")}";
+import { withMeta } from "${srcPath("src/index.tsx")}";
+import { defineCollection } from "${srcPath("src/content/index.ts")}";
 
 const arDocs = defineCollection({ dir: "content/ar", basePath: "/ar/docs" });
 const UrduLayout: Layout = withMeta(({ children }) => <div class="ur">{children}</div>, { lang: "ur" });
@@ -581,7 +582,7 @@ describe("Round 2 fix 4: live home social image uses only its own static body wi
     writeFileSync(join(dir, "hero.png"), heroPng);
     writeFileSync(
       join(dir, "site.tsx"),
-      `import type { Site } from "${resolve("src/index.tsx")}";
+      `import type { Site } from "${srcPath("src/index.tsx")}";
 export default {
   origin: "https://launch.example",
   meta: { title: "Launch", description: "Launch site." },
@@ -643,7 +644,7 @@ export default {
     ).join(",\n    ");
     writeFileSync(
       join(dir, "site.tsx"),
-      `import type { Site } from "${resolve("src/index.tsx")}";
+      `import type { Site } from "${srcPath("src/index.tsx")}";
 export default {
   origin: "https://launch.example",
   meta: { title: "Launch", description: "Launch site." },
