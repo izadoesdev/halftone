@@ -70,7 +70,12 @@ async function openIsolatedPage() {
   const waitFor = async (fn: () => Promise<boolean>, timeoutMs = 8000) => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (await fn()) return;
+      try {
+        if (await fn()) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/navigated|Execution context was destroyed|Cannot find context/i.test(msg)) throw err;
+      }
       await Bun.sleep(40);
     }
     throw new Error("Timed out waiting for browser condition");
