@@ -20,6 +20,7 @@ import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, TrustProxyCo
 import type { FeedItem, SiteFeedsConfig } from "./feeds";
 import type { LlmsConfig } from "./llms";
 import type { UserAgentDetectionConfig } from "./negotiate";
+import type { OgConfig, OgPageConfig, OgRenderer } from "./og";
 import type { Metadata, WebManifest } from "./seo";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
 import type { FontSpec } from "./fonts";
@@ -235,6 +236,7 @@ export interface Page {
   llms?: false | { section?: string; description?: string };
   /** Optional RSS/Atom/JSON feed metadata auto-collected when Site.feeds omits items. */
   feed?: false | Omit<FeedItem, "url">;
+  og?: false | OgRenderer | OgPageConfig;
 }
 
 /** Opt-in realtime hub returned by createRealtime() from "bloodjet/realtime". */
@@ -264,6 +266,7 @@ export interface Site {
   markdown?: false | { frontmatter?: boolean; userAgentDetection?: boolean | UserAgentDetectionConfig };
   /** Configure `/llms.txt` and `/llms-full.txt` (on by default), or `false` to disable. */
   llms?: false | LlmsConfig;
+  og?: OgConfig;
   style?: StyleInput;
   /** Self-hosted fonts loaded site-wide. */
   fonts?: readonly FontSpec[];
@@ -297,6 +300,8 @@ export interface Site {
   trailingSlash?: boolean;
   /** Additional origins permitted to connect to the dev live-reload WebSocket. */
   allowedDevOrigins?: string[];
+  /** Additional origins trusted for cross-site form actions and API mutations. */
+  allowedOrigins?: readonly string[];
   /** Maximum HTTP request body size in bytes passed to Bun.serve. */
   maxRequestBodySize?: number;
   /** Declarative HTTP redirects evaluated before route dispatch. */
@@ -312,11 +317,14 @@ export interface Site {
   /** Opt-in realtime hub created with createRealtime() from "bloodjet/realtime". */
   realtime?: RealtimeServer;
   /** Additional origins allowed for cross-origin form and API mutations. */
-  allowedOrigins?: readonly string[];
   /** Reverse proxy trust policy (off by default): hop count, header name, CIDRs, or { cidrs, header }. */
   trustProxy?: TrustProxyConfig;
   /** On-demand remote image optimization (/_bloodjet/image) or external CDN loader. */
   images?: ImageRouteOptions;
+  /** Runs once during graceful shutdown (SIGTERM/SIGINT/server.stop) after HTTP drain and after() tasks. */
+  onShutdown?: () => void | Promise<void>;
+  /** Max milliseconds to drain active connections before force-closing on shutdown (default 10000). */
+  shutdownTimeoutMs?: number;
 }
 
 type BaseImageProps = JSX.IntrinsicElements["img"] & {

@@ -70,7 +70,7 @@ jobs:
               "server-only": { files: ["src/server-only.ts"], max: 898 },
               "dev-errors": { files: ["src/dev-errors.ts"], max: 5847 },
               "test-helpers": { files: ["src/test-helpers.ts"], max: 5028 },
-              routes: { files: ["src/routes.ts"], max: 14288 },
+              routes: { files: ["src/routes.ts"], max: 14450 },
               "route-match": { files: ["src/route-match.ts"], max: 6672 },
               typegen: { files: ["src/typegen.ts"], max: 4171 },
               content: { files: ["src/content/index.ts","src/content/collection.ts","src/content/parse.ts"], max: 14101 },
@@ -89,16 +89,16 @@ jobs:
               "db-test": { files: ["src/batteries/db-test.ts"], max: 1282 },
               "passkey-client": { files: ["src/batteries/passkey.client.ts"], max: 3699 },
               csp: { files: ["src/csp.ts"], max: 2914 },
-              origin: { files: ["src/origin.ts"], max: 1468 },
+              origin: { files: ["src/origin.ts"], max: 1795 },
               proxy: { files: ["src/proxy.ts"], max: 5749 },
               "image-route": { files: ["src/image-route.ts"], max: 10662 },
-              "shared-ssrf": { files: ["src/shared/ssrf.ts"], max: 8791 },
+              "shared-ssrf": { files: ["src/shared/ssrf.ts"], max: 10589 },
               personal: { files: ["src/personal.tsx"], max: 3023 },
               "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3739 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
-              check: { files: ["src/check.ts"], max: 16811 },
-              mcp: { files: ["src/mcp.ts"], max: 8083 },
+              check: { files: ["src/check.ts"], max: 17072 },
+              mcp: { files: ["src/mcp.ts"], max: 8096 },
               "mcp-dev": { files: ["src/mcp-dev.ts"], max: 6411 },
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 3887 },
               "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 1804 },
@@ -112,17 +112,19 @@ jobs:
               draft: { files: ["src/batteries/draft.ts"], max: 1232 },
               styles: { files: ["src/styles.ts"], max: 15347 },
               fonts: { files: ["src/fonts.ts"], max: 13382 },
-              jobs: { files: ["src/batteries/jobs.ts","src/batteries/jobs/store.ts","src/batteries/jobs/worker.ts","src/batteries/jobs/scheduler.ts"], max: 13948 },
+              jobs: { files: ["src/batteries/jobs.ts","src/batteries/jobs/store.ts","src/batteries/jobs/worker.ts","src/batteries/jobs/scheduler.ts"], max: 13937 },
               deploy: { files: ["src/deploy.ts"], max: 11075 },
               "i18n": { files: ["src/i18n.ts"], max: 8984 },
               uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24278 },
               "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
+              "api-keys": { files: ["src/batteries/api-keys.ts"], max: 15277 },
+              og: { files: ["src/og.ts"], max: 8159 },
             };
             const owned = new Set(Object.values(optional).flatMap((m) => m.files));
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 586921;
+            const totalMax = 619507;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -137,7 +139,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 240719;
+            const coreMax = 247319;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -165,8 +167,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= undefined B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le undefined
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2117610 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
+          test "$NM_BYTES" -le 2117610
           test "$PKG_COUNT" -le 3
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)

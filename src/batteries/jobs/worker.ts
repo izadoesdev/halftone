@@ -1,3 +1,4 @@
+import { onShutdown } from "../../shutdown";
 import { RetryAfterError, UnrecoverableError, type JobContext, type JobDef, type Row, type ScheduleDef } from "../jobs";
 import type { JobStore } from "./store";
 
@@ -233,20 +234,17 @@ export function createWorker(config: WorkerConfig): Worker {
     }
   };
 
-  const onSignal = (): void => {
-    void stop();
-  };
+  let unsubShutdown: (() => void) | null = null;
 
   const setSignalHandlers = (enabled: boolean): void => {
     if (!handleSignals) {
       return;
     }
     if (enabled) {
-      process.on("SIGTERM", onSignal);
-      process.on("SIGINT", onSignal);
-    } else {
-      process.off("SIGTERM", onSignal);
-      process.off("SIGINT", onSignal);
+      if (!unsubShutdown) unsubShutdown = onShutdown(() => stop());
+    } else if (unsubShutdown) {
+      unsubShutdown();
+      unsubShutdown = null;
     }
   };
 

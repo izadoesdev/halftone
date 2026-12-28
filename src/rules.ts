@@ -436,6 +436,16 @@ function compileTargetRule(
   rule: { from: string; to: string; when?: RuleCondition; allowPrivate?: boolean; stripCookies?: boolean },
   kind: "redirect" | "rewrite",
 ): CompiledTargetRule {
+  if (!isObj(rule)) throw new Error(`Invalid ${kind} rule: expected { from, to }`);
+  const rec = rule as Record<string, unknown>;
+  const missing = (["from", "to"] as const).filter((k) => typeof rec[k] !== "string" || !rec[k]);
+  if (missing.length) {
+    const found = (["source", "destination"] as const).filter((k) => k in rec);
+    const hint = found.length
+      ? ` (found ${found.map((k) => `"${k}"`).join(" and ")} — Bloodjet uses { from, to })`
+      : " (expected { from, to })";
+    throw new Error(`Invalid ${kind} rule: missing ${missing.map((k) => `"${k}"`).join(" and ")}${hint}`);
+  }
   const tpl = rule.to;
   if (typeof tpl !== "string" || !tpl || CTRL.test(tpl)) {
     throw new Error(`Invalid ${kind} target: "${tpl}"`);
@@ -492,8 +502,20 @@ export function compileRules(site: Pick<Site, "redirects" | "rewrites" | "header
   });
   const rewrites = (site.rewrites ?? []).map((rule) => compileTargetRule(rule, "rewrite"));
   const headers: CompiledHeader[] = (site.headers ?? []).map((rule) => {
+    if (!isObj(rule)) throw new Error("Invalid header rule: expected { match, set }");
+    const rec = rule as Record<string, unknown>;
+    if (typeof rec.match !== "string" || !isObj(rec.set)) {
+      const missing = [typeof rec.match !== "string" && "match", !isObj(rec.set) && "set"].filter(Boolean);
+      const found = (["source", "headers"] as const).filter((k) => k in rec);
+      if (found.length || typeof rec.match !== "string") {
+        const hint = found.length
+          ? ` (found ${found.map((k) => `"${k}"`).join(" and ")} — Bloodjet uses { match, set })`
+          : " (expected { match, set })";
+        throw new Error(`Invalid header rule: missing ${missing.map((k) => `"${k}"`).join(" and ")}${hint}`);
+      }
+      throw new Error("HeaderRule.set must be an object");
+    }
     validateCondition(rule.when);
-    if (!isObj(rule.set)) throw new Error("HeaderRule.set must be an object");
     const entries: [string, string][] = Object.entries(rule.set).map(([name, value]) => {
       if (!HEADER_NAME.test(name)) throw new Error(`Invalid header name: "${name}"`);
       if (typeof value !== "string" || CTRL.test(value)) {

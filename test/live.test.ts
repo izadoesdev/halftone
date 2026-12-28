@@ -833,3 +833,67 @@ test("redirect() preserves multi-value Set-Cookie headers and Cache-Control: no-
   expect(res.headers.get("cache-control")).toBe("no-store");
   expect(res.headers.getSetCookie()).toEqual(["a=1; HttpOnly", "b=2; HttpOnly"]);
 });
+
+test("api/** supports dots/uppercase/underscores/index.ts, skips tests & helpers, and errors on misspelled methods or conflicts", async () => {
+  await write("site.tsx", `export default { pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }] };`);
+  await write("api/index.ts", `export const GET = () => Response.json({ root: true });`);
+  await write("api/foo/index.ts", `export const GET = () => Response.json({ foo: "index" });`);
+  await write("api/scim/v2.0/Users.ts", `export const GET = () => Response.json({ scim: "users" });`);
+  await write(
+    "api/scim/v2.0/[directoryId]/Users.ts",
+    `export const GET = (_r: Request, { params }: { params: Record<string, string> }) => Response.json({ dir: params.directoryId });`,
+  );
+  await write("api/.well-known/openid_config.ts", `export const GET = () => Response.json({ issuer: "ok" });`);
+  // Test/spec/d.ts and shared helper files must NOT be registered or imported
+  await write("api/m.test.ts", `import { test, expect } from "bun:test"; test("x", () => expect(1).toBe(1));`);
+  await write("api/m.spec.ts", `throw new Error("spec must never be imported");`);
+  await write("api/types.d.ts", `export type Foo = string;`);
+  await write("api/shared-helper.ts", `export function formatUser(n: string) { return n.toUpperCase(); }`);
+
+  await onBothServers(async (get) => {
+    expect(await (await get("/api")).json()).toEqual({ root: true });
+    expect(await (await get("/api/foo")).json()).toEqual({ foo: "index" });
+    expect((await get("/api/foo/index")).status).toBe(404);
+    expect((await get("/api/m.test")).status).toBe(404);
+    expect((await get("/api/shared-helper")).status).toBe(404);
+    expect(await (await get("/api/scim/v2.0/Users")).json()).toEqual({ scim: "users" });
+    expect(await (await get("/api/scim/v2.0/dir-9/Users")).json()).toEqual({ dir: "dir-9" });
+    expect(await (await get("/api/.well-known/openid_config")).json()).toEqual({ issuer: "ok" });
+  });
+
+  // Lowercase HTTP method must fail build clearly
+  await write("api/lower.ts", `export function get() { return new Response("no"); }`);
+  await expect(publish(root)).rejects.toThrow(/Invalid HTTP method export "get".*uppercase "GET"/);
+  await rm(root + "/api/lower.ts");
+
+  // Misspelled HTTP method must fail build clearly
+  await write("api/typo.ts", `export const DELET = () => new Response("no");`);
+  await expect(publish(root)).rejects.toThrow(/Misspelled HTTP method export "DELET".*DELETE/);
+  await rm(root + "/api/typo.ts");
+
+  // Conflicting api/foo.ts and api/foo/index.ts must fail build
+  await write("api/foo.ts", `export const GET = () => new Response("a");`);
+  await expect(publish(root)).rejects.toThrow(/Conflicting API routes.*api\/foo\.ts.*api\/foo\/index\.ts/);
+  await rm(root + "/api/foo.ts");
+
+  // Invalid characters on an actual endpoint must fail build loudly
+  await write("api/bad space.ts", `export const GET = () => new Response("x");`);
+  await expect(publish(root)).rejects.toThrow(/Invalid API route "api\/bad space\.ts"/);
+  await rm(root + "/api/bad space.ts");
+
+  // Catch-all not last must fail build loudly
+  await write("api/[...rest]/more.ts", `export const GET = () => new Response("x");`);
+  await expect(publish(root)).rejects.toThrow(/catch-all segment/i);
+  await rm(root + "/api/[...rest]/more.ts");
+
+  // Same rules in routes/**: test/spec/d.ts skipped, lowercase/misspelled method fails build
+  await write("routes/api/ping/route.ts", `export const GET = () => Response.json({ ok: true });`);
+  await write("routes/api/ping/route.test.ts", `import { test } from "bun:test"; test("never", () => {});`);
+  await write("routes/api/ping/route.spec.ts", `throw new Error("never");`);
+  await write("routes/api/ping/types.d.ts", `export type P = number;`);
+  await publish(root);
+  await write("routes/api/bad/route.ts", `export const post = () => new Response("no");`);
+  await expect(publish(root)).rejects.toThrow(/Invalid HTTP method export "post".*uppercase "POST"/);
+  await write("routes/api/bad/route.ts", `export const PACH = () => new Response("no");`);
+  await expect(publish(root)).rejects.toThrow(/Misspelled HTTP method export "PACH".*PATCH/);
+});

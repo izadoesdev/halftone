@@ -5,6 +5,7 @@ import { errorPage } from "./error-page";
 import type { Middleware, Site } from "./index";
 import { redactError } from "./internal";
 import { match, scanEndpoints, serverRoutes, setPeer, type PreloadedEndpoint, type Route } from "./live";
+import { attachShutdown, installSignalHandlers, isDraining, runWithHookBucket, type ShutdownHook } from "./shutdown";
 import { decodePathname, hasDotTraversal } from "./route-match";
 import { canonicalMarkdownRedirect, htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "./negotiate";
 import {
@@ -295,9 +296,15 @@ export function mdRedirectPath(path: string, exists: (target: string) => boolean
   return target && exists(target) ? target : undefined;
 }
 
-export async function loadStartConfig(
-  root: string,
-): Promise<SiteRuntime & { hasSiteEntry: boolean; srcDir: string; routesDir?: string }> {
+export async function loadStartConfig(root: string): Promise<
+  SiteRuntime & {
+    hasSiteEntry: boolean;
+    srcDir: string;
+    routesDir?: string;
+    onShutdown?: ShutdownHook;
+    shutdownTimeoutMs?: number;
+  }
+> {
   try {
     const resolved = resolveSiteEntry(root);
     if (resolved.entry) enableReactCompat(resolved.root);
@@ -307,6 +314,8 @@ export async function loadStartConfig(
       hasSiteEntry: true,
       srcDir: resolved.srcDir,
       routesDir: resolved.routesDir,
+      onShutdown: site.onShutdown,
+      shutdownTimeoutMs: site.shutdownTimeoutMs,
     };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("Could not find site.tsx"))
@@ -315,12 +324,13 @@ export async function loadStartConfig(
   }
 }
 
-let shuttingDown = false;
-const healthRes = (method: string) =>
-  new Response(method === "HEAD" ? null : shuttingDown ? "shutting down" : "ok", {
-    status: shuttingDown ? 503 : 200,
+const healthRes = (method: string, srv?: Bun.Server<unknown>) => {
+  const draining = isDraining(srv);
+  return new Response(method === "HEAD" ? null : draining ? "shutting down" : "ok", {
+    status: draining ? 503 : 200,
     headers: { "Content-Type": "text/plain;charset=utf-8", "Cache-Control": "no-store" },
   });
+};
 
 export interface AppHandlerOptions {
   root?: string;
@@ -331,14 +341,24 @@ export interface AppHandlerOptions {
 }
 
 export async function createAppHandler(options: AppHandlerOptions) {
+  const hooks = new Set<ShutdownHook>();
   const root = options.root ? resolve(options.root) : undefined;
-  const rt = options.site
-    ? { ...resolveSiteRuntime(options.site, root), hasSiteEntry: true, srcDir: root ?? "", routesDir: undefined }
-    : root
-      ? await loadStartConfig(root)
-      : (() => {
-          throw new Error("createAppHandler requires root or site");
-        })();
+  const rt = await runWithHookBucket(hooks, async () =>
+    options.site
+      ? {
+          ...resolveSiteRuntime(options.site, root),
+          hasSiteEntry: true,
+          srcDir: root ?? "",
+          routesDir: undefined,
+          onShutdown: options.site.onShutdown,
+          shutdownTimeoutMs: options.site.shutdownTimeoutMs,
+        }
+      : root
+        ? await loadStartConfig(root)
+        : (() => {
+            throw new Error("createAppHandler requires root or site");
+          })(),
+  );
   const {
     config,
     rules,
@@ -352,6 +372,8 @@ export async function createAppHandler(options: AppHandlerOptions) {
     mwMatches,
     realtime,
     images,
+    onShutdown: siteShutdown,
+    shutdownTimeoutMs,
   } = rt;
   const rtPath = realtime ? config.basePath + realtime.path : "";
   const files = options.files;
@@ -735,7 +757,19 @@ export async function createAppHandler(options: AppHandlerOptions) {
     return methodError.clone();
   }
 
-  return { fetch: fetchHttp, routes, useNativeRoutes, serverError, config, realtime, rtPath, origin };
+  return {
+    fetch: fetchHttp,
+    routes,
+    useNativeRoutes,
+    serverError,
+    config,
+    realtime,
+    rtPath,
+    origin,
+    hooks,
+    siteShutdown,
+    shutdownTimeoutMs,
+  };
 }
 
 export async function createFetch(root: string, files?: Files): Promise<(req: Request) => Promise<Response>> {
@@ -751,32 +785,7 @@ export async function createFetch(root: string, files?: Files): Promise<(req: Re
 }
 
 export function attachGracefulShutdown(server: Bun.Server<unknown>) {
-  let stopping = false;
-  const shutdown = () => {
-    if (stopping) return;
-    stopping = shuttingDown = true;
-    const delay = Math.max(0, Number(Bun.env.SHUTDOWN_DRAIN_DELAY_MS ?? 0));
-    const ms = Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 15000);
-    const run = () => {
-      const timer =
-        Number.isFinite(ms) && ms > 0
-          ? setTimeout(() => void server.stop(true).finally(() => process.exit(0)), ms)
-          : undefined;
-      void server
-        .stop()
-        .then(async () =>
-          (await import("./shared/request-scope")).drainPendingAfter(Math.min(5000, ms > 0 ? ms : 5000)),
-        )
-        .finally(() => {
-          clearTimeout(timer);
-          process.exit(0);
-        });
-    };
-    if (delay > 0) setTimeout(run, delay);
-    else run();
-  };
-  process.once("SIGTERM", shutdown);
-  process.once("SIGINT", shutdown);
+  installSignalHandlers(server);
 }
 
 export async function start(
@@ -818,14 +827,12 @@ export async function start(
         },
       })
     : Bun.serve({ ...baseServe, fetch: app.fetch });
-  if (realtime) {
-    realtime.attach(server);
-    const stop = server.stop.bind(server);
-    server.stop = (force) => {
-      realtime.detach?.(server);
-      return stop(force);
-    };
-    Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
-  }
+  if (realtime) realtime.attach(server);
+  attachShutdown(server, {
+    hooks: app.hooks,
+    siteHook: app.siteShutdown,
+    drainTimeoutMs: app.shutdownTimeoutMs,
+    beforeStop: realtime ? () => realtime.detach?.(server) : undefined,
+  });
   return server;
 }

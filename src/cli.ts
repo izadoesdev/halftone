@@ -263,11 +263,11 @@ async function main() {
       } else if (!isWorker && Bun.env.WORKERS) {
         await (await import("./workers")).runWorkers(Bun.env.WORKERS, port);
       } else {
-        const { attachGracefulShutdown, start } = await import("./serve");
+        const { start } = await import("./serve");
         const server = await start(root, port, isWorker || Bun.env.REUSE_PORT === "1");
         if (isWorker) process.send!({ ready: true });
         else console.log(serverLine("start", server.url));
-        attachGracefulShutdown(server);
+        (await import("./shutdown")).installSignalHandlers(server);
       }
     } else {
       const hint = suggestCommand(command);

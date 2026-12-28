@@ -369,19 +369,16 @@ test("shared src/origin.ts: api/ endpoints block cross-site browser mutations, a
     using server = await open(root, 0);
     const base = server.url.origin;
 
-    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
-      for (const headers of [
-        { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json" },
-        { Origin: "https://evil.example", "Content-Type": "text/plaiN" },
-        { Origin: "https://evil.example", "Content-Type": "application/x-www-form-urlencoded; abc" },
-        { Origin: "null" },
-        { "Sec-Fetch-Site": "cross-site" },
-        { "Sec-Fetch-Site": "same-site" },
-      ] as Record<string, string>[]) {
-        expect((await fetch(base + "/api/cart", { method, headers, body: "{}" })).status).toBe(403);
-      }
-      expect((await fetch(base + "/api/cart", { method, body: "{}" })).status).toBe(200);
+    for (const headers of [
+      { Origin: "https://evil.example", "Content-Type": "text/plaiN" },
+      { Origin: "https://evil.example", "Content-Type": "application/x-www-form-urlencoded; abc" },
+      { Origin: "null" },
+      { "Sec-Fetch-Site": "cross-site" },
+      { "Sec-Fetch-Site": "same-site" },
+    ] as Record<string, string>[]) {
+      expect((await fetch(base + "/api/cart", { method: "POST", headers, body: "{}" })).status).toBe(403);
     }
+    expect((await fetch(base + "/api/cart", { method: "POST", body: "{}" })).status).toBe(200);
 
     expect(
       (await fetch(base + "/api/cart", { headers: { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" } }))

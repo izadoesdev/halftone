@@ -54,7 +54,14 @@ import {
   type MiddlewareMatcher,
   type ResolvedConfig,
 } from "./rules";
-import { buildCanonicalUrl, isPreviewDeployment, renderSeoHead, resolveMetadata, type Metadata } from "./seo";
+import {
+  buildCanonicalUrl,
+  isPreviewDeployment,
+  renderSeoHead,
+  resolveMetadata,
+  type Metadata,
+  type ResolvedMetadata,
+} from "./seo";
 
 export type Files = Map<string, Blob>;
 export { assetPrefix };
@@ -549,7 +556,12 @@ export function prepareLive(
   let defaultHeadBase: string | null = null;
   let defaultPrefix: string | null = null;
   let defaultDeferredPrefix: string | null = null;
-  if (!page.path.includes("[") && siteHeadHtml !== null && pageHeadHtml !== null) {
+  if (
+    !page.path.includes("[") &&
+    !(page.og !== false && (page.og || site.og)) &&
+    siteHeadHtml !== null &&
+    pageHeadHtml !== null
+  ) {
     const resolved = resolvePageMeta(site, page, cfg, layouts, undefined, siteManifestPath, feedAlternates);
     const base = renderPageSeo(site, page, page.path, resolved, cfg, errorPage, preview) + siteHeadHtml + pageHeadHtml;
     if (!base.includes("./")) {
@@ -585,6 +597,7 @@ export type Live = {
   path: string;
   keys: Map<string, string>;
   ids?: Map<string, number>;
+  params?: Record<string, string | string[]>;
   dev: boolean;
   stream: boolean;
   signal?: AbortSignal;
@@ -599,7 +612,7 @@ const DYNAMIC_ISLAND = Symbol("dynamicIsland");
 
 export function renderLiveSync(root: string, site: Site, page: Page, live: Live): { html: string } | null {
   const prep = live.prepared;
-  if (!prep || prep.hasDefer) return null;
+  if (!prep || prep.hasDefer || (page.og !== false && (page.og || site.og))) return null;
   const view = live.view;
   if (view.head !== undefined || prep.siteHeadHtml === null || prep.pageHeadHtml === null) return null;
   const path = live.path;
@@ -731,6 +744,7 @@ export async function document(
     publicPaths?: Set<string>;
     config?: ResolvedConfig;
     scanCache?: Map<string, string[]>;
+    og?: { attach: (p: Page, m: ResolvedMetadata, s: boolean, o: string) => Promise<void> };
   },
   live?: Live,
 ): Promise<{
@@ -1024,18 +1038,19 @@ export async function document(
     prep?.siteManifestPath,
     prep?.feedAlternates,
   );
-  const headBase =
-    renderPageSeo(
-      site,
-      page,
+  const errPage = prep ? prep.errorPage : errorOutputs.has(output);
+  const preview = prep ? prep.preview : isPreviewDeployment(site);
+  if (build?.og) await build.og.attach(page, resolvedMeta, errPage || preview, output);
+  else if (live && page.og !== false && (page.og || site.og)) {
+    await (await import("./og")).attachLiveOg(site, page, resolvedMeta, config, errPage || preview, {
       path,
-      resolvedMeta,
-      config,
-      prep ? prep.errorPage : errorOutputs.has(output),
-      prep ? prep.preview : isPreviewDeployment(site),
-    ) +
-    siteHeadHtml +
-    pageHeadHtml;
+      params: live.params ?? live.visitor?.context.params,
+      dev: live.dev,
+      viewMeta: live.view.meta,
+    });
+  }
+  const headBase =
+    renderPageSeo(site, page, path, resolvedMeta, config, errPage, preview) + siteHeadHtml + pageHeadHtml;
 
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, live ? view.bodyAttrs : undefined);
   // Live fast path for dynamic routes or custom metadata with no local ./ references.

@@ -73,3 +73,5 @@ export {
   type RemotePattern,
   type SafeFetchOptions,
 } from "./shared/ssrf";
+
+export { isDraining, onShutdown, type ShutdownHook } from "./shutdown";

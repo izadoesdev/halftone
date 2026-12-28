@@ -603,3 +603,31 @@ test("public middleware preserves distinct ETags and 304 Not Modified on anonymo
   const md304 = await get("/shared/", { headers: { Accept: "text/markdown", "If-None-Match": mdTag! } });
   expect(md304.status).toBe(304);
 });
+
+test("htmlToMarkdown preserves nested list indentation inside wrapper elements like comment threads", () => {
+  const html = `<!doctype html><html><body><main>
+    <ul>
+      <li class="comment">
+        <div class="meta"><a href="/u/pg">pg</a> 1h ago</div>
+        <div class="body">
+          <div class="text"><p>Top comment</p></div>
+          <ul class="nested">
+            <li class="comment">
+              <div class="meta"><a href="/u/dang">dang</a> 30m ago</div>
+              <div class="body">
+                <p>Nested reply</p>
+                <ol>
+                  <li>Deep ordered item</li>
+                </ol>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </li>
+    </ul>
+  </main></body></html>`;
+  const md = htmlToMarkdown(html, { origin: "https://hn.example", pagePath: "/item/1" });
+  expect(md).toContain(
+    "- [pg](https://hn.example/u/pg) 1h ago\n  Top comment\n  - [dang](https://hn.example/u/dang) 30m ago\n    Nested reply\n    1. Deep ordered item",
+  );
+});

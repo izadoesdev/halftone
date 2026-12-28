@@ -1,5 +1,6 @@
 import { redactError, secretGuard } from "./internal";
-import { resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { Fragment, h, isValidElement, type ComponentType } from "preact";
 import {
   document,
@@ -39,6 +40,7 @@ import {
   type AgentDetector,
 } from "./negotiate";
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
+
 import { createRouteMatcher, type RouteMatcher, type RouteParamsRecord } from "./route-match";
 import type { FileEndpoint } from "./routes";
 import {
@@ -63,13 +65,12 @@ import {
   type CacheStore,
 } from "./batteries/cache";
 export { revalidate };
-import { checkOrigin, markOriginChecked } from "./origin";
+import { checkOrigin, isPreflightFreeContentType, markOriginChecked, OWN_ORIGIN_CHECK } from "./origin";
 import {
   canonicalMiddlewareRequest,
   directClientInfo,
   finalizeMiddlewareResponse,
   hasRequestCredentials,
-  OWN_ORIGIN_CHECK,
   type ResolvedConfig,
 } from "./rules";
 import { getRequestScope, runRequestScope, runSharedRender, type ClientInfo } from "./shared/request-scope";
@@ -288,7 +289,7 @@ function hasPreconditionOrRange(headers: Headers): boolean {
 function shared(
   seconds: number,
   render: (request: Request, params: Params) => Promise<Response | View>,
-  page: (view: View, request: Request) => Promise<{ html: string; personal?: PersonalRenderer }>,
+  page: (view: View, request: Request, params?: Params) => Promise<{ html: string; personal?: PersonalRenderer }>,
   config: ResolvedConfig,
   opts: {
     dev: boolean;
@@ -428,7 +429,7 @@ function shared(
           if (reply instanceof Response) {
             return { value: { html: () => reply.clone(), plainBytes: new Uint8Array(0) }, bypass: `status-${status}` };
           }
-          const rendered = await page(reply, anonRequest);
+          const rendered = await page(reply, anonRequest, params);
           const stripped = rendered.html.includes("data-ai-only")
             ? (await import("./markdown")).stripAgentOnlyHtml(rendered.html)
             : rendered.html;
@@ -445,7 +446,7 @@ function shared(
         if (replyHeaders?.has("Set-Cookie")) throw new Error("A page with revalidate cannot set cookies");
         let renderedDoc: { html: string; personal?: PersonalRenderer };
         try {
-          renderedDoc = await runSharedRender(() => page(reply, anonRequest));
+          renderedDoc = await runSharedRender(() => page(reply, anonRequest, params));
         } catch (cause) {
           const ctrl = opts.toControlFlow?.(cause);
           if (ctrl)
@@ -681,11 +682,12 @@ function pageRoute(
     stream = false,
     visitor?: { request: Request; context: Context },
     nonce?: string,
+    params?: Params,
   ):
     | { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }
     | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
-    const live: Live = { view, path, keys, ids, dev, stream, signal: request.signal, visitor, prepared, nonce };
+    const live: Live = { view, path, keys, ids, params, dev, stream, signal: request.signal, visitor, prepared, nonce };
     const check = (d: { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number }) =>
       dev ? checkDevLeak(d, path) : d;
     const renderDoc = () =>
@@ -978,7 +980,7 @@ function pageRoute(
           page.revalidate ?? 86400 * 365,
           (request, params) =>
             Promise.resolve(staticPersonal ? { body: page.body } : render(request, anonymous(params))),
-          (view, request) => Promise.resolve(html(view, request)),
+          (view, request, params) => Promise.resolve(html(view, request, false, undefined, undefined, params)),
           config,
           {
             dev,
@@ -1059,7 +1061,7 @@ function pageRoute(
             return finish(
               json
                 ? Response.json({ ok: true, redirect: target }, { status: 200, headers: noStore })
-                : redirect(target),
+                : redirect(target as never),
             );
           }
           if (json) return finish(Response.json(result, { status: failStatus ?? 200, headers: noStore }));
@@ -1085,72 +1087,217 @@ function pageRoute(
 }
 
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-const mutatingVerbs = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 type EpFn = (request: Request, context: Context) => Response | Promise<Response>;
-export type Endpoint = Record<string, EpFn | boolean | readonly string[] | undefined> & {
-  originCheck?: boolean | readonly string[];
+type OriginOpt = boolean | readonly string[] | undefined;
+export type Endpoint = Record<string, EpFn | OriginOpt> & { originCheck?: OriginOpt };
+export type PreloadedEndpoint = { name: string; routePath?: string; module: Endpoint };
+
+function parseOriginCheck(
+  oc: unknown,
+  label: string,
+  siteAllowed?: readonly string[],
+): false | readonly string[] | undefined {
+  if (oc === undefined || oc === true) return siteAllowed;
+  if (oc === false) return false;
+  if (Array.isArray(oc) && oc.every((o) => typeof o === "string")) return oc;
+  throw new Error(`Invalid originCheck in ${label}`);
+}
+
+function buildEndpointMethods(
+  handlers: Partial<Record<string, EpFn>>,
+  allowHeader: string,
+  site: Site,
+  dev: boolean,
+  originOpt: false | readonly string[] | undefined,
+): Route["methods"] {
+  const methods: Route["methods"] = {};
+  for (const verb of verbs) {
+    const handler = typeof handlers[verb] === "function" ? handlers[verb] : undefined;
+    const ownOrigin = !!(handler as unknown as Record<symbol, unknown> | undefined)?.[OWN_ORIGIN_CHECK];
+    const guardOrigin = !!handler && verb === "POST" && originOpt !== false && !ownOrigin;
+    methods[verb] = handler
+      ? (request, params = emptyParams, passed, client) => {
+          const ci = clientOf(request, passed, client);
+          if (
+            guardOrigin &&
+            isPreflightFreeContentType(request) &&
+            !checkOrigin(request, { origin: site.origin, allowedOrigins: originOpt, client: ci })
+          ) {
+            return new Response("Cross-site request forbidden", { status: 403, headers: noStore });
+          }
+          const run = (cur: RequestContext) => {
+            const res = handler(request, cur.value);
+            if (res && typeof (res as PromiseLike<Response>).then === "function") {
+              return (res as Promise<Response>).then((r) => (passed ? r : cur.send(r)));
+            }
+            return passed ? (res as Response) : cur.send(res as Response);
+          };
+          if (!request.headers.get("cookie")?.includes(DRAFT_COOKIE)) {
+            return withScope(request, params, passed, ci, run);
+          }
+          return verifyDraft(request, site, dev).then((mod) =>
+            withScope(request, params, passed, ci, (cur) => {
+              if (!mod) return run(cur);
+              cur.value.draft = true;
+              return mod.runWithDraft(true, () => run(cur));
+            }),
+          );
+        }
+      : () => new Response(null, { status: 405, headers: { Allow: allowHeader, "X-Content-Type-Options": "nosniff" } });
+  }
+  return methods;
+}
+const API_STATIC_SEG = /^[a-zA-Z0-9._-]+$/;
+const API_PARAM_SEG = /^(?:\[\[(\.\.\.)?([a-zA-Z]\w*)\]\]|\[(\.\.\.)?([a-zA-Z]\w*)\])$/;
+const SKIP_ROUTE_FILE = /\.(?:test|spec)\.[^./]+$|\.d\.ts$/i;
+const HTTP_VERB_SET = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+const TYPO_VERBS: Record<string, string> = {
+  DEL: "DELETE",
+  DELET: "DELETE",
+  DELTE: "DELETE",
+  DELEET: "DELETE",
+  PACH: "PATCH",
+  PTACH: "PATCH",
+  OPTION: "OPTIONS",
+  OPTONS: "OPTIONS",
+  OPTINS: "OPTIONS",
+  POTS: "POST",
+  POSTS: "POST",
+  GEET: "GET",
+  GETS: "GET",
+  PUTS: "PUT",
 };
-export type PreloadedEndpoint = { name: string; module: Endpoint };
-const endpointFile =
-  /^api(?:\/(?:[a-z0-9-]+|\[[a-zA-Z]\w*\]))*(?:\/(?:[a-z0-9-]+|\[(?:\.\.\.)?[a-zA-Z]\w*\]|\[\[\.\.\.[a-zA-Z]\w*\]\]))\.ts$/;
+
+function editDist1(a: string, b: string): boolean {
+  const d = Math.abs(a.length - b.length);
+  if (d > 1) return false;
+  let i = 0,
+    j = 0,
+    edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++;
+    else if (b.length > a.length) j++;
+    else {
+      i++;
+      j++;
+    }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+
+/** Reject misspelled or lowercase HTTP method exports in api/** and routes/** at build time. */
+export function assertEndpointMethodNames(exportedNames: Iterable<string>, file: string): void {
+  for (const name of exportedNames) {
+    if (HTTP_VERB_SET.has(name) || name === "HEAD") continue;
+    const upper = name.toUpperCase();
+    if (HTTP_VERB_SET.has(upper) || upper === "HEAD") {
+      throw new Error(`Invalid HTTP method export "${name}" in "${file}": use uppercase "${upper}"`);
+    }
+    if (/^[A-Z]{3,}$/.test(name)) {
+      const direct = TYPO_VERBS[name];
+      if (direct) {
+        throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${direct}"?`);
+      }
+      for (const verb of HTTP_VERB_SET) {
+        if (editDist1(name, verb)) {
+          throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${verb}"?`);
+        }
+      }
+    } else if (TYPO_VERBS[upper] && name.length >= 4) {
+      throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${TYPO_VERBS[upper]}"?`);
+    }
+  }
+}
+
+let tsScanner: Bun.Transpiler | undefined;
+function scanFileExports(absPath: string): string[] {
+  const code = readFileSync(absPath, "utf8");
+  const loader = absPath.endsWith(".tsx") ? "tsx" : "ts";
+  const scanner =
+    loader === "ts" ? (tsScanner ??= new Bun.Transpiler({ loader: "ts" })) : new Bun.Transpiler({ loader: "tsx" });
+  return scanner.scan(code).exports;
+}
+
+function parseEndpointPath(name: string): string {
+  const segs = name.slice(0, -3).split("/");
+  const seen = new Set<string>();
+  const out = ["api"];
+  for (let i = 1; i < segs.length; i++) {
+    const seg = segs[i];
+    const isLast = i === segs.length - 1;
+    if (seg.includes("[") || seg.includes("]")) {
+      const m = API_PARAM_SEG.exec(seg);
+      if (!m || (!m[1] && seg.startsWith("[["))) {
+        throw new Error(
+          `Invalid API route "${name}": invalid dynamic segment "${seg}" (use [param], [...rest], or [[...rest]])`,
+        );
+      }
+      const isCatchAll = !!(m[1] || m[3]);
+      if (isCatchAll && !isLast) {
+        throw new Error(`Invalid API route "${name}": catch-all segment "${seg}" must be last`);
+      }
+      const param = m[2] ?? m[4];
+      if (seen.has(param)) throw new Error(`Invalid API route "${name}": duplicate parameter "${param}"`);
+      seen.add(param);
+      out.push(seg);
+    } else {
+      if (!seg || seg === "." || seg === ".." || !API_STATIC_SEG.test(seg)) {
+        throw new Error(
+          `Invalid API route "${name}": invalid segment "${seg}" (use letters, digits, ".", "-", "_", or [param])`,
+        );
+      }
+      if (!(isLast && seg === "index")) out.push(seg);
+    }
+  }
+  return "/" + out.join("/");
+}
+
+const endpointShape = (routePath: string) =>
+  routePath
+    .replace(/\[\[\.\.\.\w+\]\]/g, "*?")
+    .replace(/\[\.\.\.\w+\]/g, "*")
+    .replace(/\[\w+\]/g, ":");
 
 export function scanEndpoints(root: string, srcDir: string) {
   const dirs = srcDir !== root ? [root, srcDir] : [root];
-  const found: { dir: string; name: string }[] = [];
+  const found: { dir: string; name: string; routePath: string }[] = [];
+  const seen = new Map<string, string>();
   for (const dir of dirs) {
-    for (const name of new Bun.Glob("api/**/*.ts").scanSync({ cwd: dir })) {
-      if (!endpointFile.test(name)) continue;
-      const params = [...name.matchAll(/\[+(?:\.\.\.)?(\w+)\]+/g)].map((m) => m[1]);
-      if (new Set(params).size !== params.length) throw new Error(`Invalid route: /${name.slice(0, -3)}`);
-      found.push({ dir, name });
+    for (const name of [...new Bun.Glob("api/**/*.ts").scanSync({ cwd: dir, dot: true })].sort()) {
+      if (SKIP_ROUTE_FILE.test(name)) continue;
+      const exported = scanFileExports(join(dir, name));
+      assertEndpointMethodNames(exported, name);
+      if (!exported.some((e) => HTTP_VERB_SET.has(e))) continue;
+      const routePath = parseEndpointPath(name);
+      const shape = endpointShape(routePath);
+      const prev = seen.get(shape);
+      if (prev) throw new Error(`Conflicting API routes: "${prev}" and "${name}" both match "${routePath}"`);
+      seen.set(shape, name);
+      found.push({ dir, name, routePath });
     }
   }
   return found;
 }
 
 function buildEndpointRoutes(items: PreloadedEndpoint[], site: Site, dev: boolean): Route[] {
-  return items.map(({ name, module: ep }): Route => {
-    const oc = ep.originCheck;
-    if (oc !== undefined && typeof oc !== "boolean" && (!Array.isArray(oc) || oc.some((o) => typeof o !== "string"))) {
-      throw new Error(`Invalid originCheck in /${name}`);
-    }
-    const allowedOrigins = Array.isArray(oc) ? oc : site.allowedOrigins;
+  return items.map(({ name, routePath, module: ep }): Route => {
+    const originOpt = parseOriginCheck(ep.originCheck, `/${name}`, site.allowedOrigins);
     const allowed = verbs.filter((verb) => typeof ep[verb] === "function");
     if (typeof ep.GET === "function") allowed.push("HEAD");
     const allow = allowed.join(", ");
-    const methods: Route["methods"] = {};
-    for (const verb of verbs) {
-      const handler = typeof ep[verb] === "function" ? (ep[verb] as EpFn) : undefined;
-      const ownOrigin = !!(handler as unknown as Record<symbol, unknown> | undefined)?.[OWN_ORIGIN_CHECK];
-      const needsOrigin = !!handler && mutatingVerbs.has(verb) && oc !== false && !ownOrigin;
-      methods[verb] = handler
-        ? (request, params = emptyParams, passed, client) => {
-            const ci = clientOf(request, passed, client);
-            if (needsOrigin && !checkOrigin(request, { origin: site.origin, allowedOrigins, client: ci })) {
-              return new Response("Cross-site request forbidden", { status: 403, headers: noStore });
-            }
-            const run = (cur: RequestContext) => {
-              const res = handler(request, cur.value);
-              if (res && typeof (res as PromiseLike<Response>).then === "function") {
-                return (res as Promise<Response>).then((r) => (passed ? r : cur.send(r)));
-              }
-              return passed ? (res as Response) : cur.send(res as Response);
-            };
-            const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
-            if (!draftOn || !request.headers.get("cookie")?.includes(DRAFT_COOKIE)) {
-              return withScope(request, params, passed, ci, run);
-            }
-            return verifyDraft(request, site, dev).then((mod) =>
-              withScope(request, params, passed, ci, (cur) => {
-                if (!mod) return run(cur);
-                cur.value.draft = true;
-                return mod.runWithDraft(true, () => run(cur));
-              }),
-            );
-          }
-        : () => new Response(null, { status: 405, headers: { Allow: allow, "X-Content-Type-Options": "nosniff" } });
-    }
-    return { path: "/" + name.slice(0, -3), methods, allow };
+    const handlers: Partial<Record<string, EpFn>> = {};
+    for (const verb of verbs) if (typeof ep[verb] === "function") handlers[verb] = ep[verb] as EpFn;
+    return {
+      path: routePath ?? parseEndpointPath(name),
+      methods: buildEndpointMethods(handlers, allow, site, dev, originOpt),
+      allow,
+    };
   });
 }
 
@@ -1158,30 +1305,20 @@ async function endpoints(root: string, srcDir: string, site: Site, dev: boolean)
   const found = scanEndpoints(root, srcDir);
   const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
   return buildEndpointRoutes(
-    found.map(({ name }, index) => ({ name, module: modules[index] })),
+    found.map(({ name, routePath }, index) => ({ name, routePath, module: modules[index] })),
     site,
     dev,
   );
 }
 
-function compileFileEndpoints(list: readonly FileEndpoint[]): Route[] {
+function compileFileEndpoints(list: readonly FileEndpoint[], site: Site, dev: boolean): Route[] {
   return list.map((ep) => {
-    const methods: Route["methods"] = {};
-    for (const verb of verbs) {
-      const handler = ep.handlers[verb as keyof typeof ep.handlers];
-      methods[verb] = handler
-        ? (request, params = emptyParams, passed, client) => {
-            const ci = clientOf(request, passed, client);
-            const current = passed ?? new ReqContext(request, params, ci);
-            const res = handler(request, current.value);
-            if (res && typeof (res as PromiseLike<Response>).then === "function") {
-              return (res as Promise<Response>).then((r) => (passed ? r : current.send(r)));
-            }
-            return passed ? (res as Response) : current.send(res as Response);
-          }
-        : () => new Response(null, { status: 405, headers: { Allow: ep.allow } });
-    }
-    return { path: ep.path, methods, allow: ep.allow };
+    const originOpt = parseOriginCheck(ep.originCheck, ep.sourceFile, site.allowedOrigins);
+    return {
+      path: ep.path,
+      methods: buildEndpointMethods(ep.handlers as Partial<Record<string, EpFn>>, ep.allow, site, dev, originOpt),
+      allow: ep.allow,
+    };
   });
 }
 
@@ -1215,7 +1352,7 @@ export async function serverRoutes(
       : endpoints(projectRoot, srcDir, site, isDev),
     loadStatusResponder(read, !!files),
   ]);
-  const routes = [...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints) : []), ...legacyEndpoints];
+  const routes = [...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints, site, isDev) : []), ...legacyEndpoints];
   const file = read(manifestPath);
 
   const manifestExists = file
@@ -1240,6 +1377,9 @@ export async function serverRoutes(
     }
   }
 
+  if (manifestExists && (site.og || (site.pages ?? []).some((p) => p.og && p.render))) {
+    routes.push((await import("./og")).createSiteOgRoute(projectRoot, site, !!files));
+  }
   for (const route of routes)
     route.path = route.path
       .replace(/\[\[\.\.\.(\w+)\]\]/g, "*$1?")
@@ -1270,6 +1410,7 @@ export async function serverRoutes(
   }
   if (middleware && mwMatches) {
     for (const route of routes) {
+      if (route.path.startsWith("/_bloodjet/og")) continue;
       const isAlias = mdAliases.has(route);
       for (const [method, handle] of Object.entries(route.methods)) {
         route.methods[method] = async (request, params = {}, _cur, client) => {

@@ -666,3 +666,18 @@ test("trailingSlash: false prints route paths without trailing slashes in build 
   expect(out).toContain("  /docs/agents   HTML ");
   expect(out).not.toContain("  /docs/agents/   HTML ");
 });
+
+test("rewrites, redirects, and headers written with Next.js keys name the missing from/to or match/set fields", () => {
+  expect(() => compileRules({ rewrites: [{ source: "/a", destination: "/b" } as never] })).toThrow(
+    /Invalid rewrite rule: missing "from" and "to".*"source" and "destination".*\{ from, to \}/,
+  );
+  expect(() => compileRules({ redirects: [{ source: "/old", destination: "/new" } as never] })).toThrow(
+    /Invalid redirect rule: missing "from" and "to".*"source" and "destination".*\{ from, to \}/,
+  );
+  expect(() => compileRules({ rewrites: [{ from: "/a", destination: "/b" } as never] })).toThrow(
+    /Invalid rewrite rule: missing "to".*"destination"/,
+  );
+  expect(() => compileRules({ headers: [{ source: "/*", headers: [] } as never] })).toThrow(
+    /Invalid header rule: missing "match" and "set".*"source" and "headers".*\{ match, set \}/,
+  );
+});

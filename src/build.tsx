@@ -628,7 +628,14 @@ export async function compile(
         getCache: () => resolvedStyleCache!,
       })
     : null;
+
+  const og =
+    site.og || site.pages.some((p) => p.og)
+      ? (await import("./og")).createSiteOgBuilder(root, site, config, files)
+      : undefined;
+
   const build = {
+    og,
     optimize: images.optimize,
     before,
     next,
@@ -1031,6 +1038,10 @@ export async function compile(
           `Build blocked: "${filePath}" contains server secret "${leaked}". Remove it from client or static output.`,
         );
     }
+  }
+  if (!cache) {
+    await images.prune();
+    await og?.prune();
   }
   if (cache && next) Object.assign(cache, next);
   return files;

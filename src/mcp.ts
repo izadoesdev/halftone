@@ -1,7 +1,6 @@
 import { resolve } from "node:path";
 import { toMarkdownPath } from "./negotiate";
-import { checkOrigin } from "./origin";
-import { OWN_ORIGIN_CHECK } from "./rules";
+import { checkOrigin, OWN_ORIGIN_CHECK } from "./origin";
 import { getRequestScope } from "./shared/request-scope";
 
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
@@ -39,7 +38,11 @@ export interface McpResource<Auth = unknown> {
 export interface McpServerConfig<Auth = unknown> {
   name: string;
   version: string;
-  auth: "public" | ((request: Request) => Auth | false | null | undefined | Promise<Auth | false | null | undefined>);
+  auth:
+    | "public"
+    | ((
+        request: Request,
+      ) => Auth | Response | false | null | undefined | Promise<Auth | Response | false | null | undefined>);
   allowedOrigins?: readonly string[];
   maxBodyBytes?: number;
   tools?: readonly McpTool<any, Auth>[];
@@ -228,6 +231,7 @@ export function createMcpHandler<Auth = unknown>(
     let authVal: Auth = undefined as Auth;
     if (typeof config.auth === "function") {
       const checked = await config.auth(request);
+      if (checked instanceof Response) return checked;
       if (!checked)
         return new Response(
           JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }),

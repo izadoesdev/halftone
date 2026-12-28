@@ -335,3 +335,38 @@ test("bloodjet check avoids false alarms on /404 #anchors, relative ../ sibling 
   const report3 = await auditSite(root);
   expect(report3.issues.some((i) => i.kind === "path-traversal")).toBe(true);
 });
+
+test("bloodjet check counts <form action> as an internal link (no false orphan) and validates broken actions", async () => {
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://example.com",
+      trailingSlash: false,
+      pages: [
+        {
+          path: "/",
+          meta: { title: "Home", description: "Home page" },
+          body: (
+            <main>
+              <h1>Home</h1>
+              <form action="/search" method="get"><input name="q" /></form>
+              <form action="/api/submit" method="post"><button>Go</button></form>
+              <form action="/missing-action" method="post"><button>Bad</button></form>
+            </main>
+          ),
+        },
+        {
+          path: "/search",
+          meta: { title: "Search", description: "Search page" },
+          body: <main><h1>Search</h1></main>,
+        },
+      ],
+    };`,
+  );
+  await write("api/submit.ts", `export const POST = () => new Response("ok");`);
+  await publish(root);
+  const report = await auditSite(root);
+  expect(report.issues.some((f) => f.kind === "orphan-page" && f.page === "/search")).toBe(false);
+  expect(report.issues.some((f) => f.kind === "broken-link" && f.detail.includes("/api/submit"))).toBe(false);
+  expect(report.issues.some((f) => f.kind === "broken-link" && f.detail.includes("/missing-action"))).toBe(true);
+});

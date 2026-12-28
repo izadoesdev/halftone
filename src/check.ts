@@ -4,6 +4,7 @@ import { join, posix, relative, resolve } from "node:path";
 import { probeImageSize } from "./images";
 import type { Site } from "./index";
 import { loadSite } from "./render";
+import { scanEndpoints } from "./live";
 import { resolveMiddleware } from "./rules";
 
 export type CheckSeverity = "error" | "warning";
@@ -310,6 +311,8 @@ function scanHtml(
       }
     } else if (tag === "a" && present.has("href")) {
       refs.push({ kind: "link", raw: attrs.href, line: startLine });
+    } else if (tag === "form" && present.has("action") && attrs.action.trim()) {
+      refs.push({ kind: "link", raw: attrs.action, line: startLine });
     } else if (tag === "img") {
       if (!present.has("alt")) add("missing-alt", "error", startLine, "<img> missing alt", 'Add alt="..." or alt="".');
       if (attrs.src) refs.push({ kind: "asset", raw: attrs.src, line: startLine });
@@ -440,6 +443,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   let distDir = root;
   let sourceFile = "site.tsx";
   let site: Site | undefined;
+  let endpointPatterns: string[] = [];
   let trailingSlash = true;
 
   try {
@@ -448,6 +452,10 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     site = loaded.site;
     trailingSlash = loaded.config.trailingSlash;
     distDir = resolve(root, loaded.config.distDir);
+    endpointPatterns = [
+      ...(loaded.fileRoutes?.endpoints.map((ep) => ep.path) ?? []),
+      ...scanEndpoints(loaded.root, loaded.srcDir).map((ep) => ep.routePath),
+    ];
   } catch {
     const sub = join(root, "dist");
     if ((await lstat(sub).catch(() => null))?.isDirectory()) distDir = sub;
@@ -498,20 +506,21 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   };
   const origin = site?.origin ? new URL(site.origin).origin : undefined;
   let needsOriginHint = false;
-  const dynamicRoutes = (site?.pages ?? [])
-    .filter((pg) => pg.path.includes("["))
-    .map(
-      (pg) =>
-        new RegExp(
-          `^${pg.path
-            .replace(/\/+$/, "")
-            .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
-            .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
-            .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
-            .replace(/\[\.\.\.\w+\]/g, ".+")
-            .replace(/\[\w+\]/g, "[^/]+")}/?$`,
-        ),
-    );
+  const dynamicRoutes = [
+    ...(site?.pages ?? []).filter((pg) => pg.path.includes("[")).map((pg) => pg.path),
+    ...endpointPatterns,
+  ].map(
+    (pattern) =>
+      new RegExp(
+        `^${pattern
+          .replace(/\/+$/, "")
+          .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
+          .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
+          .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
+          .replace(/\[\.\.\.\w+\]/g, ".+")
+          .replace(/\[\w+\]/g, "[^/]+")}/?$`,
+      ),
+  );
   const redirectFroms = new Set((site?.redirects ?? []).map((r) => r.from));
 
   for (const page of pages) {

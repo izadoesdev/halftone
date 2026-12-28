@@ -9,12 +9,22 @@ export interface OriginCheckOptions {
 }
 
 const HOST_RE = /^[a-z0-9_.\-:\[\]]+$/;
+const SIMPLE_CONTENT_TYPES = new Set(["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"]);
 const checked = new WeakSet<Request>();
 
+export const OWN_ORIGIN_CHECK = Symbol.for("bloodjet.ownOriginCheck");
 export const markOriginChecked = (req: Request) => {
   checked.add(req);
 };
 export const isOriginChecked = (req: Request) => checked.has(req);
+
+export function isPreflightFreeContentType(req: Request): boolean {
+  const raw = req.headers.get("content-type");
+  if (!raw) return true;
+  const semi = raw.indexOf(";");
+  const essence = (semi === -1 ? raw : raw.slice(0, semi)).trim().toLowerCase();
+  return !essence || SIMPLE_CONTENT_TYPES.has(essence);
+}
 
 function parseHttp(raw: string, exact: boolean): URL | null {
   if (!raw || raw === "null") return null;

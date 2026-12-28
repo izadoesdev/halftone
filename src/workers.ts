@@ -110,32 +110,30 @@ export async function runWorkers(setting: string, port: number) {
     children.add(child);
     return promise;
   }
-
-  async function stop() {
-    if (stopping) return;
-    stopping = true;
-    const active = [...children];
-    for (const c of active) c.kill("SIGTERM");
-    const ms = Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 15000);
-    const done = Promise.all(active.map((c) => c.exited));
-    if (Number.isFinite(ms) && ms > 0) {
-      let t: Timer | undefined;
-      await Promise.race([
-        done,
-        new Promise<void>((r) => {
-          t = setTimeout(() => {
-            for (const c of children) c.kill("SIGKILL");
-            r();
-          }, ms);
-        }),
-      ]).finally(() => clearTimeout(t));
-    } else {
-      await done;
+  let forceTimer: Timer | undefined;
+  function stop(sig: NodeJS.Signals = "SIGTERM") {
+    if (stopping) {
+      if (forceTimer) clearTimeout(forceTimer);
+      for (const child of children) child.kill("SIGKILL");
+      process.exit(sig === "SIGINT" ? 130 : 143);
     }
+    stopping = true;
+    for (const child of children) child.kill("SIGTERM");
+    forceTimer = setTimeout(
+      () => {
+        for (const child of children) child.kill("SIGKILL");
+        process.exit(0);
+      },
+      Math.max(0, Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 15_000)) || 15_000,
+    );
+    forceTimer.unref();
+    void Promise.allSettled([...children].map((c) => c.exited)).then(() => {
+      if (forceTimer) clearTimeout(forceTimer);
+      process.exit(0);
+    });
   }
-  for (const sig of ["SIGTERM", "SIGINT"] as const) {
-    process.on(sig, () => void stop().then(() => process.exit(process.exitCode ?? 0)));
-  }
+  process.on("SIGTERM", () => stop("SIGTERM"));
+  process.on("SIGINT", () => stop("SIGINT"));
   try {
     await Promise.all(Array.from({ length: total }, launch));
     const h = Bun.env.HOST ?? "127.0.0.1";

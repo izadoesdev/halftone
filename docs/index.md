@@ -107,3 +107,5 @@ export default {
 - [Testing](./testing.md)
 - [Internationalization (`bloodjet/i18n`)](./i18n.md)
 - [File Uploads (`bloodjet/uploads`)](./uploads.md)
+- [API Keys (`bloodjet/api-keys`)](./api-keys.md)
+- [Open Graph Images (`bloodjet/og`)](./og.md)

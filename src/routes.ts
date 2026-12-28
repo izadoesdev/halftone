@@ -1,3 +1,4 @@
+import { assertEndpointMethodNames } from "./live";
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { h, isValidElement, type ComponentChildren, type ComponentType } from "preact";
@@ -33,6 +34,7 @@ export interface FileEndpoint {
   handlers: Partial<Record<HttpMethod, (request: Request, context: Context) => Response | Promise<Response>>>;
   allow: string;
   sourceFile: string;
+  originCheck?: boolean | readonly string[];
 }
 
 export interface CompiledFileRoutes {
@@ -217,6 +219,7 @@ function scanDirectory(
       const isDir = symlinkInfo ? symlinkInfo.isDir : entry.isDirectory();
 
       if (!isDir) {
+        if (/\.(?:test|spec)\.[^./]+$|\.d\.ts$/i.test(name)) continue;
         const ext = extname(name);
         const stem = basename(name, ext);
         const lowStem = stem.toLowerCase();
@@ -816,6 +819,7 @@ export async function compileFileRoutes(
       const routeFile = node.files.route;
       const rel = relPath(routeFile);
       const mod = (await import(routeFile)) as Record<string, unknown>;
+      assertEndpointMethodNames(Object.keys(mod), rel);
       const handlers: FileEndpoint["handlers"] = {};
       const allowed: string[] = [];
       for (const verb of HTTP_METHODS) {
@@ -838,6 +842,7 @@ export async function compileFileRoutes(
         handlers,
         allow: allowed.join(", "),
         sourceFile: routeFile,
+        originCheck: mod.originCheck as boolean | readonly string[] | undefined,
       });
       recordManifest(endpointPath, "endpoint", "live", "live: endpoint", node.segments, [], {}, allowed, rel);
     }

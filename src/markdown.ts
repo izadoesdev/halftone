@@ -597,26 +597,50 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         if (buf.length) {
           const t = renderInline(buf).trim();
           buf = [];
-          if (t) parts.push(t);
+          if (t)
+            parts.push(
+              parts.length
+                ? t
+                    .split("\n")
+                    .map((l) => `${indent}${" ".repeat(marker.length)}${l}`)
+                    .join("\n")
+                : t,
+            );
         }
       };
-      for (const lc of c.children) {
-        if (lc.kind === "elem" && /^(ul|ol|menu)$/.test(lc.tag)) {
-          flush();
-          const n = renderList(lc, depth + 1);
-          if (n) parts.push(n);
-        } else if (lc.kind === "elem" && /^(pre|blockquote|table)$/.test(lc.tag)) {
-          flush();
-          const b = renderBlock(lc, depth + 1);
-          if (b)
-            parts.push(
-              b
-                .split("\n")
-                .map((l) => `${indent}  ${l}`)
-                .join("\n"),
-            );
-        } else buf.push(lc);
-      }
+      const hasNestedBlock = (node: ElemNode): boolean => {
+        for (const ch of node.children) {
+          if (ch.kind !== "elem" || isDropped(ch)) continue;
+          if (/^(ul|ol|menu|pre|blockquote|table)$/.test(ch.tag)) return true;
+          if (hasNestedBlock(ch)) return true;
+        }
+        return false;
+      };
+      const walkLi = (nodes: DomNode[]) => {
+        for (const lc of nodes) {
+          if (lc.kind === "elem" && isDropped(lc)) continue;
+          if (lc.kind === "elem" && /^(ul|ol|menu)$/.test(lc.tag)) {
+            flush();
+            const n = renderList(lc, depth + 1);
+            if (n) parts.push(n);
+          } else if (lc.kind === "elem" && /^(pre|blockquote|table)$/.test(lc.tag)) {
+            flush();
+            const b = renderBlock(lc, depth + 1);
+            if (b)
+              parts.push(
+                b
+                  .split("\n")
+                  .map((l) => `${indent}  ${l}`)
+                  .join("\n"),
+              );
+          } else if (lc.kind === "elem" && !/^a|button|code|span|strong|b|em|i$/.test(lc.tag) && hasNestedBlock(lc)) {
+            flush();
+            walkLi(lc.children);
+            flush();
+          } else buf.push(lc);
+        }
+      };
+      walkLi(c.children);
       flush();
       if (!parts.length) continue;
       const first = parts[0]

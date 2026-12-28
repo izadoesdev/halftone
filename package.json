@@ -56,7 +56,9 @@
     "./deploy": "./src/deploy.ts",
     "./i18n": "./src/i18n.ts",
     "./uploads": "./src/batteries/uploads.ts",
-    "./uploads/client": "./src/batteries/uploads.client.ts"
+    "./uploads/client": "./src/batteries/uploads.client.ts",
+    "./api-keys": "./src/batteries/api-keys.ts",
+    "./og": "./src/og.ts"
   },
   "files": [
     "src",
@@ -79,10 +81,14 @@
   },
   "peerDependencies": {
     "preact": "^11.3.0",
-    "sharp": "^0.35.0"
+    "sharp": "^0.35.0",
+    "@takumi-rs/core": ">=2.23.2 <2.25.0"
   },
   "peerDependenciesMeta": {
     "sharp": {
+      "optional": true
+    },
+    "@takumi-rs/core": {
       "optional": true
     }
   },
@@ -91,7 +97,8 @@
     "@types/bun": "1.4.5",
     "preact": "^11.3.0",
     "sharp": "0.35.6",
-    "preact-render-to-string": "^6.8.4"
+    "preact-render-to-string": "^6.8.4",
+    "@takumi-rs/core": "2.23.2"
   },
   "dependencies": {
     "@prefresh/core": "1.5.11"
