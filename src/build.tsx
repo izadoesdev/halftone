@@ -1461,12 +1461,17 @@ export async function compile(
         const twinPath = toMarkdownPath(page.path);
         if (!files.has(twinPath)) files.set(twinPath, textBlob(mdText, "text/markdown; charset=utf-8"));
         let llmsEntry: import("./llms").LlmsPageEntry | undefined;
-        if (site.llms !== false && page.llms !== false && !preview && (!mwMatches || !mwMatches(page.path))) {
+        if (
+          site.llms !== false &&
+          page.llms !== false &&
+          !preview &&
+          (!mwProtects || !mwMatches || !mwMatches(page.path))
+        ) {
           const pLlms = typeof page.llms === "object" ? page.llms : undefined;
           llmsEntry = {
             path: page.path,
             title: resolved.title || page.path,
-            description: site.middleware ? undefined : (pLlms?.description ?? resolved.description),
+            description: mwProtects ? undefined : (pLlms?.description ?? resolved.description),
             section: pLlms?.section,
             markdown: mdText,
             canonicalUrl: canonical,
@@ -1481,7 +1486,7 @@ export async function compile(
     }
     if (site.llms !== false && llmsPages.length > 0 && !preview) {
       const llmsCfg = typeof site.llms === "object" ? site.llms : undefined;
-      const includeFull = site.middleware ? llmsCfg?.full === true : llmsCfg?.full !== false;
+      const includeFull = mwProtects ? llmsCfg?.full === true : llmsCfg?.full !== false;
       if (!mdDirty && before?.llmsTxt) {
         if (!files.has("/llms.txt")) files.set("/llms.txt", before.llmsTxt);
         if (includeFull && before.llmsFullTxt && !files.has("/llms-full.txt")) {
@@ -1498,7 +1503,7 @@ export async function compile(
           const blob = textBlob(
             generateLlmsTxt({
               title: llmsCfg?.title ?? (siteMeta.title || "Site"),
-              description: site.middleware ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
+              description: mwProtects ? llmsCfg?.description : (llmsCfg?.description ?? siteMeta.description),
               origin: site.origin,
               basePath: config.basePath,
               pages: llmsPages,
