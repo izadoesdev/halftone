@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
+import { rmSafe } from "./_platform";
 
 const dirs: string[] = [];
 const makeDir = (prefix = ".site-rt-live-") => {
@@ -17,9 +18,28 @@ let chromeProc: ReturnType<typeof Bun.spawn> | undefined;
 let chromeHttpBase = "";
 let chromeProfile = "";
 
+function findChrome(): string {
+  const candidates = [
+    process.env.CHROME_PATH,
+    Bun.which("chromium"),
+    Bun.which("chromium-browser"),
+    Bun.which("google-chrome"),
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+  ];
+  for (const bin of candidates) {
+    if (bin && existsSync(bin)) return bin;
+  }
+  throw new Error("Could not find Chrome/Chromium binary for realtime-live-only E2E test");
+}
+
 async function getChromeBase(): Promise<string> {
   if (chromeHttpBase) return chromeHttpBase;
-  const bin = Bun.which("chromium") || Bun.which("google-chrome") || "/usr/bin/chromium";
+  const bin = findChrome();
   chromeProfile = mkdtempSync(join(tmpdir(), "bj-chrome-"));
   dirs.push(chromeProfile);
   chromeProc = Bun.spawn(
@@ -43,7 +63,11 @@ async function getChromeBase(): Promise<string> {
     const match = buf.match(/DevTools listening on (ws:\/\/\S+)/);
     if (match) {
       chromeHttpBase = match[1].replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*/, "");
-      reader.releaseLock();
+      void (async () => {
+        try {
+          while (!(await reader.read()).done) {}
+        } catch {}
+      })();
       return chromeHttpBase;
     }
   }
@@ -105,10 +129,10 @@ async function openBrowserPage(url: string) {
 afterAll(async () => {
   chromeProc?.kill();
   await chromeProc?.exited.catch(() => {});
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs) await rmSafe(d);
 });
 
-const SRC = process.cwd() + "/src";
+const SRC = process.cwd().replaceAll("\\", "/") + "/src";
 
 function writeLiveOnlySite(dir: string, extraClientPath?: string) {
   mkdirSync(join(dir, "api"), { recursive: true });
