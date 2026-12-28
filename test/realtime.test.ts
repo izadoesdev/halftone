@@ -1574,3 +1574,31 @@ export default {
     void h;
   }
 });
+
+test("F-13: WS ping 'p' uses dedicated rate budget (busy honest client keeps ponging; ping flood closes 1008)", async () => {
+  const rt = createRealtime({ maxMessagesPerSecond: 3 });
+  rt.channel("pingtest", { public: true, onMessage() {} });
+  const s = serveRt(rt);
+  try {
+    // 1. Busy honest client exhausting message burst still gets "q" pong without strikes/disconnect
+    const honest = openWs(s.ws);
+    await honest.ready;
+    await honest.nextJson(); // hi
+    honest.ws.send(JSON.stringify({ t: "j", c: "pingtest" }));
+    expect((await honest.nextJson()).t).toBe("ok");
+    for (let i = 0; i < 5; i++) honest.ws.send(JSON.stringify({ t: "m", c: "pingtest", d: i }));
+    honest.ws.send("p");
+    expect(await honest.next()).toBe("q");
+    expect(honest.closed).toBeNull();
+    honest.ws.close();
+
+    // 2. Ping flooder sending 20 back-to-back "p" frames exceeds dedicated ping budget -> closed 1008
+    const flooder = openWs(s.ws);
+    await flooder.ready;
+    await flooder.nextJson();
+    for (let i = 0; i < 20; i++) flooder.ws.send("p");
+    expect((await flooder.onClose).code).toBe(1008);
+  } finally {
+    s.close();
+  }
+});

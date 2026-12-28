@@ -114,6 +114,9 @@ type Connection = {
   tokens: number;
   lastRefill: number;
   strikes: number;
+  pingTokens: number;
+  lastPingRefill: number;
+  pingStrikes: number;
   inFlight: number;
   open: boolean;
   hadAuth?: boolean;
@@ -879,6 +882,16 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
 
       const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
       if (text === "p") {
+        const now = performance.now();
+        conn.pingTokens = Math.min(5, conn.pingTokens + (now - conn.lastPingRefill) / 1000);
+        conn.lastPingRefill = now;
+        if (conn.pingTokens < 1) {
+          if (++conn.pingStrikes >= 5) ws.close(1008, "Rate limit exceeded");
+          else sendWsError(ws, "rate_limited");
+          return;
+        }
+        conn.pingTokens--;
+        conn.pingStrikes = 0;
         ws.send("q");
         return;
       }
@@ -962,6 +975,9 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         tokens: burst,
         lastRefill: performance.now(),
         strikes: 0,
+        pingTokens: 5,
+        lastPingRefill: performance.now(),
+        pingStrikes: 0,
         inFlight: 0,
         open: true,
         ...(doRecheck ? { request: req, bucketKey: sessionBucketKey(req, server, hadAuth, userId, connId) } : {}),
