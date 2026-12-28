@@ -296,20 +296,21 @@ describe("bloodjet/realtime channels, auth, revocation, replay, rewind & idempot
       await c1.ready;
       await c1.nextJson();
       c1.ws.send(JSON.stringify({ t: "j", c: "feed:1", w: 2 }));
-      expect((await c1.nextJson()).t).toBe("ok");
       expect((await c1.nextJson()).d.n).toBe(2);
       expect((await c1.nextJson()).d.n).toBe(3);
+      expect((await c1.nextJson()).t).toBe("ok");
       c1.ws.close();
 
-      // Replay since id1 returns 2 and 3 with no resync
+      // Replay since id1 returns 2 and 3 before ok (no resync)
       const c2 = openWs(s.ws);
       await c2.ready;
       await c2.nextJson();
       c2.ws.send(JSON.stringify({ t: "j", c: "feed:1", s: id1 }));
-      const ok2 = await c2.nextJson();
-      expect(ok2.r).toBeUndefined();
       expect((await c2.nextJson()).d.n).toBe(2);
       expect((await c2.nextJson()).d.n).toBe(3);
+      const ok2 = await c2.nextJson();
+      expect(ok2.t).toBe("ok");
+      expect(ok2.r).toBeUndefined();
       c2.ws.close();
 
       // Overflow history=3 -> id1 evicted -> resync: true
@@ -747,11 +748,12 @@ describe("bloodjet/realtime multi-process Redis scaling", () => {
         await wsC.ready;
         await wsC.nextJson();
         wsC.ws.send(JSON.stringify({ t: "j", c: "m:ops", s: id1 }));
-        const okC = await wsC.nextJson();
-        expect(okC.r).toBeUndefined();
         const rep = await wsC.nextJson();
         expect(rep.id).toBe(id2);
         expect(rep.d.v).toBe("second");
+        const okC = await wsC.nextJson();
+        expect(okC.t).toBe("ok");
+        expect(okC.r).toBeUndefined();
 
         // Cross-process revoke on A kicks Alice on BOTH B and C!
         await A.rt.revoke({ userId: "alice" });

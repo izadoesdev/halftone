@@ -74,11 +74,22 @@ type ChannelDef = {
   opts: ChannelOptions<any, any, any, any>;
 };
 type TopicMatch = { def: ChannelDef; params: Dict };
+type TopicState = {
+  conns: Set<Connection>;
+  sse: Set<SSEStream>;
+  buffers: Set<RingEntry[]>;
+  ring: RingEntry[];
+  trimmed: boolean;
+  joining: number;
+  cap: number;
+};
 type Connection = {
   id: string;
   auth: unknown;
   userId?: string;
   channels: Map<string, TopicMatch>;
+  pendingJoins: Map<string, number>;
+  joinCounter: number;
   ws?: ServerWS;
   sse?: SSEStream;
   close: (code?: number, reason?: string) => void;
@@ -124,6 +135,12 @@ function removeFromSetMap<V>(map: Map<string, Set<V>>, key: string, value: V) {
   if (set?.delete(value) && !set.size) {
     map.delete(key);
   }
+}
+
+function compareIds(a: string, b: string): number {
+  const [aEpoch, aSeq] = a.split("-");
+  const [bEpoch, bSeq] = b.split("-");
+  return +aEpoch - +bEpoch || +aSeq - +bSeq;
 }
 
 function messageFrame(channel: string, id: string, serializedData: string): string {
@@ -178,10 +195,35 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
   const defs: ChannelDef[] = [];
   const connections = new Set<Connection>();
   const byUser = new Map<string, Set<Connection>>();
-  const byChannel = new Map<string, Set<Connection>>();
-  const sseByChannel = new Map<string, Set<SSEStream>>();
-  const rings = new Map<string, RingEntry[]>();
+  const topics = new Map<string, TopicState>();
+  const sseLastId = new WeakMap<SSEStream, string>();
   const idempotency = new Map<string, { id: string; expiresAt: number }>();
+
+  function getTopic(name: string): TopicState {
+    let state = topics.get(name);
+    if (!state) {
+      state = { conns: new Set(), sse: new Set(), buffers: new Set(), ring: [], trimmed: false, joining: 0, cap: 0 };
+      topics.set(name, state);
+    }
+    return state;
+  }
+
+  function releaseTopicIfEmpty(name: string, state: TopicState) {
+    if (state.conns.size === 0 && state.joining === 0) {
+      void redisBridge?.unsub(name);
+      if (!state.buffers.size && !state.ring.length && !state.trimmed && topics.get(name) === state) {
+        topics.delete(name);
+      }
+    }
+  }
+
+  function countReserved(conn: Connection): number {
+    let count = conn.channels.size;
+    for (const topic of conn.pendingJoins.keys()) {
+      if (!conn.channels.has(topic)) count++;
+    }
+    return count;
+  }
 
   function matchTopic(topic: string): TopicMatch | null {
     if (!isValidSegment(topic)) return null;
@@ -205,20 +247,28 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
 
   function appendRing(topic: string, entry: RingEntry, cap: number) {
     if (cap <= 0) return;
-    let ring = rings.get(topic);
-    if (!ring) {
-      ring = [];
-      rings.set(topic, ring);
-    }
-    if (ring.push(entry) > cap) {
-      ring.splice(0, ring.length - cap);
+    const state = getTopic(topic);
+    state.cap = cap;
+    if (state.ring.push(entry) > cap) {
+      state.ring.splice(0, state.ring.length - cap);
+      state.trimmed = true;
     }
   }
 
   function fanoutLocal(topic: string, id: string, serializedData: string) {
+    const state = topics.get(topic);
+    if (state?.buffers.size) {
+      const entry = { id, d: serializedData };
+      for (const buf of state.buffers) buf.push(entry);
+    }
     serverRef?.publish(topic, messageFrame(topic, id, serializedData), false);
-    for (const stream of sseByChannel.get(topic) ?? []) {
-      stream.send("", serializedData, id);
+    if (state?.sse.size) {
+      for (const stream of state.sse) {
+        const prev = sseLastId.get(stream);
+        if (prev && compareIds(id, prev) <= 0) continue;
+        sseLastId.set(stream, id);
+        stream.send("", serializedData, id);
+      }
     }
   }
 
@@ -236,20 +286,27 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
   }
 
   async function readHistory(topic: string, cap: number, since?: string, rewindCount?: number) {
-    const ring = rings.get(topic);
+    const state = topics.get(topic);
+    const ring = state?.ring;
+    const bridge = await getRedis();
     if (since) {
       if (cap <= 0 || !EVENT_ID_RE.test(since)) {
         return { items: [] as RingEntry[], resync: true };
       }
+      if (bridge) {
+        const replayed = await bridge.replay(topic, since, cap);
+        if (replayed) {
+          for (const item of replayed) appendRing(topic, item, cap);
+          return { items: replayed, resync: false };
+        }
+        return { items: [] as RingEntry[], resync: true };
+      }
+      if (since === `${epoch}-0` && !state?.trimmed) {
+        return { items: ring ? [...ring] : [], resync: false };
+      }
       const index = ring?.findIndex((entry) => entry.id === since) ?? -1;
       if (index !== -1) {
         return { items: ring!.slice(index + 1), resync: false };
-      }
-      const bridge = await getRedis();
-      const replayed = await bridge?.replay(topic, since, cap);
-      if (replayed) {
-        for (const item of replayed) appendRing(topic, item, cap);
-        return { items: replayed, resync: false };
       }
       return { items: [] as RingEntry[], resync: true };
     }
@@ -257,11 +314,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     const count = rewindCount ? Math.min(Math.max(0, rewindCount | 0), cap) : 0;
     if (!count) return { items: [] as RingEntry[], resync: false };
 
-    let source = ring;
-    if (!source || source.length < count) {
-      const bridge = await getRedis();
-      source = (await bridge?.rewind(topic, count)) ?? ring ?? [];
-    }
+    const source = bridge ? await bridge.rewind(topic, count) : (ring ?? []);
     return { items: source.slice(-count), resync: false };
   }
 
@@ -275,50 +328,116 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
   async function joinChannel(
     conn: Connection,
     topic: string,
-    since?: string,
-    rewindCount?: number,
+    since: string | undefined,
+    rewindCount: number | undefined,
+    deliver: (items: RingEntry[], resync: boolean, headId?: string) => void,
     preAuthorized?: TopicMatch,
   ) {
     const hit = preAuthorized ?? matchTopic(topic);
     if (!hit) return { ok: false as const, code: "not_found" };
-    if (!conn.channels.has(topic) && conn.channels.size >= maxSubscriptions) {
+    if (!conn.channels.has(topic) && !conn.pendingJoins.has(topic) && countReserved(conn) >= maxSubscriptions) {
       return { ok: false as const, code: "too_many_channels" };
     }
-    if (!preAuthorized) {
-      const allowed = await canJoin(hit.def, conn.auth, hit.params, conn.request ?? fallbackRequest);
-      if (!allowed) return { ok: false as const, code: "forbidden" };
-    }
+    const token = ++conn.joinCounter;
+    conn.pendingJoins.set(topic, token);
+    let state: TopicState | undefined;
+    let pending: RingEntry[] | undefined;
+    let pausedLive = false;
+    let completed = false;
+    try {
+      if (!preAuthorized) {
+        const allowed = await canJoin(hit.def, conn.auth, hit.params, conn.request ?? fallbackRequest);
+        if (!conn.open || conn.pendingJoins.get(topic) !== token) return { ok: false as const, code: "aborted" };
+        if (!allowed) return { ok: false as const, code: "forbidden" };
+      }
 
-    const isFresh = !conn.channels.has(topic);
-    const cap = hit.def.opts.history ?? 0;
-    conn.channels.set(topic, hit);
-    addToSetMap(byChannel, topic, conn);
-    if (conn.ws) {
-      conn.ws.subscribe(topic);
-    } else if (conn.sse) {
-      addToSetMap(sseByChannel, topic, conn.sse);
-    }
+      const isFresh = !conn.channels.has(topic);
+      const cap = hit.def.opts.history ?? 0;
+      state = getTopic(topic);
+      state.cap = cap;
+      state.joining++;
 
-    if (isFresh && byChannel.get(topic)?.size === 1) {
+      if (!isFresh) {
+        pausedLive = true;
+        if (conn.ws) conn.ws.unsubscribe(topic);
+        else if (conn.sse) state.sse.delete(conn.sse);
+      }
+
+      pending = [];
+      state.buffers.add(pending);
+
       const bridge = await getRedis();
-      await bridge?.sub(topic, (id, data) => {
-        appendRing(topic, { id, d: data }, cap);
-        fanoutLocal(topic, id, data);
-      });
-    }
+      if (bridge) {
+        const topicState = state;
+        await bridge.sub(topic, (id, data) => {
+          appendRing(topic, { id, d: data }, topicState.cap);
+          fanoutLocal(topic, id, data);
+        });
+        if (!conn.open || conn.pendingJoins.get(topic) !== token) {
+          return { ok: false as const, code: "aborted" };
+        }
+      }
 
-    const history = await readHistory(topic, cap, since, rewindCount);
-    if (isFresh) {
-      runSafely(hit.def.opts.onJoin, { auth: conn.auth, params: hit.params, connId: conn.id });
+      const history = await readHistory(topic, cap, since, rewindCount);
+      if (!conn.open || conn.pendingJoins.get(topic) !== token) {
+        return { ok: false as const, code: "aborted" };
+      }
+
+      state.buffers.delete(pending);
+      const zeroId = cap > 0 && !opts.redis ? `${epoch}-0` : "0-0";
+      let items: RingEntry[] = [];
+      let headId: string | undefined;
+      if (history.resync) {
+        headId = pending.at(-1)?.id ?? state.ring.at(-1)?.id ?? zeroId;
+      } else {
+        items = [...history.items];
+        let tailId = items.at(-1)?.id;
+        for (const live of pending) {
+          if ((!tailId || compareIds(live.id, tailId) > 0) && (!since || compareIds(live.id, since) > 0)) {
+            items.push(live);
+            tailId = live.id;
+          }
+        }
+        headId = tailId ?? state.ring.at(-1)?.id ?? zeroId;
+      }
+
+      deliver(items, history.resync, headId);
+      if (!conn.open) return { ok: false as const, code: "aborted" };
+
+      conn.channels.set(topic, hit);
+      state.conns.add(conn);
+      if (conn.ws) {
+        conn.ws.subscribe(topic);
+      } else if (conn.sse) {
+        state.sse.add(conn.sse);
+      }
+      completed = true;
+      if (isFresh) {
+        runSafely(hit.def.opts.onJoin, { auth: conn.auth, params: hit.params, connId: conn.id });
+      }
+      return { ok: true as const };
+    } finally {
+      const stillOwner = conn.pendingJoins.get(topic) === token;
+      if (stillOwner) conn.pendingJoins.delete(topic);
+      if (state) {
+        if (pending) state.buffers.delete(pending);
+        if (!completed && pausedLive && stillOwner && conn.open && conn.channels.has(topic)) {
+          if (conn.ws) conn.ws.subscribe(topic);
+          else if (conn.sse) state.sse.add(conn.sse);
+        }
+        state.joining--;
+        releaseTopicIfEmpty(topic, state);
+      }
     }
-    return { ok: true as const, ...history };
   }
 
   function leaveChannel(conn: Connection, topic: string, revoked = false) {
+    conn.pendingJoins.delete(topic);
     const entry = conn.channels.get(topic);
     if (!entry) return;
     conn.channels.delete(topic);
 
+    const state = topics.get(topic);
     if (conn.ws) {
       try {
         conn.ws.unsubscribe(topic);
@@ -329,16 +448,16 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         } catch {}
       }
     } else if (conn.sse) {
-      removeFromSetMap(sseByChannel, topic, conn.sse);
+      state?.sse.delete(conn.sse);
       if (revoked) {
         conn.sse.send("revoked", {});
         conn.close();
       }
     }
 
-    removeFromSetMap(byChannel, topic, conn);
-    if (!byChannel.has(topic)) {
-      void redisBridge?.unsub(topic);
+    if (state) {
+      state.conns.delete(conn);
+      releaseTopicIfEmpty(topic, state);
     }
     runSafely(entry.def.opts.onLeave, {
       auth: conn.auth,
@@ -350,6 +469,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
   function dropConnection(conn: Connection) {
     if (!conn.open) return;
     conn.open = false;
+    conn.pendingJoins.clear();
     connections.delete(conn);
     if (conn.userId) removeFromSetMap(byUser, conn.userId, conn);
     for (const topic of [...conn.channels.keys()]) {
@@ -367,8 +487,10 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         conn.close(4003, "Access revoked");
       }
     } else if (target.channel) {
-      for (const conn of [...(byChannel.get(target.channel) ?? [])]) {
-        leaveChannel(conn, target.channel, true);
+      for (const conn of [...connections]) {
+        if (conn.channels.has(target.channel) || conn.pendingJoins.has(target.channel)) {
+          leaveChannel(conn, target.channel, true);
+        }
       }
     }
   }
@@ -479,24 +601,23 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       if (frame.t === "j") {
         const since = typeof frame.s === "string" ? frame.s : undefined;
         const rewindCount = typeof frame.w === "number" ? frame.w : undefined;
-        void joinChannel(conn, frame.c, since, rewindCount)
+        void joinChannel(conn, frame.c, since, rewindCount, (items, resync, headId) => {
+          for (const item of items) {
+            if (!conn.open || ws.readyState !== 1) return;
+            ws.send(messageFrame(frame.c, item.id, item.d));
+          }
+          if (!conn.open || ws.readyState !== 1) return;
+          const ack = {
+            t: "ok",
+            c: frame.c,
+            ...(headId ? { id: headId } : {}),
+            ...(resync ? { r: true } : {}),
+          };
+          ws.send(JSON.stringify(ack));
+        })
           .then((result) => {
-            if (!conn.open) return;
-            if (!result.ok) {
-              sendWsError(ws, result.code, frame.c);
-              return;
-            }
-            const lastId = result.items.at(-1)?.id ?? rings.get(frame.c)?.at(-1)?.id;
-            const ack = {
-              t: "ok",
-              c: frame.c,
-              ...(lastId ? { id: lastId } : {}),
-              ...(result.resync ? { r: true } : {}),
-            };
-            ws.send(JSON.stringify(ack));
-            for (const item of result.items) {
-              ws.send(messageFrame(frame.c, item.id, item.d));
-            }
+            if (!conn.open || result.ok || result.code === "aborted") return;
+            sendWsError(ws, result.code, frame.c);
           })
           .catch(() => {
             if (conn.open) sendWsError(ws, "error", frame.c);
@@ -611,6 +732,8 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         auth,
         userId,
         channels: new Map(),
+        pendingJoins: new Map(),
+        joinCounter: 0,
         close: () => {},
         tokens: burst,
         lastRefill: performance.now(),
@@ -656,13 +779,27 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
           connections.add(conn);
           if (userId) addToSetMap(byUser, userId, conn);
 
-          const result = await joinChannel(conn, topic, since, rewindCount, hit);
-          if (result.ok) {
-            if (result.resync) stream.send("resync", {});
-            for (const item of result.items) {
-              stream.send("", item.d, item.id);
-            }
-          }
+          await joinChannel(
+            conn,
+            topic,
+            since,
+            rewindCount,
+            (items, resync, headId) => {
+              const cursor = headId ?? "0-0";
+              sseLastId.set(stream, cursor);
+              if (resync) {
+                stream.send("resync", {}, headId);
+                return;
+              }
+              for (const item of items) {
+                stream.send("", item.d, item.id);
+              }
+              if (!items.length) {
+                stream.send("ok", "", cursor);
+              }
+            },
+            hit,
+          );
           await new Promise<void>((done) => {
             stream.signal.addEventListener(
               "abort",
@@ -720,7 +857,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         revoke: (params, userId) => rt.revoke({ channel: topic(params), userId }),
         subscribers: (params) => {
           const name = topic(params);
-          return (serverRef?.subscriberCount(name) ?? 0) + (sseByChannel.get(name)?.size ?? 0);
+          return (serverRef?.subscriberCount(name) ?? 0) + (topics.get(name)?.sse.size ?? 0);
         },
       };
     },

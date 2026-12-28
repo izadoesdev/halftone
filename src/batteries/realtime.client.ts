@@ -1,4 +1,4 @@
-import { apply, refreshEl } from "./realtime-dom.client";
+import { apply, compareIds, refreshEl } from "./realtime-dom.client";
 
 export type ConnectionStatus = "connecting" | "open" | "reconnecting" | "closed";
 
@@ -40,12 +40,6 @@ type MountProps = {
   w?: number;
   l: string;
 };
-
-function compareIds(a: string, b: string): number {
-  const [aEpoch, aSeq] = a.split("-");
-  const [bEpoch, bSeq] = b.split("-");
-  return +aEpoch - +bEpoch || +aSeq - +bSeq;
-}
 
 function emit(sub: Subscription, key: keyof JoinHandlers, arg1?: any, arg2?: any) {
   for (const handler of sub.handlers) {

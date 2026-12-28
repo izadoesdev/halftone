@@ -11,6 +11,13 @@ export type RedisBridge = {
 };
 
 type StreamRow = [string, string[]];
+type TopicSub = {
+  want: boolean;
+  active: boolean;
+  onMsg: (id: string, data: string) => void;
+  tail: Promise<void>;
+  pending?: Promise<void>;
+};
 
 /** Lazy-loaded multi-process Redis bridge (Bun.redis Pub/Sub, Streams replay/rewind, idempotency, revocation). */
 export async function createRedisBridge(
@@ -22,7 +29,13 @@ export async function createRedisBridge(
   const pub = typeof redis === "string" ? new RedisClient(redis) : redis;
   if (!pub.connected) await pub.connect();
   const sub = await pub.duplicate();
-  const topics = new Set<string>();
+  const topics = new Map<string, TopicSub>();
+
+  const dropIfIdle = (topic: string, entry: TopicSub) => {
+    if (!entry.want && !entry.active && !entry.pending && topics.get(topic) === entry) {
+      topics.delete(topic);
+    }
+  };
 
   await sub.subscribe(`${prefix}:ctrl`, (raw) => {
     try {
@@ -32,21 +45,57 @@ export async function createRedisBridge(
   });
 
   return {
-    async sub(topic, onMsg) {
-      if (topics.has(topic)) return;
-      topics.add(topic);
-      await sub.subscribe(`${prefix}:m:${topic}`, (raw) => {
-        try {
-          const payload = JSON.parse(raw);
-          if (payload.o !== nodeId) onMsg(payload.id, payload.d);
-        } catch {}
-      });
+    sub(topic, onMsg) {
+      let entry = topics.get(topic);
+      if (!entry) {
+        entry = { want: false, active: false, onMsg, tail: Promise.resolve() };
+        topics.set(topic, entry);
+      } else {
+        entry.onMsg = onMsg;
+      }
+      entry.want = true;
+      if (entry.active && !entry.pending) return Promise.resolve();
+      if (!entry.pending) {
+        const cur = entry;
+        const p = cur.tail
+          .catch(() => {})
+          .then(async () => {
+            try {
+              if (!cur.want || cur.active) return;
+              await sub.subscribe(`${prefix}:m:${topic}`, (raw) => {
+                try {
+                  const payload = JSON.parse(raw);
+                  if (payload.o !== nodeId) cur.onMsg(payload.id, payload.d);
+                } catch {}
+              });
+              cur.active = true;
+            } finally {
+              if (cur.pending === p) cur.pending = undefined;
+              dropIfIdle(topic, cur);
+            }
+          });
+        cur.pending = p;
+        cur.tail = p.catch(() => {});
+      }
+      return entry.pending!;
     },
 
-    async unsub(topic) {
-      if (topics.delete(topic)) {
-        await sub.unsubscribe(`${prefix}:m:${topic}`).catch(() => {});
-      }
+    unsub(topic) {
+      const entry = topics.get(topic);
+      if (!entry) return Promise.resolve();
+      entry.want = false;
+      const p = entry.tail
+        .catch(() => {})
+        .then(async () => {
+          if (entry.want) return;
+          if (entry.active) {
+            entry.active = false;
+            await sub.unsubscribe(`${prefix}:m:${topic}`).catch(() => {});
+          }
+          dropIfIdle(topic, entry);
+        });
+      entry.tail = p;
+      return p;
     },
 
     async publish(topic, data, history, fallbackId, idemKey) {
@@ -69,9 +118,14 @@ export async function createRedisBridge(
     },
 
     async replay(topic, since, cap) {
-      const args = [`${prefix}:h:${topic}`, since, "+", "COUNT", String(cap + 1)];
+      const streamKey = `${prefix}:h:${topic}`;
+      if (since === "0-0") {
+        const rows = (await pub.send("XRANGE", [streamKey, "-", "+", "COUNT", "1"])) as StreamRow[] | null;
+        return rows?.length ? null : [];
+      }
+      const args = [streamKey, since, "+", "COUNT", String(cap + 2)];
       const rows = (await pub.send("XRANGE", args)) as StreamRow[] | null;
-      if (!rows?.length || rows[0][0] !== since) return null;
+      if (!rows?.length || rows[0][0] !== since || rows.length > cap + 1) return null;
       return rows.slice(1).map(([id, fields]) => ({ id, d: fields[1] ?? "null" }));
     },
 

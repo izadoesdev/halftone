@@ -1,5 +1,11 @@
 const escapeCss = (value: string) => CSS.escape(value);
 
+export function compareIds(a: string, b: string): number {
+  const [aEpoch, aSeq] = a.split("-");
+  const [bEpoch, bSeq] = b.split("-");
+  return +aEpoch - +bEpoch || +aSeq - +bSeq;
+}
+
 function parseSafeFragment(html: string): DocumentFragment {
   const template = document.createElement("template");
   template.innerHTML = html;
