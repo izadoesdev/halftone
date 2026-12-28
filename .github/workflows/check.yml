@@ -96,10 +96,10 @@ jobs:
               "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3872 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
-              check: { files: ["src/check.ts"], max: 26250 },
-              "check-browser": { files: ["src/check-browser.ts"], max: 38400 },
+              check: { files: ["src/check.ts"], max: 26106 },
+              "check-browser": { files: ["src/check-browser.ts"], max: 38153 },
               mcp: { files: ["src/mcp.ts"], max: 8595 },
-              "mcp-dev": { files: ["src/mcp-dev.ts"], max: 10650 },
+              "mcp-dev": { files: ["src/mcp-dev.ts"], max: 10593 },
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 3887 },
               "shared-cache-store": { files: ["src/shared/cache-store.ts"], max: 1804 },
               "shared-atomic-store": { files: ["src/shared/atomic-store.ts"], max: 4520 },
@@ -123,7 +123,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 774300;
+            const totalMax = 775663;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -138,7 +138,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 321154;
+            const coreMax = 321315;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {

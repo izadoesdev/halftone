@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { publish } from "../src/build";
 import { auditSite } from "../src/check";
 import { auditSiteBrowser } from "../src/check-browser";
 import { dev } from "../src/dev-server";
-import { CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
+import { findChrome } from "./_chrome";
+import { IS_LINUX_CI, rmSafe } from "./_platform";
 
-const HAS_CHROME = !skipIfNoChromium("bloodjet check --browser") && !!CHROMIUM_BIN;
+const HAS_CHROME = Boolean(findChrome()) || IS_LINUX_CI;
 const BJ = JSON.stringify(join(import.meta.dir, "../src/index.tsx"));
 
 let root: string;
@@ -68,7 +68,7 @@ const SVG_400_PATHS = Array.from({ length: 400 }, (_, i) => `<path d="M${i} 0L${
 beforeEach(() => {
   root = join(import.meta.dir, ".site-browser-" + Bun.randomUUIDv7());
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 test.skipIf(!HAS_CHROME)(
   "planted-problem site (~26 bugs): detects movement, CLS, visual, a11y, island, JS-off, safety, dedup, dynamic routes, and screenshots",
