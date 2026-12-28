@@ -15,6 +15,7 @@ import { callAction } from "../src/forms-client";
 import { redirect, unauthorized } from "../src/index";
 import { checkOrigin } from "../src/origin";
 import { start } from "../src/serve";
+import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, skipIfNoRedis } from "./_platform";
 
 let root: string;
@@ -1132,36 +1133,9 @@ describe("Shortest-path <Form>, PRG flash, content-hashed _token, single-flight 
   });
 });
 
-async function openCdp(port: number) {
-  const proc = Bun.spawn(
-    [
-      CHROMIUM_BIN!,
-      "--headless=new",
-      "--no-sandbox",
-      "--disable-gpu",
-      "--disable-dev-shm-usage",
-      `--remote-debugging-port=${port}`,
-      "about:blank",
-    ],
-    { stdout: "ignore", stderr: "ignore" },
-  );
-  let wsUrl = "";
-  for (let i = 0; i < 60; i++) {
-    try {
-      const list = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as any[];
-      const tab = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-      if (tab) {
-        wsUrl = tab.webSocketDebuggerUrl;
-        break;
-      }
-    } catch {}
-    await Bun.sleep(100);
-  }
-  if (!wsUrl) {
-    proc.kill();
-    throw new Error("Chromium CDP failed to start");
-  }
-  const ws = new WebSocket(wsUrl);
+async function openCdp(_port: number) {
+  const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
+  const ws = new WebSocket(await chrome.firstPageWsUrl());
   await new Promise<void>((res, rej) => {
     ws.onopen = () => res();
     ws.onerror = (e) => rej(e);
@@ -1199,8 +1173,7 @@ async function openCdp(port: number) {
     goto,
     async close() {
       ws.close();
-      proc.kill();
-      await proc.exited.catch(() => {});
+      await chrome.close();
     },
   };
 }
