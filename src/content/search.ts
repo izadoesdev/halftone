@@ -1,4 +1,4 @@
-import { decodeEntities } from "../core/markdown";
+import { decodeEntities } from "../seo/markdown";
 import type { ContentEntry } from "./collection";
 
 export type SearchDoc = {
