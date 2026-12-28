@@ -87,6 +87,8 @@ type FixedEntry = {
   methods: Record<string, (req: Request, ci?: ClientInfo) => Response | Promise<Response>>;
   allow?: string;
   page?: boolean;
+  /** A built file no middleware protects. */
+  open?: boolean;
 };
 type DiskEntry = { name: string; path: string; page: boolean };
 type StaticGuard = ReturnType<typeof createStaticGuard>;
@@ -236,7 +238,7 @@ async function registerStaticFiles(
   ) => (req: Request) => Response | Promise<Response>,
 ) {
   const setGet = (path: string, handler: (req: Request) => Response | Promise<Response>) => {
-    fixedMap.set(path, { methods: { GET: guard.wrap(path, handler) } });
+    fixedMap.set(path, { methods: { GET: guard.wrap(path, handler) }, open: !guard.hit(path) });
     if (useNativeRoutes) {
       const nativeHandler = guard.native(path, handler, origin);
       routes[wirePath(path)] = { GET: (req, srv) => nativeHandler(req, srv!) };
@@ -441,11 +443,18 @@ function createHttpDispatcher(
     malformed,
     softRedir,
   );
+  // Bun's own router already answers these on sites small enough to use it.
+  const servesOpenFiles = !useNativeRoutes && !rules.hasAny && !config.basePath;
   return function fetchHttp(rawReq: Request, s?: Bun.Server<unknown>): Response | Promise<Response> {
     if (s) setPeer(rawReq, s);
     const req = s || rawReq.headers.has("host") ? normalizeHostRequest(rawReq, origin) : rawReq;
     if (req instanceof Response) return req;
     if (req !== rawReq) setPeer(req, rawReq);
+    if (servesOpenFiles && isReadMethod(req.method)) {
+      // An exact match on an open file needs no URL parsing, client lookup or middleware.
+      const file = fixedMap.get(pathnameOf(req.url));
+      if (file?.open) return file.methods.GET!(req);
+    }
     const ci = clientFor(req, rawReq, s);
     if (!useNativeRoutes) return dispatchUnified(req, ci);
 

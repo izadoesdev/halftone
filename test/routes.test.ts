@@ -688,3 +688,86 @@ test("folder-level loading.tsx streams for async pages, nearest wins, page loadi
   expect(s3.all).not.toContain("DASH_LOADING");
   expect(s3.all).toContain("CUSTOM_DONE");
 });
+
+test("sites above 256 routes keep middleware, markdown, HEAD, Range, 304, redirects, encoded paths and 405", async () => {
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from ${JSON.stringify(import.meta.dir + "/../src/index.tsx")};
+const pages = Array.from({ length: 270 }, (_, i) => ({
+  path: i === 0 ? "/" : \`/p\${i}/\`,
+  meta: { title: \`Page \${i}\` },
+  body: <main><h1>Page {i}</h1><p>Body for page {i}</p></main>,
+}));
+pages.push({
+  path: "/secret/",
+  meta: { title: "Secret" },
+  body: <main><h1>Top Secret</h1></main>,
+});
+export default {
+  origin: "https://large.example",
+  middleware: {
+    match: ["/secret/", "/secret/*"],
+    handle: (req, _c, next) => (req.headers.get("authorization") === "Bearer ok" ? next() : unauthorized),
+  },
+  pages,
+} satisfies Site;
+`,
+  );
+  await publish(root, { json: true });
+  using srv = await start(root, 0);
+  const base = srv.url;
+
+  // 1. Fast-path unprotected static GET + query string + HEAD + Range + 304
+  const r = await fetch(new URL("/p200/?utm=1", base));
+  expect(r.status).toBe(200);
+  const body = await r.text();
+  expect(body).toContain("Page 200");
+  const etag = r.headers.get("etag")!;
+  expect(etag).toMatch(/^"[^"]+"$/);
+
+  const r304 = await fetch(new URL("/p200/", base), { headers: { "If-None-Match": etag } });
+  expect(r304.status).toBe(304);
+
+  const rHead = await fetch(new URL("/p200/", base), { method: "HEAD" });
+  expect(rHead.status).toBe(200);
+  expect(await rHead.text()).toBe("");
+
+  const rRange = await fetch(new URL("/p200/", base), {
+    headers: { "Accept-Encoding": "identity", Range: "bytes=0-14" },
+  });
+  expect(rRange.status).toBe(206);
+  expect(await rRange.text()).toBe("<!doctype html>");
+
+  // 2. Markdown twin explicit + Accept: text/markdown negotiation
+  const rMd = await fetch(new URL("/p200.md", base));
+  expect(rMd.status).toBe(200);
+  expect(await rMd.text()).toContain("Page 200");
+  const rNeg = await fetch(new URL("/p200/", base), { headers: { Accept: "text/markdown" } });
+  expect(rNeg.status).toBe(200);
+  expect(rNeg.headers.get("content-type")).toContain("text/markdown");
+
+  // 3. Trailing-slash redirect, percent-encoded path, and 405 still fall through to unified dispatcher
+  const rRedir = await fetch(new URL("/p200", base), { redirect: "manual" });
+  expect(rRedir.status).toBe(308);
+  expect(rRedir.headers.get("location")).toBe("/p200/");
+
+  const rEnc = await fetch(new URL("/%70200/", base));
+  expect(rEnc.status).toBe(200);
+  expect(await rEnc.text()).toContain("Page 200");
+
+  const rPost = await fetch(new URL("/p200/", base), { method: "POST" });
+  expect(rPost.status).toBe(405);
+
+  const badHost = await fetch(new URL("/p200/", base), { headers: { Host: "bad host" } });
+  expect(badHost.status).toBe(400);
+
+  // 4. Middleware-protected static page always runs its middleware
+  const rDenied = await fetch(new URL("/secret/", base));
+  expect(rDenied.status).toBe(401);
+  for (const path of ["/secret/?a=1", "/%73ecret/", "/secret.md", "/secret/index.html"]) {
+    expect(await (await fetch(new URL(path, base))).text(), path).not.toContain("Top Secret");
+  }
+  const rAllowed = await fetch(new URL("/secret/", base), { headers: { Authorization: "Bearer ok" } });
+  expect(rAllowed.status).toBe(200);
+  expect(await rAllowed.text()).toContain("Top Secret");
+});
