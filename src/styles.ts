@@ -318,11 +318,17 @@ export async function resolveCssImport(specifier: string, baseDir: string): Prom
       const { exports, style } = await manifest.json();
       const target = findStyle(exports?.["." + subpath]) ?? (subpath ? undefined : findStyle([exports?.style, style]));
       if (target) return Bun.resolveSync(join(root, target), dir);
-      throw new Error(`Could not find CSS for "${specifier}" in the installed package`);
+      break;
     }
     if (dir === dirname(dir)) break;
   }
-  return Bun.resolveSync(specifier, baseDir);
+  for (const id of [specifier, `${specifier}.css`]) {
+    try {
+      const file = Bun.resolveSync(id, baseDir);
+      if (file.endsWith(".css")) return file;
+    } catch {}
+  }
+  throw new Error(`Could not find CSS for "${specifier}". Check the import and that its package is installed`);
 }
 
 /** Bun.resolveSync ignores the `style` export condition, so pick it from the package's own exports. */

@@ -1200,7 +1200,13 @@ test("Tailwind stylesheets import package CSS through the style condition, style
       "d.css",
     );
     await pkg("node_modules/field", { main: "x.js", style: "f.css" }, "f.css", "x.js");
-    await pkg("node_modules/plain", { main: "x.js" }, "index.css", "x.js");
+    await pkg("node_modules/plain", { main: "x.js" }, "index.css", "theme.css", "x.js");
+    await pkg("node_modules/main", { main: "css/m.css" }, "css/m.css");
+    await pkg(
+      "node_modules/themes",
+      { exports: { "./*": { style: "./src/*.css", import: "./src/*.css" } } },
+      "src/red.css",
+    );
     await pkg("node_modules/scripts", { main: "x.js" }, "x.js");
     await pkg("packages/linked", { exports: { ".": { style: "./l.css" } } }, "l.css");
     linkDirSync(join(root, "packages/linked"), join(root, "node_modules/linked"));
@@ -1213,9 +1219,12 @@ test("Tailwind stylesheets import package CSS through the style condition, style
     expect(await find("@scope/dot")).toBe("node_modules/@scope/dot/d.css");
     expect(await find("field")).toBe("node_modules/field/f.css");
     expect(await find("plain")).toBe("node_modules/plain/index.css");
+    expect(await find("plain/theme")).toBe("node_modules/plain/theme.css");
+    expect(await find("main")).toBe("node_modules/main/css/m.css");
+    expect(await find("themes/red")).toBe("node_modules/themes/src/red.css");
     expect(await find("linked")).toBe("packages/linked/l.css");
-    await expect(find("scripts")).rejects.toThrow('Could not find CSS for "scripts" in the installed package');
-    await expect(find("missing")).rejects.toThrow("Cannot find");
+    await expect(find("scripts")).rejects.toThrow('Could not find CSS for "scripts"');
+    await expect(find("missing")).rejects.toThrow('Could not find CSS for "missing"');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
