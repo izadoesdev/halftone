@@ -1678,7 +1678,7 @@ test("dev createContext rewrite emits plain JS for .mjs files and linked workspa
     resolve(dir, "ctx.mjs"),
     ['import { createContext } from "preact";', 'export const LocalCtx = createContext("mjs-ctx");'].join("\n"),
   );
-  symlinkSync(pkgDir, resolve(dir, "linked-pkg"), "dir");
+  symlinkSync(pkgDir, resolve(dir, "linked-pkg"), process.platform === "win32" ? "junction" : "dir");
   const makeIsle = (tag: string) =>
     [
       'import { createContext } from "preact";',

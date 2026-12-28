@@ -82,8 +82,10 @@ export function inputChanges(root: string, getDistDir?: () => string) {
             /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i.test(name)
           )
             continue;
-          const isChildDir = entry.isDirectory();
           const child = path + "/" + name;
+          const isChildDir =
+            entry.isDirectory() ||
+            (entry.isSymbolicLink() && !!statSync(child, { throwIfNoEntry: false })?.isDirectory());
           const ignoredRootDir =
             path === root && (name === "dist" || name === ".vercel" || name.startsWith(".bloodjet-"));
           if (isChildDir && (child.replaceAll("\\", "/") === distPath || ignoredRootDir)) continue;
