@@ -323,6 +323,7 @@ test("bloodjet check: deliberate OG title/desc allowed, og:url mismatch/dangling
         {
           path: "/custom-og/",
           meta: {
+            jsonLd: webSite({ name: "Studio", url: origin, publisher: ref(origin + "/live/#studio") }),
             title: "Custom OG Page",
             description: "Regular search description.",
             openGraph: { title: "Short Share Title", description: "Punchy social share copy." },

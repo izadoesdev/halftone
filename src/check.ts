@@ -947,9 +947,15 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
   }
 
+  // Live pages have no built HTML, so entities they define are unknown here.
+  const liveRes = (site?.pages ?? []).filter((pg) => pg.render).map((pg) => toRouteRe(pg.path));
+  const onLivePage = (id: string) => {
+    const path = id.startsWith("#") ? null : URL.parse(id, origin ?? "http://localhost")?.pathname;
+    return !!path && liveRes.some((re) => re.test(stripBase(path)));
+  };
   for (const p of pages) {
     for (const [id, ln] of p.ldRefs) {
-      if (!definedLd.has(id) && (/^[#/]/.test(id) || (!!origin && id.startsWith(origin)))) {
+      if (!definedLd.has(id) && !onLivePage(id) && (/^[#/]/.test(id) || (!!origin && id.startsWith(origin)))) {
         push(
           "broken-jsonld-ref",
           "error",
