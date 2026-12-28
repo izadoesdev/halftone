@@ -1,4 +1,4 @@
-import { attr, attrEnum, attrStyle, escapeHtml, type TplOp } from "../core/jsx-runtime";
+import { attr, attrEnum, attrStyle, escapeHtml, type TplOp, unwrapSignal } from "../core/jsx-runtime";
 import type { CapturedHooks, RenderOutput } from "./ssr-hooks";
 
 const FUSED_TPL = new WeakMap<readonly string[], { ops: readonly TplOp[]; chunks: readonly string[] | null }>();
@@ -98,6 +98,17 @@ export function renderTplFull(
       continue;
     }
     const value = exprs[i];
+    if (op === 3) {
+      const u = value !== null && typeof value === "object" ? unwrapSignal(value) : value;
+      text += (u ?? "") + tail;
+      continue;
+    }
+    if (op === 2) {
+      const u =
+        value !== null && typeof value === "object" ? (unwrapSignal(value) as { __html?: unknown } | null) : null;
+      text += (u?.__html ?? "") + tail;
+      continue;
+    }
     if (typeof op === "string") {
       text += formatTplOp(op, value) + tail;
       continue;
@@ -171,6 +182,15 @@ function fastPrim(v: unknown): string | null {
 function fastSlot(op: TplOp, v: unknown): string | null {
   if (op === 0) return fastPrim(v);
   if (op === 1) return "";
+  if (op === 3) return typeof v === "string" ? v : v == null ? "" : null;
+  if (op === 2) {
+    if (v == null) return "";
+    if (typeof v === "object") {
+      const u = unwrapSignal(v) as { __html?: unknown } | null;
+      return typeof u?.__html === "string" ? u.__html : u?.__html == null ? "" : null;
+    }
+    return "";
+  }
   if (typeof v === "string") return v.length > 0 ? escapeHtml(v) : null;
   if (typeof v === "number" || typeof v === "bigint") return "" + v;
   return null;
@@ -181,7 +201,7 @@ export function renderTplPrim(strings: readonly string[], exprs?: unknown[], ops
   const elen = exprs.length;
   if (elen > 6 || strings.length !== elen + 1) return null;
   const tail = exprs[elen - 1];
-  if (tail !== null && typeof tail === "object" && (!ops || ops[elen - 1] !== 1)) return null;
+  if (tail !== null && typeof tail === "object" && (!ops || (ops[elen - 1] !== 1 && ops[elen - 1] !== 2))) return null;
   if (!ops) {
     const p0 = fastPrim(exprs[0]);
     if (p0 === null) return null;

@@ -149,7 +149,7 @@ export function expr(raw: unknown): unknown {
 export const VNODE_SYMBOL = Symbol.for("pv");
 let vnodeCounter = 0;
 
-export type TplOp = 0 | 1 | string;
+export type TplOp = 0 | 1 | 2 | 3 | string;
 export type TplMaterializer = (exprs?: unknown[]) => VNode;
 
 function materializeTpl(node: TplVNode): VNode {

@@ -646,3 +646,57 @@ test("lazy TplVNode materializes identically across every JS shape, preserves ke
       .catch(() => {});
   }
 });
+
+test("precompiles dangerouslySetInnerHTML into raw template slots with exact SSR and lazy materialization", async () => {
+  const { renderServer } = await import("../src/render/ssr");
+  const src = `
+    export const lit = () => <div class="raw" dangerouslySetInnerHTML={{ __html: "<b>ok</b>" }} />;
+    export const dyn = (html: string) => (
+      <section>
+        <h2>Title</h2>
+        <p dangerouslySetInnerHTML={{ __html: html }} />
+      </section>
+    );
+    export const obj = (raw: { __html?: string } | undefined) => <div dangerouslySetInnerHTML={raw} />;
+    export const nested = (a: string, b: string) => (
+      <article>
+        <p dangerouslySetInnerHTML={{ __html: a }} />
+        <p dangerouslySetInnerHTML={{ __html: b }} />
+      </article>
+    );
+  `;
+  const compiled = precompileJsx(src, true);
+  expect(compiled).not.toBeNull();
+  expect(compiled!).toContain("__bj_t(");
+
+  const tmpMod = `${import.meta.dir}/.tmp-precompile-raw-${Bun.randomUUIDv7()}.ts`;
+  await Bun.write(tmpMod, compiled!);
+  try {
+    const mod = await import(tmpMod);
+    expect(String(renderServer(mod.lit(), undefined, true))).toBe(`<div class="raw"><b>ok</b></div>`);
+    expect(String(renderServer(mod.dyn("<em>hi &amp; bye</em>"), undefined, true))).toBe(
+      `<section><h2>Title</h2><p><em>hi &amp; bye</em></p></section>`,
+    );
+    expect(String(renderServer(mod.obj({ __html: "<span>x</span>" }), undefined, true))).toBe(
+      `<div><span>x</span></div>`,
+    );
+    expect(String(renderServer(mod.obj(undefined), undefined, true))).toBe(`<div></div>`);
+    expect(String(renderServer(mod.obj({}), undefined, true))).toBe(`<div></div>`);
+    expect(String(renderServer(mod.nested("<i>1</i>", "<b>2</b>"), undefined, true))).toBe(
+      `<article><p><i>1</i></p><p><b>2</b></p></article>`,
+    );
+
+    const node = mod.lit();
+    expect(node.type).toBe("div");
+    expect(node.props.class).toBe("raw");
+    expect(node.props.dangerouslySetInnerHTML).toEqual({ __html: "<b>ok</b>" });
+
+    const objNode = mod.obj({ __html: "<u>m</u>" });
+    expect(objNode.type).toBe("div");
+    expect(objNode.props.dangerouslySetInnerHTML).toEqual({ __html: "<u>m</u>" });
+  } finally {
+    await Bun.file(tmpMod)
+      .delete()
+      .catch(() => {});
+  }
+});

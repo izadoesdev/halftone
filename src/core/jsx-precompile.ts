@@ -218,8 +218,14 @@ class Compiler {
     let hasDefaultValue = false;
     let hasChecked = false;
     let hasDefaultChecked = false;
+    let hasRawHtml = false;
     for (const { key } of entries) {
-      if (key === "dangerouslySetInnerHTML" || key === "children") return null;
+      if (key === "children") return null;
+      if (key === "dangerouslySetInnerHTML") {
+        if (hasRawHtml) return null;
+        hasRawHtml = true;
+        continue;
+      }
       if (
         key === "panose1" ||
         (/[A-Z]/.test(key) && SVG_CAMEL.test(key) && !HTML_LOWER.test(key) && !XML_NS.test(key))
@@ -236,6 +242,7 @@ class Compiler {
     if ((hasValue && hasDefaultValue) || (hasChecked && hasDefaultChecked)) return null;
 
     const isVoid = VOID_TAGS.has(tag);
+    if (hasRawHtml && (isVoid || childArgs.length > 0)) return null;
     if (isVoid && childArgs.length > 0) {
       for (const child of childArgs) {
         const lit = parseStaticLiteral(child);
@@ -245,6 +252,7 @@ class Compiler {
 
     let keySrc: string | undefined;
     let refSrc: string | undefined;
+    let rawHtmlSrc: string | undefined;
     const matProps: string[] = [];
 
     appendStatic(buf, "<" + tag);
@@ -255,6 +263,10 @@ class Compiler {
       }
       if (isRoot && key === "ref") {
         refSrc = this.transformCode(valSrc, false, true);
+        continue;
+      }
+      if (key === "dangerouslySetInnerHTML") {
+        rawHtmlSrc = valSrc;
         continue;
       }
       const mapped = mapHtmlAttrName(key, hasFor, hasClass);
@@ -289,16 +301,35 @@ class Compiler {
       }
     }
 
-    const propsCode = matProps.length ? `{ ${matProps.join(", ")} }` : "null";
     if (isVoid) {
+      const propsCode = matProps.length ? `{ ${matProps.join(", ")} }` : "null";
       appendStatic(buf, "/>");
       return { mat: `__bj_h(${JSON.stringify(tag)}, ${propsCode})`, keySrc, refSrc };
     }
 
     appendStatic(buf, ">");
     const matChildren: string[] = [];
-    for (const child of childArgs) matChildren.push(this.emitChild(child, buf));
+    if (rawHtmlSrc !== undefined) {
+      const rawEntries = parsePropsObject(rawHtmlSrc);
+      if (rawEntries && rawEntries.length === 1 && rawEntries[0]!.key === "__html") {
+        const htmlExpr = rawEntries[0]!.valSrc;
+        const lit = parseStaticLiteral(htmlExpr);
+        if (lit.ok && typeof lit.value === "string") {
+          appendStatic(buf, lit.value);
+          matProps.push(`"dangerouslySetInnerHTML": { __html: ${htmlExpr} }`);
+        } else {
+          const idx = addSlot(buf, this.transformCode(htmlExpr, false, false), 3);
+          matProps.push(`"dangerouslySetInnerHTML": { __html: e[${idx}] }`);
+        }
+      } else {
+        const idx = addSlot(buf, this.transformCode(rawHtmlSrc, false, false), 2);
+        matProps.push(`"dangerouslySetInnerHTML": e[${idx}]`);
+      }
+    } else {
+      for (const child of childArgs) matChildren.push(this.emitChild(child, buf));
+    }
     appendStatic(buf, "</" + tag + ">");
+    const propsCode = matProps.length ? `{ ${matProps.join(", ")} }` : "null";
     const mat = matChildren.length
       ? `__bj_h(${JSON.stringify(tag)}, ${propsCode}, ${matChildren.join(", ")})`
       : `__bj_h(${JSON.stringify(tag)}, ${propsCode})`;
