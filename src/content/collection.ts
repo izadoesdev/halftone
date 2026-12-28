@@ -1,8 +1,8 @@
 import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { h, type ComponentChildren, type ComponentType } from "preact";
-import type { FeedItem } from "../seo/feeds";
 import type { Page } from "../index";
+import type { FeedItem } from "../seo/feeds";
 import { inferTextDir, type Metadata } from "../seo/seo";
 import type { ComponentsMap, MdxHook } from "./mdx";
 import {
@@ -132,6 +132,11 @@ const getCache = () => ((globalThis as Record<symbol, Map<string, CacheRecord>>)
 const compact = <T extends Rec>(obj: T) =>
   Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
 
+function strField(data: Rec, ...keys: string[]): string | undefined {
+  for (const key of keys) if (typeof data[key] === "string") return data[key] as string;
+  return undefined;
+}
+
 function toIsoDate(value: unknown): string | undefined {
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
   if (typeof value !== "string" || !value.trim()) return undefined;
@@ -147,6 +152,106 @@ function pickDate(data: Rec, keys: readonly string[]): string | undefined {
     if (iso) return iso;
   }
   return undefined;
+}
+
+function entryUrl(basePath: string, slug: string): string {
+  const cleanSlug = slug.replace(/^\/+|\/+$/g, "");
+  const rawPath =
+    !cleanSlug || cleanSlug === "index"
+      ? basePath || "/"
+      : `${basePath}/${cleanSlug.endsWith("/index") ? cleanSlug.slice(0, -6) : cleanSlug}`;
+  return rawPath === "/" ? "/" : `${rawPath}/`;
+}
+
+function buildFeedMeta<T>(entry: ContentEntry<T>): Omit<FeedItem, "url"> | undefined {
+  const data = entry.data as Rec;
+  const published = pickDate(data, PUB_KEYS);
+  if (data.noindex || !published) return undefined;
+  return compact({
+    title: strField(data, "title") ?? entry.slug,
+    date: published,
+    updated: pickDate(data, MOD_KEYS),
+    description: strField(data, "description", "summary"),
+    author: strField(data, "author"),
+    categories: Array.isArray(data.tags) ? data.tags.map(String) : undefined,
+  }) as Omit<FeedItem, "url">;
+}
+
+function buildCollectionPage<T>(
+  entry: ContentEntry<T>,
+  imgCtx: { rootDir: string; contentDir?: string; allowOutsideImages?: boolean },
+  render?: PageBuilder<T>,
+): Page {
+  const data = entry.data as Rec;
+  const title = strField(data, "title");
+  const description = strField(data, "description", "summary");
+  const lang = strField(data, "lang");
+  const rawDir = strField(data, "dir");
+  const dirAttr =
+    rawDir === "ltr" || rawDir === "rtl" || rawDir === "auto" ? rawDir : lang ? inferTextDir(lang) : undefined;
+  const pub = pickDate(data, PUB_KEYS);
+  const mod = pickDate(data, MOD_KEYS);
+  const tags = Array.isArray(data.tags) ? data.tags.map(String) : undefined;
+  const author = strField(data, "author");
+  const rawCover = strField(data, "image", "ogImage");
+  const cover = rawCover
+    ? resolveLocalImage(rawCover, {
+        filePath: entry.filePath,
+        fileDir: entry.filePath.startsWith("external:") ? undefined : dirname(entry.filePath),
+        ...imgCtx,
+        line: 1,
+      }).url
+    : undefined;
+  const hidden = entry.draft || Boolean(data.noindex);
+  const feed = buildFeedMeta(entry);
+  const og =
+    pub || mod || tags || author || cover
+      ? compact({
+          type: pub ? "article" : "website",
+          publishedTime: pub,
+          modifiedTime: mod,
+          tags,
+          authors: author ? [author] : undefined,
+          images: cover ? [cover] : undefined,
+        })
+      : undefined;
+  const baseMeta = compact({
+    title,
+    description,
+    lang,
+    dir: dirAttr,
+    canonical: strField(data, "canonical", "canonicalURL"),
+    robots: hidden ? { index: false } : undefined,
+    openGraph: og,
+  }) as Metadata;
+  const mdCopy = entry.filePath.endsWith(".mdx")
+    ? undefined
+    : title && !/^#\s/m.test(entry.body)
+      ? `# ${title}\n\n${entry.body}`
+      : entry.body;
+  const imgs =
+    entry.body.includes("![") || entry.body.includes("<img")
+      ? entry.images.filter((u) => !u.startsWith("./") && !u.startsWith("data:"))
+      : [];
+  const defaults: Page = {
+    path: entry.url,
+    meta: baseMeta,
+    sitemap: hidden ? false : compact({ lastmod: entry.lastmod, images: imgs.length ? imgs : undefined }),
+    markdown: hidden ? false : mdCopy,
+    llms: hidden ? false : description ? { description } : undefined,
+    feed: hidden || !feed ? false : feed,
+    body: h("article", dirAttr ? { dir: dirAttr } : null, h(entry.Content, {})),
+  };
+  const custom = render?.({ entry, Content: entry.Content });
+  if (!custom) return defaults;
+  const mergedOg =
+    custom.meta?.openGraph === false
+      ? false
+      : og || custom.meta?.openGraph
+        ? { ...(og ?? {}), ...(custom.meta?.openGraph ?? {}) }
+        : undefined;
+  const meta: Metadata = custom.meta ? { ...baseMeta, ...custom.meta, openGraph: mergedOg } : baseMeta;
+  return { ...defaults, ...custom, meta };
 }
 
 async function validateData<T>(
@@ -167,10 +272,10 @@ async function validateData<T>(
   if (!res.issues) return res.value;
   const errors: Record<string, string[]> = {};
   const formErrors: string[] = [];
-  for (const iss of res.issues) {
-    const key = iss.path?.map((p) => String(typeof p === "object" && p && "key" in p ? p.key : p)).join(".") ?? "";
-    if (!key || FORBIDDEN_KEYS.has(key)) formErrors.push(iss.message);
-    else (errors[key] ??= []).push(iss.message);
+  for (const issue of res.issues) {
+    const key = issue.path?.map((p) => String(typeof p === "object" && p && "key" in p ? p.key : p)).join(".") ?? "";
+    if (!key || FORBIDDEN_KEYS.has(key)) formErrors.push(issue.message);
+    else (errors[key] ??= []).push(issue.message);
   }
   throw new ContentValidationError(filePath, slug, errors, formErrors);
 }
@@ -186,21 +291,17 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
   if (!options.dir && !options.load) throw new Error("defineCollection requires `dir` or `load`.");
   const rootDir = resolve(options.root ?? getBuildCtx()?.root ?? process.cwd());
   const contentDir = options.dir ? resolve(rootDir, options.dir) : undefined;
+  const imgCtx = { rootDir, contentDir, allowOutsideImages: options.allowOutsideImages };
   const pattern = options.glob ?? "**/*.{md,mdx}";
   const excludes = (options.exclude ?? []).map((p) => new Bun.Glob(p));
   const basePath = (options.basePath ?? "").replace(/\/+$/, "");
   const draftsMode = options.drafts ?? "dev";
 
-  const wantDrafts = (o?: { includeDrafts?: boolean }) =>
-    o?.includeDrafts ?? (draftsMode === "include" || (draftsMode === "dev" && Boolean(getBuildCtx()?.dev)));
+  const wantDrafts = (opts?: { includeDrafts?: boolean }) =>
+    opts?.includeDrafts ?? (draftsMode === "include" || (draftsMode === "dev" && Boolean(getBuildCtx()?.dev)));
 
   let mdxPromise: Promise<typeof import("./mdx")> | undefined;
   const loadMdx = () => (mdxPromise ??= import("./mdx"));
-
-  function strField(data: Rec, ...keys: string[]): string | undefined {
-    for (const k of keys) if (typeof data[k] === "string") return data[k] as string;
-    return undefined;
-  }
 
   async function createEntry(
     slug: string,
@@ -219,9 +320,7 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
       math: options.math,
       filePath,
       fileDir,
-      contentDir,
-      rootDir,
-      allowOutsideImages: options.allowOutsideImages,
+      ...imgCtx,
       lineOffset: bodyLine,
     };
 
@@ -252,16 +351,10 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
       return rendered;
     };
 
-    const cleanSlug = slug.replace(/^\/+|\/+$/g, "");
-    const rawPath =
-      !cleanSlug || cleanSlug === "index"
-        ? basePath || "/"
-        : `${basePath}/${cleanSlug.endsWith("/index") ? cleanSlug.slice(0, -6) : cleanSlug}`;
-
     return {
       id: slug,
       slug,
-      url: rawPath === "/" ? "/" : `${rawPath}/`,
+      url: entryUrl(basePath, slug),
       filePath,
       data,
       body,
@@ -289,26 +382,20 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
 
   async function readLocal(rel: string): Promise<ContentEntry<T>> {
     const filePath = join(contentDir!, rel);
-    const st = statSync(filePath, { bigint: true });
+    const { ino, size, mtimeNs, ctimeNs } = statSync(filePath, { bigint: true });
     const cache = getCache();
     let hit = cache.get(filePath);
-    if (
-      !hit ||
-      hit.ino !== st.ino ||
-      hit.size !== st.size ||
-      hit.mtimeNs !== st.mtimeNs ||
-      hit.ctimeNs !== st.ctimeNs
-    ) {
+    if (!hit || hit.ino !== ino || hit.size !== size || hit.mtimeNs !== mtimeNs || hit.ctimeNs !== ctimeNs) {
       const parsed = parseFrontmatter(await Bun.file(filePath).text(), filePath);
       hit = {
-        ino: st.ino,
-        size: st.size,
-        mtimeNs: st.mtimeNs,
-        ctimeNs: st.ctimeNs,
+        ino,
+        size,
+        mtimeNs,
+        ctimeNs,
         data: parsed.data,
         body: parsed.body,
         bodyLine: parsed.bodyLine,
-        lastmod: new Date(Number(st.mtimeNs / 1_000_000n)).toISOString(),
+        lastmod: new Date(Number(mtimeNs / 1_000_000n)).toISOString(),
       };
       cache.set(filePath, hit);
     }
@@ -324,8 +411,8 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
       hit.schema = options.schema;
       hit.validated = data;
     }
-    const d = data as Rec;
-    const lastmod = pickDate(d, MOD_KEYS) ?? pickDate(d, PUB_KEYS) ?? hit.lastmod;
+    const record = data as Rec;
+    const lastmod = pickDate(record, MOD_KEYS) ?? pickDate(record, PUB_KEYS) ?? hit.lastmod;
     return createEntry(slug, filePath, data, hit.body, hit.bodyLine, lastmod, dirname(filePath));
   }
 
@@ -356,8 +443,8 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
         const raw = item.data ?? {};
         assertSafeObject(raw, filePath);
         const data = await validateData(options.schema, raw, filePath, slug);
-        const d = data as Rec;
-        const lastmod = toIsoDate(item.lastmod) ?? pickDate(d, MOD_KEYS) ?? pickDate(d, PUB_KEYS);
+        const record = data as Rec;
+        const lastmod = toIsoDate(item.lastmod) ?? pickDate(record, MOD_KEYS) ?? pickDate(record, PUB_KEYS);
         add(await createEntry(slug, filePath, data, item.body ?? "", 1, lastmod));
       }
     }
@@ -365,25 +452,11 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
     return entries.sort((a, b) => a.slug.localeCompare(b.slug));
   }
 
-  function feedMeta(entry: ContentEntry<T>): Omit<FeedItem, "url"> | undefined {
-    const d = entry.data as Rec;
-    const pub = pickDate(d, PUB_KEYS);
-    if (d.noindex || !pub) return undefined;
-    return compact({
-      title: strField(d, "title") ?? entry.slug,
-      date: pub,
-      updated: pickDate(d, MOD_KEYS),
-      description: strField(d, "description", "summary"),
-      author: strField(d, "author"),
-      categories: Array.isArray(d.tags) ? d.tags.map(String) : undefined,
-    }) as Omit<FeedItem, "url">;
-  }
-
   return {
-    all: (o) => loadAll(wantDrafts(o)),
+    all: (opts) => loadAll(wantDrafts(opts)),
 
-    async get(slug, o) {
-      const inc = wantDrafts(o);
+    async get(slug, opts) {
+      const includeDrafts = wantDrafts(opts);
       const target = slug.replace(/^\/+|\/+$/g, "");
       if (contentDir && !target.includes("..") && !options.slug) {
         for (const ext of [".md", ".mdx"]) {
@@ -391,91 +464,18 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
           const isFile = statSync(join(contentDir, rel), { throwIfNoEntry: false })?.isFile();
           if (isFile && !excludes.some((g) => g.match(rel))) {
             const entry = await readLocal(rel);
-            if (entry.slug === target) return inc || !entry.draft ? entry : undefined;
+            if (entry.slug === target) return includeDrafts || !entry.draft ? entry : undefined;
           }
         }
       }
-      return (await loadAll(inc)).find((e) => e.slug === target);
+      return (await loadAll(includeDrafts)).find((e) => e.slug === target);
     },
 
-    filter: async (pred, o) => (await loadAll(wantDrafts(o))).filter(pred),
+    filter: async (pred, opts) => (await loadAll(wantDrafts(opts))).filter(pred),
 
-    async pages(render, o) {
-      const items = await loadAll(wantDrafts(o));
-      return items.map((entry) => {
-        const d = entry.data as Rec;
-        const title = strField(d, "title");
-        const description = strField(d, "description", "summary");
-        const lang = strField(d, "lang");
-        const rawDir = strField(d, "dir");
-        const dirAttr =
-          rawDir === "ltr" || rawDir === "rtl" || rawDir === "auto" ? rawDir : lang ? inferTextDir(lang) : undefined;
-        const pub = pickDate(d, PUB_KEYS);
-        const mod = pickDate(d, MOD_KEYS);
-        const tags = Array.isArray(d.tags) ? d.tags.map(String) : undefined;
-        const author = strField(d, "author");
-        const rawCover = strField(d, "image", "ogImage");
-        const cover = rawCover
-          ? resolveLocalImage(rawCover, {
-              filePath: entry.filePath,
-              fileDir: entry.filePath.startsWith("external:") ? undefined : dirname(entry.filePath),
-              contentDir,
-              rootDir,
-              allowOutsideImages: options.allowOutsideImages,
-              line: 1,
-            }).url
-          : undefined;
-        const hidden = entry.draft || Boolean(d.noindex);
-        const feed = feedMeta(entry);
-        const og =
-          pub || mod || tags || author || cover
-            ? compact({
-                type: pub ? "article" : "website",
-                publishedTime: pub,
-                modifiedTime: mod,
-                tags,
-                authors: author ? [author] : undefined,
-                images: cover ? [cover] : undefined,
-              })
-            : undefined;
-        const baseMeta = compact({
-          title,
-          description,
-          lang,
-          dir: dirAttr,
-          canonical: strField(d, "canonical", "canonicalURL"),
-          robots: hidden ? { index: false } : undefined,
-          openGraph: og,
-        }) as Metadata;
-        const mdCopy = entry.filePath.endsWith(".mdx")
-          ? undefined
-          : title && !/^#\s/m.test(entry.body)
-            ? `# ${title}\n\n${entry.body}`
-            : entry.body;
-        const imgs =
-          entry.body.includes("![") || entry.body.includes("<img")
-            ? entry.images.filter((u) => !u.startsWith("./") && !u.startsWith("data:"))
-            : [];
-        const defaults: Page = {
-          path: entry.url,
-          meta: baseMeta,
-          sitemap: hidden ? false : compact({ lastmod: entry.lastmod, images: imgs.length ? imgs : undefined }),
-          markdown: hidden ? false : mdCopy,
-          llms: hidden ? false : description ? { description } : undefined,
-          feed: hidden || !feed ? false : feed,
-          body: h("article", dirAttr ? { dir: dirAttr } : null, h(entry.Content, {})),
-        };
-        const custom = render?.({ entry, Content: entry.Content });
-        if (!custom) return defaults;
-        const mergedOg =
-          custom.meta?.openGraph === false
-            ? false
-            : og || custom.meta?.openGraph
-              ? { ...(og ?? {}), ...(custom.meta?.openGraph ?? {}) }
-              : undefined;
-        const meta: Metadata = custom.meta ? { ...baseMeta, ...custom.meta, openGraph: mergedOg } : baseMeta;
-        return { ...defaults, ...custom, meta };
-      });
+    async pages(render, opts) {
+      const items = await loadAll(wantDrafts(opts));
+      return items.map((entry) => buildCollectionPage(entry, imgCtx, render));
     },
 
     async feedItems(map) {
@@ -485,7 +485,7 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
           const item = map(entry);
           if (item) out.push(item);
         } else {
-          const rec = feedMeta(entry);
+          const rec = buildFeedMeta(entry);
           if (rec) out.push({ ...rec, url: entry.url });
         }
       }
