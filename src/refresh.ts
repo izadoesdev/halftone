@@ -98,35 +98,42 @@ async function enhanceVersions(clients: Client[], metafile: Bun.BuildMetafile, a
   );
 }
 
-/** Rewrite a real module-top-level `export default function Name` without matching strings, regexes, comments, or JSX text. */
-function rewriteDefaultFunction(source: string, loader: "tsx" | "jsx") {
-  if (!new Bun.Transpiler({ loader }).scan(source).exports.includes("default")) return source;
-  let lineStart = true,
-    brace = 0,
+const refreshTranspilers = new Map<string, Bun.Transpiler>();
+function getRefreshTranspiler(loader: "tsx" | "jsx" | "ts" | "js") {
+  let t = refreshTranspilers.get(loader);
+  if (!t) {
+    t = new Bun.Transpiler({
+      loader,
+      target: "browser",
+      ...(loader === "tsx" || loader === "jsx"
+        ? { tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } } }
+        : {}),
+    });
+    refreshTranspilers.set(loader, t);
+  }
+  return t;
+}
+
+/** Rewrite a top-level `export default [async] function Name` on transpiled JS (no JSX or TS syntax left). */
+function rewriteDefaultFunction(source: string) {
+  let brace = 0,
     paren = 0,
     prevTok = "";
   for (let i = 0; i < source.length; ) {
     const ch = source[i];
-    if (lineStart && brace === 0 && paren === 0 && ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
-      const m = /^export default (function ([A-Za-z_$][\w$]*))/.exec(source.slice(i));
+    if (brace === 0 && paren === 0 && ch === "e" && (i === 0 || prevTok === ";" || prevTok === "}" || prevTok === "")) {
+      const m = /^export\s+default\s+((?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*))/.exec(source.slice(i));
       if (m) return source.slice(0, i) + m[1] + source.slice(i + m[0].length) + `\nexport { ${m[2]} as default };`;
     }
     const step = scanNonPunct(source, i, source.length, prevTok);
     if (step) {
-      const [nextI, nextTok] = step;
-      lineStart =
-        ch === "\n" ||
-        (ch === "/" && source[i + 1] === "*" && source.slice(i, nextI).includes("\n")) ||
-        (lineStart && (ch === " " || ch === "\t" || ch === "\r"));
-      i = nextI;
-      prevTok = nextTok;
+      [i, prevTok] = step;
       continue;
     }
     if (ch === "{") brace++;
     else if (ch === "}" && brace > 0) brace--;
     else if (ch === "(") paren++;
     else if (ch === ")" && paren > 0) paren--;
-    lineStart = false;
     prevTok = source[i++];
   }
   return source;
@@ -295,12 +302,21 @@ export async function refreshBundle(
             const raw = assets[path] ?? assets[p] ?? (await Bun.file(path).text());
             const isJsx = /\.[jt]sx$/.test(path);
             const isTs = /\.m?tsx?$|\.cts$/.test(path);
-            let contents = raw;
-            if (isJsx) contents = rewriteDefaultFunction(contents, isTs ? "tsx" : "jsx");
-            contents = rewriteCreateContext(contents, slash(relative(root, path)));
-            if (contents === raw) return;
-            const loader = isJsx ? (isTs ? "tsx" : "jsx") : isTs ? "ts" : "js";
-            return { contents, loader };
+            const maybeDefault = isJsx && raw.includes("export");
+            const maybeCtx = raw.includes("createContext");
+            if (!maybeDefault && !maybeCtx) return;
+            const srcLoader = isJsx ? (isTs ? "tsx" : "jsx") : isTs ? "ts" : "js";
+            const tr = getRefreshTranspiler(srcLoader);
+            const hasDefault = maybeDefault && tr.scan(raw).exports.includes("default");
+            if (!hasDefault && !maybeCtx) return;
+            const lowered = tr.transformSync(raw);
+            let contents = hasDefault ? rewriteDefaultFunction(lowered) : lowered;
+            if (maybeCtx) contents = rewriteCreateContext(contents, slash(relative(root, path)));
+            if (contents === lowered) return;
+            if (isJsx && (contents.includes("__bj_h(") || contents.includes("__bj_f"))) {
+              contents = `import { h as __bj_h, Fragment as __bj_f } from "preact";\n` + contents;
+            }
+            return { contents, loader: isJsx ? "tsx" : "js" };
           });
         },
       },

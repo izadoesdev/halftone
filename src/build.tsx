@@ -352,11 +352,18 @@ async function resolveClientExports(root: string, clients: Client[]) {
           : client.path.endsWith(".jsx")
             ? "jsx"
             : "js";
-      if (!new Bun.Transpiler({ loader }).scan(src).exports.includes("default")) {
+      const tr = new Bun.Transpiler({
+        loader,
+        target: "browser",
+        ...(loader === "tsx" || loader === "jsx"
+          ? { tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } } }
+          : {}),
+      });
+      if (!tr.scan(src).exports.includes("default")) {
         throw new Error(`Enhance client "${rel}" must have a default export function (element, props) => void.`);
       }
       client.exportName = "default";
-      client.wantsProps = detectEnhanceWantsProps(src);
+      client.wantsProps = detectEnhanceWantsProps(loader === "tsx" || loader === "jsx" ? tr.transformSync(src) : src);
       continue;
     }
     const mod = (await import(client.path)) as Record<string, unknown>;
