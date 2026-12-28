@@ -127,6 +127,7 @@ export type Snapshot = {
   images?: Site["images"];
   imageHandler?: (req: Request) => Promise<Response>;
   observability?: Site["observability"];
+  navigation: boolean;
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
@@ -185,6 +186,7 @@ export function devSite(
           realtime,
           images,
           observability,
+          navigation,
         } = await graph.run(loadSite, root);
         const imageHandler =
           images && !images.loader
@@ -230,6 +232,7 @@ export function devSite(
           images,
           imageHandler,
           observability,
+          navigation,
         };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;
@@ -410,8 +413,11 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     }
   }
   const hasPublicStyle = () => !!page.querySelector(`link[rel="stylesheet"][href^="/"]:not([href^="${assetBase}"])`);
-  const entry = (root: Element) =>
-    root.querySelector(`script[type="module"][src^="${assetBase}"]:not([src$="/dev.js"])`)?.getAttribute("src");
+  const entryEl = (root: Element) =>
+    [
+      ...root.querySelectorAll<HTMLScriptElement>(`script[type="module"][src^="${assetBase}"]:not([src$="/dev.js"])`),
+    ].find((el) => !el.hasAttribute("data-bj-nav")) ?? null;
+  const entry = (root: Element) => entryEl(root)?.getAttribute("src");
   const attrSignature = (el: Element) =>
     [...el.attributes]
       .map((attr) => `${attr.name}=${attr.value}`)
@@ -498,6 +504,10 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     }
   }
   if (typeof addEventListener === "function") {
+    addEventListener("bloodjet:nav", (ev: Event) => {
+      const html = (ev as CustomEvent<{ html?: string }>).detail?.html;
+      if (html) source = Promise.resolve(parse(html));
+    });
     addEventListener("error", (event: ErrorEvent) => {
       const loc = event.filename ? ` (${event.filename}:${event.lineno}:${event.colno})` : "";
       forwardClientError(event.error?.stack || `${event.message || "Error"}${loc}`);
@@ -565,7 +575,10 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
           const { $bloodjet } = globalThis as { $bloodjet?: { update(url: string): Promise<boolean> } };
           if (!script || !(await $bloodjet?.update(script))) return location.reload();
         }
+        const nextBuild = after.querySelector('meta[name="bloodjet-build"]')?.getAttribute("content");
+        if (nextBuild) page.querySelector('meta[name="bloodjet-build"]')?.setAttribute("content", nextBuild);
         source = Promise.resolve(after);
+        if (typeof dispatchEvent === "function") dispatchEvent(new Event("bloodjet:dev-update"));
         await swapStyles();
       } while (queued);
     } finally {

@@ -154,14 +154,18 @@ export async function refreshBundle(
       ? `C${id}`
       : `import(${JSON.stringify(path)}).then(m => m[${JSON.stringify(exportName ?? "default")}])`;
     const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
-    return `{ mode: "${mode}"${ver}, load: async () => ${load} }`;
+    const key = mode === "enhance" ? "" : `, key: ${JSON.stringify(`${path}:${exportName ?? "default"}`)}`;
+    return `{ mode: "${mode}"${ver}${key}, load: async () => ${load} }`;
   });
   const name = "[hash].[ext]";
   const { outputs, metafile } = await Bun.build({
     entrypoints: [entry],
     files: {
       ...assets,
-      [entry]: `import "${runtime.url}";${eager.join("")}export default globalThis.$bloodjet.page([${list}]);`,
+      [entry]:
+        `import "${runtime.url}";${eager.join("")}` +
+        `const $p=(r=document)=>globalThis.$bloodjet.page([${list}],r);` +
+        `if(!globalThis.$bjSoft)$p();export default $p;`,
     },
     metafile: true,
     target: "browser",

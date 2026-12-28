@@ -60,7 +60,9 @@
     "./api-keys": "./src/batteries/api-keys.ts",
     "./og": "./src/og.ts",
     "./observability": "./src/batteries/observability.ts",
-    "./observability/client": "./src/batteries/vitals.client.ts"
+    "./observability/client": "./src/batteries/vitals.client.ts",
+    "./navigation": "./src/navigation.tsx",
+    "./navigation/client": "./src/navigation.client.ts"
   },
   "files": [
     "src",

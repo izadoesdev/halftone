@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { hash } from "./cache";
 import { extractBakedIdempotencyKeys } from "./shared/request-scope";
 import { createImageCache, media } from "./images";
@@ -22,11 +22,15 @@ import {
   loadSite,
   manifestPath,
   mapPool,
+  NAV_BUILD_TOKEN,
+  NAV_URL_TOKEN,
   resolvePageMeta,
+  siteLayoutIds,
   type CachedPage,
   type Client,
   type Files,
   type Manifest,
+  type NavBuild,
 } from "./render";
 import { registeredClients } from "./internal";
 import { scanEndpoints } from "./live";
@@ -40,6 +44,19 @@ export { cacheJSON } from "./cache";
 
 const PREACT_IMPORTS = 'import { Component, hydrate } from "preact";import { jsx } from "preact/jsx-runtime";';
 const SCOPE_CLASS = "class $s extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}";
+const NAV_SCOPE_CLASS =
+  "class $s extends Component{" +
+  "componentDidMount(){const b=globalThis.__bjP;" +
+  "if(b){this._sub={el:this.props.e,update:()=>this.forceUpdate()};b.s.add(this._sub)}}" +
+  "componentWillUnmount(){if(this._sub){globalThis.__bjP?.s.delete(this._sub);this._sub=null}}" +
+  "render(){this.__m??=[this.props.p,0];let c=this.props.c;const b=globalThis.__bjP;" +
+  "if(b)for(const v of b.p.values())if(v.host!==this.props.e)c=v.wrap(c);return c}}";
+const NAV_MOUNT_HELPER =
+  "const $w=(el,fn)=>{const prev=globalThis.__bjCur;" +
+  "globalThis.__bjCur=el;try{fn()}finally{globalThis.__bjCur=prev}};";
+const LAZY_ERR_NAV =
+  'console.error(x);try{if(navigator.onLine!==false&&sessionStorage.getItem("bj:cr")!==location.href)' +
+  '{sessionStorage.setItem("bj:cr",location.href);location.reload()}}catch{}';
 
 // Preact 11 parentDom adapter that hydrates/renders strictly between two HTML comment markers.
 const ISLAND_ROOT_HELPER = [
@@ -49,6 +66,7 @@ const ISLAND_ROOT_HELPER = [
   "get childNodes(){const a=[];for(let n=s.nextSibling;n&&n!==e;n=n.nextSibling)a.push(n);return a},",
   "insertBefore(n,r){return p.insertBefore(n,r?.parentNode===p?r:e)}}};",
 ].join("");
+const NAV_ISLAND_ROOT_HELPER = ISLAND_ROOT_HELPER.replace("}}};", "},removeChild(n){return p.removeChild(n)}}};");
 
 // Walks comment markers <!--$i:id:propIdx:scope:bag-->...<!--/$i--> in one pass (islands never nest markers).
 const findIslandsHelper = (live: boolean) =>
@@ -107,8 +125,9 @@ export function detectEnhanceWantsProps(src: string): boolean {
   return true;
 }
 
-function bootstrap(entry: string, clients: Client[], live = false, ids?: (number | string)[]) {
+function bootstrap(entry: string, clients: Client[], live = false, ids?: (number | string)[], nav = false) {
   const modules: Record<string, string> = {};
+  const multi = live || nav;
   const hasPreact = clients.some((c) => c.mode !== "enhance");
   const hasLoad = clients.some((c) => c.mode === "load");
   const hasOnly = clients.some((c) => c.mode === "only");
@@ -117,7 +136,7 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
   const needsProps = hasPreact || hasEnhanceProps;
   const eagerDecode = clients.some((c) => c.typed && (c.mode !== "enhance" || c.wantsProps !== false));
   const lazyDecode = live && needsProps && !eagerDecode;
-  const preactFns = [...(hasLoad ? ["hydrate"] : []), ...(hasOnly ? ["render"] : [])];
+  const preactFns = [...(hasLoad ? ["hydrate"] : []), ...(hasOnly || (nav && hasLoad) ? ["render"] : [])];
 
   let imports = preactFns.length
     ? `import { Component, ${preactFns.join(", ")} } from "preact";import { jsx } from "preact/jsx-runtime";`
@@ -136,38 +155,52 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
   const parseFn = eagerDecode || lazyDecode ? "$d" : "JSON.parse";
   const bagsHelper = !hasPreact
     ? ""
-    : live
-      ? `const $b={},$lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){$b[s.dataset.bjP]=${parseFn}(s.dataset.props);s.remove()}};`
+    : multi
+      ? `const $b={},$lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){` +
+        `$b[s.dataset.bjP]=${parseFn}(s.dataset.props);s.remove()}};`
       : `let $t=document.querySelector("template[data-bj-p]"),$p=$t?${parseFn}($t.dataset.props):[];$t&&$t.remove();`;
 
-  const seenHelper = live && hasPreact ? "const $h=new WeakSet();" : "";
+  const seenHelper = multi && (hasPreact || nav) ? "const $h=new WeakSet();" : "";
   const hasLazyPreact = clients.some((c) => c.mode !== "enhance" && c.mode !== "load" && c.mode !== "only");
   const runHelper =
-    !hasPreact || (!live && !hasLazyPreact)
+    !hasPreact || (!multi && !hasLazyPreact)
       ? ""
       : lazyDecode
         ? `const $r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);const g=a=>{try{f(m,a?a[m[2]]:{})}catch(x){console.error(x)}},b=$b[m[4]];b?.then?b.then(g,console.error):g(b)};`
-        : live
+        : multi
           ? `const $r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);try{const b=$b[m[4]];f(m,b?b[m[2]]:{})}catch(x){console.error(x)}};`
           : `const $r=(m,f)=>{try{f(m,$p[m[2]])}catch(x){console.error(x)}};`;
 
+  const enhCall = (fn: string, arg: string) =>
+    nav
+      ? `const c=${fn}(e${arg});if(typeof c==="function"){e.setAttribute("data-bj-e","");` +
+        `e._bjUnmount=()=>{e._bjUnmount=0;c()}}`
+      : `${fn}(e${arg})`;
+  const enhGuard = nav ? "if($h.has(t))return;$h.add(t);" : "";
+  const enhRm = nav ? "" : "t.remove();";
   const enhancePropsHelper = !hasEnhanceProps
     ? ""
     : lazyDecode
-      ? `const $e=(t,f)=>{const e=t.nextElementSibling||t.parentElement,s=t.dataset.props||"{}";t.remove();const g=v=>{try{f(e,v)}catch(x){console.error(x)}},p=${parseFn}(s);p?.then?p.then(g,console.error):g(p)};`
-      : `const $e=(t,f)=>{const e=t.nextElementSibling||t.parentElement,s=t.dataset.props||"{}";t.remove();try{f(e,${parseFn}(s))}catch(x){console.error(x)}};`;
+      ? `const $e=(t,f)=>{${enhGuard}const e=t.nextElementSibling||t.parentElement,s=t.dataset.props||"{}";${enhRm}` +
+        `const g=v=>{try{${enhCall("f", ",v")}}catch(x){console.error(x)}},p=${parseFn}(s);` +
+        `p?.then?p.then(g,console.error):g(p)};`
+      : `const $e=(t,f)=>{${enhGuard}const e=t.nextElementSibling||t.parentElement,s=t.dataset.props||"{}";${enhRm}` +
+        `try{${enhCall("f", `,${parseFn}(s)`)}}catch(x){console.error(x)}};`;
 
+  const preactHelpers = nav
+    ? NAV_SCOPE_CLASS + NAV_MOUNT_HELPER + NAV_ISLAND_ROOT_HELPER
+    : SCOPE_CLASS + ISLAND_ROOT_HELPER;
   const preamble =
-    (hasEagerPreact ? SCOPE_CLASS + ISLAND_ROOT_HELPER : "") +
-    (hasPreact ? findIslandsHelper(live) : "") +
+    (hasEagerPreact ? preactHelpers : "") +
+    (hasPreact ? findIslandsHelper(multi) : "") +
     decodeDecl +
     bagsHelper +
     seenHelper +
     runHelper +
     enhancePropsHelper;
 
-  const rootArg = live ? "root" : "document";
-  let body = hasPreact ? (live ? `$lb(${rootArg});` : "") + `const $m=$g(${rootArg});` : "";
+  const rootArg = multi ? "root" : "document";
+  let body = hasPreact ? (multi ? `$lb(${rootArg});` : "") + `const $m=$g(${rootArg});` : "";
   const importSpec = (exp: string | undefined, alias: string, spec: string) =>
     exp && exp !== "default" ? `import {${exp} as ${alias}} from ${spec};` : `import ${alias} from ${spec};`;
   for (const [idx, { path, mode, exportName, wantsProps }] of clients.entries()) {
@@ -178,7 +211,10 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
       imports += importSpec(exportName, `C${id}`, spec);
       const sel = `${rootArg}.querySelectorAll('template[data-e="${domId}"]')`;
       if (wantsProps === false) {
-        body += `for(const t of ${sel}){const e=t.nextElementSibling||t.parentElement;t.remove();try{C${id}(e)}catch(x){console.error(x)}}`;
+        const enhLoopGuard = nav ? "if($h.has(t))continue;$h.add(t);" : "";
+        body +=
+          `for(const t of ${sel}){${enhLoopGuard}const e=t.nextElementSibling||t.parentElement;${enhRm}` +
+          `try{${enhCall(`C${id}`, "")}}catch(x){console.error(x)}}`;
       } else {
         body += `for(const t of ${sel})$e(t,C${id});`;
       }
@@ -187,32 +223,45 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
     const keyLit = JSON.stringify(domId);
     if (mode === "load" || mode === "only") {
       imports += importSpec(exportName, `C${id}`, spec);
-      const pExpr = live || hasLazyPreact ? "p" : "$p[m[2]]";
-      const mount =
-        mode === "only"
-          ? `(()=>{while(m[0].nextSibling&&m[0].nextSibling!==m[1])m[0].nextSibling.remove();` +
-            `render(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))})()`
-          : `hydrate(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))`;
+      const pExpr = multi || hasLazyPreact ? "p" : "$p[m[2]]";
+      const clearNodes = "while(m[0].nextSibling&&m[0].nextSibling!==m[1])m[0].nextSibling.remove();";
+      const mount = !nav
+        ? mode === "only"
+          ? `(()=>{${clearNodes}render(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))})()`
+          : `hydrate(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))`
+        : mode === "only"
+          ? `{const fr=$f(m[0],m[1]);${clearNodes}` +
+            `$w(m[0],()=>render(jsx($s,{e:m[0],p:m[3],c:jsx(C${id},p)}),fr));` +
+            `m[0]._bjUnmount=()=>{m[0]._bjUnmount=0;render(null,fr)}}`
+          : `{const fr=$f(m[0],m[1]);const v=jsx($s,{e:m[0],p:m[3],c:jsx(C${id},p)});` +
+            `$w(m[0],()=>{if(root!==document){${clearNodes}render(v,fr)}else hydrate(v,fr)});` +
+            `m[0]._bjUnmount=()=>{m[0]._bjUnmount=0;render(null,fr)}}`;
       body +=
-        live || hasLazyPreact
+        multi || hasLazyPreact
           ? `for(const m of $m[${keyLit}]||[])$r(m,(m,p)=>${mount});`
           : `for(const m of $m[${keyLit}]||[])try{${mount}}catch(x){console.error(x)}`;
       continue;
     }
 
     const lazy = `${entry}.${id}.js`;
-    modules[lazy] = [
-      PREACT_IMPORTS,
-      importSpec(exportName, "C", spec),
-      SCOPE_CLASS,
-      ISLAND_ROOT_HELPER,
-      "export default (s,e,sc,p)=>hydrate(jsx($s,{p:sc,c:jsx(C,p)}),$f(s,e));",
-    ].join("");
+    const lazyImports = nav
+      ? 'import { Component, hydrate, render } from "preact";import { jsx } from "preact/jsx-runtime";'
+      : PREACT_IMPORTS;
+    const lazyScope = nav ? NAV_SCOPE_CLASS + NAV_MOUNT_HELPER : SCOPE_CLASS;
+    const lazyRoot = nav ? NAV_ISLAND_ROOT_HELPER : ISLAND_ROOT_HELPER;
+    const lazyFn = nav
+      ? "export default (s,e,sc,p,soft)=>{const fr=$f(s,e);const v=jsx($s,{e:s,p:sc,c:jsx(C,p)});" +
+        "$w(s,()=>{if(soft){while(s.nextSibling&&s.nextSibling!==e)s.nextSibling.remove();render(v,fr)}" +
+        "else hydrate(v,fr)});s._bjUnmount=()=>{s._bjUnmount=0;render(null,fr)}};"
+      : "export default (s,e,sc,p)=>hydrate(jsx($s,{p:sc,c:jsx(C,p)}),$f(s,e));";
+    modules[lazy] = [lazyImports, importSpec(exportName, "C", spec), lazyScope, lazyRoot, lazyFn].join("");
 
     const lazySpec = JSON.stringify(lazy);
+    const lazyArgs = nav ? "m[0],m[1],m[3],p,root!==document" : "m[0],m[1],m[3],p";
+    const lazyErr = nav ? LAZY_ERR_NAV : "console.error(x)";
     body +=
       `{const list=$m[${keyLit}]||[];if(list.length){const mount=m=>$r(m,async(m,p)=>{try{` +
-      `(await import(${lazySpec})).default(m[0],m[1],m[3],p)}catch(x){console.error(x)}});` +
+      `(await import(${lazySpec})).default(${lazyArgs})}catch(x){${lazyErr}}});` +
       `const all=()=>list.forEach(mount);`;
     if (mode === "idle") {
       body += 'if("requestIdleCallback"in window)requestIdleCallback(all,{timeout:1500});else setTimeout(all);}}';
@@ -232,7 +281,13 @@ function bootstrap(entry: string, clients: Client[], live = false, ids?: (number
   }
 
   // A streamed part calls $mount once its islands are in the document.
-  modules[entry] = imports + preamble + (live ? `(globalThis.$mount=root=>{${body}})(document);` : body);
+  const mountTail = nav
+    ? `const $run=root=>{${body}};${live ? "globalThis.$mount=$run;" : ""}` +
+      `if(!globalThis.$bjSoft)$run(document);export default $run;`
+    : live
+      ? `(globalThis.$mount=root=>{${body}})(document);`
+      : body;
+  modules[entry] = imports + preamble + mountTail;
   return modules;
 }
 
@@ -380,6 +435,88 @@ async function bundle(
   return { urls, files, inputs, tailwind: options?.usedTailwind?.value };
 }
 
+type MultiEntry = { key: string; entry: string; code: Record<string, string> };
+
+async function bundleMulti(
+  entries: MultiEntry[],
+  assets: Record<string, string>,
+  modulePreload = false,
+  options?: BundleOptions,
+  root = "",
+): Promise<{ files: Files; byKey: Map<string, string[]> }> {
+  const pub = options?.publicAssetPrefix ?? assetPrefix;
+  const loc = options?.localAssetPrefix ?? assetPrefix;
+  const name = "[hash].[ext]";
+  const virtual: Record<string, string> = { ...assets };
+  for (const e of entries) Object.assign(virtual, e.code);
+  let outputs: Bun.BuildArtifact[], metafile: Bun.BuildMetafile | undefined;
+  try {
+    ({ outputs, metafile } = await Bun.build({
+      metafile: true,
+      entrypoints: entries.map((e) => e.entry),
+      files: virtual,
+      modulePreload,
+      target: "browser",
+      env: "disable",
+      define: options?.define,
+      plugins: [
+        ...(options?.plugins ?? []),
+        serverOnlyPlugin(options?.root || root),
+        reactCompatPlugin(root || process.cwd(), "browser"),
+      ],
+      jsx: { development: false, importSource: "preact" },
+      minify: true,
+      sourcemap: "none",
+      splitting: true,
+      external: [],
+      publicPath: pub,
+      naming: { entry: name, asset: name, chunk: name },
+    }));
+  } catch (error) {
+    throw formatBuildError(error, root);
+  }
+  if (!metafile) throw new Error("Missing bundle metadata for multi-entry build");
+  const entryByBase = new Map(entries.map((e) => [basename(e.entry), e.key]));
+  const allEager = new Set<string>();
+  const keptCss = new Set<string>();
+  const byKey = new Map<string, string[]>();
+  for (const o of outputs) {
+    if (o.kind !== "entry-point") continue;
+    const ep = metafile.outputs[o.path]?.entryPoint;
+    const key = ep ? entryByBase.get(basename(ep)) : undefined;
+    if (!key) continue;
+    const css = metafile.outputs[o.path].cssBundle;
+    if (css) keptCss.add(css);
+    const eager = new Set([o.path]);
+    for (const p of eager) {
+      allEager.add(p);
+      for (const dep of metafile.outputs[p].imports) {
+        if (dep.kind === "import-statement" && metafile.outputs[dep.path]) eager.add(dep.path);
+      }
+    }
+    const urls = [...eager].map((p) => pub + p.slice(2));
+    if (css) urls.unshift(pub + css.slice(2));
+    byKey.set(key, urls);
+  }
+  if (
+    !modulePreload &&
+    outputs.some(
+      (o) =>
+        o.kind === "chunk" &&
+        !allEager.has(o.path) &&
+        metafile.outputs[o.path].imports.some((dep) => dep.kind === "import-statement" && !allEager.has(dep.path)),
+    )
+  ) {
+    return bundleMulti(entries, assets, true, options, root);
+  }
+  const files: Files = new Map();
+  for (const o of outputs) {
+    if (o.path.endsWith(".css") && keptCss.size && !keptCss.has(o.path)) continue;
+    files.set(loc + o.path.slice(2), o);
+  }
+  return { files, byKey };
+}
+
 export const createBuildCache = () => ({
   images: createImageCache(),
   bundles: new Map<string, Bundle>(),
@@ -415,7 +552,7 @@ export async function compile(
     fileRoutes,
   } = await loadSite(directory, !!cache);
   const mwProtects = Boolean(site.middleware && !isPublicMiddleware(site.middleware));
-  scanEndpoints(root, srcDir);
+  const legacyEps = scanEndpoints(root, srcDir);
   const toLocalKey = (url: string) =>
     url.startsWith(config.publicAssetPrefix)
       ? config.localAssetPrefix + url.slice(config.publicAssetPrefix.length)
@@ -581,7 +718,7 @@ export async function compile(
             : await bundle(
                 entry,
                 assets,
-                clients && bootstrap(entry, clients, live),
+                clients && bootstrap(entry, clients, live, undefined, !!site.navigation),
                 false,
                 { ...bundleOptions, plugins, usedTailwind },
                 root,
@@ -643,6 +780,33 @@ export async function compile(
       ? (await import("./og")).createSiteOgBuilder(root, site, config, files)
       : undefined;
 
+  let navBuild: NavBuild | undefined;
+  if (site.navigation) {
+    const { NavigationProvider } = await import("./navigation");
+    navBuild = {
+      buildId: NAV_BUILD_TOKEN,
+      navUrl: NAV_URL_TOKEN,
+      layoutIds: siteLayoutIds(site),
+      Provider: NavigationProvider,
+    };
+  }
+  const sharedQueue = new Map<
+    string,
+    { id: number; clients: Client[]; live: boolean; placeholder: string; cssPlaceholder: string }
+  >();
+  const pendingJs = new Map<
+    string,
+    {
+      key: string;
+      placeholder: string;
+      cssPlaceholder: string;
+      inlineBytes: number;
+      inlineFor?: (urls: string[]) => Promise<Record<string, string> | undefined>;
+    }
+  >();
+  const routeJsUrls = new Map<string, string[]>();
+  const shouldShare = (clients: Client[]) =>
+    !cache && (!!site.navigation || clients.some((c) => c.mode === "load" || c.mode === "only"));
   const build = {
     og,
     optimize: images.optimize,
@@ -650,6 +814,9 @@ export async function compile(
     next,
     changed: changed ? new Set(updates) : undefined,
     config,
+    nav: navBuild,
+    mwMatches,
+    endpointPaths: [...(fileRoutes?.endpoints.map((e) => e.path) ?? []), ...legacyEps.map((e) => e.routePath)],
     scanCache: new Map<string, string[]>(),
     publicPaths: report ? new Set(files.keys()) : undefined,
     async links(clients: Client[], page: Page, hasPersonal?: boolean, layouts: Layout[] = [], bodyHtml = "") {
@@ -672,12 +839,54 @@ export async function compile(
               ...islandUrls.filter((url) => !url.endsWith(".css")),
             ]),
           ];
-      const urls = orderUrls(clients.length ? await link(entry, clients, !!(page.render || hasPersonal)) : []);
+      const isLive = !!(page.render || hasPersonal);
+      if (clients.length && shouldShare(clients)) {
+        const key = JSON.stringify([clients, isLive]);
+        const queued = sharedQueue.getOrInsertComputed(key, () => {
+          const id = sharedQueue.size;
+          return {
+            id,
+            clients,
+            live: isLive,
+            placeholder: `${config.publicAssetPrefix}__bj_e${id}__.js`,
+            cssPlaceholder: `${config.publicAssetPrefix}__bj_c${id}__.css`,
+          };
+        });
+        pendingJs.set(filename(page.path), {
+          key,
+          placeholder: queued.placeholder,
+          cssPlaceholder: queued.cssPlaceholder,
+          inlineBytes: 0,
+          inlineFor: pageStyleState?.inlineFor,
+        });
+        const urls = orderUrls([queued.cssPlaceholder, queued.placeholder]);
+        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : undefined;
+        return {
+          urls,
+          darkHead: pageStyleState?.darkHead,
+          fontHead: pageStyleState?.fontHead,
+          inlineCss,
+        };
+      }
+      const clientUrls = clients.length ? await link(entry, clients, isLive) : [];
+      if (navBuild && clientUrls.length) {
+        routeJsUrls.set(
+          filename(page.path),
+          clientUrls.filter((u) => u.endsWith(".js")),
+        );
+      }
+      const urls = orderUrls(clientUrls);
       let devUrls: string[] | undefined;
       if (next && config.publicAssetPrefix === assetPrefix && clients.some((c) => c.mode !== "enhance")) {
         next.refresh ??= await (cache.refresh ?? refreshRuntime(root));
         files.set(next.refresh.url, next.refresh.file);
         const devResult = await link(entry, clients, true, next.refresh);
+        if (navBuild && devResult.length) {
+          routeJsUrls.set(
+            filename(page.path),
+            devResult.filter((u) => u.endsWith(".js")),
+          );
+        }
         if (devResult.length) devUrls = orderUrls(devResult);
       }
       const inlineCss = pageStyleState ? await pageStyleState.inlineFor(devUrls ?? urls) : undefined;
@@ -721,6 +930,7 @@ export async function compile(
   });
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
+  const outputToPathMap = new Map<string, string>();
   await mapPool(validatedPages, maxConcurrency, async ({ page, output }) => {
     const built = await document(root, site, page, manifest, build);
     if (!built.blob) throw new Error("Missing static document");
@@ -729,13 +939,88 @@ export async function compile(
         `Static page ${page.path} embeds a fixed _idempotency key in shared HTML — every visitor would share it and lose submissions. Move the form to a live page (without revalidate) or wrap it in <Personal>.`,
       );
     }
-    let js = built.inlineBytes ?? 0;
-    for (const u of built.urls ?? []) if (u.endsWith(".js")) js += files.get(toLocalKey(u))!.size;
-    if (site.maxClientBytes !== undefined && js > site.maxClientBytes)
-      throw new Error(`${page.path} needs ${js} initial JS bytes, exceeding maxClientBytes (${site.maxClientBytes})`);
-    paths.set(output, js);
+    outputToPathMap.set(output, page.path);
+    const pending = pendingJs.get(output);
+    if (pending) {
+      pending.inlineBytes = built.inlineBytes ?? 0;
+    } else {
+      let js = built.inlineBytes ?? 0;
+      for (const u of built.urls ?? []) if (u.endsWith(".js")) js += files.get(toLocalKey(u))!.size;
+      paths.set(output, js);
+    }
     (output.includes("[") ? patterns : files).set(output, built.blob);
   });
+  if (sharedQueue.size > 0) {
+    const nav = !!site.navigation;
+    const byKey = new Map<string, string[]>();
+    const sharedTw: TailwindTracker = { value: false, deps: new Set() };
+    const sharedCssAssets: import("./styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
+    const sharedOpts: BundleOptions = {
+      ...bundleOptions,
+      plugins: [createCssPlugin(sharedTw, sharedCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
+      usedTailwind: sharedTw,
+    };
+    if (sharedQueue.size === 1) {
+      const [key, item] = [...sharedQueue.entries()][0]!;
+      const entry = root + "/.bloodjet.js";
+      const code = bootstrap(entry, item.clients, item.live, undefined, nav);
+      const built = await bundle(entry, assets, code, false, sharedOpts, root);
+      for (const [u, f] of built.files) files.set(u, f);
+      byKey.set(key, built.urls);
+    } else {
+      const entries: MultiEntry[] = [...sharedQueue.entries()].map(([key, item]) => {
+        const entry = `${root}/.bloodjet.${item.id}.js`;
+        return { key, entry, code: bootstrap(entry, item.clients, item.live, undefined, nav) };
+      });
+      const built = await bundleMulti(entries, assets, false, sharedOpts, root);
+      for (const [u, f] of built.files) files.set(u, f);
+      for (const [k, urls] of built.byKey) byKey.set(k, urls);
+    }
+    for (const [assetPath, blob] of sharedCssAssets.files) files.set(assetPath, blob);
+    for (const [output, info] of pendingJs) {
+      const realUrls = byKey.get(info.key)!;
+      const jsOnly = realUrls.filter((u) => u.endsWith(".js"));
+      if (navBuild && jsOnly.length) routeJsUrls.set(output, jsOnly);
+      const entryJs = jsOnly[0]!;
+      const cssOnly = realUrls.filter((u) => u.endsWith(".css"));
+      const inlinedCss = info.inlineFor && cssOnly.length ? await info.inlineFor(cssOnly) : undefined;
+      const cssTags = cssOnly
+        .map((u) =>
+          inlinedCss?.[u] !== undefined
+            ? `<style data-bloodjet-css="${u}">${inlinedCss[u]}</style>`
+            : `<link rel="stylesheet" href="${u}">`,
+        )
+        .join("");
+      const preloadTags = jsOnly
+        .filter((u) => u !== entryJs)
+        .map((u) => `<link rel="modulepreload" href="${u}">`)
+        .join("");
+      const store = output.includes("[") ? patterns : files;
+      const blob = store.get(output);
+      if (blob) {
+        let html = await blob.text();
+        const ph = info.placeholder;
+        const scriptTag = `<script type="module" src="${entryJs}"></script>${preloadTags}`;
+        const preloadTag = `<link rel="modulepreload" href="${entryJs}">${preloadTags}`;
+        html = html
+          .replace(`<link rel="stylesheet" href="${info.cssPlaceholder}">`, () => cssTags)
+          .replace(`<script type="module" src="${ph}"></script>`, () => scriptTag)
+          .replace(`<link rel="modulepreload" href="${ph}">`, () => preloadTag)
+          .replaceAll(ph, entryJs);
+        store.set(output, new Blob([html], { type: "text/html;charset=utf-8" }));
+      }
+      const route = manifest.routes[output];
+      if (route) {
+        const cIdx = route.urls.indexOf(info.cssPlaceholder);
+        if (cIdx !== -1) route.urls.splice(cIdx, 1, ...cssOnly);
+        const idx = route.urls.indexOf(info.placeholder);
+        if (idx !== -1) route.urls.splice(idx, 1, ...jsOnly);
+      }
+      let js = info.inlineBytes;
+      for (const u of jsOnly) js += files.get(toLocalKey(u))!.size;
+      paths.set(output, js);
+    }
+  }
   pageStyles?.pruneInlined();
 
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
@@ -748,6 +1033,121 @@ export async function compile(
       ...site.pages.map((p) => p.path),
     ];
     await writeRouteTypes(root, typePaths, { basePath: config.basePath, trailingSlash: config.trailingSlash });
+  }
+  if (navBuild) {
+    const navCfg = typeof site.navigation === "object" ? site.navigation : {};
+    const routeSets: string[][] = [];
+    const routeSizes: number[] = [];
+    const setIndex = new Map<string, number>();
+    const routeMap: Record<string, number> = {};
+    const liveRoutes: string[] = [];
+    const liveScriptMap: Record<string, number> = {};
+    const normRoute = (routePath: string) =>
+      config.basePath +
+      (routePath === "/"
+        ? "/"
+        : config.trailingSlash
+          ? routePath.endsWith("/")
+            ? routePath
+            : routePath + "/"
+          : routePath.replace(/\/$/, ""));
+    const addScriptSet = (jsList: string[]) => {
+      const sk = JSON.stringify(jsList);
+      let idx = setIndex.get(sk);
+      if (idx === undefined) {
+        idx = routeSets.length;
+        setIndex.set(sk, idx);
+        routeSets.push(jsList);
+        const entryBlob = files.get(toLocalKey(jsList[0]!));
+        routeSizes.push(entryBlob ? Math.round(entryBlob.size / 3.5) : 4096);
+      }
+      return idx;
+    };
+    let staticCount = 0;
+    for (const { page, output } of validatedPages) {
+      if (errorOutputs.has(output)) continue;
+      const np = normRoute(page.path);
+      const jsList = routeJsUrls.get(output);
+      const isStaticOrShared =
+        !output.includes("[") &&
+        !manifest.routes[output]?.personal &&
+        (!page.render || !!page.revalidate) &&
+        !mwMatches?.(page.path);
+      if (isStaticOrShared) {
+        if (staticCount < 256) {
+          routeMap[np] = jsList?.length ? addScriptSet(jsList) : -1;
+          staticCount++;
+        }
+      } else if (liveRoutes.length < 128) {
+        liveRoutes.push(np);
+        if (jsList?.length && !output.includes("[")) liveScriptMap[np] = addScriptSet(jsList);
+      }
+    }
+    const navRoutes = {
+      s: routeSets,
+      r: routeMap,
+      z: routeSizes,
+      ...(liveRoutes.length ? { l: liveRoutes } : {}),
+      ...(Object.keys(liveScriptMap).length ? { ls: liveScriptMap } : {}),
+    };
+    const navOpts = {
+      basePath: config.basePath || undefined,
+      prefetch: navCfg.prefetch,
+      prefetchBudgetBytes: navCfg.prefetchBudgetBytes,
+      staleTimeMs: navCfg.staleTimeMs,
+      viewTransitions: navCfg.viewTransitions ?? site.viewTransitions,
+      routes: navRoutes,
+    };
+    const navEntry = root + "/.bloodjet-nav.js";
+    const navKey = "nav:" + JSON.stringify(navOpts);
+    const navBoot = import.meta.dir + "/navigation.boot.ts";
+    const oldNav = reusable && before.bundles.get(navKey);
+    const builtNav =
+      oldNav && !updates.some((p) => oldNav.inputs.has(p))
+        ? oldNav
+        : await bundle(
+            navEntry,
+            assets,
+            {
+              [navEntry]:
+                `import { bootNavigation } from ${JSON.stringify(navBoot)};` +
+                `bootNavigation(${JSON.stringify(navOpts)});`,
+            },
+            false,
+            bundleOptions,
+          );
+    next?.bundles.set(navKey, builtNav);
+    for (const [u, f] of builtNav.files) files.set(u, f);
+    const navUrl = builtNav.urls.find((u) => u.endsWith(".js"))!;
+    navBuild.navUrl = navUrl;
+    const navSize = files.get(toLocalKey(navUrl))!.size;
+    for (const [output, js] of paths) paths.set(output, js + navSize);
+    const parts: string[] = [navUrl];
+    for (const k of [...files.keys(), ...patterns.keys()].sort()) {
+      const f = files.get(k) ?? patterns.get(k)!;
+      parts.push(k + ":" + (k.endsWith(".html") ? hash(await f.text()) : f.size));
+    }
+    const buildId = hash(parts.join("|"));
+    manifest.buildId = buildId;
+    manifest.navUrl = navUrl;
+    for (const map of [files, patterns]) {
+      for (const [k, f] of map) {
+        if (!k.endsWith(".html")) continue;
+        const txt = await f.text();
+        if (txt.includes(NAV_BUILD_TOKEN) || txt.includes(NAV_URL_TOKEN)) {
+          const nextTxt = txt.replaceAll(NAV_BUILD_TOKEN, buildId).replaceAll(NAV_URL_TOKEN, navUrl);
+          map.set(k, new Blob([nextTxt], { type: "text/html;charset=utf-8" }));
+        }
+      }
+    }
+  }
+  if (site.maxClientBytes !== undefined) {
+    for (const [output, js] of paths) {
+      if (js > site.maxClientBytes) {
+        const routePath = outputToPathMap.get(output) ?? output;
+        throw new Error(`${routePath} needs ${js} initial JS bytes, exceeding maxClientBytes (${site.maxClientBytes})`);
+      }
+    }
   }
 
   if (site.markdown !== false) {

@@ -9,6 +9,7 @@ type Mount = Enhance | ComponentType<object>;
 type Client = {
   mode: Mode;
   version?: string;
+  key?: string;
   load: () => Promise<Mount>;
 };
 type Signature = { key?: string; forceReset?: boolean };
@@ -29,11 +30,37 @@ type IslandMarker = {
   bagId: string;
 };
 
-class IdScope extends Component<{ p: string; c: ComponentChildren }> {
+type DevProviderBridge = {
+  p: Map<string, { host: unknown; wrap: (c: ComponentChildren) => ComponentChildren }>;
+  s: Set<{ el: unknown; update: () => void }>;
+};
+
+class IdScope extends Component<{ p: string; c: ComponentChildren; e?: unknown }> {
   __m?: [string, number];
+  _sub?: { el: unknown; update: () => void } | null;
+  componentDidMount() {
+    const b = (globalThis as { __bjP?: DevProviderBridge }).__bjP;
+    if (b) {
+      this._sub = { el: this.props.e, update: () => this.forceUpdate() };
+      b.s.add(this._sub);
+    }
+  }
+  componentWillUnmount() {
+    if (this._sub) {
+      (globalThis as { __bjP?: DevProviderBridge }).__bjP?.s.delete(this._sub);
+      this._sub = null;
+    }
+  }
   render() {
     this.__m ??= [this.props.p, 0];
-    return this.props.c;
+    let c = this.props.c;
+    const b = (globalThis as { __bjP?: DevProviderBridge }).__bjP;
+    if (b) {
+      for (const v of b.p.values()) {
+        if (v.host !== this.props.e) c = v.wrap(c);
+      }
+    }
+    return c;
   }
 }
 
@@ -121,7 +148,7 @@ export default function start(modules: Record<string, unknown>) {
     }
   }
 
-  async function mount(id: number, marker: IslandMarker) {
+  async function mount(id: number, marker: IslandMarker, soft = false) {
     if (mountedMarkers.has(marker.start)) return;
     mountedMarkers.add(marker.start);
     try {
@@ -140,20 +167,43 @@ export default function start(modules: Record<string, unknown>) {
         let instances = enhanced.get(id);
         if (!instances) enhanced.set(id, (instances = new Map()));
         instances.set(el, { cleanup: typeof cleanup === "function" ? cleanup : null, props });
+        if (typeof cleanup === "function") {
+          el.setAttribute("data-bj-e", "");
+          const host = el as HTMLElement & { _bjUnmount?: () => void };
+          host._bjUnmount = () => {
+            host._bjUnmount = undefined;
+            instances!.delete(el);
+            cleanup();
+          };
+        }
       } else {
+        if (current.key && typeof Loaded === "function") refresh.register(Loaded, current.key);
         const vnode = h(IdScope, {
+          e: marker.start,
           p: marker.scope || `I${id}`,
           c: h(Loaded as ComponentType<object>, props),
         });
         const container = createIslandRoot(marker.start, marker.end);
-        if (current.mode === "only") {
-          while (marker.start.nextSibling && marker.start.nextSibling !== marker.end) {
-            marker.start.nextSibling.remove();
+        const g = globalThis as { __bjCur?: unknown };
+        const prevCur = g.__bjCur;
+        g.__bjCur = marker.start;
+        try {
+          if (current.mode === "only" || soft) {
+            while (marker.start.nextSibling && marker.start.nextSibling !== marker.end) {
+              marker.start.nextSibling.remove();
+            }
+            render(vnode, container);
+          } else {
+            hydrate(vnode, container);
           }
-          render(vnode, container);
-        } else {
-          hydrate(vnode, container);
+        } finally {
+          g.__bjCur = prevCur;
         }
+        const host = marker.start as Comment & { _bjUnmount?: () => void };
+        host._bjUnmount = () => {
+          host._bjUnmount = undefined;
+          render(null, container);
+        };
       }
     } catch (error) {
       console.error(error);
@@ -179,6 +229,15 @@ export default function start(modules: Record<string, unknown>) {
       let instances = enhanced.get(id);
       if (!instances) enhanced.set(id, (instances = new Map()));
       instances.set(el, { cleanup: typeof cleanup === "function" ? cleanup : null, props });
+      if (typeof cleanup === "function") {
+        el.setAttribute("data-bj-e", "");
+        const host = el as HTMLElement & { _bjUnmount?: () => void };
+        host._bjUnmount = () => {
+          host._bjUnmount = undefined;
+          instances!.delete(el);
+          cleanup();
+        };
+      }
     } catch (error) {
       console.error(error);
     }
@@ -195,7 +254,8 @@ export default function start(modules: Record<string, unknown>) {
       }
       const list = markers.get(id);
       if (!list || list.length === 0) continue;
-      const all = () => list.forEach((marker) => void mount(id, marker));
+      const soft = root !== document;
+      const all = () => list.forEach((marker) => void mount(id, marker, soft));
       if (mode === "visible" && "IntersectionObserver" in window) {
         for (const marker of list) {
           const targets: Element[] = [];
@@ -204,14 +264,14 @@ export default function start(modules: Record<string, unknown>) {
           }
           if (targets.length === 0 && marker.start.parentElement) targets.push(marker.start.parentElement);
           if (targets.length === 0) {
-            void mount(id, marker);
+            void mount(id, marker, soft);
             continue;
           }
           const observer = new IntersectionObserver(
             (entries) => {
               if (!entries.some((entry) => entry.isIntersecting)) return;
               observer.disconnect();
-              void mount(id, marker);
+              void mount(id, marker, soft);
             },
             { rootMargin: "200px" },
           );
@@ -242,8 +302,8 @@ export default function start(modules: Record<string, unknown>) {
     const previous = clients;
     if (next.length !== previous.length) return false;
     clients = next;
-    for (const [id, { mode, version, load }] of next.entries()) {
-      if (mode !== previous[id]?.mode) return false;
+    for (const [id, { mode, version, key: regKey, load }] of next.entries()) {
+      if (mode !== previous[id]?.mode || regKey !== previous[id]?.key) return false;
       if (mode === "enhance") {
         if (version && version === previous[id]?.version) continue;
         const instances = enhanced.get(id);
@@ -257,7 +317,12 @@ export default function start(modules: Record<string, unknown>) {
         }
         continue;
       }
-      if (mounted.has(id) && !refresh.getSignature(await load())) return false;
+      if (mounted.has(id)) {
+        const loaded = await load();
+        if (typeof loaded !== "function") return false;
+        if (regKey) refresh.register(loaded, regKey);
+        if (!refresh.getSignature(loaded)) return false;
+      }
     }
     const key = (type: unknown) => {
       const signature = refresh.getSignature(type);
@@ -286,11 +351,11 @@ export default function start(modules: Record<string, unknown>) {
     $mount: mountAll,
     $bloodjet: {
       modules,
-      page(next: Client[]) {
+      page(next: Client[], root: ParentNode = document) {
         if (updating) pending = replace(next);
         else {
           clients = next;
-          mountAll(document);
+          mountAll(root);
         }
       },
       update(url: string) {

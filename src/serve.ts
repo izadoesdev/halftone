@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { isPrefetchRequest } from "./navigation";
 import { resolve } from "node:path";
 import { asset, fileHeaders, httpCache, uncached } from "./delivery";
 import { errorPage } from "./error-page";
@@ -257,29 +258,51 @@ export function createStaticGuard(
   mwMatches?: MiddlewareMatcher | null,
   resolveClient: (req: Request, peerIp?: string) => ClientInfo = directClientInfo,
   obs?: ObservabilityRuntime,
+  softRedir?: (res: Response, req: Request) => Response,
 ) {
   const hit = (p: string) =>
     !!middleware && !!mwMatches && isStaticProtected(p, config.localAssetPrefix) && mwMatches(p);
+  const done = (r: Response | Promise<Response>, req: Request) =>
+    !softRedir ? r : r instanceof Promise ? r.then((res) => softRedir(res, req)) : softRedir(r, req);
   return {
     hit,
     run: (p: string, req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
-      hit(p) ? runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req), obs) : next(),
+      done(
+        hit(p) ? runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req), obs) : next(),
+        req,
+      ),
     wrap: (p: string, handler: (req: Request) => Response | Promise<Response>) =>
       hit(p)
         ? (req: Request, ci?: ClientInfo) =>
-            runStaticMiddleware(req, middleware!, config, statusRes, () => handler(req), ci ?? resolveClient(req), obs)
-        : (req: Request) => handler(req),
+            done(
+              runStaticMiddleware(
+                req,
+                middleware!,
+                config,
+                statusRes,
+                () => handler(req),
+                ci ?? resolveClient(req),
+                obs,
+              ),
+              req,
+            )
+        : softRedir
+          ? (req: Request) => done(handler(req), req)
+          : (req: Request) => handler(req),
     native: (p: string, handler: (req: Request) => Response | Promise<Response>, fallbackOrigin?: string) =>
       hit(p)
         ? (rawReq: Bun.BunRequest, srv: Bun.Server<unknown>) => {
             const checked = normalizeHostRequest(rawReq, fallbackOrigin);
             if (checked instanceof Response) return checked;
             const ci = resolveClient(setPeer(checked, srv), srv.requestIP(rawReq)?.address);
-            return runStaticMiddleware(checked, middleware!, config, statusRes, () => handler(checked), ci, obs);
+            return done(
+              runStaticMiddleware(checked, middleware!, config, statusRes, () => handler(checked), ci, obs),
+              checked,
+            );
           }
         : (rawReq: Bun.BunRequest) => {
             const checked = normalizeHostRequest(rawReq, fallbackOrigin);
-            return checked instanceof Response ? checked : handler(checked);
+            return checked instanceof Response ? checked : done(handler(checked), checked);
           },
   };
 }
@@ -400,7 +423,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
     observability,
     onShutdown: siteShutdown,
     shutdownTimeoutMs,
+    navigation,
   } = rt;
+  const softRedir = navigation ? (await import("./navigation")).softNavRedirect : undefined;
   const rtPath = realtime ? config.basePath + realtime.path : "";
   const files = options.files;
   const dir = root ? resolve(root, config.distDir) : undefined;
@@ -429,6 +454,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
     mwMatches,
     resolveClient,
     obs,
+    softRedir,
   );
 
   // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
@@ -695,8 +721,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
     if (url.pathname === healthUrl && reads) return healthRes(req.method);
     const prepared = await prepareRequest(req, url, config, rules, ci.host);
     if (prepared.kind === "miss") return reads ? fallback(req) : methodError.clone();
-    if (prepared.kind === "response") return prepared.response;
-    const { effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
+    if (prepared.kind === "response") return softRedir ? softRedir(prepared.response, req) : prepared.response;
+    const { effectivePath, effectiveReq, effectiveUrl } = prepared;
+    const finish = (r: Response) => (softRedir ? softRedir(prepared.finish(r), req) : prepared.finish(r));
 
     const needsDec = effectivePath.includes("%") || /[^\x00-\x7f]/.test(effectivePath);
     const decUnified = needsDec ? decodePathname(effectivePath) : null;
@@ -801,6 +828,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
       if (prevDir && pathname.startsWith(config.localAssetPrefix)) {
         return tryPrev(req, pathname).then((prev) => prev ?? guard.run(pathname, req, () => fallback(req), ci));
       }
+      if (isPrefetchRequest(req)) return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       return guard.run(pathname, req, () => fallback(req), ci);
     }
     return methodError.clone();

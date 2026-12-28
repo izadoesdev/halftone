@@ -252,6 +252,17 @@ export interface RealtimeServer {
   websocket: Bun.WebSocketHandler<any>;
 }
 
+export interface NavigationConfig {
+  /** Prefetch internal links: true (intent + idle viewport), "intent", "viewport", or false (default true). */
+  prefetch?: boolean | "intent" | "viewport";
+  /** Cumulative wire-byte cap for idle viewport prefetching (default 200_000). */
+  prefetchBudgetBytes?: number;
+  /** Client cache lifetime in ms for cacheable GET pages (default 30_000; 0 disables). Never caches private pages. */
+  staleTimeMs?: number;
+  /** Use View Transitions API on in-page swaps (defaults to Site.viewTransitions). */
+  viewTransitions?: boolean;
+}
+
 export interface Site {
   /** Programmatic pages. Optional when `routes/` or `src/routes/` defines file-based routes. */
   pages?: Page[];
@@ -290,6 +301,8 @@ export interface Site {
   prefetch?: boolean | "prerender";
   /** Cross-fade between pages in browsers that support it. */
   viewTransitions?: boolean;
+  /** Opt into in-page navigation that preserves shared layouts and island state. Off by default (0 B JS). */
+  navigation?: boolean | NavigationConfig;
   layout?: Layout;
   /** Runs around pages (static and live), their .md twins, llms.txt, and API endpoints. Pass { match, handle } to scope to specific paths. */
   middleware?: MiddlewareConfig;

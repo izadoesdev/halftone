@@ -92,6 +92,7 @@ export type SiteRuntime = {
   realtime?: RealtimeServer;
   images?: Site["images"];
   observability?: Site["observability"];
+  navigation: boolean;
 };
 
 export function resolveSiteRuntime(site: Partial<Site>, root?: string): SiteRuntime {
@@ -107,6 +108,7 @@ export function resolveSiteRuntime(site: Partial<Site>, root?: string): SiteRunt
     realtime: site.realtime,
     images: site.images,
     observability: site.observability,
+    navigation: !!site.navigation,
   };
 }
 
@@ -277,7 +279,13 @@ export type Manifest = {
   islands?: Record<string, string[]>;
   middleware?: boolean;
   telemetry?: string;
+  buildId?: string;
+  navUrl?: string;
 };
+export type NavProvider = typeof import("./navigation").NavigationProvider;
+export type NavBuild = { buildId: string; navUrl: string; layoutIds: Map<Layout, string>; Provider: NavProvider };
+export const NAV_BUILD_TOKEN = "__BLOODJET_BUILD__";
+export const NAV_URL_TOKEN = "__BLOODJET_NAV_URL__";
 export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
 export type CachedPage = { signature: string; blob: Blob; inlineBytes: number; refs: Map<string, OptimizedAsset> };
 export type RenderCache = {
@@ -342,21 +350,37 @@ export async function mdHeaders(
 }
 
 const transitions = "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
-const prefetchLinks = (basePath: string) =>
-  escapeJsonForScript(
-    JSON.stringify([
-      {
-        where: {
-          and: [
-            { href_matches: basePath + "/*" },
-            { not: { href_matches: basePath + "/api/*" } },
-            { not: { selector_matches: "[download],[data-no-prefetch]" } },
-          ],
-        },
-        eagerness: "moderate",
-      },
-    ]),
+const toSpecPattern = (basePath: string, path: string, trailingSlash: boolean) => {
+  const norm = path === "/" ? "/" : trailingSlash ? (path.endsWith("/") ? path : path + "/") : path.replace(/\/$/, "");
+  return (
+    basePath +
+    norm
+      .replace(/\[\[\.\.\.\w+\]\]/g, "*")
+      .replace(/\[\.\.\.\w+\]/g, "*")
+      .replace(/\[\w+\]/g, "*")
   );
+};
+
+const prefetchLinks = (site: Site, config: ResolvedConfig, endpointPaths?: readonly string[]) => {
+  const pages = (site.pages ?? []).filter((p) => !errorPages.has(p.path));
+  if (!pages.length) return "[]";
+  const patterns = [...new Set(pages.map((p) => toSpecPattern(config.basePath, p.path, config.trailingSlash)))];
+  const include =
+    patterns.length <= 256
+      ? { or: patterns.map((href_matches) => ({ href_matches })) }
+      : { href_matches: config.basePath + "/*" };
+  const excludes: Record<string, unknown>[] = [
+    { not: { href_matches: config.basePath + "/api/*" } },
+    { not: { selector_matches: "[download],[data-no-prefetch]" } },
+  ];
+  for (const ep of endpointPaths ?? []) {
+    const raw = ep.startsWith("/") ? ep : "/" + ep;
+    const base = toSpecPattern(config.basePath, raw, false).replace(/\/$/, "");
+    excludes.push({ not: { href_matches: base || "/" } });
+    if (base) excludes.push({ not: { href_matches: base + "/" } });
+  }
+  return escapeJsonForScript(JSON.stringify([{ where: { and: [include, ...excludes] }, eagerness: "moderate" }]));
+};
 
 export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);if(t&&d){d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();window.$mount&&$mount(d)}document.currentScript&&document.currentScript.remove()}</script>`;
 const stampTags = (html: string, nonce?: string) =>
@@ -453,11 +477,46 @@ export function isStaticNode(node: unknown): boolean {
   return typeof vnode.type !== "function" && isStaticNode(vnode.props?.children);
 }
 
-function wrapLayouts(layouts: Layout[], path: string, body: ComponentChildren) {
+export function siteLayoutIds(site: Site): Map<Layout, string> {
+  const ids = new Map<Layout, string>();
+  const assign = (layout?: Layout) => {
+    if (layout && !ids.has(layout)) ids.set(layout, "L" + ids.size);
+  };
+  assign(site.layout);
+  for (const p of site.pages ?? []) {
+    if (p.layout) {
+      for (const l of Array.isArray(p.layout) ? p.layout : [p.layout]) assign(l);
+    }
+  }
+  return ids;
+}
+
+function wrapLayouts(
+  layouts: Layout[],
+  path: string,
+  body: ComponentChildren,
+  nav?: NavBuild & { search?: string; params?: Record<string, string | string[]> },
+) {
   let content = body;
   for (let i = layouts.length - 1; i >= 0; i--) {
     const Wrap = layouts[i];
+    if (nav) {
+      const id = nav.layoutIds.get(Wrap) ?? `L${i}`;
+      content = (
+        <div data-bj-outlet={String(i)} data-bj-layout={id} style="display:contents">
+          {content}
+        </div>
+      );
+    }
     content = <Wrap path={path}>{content}</Wrap>;
+  }
+  if (nav) {
+    const NavProviderComp = nav.Provider;
+    content = (
+      <NavProviderComp value={{ pathname: path, search: nav.search ?? "", params: nav.params ?? {} }}>
+        {content}
+      </NavProviderComp>
+    );
   }
   return content;
 }
@@ -484,6 +543,8 @@ export function headTags(
   extraEntries?: Set<string>,
   extras?: Partial<Route>,
   telemetry?: string,
+  nav?: { buildId: string; navUrl: string; params?: Record<string, string | string[]>; cacheable?: boolean },
+  endpointPaths?: readonly string[],
 ) {
   const firstJs = urls.find((url) => url.endsWith(".js"));
   const entries = new Set<string>(extraEntries);
@@ -508,7 +569,15 @@ export function headTags(
   if (site.viewTransitions) tags.push(transitions);
   if (site.prefetch) {
     const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
-    tags.push(`<script type="speculationrules">{"${kind}":${prefetchLinks(config.basePath)}}</script>`);
+    tags.push(`<script type="speculationrules">{"${kind}":${prefetchLinks(site, config, endpointPaths)}}</script>`);
+  }
+  if (nav) {
+    const cacheAttr = nav.cacheable ? ' data-cache="1"' : "";
+    tags.push(`<meta name="bloodjet-build" content="${nav.buildId}"${cacheAttr}>`);
+    if (nav.params && Object.keys(nav.params).length) {
+      tags.push(`<meta name="bloodjet-params" content="${Bun.escapeHTML(JSON.stringify(nav.params))}">`);
+    }
+    tags.push(`<script type="module" src="${nav.navUrl}" data-bj-nav=""></script>`);
   }
   // Dev compares pages as they arrived, so it runs before anything else.
   if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
@@ -535,6 +604,7 @@ export type PreparedLive = {
   defaultDeferredPrefix: string | null;
   hasDefer: boolean;
   counts?: Uint32Array;
+  nav?: NavBuild;
 };
 
 const BODY_ATTR_NAME = /^[a-zA-Z][a-zA-Z0-9:_-]*$/;
@@ -557,16 +627,34 @@ export function prepareLive(
   manifest: Manifest,
   dev: boolean,
   config?: ResolvedConfig,
+  navProvider?: NavProvider,
 ): PreparedLive {
   const cfg = config ?? resolveConfig(site);
   const output = filename(page.path);
   const route = manifest.routes[output];
   const layouts = pageLayouts(site, page);
-  const normal = headTags(site, route.urls, false, dev, cfg, undefined, route, manifest.telemetry);
+  const nav: NavBuild | undefined =
+    site.navigation && manifest.navUrl && navProvider
+      ? {
+          buildId: manifest.buildId ?? "",
+          navUrl: manifest.navUrl,
+          layoutIds: siteLayoutIds(site),
+          Provider: navProvider,
+        }
+      : undefined;
+  const normal = headTags(site, route.urls, false, dev, cfg, undefined, route, manifest.telemetry, nav);
   const tagsHtml = normal.tags.join("");
-  const deferredTagsHtml = headTags(site, route.urls, true, dev, cfg, undefined, route, manifest.telemetry).tags.join(
-    "",
-  );
+  const deferredTagsHtml = headTags(
+    site,
+    route.urls,
+    true,
+    dev,
+    cfg,
+    undefined,
+    route,
+    manifest.telemetry,
+    nav,
+  ).tags.join("");
   const renderHeadSync = (node: ComponentChildren): string | null => {
     if (!isStaticNode(node)) return null;
     if (node == null) return "";
@@ -616,6 +704,7 @@ export function prepareLive(
     defaultDeferredPrefix,
     hasDefer: false,
     counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
+    nav,
   };
 }
 
@@ -634,6 +723,7 @@ export type Live = {
   nonce?: string;
   runDefer?: <T>(fn: () => T) => T;
   onDeferError?: (error: unknown) => void;
+  search?: string;
 };
 
 /** Synchronous fast path for live pages with no Suspense, Defer jobs, or ./ asset rewrites. */
@@ -650,7 +740,12 @@ export function renderLiveSync(
   const view = live.view;
   if (view.head !== undefined || prep.siteHeadHtml === null || prep.pageHeadHtml === null) return null;
   const path = live.path;
-  const content = wrapLayouts(prep.layouts, path, view.body);
+  const content = wrapLayouts(
+    prep.layouts,
+    path,
+    view.body,
+    prep.nav && { ...prep.nav, search: live.search, params: live.params },
+  );
   let bodyHtml: string;
   const counts = prep.counts;
   try {
@@ -728,7 +823,11 @@ export function renderLiveSync(
   const hasDataAttr = bodyHtml.includes("data-");
   if (hasDataAttr && bodyHtml.includes("data-remote")) return null;
   const hasAiOnly = hasDataAttr && bodyHtml.includes("data-ai-only");
-  if (view.meta === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
+  const paramsMeta =
+    prep.nav && live.params && Object.keys(live.params).length
+      ? `<meta name="bloodjet-params" content="${Bun.escapeHTML(JSON.stringify(live.params))}">`
+      : "";
+  if (view.meta === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null && !paramsMeta) {
     const prefix = live.nonce
       ? prep.defaultHeadBase! +
         stampTags(prep.tagsHtml, live.nonce) +
@@ -754,7 +853,8 @@ export function renderLiveSync(
   return head.includes("./")
     ? null
     : {
-        html: head + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>",
+        html:
+          head + paramsMeta + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>",
         hasAiOnly: hasAiOnly || head.includes("data-ai-only"),
       };
 }
@@ -787,6 +887,9 @@ export async function document(
     config?: ResolvedConfig;
     scanCache?: Map<string, string[]>;
     og?: { attach: (p: Page, m: ResolvedMetadata, s: boolean, o: string) => Promise<void> };
+    nav?: NavBuild;
+    mwMatches?: MiddlewareMatcher | null;
+    endpointPaths?: readonly string[];
   },
   live?: Live,
 ): Promise<{
@@ -952,11 +1055,19 @@ export async function document(
   const view: View = live ? live.view : { ...page, body: page.body ?? null };
   const path = live?.path ?? page.path;
   const layouts = prep ? prep.layouts : pageLayouts(site, page);
+  const navRender = prep?.nav ?? build?.nav;
   const renderTree = () =>
     renderVNode(
       <Islands.Provider value={register}>
         <Deferred.Provider value={deferTo(-1)}>
-          <PersonalCtx.Provider value={personalStart}>{wrapLayouts(layouts, path, view.body)}</PersonalCtx.Provider>
+          <PersonalCtx.Provider value={personalStart}>
+            {wrapLayouts(
+              layouts,
+              path,
+              view.body,
+              navRender && { ...navRender, search: live?.search, params: live?.params },
+            )}
+          </PersonalCtx.Provider>
         </Deferred.Provider>
       </Islands.Provider>,
     );
@@ -1015,6 +1126,10 @@ export async function document(
   const hasPersonal = personalSlots.length > 0;
   const hasOutOfOrderPersonal = personalSlots.some((s) => s.hasFallback);
   const deferred = streams && (jobs.length > 0 || (hasOutOfOrderPersonal && !!live?.visitor));
+  const paramsMeta =
+    prep?.nav && live?.params && Object.keys(live.params).length
+      ? `<meta name="bloodjet-params" content="${Bun.escapeHTML(JSON.stringify(live.params))}">`
+      : "";
   const stripPersonalMarkers = (s: string) => {
     let out = s;
     for (const slot of personalSlots) if (slot.marker) out = out.replace(`<!--${slot.marker}-->`, "");
@@ -1041,7 +1156,8 @@ export async function document(
     view.meta === undefined &&
     view.head === undefined &&
     view.bodyAttrs === undefined &&
-    prep.defaultPrefix !== null
+    prep.defaultPrefix !== null &&
+    !paramsMeta
   ) {
     const defaultBodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
     if (hasPersonal && (!streams || !jobs.length)) {
@@ -1108,12 +1224,14 @@ export async function document(
     !bodyHtml.includes("data-remote")
   ) {
     if (hasPersonal && (!streams || !jobs.length)) {
-      const tagsStr = stampTags(hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml, nonce);
+      const tagsStr = paramsMeta + stampTags(hasOutOfOrderPersonal ? prep.deferredTagsHtml : prep.tagsHtml, nonce);
       const shell = headBase + tagsStr + "</head>" + bodyTag + bodyHtml + "</body></html>";
       const personal = await buildPersonal(shell, prep.entry);
       if (live?.visitor) return personal(live.visitor.request, live.visitor.context);
       return {
-        html: stripPersonalMarkers(headBase + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>"),
+        html: stripPersonalMarkers(
+          headBase + paramsMeta + prep.tagsHtml + "</head>" + bodyTag + bodyHtml + "</body></html>",
+        ),
         personal,
       };
     }
@@ -1121,6 +1239,7 @@ export async function document(
       return {
         html:
           headBase +
+          paramsMeta +
           stampTags(prep.deferredTagsHtml, nonce) +
           "</head>" +
           bodyTag +
@@ -1129,7 +1248,9 @@ export async function document(
         parts: parts("</body></html>"),
       };
     }
-    return { html: headBase + stampTags(prep.tagsHtml, nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>" };
+    return {
+      html: headBase + paramsMeta + stampTags(prep.tagsHtml, nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>",
+    };
   }
 
   if (build && page.render && islandRegistry.size > 0) {
@@ -1164,6 +1285,8 @@ export async function document(
             route.inlineCss,
             site.prefetch,
             site.viewTransitions,
+            site.navigation,
+            build?.nav?.navUrl,
             config.basePath,
             config.trailingSlash,
           ]),
@@ -1184,6 +1307,15 @@ export async function document(
   }
   const refs = new Map<string, OptimizedAsset>();
   const allUrls = extraUrls.length ? [...new Set([...route.urls, ...extraUrls])] : route.urls;
+  const navCtx = prep?.nav ?? build?.nav;
+  const isStaticCacheable =
+    !!build && !page.render && !hasPersonal && !errorOutputs.has(output) && !build.mwMatches?.(page.path);
+  const navHead = navCtx && {
+    buildId: navCtx.buildId,
+    navUrl: navCtx.navUrl,
+    params: live?.params,
+    cacheable: isStaticCacheable,
+  };
   const { entry, entries, tags } = headTags(
     site,
     allUrls,
@@ -1193,6 +1325,8 @@ export async function document(
     extraEntries,
     route,
     manifest.telemetry,
+    navHead,
+    build?.endpointPaths,
   );
   const finish = (doc: string) => doc.replace("</head>", () => stampTags(tags.join(""), nonce) + "</head>");
   let inlineBytes = 0;

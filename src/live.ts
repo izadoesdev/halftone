@@ -1,3 +1,4 @@
+import { isPrefetchRequest, softNavRedirect } from "./navigation";
 import { redactError, secretGuard } from "./internal";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -20,6 +21,7 @@ import {
   type Files,
   type Live,
   type Manifest,
+  type NavProvider,
   type PersonalRenderer,
   type StatusResponder,
 } from "./render";
@@ -703,6 +705,12 @@ function stripBasePath(pathname: string, basePath: string) {
   return pathname;
 }
 
+type NavHooks = {
+  Provider: NavProvider;
+  isSoftNav: (req: Request) => boolean;
+  softRedirect: (res: Response, req: Request) => Response;
+};
+
 function pageRoute(
   root: string,
   site: Site,
@@ -713,6 +721,7 @@ function pageRoute(
   config: ResolvedConfig,
   clientResolver: ClientResolver = directClientInfo,
   obs?: ObservabilityRuntime,
+  nav?: NavHooks,
 ): Route {
   const routePattern = outputToPath(filename(page.path), config.trailingSlash);
   const reportPageError = obs
@@ -722,7 +731,7 @@ function pageRoute(
   const keys: Live["keys"] = new Map();
   const ids = new Map<string, number>();
   const dynamic = page.path.includes("[");
-  const prepared = prepareLive(site, page, manifest, dev, config);
+  const prepared = prepareLive(site, page, manifest, dev, config, nav?.Provider);
   const ErrorComp = page.error;
   const Loading = page.loading;
   const toError = (err: unknown) => {
@@ -761,7 +770,6 @@ function pageRoute(
       })(),
     };
   };
-
   function html(
     view: View,
     request: Request,
@@ -773,23 +781,22 @@ function pageRoute(
     | { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number; hasAiOnly?: boolean }
     | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number; hasAiOnly?: boolean }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
-    const live: Live =
-      obs && stream
-        ? {
-            view,
-            path,
-            keys,
-            ids,
-            params,
-            dev,
-            stream,
-            signal: request.signal,
-            visitor,
-            prepared,
-            nonce,
-            ...obs.createDeferHooks(request, routePattern),
-          }
-        : { view, path, keys, ids, params, dev, stream, signal: request.signal, visitor, prepared, nonce };
+    const qIdx = nav ? request.url.indexOf("?") : -1;
+    const baseLive: Live = {
+      view,
+      path,
+      keys,
+      ids,
+      params: params ?? visitor?.context.params,
+      dev,
+      stream,
+      signal: request.signal,
+      visitor,
+      prepared,
+      nonce,
+      ...(nav ? { search: qIdx === -1 ? "" : request.url.slice(qIdx) } : undefined),
+    };
+    const live: Live = obs && stream ? { ...baseLive, ...obs.createDeferHooks(request, routePattern) } : baseLive;
     const check = (d: {
       html: string;
       parts?: Parts;
@@ -964,7 +971,10 @@ function pageRoute(
     negotiatedMd = !explicitMd && mdEnabled && wantsMarkdown(visitor, detector),
   ): Response | Promise<Response> {
     const out = (res: Response, knownPrivate = false) => (flush ? current.send(res, knownPrivate) : res);
-    if (reply instanceof Response) return out(reply);
+    if (reply instanceof Response) {
+      const r = out(reply);
+      return nav ? nav.softRedirect(r, visitor) : r;
+    }
     const pagePath = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
     const notFoundRes = () =>
       out(toStatusResponse(notFound) ?? new Response("Page not found", { status: 404, headers: noStore }));
@@ -1024,15 +1034,10 @@ function pageRoute(
       const scope = getRequestScope();
       if (scope) scope.nonceStamped = true;
     }
+    const shouldStream = request.method !== "HEAD" && !page.revalidate && !nav?.isSoftNav(visitor);
     let rendered: ReturnType<typeof html>;
     try {
-      rendered = html(
-        reply,
-        request,
-        request.method !== "HEAD" && !page.revalidate,
-        { request: visitor, context: current.value },
-        nonce,
-      );
+      rendered = html(reply, request, shouldStream, { request: visitor, context: current.value }, nonce);
     } catch (err) {
       const ctrl = toControlFlow(err);
       if (ctrl) return out(ctrl);
@@ -1182,6 +1187,7 @@ function pageRoute(
       markOriginChecked(request);
       return withScope(request, params, passed, ci, async (current) => {
         const finish = (response: Response) => (passed ? response : current.send(response));
+        const replyNav = (res: Response) => (nav ? nav.softRedirect(res, request) : res);
         const url = new URL(request.url);
         const { pathname } = url;
         const mod = request.headers.get("cookie")?.includes(DRAFT_COOKIE)
@@ -1213,15 +1219,17 @@ function pageRoute(
               if (location)
                 return finish(Response.json({ ok: true, redirect: location }, { status: 200, headers: noStore }));
             }
-            return finish(result);
+            return replyNav(finish(result));
           }
           if (result === undefined) {
             url.searchParams.delete("_action");
             const target = url.pathname + (url.searchParams.size ? "?" + url.searchParams.toString() : "");
-            return finish(
-              json
-                ? Response.json({ ok: true, redirect: target }, { status: 200, headers: noStore })
-                : redirect(target as never),
+            return replyNav(
+              finish(
+                json
+                  ? Response.json({ ok: true, redirect: target }, { status: 200, headers: noStore })
+                  : redirect(target as never),
+              ),
             );
           }
           if (json) return finish(Response.json(result, { status: failStatus ?? 200, headers: noStore }));
@@ -1274,22 +1282,33 @@ function buildEndpointMethods(
   obs?: ObservabilityRuntime,
 ): Route["methods"] {
   const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
+  const prefetchNoContent = () =>
+    new Response(null, {
+      status: 204,
+      headers: { "Cache-Control": "no-store", Vary: "X-Bloodjet-Prefetch, Sec-Purpose" },
+    });
   const methods: Route["methods"] = {};
   for (const verb of verbs) {
     const handler = typeof handlers[verb] === "function" ? handlers[verb] : undefined;
     const ownOrigin = !!(handler as unknown as Record<symbol, unknown> | undefined)?.[OWN_ORIGIN_CHECK];
     const guardOrigin = !!handler && verb === "POST" && originOpt !== false && !ownOrigin;
+    const hasNav = !!site.navigation;
     const invoke = handler
       ? (request: Request, cur: RequestContext, flush: boolean) => {
+          const fin = (r: Response) => {
+            const sent = flush ? cur.send(r) : r;
+            return hasNav ? softNavRedirect(sent, request) : sent;
+          };
           const res = handler(request, cur.value);
           if (res && typeof (res as PromiseLike<Response>).then === "function") {
-            return (res as Promise<Response>).then((r) => (flush ? cur.send(r) : r));
+            return (res as Promise<Response>).then(fin);
           }
-          return flush ? cur.send(res as Response) : (res as Response);
+          return fin(res as Response);
         }
       : undefined;
     methods[verb] = handler
       ? (request, params = emptyParams, passed, client, srv, rawReq) => {
+          if ((verb === "GET" || verb === "HEAD") && isPrefetchRequest(request)) return prefetchNoContent();
           let ci = client;
           if (guardOrigin && isPreflightFreeContentType(request)) {
             ci = resolveClientNow(request, passed, client, clientResolver, srv, rawReq);
@@ -1569,6 +1588,13 @@ export async function serverRoutes(
   ];
   const file = read(manifestPath);
 
+  const nav: NavHooks | undefined = site.navigation
+    ? await import("./navigation").then((m) => ({
+        Provider: m.NavigationProvider,
+        isSoftNav: m.isSoftNavRequest,
+        softRedirect: m.softNavRedirect,
+      }))
+    : undefined;
   const manifestExists = file
     ? files
       ? file.size > 0
@@ -1580,7 +1606,18 @@ export async function serverRoutes(
     for (const page of site.pages ?? []) {
       const hasPersonal = !!manifest.routes[filename(page.path)]?.personal;
       if ((page.render || hasPersonal) && !errorPages.has(page.path)) {
-        const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, isDev, config, clientResolver, obs);
+        const pr = pageRoute(
+          projectRoot,
+          site,
+          page,
+          manifest,
+          toStatusResponse,
+          isDev,
+          config,
+          clientResolver,
+          obs,
+          nav,
+        );
         routes.push(pr);
         if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[")) {
           const alias: Route = { path: toMarkdownPath(page.path), methods: { GET: pr.methods.GET } };
@@ -1673,7 +1710,7 @@ export async function serverRoutes(
                 const scope = getRequestScope();
                 if (scope) scope.publicSent = true;
               }
-              return out.response;
+              return nav ? nav.softRedirect(out.response, req) : out.response;
             },
             clientResolver,
             srv,

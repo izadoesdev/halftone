@@ -1,3 +1,4 @@
+import { isPrefetchRequest } from "./navigation";
 import { watch, type FSWatcher } from "node:fs";
 import { asset, fileHeaders } from "./delivery";
 import { devSite, liveReload } from "./dev";
@@ -339,8 +340,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const client = snapshot.resolveClient(req, peerIp);
     const prepared = await prepareRequest(req, url, config, rules, client.host);
     if (prepared.kind === "miss") return statusRes(notFound)!;
-    if (prepared.kind === "response") return prepared.response;
-    const { originalPath, effectivePath, effectiveReq, effectiveUrl, finish } = prepared;
+    const softRedir = snapshot.navigation ? (await import("./navigation")).softNavRedirect : undefined;
+    if (prepared.kind === "response") return softRedir ? softRedir(prepared.response, req) : prepared.response;
+    const { originalPath, effectivePath, effectiveReq, effectiveUrl } = prepared;
+    const finish = (r: Response) => (softRedir ? softRedir(prepared.finish(r), req) : prepared.finish(r));
     syncRt(snapshot.realtime);
     if (snapshot.realtime && effectivePath === snapshot.realtime.path) {
       return snapshot.realtime.handle(effectiveReq, server);
@@ -369,6 +372,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       snapshot.mwMatches,
       snapshot.resolveClient,
       devObs,
+      softRedir,
     );
     const send = async (fn: () => Response | Promise<Response>) =>
       finish(await guard.run(effectivePath, effectiveReq, fn, client));
@@ -454,6 +458,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         );
       }
       return send(() => serve(effectiveReq, staticKey!, file, config, snapshot.preview));
+    }
+    if (isPrefetchRequest(effectiveReq)) {
+      return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
     }
     return send(() => statusRes(notFound)!);
   }
