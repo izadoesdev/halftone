@@ -83,10 +83,23 @@ export function createLimiter(maxConcurrency: number, maxQueue = Infinity, onOve
 
 const limitEncode = createLimiter(Math.max(2, Math.min(navigator.hardwareConcurrency || 4, 3)));
 let bunAvifSupported = true;
-let sharpPromise: Promise<typeof import("sharp")["default"] | null> | undefined;
+type SharpPipe = {
+  autoOrient(): SharpPipe;
+  keepIccProfile(): SharpPipe;
+  resize(opts: {
+    width?: number;
+    height?: number;
+    fit?: "cover" | "contain" | "fill" | "inside" | "outside";
+    withoutEnlargement?: boolean;
+  }): SharpPipe;
+  toFormat(format: ImageFormat, opts: { quality: number; effort?: number }): { toBuffer(): Promise<Uint8Array> };
+};
+type SharpFn = (input: Uint8Array, opts: { limitInputPixels: number }) => SharpPipe;
+let sharpPromise: Promise<SharpFn | null> | undefined;
+const SHARP = "sharp";
 const loadSharp = () =>
-  (sharpPromise ??= import("sharp").then(
-    (mod) => mod.default,
+  (sharpPromise ??= import(SHARP).then(
+    (m: { default?: SharpFn }) => m.default ?? null,
     () => null,
   ));
 

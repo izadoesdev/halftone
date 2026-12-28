@@ -408,7 +408,30 @@ function createCatalogStore<L extends string, M extends Catalog>(
 }
 
 /** Configure path or domain i18n, typed messages, RTL, SEO alternates, and crawler-safe middleware. */
-export function createI18n<L extends string, M extends Catalog = Catalog>(config: I18nConfig<L, M>) {
+export interface I18nInstance<L extends string, M extends Catalog = Catalog> {
+  readonly locales: readonly L[];
+  readonly defaultLocale: L;
+  readonly prefix: "as-needed" | "always";
+  dir(locale: string): "ltr" | "rtl";
+  href(locale: L, input?: string, options?: { origin?: string; switch?: boolean }): string;
+  meta(locale: L, path: string, extra?: Metadata, subset?: readonly L[]): Metadata;
+  t(locale: L): Translator<L, M>;
+  load(locale: L): Promise<Translator<L, M>>;
+  resolve(request: Request, options?: { detect?: "all" | "root" | false }): ResolvedLocale<L>;
+  middleware(): PublicMiddleware;
+  pages(specs: LocalizedPage<L, M>[]): Page[];
+  rewrites(paths: readonly string[]): RewriteRule[];
+}
+export function createI18n<const L extends string, const D extends L, const Ms extends Partial<Record<L, Catalog>>>(
+  config: Omit<I18nConfig<L, Catalog>, "defaultLocale" | "messages"> & {
+    defaultLocale: D;
+    messages: Ms;
+  },
+): I18nInstance<L, NonNullable<Ms[D]> extends Catalog ? NonNullable<Ms[D]> : Catalog>;
+export function createI18n<L extends string, M extends Catalog = Catalog>(config: I18nConfig<L, M>): I18nInstance<L, M>;
+export function createI18n<L extends string, M extends Catalog = Catalog>(
+  config: I18nConfig<L, M>,
+): I18nInstance<L, M> {
   const { locales, defaultLocale, prefix = "as-needed", trailingSlash = true } = config;
   const basePath = (config.basePath ?? "").replace(/\/+$/, "");
   const cookieName = config.cookie === false ? null : (config.cookie ?? "bj_locale");

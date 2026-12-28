@@ -176,7 +176,10 @@ async function validateData<T>(
   throw new ContentValidationError(filePath, slug, errors, formErrors);
 }
 
-export function defineCollection<S extends StandardSchemaV1 | ((data: Rec) => any)>(
+export function defineCollection<T>(
+  options: Omit<CollectionOptions<T>, "schema"> & { schema: (data: Rec) => T | Promise<T> },
+): ContentCollection<T>;
+export function defineCollection<S extends StandardSchemaV1>(
   options: Omit<CollectionOptions<InferSchema<S>>, "schema"> & { schema: S },
 ): ContentCollection<InferSchema<S>>;
 export function defineCollection<T = Rec>(options: CollectionOptions<T>): ContentCollection<T>;

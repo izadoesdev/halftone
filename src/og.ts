@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import type { ComponentChildren, VNode } from "preact";
-import { renderToString } from "preact-render-to-string";
+import type { ComponentChildren } from "preact";
+import { renderServer } from "./ssr";
 import { contentCache, hash } from "./cache";
 import type { Page, Site } from "./index";
 import type { ResolvedConfig } from "./rules";
@@ -69,6 +69,7 @@ export interface OgHandlerOptions extends OgOptions {
   onWarning?: (warnings: string[], params: Dict) => void;
 }
 
+const TAKUMI = "@takumi-rs/core";
 const EXT: Record<OgFormat, string> = { png: "png", jpeg: "jpg", webp: "webp" };
 const SAFE_PATH = /^\/(?!\/|api\/|\.bloodjet$)(?!.*(?:^|\/)\.\.?(?:\/|$))[^?#\\\0]+$/;
 const LOCAL_REF = /(?:src=|url\()(?:"|'|&quot;)?(\.\/[^"')\s&]+|\/[^/"')\s&][^"')\s&]*)/g;
@@ -78,7 +79,7 @@ let coreMod: Promise<CoreMod | null> | undefined;
 
 const list = (s: Secrets) => (typeof s === "string" ? [s] : s);
 const u8 = (d: Uint8Array | ArrayBuffer) => (d instanceof Uint8Array ? d : new Uint8Array(d));
-const toHtml = (el: Node) => (typeof el === "string" ? el : renderToString(el as VNode));
+const toHtml = (el: Node) => (typeof el === "string" ? el : renderServer(el));
 const fail = (code: string, msg: string, status = 400) => Object.assign(new Error(msg), { code, status });
 const text = (status: number, body: string, hdr?: Record<string, string>) =>
   new Response(body, { status, headers: { "Cache-Control": "no-store", ...hdr } });
@@ -95,10 +96,10 @@ function dims(o: OgOptions) {
 function getRenderer(opts: OgOptions) {
   const fonts = opts.fonts ?? [];
   const create = async () => {
-    const core = await (opts._loadCore?.() ?? (coreMod ??= import("@takumi-rs/core").catch(() => null)));
-    if (!core) throw fail("MISSING_PEER", "Install @takumi-rs/core@2.23.2", 500);
+    const core = await (opts._loadCore?.() ?? (coreMod ??= (import(TAKUMI) as Promise<CoreMod>).catch(() => null)));
+    if (!core) throw fail("MISSING_PEER", `Run: bun add ${TAKUMI}@2.23.2`, 500);
     const r = new core.Renderer() as any;
-    if (!r.inner?.needs || !r.inner?.render) throw fail("MISSING_PEER", "Need @takumi-rs/core >=2.23.2 <2.25.0", 500);
+    if (!r.inner?.needs || !r.inner?.render) throw fail("MISSING_PEER", `Need ${TAKUMI} >=2.23.2 <2.25.0`, 500);
     for (const item of fonts) {
       const f = typeof item === "string" ? { path: item } : item;
       const p = !f.path
@@ -125,7 +126,7 @@ function getRenderer(opts: OgOptions) {
 
 export async function renderOg(el: Node, opts: OgOptions = {}) {
   const { width, height, format, quality } = dims(opts);
-  const html = toHtml(el);
+  const html = await toHtml(el);
   const r = await getRenderer(opts);
   const base = { width, height, ...(opts.css && { css: [opts.css] }), ...(opts.lang && { lang: opts.lang }) };
   const needs = await r.inner.needs(html, base);
@@ -316,7 +317,7 @@ export function createSiteOgBuilder(root: string, site: Site, cfg: ResolvedConfi
       meta,
       origin: site.origin,
     };
-    const html = toHtml(await c.render(ctx));
+    const html = await toHtml(await c.render(ctx));
     const stamps = [...html.matchAll(LOCAL_REF)].map(([, p]) => {
       try {
         const st = statSync(safeLocalPath(p, root));
