@@ -15,7 +15,7 @@ import {
 } from "../src/routing/rules";
 import { createTestApp } from "../src/server/test-helpers";
 
-// Fixed time budget so fuzzing runs cleanly in CI (override with BLOODJET_FUZZ_MS=4000 for deeper runs).
+// Time budget with a minimum number of rounds, so a slow machine takes longer instead of failing, and fuzzing runs cleanly in CI (override with BLOODJET_FUZZ_MS=4000 for deeper runs).
 const TOTAL_MS = Math.max(80, Number(Bun.env.BLOODJET_FUZZ_MS ?? 400));
 const PER_TARGET_MS = Math.floor(TOTAL_MS / 4);
 const SEED = Number(Bun.env.BLOODJET_FUZZ_SEED ?? 0x5eed2026) >>> 0 || 1;
@@ -142,7 +142,7 @@ test("fuzz: URL parsing, route matching, filename, Markdown paths, and middlewar
     const deadline = performance.now() + PER_TARGET_MS;
     let iters = 0;
 
-    while (performance.now() < deadline) {
+    while (iters < 200 || performance.now() < deadline) {
       iters++;
       const p = "/" + gen(rand, PATH_TOKENS, 5, rand() < 0.5 ? "/" : "");
       const m = match(routes, p);
@@ -175,7 +175,6 @@ test("fuzz: URL parsing, route matching, filename, Markdown paths, and middlewar
         // Invalid routes are expected to throw
       }
     }
-    expect(iters).toBeGreaterThan(200);
   }));
 
 test("fuzz: HTTP headers (Accept, Accept-Encoding, preconditions, Range, Vary, hop-by-hop, Dev Origin)", () =>
@@ -191,7 +190,7 @@ test("fuzz: HTTP headers (Accept, Accept-Encoding, preconditions, Range, Vary, h
     const deadline = performance.now() + PER_TARGET_MS;
     let iters = 0;
 
-    while (performance.now() < deadline) {
+    while (iters < 150 || performance.now() < deadline) {
       iters++;
       const accept = gen(rand, HEADER_TOKENS, 5, rand() < 0.5 ? ", " : ";");
       const neg = negotiateAccept(accept);
@@ -260,7 +259,6 @@ test("fuzz: HTTP headers (Accept, Accept-Encoding, preconditions, Range, Vary, h
       );
       expect(isAllowedDevOrigin("javascript:alert(1)", "127.0.0.1:4381", ["*.example.com"])).toBe(false);
     }
-    expect(iters).toBeGreaterThan(150);
   }));
 
 test("fuzz: form bodies and CSRF Origin / Sec-Fetch-Site enforcement", () =>
@@ -299,7 +297,7 @@ test("fuzz: form bodies and CSRF Origin / Sec-Fetch-Site enforcement", () =>
       const fieldValues = ["", "hello", "a&b=c", "<script>", "🚀", "\0null", "x".repeat(512)];
       let iters = 0;
 
-      while (performance.now() < deadline) {
+      while (iters < 20 || performance.now() < deadline) {
         iters++;
         const k = "f" + (iters % 5);
         const v = fieldValues[Math.floor(rand() * fieldValues.length)];
@@ -327,7 +325,6 @@ test("fuzz: form bodies and CSRF Origin / Sec-Fetch-Site enforcement", () =>
           expect([200, 400]).toContain(bad.status);
         }
       }
-      expect(iters).toBeGreaterThan(20);
     } finally {
       await rm(root, { force: true, recursive: true });
     }
@@ -354,7 +351,7 @@ test("fuzz: declarative rules (redirects, rewrites, headers) never emit CRLF, op
     const deadline = performance.now() + PER_TARGET_MS;
     let iters = 0;
 
-    while (performance.now() < deadline) {
+    while (iters < 200 || performance.now() < deadline) {
       iters++;
       const prefix = prefixes[Math.floor(rand() * prefixes.length)];
       const raw = prefix + gen(rand, PATH_TOKENS, 4, rand() < 0.5 ? "/" : "");
@@ -383,5 +380,4 @@ test("fuzz: declarative rules (redirects, rewrites, headers) never emit CRLF, op
         expect(/[\x00-\x1f\x7f]/.test(v)).toBe(false);
       }
     }
-    expect(iters).toBeGreaterThan(200);
   }));
