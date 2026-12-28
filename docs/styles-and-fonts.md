@@ -134,7 +134,7 @@ import type { Site } from "bloodjet";
 
 export default {
   darkMode: true,     // "class" (.dark) | "attribute" (data-theme) | config object
-  inlineStyles: true, // inline stylesheets <= 16 KB per page (or pass a byte limit)
+  inlineStyles: true, // inline stylesheets up to 8 KB gzipped per page (or pass a gzipped byte limit)
   style: "style.css",
   pages: [{ path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> }],
 } satisfies Site;
