@@ -822,10 +822,11 @@ export async function compile(
       ? 0
       : typeof site.inlineStyles === "number" && site.inlineStyles > 0
         ? site.inlineStyles
-        : 16_384;
+        : 8_192;
   const inlinedCssKeys = new Set<string>();
   const externalCssKeys = new Set<string>();
-  const inlinePlainCss = async (urls: string[]) => {
+  const cssSizeCache = new Map<string, { gz: number; css: string }>();
+  const inlineCssFor = async (urls: string[]) => {
     if (!inlineLimit) return undefined;
     let remaining = inlineLimit;
     let inlined: Record<string, string> | undefined;
@@ -833,13 +834,21 @@ export async function compile(
       if (!url.endsWith(".css")) continue;
       const localKey = toLocalKey(url);
       const blob = files.get(localKey);
-      if (blob && blob.size <= remaining) {
-        remaining -= blob.size;
-        inlined ??= {};
-        inlined[url] = (await blob.text())
+      if (!blob) continue;
+      let entry = cssSizeCache.get(localKey);
+      if (!entry) {
+        const raw = await blob.text();
+        const css = raw
           .replace(/\n?\/\*# sourceMappingURL=[^\n*]+\*\/\s*$/g, "")
           .replace(/<\/(style)/gi, "<\\/$1")
           .trimEnd();
+        entry = { gz: Bun.gzipSync(css, { level: 6 }).length, css };
+        cssSizeCache.set(localKey, entry);
+      }
+      if (entry.gz <= remaining) {
+        remaining -= entry.gz;
+        inlined ??= {};
+        inlined[url] = entry.css;
         inlinedCssKeys.add(localKey);
       } else {
         externalCssKeys.add(localKey);
@@ -899,7 +908,6 @@ export async function compile(
       placeholder: string;
       cssPlaceholder: string;
       inlineBytes: number;
-      inlineFor?: (urls: string[]) => Promise<Record<string, string> | undefined>;
     }
   >();
   const routeJsUrls = new Map<string, string[]>();
@@ -997,10 +1005,9 @@ export async function compile(
           placeholder: queued.placeholder,
           cssPlaceholder: queued.cssPlaceholder,
           inlineBytes: 0,
-          inlineFor: pageStyleState?.inlineFor,
         });
         const urls = orderUrls([queued.cssPlaceholder, queued.placeholder]);
-        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : await inlinePlainCss(urls);
+        const inlineCss = await inlineCssFor(urls);
         return {
           urls,
           darkHead: pageStyleState?.darkHead,
@@ -1042,7 +1049,7 @@ export async function compile(
         }
         const devUrls = devResult.length ? orderUrls(devResult) : undefined;
         const urls = devUrls ?? orderUrls([]);
-        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : await inlinePlainCss(urls);
+        const inlineCss = await inlineCssFor(urls);
         return {
           urls,
           dev: devUrls,
@@ -1073,9 +1080,7 @@ export async function compile(
         }
         if (devResult.length) devUrls = orderUrls(devResult);
       }
-      const inlineCss = pageStyleState
-        ? await pageStyleState.inlineFor(devUrls ?? urls)
-        : await inlinePlainCss(devUrls ?? urls);
+      const inlineCss = await inlineCssFor(devUrls ?? urls);
       return {
         urls,
         dev: devUrls,
@@ -1212,9 +1217,7 @@ export async function compile(
       if (navBuild && jsOnly.length) routeJsUrls.set(output, jsOnly);
       const entryJs = jsOnly[0]!;
       const cssOnly = realUrls.filter((u) => u.endsWith(".css"));
-      const inlinedCss = cssOnly.length
-        ? await (info.inlineFor ? info.inlineFor(cssOnly) : inlinePlainCss(cssOnly))
-        : undefined;
+      const inlinedCss = cssOnly.length ? await inlineCssFor(cssOnly) : undefined;
       const cssTags = cssOnly
         .map((u) =>
           inlinedCss?.[u] !== undefined
@@ -1253,7 +1256,6 @@ export async function compile(
       paths.set(output, js);
     }
   }
-  pageStyles?.pruneInlined();
   for (const key of inlinedCssKeys) {
     if (!externalCssKeys.has(key)) {
       files.delete(key);

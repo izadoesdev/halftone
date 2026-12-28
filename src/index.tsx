@@ -296,7 +296,7 @@ export interface Site {
   style?: StyleInput;
   /** Self-hosted fonts loaded site-wide. */
   fonts?: readonly FontSpec[];
-  /** Inline small stylesheets into `<style>` (default `<= 16384` B per page; `false` disables, or byte limit). */
+  /** Inline small stylesheets into `<style>` (default `<= 8192` B gzipped per page; `false` disables, or gzip byte limit). */
   inlineStyles?: boolean | number;
   /** Zero-flash dark mode (`true`, `"class"`, `"attribute"`, or config object). */
   darkMode?: DarkModeOption;

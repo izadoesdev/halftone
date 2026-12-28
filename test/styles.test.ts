@@ -104,7 +104,11 @@ describe("Lead #1: CSS Modules emit scoped CSS in production (static + live + is
     writeFileSync(join(dir, "home.css"), ".cascade{--s:page;color:purple}");
     writeFileSync(
       join(dir, "big.css"),
-      Array.from({ length: 600 }, (_, i) => `.big-${i}{margin:${i}px;padding:${i}px}`).join("\n"),
+      Array.from(
+        { length: 700 },
+        (_, i) =>
+          `.big-${i.toString(36)}-${((i * 2654435761) >>> 0).toString(36)}{--v:${((i * 2246822519) >>> 0).toString(36)};margin:${i % 97}px ${(i * 7) % 83}px;color:#${((i * 40503) & 0xffffff).toString(16).padStart(6, "0")}}`,
+      ).join("\n"),
     );
     writeFileSync(
       join(dir, "site.tsx"),
@@ -957,7 +961,7 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
   }
 });
 
-test("first-paint defaults: inline <=16KB CSS, fetchpriority=low, CSP & soft-nav in Chromium", async () => {
+test("first-paint defaults: inline <=8KB gz CSS, fetchpriority=low, CSP & soft-nav in Chromium", async () => {
   const { createHash } = await import("node:crypto");
   const dir = makeSiteDir("bj-fp-");
   writeFileSync(
@@ -967,7 +971,11 @@ test("first-paint defaults: inline <=16KB CSS, fetchpriority=low, CSP & soft-nav
   writeFileSync(join(dir, "page-b.css"), "#b-title { color: rgb(220, 40, 90); }\n");
   writeFileSync(
     join(dir, "huge.css"),
-    Array.from({ length: 650 }, (_, i) => `.huge-${i}{margin:${i}px;padding:${i}px}`).join("\n"),
+    Array.from(
+      { length: 700 },
+      (_, i) =>
+        `.huge-${i.toString(36)}-${((i * 2654435761) >>> 0).toString(36)}{--v:${((i * 2246822519) >>> 0).toString(36)};margin:${i % 97}px ${(i * 7) % 83}px;color:#${((i * 40503) & 0xffffff).toString(16).padStart(6, "0")}}`,
+    ).join("\n"),
   );
   writeFileSync(
     join(dir, "widget.tsx"),
@@ -1650,4 +1658,29 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
       srv.stop(true);
     }
   }, 30000);
+});
+
+test("default inlineStyles budget uses compressed gzip size (<= 8 KiB gz), inlining large compressible Tailwind-like CSS", async () => {
+  const dir = makeSiteDir("compressed-inline-budget");
+  try {
+    // ~38 KB raw but highly compressible (~3-5 KB gzip) -> must inline by default!
+    const tailwindLike = Array.from(
+      { length: 750 },
+      (_, i) =>
+        `.tw-util-${i}{display:flex;align-items:center;padding:${i % 16}px ${(i * 3) % 24}px;border-radius:8px;color:#111827}`,
+    ).join("\n");
+    expect(Buffer.byteLength(tailwindLike)).toBeGreaterThan(30_000);
+    expect(Bun.gzipSync(tailwindLike, { level: 6 }).length).toBeLessThan(8_192);
+    writeFileSync(join(dir, "app.css"), tailwindLike);
+    writeFileSync(
+      join(dir, "site.tsx"),
+      'import type { Site } from "bloodjet";\nexport default { style: "app.css", pages: [{ path: "/", meta: { title: "TW" }, body: <main>hi</main> }] } satisfies Site;\n',
+    );
+    await publish(dir);
+    const html = await Bun.file(join(dir, "dist/index.html")).text();
+    expect(html).toContain("<style data-bloodjet-css=");
+    expect(html).not.toContain('<link rel="stylesheet"');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

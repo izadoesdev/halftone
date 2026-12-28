@@ -956,13 +956,6 @@ export async function createPageStyles(options: {
   };
   const darkHeadBase = darkModeHead(site.darkMode, false) || undefined;
   const darkHeadToggle = darkModeHead(site.darkMode, true) || undefined;
-  let inlineLimit = 16_384;
-  if (site.inlineStyles === false || site.inlineStyles === 0) inlineLimit = 0;
-  else if (typeof site.inlineStyles === "number" && site.inlineStyles > 0) inlineLimit = site.inlineStyles;
-
-  const inlinedKeys = new Set<string>();
-  const externalKeys = new Set<string>();
-
   return {
     async forPage(page: Page, layouts: Layout[], bodyHtml: string) {
       const layoutPaths = layouts.flatMap((layout) => asStyleList(layout.style).map(options.resolveStyle));
@@ -1024,35 +1017,7 @@ export async function createPageStyles(options: {
         if (on) darkHead = darkHeadToggle;
       }
 
-      const inlineFor = async (urls: string[]) => {
-        if (!inlineLimit) return undefined;
-        let remaining = inlineLimit;
-        let inlined: Record<string, string> | undefined;
-        for (const url of urls) {
-          if (!url.endsWith(".css")) continue;
-          const localKey = options.toLocalKey(url);
-          const blob = options.files.get(localKey);
-          if (blob && blob.size <= remaining) {
-            remaining -= blob.size;
-            inlined ??= {};
-            inlined[url] = escapeInlineCss(await blob.text());
-            inlinedKeys.add(localKey);
-          } else {
-            externalKeys.add(localKey);
-          }
-        }
-        return inlined;
-      };
-
-      return { order, darkHead, fontHead, inlineFor };
-    },
-    pruneInlined() {
-      for (const key of inlinedKeys) {
-        if (!externalKeys.has(key)) {
-          options.files.delete(key);
-          options.files.delete(`${key}.map`);
-        }
-      }
+      return { order, darkHead, fontHead };
     },
   };
 }
