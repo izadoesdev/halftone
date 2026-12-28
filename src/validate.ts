@@ -177,7 +177,8 @@ export function validateProjectLayout(root: string, site: Site, hasRoutes: boole
     ] as const) {
       const abs = join(root, dir);
       if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) continue;
-      for (const f of new Bun.Glob(glob).scanSync({ cwd: abs })) {
+      for (const raw of new Bun.Glob(glob).scanSync({ cwd: abs })) {
+        const f = raw.replaceAll("\\", "/");
         if (!f.split("/").some((s) => s[0] === "_" || s[0] === ".")) {
           throw new Error(`Found route file "${dir}/${f}" — Bloodjet reads file routes from routes/ (or src/routes/).`);
         }

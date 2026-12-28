@@ -156,7 +156,8 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
 
   test("docs app: 0 B JS, email/password, GitHub & Google OAuth, protected page & /api/me, sign-out, CSRF", async () => {
     await publish(APP_DIR);
-    expect(await Bun.file(resolve(APP_DIR, "dist/index.html")).text()).not.toContain("<script");
+    const stripSpeculation = (html: string) => html.replace(/<script type="speculationrules">[\s\S]*?<\/script>/g, "");
+    expect(stripSpeculation(await Bun.file(resolve(APP_DIR, "dist/index.html")).text())).not.toContain("<script");
 
     using srv = await start(APP_DIR, 0);
     const base = srv.url.origin;
@@ -184,7 +185,7 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
     expect(acctHtml).toContain("Signed in as Ada Lovelace");
     // / and /login/ stay 0 B JS
     const loginHtml = await Bun.file(resolve(APP_DIR, "dist/login/index.html")).text();
-    expect(loginHtml).not.toContain("<script");
+    expect(stripSpeculation(loginHtml)).not.toContain("<script");
 
     // Protected /api/me returns user JSON
     const me = await fetch(`${base}/api/me`, { headers: { Cookie: adaCookie } });

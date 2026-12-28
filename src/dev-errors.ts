@@ -206,7 +206,12 @@ function formatOne(item: unknown, root?: string): string {
     const rows = inspected.trimEnd().split("\n");
     const caret = rows.findIndex((row) => /^\s*\^+/.test(row));
     const caretBlock = caret > 0 ? rows.slice(caret - 1, caret + 1).join("\n") : "";
-    return [heading, `    at ${frame.file}:${frame.line}:${frame.col}`, caretBlock, `Fix: ${hint.fix}`]
+    return [
+      heading,
+      `    at ${frame.file.replaceAll("\\", "/")}:${frame.line}:${frame.col}`,
+      caretBlock,
+      `Fix: ${hint.fix}`,
+    ]
       .filter(Boolean)
       .join("\n");
   }
@@ -268,7 +273,7 @@ function formatOne(item: unknown, root?: string): string {
 
   const out = [heading];
   if (file) {
-    out.push(`    at ${file}:${line}:${col}`);
+    out.push(`    at ${file.replaceAll("\\", "/")}:${line}:${col}`);
     if (fileLines) out.push(formatSnippet(fileLines, line, col, len));
   }
   out.push(`Fix: ${hint.fix}`);
