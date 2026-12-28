@@ -836,7 +836,7 @@ test("200 mixed edits match fresh build, live open page & flat memory", async ()
   try {
     await site.load();
     if (cdp) {
-      await cdp.waitFor('!!document.querySelector("#i1")?.__e');
+      await cdp.waitFor('!!document.querySelector("#i1") && !!globalThis.$bloodjet');
       await Bun.sleep(150);
     }
     Bun.gc(true);
