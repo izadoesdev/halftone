@@ -466,3 +466,22 @@ test("auditSite surfaces loadSite error when site.tsx is broken even if stale di
   expect(report.pages).toBe(1);
   expect(report.errors).toBe(0);
 });
+
+test("bloodjet check does not emit false missing-h1 warning on live pages authored without trailing slash", async () => {
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default {
+      origin: "https://example.com",
+      meta: { title: "App", description: "App description" },
+      pages: [
+        { path: "/", meta: { title: "Home", description: "Home desc" }, body: <main><h1>Home</h1><a href="/incidents/new">New</a></main> },
+        { path: "/incidents/new", meta: { title: "New Incident", description: "Create" }, render: () => <main><h1>New Incident</h1></main> },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const report = await auditSite(root);
+  expect(report.issues.filter((i) => i.kind === "missing-h1")).toHaveLength(0);
+  expect(report.errors).toBe(0);
+});

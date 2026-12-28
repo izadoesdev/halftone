@@ -393,7 +393,19 @@ export function diffSnapshots(input: DiffSnapshotsInput): DiffResult {
     shifted.push({ element, before: beforeBox, after: afterBox, dx, dy, dw });
   }
 
-  if (hits.length < 2 && shifted.length) {
+  const onlySelfOnFocus =
+    kind === "focus" &&
+    shifted.length > 0 &&
+    shifted.every((s) => {
+      const isTrigger = !!trigger && (s.element === trigger || trigger.contains(s.element));
+      const wasOrIsOffscreen =
+        s.before.x + s.before.width <= 0 ||
+        s.before.y + s.before.height <= 0 ||
+        s.after.x + s.after.width <= 0 ||
+        s.after.y + s.after.height <= 0;
+      return isTrigger || (shifted.length === 1 && wasOrIsOffscreen);
+    });
+  if (hits.length < 2 && shifted.length && !onlySelfOnFocus) {
     const shiftHit = summarizeShiftHit(
       shifted,
       after.clientWidth - before.clientWidth,

@@ -184,7 +184,14 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     });
     htmls.sort();
 
-    const livePaths = new Set((target.site?.pages ?? []).filter((pg) => !!pg.render).map((pg) => pg.path));
+    const livePaths = new Set<string>();
+    for (const pg of target.site?.pages ?? []) {
+      if (!pg.render) continue;
+      livePaths.add(pg.path);
+      const trimmed = pg.path.length > 1 ? pg.path.replace(/\/+$/, "") : "/";
+      livePaths.add(trimmed);
+      if (trimmed !== "/") livePaths.add(trimmed + "/");
+    }
     const definedLd = new Set<string>();
     const pages = await Promise.all(
       htmls.map(async (rel) => {

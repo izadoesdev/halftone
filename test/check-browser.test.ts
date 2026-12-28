@@ -835,3 +835,71 @@ test.skipIf(!HAS_CHROME)(
   },
   45_000,
 );
+
+test.skipIf(!HAS_CHROME)(
+  "browser check: focusing an element that moves only itself (no sibling shift) is clean, while shifting a sibling fails",
+  async () => {
+    await write(
+      "style.css",
+      `
+    body { margin: 0; padding-top: 48px; font: 16px/1.5 system-ui; }
+    header { padding: 16px; background: #eee; }
+    .reveal { position: fixed; left: -9999px; top: 4px; padding: 6px 12px; background: #111; color: #fff; }
+    .reveal:focus-visible { left: 8px; outline: 2px solid #06f; }
+  `,
+    );
+    await write(
+      "site.tsx",
+      `import type { Site } from ${BJ};
+    export default {
+      style: "style.css",
+      meta: { title: "Clean Focus", description: "Clean focus reveal" },
+      pages: [{
+        path: "/",
+        meta: { title: "Home", description: "Home" },
+        body: (
+          <div>
+            <a class="reveal" href="#main">Jump to content</a>
+            <header><nav><a href="/">Home</a></nav></header>
+            <main id="main"><h1>Clean Focus</h1><p>No sibling shifts when Tab reveals the jump link.</p></main>
+          </div>
+        ),
+      }],
+    } satisfies Site;`,
+    );
+    await publish(root);
+    const cleanReport = await auditSite(root, { browser: true });
+    expect(cleanReport.issues.filter((i) => i.kind === "unexpected-movement")).toHaveLength(0);
+
+    await write(
+      "style.css",
+      `
+    body { margin: 0; font: 16px/1.5 system-ui; }
+    .bad-btn { padding: 6px 12px; border: 1px solid #222; }
+    .bad-btn:focus-visible { padding: 24px 12px; outline: 2px solid #06f; }
+  `,
+    );
+    await write(
+      "site.tsx",
+      `import type { Site } from ${BJ};
+    export default {
+      style: "style.css",
+      meta: { title: "Bad Focus", description: "Shifting focus" },
+      pages: [{
+        path: "/",
+        meta: { title: "Home", description: "Home" },
+        body: (
+          <main>
+            <h1>Bad Focus</h1>
+            <button type="button" class="bad-btn">First</button>
+            <p>This sibling paragraph gets pushed down on Tab focus.</p>
+          </main>
+        ),
+      }],
+    } satisfies Site;`,
+    );
+    await publish(root);
+    const shiftReport = await auditSite(root, { browser: true });
+    expect(shiftReport.issues.some((i) => i.kind === "unexpected-movement")).toBe(true);
+  },
+);
