@@ -81,7 +81,7 @@ test("HTML -> Markdown cleanly converts tables, code, lists, dl, links, images, 
   expect(md).not.toContain("javascript:");
   expect(md).toContain("| Name | Value |\n| --- | --- |\n| A \\| B | 100 |");
   expect(md).toContain("```ts\nconst x = `hello`;\nconsole.log(x);\n```");
-  expect(md).toContain("3. Third item\n  - Nested bullet\n4. Fourth item");
+  expect(md).toContain("3. Third item\n   - Nested bullet\n4. Fourth item");
   expect(md).toContain("- **TTFB**: Time to first byte\n- **CLS**: Cumulative layout shift");
   expect(md).toContain("![Architecture diagram](https://acme.example/pic.png)");
   expect(md).toContain("_System overview_");
@@ -628,6 +628,53 @@ test("htmlToMarkdown preserves nested list indentation inside wrapper elements l
   </main></body></html>`;
   const md = htmlToMarkdown(html, { origin: "https://hn.example", pagePath: "/item/1" });
   expect(md).toContain(
-    "- [pg](https://hn.example/u/pg) 1h ago\n  Top comment\n  - [dang](https://hn.example/u/dang) 30m ago\n    Nested reply\n    1. Deep ordered item",
+    "- [pg](https://hn.example/u/pg) 1h ago\n\n  Top comment\n  - [dang](https://hn.example/u/dang) 30m ago\n\n    Nested reply\n    1. Deep ordered item",
   );
+});
+
+test("htmlToMarkdown keeps accessible tables, item headings and ordered nesting, and drops anchor clutter", () => {
+  const md = htmlToMarkdown(
+    `<main><h1>Deploy<br><a href="#deploy" aria-label="Link to Deploy"><svg></svg></a></h1>
+    <h2 id="t"><a href="#t">Targets</a></h2><h2>Next<a href="#next">#</a></h2>
+    <div role="region" tabindex="0"><table role="table"><tr><th>Target</th></tr><tr><td>docker</td></tr></table></div>
+    <details><summary>Menu</summary><nav><a href="/">Home</a></nav></details>
+    <details><summary>Why?</summary><p>Because.</p></details>
+    <details><summary><h3>How?<a href="#how" aria-label="Link"></a></h3></summary><p>Like so.</p></details>
+    <ol><li><div><h3>Pick</h3><p>Choose one.</p><ol><li>Inner</li></ol></div></li><li>Then run</li></ol>
+    <my-app><span><h2>Wrapped</h2><p>Text</p></span></my-app>
+    <p>See <a href="../intro/">intro</a> and <a href="#t">targets</a>.</p></main>`,
+    { pagePath: "/docs/deploy/" },
+  );
+  expect(md).toBe(`# Deploy
+
+## Targets
+
+## Next
+
+| Target |
+| --- |
+| docker |
+
+**Why?**
+
+Because.
+
+### How?
+
+Like so.
+
+1. ### Pick
+   Choose one.
+   1. Inner
+2. Then run
+
+## Wrapped
+
+Text
+
+See [intro](/docs/intro/) and [targets](#t).
+`);
+  const html = Bun.markdown.html(md);
+  expect(html.match(/<ol/g)?.length).toBe(2);
+  expect(html).toContain("<h3>Pick</h3>");
 });

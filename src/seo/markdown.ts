@@ -373,6 +373,14 @@ const escInline = (s: string, inLink = false) => {
 const escPlainLinkLabel = (s: string) =>
   escapeMdText(s).replaceAll("`", "\\`").replaceAll("[", "\\[").replaceAll("]", "\\]");
 const ws = (s: string) => s.replace(/\s+/g, " ");
+/** "Link to this heading" anchors: a same-page link whose only text is an icon, `#` or an aria-label. */
+const isHeadingAnchor = (n: DomNode) =>
+  n.kind === "elem" && n.tag === "a" && !!n.attrs.href?.startsWith("#") && /^[\s#¶§🔗]*$/u.test(rawText(n));
+const LIST = /^(?:ul|ol|menu)$/;
+const ITEM_BLOCK = /^(?:ul|ol|menu|pre|blockquote|table|p|h[1-6])$/;
+const INLINE_WRAPPER = /^(?:a|button|code|span|strong|b|em|i)$/;
+const hasItemBlock = (e: ElemNode): boolean =>
+  e.children.some((c) => c.kind === "elem" && !isDropped(c) && (ITEM_BLOCK.test(c.tag) || hasItemBlock(c)));
 const isDropped = (e: ElemNode) =>
   "data-ai-ignore" in e.attrs ||
   ("data-ai-only" in e.attrs
@@ -386,10 +394,10 @@ function safeUrl(raw: string, origin?: string, pagePath = "/", allowDataImg = fa
   if (t.startsWith("#") || /^(?:mailto|tel):/i.test(t)) return t;
   const enc = (u: string) => u.replaceAll(" ", "%20").replaceAll("(", "%28").replaceAll(")", "%29");
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)) return /^https?:/i.test(t) ? enc(t) : null;
-  if (!origin) return enc(t);
-  const base = URL.parse(pagePath, origin);
+  const base = URL.parse(pagePath, origin ?? "http://localhost");
   const u = base ? URL.parse(t, base.href) : null;
-  return u && /^https?:$/.test(u.protocol) ? enc(u.href) : null;
+  if (!u || !/^https?:$/.test(u.protocol)) return null;
+  return enc(origin ? u.href : u.pathname + u.search + u.hash);
 }
 
 function codeSpan(text: string): string {
@@ -583,73 +591,45 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
     return `Form (${method}${action ? ` \`${action}\`` : ""}):\n${fields.join("\n")}`;
   }
 
-  function renderList(el: ElemNode, depth: number): string {
-    const ordered = el.tag === "ol",
-      indent = "  ".repeat(depth),
-      items: string[] = [];
-    let num = ordered ? parseInt(el.attrs.start ?? "1", 10) || 1 : 1;
-    for (const c of el.children) {
-      if (c.kind !== "elem" || c.tag !== "li" || isDropped(c)) continue;
-      const marker = ordered ? `${num++}. ` : "- ",
-        parts: string[] = [];
-      let buf: DomNode[] = [];
-      const flush = () => {
-        if (buf.length) {
-          const t = renderInline(buf).trim();
-          buf = [];
-          if (t)
-            parts.push(
-              parts.length
-                ? t
-                    .split("\n")
-                    .map((l) => `${indent}${" ".repeat(marker.length)}${l}`)
-                    .join("\n")
-                : t,
-            );
-        }
-      };
-      const hasNestedBlock = (node: ElemNode): boolean => {
-        for (const ch of node.children) {
-          if (ch.kind !== "elem" || isDropped(ch)) continue;
-          if (/^(ul|ol|menu|pre|blockquote|table)$/.test(ch.tag)) return true;
-          if (hasNestedBlock(ch)) return true;
-        }
-        return false;
-      };
-      const walkLi = (nodes: DomNode[]) => {
-        for (const lc of nodes) {
-          if (lc.kind === "elem" && isDropped(lc)) continue;
-          if (lc.kind === "elem" && /^(ul|ol|menu)$/.test(lc.tag)) {
-            flush();
-            const n = renderList(lc, depth + 1);
-            if (n) parts.push(n);
-          } else if (lc.kind === "elem" && /^(pre|blockquote|table)$/.test(lc.tag)) {
-            flush();
-            const b = renderBlock(lc, depth + 1);
-            if (b)
-              parts.push(
-                b
-                  .split("\n")
-                  .map((l) => `${indent}  ${l}`)
-                  .join("\n"),
-              );
-          } else if (lc.kind === "elem" && !/^a|button|code|span|strong|b|em|i$/.test(lc.tag) && hasNestedBlock(lc)) {
-            flush();
-            walkLi(lc.children);
-            flush();
-          } else buf.push(lc);
-        }
-      };
-      walkLi(c.children);
-      flush();
-      if (!parts.length) continue;
-      const first = parts[0]
-        .split("\n")
-        .map((l, idx) => (idx === 0 ? `${indent}${marker}${l}` : `${indent}${" ".repeat(marker.length)}${l}`))
-        .join("\n");
-      items.push(parts.length > 1 ? `${first}\n${parts.slice(1).join("\n")}` : first);
+  /** Render an item's blocks on their own, then indent them under the marker (`1. ` needs three spaces, `- ` two). */
+  function renderList(el: ElemNode): string {
+    const items: string[] = [];
+    let num = parseInt(el.attrs.start ?? "1", 10) || 1;
+    for (const item of el.children) {
+      if (item.kind !== "elem" || item.tag !== "li" || isDropped(item)) continue;
+      const marker = el.tag === "ol" ? `${num++}. ` : "- ";
+      const text = renderItem(item);
+      if (text) items.push(marker + text.replace(/\n(?=[^\n])/g, "\n" + " ".repeat(marker.length)));
     }
     return items.join("\n");
+  }
+
+  function renderItem(li: ElemNode): string {
+    let out = "";
+    let buf: DomNode[] = [];
+    const push = (text: string, tight: boolean) => {
+      if (text) out += (out && (tight || /(?:^|\n)#{1,6} [^\n]*$/.test(out) ? "\n" : out && "\n\n")) + text;
+    };
+    const flush = () => {
+      push(renderInline(buf).trim(), false);
+      buf = [];
+    };
+    const walk = (nodes: DomNode[]) => {
+      for (const n of nodes) {
+        if (n.kind === "elem" && isDropped(n)) continue;
+        if (n.kind === "elem" && ITEM_BLOCK.test(n.tag)) {
+          flush();
+          push(renderBlock(n), LIST.test(n.tag));
+        } else if (n.kind === "elem" && !INLINE_WRAPPER.test(n.tag) && hasItemBlock(n)) {
+          flush();
+          walk(n.children);
+          flush();
+        } else buf.push(n);
+      }
+    };
+    walk(li.children);
+    flush();
+    return out;
   }
 
   function renderDl(dl: ElemNode): string {
@@ -669,7 +649,7 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
             else cur.t.push(t);
           }
         } else if (n.tag === "dd") {
-          const d = renderBlocks(n.children, 0).replace(/\n+/g, " ").trim();
+          const d = renderBlocks(n.children).replace(/\n+/g, " ").trim();
           if (d) {
             if (!cur) groups.push((cur = { t: [], d: [d] }));
             else cur.d.push(d);
@@ -704,12 +684,15 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
     return formatTable(rows);
   }
 
+  /** Custom elements and inline tags wrapped around blocks (`<my-app><h2>`) act as blocks themselves. */
+  const wrapsBlock = (e: ElemNode): boolean =>
+    e.tag !== "a" && e.children.some((c) => c.kind === "elem" && !isDropped(c) && (BLOCK.has(c.tag) || wrapsBlock(c)));
   const isCardLink = (a: ElemNode) => a.children.some((c) => c.kind === "elem" && BLOCK.has(c.tag));
 
-  function renderBlock(el: ElemNode, depth: number): string {
+  function renderBlock(el: ElemNode): string {
     if ("data-ai-content" in el.attrs) return el.attrs["data-ai-content"];
     if (isDropped(el)) return "";
-    if (el.attrs.role === "table" || el.attrs.role === "grid") {
+    if (el.tag !== "table" && (el.attrs.role === "table" || el.attrs.role === "grid")) {
       const isAriaTable = (c: ElemNode) => c.attrs.role === "table" || c.attrs.role === "grid";
       const rows = collectAll(el, (c) => c.attrs.role === "row", isAriaTable)
         .map((r) =>
@@ -727,7 +710,14 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
       case "h4":
       case "h5":
       case "h6": {
-        const t = renderInline(el.children).trim() || escapeMdText((el.attrs["aria-label"] ?? "").trim());
+        // A heading that links to itself repeats its own name; keep the text only.
+        const nodes = el.children
+          .filter((n) => !isHeadingAnchor(n))
+          .flatMap((n) => (n.kind === "elem" && n.tag === "a" && n.attrs.href?.startsWith("#") ? n.children : [n]));
+        const t =
+          renderInline(nodes)
+            .replace(/\s*\n\s*/g, " ")
+            .trim() || escapeMdText((el.attrs["aria-label"] ?? "").trim());
         return t ? `${"#".repeat(Number(el.tag[1]))} ${t}` : "";
       }
       case "p":
@@ -756,7 +746,7 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         return `${f}${lang}\n${code}\n${f}`;
       }
       case "blockquote": {
-        const inner = renderBlocks(el.children, depth);
+        const inner = renderBlocks(el.children);
         return inner
           ? inner
               .split("\n")
@@ -766,7 +756,7 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
       }
       case "aside": {
         const lbl = el.attrs["aria-label"]?.trim(),
-          inner = renderBlocks(el.children, depth);
+          inner = renderBlocks(el.children);
         if (!lbl) return inner;
         const body = inner.startsWith(`**${lbl}**`) ? inner : `**${escapeMdText(lbl)}**\n\n${inner}`;
         return body
@@ -777,14 +767,20 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
       case "ul":
       case "ol":
       case "menu":
-        return renderList(el, depth);
+        return renderList(el);
       case "dl":
         return renderDl(el);
       case "table":
         return renderTable(el);
       case "form":
         return renderForm(el);
+      case "details": {
+        const blocks = renderBlocks(el.children);
+        const summary = el.children.find((c): c is ElemNode => c.kind === "elem" && c.tag === "summary");
+        return summary && blocks === renderBlock(summary) ? "" : blocks;
+      }
       case "summary": {
+        if (wrapsBlock(el)) return renderBlocks(el.children);
         const t = renderInline(el.children).trim();
         return t ? `**${t}**` : "";
       }
@@ -800,7 +796,7 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
           const ht = renderInline(h.children, true).trim();
           const rest = el.children
             .filter((c) => c !== h)
-            .map((c) => (c.kind === "text" ? escInline(ws(c.text)).trim() : renderBlock(c, 0)))
+            .map((c) => (c.kind === "text" ? escInline(ws(c.text)).trim() : renderBlock(c)))
             .filter(Boolean);
           const head = `${"#".repeat(Number(h.tag[1]))} ${href ? `[${ht}](${href})` : ht}`;
           return rest.length ? `${head}\n\n${rest.join("\n\n")}` : head;
@@ -811,11 +807,11 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
       case "button":
         return "data-ai-only" in el.attrs ? renderInline(el.children).trim() : "";
       default:
-        return renderBlocks(el.children, depth);
+        return renderBlocks(el.children);
     }
   }
 
-  function renderBlocks(nodes: DomNode[], depth: number): string {
+  function renderBlocks(nodes: DomNode[]): string {
     const out: string[] = [];
     let buf: DomNode[] = [];
     const flush = () => {
@@ -837,9 +833,15 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         continue;
       }
       if (isDropped(n)) continue;
-      if (BLOCK.has(n.tag) || n.attrs.role === "table" || n.attrs.role === "grid" || (n.tag === "a" && isCardLink(n))) {
+      if (
+        BLOCK.has(n.tag) ||
+        n.attrs.role === "table" ||
+        n.attrs.role === "grid" ||
+        (n.tag === "a" && isCardLink(n)) ||
+        wrapsBlock(n)
+      ) {
         flush();
-        const b = renderBlock(n, depth);
+        const b = renderBlock(n);
         if (b) out.push(b);
       } else buf.push(n);
     }
@@ -847,7 +849,7 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
     return out.join("\n\n");
   }
 
-  let md = renderBlocks(root.children, 0)
+  let md = renderBlocks(root.children)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   if (!rootHasH1 && options.title !== false) {
@@ -870,4 +872,5 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
   return md ? md + "\n" : "";
 }
 
-export const estimateTokens = (md: string): number => (md.trim() ? md.trim().split(/\s+/).length : 0);
+/** Close to o200k for prose and code: about four characters per token. */
+export const estimateTokens = (md: string): number => Math.ceil(md.length / 4);

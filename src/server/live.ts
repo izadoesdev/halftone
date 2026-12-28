@@ -27,6 +27,7 @@ import { escapeJsonForScript, redactError, secretGuard } from "../core/internal"
 import { getRequestScope, runScope } from "../core/request-scope";
 import { type Context, Defer, forbidden, type Middleware, type Page, redirect, type Site, type View } from "../index";
 import { mdHeaders, pageMetaLayers } from "../render/head";
+import type { HtmlToMarkdownOptions } from "../seo/markdown";
 import { type Live, prepareLive, renderLiveSync } from "../render/live-prep";
 import { document, type PersonalRenderer } from "../render/document";
 import {
@@ -329,6 +330,33 @@ function runRender(
   return norm(reply);
 }
 
+/** Recent conversions keyed by the exact HTML, so an unchanged page is never converted twice and never goes stale. */
+const converted = new Map<string, string>();
+const MAX_CONVERTED_CHARS = 8 << 20;
+let convertedChars = 0;
+
+async function convertHtml(html: string, options: HtmlToMarkdownOptions): Promise<string> {
+  const key = JSON.stringify(options) + html;
+  const hit = converted.get(key);
+  if (hit !== undefined) {
+    converted.delete(key);
+    converted.set(key, hit);
+    return hit;
+  }
+  const { htmlToMarkdown } = await import("../seo/markdown");
+  const md = htmlToMarkdown(html, options);
+  const size = key.length + md.length;
+  if (converted.has(key) || size > MAX_CONVERTED_CHARS / 8) return md;
+  converted.set(key, md);
+  convertedChars += size;
+  for (const [oldKey, oldMd] of converted) {
+    if (convertedChars <= MAX_CONVERTED_CHARS) break;
+    converted.delete(oldKey);
+    convertedChars -= oldKey.length + oldMd.length;
+  }
+  return md;
+}
+
 async function convertToMarkdown(
   env: PageEnv,
   rawHtml: string,
@@ -349,9 +377,8 @@ async function convertToMarkdown(
     const out = await markdown({ path: pagePath, html: rawHtml, params: params as Record<string, string> });
     return out.endsWith("\n") ? out : out + "\n";
   }
-  const { htmlToMarkdown } = await import("../seo/markdown");
   const fullPath = config.basePath + pagePath;
-  return htmlToMarkdown(rawHtml, {
+  return convertHtml(rawHtml, {
     origin: site.origin,
     pagePath: fullPath,
     title: resolved.title,

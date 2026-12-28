@@ -64,6 +64,8 @@ export function createMarkdownProcessor(
           : typeof page.markdown === "function"
             ? withNewline(await page.markdown({ path: page.path, html: rawHtml, params: {} }))
             : htmlToMarkdown(rawHtml, {
+                origin: site.origin,
+                pagePath: config.basePath + page.path,
                 title: resolved.title,
                 description: resolved.description,
                 canonicalUrl: canonical,
