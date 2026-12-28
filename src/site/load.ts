@@ -8,6 +8,7 @@ import type { Middleware, Page, RealtimeServer, Site } from "../index";
 import { createAgentDetector, type AgentDetector } from "../routing/negotiate";
 import { isValidRoutePath, type RouteManifest } from "../routing/route-match";
 import type { CompiledFileRoutes } from "../routing/routes";
+import { scanForeignRouteFiles } from "./foreign-routes";
 import {
   compileRules,
   resolveConfig,
@@ -94,39 +95,6 @@ function canonicalRoot(directory: string): string {
 }
 
 /** Auto-detect site.tsx / src/site.tsx and/or routes/ / src/routes/ inside directory. */
-const SKIP_NON_ROUTE = /\.(?:test|spec|stories)\.[^./]+$|\.d\.ts$/i;
-const FOREIGN_ROUTE_DIRS = [
-  ["app", "**/page.{tsx,ts,jsx,js}"],
-  ["src/app", "**/page.{tsx,ts,jsx,js}"],
-  ["pages", "**/*.{tsx,jsx}"],
-  ["src/pages", "**/*.{tsx,jsx}"],
-] as const;
-
-function findForeignRouteFile(root: string): { dir: string; f: string; target: string } | undefined {
-  for (const [dir, glob] of FOREIGN_ROUTE_DIRS) {
-    const abs = join(root, dir);
-    if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) continue;
-    for (const raw of new Bun.Glob(glob).scanSync({ cwd: abs })) {
-      const f = raw.replaceAll("\\", "/");
-      if (SKIP_NON_ROUTE.test(f) || f.split("/").some((seg) => seg[0] === "_" || seg[0] === ".")) continue;
-      const prefix = dir.startsWith("src/") ? "src/routes/" : "routes/";
-      let target = prefix + f;
-      if (dir === "pages" || dir === "src/pages") {
-        const clean = f.replace(/\.(?:tsx|jsx|ts|js)$/, "");
-        const ext = f.slice(clean.length);
-        target =
-          clean === "index"
-            ? `${prefix}page${ext}`
-            : clean.endsWith("/index")
-              ? `${prefix}${clean.slice(0, -6)}/page${ext}`
-              : `${prefix}${clean}/page${ext}`;
-      }
-      return { dir, f, target };
-    }
-  }
-  return undefined;
-}
-
 export function resolveSiteEntry(directory: string): {
   root: string;
   entry: string;
@@ -141,7 +109,7 @@ export function resolveSiteEntry(directory: string): {
   if (hasRoot && hasSrc) throw new Error(`Found both site.tsx and src/site.tsx in ${root}. Keep only one site entry.`);
   const routes = detectRoutesCandidate(root);
   if (!hasRoot && !hasSrc && !routes) {
-    const foreign = findForeignRouteFile(root);
+    const [foreign] = scanForeignRouteFiles(root);
     if (foreign) {
       throw new Error(
         `Found route file "${foreign.dir}/${foreign.f}" with no routes/ directory — Bloodjet reads file routes from routes/. Move it to "${foreign.target}".`,
