@@ -150,7 +150,9 @@ const fallbackRouter: Router = {
   },
 };
 
-export const NavigationContext = createContext<ResolvedState | null>(null);
+const navCtxKey = Symbol.for("bloodjet.NavigationContext");
+export const NavigationContext = ((globalThis as Record<symbol, unknown>)[navCtxKey] ??=
+  createContext<ResolvedState | null>(null)) as ReturnType<typeof createContext<ResolvedState | null>>;
 type FormPendingState = { pending: boolean; error: string | null };
 const IDLE_STATUS: FormPendingState = { pending: false, error: null };
 const PendingContext = createContext<FormPendingState>(IDLE_STATUS);
