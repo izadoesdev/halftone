@@ -4,7 +4,7 @@ import { version } from "../package.json";
 import { checkBunVersion, cliFixFor, formatDevError } from "./dev-errors";
 import { serverLine } from "./terminal";
 
-const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow", "typegen", "db"] as const;
+const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow", "typegen"] as const;
 const redactCli = (msg: string) =>
   (globalThis as Record<symbol, { redact(s: string): string } | undefined>)[Symbol.for("bloodjet.secrets")]?.redact(
     msg,
@@ -78,10 +78,9 @@ async function main() {
   }
 
   const sub = argv[0];
-  if ((sub === "check" || sub === "indexnow" || sub === "db") && !argv.includes("--help") && !argv.includes("-h")) {
+  if ((sub === "check" || sub === "indexnow") && !argv.includes("--help") && !argv.includes("-h")) {
     try {
       if (sub === "check") await (await import("./check")).runCheckCli(argv.slice(1));
-      else if (sub === "db") await (await import("./batteries/db-migrate")).runDbCli(argv.slice(1));
       else {
         const [{ runIndexNowCli }, { loadStartConfig }] = await Promise.all([import("./indexnow"), import("./serve")]);
         await runIndexNowCli(argv.slice(1), loadStartConfig);

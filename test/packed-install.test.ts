@@ -427,12 +427,8 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
       'declare module "shiki" { export function codeToHtml(c: string, o: any): Promise<string>; ' +
         "export function createHighlighter(o?: any): Promise<{ codeToHtml(c: string, o: any): string }>; }",
       'declare module "katex" { const k: { renderToString(tex: string, opts?: any): string }; export default k; }',
-      'declare module "drizzle-orm/bun-sql" { export function drizzle(url: any): any; }',
-      'declare module "kysely" { export class Kysely<T> { constructor(o: any); } ' +
-        "export class PostgresDialect { constructor(o: any); } }",
-      'declare module "pg" { export class Pool { constructor(opts?: any); } }',
       'declare module "@prisma/adapter-pg" { export class PrismaPg { constructor(opts: any); } }',
-      'declare module "*/generated/prisma/client" { export class PrismaClient { constructor(opts?: any); } }',
+      'declare module "pg" { export class Pool { constructor(opts?: any); } }',
       'declare module "better-auth" { export function betterAuth(opts: any): any; }',
       'declare module "better-auth/db/migration" { ' +
         "export function getMigrations(o: any): Promise<{ runMigrations(): Promise<void> }>; }",
@@ -469,11 +465,6 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   writeFileSync(
     join(docWorkspace, "auth.ts"),
     "export const auth: any = { handler: async () => new Response() };\nexport const getAuth = (): any => auth;\n",
-  );
-  mkdirSync(join(docWorkspace, "generated", "prisma"), { recursive: true });
-  writeFileSync(
-    join(docWorkspace, "generated", "prisma", "client.ts"),
-    "export class PrismaClient { constructor(_o?: any) {} }\n",
   );
 
   const checkFiles: string[] = ["doc-env.d.ts"];
@@ -528,8 +519,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
       const placeholders = [
         [
           "db",
-          'declare const db: ReturnType<typeof import("bloodjet/db").openDb> & ' +
-            "{ listProducts(c: string): Promise<any[]>; findUserByEmail(e: string): Promise<any> };",
+          "declare const db: { listProducts(c: string): Promise<any[]>; findUserByEmail(e: string): Promise<any>; [k: string]: any };",
         ],
         ["sql", "declare const sql: any;"],
         ["auth", "declare const auth: any;"],

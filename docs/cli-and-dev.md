@@ -22,7 +22,6 @@ All commands are non-interactive, require Bun 1.5.0+, and support `--json` with 
 - `bloodjet build [dir] [--fast] [--json]` — build static HTML, Markdown twins, sitemaps, `llms.txt`, and precompressed assets to `dist/`.
 - `bloodjet start [dir] [--port N] [--engine bun|blood]` — serve `dist/` in production (`/_bloodjet/mcp` is never mounted; `WORKERS=N|max` on Linux).
 - `bloodjet check [dir] [--json] [--fail-on error|warning|none]` — audit `dist/` for SEO, broken links/anchors, canonicals, redirect chains, orphans, headings, lang, JSON-LD, social images, and hreflang.
-- `bloodjet db <migrate|status> [dir] [--url <url>] [--dir <migrations>] [--strict] [--json]` — run or inspect forward-only SQL migrations.
 - `bloodjet indexnow [dir] --key <key> [--dry-run] [--json]` — opt-in IndexNow URL submission.
 
 ## Dev-Only MCP (`/_bloodjet/mcp`)

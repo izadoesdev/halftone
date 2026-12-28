@@ -24,7 +24,6 @@ Bloodjet can also share a page across requests and refresh it in the background 
 
 - `bloodjet` — `Site`, `Page`, `View`, `Context`, `RouteParams`, `Handler`, `Layout`, `Metadata`, `withMeta`, `Image`, `ImagePreload`, `Defer`, `ErrorBoundary`, `island`, `enhance`, `redirect`, `notFound`, `unauthorized`, `forbidden`
 - `bloodjet/seo` — JSON-LD helpers (`article`, `blogPosting`, `webSite`, `organization`, `person`, `product`, `breadcrumbs`, `breadcrumbsFromPath`, `graph`, `serializeJsonLd`, ...), `htmlToMarkdown`, `AI_SEARCH_BOTS`, `AI_TRAINING_BOTS`, `submitIndexNow`
-- `bloodjet/db` — `openDb`, `raw`, `sql` (plus `bloodjet/db/migrate` and `bloodjet/db/test`)
 - `bloodjet/fonts` — `googleFont`, `localFont`, `resolveFont`, `extractFontMetrics`
 - `bloodjet/mcp` — opt-in Streamable HTTP (`2026-07-28`, `2025-11-25`, `2025-06-18`) MCP server (`createMcpHandler`, `defineTool`, `defineResource`, `pageResources`)
 - `bloodjet/build` — `cacheJSON`, `compile`
@@ -107,7 +106,6 @@ export default {
 - [Caching, Revalidation, Dedupe & after()](./caching.md)
 - [SEO, Sitemaps, Markdown Twins & MCP](./seo-and-agents.md)
 - [Sign-In & Authentication](./sign-in.md)
-- [Database (`bloodjet/db`, Migrations, Drizzle/Kysely/Prisma)](./database.md)
 - [Styles, Tailwind CSS v4 & Self-Hosted Fonts](./styles-and-fonts.md)
 - [CLI & Dev MCP](./cli-and-dev.md)
 - [Testing](./testing.md)

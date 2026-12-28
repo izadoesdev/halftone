@@ -7,10 +7,9 @@ Queue work in your database to run later. Use a background job when a visitor ca
 In a fresh starter, save this as `example.ts` and run `bun example.ts`.
 
 ```ts
-import { openDb } from "bloodjet/db";
 import { createQueue } from "bloodjet/jobs";
 
-const queue = createQueue({ db: openDb(":memory:") });
+const queue = createQueue({ db: new Bun.SQL(":memory:") });
 const publish = queue.define<string>("publish", async city => {
   console.log(city);
 });
@@ -37,10 +36,9 @@ Each worker claims a job with a fencing token. The queue guarantees at least one
 ## Configure a worker
 
 ```ts
-import { openDb } from "bloodjet/db";
 import { createQueue, RetryAfterError, UnrecoverableError } from "bloodjet/jobs";
 
-const db = openDb(Bun.env.DATABASE_URL); // or new Bun.SQL("sqlite://./app.db")
+const db = new Bun.SQL(Bun.env.DATABASE_URL ?? "sqlite://./app.db");
 const queue = createQueue({ db, concurrency: 4, leaseMs: 30_000 });
 
 const sendReceipt = queue.define<{ orderId: string; email: string }>(
