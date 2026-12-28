@@ -1357,4 +1357,97 @@ describe("bloodjet/realtime periodic auth recheck (default-on, WS+SSE, rotation 
       store.close?.();
     }
   });
+
+  test("anonymous visitor on a channel with custom authorize stays connected across recheck until authorize denies", async () => {
+    let tokenValid = true;
+    let authzCalls = 0;
+    const rt = createRealtime({
+      auth: () => null,
+      recheckMs: 40,
+    });
+    const share = rt.channel<{ id: string }, { v: number }>("share:[id]", {
+      authorize: ({ request }) => {
+        authzCalls++;
+        return tokenValid && new URL(request.url).searchParams.get("token") === "ok";
+      },
+    });
+    const s = serveRt(rt);
+    try {
+      const ws = openWs(`${s.ws}?token=ok`);
+      await ws.ready;
+      await ws.nextJson();
+      ws.ws.send(JSON.stringify({ t: "j", c: "share:1" }));
+      expect((await ws.nextJson()).t).toBe("ok");
+
+      const callsAfterJoin = authzCalls;
+      while (authzCalls === callsAfterJoin) await Bun.sleep(10);
+      expect(ws.closed).toBeNull();
+      await share.publish({ id: "1" }, { v: 1 });
+      expect((await ws.nextJson()).d.v).toBe(1);
+
+      tokenValid = false;
+      const rv = await ws.nextJson();
+      expect(rv.t).toBe("rv");
+      expect(rv.c).toBe("share:1");
+      ws.ws.close();
+    } finally {
+      s.close();
+    }
+  });
+
+  test("session buckets never collide across query-token or custom-header users sharing a non-auth cookie (no privilege escalation or cross-user DoS)", async () => {
+    const rt = createRealtime<{ id: string; role: string }>({
+      auth: (req) => {
+        const tok = new URL(req.url).searchParams.get("token") ?? req.headers.get("x-api-key");
+        if (tok === "admin-secret") return { id: "admin", role: "admin" };
+        if (tok === "guest-token") return { id: "guest", role: "guest" };
+        return null;
+      },
+      recheckMs: 40,
+    });
+    const adminCh = rt.channel<{ id: string }, { secret: string }>("admin:[id]", {
+      authorize: ({ auth }) => auth?.role === "admin",
+    });
+    rt.channel("pub:[id]", { public: true });
+    const s = serveRt(rt);
+    try {
+      // 1. Admin connects first (?token=admin-secret), unauthenticated attacker shares Cookie: theme=dark
+      const admin1 = openWs(`${s.ws}?token=admin-secret`, { Cookie: "theme=dark" });
+      const attacker1 = openWs(s.ws, { Cookie: "theme=dark" });
+      const guest1 = openWs(s.ws, { Cookie: "theme=dark", "X-API-Key": "guest-token" });
+      await Promise.all([admin1.ready, attacker1.ready, guest1.ready]);
+      await Promise.all([admin1.nextJson(), attacker1.nextJson(), guest1.nextJson()]);
+
+      // Wait through multiple recheck cycles
+      await Bun.sleep(120);
+
+      attacker1.ws.send(JSON.stringify({ t: "j", c: "admin:secrets" }));
+      expect((await attacker1.nextJson()).code).toBe("forbidden");
+      guest1.ws.send(JSON.stringify({ t: "j", c: "admin:secrets" }));
+      expect((await guest1.nextJson()).code).toBe("forbidden");
+
+      // 2. Attacker connects first with Cookie: theme=dark, admin connects second with ?token=admin-secret -> admin must NOT be kicked
+      const attacker2 = openWs(s.ws, { Cookie: "lang=en" });
+      await attacker2.ready;
+      await attacker2.nextJson();
+      const admin2 = openWs(`${s.ws}?token=admin-secret`, { Cookie: "lang=en" });
+      await admin2.ready;
+      await admin2.nextJson();
+      admin2.ws.send(JSON.stringify({ t: "j", c: "admin:secrets" }));
+      expect((await admin2.nextJson()).t).toBe("ok");
+
+      await Bun.sleep(120);
+      expect(admin2.closed).toBeNull();
+      await adminCh.publish({ id: "secrets" }, { secret: "ok" });
+      expect((await admin2.nextJson()).d.secret).toBe("ok");
+
+      admin1.ws.close();
+      attacker1.ws.close();
+      guest1.ws.close();
+      attacker2.ws.close();
+      admin2.ws.close();
+    } finally {
+      s.close();
+    }
+  });
 });

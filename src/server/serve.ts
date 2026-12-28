@@ -724,7 +724,7 @@ export interface AppHandlerOptions {
   unix?: string;
   /** Internal trusted header carrying the real peer IP from a local reverse proxy on a private socket. */
   internalPeerHeader?: string;
-  /** Internal byte budget for static asset raw+compressed store (defaults to 32 MiB). */
+  /** Internal byte budget for static asset raw+compressed store (defaults to 24 MiB). */
   staticCacheBytes?: number;
 }
 

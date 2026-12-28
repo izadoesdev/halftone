@@ -318,6 +318,11 @@ describe("IETF draft-12 & RFC 9110 headers, proxy warning & IPv6", () => {
       "unknown",
     );
     expect(
+      clientIp(new Request("http://t/", { headers: { "x-forwarded-for": "1.1.1.1, 2001:db8:abcd:12::99" } }), {
+        trustProxy: 1,
+      }),
+    ).toBe("2001:db8:abcd:12:0:0:0:0/64");
+    expect(
       clientIp(new Request("http://t/", { headers: { "cf-connecting-ip": "203.0.113.5" } }), {
         trustProxy: "cf-connecting-ip",
       }),

@@ -137,6 +137,52 @@ const PASSIVE_READ_KEY = Symbol.for("bloodjet.passiveSessionRead");
 const passiveReadScope = ((globalThis as Record<symbol, AsyncLocalStorage<boolean> | undefined>)[PASSIVE_READ_KEY] ??=
   new AsyncLocalStorage<boolean>());
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const BUCKET_SKIP_HEADERS = new Set([
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "cache-control",
+  "connection",
+  "dnt",
+  "last-event-id",
+  "origin",
+  "pragma",
+  "priority",
+  "referer",
+  "sec-fetch-dest",
+  "sec-fetch-mode",
+  "sec-fetch-site",
+  "sec-websocket-extensions",
+  "sec-websocket-key",
+  "sec-websocket-protocol",
+  "sec-websocket-version",
+  "upgrade",
+  "user-agent",
+]);
+
+function sessionBucketKey(
+  req: Request,
+  server: Bun.Server<unknown>,
+  hadAuth: boolean,
+  userId: string | undefined,
+  connId: string,
+): string {
+  const url = new URL(req.url);
+  url.searchParams.delete("channel");
+  url.searchParams.delete("since");
+  url.searchParams.delete("rewind");
+  url.searchParams.sort();
+  const hdrs: string[] = [];
+  req.headers.forEach((value, key) => {
+    if (!BUCKET_SKIP_HEADERS.has(key)) hdrs.push(`${key}=${value}`);
+  });
+  hdrs.sort();
+  if (!url.search && !hdrs.some((h) => !h.startsWith("host="))) {
+    return `conn:${connId}`;
+  }
+  const peer = server.requestIP(req)?.address ?? "";
+  return `${hadAuth ? "1" : "0"}\0${userId ?? ""}\0${peer}\0${url.pathname}${url.search}\0${hdrs.join("\0")}`;
+}
 
 function isAuthDenial(err: unknown): boolean {
   if (err === UNAUTHORIZED_SYM || err === FORBIDDEN_SYM) return true;
@@ -586,40 +632,51 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     if (bucket.running || !bucket.conns.size || buckets.get(bucket.key) !== bucket) return;
     bucket.running = true;
     try {
-      let authOutcome: { ok: true; auth: unknown } | { ok: false; close: boolean } = { ok: true, auth: undefined };
+      let authOk = true;
+      let authClose = false;
+      let freshAuth: unknown;
       const needsConnAuth = (c: Connection) =>
-        c.hadAuth || [...c.channels.values()].some(({ def }) => !def.opts.public);
+        c.hadAuth || [...c.channels.values()].some(({ def }) => !def.opts.public && !def.opts.authorize);
       if (opts.auth && [...bucket.conns].some(needsConnAuth)) {
         try {
           const fresh = await passiveReadScope.run(true, () =>
             opts.auth!(bucket.req, new Bun.CookieMap(bucket.req.headers.get("cookie") ?? "")),
           );
           bucket.errors = 0;
-          authOutcome = fresh == null || fresh === false ? { ok: false, close: true } : { ok: true, auth: fresh };
+          if (fresh == null || fresh === false) {
+            authOk = false;
+            authClose = true;
+          } else {
+            freshAuth = fresh;
+          }
         } catch (err) {
+          authOk = false;
           if (isAuthDenial(err)) {
-            authOutcome = { ok: false, close: true };
+            authClose = true;
           } else {
             logRealtimeError("recheck", err);
-            authOutcome = { ok: false, close: ++bucket.errors >= 2 };
+            authClose = ++bucket.errors >= 2;
           }
         }
       }
-      if (!authOutcome.ok) {
-        if (authOutcome.close) {
+      if (!authOk) {
+        if (authClose) {
           for (const conn of [...bucket.conns]) if (needsConnAuth(conn)) conn.close(4101, "Re-authenticate");
         }
         return;
       }
       for (const conn of [...bucket.conns]) {
         if (!conn.open) continue;
-        if (opts.auth && authOutcome.auth !== undefined) {
-          conn.auth = authOutcome.auth;
-          const nextUid = extractUserId(authOutcome.auth);
-          if (nextUid !== conn.userId) {
-            if (conn.userId) removeFromSetMap(byUser, conn.userId, conn);
+        if (opts.auth && freshAuth !== undefined && conn.hadAuth) {
+          const nextUid = extractUserId(freshAuth);
+          if (conn.userId !== undefined && nextUid !== conn.userId) {
+            conn.close(4101, "Re-authenticate");
+            continue;
+          }
+          conn.auth = freshAuth;
+          if (nextUid && !conn.userId) {
             conn.userId = nextUid;
-            if (nextUid) addToSetMap(byUser, nextUid, conn);
+            addToSetMap(byUser, nextUid, conn);
           }
         }
         for (const [topic, { def, params }] of [...conn.channels]) {
@@ -878,12 +935,11 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       const userId = extractUserId(auth);
       const connId = Bun.randomUUIDv7();
       const doRecheck = recheckMs > 0 && (hasAuth || defs.some((def) => Boolean(def.opts.authorize)));
-      const cookieHdr = req.headers.get("cookie") ?? "";
-      const authzHdr = req.headers.get("authorization") ?? "";
+      const hadAuth = auth != null;
       const conn: Connection = {
         id: connId,
         auth,
-        hadAuth: auth != null,
+        hadAuth,
         userId,
         channels: new Map(),
         pendingJoins: new Map(),
@@ -894,9 +950,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         strikes: 0,
         inFlight: 0,
         open: true,
-        ...(doRecheck
-          ? { request: req, bucketKey: cookieHdr || authzHdr ? `${cookieHdr}\0${authzHdr}` : `conn:${connId}` }
-          : {}),
+        ...(doRecheck ? { request: req, bucketKey: sessionBucketKey(req, server, hadAuth, userId, connId) } : {}),
       };
 
       if (/^websocket$/i.test(req.headers.get("upgrade") ?? "")) {
