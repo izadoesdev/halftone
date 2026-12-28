@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import sharp from "sharp";
 import { publish } from "../src/build";
 import { start } from "../src/serve";
-import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
+import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
 
 async function makePng(r: number, g: number, b: number) {
   return new Uint8Array(
@@ -73,17 +73,22 @@ export default {
 }
 
 test.skipIf(skipIfNoSymlinks("symlinked site root"))("a symlinked site root keeps its late islands", async () => {
-  const id = Bun.randomUUIDv7();
-  const dir = resolve(import.meta.dir, `.shared-${id}`);
-  const link = resolve(import.meta.dir, `.shared-link-${id}`);
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "bj-link-")));
+  const dir = join(base, "site");
+  const repo = resolve(import.meta.dir, "..");
   try {
     await writeFixture(dir, await makePng(20, 120, 220));
-    symlinkSync(dir, link, "dir");
-    await publish(link, { json: true });
-    const { islands } = await Bun.file(resolve(dir, "dist/.bloodjet")).json();
+    mkdirSync(join(dir, "node_modules"));
+    for (const name of ["preact", "sharp"])
+      linkDirSync(realpathSync(join(repo, "node_modules", name)), join(dir, "node_modules", name));
+    linkDirSync(repo, join(dir, "node_modules/bloodjet"));
+    await Bun.write(join(dir, "tsconfig.json"), '{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}');
+    linkDirSync(dir, join(base, "link"));
+    await publish(join(base, "link"), { json: true });
+    const { islands } = await Bun.file(join(dir, "dist/.bloodjet")).json();
     expect(Object.keys(islands ?? {})).toHaveLength(2);
   } finally {
-    await Promise.all([rmSafe(link), rmSafe(dir)]);
+    await rmSafe(base);
   }
 });
 
