@@ -1,3 +1,5 @@
+import { compile } from "../src/build/build";
+import { compileFileRoutes } from "../src/routing/routes";
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -338,3 +340,26 @@ export default () => <h1>SlowDone</h1>;\n`,
     await rmSafe(dir);
   }
 }, 20000);
+
+test("lazy scan.allFiles includes nested route files so imported default-only api helpers pass validation in dev", async () => {
+  const dir = join(import.meta.dir, ".lazy-allfiles-" + Bun.randomUUIDv7());
+  mkdirSync(join(dir, "routes", "blog"), { recursive: true });
+  mkdirSync(join(dir, "api"), { recursive: true });
+  try {
+    writeFileSync(join(dir, "routes", "page.tsx"), "export default () => <h1>Home</h1>;\n");
+    writeFileSync(
+      join(dir, "api", "helper.ts"),
+      "export default function fmt(s: string) { return s.toUpperCase(); }\n",
+    );
+    writeFileSync(
+      join(dir, "routes", "blog", "page.tsx"),
+      'import fmt from "../../api/helper";\nexport default () => <p>{fmt("hi")}</p>;\n',
+    );
+    const compiled = await compileFileRoutes(dir, { priorityPaths: new Set(["/"]) });
+    expect(compiled.scan?.allFiles.some((f) => f.replaceAll("\\", "/").endsWith("/routes/blog/page.tsx"))).toBe(true);
+    const files = await compile(dir, { priorityPaths: new Set(["/"]) });
+    expect(files.has("/index.html")).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -202,11 +202,10 @@ function scanDirectory(
   segments: RouteSegment[],
   acc: ScanAccumulator,
 ): DirectoryNode {
-  const { ancestors, realRoot, routesDir, allFiles } = acc;
+  const { ancestors, realRoot, routesDir } = acc;
   if (ancestors.has(realPath)) throw new Error(`Symlink cycle detected at "${absPath}"`);
   ancestors.add(realPath);
   const node: DirectoryNode = { absPath, isRoot: absPath === routesDir, segments, files: {}, children: [] };
-  const childAcc: ScanAccumulator = allFiles ? { ...acc, allFiles: undefined } : acc;
   try {
     const entries = readdirSync(absPath, { withFileTypes: true }).sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
@@ -248,7 +247,7 @@ function scanDirectory(
       const childReal = symlinkInfo ? symlinkInfo.realPath : join(realPath, name);
       if (name[0] === "(" || name.endsWith(")")) {
         if (!ROUTE_GROUP_RE.test(name)) throw new Error(`Invalid route group "${name}" in ${absPath}`);
-        node.children.push(scanDirectory(fullPath, childReal, segments, childAcc));
+        node.children.push(scanDirectory(fullPath, childReal, segments, acc));
         continue;
       }
       const segment = parseRouteSegment(name);
@@ -256,7 +255,7 @@ function scanDirectory(
       if (segment.kind !== "static" && segments.some((s) => s.kind !== "static" && s.value === segment.value)) {
         throw new Error(`Duplicate route parameter "${segment.value}" in ${fullPath}`);
       }
-      node.children.push(scanDirectory(fullPath, childReal, [...segments, segment], childAcc));
+      node.children.push(scanDirectory(fullPath, childReal, [...segments, segment], acc));
     }
   } finally {
     ancestors.delete(realPath);
