@@ -311,7 +311,7 @@ export async function refreshBundle(
             if (maybeCtx) contents = rewriteCreateContext(contents, slash(relative(root, path)));
             if (contents === lowered) return;
             if (isJsx && (contents.includes("__bj_h(") || contents.includes("__bj_f"))) {
-              contents = `import { h as __bj_h, Fragment as __bj_f } from "preact";\n` + contents;
+              contents += `${contents.endsWith("\n") ? "" : "\n"}import { h as __bj_h, Fragment as __bj_f } from "preact";\n`;
             }
             return { contents, loader: isJsx ? "tsx" : "js" };
           });

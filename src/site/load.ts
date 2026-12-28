@@ -153,12 +153,13 @@ function pushBuildContext(ctx: { root: string; dev: boolean }) {
 /** Resolve and import user site code with JSX precompilation and React compat enabled in one shared place. */
 export async function importSiteEntry(directory: string, validate = false) {
   const resolved = resolveSiteEntry(directory);
-  enableJsxPrecompile();
-  enableReactCompat(resolved.root);
-  enableCssModuleTracking(resolved.root);
   const g = globalThis as Record<symbol, unknown>;
   const prev = g[BUILD_CTX_KEY] as { root?: string; dev?: boolean } | undefined;
-  const popBuildContext = pushBuildContext({ root: resolved.root, dev: Boolean(prev?.dev) });
+  const isDev = Boolean(prev?.dev);
+  if (!isDev) enableJsxPrecompile();
+  enableReactCompat(resolved.root);
+  enableCssModuleTracking(resolved.root);
+  const popBuildContext = pushBuildContext({ root: resolved.root, dev: isDev });
   try {
     let site: Site = {};
     if (resolved.entry) {
