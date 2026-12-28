@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { launchChrome } from "./_chrome";
+import { linkDirSync, rmSafe } from "./_platform";
 
 function hashDir(root: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -26,7 +27,7 @@ test("routes/ production builds are 100% byte-identical across 10 consecutive bu
   try {
     mkdirSync(join(dir, "routes/blog/[slug]"), { recursive: true });
     mkdirSync(join(dir, "routes/api/ping"), { recursive: true });
-    symlinkSync(nm, join(dir, "node_modules"));
+    linkDirSync(nm, join(dir, "node_modules"));
     writeFileSync(join(dir, "package.json"), `{"type":"module"}`);
     writeFileSync(join(dir, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     writeFileSync(
@@ -68,7 +69,7 @@ export default function Post(_req: Request, ctx: any) { return <h1>Post {ctx.par
       else expect(hashes).toEqual(baseline);
     }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 }, 25000);
 
@@ -82,7 +83,7 @@ test("51 routes/ pages keep browser state across 20 edits plus adding and deleti
     mkdirSync(join(dir, "routes/about"), { recursive: true });
     mkdirSync(join(dir, "routes/articles"), { recursive: true });
     mkdirSync(join(dir, "islands"), { recursive: true });
-    symlinkSync(nm, join(dir, "node_modules"));
+    linkDirSync(nm, join(dir, "node_modules"));
     writeFileSync(join(dir, "package.json"), `{"type":"module"}`);
     writeFileSync(join(dir, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     writeFileSync(join(dir, "style.css"), "body{margin:0;padding:24px}main{min-height:2400px}");
@@ -93,7 +94,7 @@ test("51 routes/ pages keep browser state across 20 edits plus adding and deleti
     writeFileSync(
       join(dir, "islands/Counter.tsx"),
       `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
+import { island } from "../../../src/index";
 function Counter() {
   const [n, setN] = useState(0);
   return <button type="button" data-counter="1" onClick={() => setN((v) => v + 1)}>Count:{n}</button>;
@@ -227,6 +228,6 @@ export default function A${i}() {
     } catch {}
     await chrome?.close();
     await srv?.stop(true);
-    rmSync(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 }, 45000);
