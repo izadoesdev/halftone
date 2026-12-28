@@ -74,7 +74,8 @@ async function main() {
         await runIndexNowCli(argv.slice(1), loadStartConfig);
       }
     } catch (err) {
-      if (sub === "check" && !wantJson) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (sub === "check" && !wantJson && !/Unknown check option/i.test(errMsg)) {
         console.error(redactCli(formatDevError(err, resolve(argv.slice(1).find((a) => a[0] !== "-") ?? "."))));
         process.exitCode = 2;
       } else emitError(`bloodjet ${sub}`, err, "command_failed", cliFixFor(err, sub), undefined, 2);

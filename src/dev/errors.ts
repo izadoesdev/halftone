@@ -21,7 +21,7 @@ const PKG_HINTS: [RegExp, string][] = [
   [/^next\/link$/, 'Use <a href="..."> or Link from "bloodjet/navigation".'],
   [/^next\/image$/, 'Use <Image> from "bloodjet".'],
   [/^next\/(?:navigation|router)$/, 'Use redirect() from "bloodjet" or "bloodjet/navigation".'],
-  [/^next\/headers$/, "Use request.headers and ctx.cookies in render()/action()."],
+  [/^next\/headers$/, "Use request.headers and cookies from the page object ({ request, cookies })."],
   [/^next\/font/, 'Use localFont()/googleFont() from "bloodjet/fonts".'],
   [/^next(?:\/|$)/, 'Use Bloodjet built-ins (meta, <Image>, redirect(), "bloodjet/navigation") instead of next/*.'],
   [/^astro:content$/, 'Use defineCollection() from "bloodjet/content".'],
@@ -295,6 +295,12 @@ export function cliFixFor(error: unknown, command?: string, port?: number): stri
   if (/EADDRINUSE|Is port \d+ in use/i.test(msg)) {
     const used = port ?? Number(/port (\d+)/i.exec(msg)?.[1] ?? 4381);
     return `Stop the process on port ${used} or run "PORT=${used + 1} bun run ${command || "dev"}".`;
+  }
+  if (/Refusing to initialize non-empty directory/i.test(msg)) {
+    return 'Pass an empty directory, or run "bloodjet init --agents" to add agent files without overwriting.';
+  }
+  if (/Unknown check option/i.test(msg)) {
+    return 'Run "bloodjet check --help" to see supported options.';
   }
   return resolveHint(msg).fix;
 }

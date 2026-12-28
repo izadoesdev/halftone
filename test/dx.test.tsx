@@ -929,3 +929,25 @@ test("200 consecutive edits in dev always match a fresh compile() build and keep
   const heapAt200 = process.memoryUsage().heapUsed;
   expect(heapAt200 - heapAt20).toBeLessThan(20 * 1024 * 1024);
 }, 30000);
+
+test("non-code CLI errors (init non-empty dir, check unknown flag) emit clean usage fixes without blaming site.tsx", async () => {
+  const cli = import.meta.dir + "/../src/cli.ts";
+  await Bun.write(root + "/site.tsx", 'export default { pages: [{ path: "/", body: <h1>Hi</h1> }] };\n');
+
+  const initProc = Bun.spawnSync([process.execPath, cli, "init", root], { stdout: "pipe", stderr: "pipe" });
+  const initErr = initProc.stderr.toString();
+  expect(initProc.exitCode).toBe(1);
+  expect(initErr).not.toContain("highlighted line");
+  expect(initErr).toContain("bloodjet init --agents");
+
+  const chkProc = Bun.spawnSync([process.execPath, cli, "check", "--not-a-flag"], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const chkErr = chkProc.stderr.toString();
+  expect(chkProc.exitCode).toBe(2);
+  expect(chkErr).not.toContain("site.tsx:1:1");
+  expect(chkErr).not.toContain("highlighted line");
+  expect(chkErr).toContain("bloodjet check --help");
+});
