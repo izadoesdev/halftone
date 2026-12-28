@@ -3,6 +3,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 import { hash } from "./cache";
 import type { FontSpec, ResolvedFont } from "./fonts";
 import type { Layout, Page, Site } from "./index";
+import { pageSources } from "./internal";
 
 export interface DarkModeConfig {
   mode?: "class" | "attribute";
@@ -83,7 +84,7 @@ export function normalizeDarkMode(option?: DarkModeOption): Required<DarkModeCon
 }
 
 /** Blocking head snippet applying dark mode before first paint with zero flash. */
-export function darkModeHead(option?: DarkModeOption): string {
+export function darkModeHead(option?: DarkModeOption, withToggle = false): string {
   const config = normalizeDarkMode(option);
   if (!config) return "";
   const scheme = config.defaultTheme === "dark" ? "dark light" : "light dark";
@@ -94,15 +95,24 @@ export function darkModeHead(option?: DarkModeOption): string {
     config.mode === "attribute"
       ? `d.setAttribute(${attr},x?"dark":"light")`
       : `d.classList.toggle(${JSON.stringify(config.className)},x)`;
-  const script = [
-    `(()=>{var d=document.documentElement,m=matchMedia("(prefers-color-scheme:dark)"),k=${key},u=${def},`,
-    `g=()=>{try{return localStorage.getItem(k)||u}catch{return u}},`,
-    `a=v=>{var x=v==="dark"||(v!=="light"&&m.matches);${apply};d.style.colorScheme=x?"dark":"light"};`,
-    `a(g());m.addEventListener("change",()=>{g()==="system"&&a("system")});`,
-    `addEventListener("storage",e=>{e.key===k&&a(g())});`,
-    `window.__bloodjetTheme={attr:${attr},get:g,`,
-    `set(v){try{v==="system"?localStorage.removeItem(k):localStorage.setItem(k,v)}catch{}a(v)}}})()`,
-  ].join("");
+  const sel = "[data-theme-toggle]";
+  const tgl = withToggle
+    ? `p=()=>{for(var b of d.querySelectorAll("${sel}"))` +
+      `b.setAttribute("aria-pressed",x?"true":"false")},t=()=>s(x?"light":"dark"),`
+    : "";
+  const ev = withToggle
+    ? `addEventListener("DOMContentLoaded",p);addEventListener("bloodjet:nav",p);` +
+      `d.addEventListener("click",e=>e.target?.closest?.("${sel}")&&t());`
+    : "";
+  const script =
+    `(()=>{var d=document.documentElement,m=matchMedia("(prefers-color-scheme:dark)"),k=${key},u=${def},x=0,` +
+    `g=()=>{try{return localStorage.getItem(k)||u}catch{return u}},${tgl}` +
+    `a=v=>{x=v==="dark"||(v!=="light"&&m.matches);${apply};` +
+    `d.style.colorScheme=x?"dark":"light"${withToggle ? ";p()" : ""}},` +
+    `s=v=>{try{v==="system"?localStorage.removeItem(k):localStorage.setItem(k,v)}catch{}a(v)};` +
+    `a(g());m.addEventListener("change",()=>{g()==="system"&&a("system")});` +
+    `addEventListener("storage",e=>{(!e.key||e.key===k)&&a(g())});${ev}` +
+    `window.__bloodjetTheme={attr:${attr},get:g,set:s${withToggle ? ",toggle:t" : ""}}})()`;
   return `<meta name="color-scheme" content="${scheme}"/><script>${script}</script>`;
 }
 
@@ -273,20 +283,30 @@ export function extractCandidates(text: string): string[] {
       }
       if (cursor >= chunk.length) break;
       const start = cursor;
-      let squareDepth = 0;
-      let parenDepth = 0;
+      let sq = 0;
+      let par = 0;
+      let lastColon = -1;
       while (cursor < chunk.length) {
         const ch = chunk[cursor]!;
-        if (ch === "[") squareDepth++;
-        else if (ch === "]" && squareDepth > 0) squareDepth--;
-        else if (ch === "(") parenDepth++;
-        else if (ch === ")" && parenDepth > 0) parenDepth--;
-        else if (squareDepth === 0 && parenDepth === 0 && /["'`<>={};,)]/.test(ch)) break;
+        if (ch === "[") sq++;
+        else if (ch === "]" && sq > 0) sq--;
+        else if (ch === "(") par++;
+        else if (ch === ")" && par > 0) par--;
+        else if (!sq && !par) {
+          if (ch === ":") lastColon = cursor;
+          else if (/["'`<>={};,)]/.test(ch)) break;
+        }
         cursor++;
       }
       if (cursor > start && cursor - start <= 160) {
         const token = chunk.slice(start, cursor);
-        if (/^[!@*\[a-zA-Z0-9_-]/.test(token)) candidates.add(token);
+        const base = token.slice(lastColon >= start ? lastColon - start + 1 : 0).replace(/^!|!$/g, "");
+        if (
+          /^[!@*\[a-zA-Z0-9_-]/.test(token) &&
+          (!base.startsWith("[") || /^\[(?:--[\w-]+|-?[a-z][a-z0-9-]*):.+\]$/.test(base))
+        ) {
+          candidates.add(token);
+        }
       }
     }
   }
@@ -739,6 +759,148 @@ export async function attachCssMapUrls(
   }
 }
 
+type CssFace = [fam: string, url: string, ext: string, pen: number, range?: string];
+const cssFontCache = new WeakMap<Blob, [CssFace[][], [string, string][]]>();
+
+/** Add OpenType fallback metrics and selective preloads (<=2) for plain CSS `@font-face` and `@fontsource*`. */
+export async function enhancePageCssFonts(
+  urls: readonly string[],
+  files: Map<string, Blob>,
+  toLocalKey: (url: string) => string,
+  lang: string | undefined,
+  basePath: string,
+  existingFontHead: string | undefined,
+  unmeasured: Map<string, string>,
+): Promise<string | undefined> {
+  const pick = (list: CssFace[], code: number) => {
+    const sc = ([, , , pen, rng]: CssFace) =>
+      pen +
+      (!rng ||
+      rng.split(",").some((p) => {
+        const [a, b = a] = p.trim().slice(2).split("-");
+        return code >= parseInt(a!.replace(/\?/g, "0"), 16) && code <= parseInt(b!.replace(/\?/g, "f"), 16);
+      })
+        ? 0
+        : 1e4);
+    return list.reduce((a, b) => (sc(b) < sc(a) ? b : a));
+  };
+
+  let fm: typeof import("./fonts") | undefined;
+  const groups: CssFace[][] = [];
+  for (const url of urls) {
+    const key = toLocalKey(url);
+    const blob = files.get(key);
+    if (!blob) continue;
+    let info = cssFontCache.get(blob);
+    if (!info) {
+      const raw = await blob.text();
+      if (!raw.includes("@font-face")) continue;
+      fm ??= await import("./fonts");
+      const map = new Map<string, CssFace[]>();
+      const haveFb = new Set<string>();
+
+      const clean = raw
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/@font-face\s*\{([^}]*)\}/gi, (_, b: string) => {
+          const get = (k: string) => new RegExp(`(?:^|;)\\s*${k}\\s*:\\s*([^;]+)`, "i").exec(b)?.[1]?.trim();
+          const f = get("font-family")?.replace(/^(['"])(.*)\1$/, "$2");
+          if (!f) return "";
+          if (/(?:size-adjust|ascent-override|descent-override)/i.test(b)) {
+            haveFb.add(f.toLowerCase().replace(/ fallback$/, ""));
+            return "";
+          }
+          let best: [string, string, number] | undefined;
+          for (const [, u, ext] of (get("src") ?? "").matchAll(
+            /url\(\s*["']?((?!https?:|data:|\/\/)[^)"'\s?#]+\.(woff2|ttf|otf|woff)(?:[?#][^)"'\s]*)?)["']?\s*\)/gi,
+          )) {
+            const e = ext!.toLowerCase();
+            const pr = "woffotfttfwoff2".indexOf(e);
+            if (!best || pr > best[2]) best = [u!, e, pr];
+          }
+          if (best) {
+            const rw = get("font-weight") ?? "";
+            const [a = 400, c = a] = /bold/i.test(rw) ? [700] : (rw.match(/\d+/g)?.map(Number) ?? []);
+            const pen =
+              (/italic|oblique/i.test(get("font-style") ?? "") ? 1e3 : 0) +
+              (a <= 400 && 400 <= c ? 0 : Math.abs(400 - (400 < a ? a : c)));
+            const k = f.toLowerCase();
+            (map.get(k) ?? map.set(k, []).get(k)!).push([f, best[0], best[1], pen, get("unicode-range")]);
+          }
+          return "";
+        })
+        .toLowerCase();
+
+      const vals = [...clean.matchAll(/(?:^|[;{])\s*font(?:-family)?\s*:\s*([^;{}]+)/g)].map((m) => m[1]!);
+      const fontVars = new Set<string>();
+      for (const v of vals) {
+        for (const [, vn] of v.matchAll(/var\(\s*(--[\w-]+)/g)) {
+          if (!fontVars.has(vn!) && fontVars.add(vn!)) {
+            const dm = new RegExp(`(?:^|[;{])\\s*${vn}\\s*:\\s*([^;{}]+)`).exec(clean);
+            if (dm) vals.push(dm[1]!);
+          }
+        }
+      }
+
+      const refGroups: CssFace[][] = [];
+      const rules: [RegExp, string][] = [];
+      const blocks: string[] = [];
+      const bad: [string, string][] = [];
+      for (const [k, list] of map) {
+        const fam = list[0]![0];
+        const hits = vals.filter((v) => v.includes(k));
+        if (hits.length) refGroups.push(list);
+        const fb = fam + " Fallback";
+        if (haveFb.has(k) || existingFontHead?.includes(fb)) continue;
+        const cu = pick(list, 97)[1].split(/[?#]/, 1)[0]!;
+        const fBlob = files.get(toLocalKey(cu)) ?? (basePath ? files.get(cu.slice(basePath.length)) : undefined);
+        if (!fBlob) continue;
+        const g = fm.guessSystemFallback(fam, { fallback: hits });
+        const ext = fm.extractFontMetrics(await fBlob.bytes(), g === "Arial" ? undefined : g);
+        if (!ext) {
+          bad.push([fam, cu]);
+          continue;
+        }
+        blocks.push(fm.formatFallbackFontFace(fb, ext.metrics));
+        const ef = fam.replace(/\W/g, "\\$&");
+        rules.push([
+          new RegExp(`(?:"${ef}"|'${ef}'|(?<![\\w-])${ef}(?![\\w-]))`, "gi"),
+          `'${fb.replace(/'/g, "\\'")}'`,
+        ]);
+      }
+
+      let stored = blob;
+      if (blocks.length) {
+        const rw = raw.replace(
+          /@font-face\s*\{[^}]*\}|((?:^|[;{])\s*(font-family|font|--[\w-]+)\s*:\s*)([^;{}]+)/gi,
+          (full, p?: string, name?: string, v?: string) => {
+            if (!p || !v || (name![0] === "-" && !fontVars.has(name!.toLowerCase()))) return full;
+            let next = v;
+            for (const [re, fb] of rules) if (!next.includes(fb)) next = next.replace(re, `$&,${fb}`);
+            return next === v ? full : p + next;
+          },
+        );
+        files.set(key, (stored = new Blob([blocks.join("") + rw], { type: blob.type })));
+      }
+      cssFontCache.set(stored, (info = [refGroups, bad]));
+    }
+    groups.push(...info[0]);
+    for (const [f, h] of info[1]) unmeasured.set(f, h);
+  }
+  if (!groups.length) return existingFontHead;
+
+  const lc = (lang ?? "").slice(0, 2).toLowerCase();
+  const code = /ru|uk|bg|sr/.test(lc) ? 1072 : ({ el: 945, vi: 7841, he: 1488, ar: 1575 }[lc] ?? 97);
+  const links = new Set<string>();
+  for (const list of groups) {
+    const [, u, ext] = pick(list, code);
+    if (!existingFontHead?.includes(u)) {
+      links.add(`<link rel="preload" as="font" href="${u}" type="font/${ext}" crossorigin="anonymous"/>`);
+      if (links.size >= 2) break;
+    }
+  }
+  return links.size ? (existingFontHead ?? "") + [...links].join("") : existingFontHead;
+}
+
 /** Lazily initialized build-time style coordinator so core stays small and unused features cost zero. */
 export async function createPageStyles(options: {
   root: string;
@@ -760,7 +922,40 @@ export async function createPageStyles(options: {
     hasLocalImports && options.siteEntry
       ? await discoverServerStyles(options.siteEntry, assets)
       : { siteCss: [] as string[], moduleCss: [] as string[], moduleClasses: new Map<string, string[]>() };
-  const darkHead = darkModeHead(site.darkMode) || undefined;
+  const sitePaths = [...discovered.siteCss, ...asStyleList(site.style).map(options.resolveStyle)];
+  const checkedVars = new Set<string>();
+  const checkVars = async (paths: readonly string[], fonts: readonly FontSpec[]) => {
+    const vars = fonts.filter((f) => f.variable);
+    for (const q = vars.length ? [...paths] : []; q.length; ) {
+      const abs = resolve(q.pop()!);
+      if (checkedVars.has(abs)) continue;
+      checkedVars.add(abs);
+      const raw =
+        assets[abs] ??
+        (await Bun.file(abs)
+          .text()
+          .catch(() => ""));
+      if (!raw) continue;
+      const src = raw.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+      for (const [, p] of src.matchAll(/@import\s+(?:url\(\s*)?["'](\.[^"']+)["']/g))
+        q.push(resolve(dirname(abs), p!.replace(/(?:\.css)?$/, ".css")));
+      for (const bm of src.matchAll(/([^{};]+)\{([^}]*)\}/g)) {
+        if (!/^\s*@theme\b|(?:^|,)\s*(?::root|html|:host)\s*(?:,|$)/i.test(bm[1]!)) continue;
+        for (const dm of bm[2]!.matchAll(/(--[\w-]+)\s*:/g)) {
+          const hit = vars.find((f) => f.variable === dm[1]);
+          if (hit) {
+            const ln = src.slice(0, bm.index! + bm[0].indexOf(dm[1]!)).split("\n").length;
+            throw new Error(
+              `${relative(options.root, abs)}:${ln}: "${dm[1]}" overrides ` +
+                `Site.fonts ("${hit.name}"); remove or rename it.`,
+            );
+          }
+        }
+      }
+    }
+  };
+  const darkHeadBase = darkModeHead(site.darkMode, false) || undefined;
+  const darkHeadToggle = darkModeHead(site.darkMode, true) || undefined;
   let inlineLimit = 16_384;
   if (site.inlineStyles === false || site.inlineStyles === 0) inlineLimit = 0;
   else if (typeof site.inlineStyles === "number" && site.inlineStyles > 0) inlineLimit = site.inlineStyles;
@@ -770,7 +965,6 @@ export async function createPageStyles(options: {
 
   return {
     async forPage(page: Page, layouts: Layout[], bodyHtml: string) {
-      const sitePaths = [...discovered.siteCss, ...asStyleList(site.style).map(options.resolveStyle)];
       const layoutPaths = layouts.flatMap((layout) => asStyleList(layout.style).map(options.resolveStyle));
       const isLiveRoute = Boolean(page.render);
       const modPaths = discovered.moduleCss.filter((modPath) => {
@@ -779,6 +973,8 @@ export async function createPageStyles(options: {
         return !classes.length || classes.some((cls) => bodyHtml.includes(cls));
       });
       const pagePaths = asStyleList(page.style).map(options.resolveStyle);
+      const pageFonts = [...(site.fonts ?? []), ...(page.fonts ?? [])];
+      await checkVars([...sitePaths, ...pagePaths], pageFonts);
 
       const linkAll = (paths: string[]) => Promise.all(paths.map((path) => options.link(path))).then((a) => a.flat());
       const [siteUrls, layoutUrls, modUrls, pageUrls] = await Promise.all([
@@ -795,7 +991,6 @@ export async function createPageStyles(options: {
       };
 
       let fontHead: string | undefined;
-      const pageFonts = [...(site.fonts ?? []), ...(page.fonts ?? [])];
       if (pageFonts.length) {
         const resolved = await resolvePageFonts(pageFonts, {
           root: options.root,
@@ -806,6 +1001,27 @@ export async function createPageStyles(options: {
         });
         fontHead = resolved.headHtml || undefined;
         for (const [key, blob] of resolved.files) options.files.set(key, blob);
+      }
+      let darkHead = darkHeadBase;
+      if (darkHeadToggle) {
+        let on = bodyHtml.includes("data-theme-toggle");
+        if (!on && isLiveRoute) {
+          const srcs = pageSources.get(page);
+          on = srcs?.length
+            ? (
+                await Promise.all(
+                  srcs.map(
+                    (f) =>
+                      assets[f] ??
+                      Bun.file(f)
+                        .text()
+                        .catch(() => ""),
+                  ),
+                )
+              ).some((t) => t.includes("data-theme-toggle"))
+            : entryText.includes("data-theme-toggle");
+        }
+        if (on) darkHead = darkHeadToggle;
       }
 
       const inlineFor = async (urls: string[]) => {

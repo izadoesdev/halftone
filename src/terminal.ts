@@ -24,12 +24,13 @@ export function buildLine(
   transfer: number,
   color = colorOutput(),
   width?: number,
+  upTo = false,
 ) {
   return line(
     [
       ["  " + path, crimson],
       ["HTML " + html + " B"],
-      ["initial JS " + js + " B", js ? "1" : "38;5;114"],
+      [(upTo ? "initial JS up to " : "initial JS ") + js + " B", js ? "1" : "38;5;114"],
       ["local transfer " + transfer + " B"],
     ],
     "   ",

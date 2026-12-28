@@ -11,11 +11,14 @@ export async function reportBuild(
   publicPaths?: Set<string>,
   quality?: number,
   modeReasons?: ReadonlyMap<string, string>,
+  upToPages?: ReadonlyMap<string, number>,
+  assetPrefix = "/_bloodjet/",
 ) {
   const sizes = await prepare(root, files, quality);
   const external = new Set<string>();
 
   const origin = new URL(site.origin ?? "https://local.invalid").origin;
+  const basePath = (site.basePath ?? "").replace(/\/$/, "");
   if (publicPaths) {
     for (const name of [
       "/favicon.ico",
@@ -38,7 +41,8 @@ export async function reportBuild(
   const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 
   for (let i = 0; i < pageEntries.length; i++) {
-    const [file, js] = pageEntries[i];
+    const [file, baseJs] = pageEntries[i];
+    let js = baseJs;
     const path = file.replace(/index\.html$|\.html$/, "");
     const displayPath =
       site.trailingSlash === false && path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
@@ -58,6 +62,7 @@ export async function reportBuild(
         let href: string | undefined;
         let rel: string | undefined;
         let asAttr: string | undefined;
+        let typeAttr: string | undefined;
         attrRe.lastIndex = 0;
         let a: RegExpExecArray | null;
         while ((a = attrRe.exec(attrs))) {
@@ -67,6 +72,7 @@ export async function reportBuild(
           else if (name === "href") href = val;
           else if (name === "rel") rel = val;
           else if (name === "as") asAttr = val;
+          else if (name === "type") typeAttr = val.trim();
         }
         let target: string | undefined;
         if (lowerTag === "script") {
@@ -84,8 +90,18 @@ export async function reportBuild(
         if (!target) continue;
         const url = URL.parse(target, origin + path);
         if (!url || !/^https?:$/.test(url.protocol)) continue;
-        if (url.origin === origin) initial.add(url.pathname);
-        else if (lowerTag === "script") external.add(url.origin + url.pathname);
+        if (url.origin === origin) {
+          const p = url.pathname;
+          if (
+            !initial.has(p) &&
+            initial.add(p) &&
+            lowerTag === "script" &&
+            (!typeAttr || /module|script$/i.test(typeAttr))
+          ) {
+            const lp = basePath && p.startsWith(basePath + "/") ? p.slice(basePath.length) : p;
+            if (!lp.startsWith(assetPrefix)) js += files.get(lp)?.size ?? 0;
+          }
+        } else if (lowerTag === "script") external.add(url.origin + url.pathname);
       }
     }
     let transfer = 0;
@@ -93,12 +109,25 @@ export async function reportBuild(
     if (publicPaths) {
       const tag = modeReasons?.get(file);
       const label = tag ? `${displayPath} [${tag}]` : displayPath;
-      console.log(buildLine(label, html.size, js, transfer));
-    }
-    if (site.maxTransferBytes !== undefined && transfer > site.maxTransferBytes)
-      throw new Error(
-        `${displayPath} needs ${transfer} local transfer bytes, exceeding maxTransferBytes (${site.maxTransferBytes})`,
+      const up = upToPages?.get(file);
+      console.log(
+        buildLine(
+          label,
+          html.size,
+          up === undefined ? js : up + js - baseJs,
+          transfer,
+          undefined,
+          undefined,
+          up !== undefined,
+        ),
       );
+    }
+    const cap = (n: number, max: number | undefined, k: string, opt: string) => {
+      if (max !== undefined && n > max)
+        throw new Error(`${displayPath} needs ${n} ${k} bytes, exceeding ${opt} (${max})`);
+    };
+    cap(js, site.maxClientBytes, "initial JS", "maxClientBytes");
+    cap(transfer, site.maxTransferBytes, "local transfer", "maxTransferBytes");
   }
   if (!publicPaths) return;
   for (const src of external) console.log("  External script", src);

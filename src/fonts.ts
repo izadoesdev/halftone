@@ -192,7 +192,7 @@ function weightMatches(weightSpec: string, target: number | string): boolean {
   return Number.isFinite(numeric) && numeric >= Number(range[1]) && numeric <= Number(range[2]);
 }
 
-function guessSystemFallback(name: string, options: FontCommonOptions): SystemFallback {
+export function guessSystemFallback(name: string, options: FontCommonOptions): SystemFallback {
   const adjust = options.adjustFontFallback;
   if (typeof adjust === "string" && adjust in SYSTEM_FALLBACKS) return adjust;
   if (typeof adjust === "object" && adjust.fallbackFont && adjust.fallbackFont in SYSTEM_FALLBACKS) {
@@ -402,6 +402,18 @@ function measureLatinAverageWidth(
     }
   }
   return totalWeight > 5000 ? weightedSum / totalWeight : 0;
+}
+
+/** Format a metric-adjusted fallback `@font-face` rule from computed OpenType metrics. */
+export function formatFallbackFontFace(fallbackFamily: string, m: Required<FontMetrics>): string {
+  const locals =
+    m.fallbackFont in SYSTEM_FALLBACKS ? SYSTEM_FALLBACKS[m.fallbackFont as SystemFallback].locals : [m.fallbackFont];
+  return (
+    `@font-face{font-family:'${escapeCssString(fallbackFamily)}';` +
+    `src:${locals.map((n) => `local('${escapeCssString(n)}')`).join(",")};` +
+    `ascent-override:${m.ascentOverride};descent-override:${m.descentOverride};` +
+    `line-gap-override:${m.lineGapOverride};size-adjust:${m.sizeAdjust}}`
+  );
 }
 
 /** Extract zero-CLS fallback metrics directly from `.woff2`, `.ttf`, or `.otf` font bytes. */
@@ -769,9 +781,10 @@ export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = 
     faces[0];
 
   const adjust = spec.options.adjustFontFallback;
-  const preferredSystem = typeof adjust === "string" ? adjust : undefined;
+  const g = guessSystemFallback(spec.name, spec.options);
+  const preferredSystem = typeof adjust === "string" ? adjust : g === "Arial" ? undefined : g;
   const extracted = sampleFace ? extractFontMetrics(sampleFace.bytes, preferredSystem) : null;
-  let system: SystemFallback = extracted?.system ?? guessSystemFallback(spec.name, spec.options);
+  let system: SystemFallback = extracted?.system ?? g;
   let metrics: Required<FontMetrics> | null = null;
   if (adjust !== false) {
     if (typeof adjust === "object") {
@@ -792,22 +805,7 @@ export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = 
   }
 
   const fallbackFamily = metrics ? `${spec.name} Fallback` : undefined;
-  if (metrics && fallbackFamily) {
-    const localNames =
-      metrics.fallbackFont in SYSTEM_FALLBACKS
-        ? SYSTEM_FALLBACKS[metrics.fallbackFont as SystemFallback].locals
-        : [metrics.fallbackFont];
-    const localSrc = localNames.map((name) => `local('${escapeCssString(name)}')`).join(",");
-    const fallbackDecls = [
-      `font-family:'${escapeCssString(fallbackFamily)}'`,
-      `src:${localSrc}`,
-      `ascent-override:${metrics.ascentOverride}`,
-      `descent-override:${metrics.descentOverride}`,
-      `line-gap-override:${metrics.lineGapOverride}`,
-      `size-adjust:${metrics.sizeAdjust}`,
-    ];
-    cssBlocks.push(`@font-face{${fallbackDecls.join(";")}}`);
-  }
+  if (metrics && fallbackFamily) cssBlocks.push(formatFallbackFontFace(fallbackFamily, metrics));
 
   const family = buildFontStack(spec.name, fallbackFamily, spec.options, system);
   if (spec.variable) cssBlocks.push(`:root{${spec.variable}:${family}}`);

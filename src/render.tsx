@@ -303,6 +303,7 @@ export type Manifest = {
   buildId?: string;
   navUrl?: string;
   socialImage?: SocialImage;
+  unmeasuredFonts?: [string, string][];
 };
 export type NavProvider = typeof import("./navigation").NavigationProvider;
 export type NavBuild = { buildId: string; navUrl: string; layoutIds: Map<Layout, string>; Provider: NavProvider };

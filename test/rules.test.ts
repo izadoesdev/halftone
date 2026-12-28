@@ -665,7 +665,7 @@ test("trailingSlash: false prints route paths without trailing slashes in build 
   });
   const out = await new Response(proc.stdout).text();
   expect(await proc.exited).toBe(0);
-  expect(out).toContain("  /docs/agents   HTML ");
+  expect(out).toContain("  /docs/agents [static]   HTML ");
   expect(out).not.toContain("  /docs/agents/   HTML ");
 });
 

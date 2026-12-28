@@ -1136,6 +1136,26 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
   }
 
+  if (files.has("/.bloodjet")) {
+    const u = await Bun.file(join(distDir, ".bloodjet"))
+      .json()
+      .then(
+        (m) => m.unmeasuredFonts as [string, string][] | undefined,
+        () => undefined,
+      );
+    for (const [fam, href] of u ?? []) {
+      push(
+        "font-fallback-metrics",
+        "warning",
+        "/",
+        sourceFile,
+        1,
+        `Could not compute fallback font metrics for "${fam}" from "${href}".`,
+        "Use a .woff2, .ttf, or .otf font.",
+      );
+    }
+  }
+
   issues.sort(
     (a, b) =>
       a.file.localeCompare(b.file) ||

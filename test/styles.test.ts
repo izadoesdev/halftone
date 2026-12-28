@@ -16,6 +16,7 @@ import { join, relative, resolve } from "node:path";
 import { compile, publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { extractFontMetrics, googleFont, localFont, resolveFont } from "../src/fonts";
+import { auditSite } from "../src/check";
 import { start } from "../src/serve";
 import { darkModeHead, escapeInlineCss, extractCandidates, validateCssSyntax } from "../src/styles";
 
@@ -1167,4 +1168,432 @@ test("Tailwind stylesheets import package CSS through the style condition, style
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report & Tailwind candidates", () => {
+  test("plain CSS @font-face & multi-subset CSS: metrics, selective preloads (<=2), safe custom vars & check warning", async () => {
+    const dir = makeSiteDir("bj-css-fonts-");
+    mkdirSync(join(dir, "public"), { recursive: true });
+    mkdirSync(join(dir, "fonts"), { recursive: true });
+    const hankenBytes = await Bun.file(HANKEN).bytes();
+    writeFileSync(join(dir, "public/hero-400.woff2"), hankenBytes);
+    writeFileSync(join(dir, "public/hero-400-italic.woff2"), hankenBytes);
+    writeFileSync(join(dir, "public/hero-700.woff2"), hankenBytes);
+    writeFileSync(join(dir, "public/body-cyr.woff2"), hankenBytes);
+    writeFileSync(join(dir, "public/body-viet.woff2"), hankenBytes);
+    writeFileSync(join(dir, "public/body-latin.woff2"), hankenBytes);
+    writeFileSync(join(dir, "public/third-400.woff2"), hankenBytes);
+    writeFileSync(join(dir, "public/unused-400.woff2"), hankenBytes);
+
+    writeFileSync(
+      join(dir, "style.css"),
+      [
+        '@font-face { font-family: "Hero Display"; src: url("/hero-400.woff2") format("woff2"); font-weight: 400; font-style: normal; }',
+        '@font-face { font-family: "Hero Display"; src: url("/hero-400-italic.woff2") format("woff2"); font-weight: 400; font-style: italic; }',
+        '@font-face { font-family: "Hero Display"; src: url("/hero-700.woff2") format("woff2"); font-weight: 700; font-style: normal; }',
+        '@font-face { font-family: "Body Sans"; src: url("/body-viet.woff2") format("woff2"); font-weight: 400; unicode-range: U+0102-0103,U+1EA0-1EF9; }',
+        '@font-face { font-family: "Body Sans"; src: url("/body-cyr.woff2") format("woff2"); font-weight: 400; unicode-range: U+0400-045F; }',
+        '@font-face { font-family: "Body Sans"; src: url("/body-latin.woff2") format("woff2"); font-weight: 400; unicode-range: U+0000-00FF; }',
+        '@font-face { font-family: "Third Font"; src: url("/third-400.woff2") format("woff2"); font-weight: 400; }',
+        '@font-face { font-family: "Unused Font"; src: url("/unused-400.woff2") format("woff2"); font-weight: 400; }',
+        ':root { --font-hero: "Hero Display", Georgia, serif; --font-body: "Body Sans", sans-serif; --label: "Hero Display"; }',
+        "body { font-family: var(--font-body); }",
+        "h1 { font-family: var(--font-hero); }",
+        "h1::after { content: var(--label); }",
+        'code { font-family: "Third Font", monospace; }',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        "export default {",
+        '  style: "style.css",',
+        "  pages: [",
+        '    { path: "/", meta: { title: "EN", lang: "en" }, body: <main><h1>Hello</h1><p>Body</p></main> },',
+        '    { path: "/ru/", meta: { title: "RU", lang: "ru" }, body: <main><h1>Привет</h1></main> },',
+        "  ],",
+        "};",
+      ].join("\n"),
+    );
+
+    await publish(dir);
+    const enHtml = await Bun.file(join(dir, "dist/index.html")).text();
+    const ruHtml = await Bun.file(join(dir, "dist/ru/index.html")).text();
+
+    // Fallback metrics injected for referenced fonts; non-font custom property --label is UNTOUCHED!
+    expect(enHtml).toContain("Hero Display Fallback");
+    expect(enHtml).toContain("Body Sans Fallback");
+    expect(enHtml).toContain("size-adjust:");
+    expect(enHtml).toMatch(/--label:\s*["']Hero Display["'](?![^;}]*Fallback)/);
+
+    // Preloads: at most 2 files, normal style, weight nearest 400, matching page language subset
+    const enPreloads = [...enHtml.matchAll(/<link rel="preload" as="font" href="([^"]+)"/g)].map((m) => m[1]!);
+    expect(enPreloads).toHaveLength(2);
+    expect(enPreloads).toContain("/hero-400.woff2");
+    expect(enPreloads).toContain("/body-latin.woff2");
+    expect(enPreloads).not.toContain("/hero-400-italic.woff2");
+    expect(enPreloads).not.toContain("/hero-700.woff2");
+    expect(enPreloads).not.toContain("/unused-400.woff2");
+
+    // Russian page selects Cyrillic subset for Body Sans
+    const ruPreloads = [...ruHtml.matchAll(/<link rel="preload" as="font" href="([^"]+)"/g)].map((m) => m[1]!);
+    expect(ruPreloads).toHaveLength(2);
+    expect(ruPreloads).toContain("/body-cyr.woff2");
+
+    // bloodjet check reports 0 font-fallback-metrics warnings for valid fonts
+    const okAudit = await auditSite(dir);
+    expect(okAudit.issues.filter((i) => i.kind === "font-fallback-metrics")).toHaveLength(0);
+
+    // Unparseable font -> build stores manifest.unmeasuredFonts, bloodjet check reuses it (no second parser)
+    const badDir = makeSiteDir("bj-css-fonts-bad-");
+    mkdirSync(join(badDir, "public"), { recursive: true });
+    writeFileSync(join(badDir, "public/unreadable.woff"), new Uint8Array([0x77, 0x4f, 0x46, 0x46, 0, 1, 2, 3]));
+    writeFileSync(
+      join(badDir, "style.css"),
+      '@font-face { font-family: "LegacyFont"; src: url("/unreadable.woff") format("woff"); }\nbody { font-family: "LegacyFont", sans-serif; }\n',
+    );
+    writeFileSync(
+      join(badDir, "site.tsx"),
+      'export default { style: "style.css", pages: [{ path: "/", meta: { title: "Bad" }, body: <main><h1>Hi</h1></main> }] };',
+    );
+    await publish(badDir);
+    const badAudit = await auditSite(badDir);
+    const warns = badAudit.issues.filter((i) => i.kind === "font-fallback-metrics");
+    expect(warns).toHaveLength(1);
+    expect(warns[0]!.detail).toBe('Could not compute fallback font metrics for "LegacyFont" from "/unreadable.woff".');
+  });
+
+  test("Site.style overriding a Site.fonts CSS variable fails build naming both places and the fix", async () => {
+    const dir = makeSiteDir("bj-font-var-clash-");
+    writeFileSync(join(dir, "tokens.css"), '/* tokens */\n:root {\n  --font-display: "Hanken", serif;\n}\n');
+    writeFileSync(join(dir, "style.css"), '@import "./tokens.css";\nbody { font-family: var(--font-display); }\n');
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        'import { localFont } from "bloodjet/fonts";',
+        `const display = localFont({ src: ${JSON.stringify(HANKEN)}, family: "Hanken", weight: "100 900", variable: "--font-display" });`,
+        'export default { fonts: [display], style: "style.css", pages: [{ path: "/", meta: { title: "T" }, body: <h1>Hi</h1> }] };',
+      ].join("\n"),
+    );
+    let err = "";
+    try {
+      await publish(dir);
+    } catch (e) {
+      err = e instanceof Error ? e.message : String(e);
+    }
+    expect(err).toContain("tokens.css:3");
+    expect(err).toContain("--font-display");
+    expect(err).toContain('Site.fonts ("Hanken")');
+
+    // Non-root scoped override builds cleanly
+    writeFileSync(join(dir, "tokens.css"), ".alt { --font-display: Georgia, serif; }\n");
+    await publish(dir);
+    expect(existsSync(join(dir, "dist/index.html"))).toBe(true);
+  });
+
+  test("extractCandidates rejects invalid arbitrary properties like [aria-labelledby=...] and keeps valid ones", () => {
+    const sample = [
+      "const sel = '[aria-labelledby=\"dialog:title\"]';",
+      'const call = [fn("a:b")];',
+      'const v = "md:hover:[aria-labelledby=\"dialog:title\"]";',
+      "class=\"[mask-type:luminance] [--gap:1rem] md:hover:[--gap:2rem] [&>p]:mt-4 data-[state=open]:flex bg-[url('/a.png')] [-webkit-line-clamp:2] ![color:red]\"",
+    ].join(" ");
+    const out = new Set(extractCandidates(sample));
+    expect(out.has('[aria-labelledby="dialog:title"]')).toBe(false);
+    expect(out.has('[fn("a:b")]')).toBe(false);
+    expect(out.has('md:hover:[aria-labelledby="dialog:title"]')).toBe(false);
+    expect(out.has("[mask-type:luminance]")).toBe(true);
+    expect(out.has("[--gap:1rem]")).toBe(true);
+    expect(out.has("md:hover:[--gap:2rem]")).toBe(true);
+    expect(out.has("[&>p]:mt-4")).toBe(true);
+    expect(out.has("data-[state=open]:flex")).toBe(true);
+    expect(out.has("bg-[url('/a.png')]")).toBe(true);
+    expect(out.has("[-webkit-line-clamp:2]")).toBe(true);
+    expect(out.has("![color:red]")).toBe(true);
+  });
+
+  test("real Chromium E2E: <button data-theme-toggle> click, aria-pressed, reload, multi-tab, Site.navigation, live & CSP", async () => {
+    if (skipIfNoChromium()) return;
+    const dir = makeSiteDir("bj-theme-toggle-");
+    writeFileSync(
+      join(dir, "style.css"),
+      ':root { background: #fff; color: #111; }\n:root[data-theme="dark"] { background: #101018; color: #f5f5f5; }\n',
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        'import type { Site } from "bloodjet";',
+        'import { csp } from "bloodjet/server";',
+        "export default {",
+        '  style: "style.css",',
+        '  darkMode: { mode: "attribute", defaultTheme: "light" },',
+        "  navigation: true,",
+        "  middleware: csp(),",
+        "  pages: [",
+        '    { path: "/", meta: { title: "Home" }, body: <main><button id="tg" type="button" data-theme-toggle><span>Theme</span></button><a id="to-about" href="/about/">About</a></main> },',
+        '    { path: "/about/", meta: { title: "About" }, body: <main><h1>About</h1><button id="tg-about" type="button" data-theme-toggle>Theme</button></main> },',
+        '    { path: "/plain/", meta: { title: "Plain" }, body: <main><h1>No Toggle</h1></main> },',
+        '    { path: "/live/", meta: { title: "Live" }, render: () => <main><h1>Live</h1><button id="tg-live" type="button" data-theme-toggle>Theme</button></main> },',
+        "  ],",
+        "} satisfies Site;",
+      ].join("\n"),
+    );
+
+    await publish(dir);
+    const plainHtml = await Bun.file(join(dir, "dist/plain/index.html")).text();
+    const homeHtml = await Bun.file(join(dir, "dist/index.html")).text();
+    expect(plainHtml).not.toContain("data-theme-toggle");
+    expect(plainHtml).not.toContain("aria-pressed");
+    expect(homeHtml).toContain("data-theme-toggle");
+
+    using srv = await start(dir, 0);
+    const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
+    const openCdp = async (wsUrl: string) => {
+      const sock = new WebSocket(wsUrl);
+      await new Promise<void>((res, rej) => {
+        sock.onopen = () => res();
+        sock.onerror = (e) => rej(e);
+      });
+      let seq = 0;
+      const pend = new Map<number, (v: any) => void>();
+      sock.onmessage = (ev) => {
+        const m = JSON.parse(String(ev.data));
+        if (m.id && pend.has(m.id)) {
+          pend.get(m.id)!(m);
+          pend.delete(m.id);
+        }
+      };
+      const send = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<any>((res) => {
+          const id = ++seq;
+          pend.set(id, res);
+          sock.send(JSON.stringify({ id, method, params }));
+        });
+      const evalJs = async (expression: string) =>
+        (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })).result?.result?.value;
+      return { sock, send, evalJs };
+    };
+
+    let tabA: Awaited<ReturnType<typeof openCdp>> | undefined;
+    let tabB: Awaited<ReturnType<typeof openCdp>> | undefined;
+    try {
+      tabA = await openCdp(await chrome.firstPageWsUrl());
+      await tabA.send("Page.enable");
+      await tabA.send("Runtime.enable");
+      await tabA.send("Page.addScriptToEvaluateOnNewDocument", {
+        source:
+          'window.__csp=[];addEventListener("securitypolicyviolation",e=>window.__csp.push(e.violatedDirective));',
+      });
+      const tab2 = await chrome.newTab();
+      tabB = await openCdp(tab2.webSocketDebuggerUrl);
+      await tabB.send("Page.enable");
+      await tabB.send("Runtime.enable");
+      await tabB.send("Page.navigate", { url: srv.url.href });
+      await tabA.send("Page.navigate", { url: srv.url.href });
+      await Bun.sleep(400);
+
+      expect(await tabA.evalJs('document.documentElement.getAttribute("data-theme")')).toBe("light");
+      expect(await tabA.evalJs('document.getElementById("tg").getAttribute("aria-pressed")')).toBe("false");
+      expect(await tabA.evalJs("window.__csp")).toEqual([]);
+
+      await tabA.evalJs('document.querySelector("#tg span").click()');
+      await Bun.sleep(150);
+      expect(await tabA.evalJs('document.documentElement.getAttribute("data-theme")')).toBe("dark");
+      expect(await tabA.evalJs('document.getElementById("tg").getAttribute("aria-pressed")')).toBe("true");
+      expect(await tabB.evalJs('document.documentElement.getAttribute("data-theme")')).toBe("dark");
+      expect(await tabB.evalJs('document.getElementById("tg").getAttribute("aria-pressed")')).toBe("true");
+
+      await tabA.send("Page.reload");
+      await Bun.sleep(350);
+      expect(await tabA.evalJs('document.documentElement.getAttribute("data-theme")')).toBe("dark");
+      expect(await tabA.evalJs('document.getElementById("tg").getAttribute("aria-pressed")')).toBe("true");
+
+      await tabA.evalJs('window.__navAlive=1;document.getElementById("to-about").click()');
+      await Bun.sleep(450);
+      expect(await tabA.evalJs("window.__navAlive")).toBe(1);
+      expect(await tabA.evalJs('document.getElementById("tg-about").getAttribute("aria-pressed")')).toBe("true");
+      await tabA.evalJs('document.getElementById("tg-about").click()');
+      await Bun.sleep(150);
+      expect(await tabA.evalJs('document.documentElement.getAttribute("data-theme")')).toBe("light");
+      expect(await tabB.evalJs('document.documentElement.getAttribute("data-theme")')).toBe("light");
+
+      await tabA.send("Page.navigate", { url: new URL("/live/", srv.url).href });
+      await Bun.sleep(400);
+      expect(await tabA.evalJs('document.getElementById("tg-live").getAttribute("aria-pressed")')).toBe("false");
+      await tabA.evalJs('document.getElementById("tg-live").click()');
+      await Bun.sleep(150);
+      expect(await tabA.evalJs('document.documentElement.getAttribute("data-theme")')).toBe("dark");
+      expect(await tabA.evalJs("window.__csp")).toEqual([]);
+    } finally {
+      tabA?.sock.close();
+      tabB?.sock.close();
+      await chrome.close();
+    }
+  }, 30000);
+
+  test("bloodjet build counts public/ scripts, marks [static]/[live], and prints 'up to X B' for untied live islands", async () => {
+    const pubDir = makeSiteDir("bj-pub-js-");
+    mkdirSync(join(pubDir, "public"), { recursive: true });
+    const pubScript = "console.log('hello');\n".repeat(25);
+    const pubBytes = Buffer.byteLength(pubScript);
+    writeFileSync(join(pubDir, "public/site.js"), pubScript);
+    writeFileSync(
+      join(pubDir, "site.tsx"),
+      [
+        "export default { pages: [",
+        '  { path: "/", meta: { title: "Pub" }, head: <script src="/site.js" defer />, body: <main><h1>Hi</h1></main> },',
+        '  { path: "/clean/", meta: { title: "Clean" }, body: <main><h1>Clean</h1></main> },',
+        "] };",
+      ].join("\n"),
+    );
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => logs.push(a.join(" "));
+    try {
+      await publish(pubDir);
+    } finally {
+      console.log = origLog;
+    }
+    expect(logs.find((l) => l.trimStart().startsWith("/ [static]"))).toContain(`initial JS ${pubBytes} B`);
+    expect(logs.find((l) => l.trimStart().startsWith("/clean/ [static]"))).toContain("initial JS 0 B");
+
+    // Enforces maxClientBytes on public/ scripts
+    writeFileSync(
+      join(pubDir, "site.tsx"),
+      `export default { maxClientBytes: ${pubBytes - 10}, pages: [{ path: "/", meta: { title: "Big" }, head: <script src="/site.js" />, body: <main>Hi</main> }] };`,
+    );
+    let err = "";
+    try {
+      await publish(pubDir);
+    } catch (e) {
+      err = e instanceof Error ? e.message : String(e);
+    }
+    expect(err).toContain("exceeding maxClientBytes");
+
+    // Live page with untied island prints "initial JS up to X B" where X = known + untied islands
+    const liveDir = makeSiteDir("bj-live-js-");
+    writeFileSync(
+      join(liveDir, "counter.tsx"),
+      [
+        'import { island } from "bloodjet";',
+        'import { useState } from "preact/hooks";',
+        "function Counter() { const [n, setN] = useState(0); return <button onClick={() => setN(n + 1)}>{n}</button>; }",
+        "export default island(import.meta, Counter);",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(liveDir, "site.tsx"),
+      [
+        'import Counter from "./counter";',
+        "export default { pages: [",
+        '  { path: "/", meta: { title: "Live" }, render: () => <main><h1>Live</h1><Counter /></main> },',
+        '  { path: "/about/", meta: { title: "Static" }, body: <main><h1>About</h1></main> },',
+        "] };",
+      ].join("\n"),
+    );
+    const liveLogs: string[] = [];
+    console.log = (...a: unknown[]) => liveLogs.push(a.join(" "));
+    try {
+      await publish(liveDir);
+    } finally {
+      console.log = origLog;
+    }
+    const rootLine = liveLogs.find((l) => l.trimStart().startsWith("/ [live]")) ?? "";
+    const aboutLine = liveLogs.find((l) => l.trimStart().startsWith("/about/ [static]")) ?? "";
+    const upToMatch = /initial JS up to (\d+) B/.exec(rootLine);
+    expect(Number(upToMatch?.[1] ?? 0)).toBeGreaterThan(5000);
+    expect(aboutLine).toContain("initial JS 0 B");
+  });
+
+  test("real Chromium slow-font CLS stays 0 at phone and desktop for plain CSS @font-face", async () => {
+    if (skipIfNoChromium()) return;
+    const dir = makeSiteDir("bj-cls-e2e-");
+    mkdirSync(join(dir, "public"), { recursive: true });
+    writeFileSync(join(dir, "public/hanken.woff2"), await Bun.file(HANKEN).bytes());
+    writeFileSync(
+      join(dir, "style.css"),
+      [
+        '@font-face { font-family: "Hanken"; src: url("/hanken.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }',
+        ':root { --font-main: "Hanken", sans-serif; }',
+        "body { margin: 0; font-family: var(--font-main); font-size: 18px; line-height: 1.5; max-width: 720px; padding: 20px; }",
+        "h1 { font-size: 46px; line-height: 1.08; margin: 0 0 14px; }",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        'export default { style: "style.css", pages: [{ path: "/", meta: { title: "CLS" },',
+        "  body: <main><h1>Quiet houses shaped by cedar, concrete, and Pacific Northwest rain.</h1>",
+        "    <p>Every project begins with site light studies and material mockups in clay and wood.</p></main>,",
+        "}] };",
+      ].join("\n"),
+    );
+    await publish(dir);
+
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p.endsWith(".woff2")) await Bun.sleep(400);
+        const f = Bun.file(join(dir, "dist", p === "/" ? "index.html" : p.slice(1)));
+        return (await f.exists()) ? new Response(f) : new Response("404", { status: 404 });
+      },
+    });
+    const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
+    let ws: WebSocket | undefined;
+    try {
+      ws = new WebSocket(await chrome.firstPageWsUrl());
+      await new Promise<void>((res, rej) => {
+        ws!.onopen = () => res();
+        ws!.onerror = (e) => rej(e);
+      });
+      let seq = 0;
+      const pend = new Map<number, (v: any) => void>();
+      ws.onmessage = (ev) => {
+        const m = JSON.parse(String(ev.data));
+        if (m.id && pend.has(m.id)) {
+          pend.get(m.id)!(m);
+          pend.delete(m.id);
+        }
+      };
+      const send = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<any>((res) => {
+          const id = ++seq;
+          pend.set(id, res);
+          ws!.send(JSON.stringify({ id, method, params }));
+        });
+      await send("Page.enable");
+      await send("Runtime.enable");
+      await send("Network.enable");
+      await send("Network.setCacheDisabled", { cacheDisabled: true });
+      await send("Page.addScriptToEvaluateOnNewDocument", {
+        source:
+          'window.__cls=0;new PerformanceObserver(l=>{for(const e of l.getEntries())if(!e.hadRecentInput)window.__cls+=e.value}).observe({type:"layout-shift",buffered:true});',
+      });
+      for (const vp of [
+        { width: 375, height: 812, mobile: true },
+        { width: 1280, height: 800, mobile: false },
+      ]) {
+        await send("Emulation.setDeviceMetricsOverride", { ...vp, deviceScaleFactor: 1 });
+        await send("Page.navigate", { url: srv.url.href });
+        await Bun.sleep(900);
+        const res = (
+          await send("Runtime.evaluate", {
+            expression:
+              '(async()=>{await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return{cls:window.__cls||0,loaded:[...document.fonts].filter(f=>f.status==="loaded").map(f=>f.family)}})()',
+            returnByValue: true,
+            awaitPromise: true,
+          })
+        ).result?.result?.value as { cls: number; loaded: string[] };
+        expect(res.loaded).toContain("Hanken");
+        expect(res.loaded).toContain("Hanken Fallback");
+        expect(res.cls).toBeLessThan(0.01);
+      }
+    } finally {
+      ws?.close();
+      await chrome.close();
+      srv.stop(true);
+    }
+  }, 30000);
 });

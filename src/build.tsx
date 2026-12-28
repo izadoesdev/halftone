@@ -854,6 +854,7 @@ export async function compile(
       site.pages.some((item) => item.fonts?.length || Array.isArray(item.style)) ||
       /(?:from|import)\s+["']\./.test(entrySource),
   );
+  const unmeasuredFonts = new Map<string, string>();
   const resolvedStyleCache = needsPageStyles ? await getStyleCache() : undefined;
   const pageStyles = needsPageStyles
     ? await (await loadStyles()).createPageStyles({
@@ -962,6 +963,21 @@ export async function compile(
               ...islandUrls.filter((url) => !url.endsWith(".css")),
             ]),
           ];
+      let fontHead = pageStyleState?.fontHead;
+      const css = orderUrls([]);
+      for (const u of css) {
+        if (!(await files.get(toLocalKey(u))?.text())?.includes("@font-face")) continue;
+        fontHead = await (await loadStyles()).enhancePageCssFonts(
+          css,
+          files,
+          toLocalKey,
+          page.meta?.lang ?? site.meta?.lang,
+          config.basePath,
+          fontHead,
+          unmeasuredFonts,
+        );
+        break;
+      }
       const isLive = !!(page.render || hasPersonal);
       if (clients.length && shouldShare(clients, isLive)) {
         const key = JSON.stringify([clients, isLive]);
@@ -987,7 +1003,7 @@ export async function compile(
         return {
           urls,
           darkHead: pageStyleState?.darkHead,
-          fontHead: pageStyleState?.fontHead,
+          fontHead,
           inlineCss,
         };
       }
@@ -1030,7 +1046,7 @@ export async function compile(
           urls,
           dev: devUrls,
           darkHead: pageStyleState?.darkHead,
-          fontHead: pageStyleState?.fontHead,
+          fontHead,
           inlineCss,
         };
       }
@@ -1063,7 +1079,7 @@ export async function compile(
         urls,
         dev: devUrls,
         darkHead: pageStyleState?.darkHead,
-        fontHead: pageStyleState?.fontHead,
+        fontHead,
         inlineCss,
       };
     },
@@ -1366,13 +1382,21 @@ export async function compile(
       }
     }
   }
-  if (site.maxClientBytes !== undefined) {
-    for (const [output, js] of paths) {
-      if (js > site.maxClientBytes) {
-        const routePath = outputToPathMap.get(output) ?? output;
-        throw new Error(`${routePath} needs ${js} initial JS bytes, exceeding maxClientBytes (${site.maxClientBytes})`);
-      }
+
+  const upToPages = new Map<string, number>();
+  const isl = Object.entries(manifest.islands ?? {});
+  for (const { page, output } of isl.length ? validatedPages : []) {
+    const r = manifest.routes[output];
+    if (!page.render && !r?.personal) continue;
+    const tied = new Set(r?.clients);
+    const seen = new Set(r?.urls);
+    let extra = 0;
+    for (const [k, urls] of isl) {
+      if (!tied.has(k))
+        for (const u of urls)
+          if (u.endsWith(".js") && !seen.has(u) && seen.add(u)) extra += files.get(toLocalKey(u))?.size ?? 0;
     }
+    if (extra) upToPages.set(output, (paths.get(output) ?? 0) + extra);
   }
 
   if (site.markdown !== false) {
@@ -1628,19 +1652,18 @@ export async function compile(
     }
   }
   if (site.middleware) manifest.middleware = true;
-  if (Object.keys(manifest.routes).length || manifest.middleware)
+  if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
+  if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length)
     files.set(manifestPath, textBlob(JSON.stringify(manifest)));
   if (next)
     for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
-  const outputModes = fileRoutes
-    ? new Map(
-        validatedPages.map(({ page, output }) => [
-          output,
-          fileRoutes.modeReasons.get(page.path) ?? (page.render ? "live" : "static"),
-        ]),
-      )
-    : undefined;
-  if (report || (!cache && site.maxTransferBytes !== undefined))
+  const outputModes = new Map(
+    validatedPages.map(({ page, output }) => [
+      output,
+      fileRoutes?.modeReasons.get(page.path) ?? (page.render ? "live" : "static"),
+    ]),
+  );
+  if (report || site.maxClientBytes !== undefined || (!cache && site.maxTransferBytes !== undefined))
     await reportBuild(
       root,
       new Map([...files, ...patterns]),
@@ -1649,6 +1672,8 @@ export async function compile(
       build.publicPaths,
       fast ? 9 : 11,
       outputModes,
+      upToPages,
+      config.localAssetPrefix,
     );
   if (!cache) await images.prune();
   const guard = secretGuard();
