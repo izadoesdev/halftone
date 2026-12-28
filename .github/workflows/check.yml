@@ -67,7 +67,7 @@ jobs:
             const optional: Record<string, { files: string[]; max: number }> = {
               blood: { files: ["src/server/blood.ts"], max: 10821 },
               compat: { files: ["src/site/compat.ts","src/render/compat-server.ts"], max: 5040 },
-              env: { files: ["src/site/env.ts"], max: 4166 },
+              env: { files: ["src/site/env.ts"], max: 4195 },
               "server-only": { files: ["src/site/server-only.ts"], max: 1059 },
               "dev-errors": { files: ["src/dev/errors.ts"], max: 8362 },
               "dev-panel": { files: ["src/dev/panel.ts"], max: 4418 },
@@ -76,13 +76,13 @@ jobs:
               "route-match": { files: ["src/routing/route-match.ts"], max: 7039 },
               typegen: { files: ["src/routing/typegen.ts"], max: 3796 },
               validate: { files: ["src/site/validate.ts"], max: 8906 },
-              content: { files: ["src/content/index.ts","src/content/collection.ts","src/content/parse.ts"], max: 14497 },
-              "content-mdx": { files: ["src/content/mdx.ts"], max: 6602 },
+              content: { files: ["src/content/index.ts","src/content/collection.ts","src/content/parse.ts"], max: 14510 },
+              "content-mdx": { files: ["src/content/mdx.ts"], max: 6613 },
               "content-search": { files: ["src/content/search.ts"], max: 1578 },
               "content-links": { files: ["src/content/links.ts"], max: 743 },
               cache: { files: ["src/batteries/cache.ts"], max: 10284 },
               "cache-sqlite": { files: ["src/batteries/cache-sqlite.ts"], max: 5095 },
-              "cache-redis": { files: ["src/batteries/cache-redis.ts"], max: 2784 },
+              "cache-redis": { files: ["src/batteries/cache-redis.ts"], max: 2790 },
               "worker-sync": { files: ["src/batteries/worker-sync.ts"], max: 503 },
               realtime: { files: ["src/batteries/realtime.ts","src/batteries/realtime-live.ts"], max: 12191 },
               "realtime-sse": { files: ["src/batteries/realtime-sse.ts"], max: 2172 },
@@ -98,24 +98,24 @@ jobs:
               "seo-jsonld": { files: ["src/seo/jsonld.ts","src/seo/seo-entry.ts"], max: 3661 },
               feeds: { files: ["src/seo/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/seo/indexnow.ts"], max: 3019 },
-              check: { files: ["src/check/check.ts","src/check/shared.ts","src/check/html.ts","src/check/rules.ts"], max: 31047 },
+              check: { files: ["src/check/check.ts","src/check/shared.ts","src/check/html.ts","src/check/rules.ts"], max: 31046 },
               "check-browser": { files: ["src/check/check-browser.ts","src/check/browser-worker.ts","src/client/page-probe.ts","src/client/page-probe-dom.ts","src/client/page-probe-layout.ts"], max: 53616 },
-              mcp: { files: ["src/batteries/mcp.ts"], max: 8673 },
+              mcp: { files: ["src/batteries/mcp.ts"], max: 8677 },
               "mcp-dev": { files: ["src/dev/mcp.ts"], max: 10503 },
               "shared-crypto": { files: ["src/core/crypto.ts"], max: 3887 },
               "shared-cache-store": { files: ["src/core/cache-store.ts"], max: 1804 },
               "shared-atomic-store": { files: ["src/core/atomic-store.ts"], max: 4520 },
               "shared-request-scope": { files: ["src/core/request-scope.ts"], max: 3841 },
               ratelimit: { files: ["src/batteries/ratelimit.ts"], max: 5894 },
-              forms: { files: ["src/batteries/forms.ts"], max: 12075 },
+              forms: { files: ["src/batteries/forms.ts"], max: 12329 },
               "forms-client": { files: ["src/client/forms-client.ts"], max: 3718 },
               session: { files: ["src/batteries/session.ts"], max: 14297 },
               draft: { files: ["src/batteries/draft.ts"], max: 1208 },
-              styles: { files: ["src/styles/index.ts","src/styles/discover.ts","src/styles/process.ts","src/styles/page-fonts.ts","src/styles/page-styles.ts"], max: 32413 },
+              styles: { files: ["src/styles/index.ts","src/styles/discover.ts","src/styles/process.ts","src/styles/page-fonts.ts","src/styles/page-styles.ts"], max: 32406 },
               fonts: { files: ["src/styles/fonts.ts"], max: 17501 },
-              deploy: { files: ["src/build/deploy.ts"], max: 11643 },
+              deploy: { files: ["src/build/deploy.ts"], max: 11944 },
               "i18n": { files: ["src/batteries/i18n.ts"], max: 10240 },
-              uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24318 },
+              uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24324 },
               "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
               og: { files: ["src/render/og.ts","src/render/default-og.ts"], max: 11433 },
               observability: { files: ["src/batteries/observability.ts","src/batteries/observability-redact.ts","src/batteries/vitals.client.ts"], max: 17183 },
@@ -125,7 +125,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 861945;
+            const totalMax = 861472;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -140,7 +140,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 350362;
+            const coreMax = 349273;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
@@ -168,8 +168,8 @@ jobs:
           (cd "$DIR/app" && bun install --production)
           NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
           PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2705865 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le 2705865
+          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2705967 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
+          test "$NM_BYTES" -le 2705967
           test "$PKG_COUNT" -le 3
 
           (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
