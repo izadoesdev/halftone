@@ -981,3 +981,80 @@ exit 1
     expect(errText).not.toMatch(/falling back/i);
   },
 );
+
+test.skipIf(!hasPinnedBlood())(
+  "build --target docker --engine blood emits FROM scratch Dockerfile + built-in --healthcheck and refuses hybrid sites",
+  async () => {
+    await write(
+      "site.tsx",
+      `export default {
+        basePath: "/docs",
+        pages: [{ path: "/", meta: { title: "Scratch" }, body: "<main><h1>Scratch OK</h1></main>" }],
+      };`,
+    );
+    const ok = Bun.spawnSync(
+      [process.execPath, cliPath, "build", root, "--target", "docker", "--engine", "blood", "--json"],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(ok.exitCode, ok.stderr.toString()).toBe(0);
+    const json = JSON.parse(ok.stdout.toString());
+    expect(json.deploy?.target).toBe("docker");
+    const df = await Bun.file(`${root}/.bloodjet/docker/Dockerfile`).text();
+    expect(df).toContain("FROM scratch AS runner");
+    expect(df).toContain("USER 65532:65532");
+    expect(df).toContain("STOPSIGNAL SIGTERM");
+    expect(df).toContain('CMD ["/server","--healthcheck","/docs/_bloodjet/health"]');
+
+    if (process.platform === "linux") {
+      const bin = `${root}/.bloodjet/docker/server`;
+      expect(existsSync(bin)).toBe(true);
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = probe.port!;
+      await probe.stop(true);
+      // Healthcheck against closed port fails non-zero
+      const hcDown = Bun.spawnSync([bin, "--healthcheck", "/docs/_bloodjet/health", "--port", String(port)]);
+      expect(hcDown.exitCode).toBe(1);
+      // Healthcheck against running packed server succeeds 0
+      const srv = Bun.spawn([bin, "--host", "127.0.0.1", "--port", String(port)], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      try {
+        let up = false;
+        for (let i = 0; i < 80; i++) {
+          if (Bun.spawnSync([bin, "--healthcheck", "/docs/_bloodjet/health", "--port", String(port)]).exitCode === 0) {
+            up = true;
+            break;
+          }
+          await Bun.sleep(15);
+        }
+        expect(up).toBe(true);
+      } finally {
+        srv.kill("SIGTERM");
+        await srv.exited;
+      }
+    }
+
+    // Hybrid site refuses --target docker --engine blood with plain-word reasons
+    await write(
+      "site.tsx",
+      `export default {
+        pages: [
+          { path: "/", meta: { title: "H" }, body: "<main>H</main>" },
+          { path: "/live/", meta: { title: "L" }, render: () => "<main>L</main>" },
+        ],
+      };`,
+    );
+    const bad = Bun.spawnSync([process.execPath, cliPath, "build", root, "--target", "docker", "--engine", "blood"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(bad.exitCode).toBe(1);
+    expect(bad.stderr.toString()).toContain("needs Bun:");
+    expect(bad.stderr.toString()).toContain("bloodjet build --target docker");
+  },
+  90_000,
+);

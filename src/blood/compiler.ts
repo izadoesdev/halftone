@@ -80,7 +80,13 @@ async function checkSafePath(target: string, wantDir: boolean, kind: string): Pr
   }
 }
 
-export async function resolveBloodBinary(root: string, options?: { onCompile?: () => void }): Promise<string> {
+export async function resolveBloodBinary(
+  root: string,
+  options?: { onCompile?: () => void; staticLink?: boolean },
+): Promise<string> {
+  const staticLink = Boolean(
+    (options?.staticLink || Bun.env.BLOODJET_BLOOD_STATIC === "1") && process.platform === "linux",
+  );
   const override = Bun.env.BLOODJET_BLOOD_BIN;
   if (override) {
     const resolved = resolve(override);
@@ -94,7 +100,8 @@ export async function resolveBloodBinary(root: string, options?: { onCompile?: (
 
   const srcHash = await bloodSourceHash();
   const cacheDir = bloodCacheDir(root);
-  const cached = `${cacheDir}/bloodjet-static-${hash(`${process.platform}:${process.arch}:${srcHash}`)}`;
+  const linkTag = staticLink ? "static" : "dyn";
+  const cached = `${cacheDir}/bloodjet-static-${hash(`${process.platform}:${process.arch}:${linkTag}:${srcHash}`)}`;
   await checkSafePath(cacheDir, true, "cache dir");
   if (await checkSafePath(cached, false, "cached binary")) return cached;
 
@@ -118,12 +125,22 @@ export async function resolveBloodBinary(root: string, options?: { onCompile?: (
         copyFile(`${staticPkgDir}/${f}`, `${buildDir}/${f}`),
       ),
     );
+    const buildEnv: Record<string, string | undefined> = { ...process.env };
+    if (staticLink) {
+      const ccWrap = `${buildDir}/cc-static.sh`;
+      await Bun.write(
+        ccWrap,
+        '#!/bin/sh\nfor a in "$@"; do case "$a" in -c|-S|-E) exec clang "$@" ;; esac; done\nexec clang -static "$@"\n',
+      );
+      await chmod(ccWrap, 0o755);
+      buildEnv.BLOOD_CC = ccWrap;
+    }
     const out = `${buildDir}/bloodjet-static`;
     for (const args of [
       ["pkg", "fetch"],
       [...BLOOD_BUILD_FLAGS, "-o", out],
     ]) {
-      const step = Bun.spawnSync([compiler, ...args], { cwd: buildDir, stdout: "pipe", stderr: "pipe" });
+      const step = Bun.spawnSync([compiler, ...args], { cwd: buildDir, env: buildEnv, stdout: "pipe", stderr: "pipe" });
       if (step.exitCode !== 0) {
         const detail = (step.stderr.toString() || step.stdout.toString()).trim();
         const hasClang = Boolean(Bun.which("clang", { PATH: Bun.env.PATH ?? "" }));

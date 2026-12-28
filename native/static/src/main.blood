@@ -2413,8 +2413,39 @@ fn run_packed(mut site: Site) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.C
     0u8
 }
 
+fn run_healthcheck(args: view Vec<str>) -> u8 needs { std.sys.Net, std.sys.Env } {
+    let path = "/_bloodjet/health"
+    let port_str = std.sys.Env.var("PORT") ?? "4381"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" && i + 1 < args.len() { i = i + 1; port_str = args[i].clone() }
+        else if a.starts_with("/") { path = a.clone() }
+        i = i + 1
+    }
+    let ok = try {
+        let port = std.num.parse_u64(port_str)?
+        if port == 0 || port > 65535 { return 1u8 }
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), port.to_u16())
+        let fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        let req_bytes = std.bytes.Bytes.from_vec(move std.bytes.of_str(req))
+        let _ = std.sys.Net.send_from(fd, req_bytes, 0)?
+        let resp = std.bytes.Bytes.with_capacity(64)
+        let n = std.sys.Net.recv_upto(fd, mut resp, 64)?
+        let view = resp.view_of()
+        n >= 12 && view[9] == 50u8
+    } catch { _ => false }
+    if ok { 0u8 } else { 1u8 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--healthcheck" {
+            return run_healthcheck(args)
+        }
         try {
             let exe = std.sys.Process.self_path()?
             if read_table_from_path(exe, true)? is .Some(packed_site) {

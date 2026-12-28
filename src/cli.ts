@@ -262,9 +262,9 @@ async function main() {
         return;
       }
       if (engine === "blood" && target !== undefined) {
-        if (target !== "binary") {
+        if (target !== "binary" && target !== "docker") {
           fail(
-            `--engine blood supports --target binary (got "${target}").`,
+            `--engine blood supports --target binary and --target docker (got "${target}").`,
             `Omit --engine blood to run --target ${target} with Bun.`,
           );
           return;
@@ -278,12 +278,13 @@ async function main() {
         }
       }
       const { publish } = await import("./build/build");
-      if (engine === "blood" && target === "binary") {
-        const { packBloodSite } = await import("./blood/pack");
+      if (engine === "blood" && (target === "binary" || target === "docker")) {
+        const { buildBloodDocker, packBloodSite } = await import("./blood/pack");
         await publish(root, {
           fast,
           json: wantJson,
-          afterBuild: async () => {
+          afterBuild: async ({ config }) => {
+            if (target === "docker") return buildBloodDocker(root, config, { json: wantJson, port });
             const packed = await packBloodSite(root, outfile ?? "dist-binary/bloodjet-app", { json: wantJson });
             return { target: "binary", outDir: dirname(packed.out), files: [packed.out] };
           },
