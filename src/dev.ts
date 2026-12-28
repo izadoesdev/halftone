@@ -551,9 +551,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     parsed.removeAttribute("class");
     if (activeTheme.attr) parsed.removeAttribute(activeTheme.attr);
   }
-  let source = fetch(location.href, { cache: "only-if-cached", mode: "same-origin" })
-    .then(async (res) => (res.ok ? parse(await res.text()) : parsed))
-    .catch(() => parsed);
+  let source = Promise.resolve(parsed);
 
   function styleError(box: HTMLElement) {
     box.style.cssText =

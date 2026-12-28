@@ -658,11 +658,10 @@ test("every genuine reload reason emits reloadReason over WebSocket and logs in 
         if (p.reloadReason) reasons.push(p.reloadReason);
       }
     }
-    let fetchCount = 0;
     const fakeFetch = async () => ({
       ok: (opts?.status ?? 200) < 400,
       status: opts?.status ?? 200,
-      text: async () => (fetchCount++ === 0 ? initialHtml : nextHtml),
+      text: async () => nextHtml,
     });
     const prevBj = (globalThis as { $bloodjet?: unknown }).$bloodjet;
     if (opts?.hmrReason) {

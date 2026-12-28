@@ -568,3 +568,37 @@ test("dev logs a one-line rebuild summary with changed file and duration when lo
     console.log = origLog;
   }
 });
+
+test("dev liveReload initializes from parsed DOM without an only-if-cached fetch", () => {
+  let fetchCalls = 0;
+  const fakeDoc = {
+    documentElement: {
+      dataset: {},
+      cloneNode: () => ({ removeAttribute() {} }),
+    },
+  };
+  const fakePerf = {
+    getEntriesByType: () => [{ serverTiming: [{ name: "bloodjet", description: "b1" }] }],
+  };
+  const fakeWs = class {
+    onmessage: unknown = null;
+    onclose: unknown = null;
+  };
+  const fakeFetch = async () => {
+    fetchCalls++;
+    return { ok: true, text: async () => "<html></html>" };
+  };
+  new Function("document", "location", "performance", "DOMParser", "WebSocket", "fetch", `(${liveReload})();`)(
+    fakeDoc,
+    { href: "http://127.0.0.1:4381/live/", reload() {} },
+    fakePerf,
+    class {
+      parseFromString() {
+        return { documentElement: fakeDoc.documentElement };
+      }
+    },
+    fakeWs,
+    fakeFetch,
+  );
+  expect(fetchCalls).toBe(0);
+});
