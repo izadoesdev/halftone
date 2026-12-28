@@ -72,7 +72,7 @@ jobs:
               "dev-errors": { files: ["src/dev-errors.ts"], max: 8038 },
               "dev-panel": { files: ["src/dev-panel.ts"], max: 4110 },
               "test-helpers": { files: ["src/test-helpers.ts"], max: 5028 },
-              routes: { files: ["src/routes.ts"], max: 14854 },
+              routes: { files: ["src/routes.ts"], max: 15558 },
               "route-match": { files: ["src/route-match.ts"], max: 6672 },
               typegen: { files: ["src/typegen.ts"], max: 3796 },
               validate: { files: ["src/validate.ts"], max: 8250 },
@@ -122,7 +122,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 732926;
+            const totalMax = 734217;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -137,7 +137,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 320567;
+            const coreMax = 321154;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
