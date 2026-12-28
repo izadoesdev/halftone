@@ -389,8 +389,8 @@ export function Image({ src, alt, priority, widths, layout, placeholder, quality
   if ((props as any).fill !== undefined) throw new Error('<Image>: use layout="full-width"');
   const resolved: string = src[0] === "/" && src[1] !== "/" ? `./public${src}` : src;
   const remote = !resolved.startsWith("./");
-  return h("img", {
-    ...(props as Record<string, unknown>),
+  const attributes = {
+    ...props,
     src: resolved,
     alt,
     loading: priority ? "eager" : (props.loading ?? "lazy"),
@@ -401,7 +401,8 @@ export function Image({ src, alt, priority, widths, layout, placeholder, quality
     "data-layout": layout,
     "data-placeholder": placeholder,
     "data-quality": quality,
-  });
+  };
+  return <img {...(attributes as JSX.IntrinsicElements["img"])} />;
 }
 
 /** The same responsive hint as a priority Image, usable inside an inert template. */

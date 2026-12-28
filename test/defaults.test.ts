@@ -1026,7 +1026,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
   });
 });
 
-test("Round 5: all bloodjet package.json exports type-check cleanly when user tsconfig has strict: false", async () => {
+test("every package export type-checks in a project with strict: false", async () => {
   const dir = mkdtempSync(join(import.meta.dir, ".r5-strict-false-"));
   try {
     const pkg = (await Bun.file(join(import.meta.dir, "../package.json")).json()) as {

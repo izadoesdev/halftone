@@ -45,9 +45,9 @@ const LUA_INVALIDATE = [
 export function redisCacheStore(clientOrUrl?: string | Bun.RedisClient, options?: RedisStoreOptions): CacheStore {
   const prefix = options?.prefix ?? "bj:cache:";
   const timeoutMs = options?.commandTimeoutMs ?? 1500;
-  const ownsClient = !(clientOrUrl instanceof Bun.RedisClient);
+  const ownsClient = typeof clientOrUrl !== "object";
   const client =
-    clientOrUrl instanceof Bun.RedisClient
+    typeof clientOrUrl === "object"
       ? clientOrUrl
       : new Bun.RedisClient(clientOrUrl, {
           enableOfflineQueue: false,

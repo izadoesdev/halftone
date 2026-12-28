@@ -360,14 +360,8 @@ export function createMcpHandler<Auth = unknown>(
       let parsedArgs: unknown = args;
       if (tool.validate) {
         const res = tool.validate(args);
-        if (!res.ok)
-          return rpcErr(
-            isModern ? 400 : 200,
-            id,
-            -32602,
-            `Invalid tool arguments: ${"error" in res ? res.error : "invalid"}`,
-            ver,
-          );
+        if (res.ok === false)
+          return rpcErr(isModern ? 400 : 200, id, -32602, `Invalid tool arguments: ${res.error}`, ver);
         parsedArgs = res.value;
       }
       try {
