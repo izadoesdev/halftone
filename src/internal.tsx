@@ -145,6 +145,10 @@ export function escapeSingleAttr(text: string): string {
   return last !== i ? out + text.slice(last, i) : out;
 }
 
+/** A streamed part; `assets()` runs when it is written, so it returns only what no earlier part already sent. */
+export type LatePart = { html: string; assets: () => string };
+export const noAssets = () => "";
+
 /** Format late island CSS/JS/preload tags discovered after <head> was emitted (Defer or Personal). */
 export function formatLateAssets(urls: readonly string[], entryUrls: ReadonlySet<string>, nonce?: string): string {
   if (urls.length === 0) return "";
@@ -154,7 +158,8 @@ export function formatLateAssets(urls: readonly string[], entryUrls: ReadonlySet
     if (url.endsWith(".css")) {
       out += `<link rel="stylesheet" href="${url}">`;
     } else if (entryUrls.has(url)) {
-      out += `<script${na} type="module" fetchpriority="low" src="${url}"></script>`;
+      // Without async, the browser would hold it until the slowest part of the page has arrived.
+      out += `<script${na} type="module" async fetchpriority="low" src="${url}"></script>`;
     } else {
       out += `<link rel="modulepreload" fetchpriority="low" href="${url}">`;
     }

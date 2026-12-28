@@ -30,6 +30,8 @@ import {
   IdScope,
   Islands,
   islandRegistry,
+  noAssets,
+  type LatePart,
   pageSources,
   PersonalCtx,
   redactError,
@@ -949,10 +951,10 @@ export async function document(
         const entryUrl = autoUrls.find((u) => u.endsWith(".js"));
         if (entryUrl) entrySet.add(entryUrl);
         for (const url of autoUrls) {
-          if (!seenUrls.has(url)) {
-            seenUrls.add(url);
-            targetUrls.push(url);
-          }
+          if (seenUrls.has(url) || targetUrls.includes(url)) continue;
+          targetUrls.push(url);
+          // A late part's files count as sent only once written, so a failed or slow part can't hold back another's.
+          if (targetUrls === extraUrls) seenUrls.add(url);
         }
         return key;
       }
@@ -991,7 +993,11 @@ export async function document(
       return [id, [maskPrefix, 0], propIdx, bagId];
     };
     const register = hookState ? Object.assign(rawRegister, { __bjGuard: hookState }) : rawRegister;
-    const takeAssets = (n?: string) => formatLateAssets(targetUrls.splice(0), entrySet, n);
+    const takeAssets = (n?: string) => {
+      const urls = targetUrls.filter((url) => !seenUrls.has(url));
+      for (const url of urls) seenUrls.add(url);
+      return formatLateAssets(urls, entrySet, n);
+    };
     return { register, propsBag, takeAssets };
   }
   const rootScope = createScope("");
@@ -1015,7 +1021,7 @@ export async function document(
     if (live.signal.aborted) ac.abort();
     else live.signal.addEventListener("abort", () => ac.abort(), { once: true });
   }
-  const jobs: { owner: number; html: Promise<{ html: string; assets: string }> }[] = [];
+  const jobs: { owner: number; html: Promise<LatePart> }[] = [];
   const streams = !!live?.stream;
   function deferTo(owner: number) {
     return Object.assign(
@@ -1025,7 +1031,7 @@ export async function document(
         context: object,
       ) => {
         const id = jobs.length;
-        const part = async (body: ComponentChildren): Promise<{ html: string; assets: string }> => {
+        const part = async (body: ComponentChildren): Promise<LatePart> => {
           const chunkUrls: string[] = [];
           const scope = streams
             ? createScope("D" + id, undefined, chunkUrls, emittedUrls, extraEntries)
@@ -1043,9 +1049,9 @@ export async function document(
           if (hookState?.violation) throw hookState.violation;
           if (streams) {
             if (partWasAsync) html = reorderPropsBag(html, "D" + id, scope.propsBag);
-            return { html: html + propsTag("D" + id, scope.propsBag), assets: scope.takeAssets(live?.nonce) };
+            return { html: html + propsTag("D" + id, scope.propsBag), assets: () => scope.takeAssets(live?.nonce) };
           }
-          return { html, assets: "" };
+          return { html, assets: noAssets };
         };
         const html = (async () =>
           part(await (live?.runDefer ? live.runDefer(() => load(ac.signal)) : load(ac.signal))))().catch(
@@ -1059,7 +1065,7 @@ export async function document(
               return await part(fallbackNode);
             } catch (fallbackCause) {
               console.error(fallbackCause);
-              return { html: "", assets: "" };
+              return { html: "", assets: noAssets };
             }
           },
         );
@@ -1499,7 +1505,7 @@ export async function document(
       else ac.signal.addEventListener("abort", () => resolve(null), { once: true });
     });
     async function* gen() {
-      const waiting = new Map<number, Promise<[number, { html: string; assets: string }]>>();
+      const waiting = new Map<number, Promise<[number, LatePart]>>();
       // A nested part can only be placed after the one that contains it.
       const add = (owner: number) =>
         jobs.forEach((job, id) => {
@@ -1513,14 +1519,14 @@ export async function document(
       while (waiting.size && !ac.signal.aborted) {
         const next = await Promise.race([aborted, ...waiting.values()]);
         if (!next) return;
-        const [id, { html: partHtml, assets: chunkAssets }] = next;
+        const [id, { html: partHtml, assets }] = next;
         waiting.delete(id);
         if (!partHtml.includes("./") && !partHtml.includes("data-remote")) {
-          yield `${chunkAssets}<template data-defer="${id}">${partHtml}</template><script${na}>$defer(${id})</script>`;
+          yield `${assets()}<template data-defer="${id}">${partHtml}</template><script${na}>$defer(${id})</script>`;
         } else {
           const preloads: string[] = [];
           const part = await localize(partHtml, preloads);
-          yield `${chunkAssets}${preloads.join("")}<template data-defer="${id}">${part}</template><script${na}>$defer(${id})</script>`;
+          yield `${assets()}${preloads.join("")}<template data-defer="${id}">${part}</template><script${na}>$defer(${id})</script>`;
         }
         add(id);
       }

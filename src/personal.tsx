@@ -2,7 +2,16 @@
 import type { ComponentChildren, VNode } from "preact";
 import type { Parts } from "./delivery";
 import type { Context } from "./index";
-import { IdScope, Islands, propsTag, reorderPropsBag, type IslandRegister, type PersonalSlot } from "./internal";
+import {
+  IdScope,
+  Islands,
+  noAssets,
+  propsTag,
+  reorderPropsBag,
+  type IslandRegister,
+  type LatePart,
+  type PersonalSlot,
+} from "./internal";
 
 export type PersonalRenderer = (
   request: Request,
@@ -26,8 +35,6 @@ export interface PersonalShellOptions {
   stampHtml: (html: string, nonce?: string) => string;
   extraParts?: Parts;
 }
-
-type SlotResult = { html: string; assets: string };
 
 function createReadOnlyCookies(cookies: Bun.CookieMap): Bun.CookieMap {
   return new Proxy(cookies, {
@@ -132,10 +139,10 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
       },
     };
 
-    const runSlot = (slot: PersonalSlot): SlotResult | Promise<SlotResult> => {
+    const runSlot = (slot: PersonalSlot): LatePart | Promise<LatePart> => {
       const bagId = `P${slot.id}`;
       const idPrefix = `PS${slot.id}`;
-      const renderTree = (body: ComponentChildren): SlotResult | Promise<SlotResult> => {
+      const renderTree = (body: ComponentChildren): LatePart | Promise<LatePart> => {
         const scope = createScope(bagId, visitorSeen);
         const rendered = renderNode(
           <Islands.Provider value={scope.register}>
@@ -144,15 +151,15 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
           slot.context,
         );
         if (typeof rendered === "string") {
-          return { html: rendered + propsTag(bagId, scope.propsBag), assets: scope.takeAssets(visitorNonce) };
+          return { html: rendered + propsTag(bagId, scope.propsBag), assets: () => scope.takeAssets(visitorNonce) };
         }
         return rendered.then((html) => ({
           html: reorderPropsBag(html, bagId, scope.propsBag) + propsTag(bagId, scope.propsBag),
-          assets: scope.takeAssets(visitorNonce),
+          assets: () => scope.takeAssets(visitorNonce),
         }));
       };
 
-      const handleFailure = (cause: unknown): SlotResult | Promise<SlotResult> => {
+      const handleFailure = (cause: unknown): LatePart | Promise<LatePart> => {
         console.error(cause);
         try {
           const error = cause instanceof Error ? cause : new Error(String(cause));
@@ -160,7 +167,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
           return renderTree(fallback);
         } catch (fallbackError) {
           console.error(fallbackError);
-          return { html: "", assets: "" };
+          return { html: "", assets: noAssets };
         }
       };
 
@@ -190,11 +197,11 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
         let html = stampHtml(segments[0], visitorNonce);
         let lateAssets = "";
         for (let i = 0; i < resolvedIn.length; i++) {
-          lateAssets += resolvedIn[i].assets;
+          lateAssets += resolvedIn[i].assets();
           html += resolvedIn[i].html + segments[i + 1];
         }
         for (const { id, res } of resolvedOut) {
-          lateAssets += res.assets;
+          lateAssets += res.assets();
           html = splicePlaceholder(html, `p${id}`, res.html);
         }
         const shellEntries = tailTemplate.replace(/<script\b[^>]*>function \$defer[\s\S]*?<\/script>/, "");
@@ -208,8 +215,8 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
     if (!hasTail && inOrderRuns.every((run) => !("then" in run))) {
       let html = stampHtml(segments[0], visitorNonce);
       for (let i = 0; i < inOrderRuns.length; i++) {
-        const res = inOrderRuns[i] as SlotResult;
-        html += res.assets + res.html + segments[i + 1];
+        const res = inOrderRuns[i] as LatePart;
+        html += res.assets() + res.html + segments[i + 1];
       }
       if (!html.includes("./")) return { html };
       return localize(html, []).then((localized) => ({ html: localized }));
@@ -232,14 +239,14 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
         const res = !("then" in run) ? run : await Promise.race([aborted, run]);
         if (res === null) return;
         const partHtml = res.html.includes("./") ? await localize(res.html, []) : res.html;
-        yield res.assets + partHtml + segments[i + 1];
+        yield res.assets() + partHtml + segments[i + 1];
       }
 
       if (hasTail && !abortController.signal.aborted) {
         if (inOrderRuns.length > 0 && tailScript) yield tailScript;
 
         type StreamEvent =
-          { kind: "personal"; id: number; res: SlotResult } | { kind: "defer"; done: boolean; value?: string };
+          { kind: "personal"; id: number; res: LatePart } | { kind: "defer"; done: boolean; value?: string };
 
         const waiting = new Map<string, Promise<StreamEvent>>();
         for (const { id, result } of outOfOrderRuns) {
@@ -275,12 +282,12 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
           const { id, res } = next;
           waiting.delete(`p${id}`);
           if (!res.html.includes("./")) {
-            yield `${res.assets}<template data-defer="p${id}">${res.html}</template>` +
+            yield `${res.assets()}<template data-defer="p${id}">${res.html}</template>` +
               `<script${na}>$defer("p${id}")</script>`;
           } else {
             const preloads: string[] = [];
             const localized = await localize(res.html, preloads);
-            yield `${res.assets}${preloads.join("")}<template data-defer="p${id}">${localized}</template>` +
+            yield `${res.assets()}${preloads.join("")}<template data-defer="p${id}">${localized}</template>` +
               `<script${na}>$defer("p${id}")</script>`;
           }
         }

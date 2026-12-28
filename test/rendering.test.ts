@@ -2444,3 +2444,45 @@ test.skipIf(!CHROMIUM)(
   },
   45_000,
 );
+
+test("a late part that fails or is slow never holds back the island script another part needs", async () => {
+  const dir = import.meta.dir + "/.late-shared-" + Bun.randomUUIDv7();
+  const wait = "await new Promise((r) => setTimeout(r, 30));";
+  const parts = (Tag: string) => `<main>
+    <${Tag} fallback={<i>.</i>} error={<em>sorry</em>}>{() => <div><Pick id="a" /><Boom /></div>}</${Tag}>
+    <${Tag} fallback={<i>.</i>}>{async () => { ${wait} return <Pick id="b" />; }}</${Tag}>
+  </main>`;
+  try {
+    await Bun.write(
+      dir + "/pick.tsx",
+      `import { island } from "bloodjet";
+      export default island(import.meta, function Pick({ id }: { id: string }) { return <button id={id}>{id}</button>; });`,
+    );
+    await Bun.write(
+      dir + "/site.tsx",
+      `import { Defer, Personal, type Site } from "bloodjet";
+      import Pick from "./pick";
+      const Boom = () => { throw new Error("late-part-boom"); };
+      export default { pages: [
+        { path: "/", body: <h1>Home</h1> },
+        { path: "/defer/", render: () => ${parts("Defer")} },
+        { path: "/personal/", render: () => ${parts("Personal")} },
+        { path: "/slow/", render: () => <main>
+          <Defer fallback={<i>.</i>}>{() => <div><Pick id="a" /><Later /></div>}</Defer>
+          <Defer fallback={<i>.</i>}>{() => <Pick id="b" />}</Defer>
+        </main> },
+      ] } satisfies Site;
+      async function Later() { ${wait} return <i>later</i>; }`,
+    );
+    await publish(dir);
+    using srv = await start(dir, 0);
+    for (const path of ["/defer/", "/personal/", "/slow/"]) {
+      const html = await (await fetch(srv.url.origin + path)).text();
+      const script = html.search(/<script[^>]*type="module"[^>]*src=/);
+      expect(script, path).toBeGreaterThan(-1);
+      expect(script, path).toBeLessThan(html.indexOf('id="b"'));
+    }
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
