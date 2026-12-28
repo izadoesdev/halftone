@@ -77,6 +77,7 @@ const backoffByStore = new WeakMap<CacheStore, Map<string, number>>();
 const compiledL1ByStore = new WeakMap<CacheStore, Map<string, { raw: string; value: unknown }>>();
 const DEV_EVENTS_SYMBOL = Symbol.for("bloodjet.devCacheEvents");
 const ISOLATED_REQUEST = new Request("http://localhost/");
+const warnStore = (op: string, err: unknown) => console.warn(`[bloodjet/cache] ${op} failed:`, err);
 
 let activeStore: CacheStore = memoryCacheStore();
 let traceEnabled = false;
@@ -418,7 +419,6 @@ export function cacheFetch<T>(
 
     const startedAt = performance.now();
     const promise: Promise<FlightOut> = (async () => {
-      const warnStore = (op: string, err: unknown) => console.warn(`[bloodjet/cache] ${op} failed:`, err);
       const baseGens = tags.length
         ? await Promise.resolve(store.getTagGens?.(tags)).catch((err) => (warnStore("getTagGens", err), undefined))
         : undefined;
@@ -531,10 +531,9 @@ export async function cached<T>(key: CacheKey, load: () => MaybePromise<T>, opti
     outerScope.collect.minTtl =
       outerScope.collect.minTtl === undefined ? ttl : Math.min(outerScope.collect.minTtl, ttl);
     if (internalTags.length && store.getTagGens) {
-      const gens = await Promise.resolve(store.getTagGens(internalTags)).catch((err) => {
-        console.warn("[bloodjet/cache] getTagGens failed:", err);
-        return undefined;
-      });
+      const gens = await Promise.resolve(store.getTagGens(internalTags)).catch(
+        (err) => (warnStore("getTagGens", err), undefined),
+      );
       if (gens) {
         for (const [tag, gen] of gens) {
           if (!outerScope.collect.gens.has(tag)) outerScope.collect.gens.set(tag, gen);

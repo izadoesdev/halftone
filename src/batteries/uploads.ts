@@ -86,6 +86,7 @@ export function createUploader(options: UploaderOptions) {
   const defaultOverwrite = options.overwrite ?? false;
   const used = new Map<string, number>();
   const getSecret = () => resolveSigningSecret(explicitSecret);
+  const tryDelete = (key: string) => storage.delete(key).catch(() => {});
 
   const useNonce = (id: string, exp: number) => {
     const now = nowSec();
@@ -160,7 +161,7 @@ export function createUploader(options: UploaderOptions) {
       }
       if (mime === "application/zip") await checkZipBomb(blob, size, options.zip);
     } catch (e) {
-      if (canDelete) await storage.delete(key).catch(() => {});
+      if (canDelete) await tryDelete(key);
       throw e;
     }
   }
@@ -183,7 +184,7 @@ export function createUploader(options: UploaderOptions) {
       });
       return copied.etag ?? fallbackEtag;
     } finally {
-      await storage.delete(src).catch(() => {});
+      await tryDelete(src);
     }
   }
 
@@ -248,7 +249,7 @@ export function createUploader(options: UploaderOptions) {
           contentDisposition: safeMeta(mime, "attachment", ref.filename).disp,
         });
       } catch (e) {
-        if (owned) await storage.delete(targetKey).catch(() => {});
+        if (owned) await tryDelete(targetKey);
         if (e instanceof UploadError) throw e;
         fail(502, "STORAGE_ERROR", "Storage write failed");
       }
@@ -407,13 +408,13 @@ export function createUploader(options: UploaderOptions) {
       if (!st) fail(404, "NOT_FOUND", "Uploaded object not found");
       const lim = d.max ?? options.maxBytes;
       if (st.size <= 0 || st.size > lim) {
-        await storage.delete(src).catch(() => {});
+        await tryDelete(src);
         fail(st.size > lim ? 413 : 400, st.size > lim ? "PAYLOAD_TOO_LARGE" : "EMPTY_FILE", "Size limit exceeded");
       }
       const blob = await storage.read(src);
       const det = detectMime(await blob.slice(0, Math.min(PEEK, st.size)).bytes());
       if (!det || det !== d.m || !isMimeAccepted(det, accept)) {
-        await storage.delete(src).catch(() => {});
+        await tryDelete(src);
         fail(415, "UNSUPPORTED_MEDIA_TYPE", "Detected file type mismatch");
       }
       await verifyStored(src, blob, st.size, det, true, true);

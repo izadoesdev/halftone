@@ -64,6 +64,10 @@ export const rfc3986 = (s: string) =>
 const encPath = (k: string) => k.split("/").map(rfc3986).join("/");
 const pubUrl = (base: string | undefined, k: string) => (base ? `${base.replace(/\/$/, "")}/${encPath(k)}` : undefined);
 const sha = (k: string | Uint8Array, d: string) => new Bun.CryptoHasher("sha256", k).update(d);
+const isS3NotFound = (err: unknown) => {
+  const e = err as { code?: string; message?: string } | null;
+  return e?.code === "NoSuchKey" || e?.code === "ERR_S3_NOT_FOUND" || /404|NoSuchKey/i.test(String(e?.message));
+};
 
 export function validateKey(v: string, allowTrailingSlash = false) {
   const trimmed = allowTrailingSlash && v.endsWith("/") ? v.slice(0, -1) : v;
@@ -240,21 +244,14 @@ export function s3Storage(
         const s = await client.stat(validateKey(key));
         return { size: s.size, etag: s.etag };
       } catch (err) {
-        const e = err as { code?: string; message?: string } | null;
-        const msg = String(e?.message);
-        if (e?.code === "NoSuchKey" || e?.code === "ERR_S3_NOT_FOUND" || /404|NoSuchKey/i.test(msg)) {
-          return null;
-        }
+        if (isS3NotFound(err)) return null;
         fail(502, "STORAGE_ERROR", "Storage stat failed");
       }
     },
     read: async (k) => client.file(validateKey(k)),
     delete: async (k) => {
       await client.delete(validateKey(k)).catch((err: unknown) => {
-        const e = err as { code?: string; message?: string } | null;
-        if (e?.code !== "NoSuchKey" && e?.code !== "ERR_S3_NOT_FOUND" && !/404|NoSuchKey/i.test(String(e?.message))) {
-          console.error("[bloodjet/uploads] s3 delete failed:", err);
-        }
+        if (!isS3NotFound(err)) console.error("[bloodjet/uploads] s3 delete failed:", err);
       });
     },
     ...(cfg

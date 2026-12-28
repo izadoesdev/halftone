@@ -130,6 +130,7 @@ function isPrefetchRequest(request: Request): boolean {
   );
 }
 const SKIP_RE = /^\/(?:_bloodjet|api)\/|\/[^/]+\.[a-z0-9]{1,10}$/i;
+const PRIVATE_NO_STORE = "private, no-store";
 const BAD_HOST_RE = /[\s\x00-\x1f\x7f@/\\?#,;'"<>]/;
 
 const fmtCache = new Map<string, unknown>();
@@ -595,7 +596,7 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
       if (resolved.status === 204 || resolved.status === 425) {
         return new Response(null, {
           status: resolved.status,
-          headers: { "Cache-Control": "private, no-store", Vary: "Sec-Purpose, Purpose, X-Bloodjet-Prefetch" },
+          headers: { "Cache-Control": PRIVATE_NO_STORE, Vary: "Sec-Purpose, Purpose, X-Bloodjet-Prefetch" },
         });
       }
       if (resolved.setCookie && cookieName) {
@@ -607,7 +608,7 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
         });
       }
       if (resolved.redirect) {
-        const hdrs: Record<string, string> = { Location: resolved.redirect, "Cache-Control": "private, no-store" };
+        const hdrs: Record<string, string> = { Location: resolved.redirect, "Cache-Control": PRIVATE_NO_STORE };
         if (resolved.vary) hdrs.Vary = varyHeader;
         return new Response(null, { status: resolved.status, headers: hdrs });
       }
@@ -618,7 +619,7 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
       if (resolved.vary && !/\*|accept-language/i.test(cur ?? "")) {
         headers.set("Vary", cur ? `${cur}, ${varyHeader}` : varyHeader);
       }
-      if (resolved.setCookie) headers.set("Cache-Control", "private, no-store");
+      if (resolved.setCookie) headers.set("Cache-Control", PRIVATE_NO_STORE);
       return new Response(response.body, { status: response.status, headers });
     };
     return Object.assign(handle, { public: true as const });

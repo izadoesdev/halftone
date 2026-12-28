@@ -1,5 +1,6 @@
 import { h, type ComponentChildren, type JSX } from "preact";
 import type { ActionBrand, FormValues } from "../core/constants";
+import { decodeEntities } from "../seo/markdown";
 import { getRequestScope, isSharedRender } from "../core/request-scope";
 import { redirect, type Context, type StatusSymbol } from "../index";
 import { checkOrigin, isOriginChecked, markOriginChecked, type OriginCheckOptions } from "../routing/origin";
@@ -549,8 +550,6 @@ export function Form({ method = "post", children, ...rest }: FormProps) {
 
 // --- HTMLRewriter form restoration on failed POST (0 cost on GET / success) ---
 
-const HTML_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", "#x27": "'" };
-const decodeEntities = (text: string) => text.replace(/&(amp|lt|gt|quot|#39|#x27);/g, (_, key) => HTML_ENTITIES[key]!);
 const escapeAttr = (text: string) =>
   text.replace(/[&<>]/g, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : "&gt;"));
 const getAttr = (el: HTMLRewriterTypes.Element, name: string) => {

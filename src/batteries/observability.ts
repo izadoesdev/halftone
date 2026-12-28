@@ -3,6 +3,20 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { getRequestScope, type ClientInfo } from "../core/request-scope";
 import { isDraining } from "../server/shutdown";
+import {
+  buildRedactConfig,
+  cleanLine,
+  devErrMeta,
+  devErrPrefix,
+  extractEvlogError,
+  formatError,
+  isSensitiveKey,
+  redactText,
+  scrubSensitiveKeys,
+  type EvlogErrorInfo,
+} from "./observability-redact";
+
+export { extractEvlogError, isSensitiveKey, redactText, scrubSensitiveKeys, type EvlogErrorInfo };
 
 type JsonRecord = Record<string, unknown>;
 type ClientResolver = (req: Request, peerIp?: string) => ClientInfo;
@@ -12,31 +26,8 @@ type FixedRouteMap = {
   has(path: string): boolean;
   set(path: string, entry: { methods: Record<string, (req: Request) => Response | Promise<Response>> }): unknown;
 };
+type DrainLike = { flush?: () => unknown };
 type Reporter = { report: (err: unknown, ctx?: Partial<ErrorContext>) => void };
-type RequestWrapper = {
-  wrap<R extends Request, A extends unknown[]>(
-    fn: (req: R, ...args: A) => Response | Promise<Response>,
-    meta?: { route?: string; render?: RenderKind },
-    onErr?: (err: unknown, req: Request) => Response,
-  ): (req: R, ...args: A) => Promise<Response>;
-  wrapStatic<R extends Request, A extends unknown[]>(
-    fn: (req: R, ...args: A) => Response | Promise<Response>,
-    route: string,
-    onErr?: (err: unknown, req: Request) => Response,
-  ): (req: R, ...args: A) => Response | Promise<Response>;
-};
-type DevLogList = {
-  push(entry: {
-    ts: string;
-    method: string;
-    path: string;
-    status: number;
-    durationMs: number;
-    contentType: string;
-    event?: JsonRecord;
-  }): number;
-  shift(): unknown;
-};
 type HealthConfig = { livePath?: string; readyPath?: string; check?: () => unknown; timeoutMs?: number };
 type HealthController = {
   livePath: string;
@@ -44,7 +35,29 @@ type HealthController = {
   live: (req: Request) => Response;
   ready: (req: Request, srv?: Bun.Server<unknown>) => Promise<Response>;
 };
-type DrainLike = { flush?: () => unknown };
+type EvlogMiddlewareOpts = JsonRecord & {
+  include?: unknown;
+  exclude?: unknown;
+  routes?: unknown;
+  drain?: unknown;
+  plugins?: unknown[];
+  keep?: unknown;
+  enrich?: (ctx: { event: JsonRecord }) => unknown;
+  waitUntil?: (p: Promise<void>) => void;
+  redact?: unknown;
+};
+type EvlogHandle = {
+  logger: RequestLogger;
+  skipped?: boolean;
+  finish: (result: { status: number; error?: unknown }) => Promise<void> | undefined;
+};
+type EvlogIntegration = {
+  start: (req: { req: Request; path: string; id: string }, opts: EvlogMiddlewareOpts) => EvlogHandle;
+};
+type EvlogLoggerStorage = {
+  storage: AsyncLocalStorage<RequestLogger>;
+  getLogger?: () => RequestLogger | undefined;
+};
 type EvlogCoreModule = {
   isEnabled?: () => boolean;
   isLoggerLocked?: () => boolean;
@@ -73,29 +86,18 @@ type EvlogToolkitModule = {
 type EvlogStorageModule = {
   createLoggerStorage: (label: string, key: string) => EvlogLoggerStorage;
 };
-type EvlogLoggerStorage = {
-  storage: AsyncLocalStorage<RequestLogger>;
-  getLogger?: () => RequestLogger | undefined;
-};
-type EvlogModules = readonly [EvlogCoreModule, EvlogToolkitModule, EvlogStorageModule];
-type EvlogMiddlewareOpts = JsonRecord & {
-  include?: unknown;
-  exclude?: unknown;
-  routes?: unknown;
-  drain?: unknown;
-  plugins?: unknown[];
-  keep?: unknown;
-  enrich?: (ctx: { event: JsonRecord }) => unknown;
-  waitUntil?: (p: Promise<void>) => void;
-  redact?: unknown;
-};
-type EvlogHandle = {
-  logger: RequestLogger;
-  skipped?: boolean;
-  finish: (result: { status: number; error?: unknown }) => Promise<void> | undefined;
-};
-type EvlogIntegration = {
-  start: (req: { req: Request; path: string; id: string }, opts: EvlogMiddlewareOpts) => EvlogHandle;
+type EvlogModules = { core: EvlogCoreModule; toolkit: EvlogToolkitModule; storage: EvlogStorageModule };
+type DevLogList = {
+  push(entry: {
+    ts: string;
+    method: string;
+    path: string;
+    status: number;
+    durationMs: number;
+    contentType: string;
+    event?: JsonRecord;
+  }): number;
+  shift(): unknown;
 };
 type RequestScopeState = {
   id: string;
@@ -108,56 +110,74 @@ type RequestScopeState = {
   ctx?: JsonRecord;
   seen?: Set<unknown>;
   after?: (() => unknown)[];
-  rt: Reporter;
+  runtime: Reporter;
 };
-type StaticWrapDeps = readonly [
-  HealthController | undefined,
-  EvlogModules | null,
-  EvlogMiddlewareOpts,
-  EvlogMiddlewareOpts | undefined,
-  JsonRecord,
-  boolean,
-  "dev" | "prod",
-  ClientResolver | undefined,
-  ((event: JsonRecord) => void) | undefined,
-  (p: Promise<void>) => void,
-  (err: unknown, ctx?: Partial<ErrorContext>) => void,
-];
 
-const REDACTED = "[REDACTED]";
+export type ErrorSource = "page" | "stream" | "action" | "api" | "middleware" | "job" | "revalidate" | "process";
+export type RenderKind = "static" | "live" | "shared" | "api" | "redirect" | "error";
+export type CacheState = "hit" | "miss" | "stale";
+export type RequestLogger = {
+  set(context: JsonRecord): void;
+  error(err: Error | string, context?: JsonRecord): void;
+  audit?(info: JsonRecord): void;
+  fork?(label: string, fn: () => unknown): Promise<void>;
+  getContext(): JsonRecord;
+  emit(overrides?: JsonRecord): unknown;
+  [key: string]: unknown;
+};
+export type ErrorContext = {
+  source: ErrorSource;
+  requestId?: string;
+  method?: string;
+  path?: string;
+  route?: string;
+  context?: JsonRecord;
+  request?: Request;
+};
+export type OnErrorHook = (err: unknown, context: ErrorContext) => unknown;
+export type Instrumentation = { register?: () => unknown; onError?: OnErrorHook; shutdown?: () => unknown };
+export type ObservabilityConfig = JsonRecord & {
+  onError?: OnErrorHook;
+  shutdown?: () => unknown;
+  health?: boolean | JsonRecord;
+  client?: string | JsonRecord;
+  silent?: boolean;
+};
+export type ObservabilityRuntime = Awaited<ReturnType<typeof initObservability>>;
 
-const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
-const API_KEY_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})\b/g;
-
-const CONTROL_STRIP_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
 const JSON_NO_STORE = { "Content-Type": "application/json;charset=utf-8", "Cache-Control": "no-store" };
-
-const SENSITIVE_KEY_RE =
-  /(?:(?:password|passwd|passphrase|password[-_]?hash|secrets?|token|authorization|auth[-_]?header|cookies?|credentials?|set[-_]?cookie|(?:api|private|secret|signing|encryption|master|access|session)[-_]?key|session[-_]?id|card[-_]?number|credit[-_]?card|connection[-_]?string|database[-_]?url)$|^(?:pwd|jwt|ssn|cv[vc]|bearer|sid|pin)$|(?:[-_]|(?<=[a-z]))(?:pwd|jwt|ssn|cv[vc])$)/i;
-
 const moduleCache = new Map<string, Promise<EvlogModules | null>>();
 const instrumentationCache = new Map<string, Promise<Instrumentation>>();
 const requestStorage = new AsyncLocalStorage<RequestScopeState>();
 const inErrorHook = new AsyncLocalStorage<boolean>();
-type ActiveSlot = [EvlogModules | null, Reporter | undefined, EvlogLoggerStorage | undefined, boolean];
-const active: ActiveSlot = [null, undefined, undefined, true];
+const active: {
+  evlog: EvlogModules | null;
+  runtime?: Reporter;
+  loggerStorage?: EvlogLoggerStorage;
+  scrubEnabled: boolean;
+} = { evlog: null, scrubEnabled: true };
+
+const getOrLoad = <T>(cache: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => {
+  let promise = cache.get(key);
+  if (!promise) cache.set(key, (promise = load()));
+  return promise;
+};
 
 const resolveModule = (spec: string, root?: string): string => {
   try {
     const resolved = root ? Bun.resolveSync(spec, root) : spec;
     return /\.bun[\\/]install[\\/]cache/.test(resolved) ? "" : resolved;
   } catch {
-    // Optional dependency resolution fails with ResolveMessage when evlog is not installed.
+    // Optional dependency resolution fails when evlog is not installed.
     return "";
   }
 };
 
-const getOrLoad = <T>(cache: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => {
-  let promise = cache.get(key);
-  if (!promise) cache.set(key, (promise = load()));
-  return promise;
+const findRootFile = (root: string, filename: string): string | undefined => {
+  const atRoot = resolve(root, filename);
+  const inSrc = resolve(root, "src", filename);
+  if (existsSync(atRoot) && existsSync(inSrc)) throw new Error(`Keep only one ${filename}`);
+  return existsSync(atRoot) ? atRoot : existsSync(inSrc) ? inSrc : undefined;
 };
 
 const loadEvlog = (root?: string): Promise<EvlogModules | null> => {
@@ -170,31 +190,10 @@ const loadEvlog = (root?: string): Promise<EvlogModules | null> => {
             return resolved ? import(resolved).catch(() => null) : null;
           }),
         ).then(([core, toolkit, storage]) =>
-          core && toolkit && storage ? ([core, toolkit, storage] as EvlogModules) : null,
+          core && toolkit && storage ? ({ core, toolkit, storage } as EvlogModules) : null,
         ),
       )
     : Promise.resolve(null);
-};
-
-const findRootFile = (root: string, filename: string): string | undefined => {
-  const atRoot = resolve(root, filename);
-  const inSrc = resolve(root, "src", filename);
-  if (existsSync(atRoot) && existsSync(inSrc)) throw new Error(`Keep only one ${filename}`);
-  return existsSync(atRoot) ? atRoot : existsSync(inSrc) ? inSrc : undefined;
-};
-
-const loadInstrumentation = (root: string): Promise<Instrumentation> | undefined => {
-  const file = findRootFile(root, "instrumentation.ts");
-  return file
-    ? getOrLoad(instrumentationCache, file, () =>
-        import(file)
-          .then(async (mod: Instrumentation) => (await mod.register?.(), mod))
-          .catch((err) => {
-            instrumentationCache.delete(file);
-            throw err;
-          }),
-      )
-    : undefined;
 };
 
 export function assertEvlogAvailable(root: string, obs?: boolean | JsonRecord): void {
@@ -211,32 +210,11 @@ export function assertEvlogAvailable(root: string, obs?: boolean | JsonRecord): 
   );
 }
 
-export const isSensitiveKey = (key: string) => SENSITIVE_KEY_RE.test(key);
-
-export function scrubSensitiveKeys<T>(value: T, seen = new WeakSet<object>()): T {
-  if (!value || typeof value !== "object" || seen.has(value as object)) return value;
-  seen.add(value as object);
-  if (Array.isArray(value)) {
-    for (const item of value) scrubSensitiveKeys(item, seen);
-  } else if (value instanceof Map) {
-    for (const [key, item] of value) {
-      if (typeof key === "string" && SENSITIVE_KEY_RE.test(key) && item != null && typeof item !== "boolean") {
-        value.set(key, REDACTED);
-      } else {
-        scrubSensitiveKeys(item, seen);
-      }
-    }
-  } else if ((Object.getPrototypeOf(value) ?? Object.prototype) === Object.prototype) {
-    const rec = value as JsonRecord;
-    for (const key of Object.keys(rec)) {
-      const item = rec[key];
-      if (SENSITIVE_KEY_RE.test(key) && item != null && typeof item !== "boolean") rec[key] = REDACTED;
-      else if (item && typeof item === "object") scrubSensitiveKeys(item, seen);
-    }
-  }
-  return value;
-}
-
+const toError = (err: unknown) => (err instanceof Error ? err : new Error(String(err)));
+const logInternal = (label: string, err: unknown) => console.error(`[bloodjet] ${label}:`, formatError(err));
+const logDrain = (err: unknown) => logInternal("drain", err);
+const serverOf = (arg: unknown) =>
+  (arg as { requestIP?: unknown } | undefined)?.requestIP ? (arg as Bun.Server<unknown>) : undefined;
 const resolveRequestId = (req: Request): string => {
   const header = req.headers.get("x-request-id");
   return header && /^[A-Za-z0-9._-]{1,128}$/.test(header) ? header : Bun.randomUUIDv7();
@@ -244,30 +222,8 @@ const resolveRequestId = (req: Request): string => {
 const durationMs = (startMs: number) => Math.round((performance.now() - startMs) * 100) / 100;
 const resolveIp = (req: Request, srv?: Bun.Server<unknown>, resolveClient?: ClientResolver) =>
   getRequestScope()?.client?.ip ?? resolveClient?.(req, srv?.requestIP?.(req)?.address)?.ip;
-
-const cleanLine = (text: string) => text.replace(CONTROL_STRIP_RE, "").replace(/[\r\n]+/g, " ");
-
-export const redactText = (text: string) =>
-  cleanLine(text)
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^\s:/?#@]*:)(?!\d{1,5}[/?#])[^\s/]+@/gi, "$1***@")
-    .replace(
-      /\bBearer\s+[\w\-.~+/]{8,}=*|-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/gi,
-      REDACTED,
-    )
-    .replace(API_KEY_RE, REDACTED)
-    .replace(SSN_RE, REDACTED)
-    .replace(
-      /(\b(?:password|passwd|secret|token|api[-_]?key|private[-_]?key|session[-_]?id|authorization|cookie)\s*[:=]\s*["']?)[^\s"',;&]+/gi,
-      `$1${REDACTED}`,
-    );
-
-const toError = (err: unknown) => (err instanceof Error ? err : new Error(String(err)));
-const formatError = (err: unknown) => redactText(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
-const logInternal = (label: string, err: unknown) => console.error(`[bloodjet] ${label}:`, formatError(err));
-const logDrain = (err: unknown) => logInternal("drain", err);
 const jsonResponse = (body: unknown, status: number, headers: HeadersInit = JSON_NO_STORE, headOnly = false) =>
   new Response(headOnly ? null : JSON.stringify(body), { status, headers });
-
 const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
   let timer: Timer;
   return Promise.race([promise, new Promise<T>((done) => (timer = setTimeout(() => done(fallback), ms)))]).finally(() =>
@@ -283,21 +239,6 @@ const withRequestId = (response: Response, id: string): Response => {
     headers.set("X-Request-Id", id);
     return new Response(response.body, { status: response.status, headers });
   }
-};
-
-export type EvlogErrorInfo = { status: number; message: string; why?: string; fix?: string; link?: string };
-
-export const extractEvlogError = (err: unknown): EvlogErrorInfo | null => {
-  const e = err && typeof err === "object" ? (err as JsonRecord) : null;
-  if (!e || !(e.name === "EvlogError" || e.__evlog || e.why || e.fix)) return null;
-  const data = e.data as JsonRecord | undefined;
-  const out: EvlogErrorInfo = {
-    status: typeof e.status === "number" ? e.status : 500,
-    message: String(e.message ?? "Error"),
-  };
-  for (const key of ["why", "fix", "link"] as const)
-    if (e[key] ?? data?.[key]) out[key] = String(e[key] ?? data?.[key]);
-  return out;
 };
 
 export async function buildTelemetry<A, O>(
@@ -358,160 +299,8 @@ function createHealthProbes(healthOpt: boolean | JsonRecord | undefined): Health
   };
 }
 
-function wrapStaticRoute<R extends Request, A extends unknown[]>(
-  fn: (req: R, ...args: A) => Response | Promise<Response>,
-  route: string,
-  onErr: ((err: unknown, req: Request) => Response) | undefined,
-  deps: StaticWrapDeps,
-): (req: R, ...args: A) => Response | Promise<Response> {
-  const [health, evlog, mw, staticMw, envFields, silent, mode, resolveClient, push, track, report] = deps;
-  const isProbe = !!health && (route === health.livePath || route === health.readyPath);
-  const skipEvlog =
-    evlog &&
-    (evlog[0].isEnabled?.() === false ||
-      !evlog[1].shouldLog(route, mw.include, mw.exclude) ||
-      !(staticMw?.drain || push || !silent));
-  const service = evlog?.[1].getServiceForPath?.(route, mw.routes);
-
-  const emit = (req: Request, srv: Bun.Server<unknown> | undefined, id: string, startMs: number, status: number) => {
-    if ((isProbe && status === 200) || skipEvlog) return;
-    const ms = durationMs(startMs);
-    const ip = resolveIp(req, srv, resolveClient);
-    const base: JsonRecord = {
-      timestamp: new Date().toISOString(),
-      method: req.method,
-      path: route,
-      route,
-      render: "static",
-      cache: "hit",
-      ...(ip && { ip }),
-      status,
-      durationMs: ms,
-      requestId: id,
-    };
-    if (evlog && staticMw) {
-      const event: JsonRecord = {
-        ...envFields,
-        ...(service && { service }),
-        ...base,
-        level: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
-        duration: `${ms}ms`,
-      };
-      track(
-        Promise.resolve(
-          evlog[1].runEnrichAndDrain(event, staticMw, { method: req.method, path: route, requestId: id }, status),
-        ).then(() => {}, logDrain),
-      );
-    } else {
-      push?.(base);
-      if (mode === "dev" && !silent) console.log(`${req.method} ${cleanLine(route)} ${status} ${ms}ms req=${id}`);
-    }
-  };
-
-  return (req, ...args) => {
-    const startMs = performance.now();
-    const id = resolveRequestId(req);
-    const srv = (args[0] as { requestIP?: unknown } | undefined)?.requestIP
-      ? (args[0] as Bun.Server<unknown>)
-      : undefined;
-    const fail = (err: unknown) => {
-      report(err, { source: "page", requestId: id, method: req.method, path: route, route, request: req });
-      emit(req, srv, id, startMs, 500);
-      if (onErr) return withRequestId(onErr(err, req), id);
-      throw err;
-    };
-    const done = (res: Response) => (emit(req, srv, id, startMs, res.status), withRequestId(res, id));
-    try {
-      const result = fn(req, ...args);
-      return "then" in result ? result.then(done, fail) : done(result);
-    } catch (err) {
-      return fail(err);
-    }
-  };
-}
-
-function mountRoutes<R1 extends Request>(
-  runtime: RequestWrapper,
-  health: HealthController | undefined,
-  routes: NativeRoutes<R1>,
-  fixed: FixedRouteMap,
-  all: { path: string }[],
-  native: boolean,
-  onErr: () => Response,
-  isProtected?: (path: string) => boolean,
-): void {
-  const livePaths = new Set(all.map((route) => route.path));
-  if (health) {
-    for (const [path, handler] of [
-      [health.livePath, health.live],
-      [health.readyPath, health.ready],
-    ] as const) {
-      if (native) routes[path] ??= { GET: handler as RouteHandler<R1> };
-      else if (!fixed.has(path)) fixed.set(path, { methods: { GET: handler } });
-    }
-  }
-  if (native) {
-    for (const path in routes) {
-      const isStatic = !livePaths.has(path);
-      const handlers = routes[path]!;
-      for (const method in handlers) {
-        handlers[method] =
-          isStatic && !isProtected?.(path)
-            ? runtime.wrapStatic(handlers[method]!, path, onErr)
-            : runtime.wrap(handlers[method]!, { route: path, render: isStatic ? "static" : undefined }, onErr);
-      }
-    }
-  }
-}
-
-const devErrMeta = (err: unknown) => {
-  const info = extractEvlogError(err);
-  return info
-    ? { ...(info.why && { why: info.why }), ...(info.fix && { fix: info.fix }), ...(info.link && { link: info.link }) }
-    : {};
-};
-
-const devErrPrefix = (err: unknown) => {
-  const info = extractEvlogError(err);
-  return info
-    ? `${[info.why && `Why: ${info.why}`, info.fix && `Fix: ${info.fix}`, info.link && `Docs: ${info.link}`].filter(Boolean).join("\n")}\n\n`
-    : "";
-};
-
-export type ErrorSource = "page" | "stream" | "action" | "api" | "middleware" | "job" | "revalidate" | "process";
-export type RenderKind = "static" | "live" | "shared" | "api" | "redirect" | "error";
-export type CacheState = "hit" | "miss" | "stale";
-export type RequestLogger = {
-  set(context: JsonRecord): void;
-  error(err: Error | string, context?: JsonRecord): void;
-  audit?(info: JsonRecord): void;
-  fork?(label: string, fn: () => unknown): Promise<void>;
-  getContext(): JsonRecord;
-  emit(overrides?: JsonRecord): unknown;
-  [key: string]: unknown;
-};
-export type ErrorContext = {
-  source: ErrorSource;
-  requestId?: string;
-  method?: string;
-  path?: string;
-  route?: string;
-  context?: JsonRecord;
-  request?: Request;
-};
-export type OnErrorHook = (err: unknown, context: ErrorContext) => unknown;
-export type Instrumentation = { register?: () => unknown; onError?: OnErrorHook; shutdown?: () => unknown };
-export type ObservabilityConfig = JsonRecord & {
-  onError?: OnErrorHook;
-  shutdown?: () => unknown;
-  health?: boolean | JsonRecord;
-  client?: string | JsonRecord;
-  silent?: boolean;
-};
-export type ObservabilityRuntime = Awaited<ReturnType<typeof initObservability>>;
-
 const scrubLogger = (log: RequestLogger): void => {
-  if (!active[3]) return;
+  if (!active.scrubEnabled) return;
   const ctx = log.getContext?.();
   if (ctx && typeof ctx === "object") log.set(scrubSensitiveKeys(ctx));
 };
@@ -538,8 +327,7 @@ async function runLoggedUnit<T>(
   fn: () => T | Promise<T>,
   onError?: (err: unknown) => void,
 ): Promise<T> {
-  const evlog = active[0];
-  if (!evlog) {
+  if (!active.evlog) {
     try {
       return await fn();
     } catch (err) {
@@ -547,7 +335,7 @@ async function runLoggedUnit<T>(
       throw err;
     }
   }
-  const log = evlog[0].createRequestLogger(fields);
+  const log = active.evlog.core.createRequestLogger(fields);
   log.set(fields);
   const run = async () => {
     try {
@@ -561,10 +349,11 @@ async function runLoggedUnit<T>(
       log.emit();
     }
   };
-  return active[2] ? active[2].storage.run(log, run) : run();
+  return active.loggerStorage ? active.loggerStorage.storage.run(log, run) : run();
 }
 
-export const useLogger = (): RequestLogger => active[2]?.getLogger?.() ?? requestStorage.getStore()?.log ?? noopLogger;
+export const useLogger = (): RequestLogger =>
+  active.loggerStorage?.getLogger?.() ?? requestStorage.getStore()?.log ?? noopLogger;
 export const getRequestId = (): string | undefined => requestStorage.getStore()?.id;
 export const after = (fn: () => unknown) => {
   const scope = requestStorage.getStore();
@@ -573,13 +362,13 @@ export const after = (fn: () => unknown) => {
   (scope.after ??= []).push(fn);
 };
 export const reportError = (err: unknown, context?: Partial<ErrorContext>) => {
-  const runtime = requestStorage.getStore()?.rt ?? active[1];
+  const runtime = requestStorage.getStore()?.runtime ?? active.runtime;
   if (runtime) runtime.report(err, context);
   else console.error(formatError(err));
 };
 
 function setupEvlog(
-  [core, toolkit, storage]: EvlogModules,
+  evlog: EvlogModules,
   merged: JsonRecord,
   envFields: JsonRecord,
   mode: "dev" | "prod",
@@ -587,27 +376,15 @@ function setupEvlog(
   track: (p: Promise<void>) => void,
   push?: (event: JsonRecord) => void,
 ) {
-  if (!core.isLoggerLocked?.()) {
-    core.initLogger({
-      ...core.toLoggerConfig?.(merged),
+  if (!evlog.core.isLoggerLocked?.()) {
+    evlog.core.initLogger({
+      ...evlog.core.toLoggerConfig?.(merged),
       env: envFields,
       pretty: merged.pretty ?? mode === "dev",
-      redact:
-        merged.redact === false
-          ? false
-          : {
-              builtins: "creditCard email ipv4 phone jwt bearer apiKeys privateKey urlPassword iban secrets".split(" "),
-              ...(merged.redact as JsonRecord | undefined),
-              patterns: [
-                ...((merged.redact as { patterns?: RegExp[] } | undefined)?.patterns ?? []),
-                SSN_RE,
-                API_KEY_RE,
-                CONTROL_STRIP_RE,
-              ],
-            },
+      redact: buildRedactConfig(merged.redact),
     });
   }
-  const baseMw: EvlogMiddlewareOpts = { ...core.toMiddlewareOptions?.(merged), waitUntil: track };
+  const baseMw: EvlogMiddlewareOpts = { ...evlog.core.toMiddlewareOptions?.(merged), waitUntil: track };
   const userEnrich = baseMw.enrich;
   const mw: EvlogMiddlewareOpts = {
     ...baseMw,
@@ -623,14 +400,14 @@ function setupEvlog(
     redact: false,
     ...(push ? { enrich: (ctx) => push(ctx.event) } : { enrich: undefined }),
   };
-  const loggerStorage = storage.createLoggerStorage("Bloodjet", "evlog:bloodjet");
-  const integration = toolkit.defineFrameworkIntegration({
+  const loggerStorage = evlog.storage.createLoggerStorage("Bloodjet", "evlog:bloodjet");
+  const integration = evlog.toolkit.defineFrameworkIntegration({
     name: "bloodjet",
     extractRequest: (req) => ({ method: req.req.method, path: req.path, headers: req.req.headers, requestId: req.id }),
     attachLogger: () => {},
     storage: loggerStorage.storage,
   });
-  return [mw, staticMw, staticSimple, loggerStorage, integration] as const;
+  return { mw, staticMw, staticSimple, loggerStorage, integration };
 }
 
 export async function initObservability(
@@ -642,9 +419,19 @@ export async function initObservability(
 ) {
   assertEvlogAvailable(root, raw);
   const cfg: ObservabilityConfig = typeof raw === "object" && raw ? raw : {};
+  const instrPath = findRootFile(root, "instrumentation.ts");
   const evlogConfigPath = findRootFile(root, "evlog.config.ts");
   const [instr, fileCfg, evlog] = await Promise.all([
-    loadInstrumentation(root),
+    instrPath
+      ? getOrLoad(instrumentationCache, instrPath, () =>
+          import(instrPath)
+            .then(async (mod: Instrumentation) => (await mod.register?.(), mod))
+            .catch((err) => {
+              instrumentationCache.delete(instrPath);
+              throw err;
+            }),
+        )
+      : undefined,
     evlogConfigPath ? import(evlogConfigPath).then((mod) => mod.default as JsonRecord | undefined) : undefined,
     loadEvlog(root),
   ]);
@@ -653,7 +440,10 @@ export async function initObservability(
   let stopping: Promise<void> | undefined;
   const merged: JsonRecord = { ...fileCfg, ...cfg };
   const redactOn = merged.redact !== false;
+  const silent = !!merged.silent;
 
+  const logDevReq = (method: string, path: string, status: number, ms: number, id: string) =>
+    console.log(`${method} ${cleanLine(path)} ${status} ${ms}ms req=${id}`);
   const track = (promise: Promise<void>) => {
     pendingBg.add(promise);
     promise.finally(() => pendingBg.delete(promise));
@@ -677,9 +467,9 @@ export async function initObservability(
     service: (evlog && merged.service) || "bloodjet",
     environment: (evlog && merged.environment) || (mode === "dev" ? "development" : "production"),
   };
-  const [mw, staticMw, staticSimple, loggerStorage, integration] = evlog
-    ? setupEvlog(evlog, merged, envFields, mode, redactOn, track, push)
-    : ([{} as EvlogMiddlewareOpts, undefined, false, undefined, undefined] as const);
+  const evSetup = evlog ? setupEvlog(evlog, merged, envFields, mode, redactOn, track, push) : undefined;
+  const mw: EvlogMiddlewareOpts = evSetup?.mw ?? {};
+  const loggerStorage = evSetup?.loggerStorage;
 
   const inScope = <T>(scope: RequestScopeState | undefined, fn: () => T): T =>
     !scope
@@ -712,10 +502,11 @@ export async function initObservability(
       ...(safeCtx && { context: safeCtx }),
       ...(partial?.request && { request: partial.request }),
     };
-    if (!evlog)
+    if (!evlog) {
       console.error(
         `[bloodjet] ${ctx.source} ${cleanLine(ctx.path ?? "")} req=${ctx.requestId ?? "-"}: ${formatError(err)}`,
       );
+    }
     for (const hook of hooks) {
       track(
         inErrorHook.run(true, async () => {
@@ -735,20 +526,6 @@ export async function initObservability(
     process.on("unhandledRejection", onProcessError);
     process.on("uncaughtException", onProcessError);
   }
-
-  const staticDeps: StaticWrapDeps = [
-    health,
-    evlog,
-    mw,
-    staticMw,
-    envFields,
-    !!merged.silent,
-    mode,
-    resolveClient,
-    push,
-    track,
-    report,
-  ];
 
   const runtime = {
     health,
@@ -787,9 +564,79 @@ export async function initObservability(
       fn: (req: R, ...args: A) => Response | Promise<Response>,
       route: string,
       onErr?: (err: unknown, req: Request) => Response,
-    ) {
-      if (evlog && !staticSimple) return runtime.wrap(fn, { route, render: "static" }, onErr);
-      return wrapStaticRoute(fn, route, onErr, staticDeps);
+    ): (req: R, ...args: A) => Response | Promise<Response> {
+      if (evlog && !evSetup?.staticSimple) return runtime.wrap(fn, { route, render: "static" }, onErr);
+      const staticMw = evSetup?.staticMw;
+      const isProbe = !!health && (route === health.livePath || route === health.readyPath);
+      const skipEvlog =
+        evlog &&
+        (evlog.core.isEnabled?.() === false ||
+          !evlog.toolkit.shouldLog(route, mw.include, mw.exclude) ||
+          !(staticMw?.drain || push || !silent));
+      const service = evlog?.toolkit.getServiceForPath?.(route, mw.routes);
+      const emit = (
+        req: Request,
+        srv: Bun.Server<unknown> | undefined,
+        id: string,
+        startMs: number,
+        status: number,
+      ) => {
+        if ((isProbe && status === 200) || skipEvlog) return;
+        const ms = durationMs(startMs);
+        const ip = resolveIp(req, srv, resolveClient);
+        const base: JsonRecord = {
+          timestamp: new Date().toISOString(),
+          method: req.method,
+          path: route,
+          route,
+          render: "static",
+          cache: "hit",
+          ...(ip && { ip }),
+          status,
+          durationMs: ms,
+          requestId: id,
+        };
+        if (evlog && staticMw) {
+          const event: JsonRecord = {
+            ...envFields,
+            ...(service && { service }),
+            ...base,
+            level: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+            duration: `${ms}ms`,
+          };
+          track(
+            Promise.resolve(
+              evlog.toolkit.runEnrichAndDrain(
+                event,
+                staticMw,
+                { method: req.method, path: route, requestId: id },
+                status,
+              ),
+            ).then(() => {}, logDrain),
+          );
+        } else {
+          push?.(base);
+          if (mode === "dev" && !silent) logDevReq(req.method, route, status, ms, id);
+        }
+      };
+      return (req, ...args) => {
+        const startMs = performance.now();
+        const id = resolveRequestId(req);
+        const srv = serverOf(args[0]);
+        const fail = (err: unknown) => {
+          report(err, { source: "page", requestId: id, method: req.method, path: route, route, request: req });
+          emit(req, srv, id, startMs, 500);
+          if (onErr) return withRequestId(onErr(err, req), id);
+          throw err;
+        };
+        const done = (res: Response) => (emit(req, srv, id, startMs, res.status), withRequestId(res, id));
+        try {
+          const result = fn(req, ...args);
+          return "then" in result ? result.then(done, fail) : done(result);
+        } catch (err) {
+          return fail(err);
+        }
+      };
     },
     wrap<R extends Request, A extends unknown[]>(
       fn: (req: R, ...args: A) => Response | Promise<Response>,
@@ -805,11 +652,9 @@ export async function initObservability(
           pathStart === -1 ? "/" : queryStart === -1 ? req.url.slice(pathStart) : req.url.slice(pathStart, queryStart);
         const id = resolveRequestId(req);
         const isProbe = !!health && (path === health.livePath || path === health.readyPath);
-        const handle = integration?.start({ req, path, id }, isProbe ? { ...mw, exclude: [path] } : mw);
+        const handle = evSetup?.integration.start({ req, path, id }, isProbe ? { ...mw, exclude: [path] } : mw);
         const log: RequestLogger = handle?.logger ?? noopLogger;
-        const srv = (args[0] as { requestIP?: unknown } | undefined)?.requestIP
-          ? (args[0] as Bun.Server<unknown>)
-          : undefined;
+        const srv = serverOf(args[0]);
         const scope: RequestScopeState = {
           id,
           method: req.method,
@@ -818,7 +663,7 @@ export async function initObservability(
           render: meta?.render,
           log,
           ctx: handle ? undefined : {},
-          rt: runtime,
+          runtime,
         };
 
         const finish = (status: number, err?: unknown, aborted = false) => {
@@ -851,8 +696,7 @@ export async function initObservability(
                 ...scope.ctx,
               };
               push?.(redactOn ? scrubSensitiveKeys(event) : event);
-              if (mode === "dev" && !cfg.silent)
-                console.log(`${req.method} ${cleanLine(path)} ${status} ${ms}ms req=${id}`);
+              if (mode === "dev" && !cfg.silent) logDevReq(req.method, path, status, ms, id);
             }
           }
           if (scope.after?.length) {
@@ -911,14 +755,37 @@ export async function initObservability(
         });
       };
     },
-    mount: <R1 extends Request = Request>(
+    mount<R1 extends Request = Request>(
       routes: NativeRoutes<R1>,
       fixed: FixedRouteMap,
       all: { path: string }[],
       native: boolean,
       onErr: () => Response,
       isProtected?: (path: string) => boolean,
-    ) => mountRoutes(runtime, health, routes, fixed, all, native, onErr, isProtected),
+    ) {
+      const livePaths = new Set(all.map((route) => route.path));
+      if (health) {
+        for (const [path, handler] of [
+          [health.livePath, health.live],
+          [health.readyPath, health.ready],
+        ] as const) {
+          if (native) routes[path] ??= { GET: handler as RouteHandler<R1> };
+          else if (!fixed.has(path)) fixed.set(path, { methods: { GET: handler } });
+        }
+      }
+      if (native) {
+        for (const path in routes) {
+          const isStatic = !livePaths.has(path);
+          const handlers = routes[path]!;
+          for (const method in handlers) {
+            handlers[method] =
+              isStatic && !isProtected?.(path)
+                ? runtime.wrapStatic(handlers[method]!, path, onErr)
+                : runtime.wrap(handlers[method]!, { route: path, render: isStatic ? "static" : undefined }, onErr);
+          }
+        }
+      }
+    },
     devFetch: (
       req: Request,
       path: string,
@@ -928,19 +795,16 @@ export async function initObservability(
       // biome-ignore lint/suspicious/noExplicitAny: dev-server.ts relies on devFetch return type until narrowed
     ): Promise<any> =>
       runtime.wrap(
-        async (request: Request) => {
-          return (
-            ((request.method === "GET" || request.method === "HEAD") && health
-              ? path === health.livePath
-                ? health.live(request)
-                : path === health.readyPath
-                  ? health.ready(request)
-                  : 0
-              : 0) ||
-            (await fn(request)) ||
-            new Response(null, { status: 101 })
-          );
-        },
+        async (request: Request) =>
+          ((request.method === "GET" || request.method === "HEAD") && health
+            ? path === health.livePath
+              ? health.live(request)
+              : path === health.readyPath
+                ? health.ready(request)
+                : 0
+            : 0) ||
+          (await fn(request)) ||
+          new Response(null, { status: 101 }),
         undefined,
         onErr,
       )(req),
@@ -952,7 +816,7 @@ export async function initObservability(
         await withTimeout(
           Promise.allSettled([
             runtime.flush(),
-            evlog?.[1].flushPendingDrains(timeoutMs),
+            evlog?.toolkit.flushPendingDrains(timeoutMs),
             (cfg.drain as DrainLike | undefined)?.flush?.(),
             (fileCfg?.drain as DrainLike | undefined)?.flush?.(),
           ]),
@@ -972,10 +836,16 @@ export async function initObservability(
           process.off("unhandledRejection", onProcessError);
           process.off("uncaughtException", onProcessError);
         }
-        if (active[1] === runtime) active[1] = active[2] = undefined;
+        if (active.runtime === runtime) {
+          active.runtime = undefined;
+          active.loggerStorage = undefined;
+        }
       })());
     },
   };
-  active.splice(0, 4, evlog, runtime, loggerStorage, redactOn);
+  active.evlog = evlog;
+  active.runtime = runtime;
+  active.loggerStorage = loggerStorage;
+  active.scrubEnabled = redactOn;
   return runtime;
 }

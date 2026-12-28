@@ -589,20 +589,42 @@ function execSqliteInit(db: Database, sql: string): void {
 
 type SqlRow = { u: string | null; d: string; e: number | string; a: number | string | null; p: number };
 
-function rowToRecord(row: SqlRow): SessionRecord {
+function decodeRow(row: SqlRow): SessionRecord | null {
+  const expiresAt = Number(row.e);
+  const absoluteExpiresAt = row.a === null || row.a === undefined ? undefined : Number(row.a);
+  if (isExpired(Date.now(), expiresAt, absoluteExpiresAt)) return null;
+  try {
+    return {
+      data: JSON.parse(row.d),
+      userId: row.u ?? undefined,
+      expiresAt,
+      absoluteExpiresAt,
+      ephemeral: Number(row.p) ? true : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function makePruneGate() {
+  let writes = 0;
+  let lastPrune = Date.now();
   return {
-    data: JSON.parse(row.d),
-    userId: row.u ?? undefined,
-    expiresAt: Number(row.e),
-    absoluteExpiresAt: row.a === null || row.a === undefined ? undefined : Number(row.a),
-    ephemeral: Number(row.p) ? true : undefined,
+    due(nowMs: number) {
+      writes++;
+      if (writes % PRUNE_EVERY_WRITES !== 0 && nowMs - lastPrune < PRUNE_INTERVAL_MS) return false;
+      lastPrune = nowMs;
+      return true;
+    },
+    mark(nowMs: number) {
+      lastPrune = nowMs;
+    },
   };
 }
 
 export function sqliteSessionStore(path = ":memory:"): SessionStore {
   let db: Database | undefined;
-  let writes = 0;
-  let lastPrune = Date.now();
+  const pruneGate = makePruneGate();
 
   function open(): Database {
     if (db) return db;
@@ -635,16 +657,9 @@ export function sqliteSessionStore(path = ":memory:"): SessionStore {
       const conn = open();
       const row = conn.query("SELECT * FROM sessions WHERE id = ?").get(id) as SqlRow | null;
       if (!row) return null;
-      if (isExpired(Date.now(), Number(row.e), row.a === null ? undefined : Number(row.a))) {
-        conn.query("DELETE FROM sessions WHERE id = ?").run(id);
-        return null;
-      }
-      try {
-        return rowToRecord(row);
-      } catch {
-        conn.query("DELETE FROM sessions WHERE id = ?").run(id);
-        return null;
-      }
+      const record = decodeRow(row);
+      if (!record) conn.query("DELETE FROM sessions WHERE id = ?").run(id);
+      return record;
     },
     set(id, record) {
       const conn = open();
@@ -659,9 +674,7 @@ export function sqliteSessionStore(path = ":memory:"): SessionStore {
           record.absoluteExpiresAt ?? null,
           record.ephemeral ? 1 : 0,
         );
-      writes++;
-      if (writes % PRUNE_EVERY_WRITES === 0 || nowMs - lastPrune >= PRUNE_INTERVAL_MS) {
-        lastPrune = nowMs;
+      if (pruneGate.due(nowMs)) {
         const pruneSql =
           "DELETE FROM sessions WHERE id IN " +
           `(SELECT id FROM sessions WHERE e <= ? OR a <= ? LIMIT ${PRUNE_BATCH_SIZE})`;
@@ -685,7 +698,7 @@ export function sqliteSessionStore(path = ":memory:"): SessionStore {
         .run(userId, exceptId ?? null, exceptId ?? null);
     },
     prune(nowMs = Date.now()) {
-      lastPrune = nowMs;
+      pruneGate.mark(nowMs);
       open().query("DELETE FROM sessions WHERE e <= ? OR a <= ?").run(nowMs, nowMs);
     },
     close() {
@@ -702,8 +715,7 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
   const db = ownsClient ? new Bun.SQL(String(urlOrSql)) : urlOrSql;
 
   let ready: Promise<void> | undefined;
-  let writes = 0;
-  let lastPrune = Date.now();
+  const pruneGate = makePruneGate();
   let pruning = false;
 
   function ensureTable(): Promise<void> {
@@ -741,18 +753,9 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
       const rows = (await db`SELECT u, d, e, a, p FROM sessions WHERE id = ${id}`) as SqlRow[];
       const row = rows[0];
       if (!row) return null;
-      const exp = Number(row.e);
-      const abs = row.a === null || row.a === undefined ? undefined : Number(row.a);
-      if (isExpired(Date.now(), exp, abs)) {
-        await db`DELETE FROM sessions WHERE id = ${id}`;
-        return null;
-      }
-      try {
-        return rowToRecord(row);
-      } catch {
-        await db`DELETE FROM sessions WHERE id = ${id}`;
-        return null;
-      }
+      const record = decodeRow(row);
+      if (!record) await db`DELETE FROM sessions WHERE id = ${id}`;
+      return record;
     },
 
     async set(id, record) {
@@ -770,10 +773,8 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
           e = EXCLUDED.e,
           a = EXCLUDED.a,
           p = EXCLUDED.p`;
-      writes++;
-      if (!pruning && (writes % PRUNE_EVERY_WRITES === 0 || nowMs - lastPrune >= PRUNE_INTERVAL_MS)) {
+      if (!pruning && pruneGate.due(nowMs)) {
         pruning = true;
-        lastPrune = nowMs;
         try {
           await db`DELETE FROM sessions WHERE id IN (
             SELECT id FROM sessions WHERE e <= ${nowMs} OR a <= ${nowMs} LIMIT ${PRUNE_BATCH_SIZE}
@@ -809,7 +810,7 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
 
     async prune(nowMs = Date.now()) {
       await ensureTable();
-      lastPrune = nowMs;
+      pruneGate.mark(nowMs);
       await db`DELETE FROM sessions WHERE e <= ${nowMs} OR a <= ${nowMs}`;
     },
 
