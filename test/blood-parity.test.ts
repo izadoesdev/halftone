@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import { publish } from "../src/build/build";
 import { bloodSupportsHost, bloodVersion } from "../src/blood/compiler";
 import { packBloodSite } from "../src/blood/pack";
@@ -1202,4 +1203,140 @@ test.skipIf(!hasPinnedBlood())(
     expect(new TextDecoder().decode(mdBld.body)).toContain("https://example.com/docs/");
   },
   90_000,
+);
+
+test.skipIf(!hasPinnedBlood())(
+  "F-15: hybrid rejects bare LF in chunked trailers with 400 and enforces max_conns cap",
+  async () => {
+    await write(
+      "api/echo.ts",
+      `let hits = 0;
+export const GET = () => Response.json({ hits });
+export const POST = async (req: Request) => { hits++; return Response.json({ hits, body: await req.text() }); };`,
+    );
+    await write(
+      "site.tsx",
+      'export default { pages: [{ path: "/", meta: { title: "F15" }, body: "<main><h1>F15</h1></main>" }] };',
+    );
+    await publish(root, { json: true });
+
+    const prevMax = Bun.env.BLOODJET_MAX_CONNS;
+    Bun.env.BLOODJET_MAX_CONNS = "4";
+    let srv: Awaited<ReturnType<typeof startBlood>> | undefined;
+    try {
+      srv = await startBlood(root, 0, "1");
+      const port = Number(srv.url.port);
+
+      const sendRawChunks = (chunks: Buffer[], delayMs = 0) =>
+        new Promise<{ status: number; body: string; closedEmpty: boolean }>((resolve) => {
+          const parts: Buffer[] = [];
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            sock.destroy();
+            const raw = Buffer.concat(parts);
+            const sep = raw.indexOf("\r\n\r\n");
+            if (sep < 0) return resolve({ status: -1, body: "", closedEmpty: raw.length === 0 });
+            const m = /^HTTP\/1\.[01] (\d{3}) /.exec(raw.subarray(0, sep).toString("latin1"));
+            resolve({
+              status: m ? Number(m[1]) : -1,
+              body: raw.subarray(sep + 4).toString("utf8"),
+              closedEmpty: false,
+            });
+          };
+          const sock = net.connect(port, "127.0.0.1");
+          const t = setTimeout(finish, 1500);
+          sock.on("data", (d) => parts.push(Buffer.from(d)));
+          sock.on("close", () => {
+            clearTimeout(t);
+            finish();
+          });
+          sock.on("error", () => {
+            clearTimeout(t);
+            finish();
+          });
+          sock.on("connect", async () => {
+            for (let i = 0; i < chunks.length; i++) {
+              if (done) return;
+              sock.write(chunks[i]!);
+              if (delayMs > 0 && i + 1 < chunks.length) await Bun.sleep(delayMs);
+            }
+          });
+        });
+
+      // 1) Bare LF in chunked trailers must be rejected with 400 and never reach upstream.
+      const badTrailers = [
+        "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\n",
+        "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nX-Tr: ok\n\r\n",
+        "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Tr: ok\n\r\n",
+        "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nX-Tr: ok\rX\r\n\r\n",
+      ];
+      for (const req of badTrailers) {
+        const res = await sendRawChunks([Buffer.from(req)]);
+        expect(res.status).toBe(400);
+      }
+      // Single-packet malformed trailers are rejected before dialing upstream.
+      const hitsCheck = await sendRawChunks([
+        Buffer.from("GET /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+      ]);
+      expect(hitsCheck.status).toBe(200);
+      expect(JSON.parse(hitsCheck.body)).toEqual({ hits: 0 });
+
+      // Streamed 2-packet bare-LF trailer must also reject with 400 and abort upstream.
+      const streamedBad = await sendRawChunks(
+        [
+          Buffer.from(
+            "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+          ),
+          Buffer.from("0\r\nX-Tr: bad\n\r\n"),
+        ],
+        15,
+      );
+      expect(streamedBad.status).toBe(400);
+
+      // Valid CRLF chunked trailer still succeeds with 200.
+      const valid = await sendRawChunks([
+        Buffer.from(
+          "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Tr: ok\r\n\r\n",
+        ),
+      ]);
+      expect(valid.status).toBe(200);
+      expect(JSON.parse(valid.body).body).toBe("hello");
+
+      // 2) max_conns=4 cap: hold 4 open connections; 5th is rejected/closed immediately; freeing 1 allows traffic again.
+      const held: net.Socket[] = [];
+      try {
+        for (let i = 0; i < 4; i++) {
+          const s = await new Promise<net.Socket>((res, rej) => {
+            const sock = net.connect(port, "127.0.0.1", () => res(sock));
+            sock.on("error", rej);
+          });
+          held.push(s);
+        }
+        await Bun.sleep(40);
+        const fifth = await sendRawChunks([
+          Buffer.from("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        ]);
+        expect(fifth.closedEmpty).toBe(true);
+        expect(fifth.status).toBe(-1);
+
+        // Close two held connections (accounting for any ready-probe keep-alive) -> fresh request immediately succeeds with 200.
+        held.shift()!.destroy();
+        held.shift()!.destroy();
+        await Bun.sleep(40);
+        const recovered = await sendRawChunks([
+          Buffer.from("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        ]);
+        expect(recovered.status).toBe(200);
+      } finally {
+        for (const s of held) s.destroy();
+      }
+    } finally {
+      if (prevMax === undefined) delete Bun.env.BLOODJET_MAX_CONNS;
+      else Bun.env.BLOODJET_MAX_CONNS = prevMax;
+      if (srv) await srv.stop(true);
+    }
+  },
+  60_000,
 );

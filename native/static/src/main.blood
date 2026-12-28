@@ -50,6 +50,7 @@ const FNV_PRIME: u64 = 1099511628211
 const MAX_PROXY_HEAD: u64 = 65536
 const MAX_PROXY_HEADERS: u64 = 128
 const MAX_BUF_BYTES: u64 = 65536
+const DEFAULT_MAX_CONNS: u64 = 16384
 const LISTENER_TOKEN: u64 = 1
 const SIGNAL_TOKEN: u64 = 2
 const PARENT_TOKEN: u64 = 3
@@ -1069,9 +1070,11 @@ fn chunk_feed(mut s: ChunkScanner, data: [u8]) -> u64 {
                 if b == 13u8 {
                     s.phase = .FinalLf
                 } else if b == 10u8 {
-                    s.phase = .Done
+                    // Reject bare LF without CR in chunked trailer terminator (RFC 9112 §7.1).
+                    s.phase = .Bad
                     break
                 } else {
+                    s.saw_cr = false
                     s.phase = .TrailerLine
                 }
             },
@@ -1079,7 +1082,21 @@ fn chunk_feed(mut s: ChunkScanner, data: [u8]) -> u64 {
                 let b = data[i]
                 i = i + 1
                 if b == 10u8 {
+                    if !s.saw_cr {
+                        s.phase = .Bad
+                        break
+                    }
+                    s.saw_cr = false
                     s.phase = .TrailerStart
+                } else if b == 13u8 {
+                    if s.saw_cr {
+                        s.phase = .Bad
+                        break
+                    }
+                    s.saw_cr = true
+                } else if s.saw_cr {
+                    s.phase = .Bad
+                    break
                 }
             },
             .FinalLf => {
@@ -2223,6 +2240,7 @@ fn serve_hybrid(
     up_port: u16,
     up_unix: str,
     watch_parent: bool,
+    max_conns: u64,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, PeerLibc } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -2285,6 +2303,10 @@ fn serve_hybrid(
                         .Some(raw_accept(listener_raw)?)
                     } catch { _ => .None }
                     let .Some(cfd_owned) = accepted else { break }
+                    if conns.len() >= max_conns {
+                        std.sys.Net.close(move cfd_owned) ?? ()
+                        continue
+                    }
                     let cfd = std.os.into_raw(move cfd_owned)
                     set_tcp_nodelay(cfd)
                     let peer = peer_ip_of(cfd)
@@ -2569,7 +2591,7 @@ fn serve_plain_site(
             max_head: MAX_PROXY_HEAD,
             max_headers: MAX_PROXY_HEADERS,
         },
-        max_conns: 16384,
+        max_conns: DEFAULT_MAX_CONNS,
         drain_ms: 5000,
     }
     let res = try http.serve_on_signals_handler_plain(fd, mut site, signals, options)
@@ -2666,8 +2688,15 @@ pub fn main() -> u8 {
                 }
                 std.sys.Net.set_nonblocking(fd, true)?
                 let signals = std.sys.Signals.open([.Term, .Int])?
+                let max_conns = match std.sys.Env.var("BLOODJET_MAX_CONNS") {
+                    .Some(raw) => {
+                        let parsed = std.num.parse_u64(raw) catch { _ => DEFAULT_MAX_CONNS }
+                        if parsed > 0 { parsed } else { DEFAULT_MAX_CONNS }
+                    },
+                    .None => DEFAULT_MAX_CONNS,
+                }
                 let raw_listener = fd.borrow().raw_fd()
-                let res = provide { PeerLibc } { try serve_hybrid(raw_listener, mut site, signals, up_ip, up_port, up_unix, watch_parent) }
+                let res = provide { PeerLibc } { try serve_hybrid(raw_listener, mut site, signals, up_ip, up_port, up_unix, watch_parent, max_conns) }
                 std.sys.Signals.close(move signals)?
                 res?
                 return 0u8
@@ -2742,6 +2771,24 @@ test "chunked scanner handles multi-chunk, extensions, trailers, byte-by-byte sp
     }
     assert s2.phase is .Done
     assert total == raw.len() - 4
+    // Bare LF in empty trailer or trailer header line must be rejected
+    let bare1 = std.bytes.Bytes.new()
+    bare1.push_str("0\n")
+    let sb1 = chunk_scanner_new()
+    let _ = chunk_feed(mut sb1, bare1.view_of())
+    assert sb1.phase is .Bad
+
+    let bare2 = std.bytes.Bytes.new()
+    bare2.push_str("0\r\nX-Check: ok\n\r\n")
+    let sb2 = chunk_scanner_new()
+    let _ = chunk_feed(mut sb2, bare2.view_of())
+    assert sb2.phase is .Bad
+
+    let bare3 = std.bytes.Bytes.new()
+    bare3.push_str("0\r\nX-Check: ok\rX\r\n\r\n")
+    let sb3 = chunk_scanner_new()
+    let _ = chunk_feed(mut sb3, bare3.view_of())
+    assert sb3.phase is .Bad
 }
 
 test "response head parser classifies Content-Length, chunked, HEAD, 204, 101, and Connection: close" {
