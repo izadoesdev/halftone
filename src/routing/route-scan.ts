@@ -24,7 +24,8 @@ export interface RouteTreeScan {
   pendingTemplate: readonly DirectoryNode[];
 }
 
-export type SpecialFileKey = "page" | "layout" | "error" | "not-found" | "unauthorized" | "forbidden" | "route";
+export type SpecialFileKey =
+  "page" | "layout" | "loading" | "error" | "not-found" | "unauthorized" | "forbidden" | "route";
 
 export interface DirectoryNode {
   absPath: string;
@@ -34,7 +35,15 @@ export interface DirectoryNode {
   children: DirectoryNode[];
 }
 
-export const UI_SPECIAL_NAMES = new Set(["page", "layout", "error", "not-found", "unauthorized", "forbidden"]);
+export const UI_SPECIAL_NAMES = new Set([
+  "page",
+  "layout",
+  "loading",
+  "error",
+  "not-found",
+  "unauthorized",
+  "forbidden",
+]);
 export const STATUS_FILES = [
   ["not-found", "404", "Page not found", "notFound"],
   ["unauthorized", "401", "Unauthorized", "unauthorized"],

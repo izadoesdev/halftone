@@ -19,7 +19,7 @@ export interface RouteManifestEntry {
   segments: readonly RouteSegment[];
   params: readonly { name: string; optional: boolean; catchAll: boolean }[];
   layouts: readonly string[];
-  boundaries: { error?: string; notFound?: string; unauthorized?: string; forbidden?: string };
+  boundaries: { loading?: string; error?: string; notFound?: string; unauthorized?: string; forbidden?: string };
   methods: readonly string[];
   file: string;
   staticPaths?: readonly string[];

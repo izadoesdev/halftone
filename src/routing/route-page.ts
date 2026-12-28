@@ -29,6 +29,7 @@ export type BoundaryComponent = ComponentType<Record<string, unknown>>;
 
 export interface InheritedScope {
   layouts: { id: string; file: string; component: Layout }[];
+  loading?: { id: string; file: string; component: ComponentType };
   error?: { id: string; file: string; component: ComponentType<{ error: Error }> };
   notFound?: { id: string; file: string; component: BoundaryComponent };
   unauthorized?: { id: string; file: string; component: BoundaryComponent };
@@ -207,7 +208,7 @@ function createLivePage(
     action: mod.action,
     revalidate: mod.revalidate,
     error: mod.error ?? scope.error?.component,
-    loading: mod.loading,
+    loading: mod.loading ?? scope.loading?.component,
   };
   pageSources.set(page, sourceFiles);
   return page;
@@ -386,6 +387,7 @@ export async function compilePageNode(
   const sourceFiles = [
     pageFile,
     ...resolvedLayout.files,
+    ...(scope.loading ? [scope.loading.file] : []),
     ...(scope.error ? [scope.error.file] : []),
     ...(scope.notFound ? [scope.notFound.file] : []),
     ...(scope.unauthorized ? [scope.unauthorized.file] : []),

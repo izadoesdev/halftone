@@ -615,3 +615,76 @@ test("10,000 routes: startup and match latency", () => {
   expect(matcher.match("/missing/path/")).toBeUndefined();
   expect(buildMs).toBeLessThan(100);
 });
+
+test("folder-level loading.tsx streams for async pages, nearest wins, page loading overrides, static stays 0 B JS", async () => {
+  await write(
+    "site.tsx",
+    `import type { Site } from "bloodjet";
+    export default { meta: { title: "Loading Test" } } satisfies Site;`,
+  );
+  await write("routes/page.tsx", `export default function Home() { return <h1>Home</h1>; }`);
+  await write("routes/loading.tsx", `export default function RootLoading() { return <p id="ld">ROOT_LOADING</p>; }`);
+  await write("routes/about/page.tsx", `export default function About() { return <h1>Static About</h1>; }`);
+  await write(
+    "routes/slow/page.tsx",
+    `export default async function Slow() { await Bun.sleep(160); return <p id="done">SLOW_DONE</p>; }`,
+  );
+  await write(
+    "routes/dash/loading.tsx",
+    `export default function DashLoading() { return <p id="ld">DASH_LOADING</p>; }`,
+  );
+  await write("routes/dash/static/page.tsx", `export default function DashStatic() { return <h1>Dash Static</h1>; }`);
+  await write(
+    "routes/dash/slow/page.tsx",
+    `export default async function DashSlow() { await Bun.sleep(160); return <p id="done">DASH_DONE</p>; }`,
+  );
+  await write(
+    "routes/dash/custom/page.tsx",
+    `export const loading = <p id="ld">PAGE_LOADING</p>;
+    export default async function DashCustom() { await Bun.sleep(160); return <p id="done">CUSTOM_DONE</p>; }`,
+  );
+
+  const compiled = await compileFileRoutes(root);
+  const byId = new Map(compiled.manifest.routes.map((r) => [r.id, r]));
+  expect(byId.get("/about/")?.mode).toBe("static");
+  expect(byId.get("/dash/static/")?.mode).toBe("static");
+  expect(byId.get("/slow/")?.boundaries.loading).toBe("routes/loading.tsx");
+  expect(byId.get("/dash/slow/")?.boundaries.loading).toBe("routes/dash/loading.tsx");
+
+  await publish(root);
+  const aboutHtml = await Bun.file(root + "/dist/about/index.html").text();
+  const dashStaticHtml = await Bun.file(root + "/dist/dash/static/index.html").text();
+  expect(aboutHtml).not.toMatch(/<script(?![^>]*type="speculationrules")/);
+  expect(dashStaticHtml).not.toMatch(/<script(?![^>]*type="speculationrules")/);
+  expect(aboutHtml).not.toContain("ROOT_LOADING");
+  expect(dashStaticHtml).not.toContain("DASH_LOADING");
+
+  using server = await start(root, 0);
+  const readStream = async (path: string) => {
+    const res = await fetch(new URL(path, server.url));
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const dec = new TextDecoder();
+    const chunks: string[] = [];
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(dec.decode(value, { stream: true }));
+    }
+    return { first: chunks[0] ?? "", all: chunks.join("") };
+  };
+
+  const s1 = await readStream("/slow/");
+  expect(s1.all).toContain("ROOT_LOADING");
+  expect(s1.all).toContain("SLOW_DONE");
+
+  const s2 = await readStream("/dash/slow/");
+  expect(s2.all).toContain("DASH_LOADING");
+  expect(s2.all).not.toContain("ROOT_LOADING");
+  expect(s2.all).toContain("DASH_DONE");
+
+  const s3 = await readStream("/dash/custom/");
+  expect(s3.all).toContain("PAGE_LOADING");
+  expect(s3.all).not.toContain("DASH_LOADING");
+  expect(s3.all).toContain("CUSTOM_DONE");
+});

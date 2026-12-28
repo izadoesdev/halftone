@@ -249,7 +249,6 @@ export function validateProjectLayout(root: string, site: Site, entryFiles: read
 export function validateSpecialRouteName(fullPath: string, lowStem: string, lowExt: string): void {
   const renamed = FILE_RENAMES[lowStem];
   if (renamed) throw new Error(`Unexpected route file "${fullPath}". Rename it to "${renamed}${lowExt}".`);
-  if (lowStem === "loading") throw new Error(`Unexpected route file "${fullPath}". Export "loading" from page.tsx.`);
 }
 
 export type CandidateRouteFile = { fullPath: string; stem: string; lowExt: string };

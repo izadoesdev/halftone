@@ -82,11 +82,19 @@ async function resolveNodeScope(
 
   const scope: InheritedScope = {
     layouts: currentLayouts,
+    loading: parent.loading,
     error: parent.error,
     notFound: parent.notFound,
     unauthorized: parent.unauthorized,
     forbidden: parent.forbidden,
   };
+  if (node.files.loading) {
+    scope.loading = {
+      id: relPath(root, node.files.loading),
+      file: node.files.loading,
+      component: await loadComponent<ComponentType>(root, node.files.loading, "Loading"),
+    };
+  }
   if (node.files.error) {
     scope.error = {
       id: relPath(root, node.files.error),
@@ -113,6 +121,7 @@ async function resolveNodeScope(
   }
 
   const boundaries = {
+    ...(scope.loading ? { loading: scope.loading.id } : {}),
     ...(scope.error ? { error: scope.error.id } : {}),
     ...(scope.notFound ? { notFound: scope.notFound.id } : {}),
     ...(scope.unauthorized ? { unauthorized: scope.unauthorized.id } : {}),
