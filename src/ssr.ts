@@ -39,6 +39,8 @@ const DIRTY_BIT = 1 << 3;
 const EMPTY_OBJ: Record<string, unknown> = {};
 const EMPTY_ARR: unknown[] = [];
 const RECOVERABLE_TYPE = Symbol.for("react.recoverable");
+const ASYNC_FN_CTOR = (async () => {}).constructor;
+const FUSED_TPL = new WeakMap<readonly string[], { ops: readonly TplOp[]; chunks: readonly string[] | null }>();
 
 /** Internal sentinel thrown by renderServerSync when a tree hits async work. */
 export const ASYNC_BAIL = Symbol("bloodjet.asyncBail");
@@ -166,13 +168,13 @@ function withSkipEffects<T>(fn: () => T): T {
 }
 
 function deferUnmount(vnode: VNode, component: Record<string, unknown> | undefined, hooks: CapturedHooks) {
-  if (!hooks.unmounts) return;
+  if (!hooks.unmountHook) return;
   if (component && typeof component.render === "function") {
     const deferred = (hooks.deferred ??= new Set());
     if (deferred.has(component)) return;
     deferred.add(component);
   }
-  hooks.unmounts.push(vnode, component);
+  (hooks.unmounts ??= []).push(vnode, component);
 }
 
 function flushUnmounts(hooks: CapturedHooks): { error: unknown } | undefined {
@@ -225,6 +227,7 @@ function flattenTopLevelFragment(rendered: unknown): unknown {
   if (
     rendered != null &&
     typeof rendered === "object" &&
+    !getTplNode(rendered) &&
     (rendered as VNode).type === Fragment &&
     (rendered as VNode).key == null &&
     ((rendered as VNode).props as Record<string, unknown>)?.tpl == null &&
@@ -292,9 +295,14 @@ function renderElement(
   let children: unknown;
 
   for (const rawName in props) {
-    let val = unwrapSignal(props[rawName]);
+    let val = props[rawName];
+    if (val !== null && typeof val === "object") val = unwrapSignal(val);
     if (rawName === "children") {
       children = val;
+      continue;
+    }
+    if (rawName === "dangerouslySetInnerHTML") {
+      rawHtml = (val as { __html?: string } | null)?.__html ?? "";
       continue;
     }
     if (typeof val === "function" && rawName !== "class" && rawName !== "className") continue;
@@ -335,9 +343,6 @@ function renderElement(
           openTag += " selected";
         }
         break;
-      case "dangerouslySetInnerHTML":
-        rawHtml = (val as { __html?: string } | null)?.__html ?? "";
-        continue;
       case "style":
         if (val != null && typeof val === "object") {
           val = styleObjToCss(val as Record<string, unknown>);
@@ -415,11 +420,26 @@ function renderList(
   const depth = path.length;
   if (multi) path.push(0);
 
+  const noBeforeDiff = !hooks.beforeDiff;
   for (let i = 0; i < items.length; i++) {
     const child = items[i];
     if (child == null || typeof child === "boolean") continue;
-    if (multi) path[depth] = i;
-    const part = renderNode(child, context, isSvgMode, selectValue, parent, hooks);
+    let part: RenderOutput;
+    const tp = noBeforeDiff ? getTplNode(child) : null;
+    if (tp) {
+      const fast = renderTplPrim(tp._s!, tp._e, tp._o);
+      if (fast !== null) {
+        text += fast;
+        continue;
+      }
+      if (multi) path[depth] = i;
+      const tv = tp as unknown as Record<string, unknown>;
+      tv[VNODE_PARENT] = parent;
+      part = renderTplFull(tp._s!, tp._e, tp._o, context, isSvgMode, selectValue, tv, hooks);
+    } else {
+      if (multi) path[depth] = i;
+      part = renderNode(child, context, isSvgMode, selectValue, parent, hooks);
+    }
     if (typeof part === "string") {
       text += part;
     } else {
@@ -495,7 +515,10 @@ function renderNode(
 
   const tplNode = getTplNode(vnode);
   if (tplNode) {
-    return renderTplFull(tplNode._s!, tplNode._e, tplNode._o, context, isSvgMode, selectValue, vnode, hooks);
+    const fast = renderTplPrim(tplNode._s!, tplNode._e, tplNode._o);
+    return fast !== null
+      ? fast
+      : renderTplFull(tplNode._s!, tplNode._e, tplNode._o, context, isSvgMode, selectValue, vnode, hooks);
   }
 
   const type = vnode.type;
@@ -586,7 +609,7 @@ function renderComponent(
   parent: Record<string, unknown>,
   hooks: CapturedHooks,
 ): RenderOutput {
-  if (hooks.bailOnAsync && type.constructor?.name === "AsyncFunction") {
+  if (hooks.bailOnAsync && type.constructor === ASYNC_FN_CTOR) {
     throw ASYNC_BAIL;
   }
 
@@ -612,13 +635,12 @@ function renderComponent(
       setState: markAsDirty,
       forceUpdate: markAsDirty,
       [COMP_DIRTY]: true,
-      __h: [],
     };
     vnode[VNODE_COMPONENT] = component;
 
     let count = 0;
-    while (isDirty(component) && count++ < 25) {
-      unsetDirty(component);
+    while (component[COMP_DIRTY] === true && count++ < 25) {
+      component[COMP_DIRTY] = false;
       if (hooks.renderHook) hooks.renderHook(vnode as unknown as VNode);
       try {
         rendered = type.call(component, props, cctx);
@@ -627,12 +649,24 @@ function renderComponent(
           if (hooks.bailOnAsync) throw ASYNC_BAIL;
           vnode._suspended = true;
         }
-        if (hooks.unmounts) deferUnmount(vnode as unknown as VNode, component, hooks);
+        if (hooks.unmountHook) deferUnmount(vnode as unknown as VNode, component, hooks);
         throw error;
       }
-      if (isPromiseLike(rendered)) break;
+      if (!component[COMP_DIRTY] || isPromiseLike(rendered)) break;
     }
-    setDirty(component);
+    component[COMP_DIRTY] = true;
+
+    if (component.getChildContext === undefined && !component[COMP_CHILD_SUSPEND] && !hooks.beforeDiff) {
+      const tp = getTplNode(rendered);
+      if (tp) {
+        const fast = renderTplPrim(tp._s!, tp._e, tp._o);
+        if (fast !== null) {
+          if (hooks.afterDiff) hooks.afterDiff(vnode as unknown as VNode);
+          if (hooks.unmountHook) hooks.unmountHook(vnode as unknown as VNode);
+          return vnode._suspended ? wrapSuspenseMarkers(fast) : fast;
+        }
+      }
+    }
   }
 
   if (typeof component.getChildContext === "function") {
@@ -640,11 +674,11 @@ function renderComponent(
   }
 
   // Handle async function components and functions returning a Promise.
-  if (isPromiseLike(rendered)) {
+  if (!getTplNode(rendered) && isPromiseLike(rendered)) {
     if (hooks.bailOnAsync) throw ASYNC_BAIL;
     const asyncScope = createAsyncScope(parent, hooks);
     if (hooks.afterDiff) hooks.afterDiff(vnode as unknown as VNode);
-    if (hooks.unmounts) deferUnmount(vnode as unknown as VNode, component, hooks);
+    if (hooks.unmountHook) deferUnmount(vnode as unknown as VNode, component, hooks);
     return Promise.resolve(rendered).then((resolved) => {
       if (hooks.done) return "";
       hooks.path.length = 0;
@@ -710,7 +744,7 @@ function renderComponent(
     } finally {
       if (hooks.afterDiff) hooks.afterDiff(vnode as unknown as VNode);
       if (hooks.unmountHook) {
-        if (hooks.unmounts && typeof result !== "string") deferUnmount(vnode as unknown as VNode, component, hooks);
+        if (typeof result !== "string") deferUnmount(vnode as unknown as VNode, component, hooks);
         else hooks.unmountHook(vnode as unknown as VNode);
       }
     }
@@ -734,7 +768,7 @@ function renderComponent(
     if (hooks.afterDiff) hooks.afterDiff(vnode as unknown as VNode);
     if (hooks.unmountHook) {
       unmounted = true;
-      if (hooks.unmounts && (typeof out !== "string" || isClass)) {
+      if (typeof out !== "string" || isClass) {
         deferUnmount(vnode as unknown as VNode, component, hooks);
       } else {
         hooks.unmountHook(vnode as unknown as VNode);
@@ -749,7 +783,7 @@ function renderComponent(
     return vnode._suspended ? wrapSuspenseMarkers(out) : out;
   } catch (error) {
     hooks.path.length = savedDepth;
-    if (hooks.unmounts && !unmounted) deferUnmount(vnode as unknown as VNode, component, hooks);
+    if (hooks.unmountHook && !unmounted) deferUnmount(vnode as unknown as VNode, component, hooks);
     if (isRecoverableError(error)) {
       if (!recoverSuspense) throw error;
       return recoverSuspense(error);
@@ -891,6 +925,30 @@ function renderTplFull(
   return text;
 }
 
+function getFusedChunks(strings: readonly string[], ops: readonly TplOp[]): readonly string[] | null {
+  const hit = FUSED_TPL.get(strings);
+  if (hit !== undefined) return hit.ops === ops ? hit.chunks : null;
+  const elen = ops.length;
+  for (let i = 0; i < elen; i++) {
+    const op = ops[i];
+    if (typeof op === "string" && op.charCodeAt(0) === 58) {
+      FUSED_TPL.set(strings, { ops, chunks: null });
+      return null;
+    }
+  }
+  const chunks = new Array<string>(elen + 1);
+  for (let i = 0; i <= elen; i++) {
+    const prev = i > 0 ? ops[i - 1] : 0;
+    const next = i < elen ? ops[i] : 0;
+    chunks[i] =
+      (typeof prev === "string" ? '"' : "") +
+      strings[i] +
+      (typeof next === "string" ? " " + (next.charCodeAt(0) === 61 ? next.slice(1) : next) + '="' : "");
+  }
+  FUSED_TPL.set(strings, { ops, chunks });
+  return chunks;
+}
+
 function fastPrim(v: unknown): string | null {
   if (v == null || typeof v === "boolean") return "";
   if (typeof v === "string") return escapeHtml(v);
@@ -898,110 +956,82 @@ function fastPrim(v: unknown): string | null {
   return null;
 }
 
-function renderTplFast(strings: readonly string[], exprs?: unknown[], ops?: readonly TplOp[]): string | null {
+function fastSlot(op: TplOp, v: unknown): string | null {
+  if (op === 0) return fastPrim(v);
+  if (op === 1) return "";
+  if (typeof v === "string") return v.length > 0 ? escapeHtml(v) : null;
+  if (typeof v === "number" || typeof v === "bigint") return "" + v;
+  return null;
+}
+
+function renderTplPrim(strings: readonly string[], exprs?: unknown[], ops?: readonly TplOp[]): string | null {
   if (!exprs) return strings[0] ?? "";
   const elen = exprs.length;
-  if (!ops && elen <= 6 && strings.length === elen + 1) {
+  if (elen > 6 || strings.length !== elen + 1) return null;
+  const tail = exprs[elen - 1];
+  if (tail !== null && typeof tail === "object" && (!ops || ops[elen - 1] !== 1)) return null;
+  if (!ops) {
     const p0 = fastPrim(exprs[0]);
-    if (p0 !== null) {
-      if (elen === 1) return strings[0] + p0 + strings[1];
-      const p1 = fastPrim(exprs[1]);
-      if (p1 !== null) {
-        if (elen === 2) return strings[0] + p0 + strings[1] + p1 + strings[2];
-        const p2 = fastPrim(exprs[2]);
-        if (p2 !== null) {
-          if (elen === 3) return strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3];
-          const p3 = fastPrim(exprs[3]);
-          if (p3 !== null) {
-            if (elen === 4) return strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3] + p3 + strings[4];
-            const p4 = fastPrim(exprs[4]);
-            if (p4 !== null) {
-              if (elen === 5)
-                return (
-                  strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3] + p3 + strings[4] + p4 + strings[5]
-                );
-              const p5 = fastPrim(exprs[5]);
-              if (p5 !== null)
-                return (
-                  strings[0] +
-                  p0 +
-                  strings[1] +
-                  p1 +
-                  strings[2] +
-                  p2 +
-                  strings[3] +
-                  p3 +
-                  strings[4] +
-                  p4 +
-                  strings[5] +
-                  p5 +
-                  strings[6]
-                );
-            }
-          }
-        }
-      }
-    }
+    if (p0 === null) return null;
+    if (elen === 1) return strings[0] + p0 + strings[1];
+    const p1 = fastPrim(exprs[1]);
+    if (p1 === null) return null;
+    if (elen === 2) return strings[0] + p0 + strings[1] + p1 + strings[2];
+    const p2 = fastPrim(exprs[2]);
+    if (p2 === null) return null;
+    if (elen === 3) return strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3];
+    const p3 = fastPrim(exprs[3]);
+    if (p3 === null) return null;
+    if (elen === 4) return strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3] + p3 + strings[4];
+    const p4 = fastPrim(exprs[4]);
+    if (p4 === null) return null;
+    if (elen === 5)
+      return strings[0] + p0 + strings[1] + p1 + strings[2] + p2 + strings[3] + p3 + strings[4] + p4 + strings[5];
+    const p5 = fastPrim(exprs[5]);
+    if (p5 === null) return null;
+    return (
+      strings[0] +
+      p0 +
+      strings[1] +
+      p1 +
+      strings[2] +
+      p2 +
+      strings[3] +
+      p3 +
+      strings[4] +
+      p4 +
+      strings[5] +
+      p5 +
+      strings[6]
+    );
   }
-  let out = strings[0] ?? "";
-  for (let i = 0; i < elen; i++) {
-    const op = ops ? ops[i] : 0;
-    const tail = strings[i + 1] ?? "";
-    if (op === 1) {
-      out += tail;
-      continue;
-    }
-    const val = exprs[i];
-    if (typeof op === "string") {
-      out += formatTplOp(op, val) + tail;
-      continue;
-    }
-    if (val == null || typeof val === "boolean") {
-      out += tail;
-    } else if (typeof val === "string") {
-      out += escapeHtml(val) + tail;
-    } else if (typeof val === "number" || typeof val === "bigint") {
-      out += val + tail;
-    } else if (Array.isArray(val)) {
-      for (let j = 0; j < val.length; j++) {
-        const item = val[j];
-        if (item == null || typeof item === "boolean") continue;
-        const kind = typeof item;
-        if (kind === "string") out += escapeHtml(item as string);
-        else if (kind === "number" || kind === "bigint") out += item;
-        else {
-          const tp = getTplNode(item);
-          if (!tp) return null;
-          const sub = renderTplFast(tp._s!, tp._e, tp._o);
-          if (sub === null) return null;
-          out += sub;
-        }
-      }
-      out += tail;
-    } else {
-      const tp = getTplNode(val);
-      if (!tp) return null;
-      const sub = renderTplFast(tp._s!, tp._e, tp._o);
-      if (sub === null) return null;
-      out += sub + tail;
-    }
-  }
-  return out;
+  const c = getFusedChunks(strings, ops);
+  if (c === null) return null;
+  const p0 = fastSlot(ops[0], exprs[0]);
+  if (p0 === null) return null;
+  if (elen === 1) return c[0] + p0 + c[1];
+  const p1 = fastSlot(ops[1], exprs[1]);
+  if (p1 === null) return null;
+  if (elen === 2) return c[0] + p0 + c[1] + p1 + c[2];
+  const p2 = fastSlot(ops[2], exprs[2]);
+  if (p2 === null) return null;
+  if (elen === 3) return c[0] + p0 + c[1] + p1 + c[2] + p2 + c[3];
+  const p3 = fastSlot(ops[3], exprs[3]);
+  if (p3 === null) return null;
+  if (elen === 4) return c[0] + p0 + c[1] + p1 + c[2] + p2 + c[3] + p3 + c[4];
+  const p4 = fastSlot(ops[4], exprs[4]);
+  if (p4 === null) return null;
+  if (elen === 5) return c[0] + p0 + c[1] + p1 + c[2] + p2 + c[3] + p3 + c[4] + p4 + c[5];
+  const p5 = fastSlot(ops[5], exprs[5]);
+  if (p5 === null) return null;
+  return c[0] + p0 + c[1] + p1 + c[2] + p2 + c[3] + p3 + c[4] + p4 + c[5] + p5 + c[6];
 }
 
 export function renderServer(vnode: unknown, context?: object, bailOnAsync = false): string | Promise<string> {
-  if (bailOnAsync) {
-    const opts = options as Record<string, unknown>;
-    const tp = !opts[OPT_DIFF] && !opts[OPT_ROOT] ? getTplNode(vnode) : null;
-    if (tp) {
-      const fast = renderTplFast(tp._s!, tp._e, tp._o);
-      if (fast !== null) return fast;
-    }
-  }
   const hooks = captureHooks(bailOnAsync);
-  if (hooks.unmountHook) hooks.unmounts = [];
-
-  const root = h(Fragment, null) as unknown as Record<string, unknown>;
+  const root = hooks.rootHook
+    ? (h(Fragment, null) as unknown as Record<string, unknown>)
+    : ({} as Record<string, unknown>);
   root[VNODE_CHILDREN] = [vnode];
   if (hooks.rootHook) {
     hooks.rootHook(vnode as VNode, { [VNODE_CHILDREN]: root, nodeType: 1 });
