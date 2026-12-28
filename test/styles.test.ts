@@ -1329,7 +1329,7 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
   test("extractCandidates rejects invalid arbitrary properties like [aria-labelledby=...] and keeps valid ones", () => {
     const sample = [
       "const sel = '[aria-labelledby=\"dialog:title\"]';",
-      'const call = [fn("a:b")];',
+      'const fn = (s: string) => s; const call = [fn("a:b")];',
       'const v = "md:hover:[aria-labelledby=\"dialog:title\"]";',
       "class=\"[mask-type:luminance] [--gap:1rem] md:hover:[--gap:2rem] [&>p]:mt-4 data-[state=open]:flex bg-[url('/a.png')] [-webkit-line-clamp:2] ![color:red]\"",
     ].join(" ");
@@ -1683,4 +1683,113 @@ test("default inlineStyles budget uses compressed gzip size (<= 8 KiB gz), inlin
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Tailwind v4 syntax & candidate parity: plugins, tw-animate-css, arbitrary =, container queries, @supports & @property", async () => {
+  // Unconditional syntax & candidate checks (run in CI even when optional Tailwind packages are absent)
+  const modernCss = [
+    '@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));',
+    '@property --angle { syntax: "<angle>"; inherits: false; initial-value: 45deg; }',
+    "@supports (backdrop-filter: blur(8px)) { .glass { backdrop-filter: blur(8px); } }",
+    '@supports (selector(:has(*))) { body:has([role="dialog"][data-open]) .hide { display: none; } }',
+    "@container (width >= 40rem) { .card { padding: 2rem; } }",
+    "@media (width <= 48rem) { .box { padding: 1rem; } }",
+    "@starting-style { .fade { opacity: 0; } }",
+  ].join("\n");
+  expect(() => validateCssSyntax("modern.css", modernCss)).not.toThrow();
+
+  const cands = new Set(
+    extractCandidates(
+      [
+        "const q = '[aria-labelledby=\"dialog:title\"]';",
+        "const q2 = '[aria-label=\"Event: click\"]';",
+        'const q3 = [fn("a:b")];',
+        'const q4 = "md:hover:[aria-labelledby=\"dialog:title\"]";',
+        "class=\"@container/card @md/card:flex @min-[500px]:grid-cols-3 [&[data-x=y]]:text-emerald-500 has-[[data-x=y]]:flex data-[state=open]:flex [mask-type:luminance] [--gap:1rem] md:hover:[--gap:2rem] bg-[url('https://example.com/a.png?k=v&m=n')]\"",
+      ].join(" "),
+    ),
+  );
+  for (const bad of ['[aria-labelledby="dialog:title"]', '[fn("a:b")]', 'md:hover:[aria-labelledby="dialog:title"]']) {
+    expect(cands.has(bad)).toBe(false);
+  }
+  for (const ok of [
+    "@container/card",
+    "@md/card:flex",
+    "@min-[500px]:grid-cols-3",
+    "[&[data-x=y]]:text-emerald-500",
+    "has-[[data-x=y]]:flex",
+    "data-[state=open]:flex",
+    "[mask-type:luminance]",
+    "[--gap:1rem]",
+    "md:hover:[--gap:2rem]",
+    "bg-[url('https://example.com/a.png?k=v&m=n')]",
+  ]) {
+    expect(cands.has(ok)).toBe(true);
+  }
+
+  // Full native Tailwind v4 build parity test when tailwindcss + plugins are available
+  const depsBase = process.env.BLOODJET_TEST_DEPS;
+  const twDir =
+    REAL_TAILWIND ??
+    (depsBase && existsSync(join(depsBase, "tailwindcss")) ? join(depsBase, "tailwindcss") : undefined);
+  const animDir =
+    depsBase && existsSync(join(depsBase, "tw-animate-css")) ? join(depsBase, "tw-animate-css") : undefined;
+  const typoDir =
+    depsBase && existsSync(join(depsBase, "@tailwindcss/typography"))
+      ? join(depsBase, "@tailwindcss/typography")
+      : undefined;
+  const formsDir =
+    depsBase && existsSync(join(depsBase, "@tailwindcss/forms")) ? join(depsBase, "@tailwindcss/forms") : undefined;
+  if (!twDir || !animDir || !typoDir || !formsDir) return;
+
+  const dir = makeSiteDir("bj-tw-realworld-");
+  mkdirSync(join(dir, "node_modules/@tailwindcss"), { recursive: true });
+  linkDirSync(twDir, join(dir, "node_modules/tailwindcss"));
+  linkDirSync(animDir, join(dir, "node_modules/tw-animate-css"));
+  linkDirSync(typoDir, join(dir, "node_modules/@tailwindcss/typography"));
+  linkDirSync(formsDir, join(dir, "node_modules/@tailwindcss/forms"));
+
+  writeFileSync(
+    join(dir, "app.css"),
+    [
+      '@import "tailwindcss";',
+      '@import "tw-animate-css";',
+      '@plugin "@tailwindcss/typography";',
+      '@plugin "@tailwindcss/forms";',
+      modernCss,
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "site.tsx"),
+    [
+      "const sel = '[aria-labelledby=\"dialog:title\"]';",
+      'const fn = (s: string) => s; const call = [fn("a:b")];',
+      "void [sel, call];",
+      "export default {",
+      '  style: "app.css",',
+      "  inlineStyles: false,",
+      "  pages: [{",
+      '    path: "/",',
+      '    meta: { title: "TW Parity" },',
+      '    body: <main class="@container/card @md/card:flex prose animate-in fade-in">',
+      '      <p class="[&[data-x=y]]:text-emerald-500 has-[[data-x=y]]:flex data-[state=open]:flex [mask-type:luminance] [--gap:1rem]">Hi</p>',
+      '      <input class="form-input" />',
+      "    </main>,",
+      "  }],",
+      "};",
+    ].join("\n"),
+  );
+
+  await publish(dir);
+  const html = await Bun.file(join(dir, "dist/index.html")).text();
+  const cssHref = html.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
+  const css = await Bun.file(join(dir, "dist", cssHref.slice(1))).text();
+  expect(css).toContain(".animate-in");
+  expect(css).toContain(".prose");
+  expect(css).toContain(".form-input");
+  expect(css).toContain("data-x=y");
+  expect(css).toContain("data-state=open");
+  expect(css).toContain("container-name:card");
+  expect(css).toContain("@supports");
+  expect(css).toContain("@property --angle");
 });
