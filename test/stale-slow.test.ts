@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { devSite, inputChanges } from "../src/dev";
+import { devSite, inputChanges } from "../src/dev/dev";
 import { linkDirSync, rmSafe } from "./_platform";
 
 const rootModules = resolve(import.meta.dir, "../node_modules");
