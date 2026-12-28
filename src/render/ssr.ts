@@ -122,7 +122,8 @@ function renderElement(
         name = "http-equiv";
         break;
       default: {
-        if (INVALID_NAME.test(name) || (name[0] === "o" && name[1] === "n")) continue;
+        if (INVALID_NAME.test(name) || ((name[0] === "o" || name[0] === "O") && (name[1] === "n" || name[1] === "N")))
+          continue;
         if (XML_NS.test(name)) {
           name = name.replace(XML_NS, "$1:$2").toLowerCase();
         } else if ((name[4] === "-" || ENUM_ATTRS.has(name)) && val != null) {
