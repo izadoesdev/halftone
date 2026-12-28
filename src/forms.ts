@@ -411,7 +411,10 @@ export function formAction(schemaOrHandler: any, handlerOrOpts?: any, maybeOpts?
 }
 
 function replayRequest(req: Request, p: Payload): Request {
-  const next = new Request(req.url, { method: req.method, headers: req.headers, body: p.raw });
+  const next = new Request(req.url, { method: req.method, headers: req.headers, body: p.raw, signal: req.signal });
+  // Bun's routed requests carry a cookie jar that also writes Set-Cookie on the response.
+  const { cookies } = req as Request & { cookies?: unknown };
+  if (cookies) Object.defineProperty(next, "cookies", { value: cookies });
   p.raw = undefined;
   payloadCache.set(next, p);
   if (isOriginChecked(req)) markOriginChecked(next);

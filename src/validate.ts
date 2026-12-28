@@ -128,7 +128,6 @@ const HOOK_RENAMES: Record<string, string> = {
   prerender: "live = false",
   ssr: "live",
   runtime: "Bun runtime (remove export)",
-  config: "page exports",
 };
 const FILE_RENAMES: Record<string, string> = {
   index: "page",
@@ -278,6 +277,14 @@ export function validateUnusedRouteFiles(
   }
 }
 
+/** Another framework's hook is certainly wrong. A near miss may be the author's own helper, so it only warns. */
+function checkExportName(name: string, rel: string, kind: "page" | "layout", known: Set<string>): void {
+  const renamed = Object.hasOwn(HOOK_RENAMES, name) ? HOOK_RENAMES[name] : undefined;
+  if (renamed) throw new Error(`Unknown ${kind} export "${name}" in "${rel}". Use "${renamed}".`);
+  const near = nearestName(name, known, name.length < 5 ? 0 : name.length < 8 ? 1 : 2);
+  if (near) console.warn(`[bloodjet] "${rel}" exports "${name}". Did you mean "${near}"?`);
+}
+
 export function validatePageExports(mod: Record<string, unknown>, rel: string, httpMethods: readonly string[]): void {
   for (const k of Object.keys(mod)) {
     if (PAGE_EXPORTS.has(k)) continue;
@@ -285,8 +292,7 @@ export function validatePageExports(mod: Record<string, unknown>, rel: string, h
       throw new Error(`Page "${rel}" exports HTTP handler "${k}". Use "export const action" or route.ts.`);
     }
     if (/^[A-Z]/.test(k)) continue;
-    const h = HOOK_RENAMES[k] ?? nearestName(k, PAGE_EXPORTS, 2);
-    if (h) throw new Error(`Unknown page export "${k}" in "${rel}". Use "${h}".`);
+    checkExportName(k, rel, "page", PAGE_EXPORTS);
   }
 }
 
@@ -294,14 +300,14 @@ export function validateLayoutExports(mod: Record<string, unknown>, rel: string,
   for (const k of Object.keys(mod)) {
     if (LAYOUT_EXPORTS.has(k)) continue;
     if (PAGE_EXPORTS.has(k)) {
-      throw new Error(`Layout "${rel}" cannot export "${k}". Export "${k}" from page.tsx instead.`);
+      console.warn(`[bloodjet] Layout "${rel}" exports "${k}", which only works in page.tsx. It is ignored here.`);
+      continue;
     }
     if (httpMethods.includes(k)) {
       throw new Error(`Layout "${rel}" exports HTTP handler "${k}". Use route.ts.`);
     }
     if (/^[A-Z]/.test(k)) continue;
-    const h = HOOK_RENAMES[k] ?? nearestName(k, LAYOUT_EXPORTS, 2);
-    if (h) throw new Error(`Unknown layout export "${k}" in "${rel}". Use "${h}".`);
+    checkExportName(k, rel, "layout", LAYOUT_EXPORTS);
   }
 }
 

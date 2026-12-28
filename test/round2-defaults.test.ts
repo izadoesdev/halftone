@@ -136,6 +136,65 @@ describe("Round 2 Item 1: hooks in live Page.render() (direct & custom hook)", (
   });
 });
 
+async function warningsFrom(run: () => Promise<unknown>): Promise<string> {
+  const original = console.warn;
+  const lines: string[] = [];
+  console.warn = (...args: unknown[]) => void lines.push(args.join(" "));
+  try {
+    await run();
+  } finally {
+    console.warn = original;
+  }
+  return lines.join("\n");
+}
+
+test("a page or layout may export its own helpers; near misses only warn", async () => {
+  const helpers = ["menu", "data", "beta", "posts", "load", "mode", "site", "config"].map(
+    (n) => `export const ${n} = [1];`,
+  );
+  const site = (extra: string) =>
+    makeSite({
+      "routes/layout.tsx": `${extra}\nexport default ({ children }: any) => <main>{children}</main>;`,
+      "routes/page.tsx": `${extra}\nexport const meta = { title: "H" };\nexport default () => <h1>Hi</h1>;`,
+    });
+  expect(await warningsFrom(() => compile(site(helpers.join("\n"))))).toBe("");
+  expect(await warningsFrom(() => compile(site("export const revalidat = 60;")))).toContain(
+    'Did you mean "revalidate"?',
+  );
+});
+
+test("actions() with _action in the body keeps the abort signal and the cookie jar", async () => {
+  let aborted: Promise<unknown> | undefined;
+  const act = actions({
+    save: async (req: Request) => {
+      const jar = (req as Request & { cookies: Bun.CookieMap }).cookies;
+      if (jar.get("slow")) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        req.signal.addEventListener("abort", () => resolve());
+        aborted = promise;
+        await promise;
+      }
+      jar.set("seen", jar.get("a") ?? "missing");
+      return new Response("ok");
+    },
+  });
+  using server = Bun.serve({ port: 0, routes: { "/": (req) => act(req, {} as never) as Promise<Response> } });
+  const post = (cookie: string, signal?: AbortSignal) =>
+    fetch(server.url, {
+      method: "POST",
+      headers: { cookie, origin: server.url.origin },
+      body: new URLSearchParams({ _action: "save" }),
+      signal,
+    });
+  expect((await post("a=1")).headers.getSetCookie().join()).toContain("seen=1");
+  const controller = new AbortController();
+  const cancelled = post("slow=1", controller.signal).catch(() => {});
+  while (!aborted) await Bun.sleep(5);
+  controller.abort();
+  await cancelled;
+  await aborted;
+});
+
 describe("Round 2 Item 2: export const metadata in layout.tsx", () => {
   test("rejects metadata/generateMetadata in layout.tsx while allowing meta, non-exported metadata, and helpers", async () => {
     const bad = makeSite({
@@ -154,13 +213,13 @@ describe("Round 2 Item 2: export const metadata in layout.tsx", () => {
       "routes/layout.tsx": `export const revalidate = 60;\nexport default function L({ children }: any) { return <main>{children}</main>; }`,
       "routes/page.tsx": `export const meta = { title: "H", description: "D" };\nexport default () => <h1>Hi</h1>;`,
     });
-    await expect(compile(badReval)).rejects.toThrow(/Layout "routes\/layout\.tsx" cannot export "revalidate"/);
+    expect(await warningsFrom(() => compile(badReval))).toContain('exports "revalidate", which only works in page.tsx');
 
     const badRender = makeSite({
       "routes/layout.tsx": `export const render = () => <p>x</p>;\nexport default function L({ children }: any) { return <main>{children}</main>; }`,
       "routes/page.tsx": `export const meta = { title: "H", description: "D" };\nexport default () => <h1>Hi</h1>;`,
     });
-    await expect(compile(badRender)).rejects.toThrow(/Layout "routes\/layout\.tsx" cannot export "render"/);
+    expect(await warningsFrom(() => compile(badRender))).toContain('exports "render", which only works in page.tsx');
 
     const good = makeSite({
       "routes/layout.tsx": `const metadata = { internal: true };\nexport const meta = { title: "Good" };\nexport const NAV_ITEMS = ["Home"];\nexport function formatHeading(s: string) { return metadata.internal ? s : ""; }\nexport default function L({ children }: any) { return <main>{children}</main>; }`,
