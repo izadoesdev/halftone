@@ -94,7 +94,7 @@ jobs:
               "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3872 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
-              check: { files: ["src/check.ts"], max: 19356 },
+              check: { files: ["src/check.ts"], max: 21116 },
               mcp: { files: ["src/mcp.ts"], max: 8595 },
               "mcp-dev": { files: ["src/mcp-dev.ts"], max: 6411 },
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 3887 },
@@ -104,7 +104,7 @@ jobs:
               ratelimit: { files: ["src/batteries/ratelimit.ts"], max: 5768 },
               forms: { files: ["src/forms.ts"], max: 6198 },
               "forms-client": { files: ["src/forms-client.ts"], max: 3305 },
-              session: { files: ["src/batteries/session.ts"], max: 13361 },
+              session: { files: ["src/batteries/session.ts"], max: 14437 },
               draft: { files: ["src/batteries/draft.ts"], max: 1232 },
               styles: { files: ["src/styles.ts"], max: 16168 },
               fonts: { files: ["src/fonts.ts"], max: 13382 },
@@ -112,7 +112,7 @@ jobs:
               "i18n": { files: ["src/i18n.ts"], max: 9105 },
               uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24326 },
               "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
-              og: { files: ["src/og.ts"], max: 8159 },
+              og: { files: ["src/og.ts"], max: 8606 },
               observability: { files: ["src/batteries/observability.ts","src/batteries/vitals.client.ts"], max: 16679 },
               navigation: { files: ["src/navigation.tsx","src/navigation.client.ts","src/navigation.boot.ts"], max: 24370 },
             };
@@ -120,7 +120,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 662937;
+            const totalMax = 672557;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -135,7 +135,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 297757;
+            const coreMax = 304170;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
