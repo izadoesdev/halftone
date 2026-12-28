@@ -1,6 +1,8 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { asset, fileHeaders, httpCache, uncached } from "./delivery";
 import { errorPage } from "./error-page";
+import type { ObservabilityRuntime } from "./batteries/observability";
 import type { Middleware, Site } from "./index";
 import { redactError } from "./internal";
 import { match, scanEndpoints, serverRoutes, setPeer, type PreloadedEndpoint, type Route } from "./live";
@@ -16,6 +18,7 @@ import {
   mapPool,
   mdHeaders,
   mdPagePath,
+  noLog,
   outputToPath,
   resolveSiteRuntime,
   STATUS_PAGES,
@@ -43,6 +46,10 @@ import {
 import { runRequestScope, type ClientInfo, registerBakedIdempotencyKeys } from "./shared/request-scope";
 
 const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+export const hasObs = (r: string) =>
+  ["instrumentation", "src/instrumentation", "evlog.config", "src/evlog.config"].some((f) =>
+    existsSync(resolve(r, f + ".ts")),
+  );
 export const missing = new Response(errorPage(404), {
   status: 404,
   headers: { "Content-Type": "text/html;charset=utf-8", ...NO_STORE },
@@ -168,6 +175,7 @@ async function runStaticMiddleware(
   statusRes: StatusResponder,
   next: () => Response | Promise<Response>,
   client: ClientInfo,
+  obs?: ObservabilityRuntime,
 ): Promise<Response> {
   const mapped = canonicalMiddlewareRequest(req, config);
   if (!mapped) return new Response("Invalid path", { status: 400, headers: NO_STORE });
@@ -189,6 +197,9 @@ async function runStaticMiddleware(
     },
     locals,
     client,
+    get log() {
+      return obs?.getLogger() ?? noLog;
+    },
   };
   return runRequestScope(
     {
@@ -201,7 +212,21 @@ async function runStaticMiddleware(
       },
     },
     async (scope) => {
-      const reply = await middleware(mapped, ctx, async () => await next());
+      let reply: unknown;
+      if (obs) {
+        let inNext = false;
+        try {
+          reply = await middleware(mapped, ctx, async () => {
+            inNext = true;
+            return await next();
+          });
+        } catch (e) {
+          if (!inNext) obs.report(e, { source: "middleware", request: req });
+          throw e;
+        }
+      } else {
+        reply = await middleware(mapped, ctx, async () => await next());
+      }
       const res = statusRes(reply) ?? (reply as Response);
       const setCookies = cookies ? cookies.toSetCookieHeaders() : [];
       const out = finalizeMiddlewareResponse(res, req.method, setCookies, allowPublic, hasCreds, cookiesTouched);
@@ -231,16 +256,18 @@ export function createStaticGuard(
   middleware?: Middleware,
   mwMatches?: MiddlewareMatcher | null,
   resolveClient: (req: Request, peerIp?: string) => ClientInfo = directClientInfo,
+  obs?: ObservabilityRuntime,
 ) {
   const hit = (p: string) =>
     !!middleware && !!mwMatches && isStaticProtected(p, config.localAssetPrefix) && mwMatches(p);
   return {
+    hit,
     run: (p: string, req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
-      hit(p) ? runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req)) : next(),
+      hit(p) ? runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req), obs) : next(),
     wrap: (p: string, handler: (req: Request) => Response | Promise<Response>) =>
       hit(p)
         ? (req: Request, ci?: ClientInfo) =>
-            runStaticMiddleware(req, middleware!, config, statusRes, () => handler(req), ci ?? resolveClient(req))
+            runStaticMiddleware(req, middleware!, config, statusRes, () => handler(req), ci ?? resolveClient(req), obs)
         : (req: Request) => handler(req),
     native: (p: string, handler: (req: Request) => Response | Promise<Response>, fallbackOrigin?: string) =>
       hit(p)
@@ -248,7 +275,7 @@ export function createStaticGuard(
             const checked = normalizeHostRequest(rawReq, fallbackOrigin);
             if (checked instanceof Response) return checked;
             const ci = resolveClient(setPeer(checked, srv), srv.requestIP(rawReq)?.address);
-            return runStaticMiddleware(checked, middleware!, config, statusRes, () => handler(checked), ci);
+            return runStaticMiddleware(checked, middleware!, config, statusRes, () => handler(checked), ci, obs);
           }
         : (rawReq: Bun.BunRequest) => {
             const checked = normalizeHostRequest(rawReq, fallbackOrigin);
@@ -370,6 +397,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
     mwMatches,
     realtime,
     images,
+    observability,
     onShutdown: siteShutdown,
     shutdownTimeoutMs,
   } = rt;
@@ -380,6 +408,17 @@ export async function createAppHandler(options: AppHandlerOptions) {
   const has = async (b?: Blob) => (b ? (files ? true : await (b as Bun.BunFile).exists()) : false);
   if (!(await has(blob("/index.html")))) throw new Error("Build the site first");
   const resolveClient = await loadClientResolver(config.trustProxy);
+  const obs =
+    root && (observability || hasObs(root))
+      ? await (await import("./batteries/observability")).initObservability(
+          root,
+          observability,
+          "prod",
+          undefined,
+          resolveClient,
+        )
+      : undefined;
+  if (obs) hooks.add(() => obs.shutdown(shutdownTimeoutMs));
   const clientFor = (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) =>
     resolveClient(srv ? setPeer(req, srv) : req, srv?.requestIP(rawReq)?.address);
   const globalMw = Boolean(middleware && mwMatches?.("/"));
@@ -389,6 +428,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
     middleware,
     mwMatches,
     resolveClient,
+    obs,
   );
 
   // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
@@ -411,9 +451,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
     }
   }
   const allRoutes = options.site
-    ? await serverRoutes(root ?? "/", files, false, { site: options.site, endpoints: options.endpoints })
+    ? await serverRoutes(root ?? "/", files, false, { site: options.site, endpoints: options.endpoints }, obs)
     : needsServerRoutes && root
-      ? await serverRoutes(root, files, false)
+      ? await serverRoutes(root, files, false, undefined, obs)
       : [];
 
   const allDisk = new Set<string>(),
@@ -766,8 +806,10 @@ export async function createAppHandler(options: AppHandlerOptions) {
     return methodError.clone();
   }
 
+  const onErr = () => serverError.clone();
+  if (obs) obs.mount(routes, fixedMap, allRoutes, useNativeRoutes, onErr, guard.hit);
   return {
-    fetch: fetchHttp,
+    fetch: obs ? obs.wrap(fetchHttp, undefined, onErr) : fetchHttp,
     routes,
     useNativeRoutes,
     serverError,

@@ -1,6 +1,7 @@
 /** @jsxImportSource preact */
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
+import type { ObservabilityConfig, RequestLogger } from "./batteries/observability";
 import type { DefinedEnv } from "./env";
 import {
   Deferred,
@@ -104,6 +105,8 @@ export interface Context<
   cookies: Bun.CookieMap;
   /** Per-request values set by site middleware. */
   locals: Locals;
+  /** Per-request wide-event logger (evlog when installed, zero-overhead no-op when off). */
+  log: RequestLogger;
   /** What the page's action returned, when this render follows a form post. */
   result?: Result;
   client?: ClientInfo;
@@ -135,7 +138,7 @@ export type Handler<
 /** Runs around live pages and API endpoints. */
 export type Middleware = ((
   request: Request,
-  context: { cookies: Bun.CookieMap; locals: Record<string, unknown>; client?: ClientInfo },
+  context: { cookies: Bun.CookieMap; locals: Record<string, unknown>; client?: ClientInfo; log?: RequestLogger },
   next: () => Promise<Response>,
 ) => Response | StatusSymbol | Promise<Response | StatusSymbol>) & { public?: boolean };
 
@@ -290,6 +293,8 @@ export interface Site {
   layout?: Layout;
   /** Runs around pages (static and live), their .md twins, llms.txt, and API endpoints. Pass { match, handle } to scope to specific paths. */
   middleware?: MiddlewareConfig;
+  /** Optional native observability (evlog, OpenTelemetry, onError, health probes, client vitals). */
+  observability?: boolean | ObservabilityConfig;
   /** Mount path prefix starting with "/" and without a trailing slash (e.g. "/app"). */
   basePath?: string;
   /** Prefix or absolute CDN origin for built assets (default "/_bloodjet/"). */

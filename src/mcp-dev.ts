@@ -13,6 +13,12 @@ export interface DevRequestLog {
   status: number;
   durationMs: number;
   contentType: string;
+  requestId?: unknown;
+  route?: unknown;
+  render?: unknown;
+  cache?: unknown;
+  traceId?: unknown;
+  event?: Record<string, unknown>;
 }
 export interface DevErrorEntry {
   kind: "build" | "runtime";
@@ -21,6 +27,9 @@ export interface DevErrorEntry {
   file?: string;
   line?: number;
   column?: number;
+  why?: string;
+  fix?: string;
+  link?: string;
 }
 export interface DevMcpState {
   root: string;

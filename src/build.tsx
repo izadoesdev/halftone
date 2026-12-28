@@ -691,7 +691,13 @@ export async function compile(
     },
   };
 
-  const manifest: Manifest = { routes: {}, assets: {} },
+  let telemetryUrl: string | undefined;
+  const clientOpt = typeof site.observability === "object" ? site.observability?.client : undefined;
+  if (clientOpt) {
+    const { buildTelemetry } = await import("./batteries/observability");
+    telemetryUrl = (await buildTelemetry(root, clientOpt, assets, bundle, bundleOptions, files, toLocalKey)).url;
+  }
+  const manifest: Manifest = { routes: {}, assets: {}, ...(telemetryUrl ? { telemetry: telemetryUrl } : {}) },
     paths = new Map<string, number>(),
     shapes = new Map<string, string>(),
     ciShapes = new Map<string, string>(),

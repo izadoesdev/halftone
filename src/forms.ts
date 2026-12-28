@@ -264,6 +264,7 @@ export function formAction<S extends Validator, R = void>(
       request: req,
       params: ctx.params,
       result: ctx.result,
+      log: ctx.log,
       get cookies() {
         return ctx.cookies;
       },

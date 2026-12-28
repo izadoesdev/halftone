@@ -68,6 +68,17 @@ export { assetPrefix };
 export const manifestPath = "/.bloodjet";
 export const devScript = assetPrefix + "dev.js";
 export const errorPages = new Set(["/401", "/403", "/404", "/500"]);
+const noop = () => {};
+export const noLog = Object.freeze({
+  set: noop,
+  error: noop,
+  audit: noop,
+  fork: async (_: string, fn: () => unknown) => {
+    await fn();
+  },
+  getContext: () => ({}),
+  emit: () => null,
+});
 export const errorOutputs = new Set(["/401.html", "/403.html", "/404.html", "/500.html"]);
 
 export type SiteRuntime = {
@@ -80,6 +91,7 @@ export type SiteRuntime = {
   mwMatches: MiddlewareMatcher | null;
   realtime?: RealtimeServer;
   images?: Site["images"];
+  observability?: Site["observability"];
 };
 
 export function resolveSiteRuntime(site: Partial<Site>, root?: string): SiteRuntime {
@@ -94,6 +106,7 @@ export function resolveSiteRuntime(site: Partial<Site>, root?: string): SiteRunt
     mwMatches: mw?.matches ?? null,
     realtime: site.realtime,
     images: site.images,
+    observability: site.observability,
   };
 }
 
@@ -263,6 +276,7 @@ export type Manifest = {
   assets: Record<string, Media>;
   islands?: Record<string, string[]>;
   middleware?: boolean;
+  telemetry?: string;
 };
 export type OptimizedAsset = { asset: Media; files: Files; key?: string; path: string };
 export type CachedPage = { signature: string; blob: Blob; inlineBytes: number; refs: Map<string, OptimizedAsset> };
@@ -469,6 +483,7 @@ export function headTags(
   config: ResolvedConfig,
   extraEntries?: Set<string>,
   extras?: Partial<Route>,
+  telemetry?: string,
 ) {
   const firstJs = urls.find((url) => url.endsWith(".js"));
   const entries = new Set<string>(extraEntries);
@@ -497,6 +512,7 @@ export function headTags(
   }
   // Dev compares pages as they arrived, so it runs before anything else.
   if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
+  if (telemetry) tags.push(`<script type="module" async src="${Bun.escapeHTML(telemetry)}"></script>`);
   return { entry: firstJs, entries, tags };
 }
 
@@ -546,9 +562,11 @@ export function prepareLive(
   const output = filename(page.path);
   const route = manifest.routes[output];
   const layouts = pageLayouts(site, page);
-  const normal = headTags(site, route.urls, false, dev, cfg, undefined, route);
+  const normal = headTags(site, route.urls, false, dev, cfg, undefined, route, manifest.telemetry);
   const tagsHtml = normal.tags.join("");
-  const deferredTagsHtml = headTags(site, route.urls, true, dev, cfg, undefined, route).tags.join("");
+  const deferredTagsHtml = headTags(site, route.urls, true, dev, cfg, undefined, route, manifest.telemetry).tags.join(
+    "",
+  );
   const renderHeadSync = (node: ComponentChildren): string | null => {
     if (!isStaticNode(node)) return null;
     if (node == null) return "";
@@ -614,6 +632,8 @@ export type Live = {
   visitor?: { request: Request; context: Context };
   prepared?: PreparedLive;
   nonce?: string;
+  runDefer?: <T>(fn: () => T) => T;
+  onDeferError?: (error: unknown) => void;
 };
 
 /** Synchronous fast path for live pages with no Suspense, Defer jobs, or ./ asset rewrites. */
@@ -904,18 +924,22 @@ export async function document(
             inDeferChunk = prevDefer;
           }
         };
-        const html = (async () => part(await load(ac.signal)))().catch(async (cause) => {
-          if (!streams && error === undefined) throw cause;
-          console.error(redactError(cause));
-          try {
-            const err = cause instanceof Error ? cause : new Error(String(cause));
-            const fallbackNode = typeof error === "function" ? error(err) : (error ?? null);
-            return await part(fallbackNode);
-          } catch (fallbackCause) {
-            console.error(fallbackCause);
-            return "";
-          }
-        });
+        const html = (async () =>
+          part(await (live?.runDefer ? live.runDefer(() => load(ac.signal)) : load(ac.signal))))().catch(
+          async (cause) => {
+            live?.onDeferError?.(cause);
+            if (!streams && error === undefined) throw cause;
+            console.error(redactError(cause));
+            try {
+              const err = cause instanceof Error ? cause : new Error(String(cause));
+              const fallbackNode = typeof error === "function" ? error(err) : (error ?? null);
+              return await part(fallbackNode);
+            } catch (fallbackCause) {
+              console.error(fallbackCause);
+              return "";
+            }
+          },
+        );
         // The page itself can fail first.
         html.catch(() => {});
         jobs.push({ owner, html });
@@ -1168,6 +1192,7 @@ export async function document(
     config,
     extraEntries,
     route,
+    manifest.telemetry,
   );
   const finish = (doc: string) => doc.replace("</head>", () => stampTags(tags.join(""), nonce) + "</head>");
   let inlineBytes = 0;

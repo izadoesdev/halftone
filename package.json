@@ -58,7 +58,9 @@
     "./uploads": "./src/batteries/uploads.ts",
     "./uploads/client": "./src/batteries/uploads.client.ts",
     "./api-keys": "./src/batteries/api-keys.ts",
-    "./og": "./src/og.ts"
+    "./og": "./src/og.ts",
+    "./observability": "./src/batteries/observability.ts",
+    "./observability/client": "./src/batteries/vitals.client.ts"
   },
   "files": [
     "src",

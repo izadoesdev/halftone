@@ -9,6 +9,7 @@ import {
   loadSite,
   loadStatusResponder,
   manifestPath,
+  noLog,
   mdHeaders,
   mdPagePath,
   outputToPath,
@@ -42,6 +43,7 @@ import {
 import { buildCanonicalUrl, isNoindex, resolveMetadata } from "./seo";
 
 import { createRouteMatcher, type RouteMatcher, type RouteParamsRecord } from "./route-match";
+import type { ObservabilityRuntime, RequestLogger } from "./batteries/observability";
 import type { FileEndpoint } from "./routes";
 import {
   assertNotCaching,
@@ -142,6 +144,7 @@ class ReqContext implements RequestContext, RequestScope {
     resolveClient: ClientResolver = directClientInfo,
     srv?: Bun.Server<unknown>,
     rawReq?: Request,
+    obs?: ObservabilityRuntime,
   ) {
     this.request = request;
     this.params = params;
@@ -149,6 +152,7 @@ class ReqContext implements RequestContext, RequestScope {
     this._resolveClient = resolveClient;
     this._srv = srv;
     this._rawReq = rawReq;
+    this._obs = obs;
   }
   get client(): ClientInfo {
     if (!this._client) {
@@ -159,6 +163,10 @@ class ReqContext implements RequestContext, RequestScope {
   }
   set client(value: ClientInfo) {
     this._client = value;
+  }
+  private _obs?: ObservabilityRuntime;
+  get log(): RequestLogger {
+    return this._obs?.getLogger() ?? noLog;
   }
   get value(): Context {
     return this as unknown as Context;
@@ -242,8 +250,9 @@ function makeCtx(
   resolver: ClientResolver,
   srv?: Bun.Server<unknown>,
   rawReq?: Request,
+  obs?: ObservabilityRuntime,
 ) {
-  const cur = new ReqContext(request, params, ci, resolver, srv, rawReq);
+  const cur = new ReqContext(request, params, ci, resolver, srv, rawReq, obs);
   if (isCacheTraceOn()) {
     const parent = getRequestScope();
     if (parent?.cacheEvents) cur.cacheEvents = parent.cacheEvents;
@@ -260,9 +269,10 @@ function withScope<T>(
   resolver: ClientResolver = directClientInfo,
   srv?: Bun.Server<unknown>,
   rawReq?: Request,
+  obs?: ObservabilityRuntime,
 ): T {
   if (passed) return fn(passed);
-  const cur = makeCtx(request, params, ci, resolver, srv, rawReq);
+  const cur = makeCtx(request, params, ci, resolver, srv, rawReq, obs);
   return runScope(cur, fn, cur);
 }
 
@@ -364,6 +374,8 @@ function shared(
     swr?: number;
     tags?: readonly string[];
     cacheQuery?: readonly string[];
+    routePattern?: string;
+    obs?: ObservabilityRuntime;
     toMarkdown: (rawHtml: string, pagePath: string, params: Params, view: View) => Promise<string | null>;
     toControlFlow?: (cause: unknown) => Response | undefined;
     clientResolver?: ClientResolver;
@@ -619,6 +631,10 @@ function shared(
       },
       (raw) => buildPair(store, key, raw),
       (resolvedPair, outcome, reason, ttlMs, ageMs, entry) => {
+        if (opts.obs) {
+          const cacheState = outcome === "hit" ? "hit" : outcome === "stale" ? "stale" : "miss";
+          opts.obs.setMeta({ route: opts.routePattern, render: "shared", cache: cacheState });
+        }
         const pair = resolvedPair as SharedPair;
         if (
           !pair.personal &&
@@ -696,7 +712,13 @@ function pageRoute(
   dev: boolean,
   config: ResolvedConfig,
   clientResolver: ClientResolver = directClientInfo,
+  obs?: ObservabilityRuntime,
 ): Route {
+  const routePattern = outputToPath(filename(page.path), config.trailingSlash);
+  const reportPageError = obs
+    ? (source: "page" | "action" | "revalidate", err: unknown, request?: Request) =>
+        obs.report(err, { source, route: routePattern, request })
+    : undefined;
   const keys: Live["keys"] = new Map();
   const ids = new Map<string, number>();
   const dynamic = page.path.includes("[");
@@ -751,7 +773,23 @@ function pageRoute(
     | { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number; hasAiOnly?: boolean }
     | Promise<{ html: string; parts?: Parts; personal?: PersonalRenderer; status?: number; hasAiOnly?: boolean }> {
     const path = dynamic ? stripBasePath(pathnameOf(request.url), config.basePath) : page.path;
-    const live: Live = { view, path, keys, ids, params, dev, stream, signal: request.signal, visitor, prepared, nonce };
+    const live: Live =
+      obs && stream
+        ? {
+            view,
+            path,
+            keys,
+            ids,
+            params,
+            dev,
+            stream,
+            signal: request.signal,
+            visitor,
+            prepared,
+            nonce,
+            ...obs.createDeferHooks(request, routePattern),
+          }
+        : { view, path, keys, ids, params, dev, stream, signal: request.signal, visitor, prepared, nonce };
     const check = (d: {
       html: string;
       parts?: Parts;
@@ -769,6 +807,7 @@ function pageRoute(
     }
     const onErr = (err: unknown) => {
       if (toControlFlow(err)) throw err;
+      reportPageError?.("page", err, request);
       console.error(redactError(err));
       const fb: Live = { view: errorView(err), path, keys, ids, dev, stream: false, prepared };
       return document(root, site, page, manifest, undefined, fb).then(({ html }) =>
@@ -789,13 +828,19 @@ function pageRoute(
     if (reply instanceof Response || isView(reply)) return reply;
     return { body: reply as View["body"] };
   }
-  function render(request: Request, value: Context, canStream = false): Response | View | Promise<Response | View> {
+  function render(
+    request: Request,
+    value: Context,
+    canStream = false,
+    errorSource: "page" | "revalidate" = "page",
+  ): Response | View | Promise<Response | View> {
     let reply: unknown;
     try {
       reply = page.render!(request, value);
     } catch (err) {
       const ctrl = toControlFlow(err);
       if (ctrl) return ctrl;
+      reportPageError?.(errorSource, err, request);
       if (ErrorComp) {
         console.error(redactError(err));
         return errorView(err);
@@ -835,6 +880,7 @@ function pageRoute(
       return (reply as Promise<unknown>).then(normalize, (err) => {
         const ctrl = toControlFlow(err);
         if (ctrl) return ctrl;
+        reportPageError?.(errorSource, err, request);
         if (ErrorComp) {
           console.error(redactError(err));
           return errorView(err);
@@ -1044,6 +1090,9 @@ function pageRoute(
     params: params as Record<string, string>,
     locals: emptyLocals,
     result,
+    get log() {
+      return obs?.getLogger() ?? noLog;
+    },
     get cookies(): never {
       throw new Error(`${page.path} is shared between visitors by revalidate and cannot use cookies`);
     },
@@ -1055,7 +1104,9 @@ function pageRoute(
       ? shared(
           page.revalidate ?? 86400 * 365,
           (request, params) =>
-            Promise.resolve(staticPersonal ? { body: page.body } : render(request, anonymous(params))),
+            Promise.resolve(
+              staticPersonal ? { body: page.body } : render(request, anonymous(params), false, "revalidate"),
+            ),
           (view, request, params) => Promise.resolve(html(view, request, false, undefined, undefined, params)),
           config,
           {
@@ -1066,6 +1117,8 @@ function pageRoute(
             varyHeader,
             llmsPath,
             origin: site.origin,
+            routePattern,
+            obs,
             swr: page.swr,
             tags: page.tags,
             cacheQuery: page.cacheQuery,
@@ -1078,11 +1131,18 @@ function pageRoute(
   const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
   const baseGet: Handler =
     sharedGet ??
-    ((request, params = emptyParams, passed, client, srv, rawReq) => {
-      if (passed) return fresh(request, passed, false);
-      const cur = makeCtx(request, params, client, clientResolver, srv, rawReq);
-      return runScope(cur, fresh, request, cur, true);
-    });
+    (obs
+      ? (request, params = emptyParams, passed, client, srv, rawReq) => {
+          obs.setMeta({ route: routePattern, render: "live" });
+          if (passed) return fresh(request, passed, false);
+          const cur = makeCtx(request, params, client, clientResolver, srv, rawReq, obs);
+          return runScope(cur, fresh, request, cur, true);
+        }
+      : (request, params = emptyParams, passed, client, srv, rawReq) => {
+          if (passed) return fresh(request, passed, false);
+          const cur = makeCtx(request, params, client, clientResolver, srv, rawReq);
+          return runScope(cur, fresh, request, cur, true);
+        });
   const GET: Handler = !draftOn
     ? baseGet
     : (request, params = emptyParams, passed, client, srv, rawReq) => {
@@ -1129,7 +1189,18 @@ function pageRoute(
           : null;
         if (mod) current.value.draft = true;
         const runPost = async () => {
-          const result = await action.call(page, request, current.value);
+          if (obs) obs.setMeta({ route: routePattern, render: "live" });
+          let result: unknown;
+          if (reportPageError) {
+            try {
+              result = await action.call(page, request, current.value);
+            } catch (e) {
+              reportPageError("action", e, request);
+              throw e;
+            }
+          } else {
+            result = await action.call(page, request, current.value);
+          }
           const failStatus = actionFailureStatus(result);
           if (!current.value.draft && !failStatus && !(result instanceof Response && result.status >= 400)) {
             await revalidate(pathname);
@@ -1172,7 +1243,7 @@ function pageRoute(
         return mod ? mod.runWithDraft(true, runPost) : runPost();
       });
     };
-  return { path: outputToPath(filename(page.path), config.trailingSlash), methods };
+  return { path: routePattern, methods };
 }
 
 const verbs = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
@@ -1199,6 +1270,8 @@ function buildEndpointMethods(
   dev: boolean,
   originOpt: false | readonly string[] | undefined,
   clientResolver: ClientResolver = directClientInfo,
+  endpointPath?: string,
+  obs?: ObservabilityRuntime,
 ): Route["methods"] {
   const draftOn = !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
   const methods: Route["methods"] = {};
@@ -1224,9 +1297,10 @@ function buildEndpointMethods(
               return new Response("Cross-site request forbidden", { status: 403, headers: noStore });
             }
           }
+          if (obs) obs.setMeta({ route: endpointPath, render: "api" });
           if (!draftOn || !request.headers.get("cookie")?.includes(DRAFT_COOKIE)) {
             if (passed) return invoke!(request, passed, false);
-            const cur = makeCtx(request, params, ci, clientResolver, srv, rawReq);
+            const cur = makeCtx(request, params, ci, clientResolver, srv, rawReq, obs);
             return runScope(cur, invoke!, request, cur, true);
           }
           return verifyDraft(request, site, dev).then((mod) =>
@@ -1394,6 +1468,7 @@ function buildEndpointRoutes(
   site: Site,
   dev: boolean,
   clientResolver: ClientResolver = directClientInfo,
+  obs?: ObservabilityRuntime,
 ): Route[] {
   return items.map(({ name, routePath, module: ep }): Route => {
     const originOpt = parseOriginCheck(ep.originCheck, `/${name}`, site.allowedOrigins);
@@ -1402,9 +1477,10 @@ function buildEndpointRoutes(
     const allow = allowed.join(", ");
     const handlers: Partial<Record<string, EpFn>> = {};
     for (const verb of verbs) if (typeof ep[verb] === "function") handlers[verb] = ep[verb] as EpFn;
+    const endpointPath = routePath ?? parseEndpointPath(name);
     return {
-      path: routePath ?? parseEndpointPath(name),
-      methods: buildEndpointMethods(handlers, allow, site, dev, originOpt, clientResolver),
+      path: endpointPath,
+      methods: buildEndpointMethods(handlers, allow, site, dev, originOpt, clientResolver, endpointPath, obs),
       allow,
     };
   });
@@ -1416,6 +1492,7 @@ async function endpoints(
   site: Site,
   dev: boolean,
   clientResolver: ClientResolver = directClientInfo,
+  obs?: ObservabilityRuntime,
 ) {
   const found = scanEndpoints(root, srcDir);
   const modules = await Promise.all(found.map(({ dir, name }) => import(`${dir}/${name}`) as Promise<Endpoint>));
@@ -1424,6 +1501,7 @@ async function endpoints(
     site,
     dev,
     clientResolver,
+    obs,
   );
 }
 
@@ -1432,6 +1510,7 @@ function compileFileEndpoints(
   site: Site,
   dev: boolean,
   clientResolver: ClientResolver = directClientInfo,
+  obs?: ObservabilityRuntime,
 ): Route[] {
   return list.map((ep) => {
     const originOpt = parseOriginCheck(ep.originCheck, ep.sourceFile, site.allowedOrigins);
@@ -1444,6 +1523,8 @@ function compileFileEndpoints(
         dev,
         originOpt,
         clientResolver,
+        ep.path,
+        obs,
       ),
       allow: ep.allow,
     };
@@ -1456,6 +1537,7 @@ export async function serverRoutes(
   files?: Files,
   dev = !!files,
   preloaded?: { site: Site; endpoints?: PreloadedEndpoint[] },
+  obs?: ObservabilityRuntime,
 ) {
   const {
     root: projectRoot,
@@ -1477,12 +1559,12 @@ export async function serverRoutes(
   const clientResolver = await loadClientResolver(config.trustProxy);
   const [legacyEndpoints, toStatusResponse] = await Promise.all([
     preloaded
-      ? buildEndpointRoutes(preloaded.endpoints ?? [], site, isDev, clientResolver)
-      : endpoints(projectRoot, srcDir, site, isDev, clientResolver),
+      ? buildEndpointRoutes(preloaded.endpoints ?? [], site, isDev, clientResolver, obs)
+      : endpoints(projectRoot, srcDir, site, isDev, clientResolver, obs),
     loadStatusResponder(read, !!files),
   ]);
   const routes = [
-    ...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints, site, isDev, clientResolver) : []),
+    ...(fileRoutes ? compileFileEndpoints(fileRoutes.endpoints, site, isDev, clientResolver, obs) : []),
     ...legacyEndpoints,
   ];
   const file = read(manifestPath);
@@ -1498,7 +1580,7 @@ export async function serverRoutes(
     for (const page of site.pages ?? []) {
       const hasPersonal = !!manifest.routes[filename(page.path)]?.personal;
       if ((page.render || hasPersonal) && !errorPages.has(page.path)) {
-        const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, isDev, config, clientResolver);
+        const pr = pageRoute(projectRoot, site, page, manifest, toStatusResponse, isDev, config, clientResolver, obs);
         routes.push(pr);
         if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[")) {
           const alias: Route = { path: toMarkdownPath(page.path), methods: { GET: pr.methods.GET } };
@@ -1561,9 +1643,23 @@ export async function serverRoutes(
             undefined,
             client,
             async (cur) => {
-              const reply = await middleware(mwReq, cur.value, async () =>
-                handle(req, params, cur, undefined, srv, rawReq),
-              );
+              let reply: unknown;
+              if (obs) {
+                let inNext = false;
+                try {
+                  reply = await middleware(mwReq, cur.value, async () => {
+                    inNext = true;
+                    return handle(req, params, cur, undefined, srv, rawReq);
+                  });
+                } catch (e) {
+                  if (!inNext) obs.report(e, { source: "middleware", request: req, route: route.path });
+                  throw e;
+                }
+              } else {
+                reply = await middleware(mwReq, cur.value, async () =>
+                  handle(req, params, cur, undefined, srv, rawReq),
+                );
+              }
               const res = toStatusResponse(reply) ?? (reply as Response);
               const out = finalizeMiddlewareResponse(
                 res,
@@ -1582,6 +1678,7 @@ export async function serverRoutes(
             clientResolver,
             srv,
             rawReq ?? request,
+            obs,
           );
         };
       }

@@ -3,7 +3,8 @@ import { asset, fileHeaders } from "./delivery";
 import { devSite, liveReload } from "./dev";
 import { formatDevError } from "./dev-errors";
 import { secretGuard } from "./internal";
-import { notFound, type RealtimeServer } from "./index";
+import type { ObservabilityRuntime } from "./batteries/observability";
+import { notFound, type RealtimeServer, type Site } from "./index";
 import { match, setPeer } from "./live";
 import { decodePathname } from "./route-match";
 import type { DevErrorEntry, DevRequestLog } from "./mcp-dev";
@@ -14,6 +15,7 @@ import { applyHeaders, isAllowedDevOrigin, normalizeHostRequest, type ResolvedCo
 import {
   buildStatusResponder,
   createStaticGuard,
+  hasObs,
   isReadMethod,
   mdRedirectPath,
   methodError,
@@ -24,6 +26,18 @@ import {
 } from "./serve";
 
 export function dev(root: string, port: number, options?: { logBuilds?: boolean; maxRequestBodySize?: number }) {
+  let devObs: ObservabilityRuntime | undefined;
+  let obsPromise: Promise<ObservabilityRuntime> | undefined;
+  const getObs = (config?: Site["observability"]): ObservabilityRuntime | Promise<ObservabilityRuntime> | undefined =>
+    devObs ??
+    (config || hasObs(root)
+      ? (obsPromise ??= import("./batteries/observability")
+          .then((m) => m.initObservability(root, config, "dev", recentRequests))
+          .then((runtime) => {
+            devObs = runtime;
+            return runtime;
+          }))
+      : undefined);
   const site = devSite(
     root,
     options?.logBuilds
@@ -34,6 +48,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
             );
         }
       : undefined,
+    getObs,
   );
   const responses = new WeakMap<Blob, Map<string, ReturnType<typeof asset>>>();
   async function serve(
@@ -79,6 +94,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       file: m?.[1],
       line: m ? Number(m[2]) : undefined,
       column: m?.[3] ? Number(m[3]) : undefined,
+      ...devObs?.devErrMeta(error),
     };
     if (kind === "build") lastBuildError = entry;
     else {
@@ -230,8 +246,19 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
           return (await devMcpPromise)(req);
         }
       }
-      const response = await respond(req, srv.requestIP(rawReq)?.address).catch(failed);
-      if (response) {
+      const obs =
+        devObs ??
+        (!site.build()
+          ? await site.load().then(
+              (x) => getObs(x.observability),
+              () => undefined,
+            )
+          : undefined);
+      const response =
+        obs && req.headers.get("upgrade") !== "websocket"
+          ? await obs.devFetch(req, urlPath, (r) => respond(r, srv.requestIP(rawReq)?.address), failed)
+          : await respond(req, srv.requestIP(rawReq)?.address).catch(failed);
+      if (response && !obs) {
         recentRequests.push({
           ts: new Date().toISOString(),
           method: req.method,
@@ -335,7 +362,14 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const live = site.render(snapshot, effectivePath, effectiveReq, client);
     if (live && !(inspect && isPagePath)) return finish(await live);
 
-    const guard = createStaticGuard(config, statusRes, snapshot.middleware, snapshot.mwMatches, snapshot.resolveClient);
+    const guard = createStaticGuard(
+      config,
+      statusRes,
+      snapshot.middleware,
+      snapshot.mwMatches,
+      snapshot.resolveClient,
+      devObs,
+    );
     const send = async (fn: () => Response | Promise<Response>) =>
       finish(await guard.run(effectivePath, effectiveReq, fn, client));
 
@@ -428,7 +462,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     const formatted = log(error, site.build() ? "runtime" : "build");
     const devPath = (site.config()?.basePath ?? "") + devScript;
     return new Response(
-      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML(formatted)}</pre><script type="module" src="${devPath}"></script>`,
+      `<!doctype html><html data-bloodjet-error="${site.build()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Bloodjet · Development error</title><pre role="alert">${Bun.escapeHTML((devObs?.devErrPrefix(error) ?? "") + formatted)}</pre><script type="module" src="${devPath}"></script>`,
       { status: 500, headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store" } },
     );
   }
@@ -438,7 +472,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     stopWatching();
     activeRt?.detach?.(server);
     activeRt = undefined;
-    return stop(force).finally(site.close);
+    return stop(force).finally(() => {
+      site.close();
+      return devObs?.shutdown();
+    });
   };
   Object.defineProperty(server, Symbol.dispose, { value: () => void server.stop(true) });
   return server;

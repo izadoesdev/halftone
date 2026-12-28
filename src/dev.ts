@@ -1,6 +1,7 @@
 import { type BigIntStats, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createBuildCache } from "./build";
+import type { ObservabilityRuntime } from "./batteries/observability";
 import type { Middleware, RealtimeServer, Site } from "./index";
 import { match, type Route } from "./live";
 import type { AgentDetector } from "./negotiate";
@@ -125,10 +126,17 @@ export type Snapshot = {
   resolveClient: (req: Request, peerIp?: string) => ClientInfo;
   images?: Site["images"];
   imageHandler?: (req: Request) => Promise<Response>;
+  observability?: Site["observability"];
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
-export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
+export function devSite(
+  root: string,
+  onBuild?: (info: BuildInfo) => void,
+  getObs?: (
+    config?: Site["observability"],
+  ) => ObservabilityRuntime | Promise<ObservabilityRuntime | undefined> | undefined,
+) {
   const session = new Bun.ModuleGraph();
   const cache = createBuildCache();
   const previous: Files = new Map();
@@ -165,8 +173,19 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
         const { loadSite } = await graph.import<typeof import("./render")>(import.meta.dir + "/render.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
         const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
-        const { config, rules, preview, origin, detector, middleware, mwMatches, routeManifest, realtime, images } =
-          await graph.run(loadSite, root);
+        const {
+          config,
+          rules,
+          preview,
+          origin,
+          detector,
+          middleware,
+          mwMatches,
+          routeManifest,
+          realtime,
+          images,
+          observability,
+        } = await graph.run(loadSite, root);
         const imageHandler =
           images && !images.loader
             ? (await import("./image-route")).createImageRoute({
@@ -175,7 +194,8 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
               })
             : undefined;
         distDir = config.distDir;
-        const routes = await graph.run(serverRoutes, root, files);
+        const obs = await getObs?.(observability);
+        const routes = await graph.run(serverRoutes, root, files, true, undefined, obs);
         changed = poll();
         valid = true;
         if (changed.size) continue;
@@ -209,6 +229,7 @@ export function devSite(root: string, onBuild?: (info: BuildInfo) => void) {
           resolveClient,
           images,
           imageHandler,
+          observability,
         };
         onBuild?.({ ms: Math.round(performance.now() - started), changed: [...edited].sort(), initial });
         return current;

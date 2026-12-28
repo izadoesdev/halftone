@@ -83,6 +83,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
       params: visitorCtx.params,
       locals: visitorCtx.locals,
       result: visitorCtx.result,
+      log: visitorCtx.log,
       get cookies() {
         return createReadOnlyCookies(visitorCtx.cookies);
       },
