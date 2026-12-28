@@ -62,7 +62,7 @@ export default {
 ## Dynamic Plan Limits, Shared Customer Budgets & All-or-Nothing Checks
 
 - **Plan upgrades take effect on the next request:** state stores decayed usage (not the limit), so pass `limit: (_, ctx) => ctx?.locals.planLimit as number` or per-call `{ limit: 1000 }` — upgrading from `100/h` (after spending 100) to `1000/h` immediately allows the next request with ~899 remaining.
-- **Shared limit across a customer's API keys:** key on `ctx?.locals.customerId as string` so all keys belonging to one customer share one budget.
+- **Shared limit per customer:** key on `ctx?.locals.customerId as string` so all requests belonging to one customer share one budget.
 - **All-or-nothing multi-limit (`rateLimitAll`):** combine limiters sharing one `AtomicStore` so a request rejected by the daily or org limit never consumes the per-minute or per-key limit:
 
 ```ts
@@ -88,4 +88,4 @@ Zero-dependency count-parameterized GCRA (linear leaky bucket) rate limiting bui
 - **`ipv6Prefix`:** defaults to `64` (groups IPv6 `/64` subnets; unwraps `::ffff:` IPv4-mapped addresses first). Set `56`, `48`, or `false` for exact `/128`.
 - **Headers:** emits IETF `draft-ietf-httpapi-ratelimit-headers-12` (`RateLimit-Policy`, `RateLimit` with `a`/`w`, omitted on `3xx`) and RFC 9110 `Retry-After` + `Cache-Control: no-store` on `429`.
 - **`onError`:** defaults to `"open"` (keeps site up if Redis blips). Use `"closed"` (`503` + `Retry-After: 5`) on auth/billing endpoints, or `(err, req) => boolean | Response`.
-- **Exact monthly quotas / billing totals** belong in durable credits (`bloodjet/api-keys` / SQL), checked *after* rate limits.
+- **Exact monthly quotas / billing totals** belong in a durable SQL ledger, checked *after* rate limits.

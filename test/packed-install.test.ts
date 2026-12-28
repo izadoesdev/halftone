@@ -451,11 +451,6 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
     "export default function Counter({ start = 0 }: { start?: number }) { return <button>{start}</button>; }\n",
   );
   writeFileSync(
-    join(docWorkspace, "keys.ts"),
-    'import { createApiKeys } from "bloodjet/api-keys";\n' +
-      'export const keys = createApiKeys({ db: ":memory:", secret: "a".repeat(32) });\n',
-  );
-  writeFileSync(
     join(docWorkspace, "channels.ts"),
     [
       'import { createRealtime } from "bloodjet/realtime";',
@@ -538,10 +533,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
             "{ listProducts(c: string): Promise<any[]>; findUserByEmail(e: string): Promise<any> };",
         ],
         ["sql", "declare const sql: any;"],
-        ["keys", "declare const keys: any;"],
-        ["record", "declare const record: any;"],
         ["auth", "declare const auth: any;"],
-        ["cost", "declare const cost: number;"],
         ["category", "declare const category: string;"],
         ["loadItems", "declare function loadItems(sort: string): Promise<{ id: string; name: string }[]>;"],
         ["authorId", "declare const authorId: string;"],

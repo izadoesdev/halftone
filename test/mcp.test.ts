@@ -358,3 +358,62 @@ test("bloodjet/mcp supports stateless 2025-11-25 and 2025-06-18 initialize/initi
   );
   expect(oldRes.status).toBe(400);
 });
+
+test("bloodjet/mcp accepts any app-supplied bearer-token auth returning Auth, false (401), or Response (403/429/503)", async () => {
+  const h = createMcpHandler<{ sub: string }>({
+    name: "bearer-test",
+    version: "1.0.0",
+    auth: (req) => {
+      const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
+      if (!token) return false;
+      if (token === "no-scope") return new Response("Forbidden", { status: 403 });
+      if (token === "limited")
+        return new Response("Too Many Requests", { status: 429, headers: { "Retry-After": "10" } });
+      if (token === "down") return new Response("Unavailable", { status: 503, headers: { "Retry-After": "5" } });
+      if (token === "good") return { sub: "usr_42" };
+      return false;
+    },
+    tools: [
+      defineTool({
+        name: "whoami",
+        description: "Return caller subject",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        handler: (_input, { auth }) => ({ sub: auth.sub }),
+      }),
+    ],
+  });
+  const call = (token?: string) =>
+    h(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "whoami", arguments: {} },
+        }),
+      }),
+    );
+
+  const missing = await call();
+  expect(missing.status).toBe(401);
+  expect(missing.headers.get("www-authenticate")).toBe("Bearer");
+  expect((await missing.json()).error.code).toBe(-32001);
+
+  expect((await call("bad")).status).toBe(401);
+  expect((await call("no-scope")).status).toBe(403);
+  const limited = await call("limited");
+  expect(limited.status).toBe(429);
+  expect(limited.headers.get("retry-after")).toBe("10");
+  const down = await call("down");
+  expect(down.status).toBe(503);
+  expect(down.headers.get("retry-after")).toBe("5");
+
+  const ok = await call("good");
+  expect(ok.status).toBe(200);
+  expect(await ok.text()).toContain("usr_42");
+});

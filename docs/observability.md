@@ -71,7 +71,7 @@ export async function POST(req: Request, ctx: Context) {
 }
 ```
 
-Other Bloodjet batteries (`jobs`, `session`, `ratelimit`, `api-keys`, `cache`) attach fields through the same `useLogger().set({ ... })` hook — no second logger needed.
+Other Bloodjet batteries (`jobs`, `session`, `ratelimit`, `cache`) attach fields through the same `useLogger().set({ ... })` hook — no second logger needed.
 
 ## Safety defaults & structured errors
 

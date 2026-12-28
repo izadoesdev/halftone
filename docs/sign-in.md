@@ -275,7 +275,7 @@ export default {
 - **Preview addresses:** Set `Site.preview: true`, `AUTH_TRUST_PROXY=1`, `AUTH_PROTOCOL=https`, `AUTH_ALLOWED_HOSTS=app.example.com,*.preview.example.com`, and `AUTH_TRUSTED_ORIGINS=https://app.example.com,https://*.preview.example.com`.
 - **Mounted under `Site.basePath` (e.g. `"/app"`):** Set `AUTH_BASE_PATH=/app/api/auth` and prefix app redirects (`/app/account/`).
 - **With `Site.middleware`:** Pass `/api/auth/` through without redirecting, or scope `Site.middleware` with `{ match, handle }` so OAuth callbacks reach `api/auth/[...all].ts`.
-- **Optional Better Auth plugins:** `organization()` and `twoFactor()` are built into `better-auth` (0 extra packages, 0 B client JS with HTML forms). `@better-auth/api-key` adds ~0.2 MB (1 pkg). `@better-auth/passkey` adds ~3.2 MB (24 pkgs) on the server; pair it with `bloodjet/passkey/client` via `enhance()` (Section 7) to ship ~1.4 KB brotli on `/login/` instead of ~14.4 KB brotli from `better-auth/client`.
+- **Optional Better Auth plugins:** `organization()` and `twoFactor()` are built into `better-auth` (0 extra packages, 0 B client JS with HTML forms). `@better-auth/passkey` adds ~3.2 MB (24 pkgs) on the server; pair it with `bloodjet/passkey/client` via `enhance()` (Section 7) to ship ~1.4 KB brotli on `/login/` instead of ~14.4 KB brotli from `better-auth/client`.
 
 ## 7. Passkeys (`@better-auth/passkey` + `bloodjet/passkey/client`)
 
