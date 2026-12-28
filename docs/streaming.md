@@ -21,4 +21,4 @@ export default {
 | --- | --- |
 | `children` | Async function `(signal: AbortSignal) => ComponentChildren` (not a JSX element). Pass `signal` to `fetch()` to cancel on disconnect. |
 | `fallback` / `error` | Shown while pending or if the loader throws. |
-| Scope | Use on live pages outside `island()`. Set `Page.loading` to stream a fallback while `Page.render` awaits. |
+| Scope | Use on live pages outside `island()`. Set `Page.loading`, or add `loading.tsx` to a folder in `routes/`, to stream a fallback while the page awaits. |

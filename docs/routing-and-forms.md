@@ -41,7 +41,7 @@ export default function Post({ params }: Context<"/posts/[slug]/">) {
 | Concept | Behavior |
 | --- | --- |
 | Segments | Static (Unicode ok: `/عن/`), `[id]` (`string`), `[[opt]]` (`string \| undefined`), `[...path]` / `[[...path]]` (`string[]`). Dynamic routes need `render`. Precedence: static > `[id]` > `[[opt]]` > `[...rest]` > `[[...rest]]`. |
-| `routes/` files | `page.tsx` (static unless `live = true`, `render`, `action`, `revalidate`, async default, or dynamic), `layout.tsx` (optional `meta`), `route.ts` (`GET`/`POST`/...), `not-found.tsx`, `error.tsx`, `unauthorized.tsx`, `forbidden.tsx`. `(group)/` omits segment; `_private/` ignored. |
+| `routes/` files | `page.tsx` (static unless `live = true`, `render`, `action`, `revalidate`, async default, or dynamic), `layout.tsx` (optional `meta`), `loading.tsx` (shown while a live page in its folder waits for data; the nearest one wins), `route.ts` (`GET`/`POST`/...), `not-found.tsx`, `error.tsx`, `unauthorized.tsx`, `forbidden.tsx`. `(group)/` omits segment; `_private/` ignored. |
 | Trailing slashes | Static and file routes default to trailing slash (`trailingSlash: false` omits). Live `Site.pages` serve at their exact authored path and `308`-redirect the other form. |
 | `render(ctx)` | Return JSX, `View` (`{ body, meta?, head?, status?, headers? }`), `Response`, or return/throw `redirect(url, status = 303)`, `notFound`, `unauthorized`, `forbidden`. `body` is optional on live pages; islands auto-discover. |
 | Layouts & errors | `Layout` receives `{ path, locale, children }`. Set `layout: L`, `[Outer, Inner]`, or `false`. Metadata merges `Site -> Layout -> Page -> View`. Optional `/401`, `/403`, `/404`, `/500` override built-ins. |
