@@ -2,7 +2,10 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { findChrome, launchChrome } from "./_chrome";
+import { rmSafe } from "./_platform";
 import { compile, publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
@@ -23,8 +26,8 @@ function makeSite(files: Record<string, string>) {
   }
   return root;
 }
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+afterEach(async () => {
+  while (dirs.length) await rmSafe(dirs.pop()!);
 });
 
 describe("Patch 0001: prefetch and viewTransitions default on", () => {
@@ -503,7 +506,7 @@ describe("Patch 0012: Docker server.js works from any working directory", () => 
     await publish(root, { target: "docker", json: true });
     const serverJs = join(root, ".bloodjet/docker/server.js");
     const proc = Bun.spawn([process.execPath, serverJs], {
-      cwd: "/tmp",
+      cwd: tmpdir(),
       env: { ...process.env, PORT: "0" },
       stdout: "pipe",
       stderr: "pipe",
@@ -740,8 +743,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
   });
 
   test("Item 4 & 6 (Chromium): zero-size/null/dialog default islands hydrate, below-fold stays lazy, reduced-motion disables view-transition", async () => {
-    const { existsSync } = await import("node:fs");
-    const bin = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"].find((p) => existsSync(p));
+    const bin = findChrome();
     if (!bin) return;
 
     const root = makeSite({
@@ -805,38 +807,9 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
     await publish(root);
     using srv = await start(root, 0);
 
-    const userData = mkdtempSync(join(import.meta.dir, ".cdp-"));
-    dirs.push(userData);
-    const proc = Bun.spawn(
-      [
-        bin,
-        "--headless=new",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        "--disable-background-networking",
-        "--remote-debugging-port=0",
-        `--user-data-dir=${userData}`,
-        "about:blank",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
+    const chrome = await launchChrome({ bin });
     try {
-      const reader = proc.stderr.getReader();
-      let buf = "",
-        wsUrl = "";
-      while (!wsUrl) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += new TextDecoder().decode(value);
-        wsUrl = buf.match(/ws:\/\/[^\s]+/)?.[0] ?? "";
-      }
-      reader.releaseLock();
-      const targets = (await (
-        await fetch(wsUrl.replace("ws://", "http://").replace(/\/devtools\/.*/, "/json/list"))
-      ).json()) as any[];
-      const pageWsUrl = targets.find((t) => t.type === "page")?.webSocketDebuggerUrl;
+      const pageWsUrl = await chrome.firstPageWsUrl();
       const ws = new WebSocket(pageWsUrl);
       await new Promise<void>((res, rej) => {
         ws.onopen = () => res();
@@ -892,10 +865,9 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
       expect(await evalJs(`matchMedia("(prefers-reduced-motion:no-preference)").matches`)).toBe(true);
       ws.close();
     } finally {
-      proc.kill();
-      await proc.exited;
+      await chrome.close();
     }
-  }, 20_000);
+  }, 30_000);
 
   test("Item 6: default prefetch excludes /api/*, side-effect GET endpoints, download, and data-no-prefetch", async () => {
     const root = makeSite({

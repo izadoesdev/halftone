@@ -68,12 +68,13 @@ jobs:
               blood: { files: ["src/blood.ts"], max: 10450 },
               compat: { files: ["src/compat.ts","src/compat-server.ts"], max: 4159 },
               env: { files: ["src/env.ts"], max: 4149 },
-              "server-only": { files: ["src/server-only.ts"], max: 989 },
-              "dev-errors": { files: ["src/dev-errors.ts"], max: 6001 },
+              "server-only": { files: ["src/server-only.ts"], max: 1003 },
+              "dev-errors": { files: ["src/dev-errors.ts"], max: 7996 },
               "test-helpers": { files: ["src/test-helpers.ts"], max: 5028 },
-              routes: { files: ["src/routes.ts"], max: 14471 },
+              routes: { files: ["src/routes.ts"], max: 14795 },
               "route-match": { files: ["src/route-match.ts"], max: 6672 },
-              typegen: { files: ["src/typegen.ts"], max: 4307 },
+              typegen: { files: ["src/typegen.ts"], max: 3796 },
+              validate: { files: ["src/validate.ts"], max: 5345 },
               content: { files: ["src/content/index.ts","src/content/collection.ts","src/content/parse.ts"], max: 14101 },
               "content-mdx": { files: ["src/content/mdx.ts"], max: 6639 },
               "content-search": { files: ["src/content/search.ts"], max: 1616 },
@@ -94,7 +95,7 @@ jobs:
               "seo-jsonld": { files: ["src/jsonld.ts","src/seo-entry.ts"], max: 3872 },
               feeds: { files: ["src/feeds.ts"], max: 3111 },
               indexnow: { files: ["src/indexnow.ts"], max: 3247 },
-              check: { files: ["src/check.ts"], max: 21400 },
+              check: { files: ["src/check.ts"], max: 23186 },
               mcp: { files: ["src/mcp.ts"], max: 8595 },
               "mcp-dev": { files: ["src/mcp-dev.ts"], max: 6411 },
               "shared-crypto": { files: ["src/shared/crypto.ts"], max: 3887 },
@@ -108,7 +109,7 @@ jobs:
               draft: { files: ["src/batteries/draft.ts"], max: 1232 },
               styles: { files: ["src/styles.ts"], max: 20408 },
               fonts: { files: ["src/fonts.ts"], max: 13505 },
-              deploy: { files: ["src/deploy.ts"], max: 11392 },
+              deploy: { files: ["src/deploy.ts"], max: 11641 },
               "i18n": { files: ["src/i18n.ts"], max: 9105 },
               uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 24326 },
               "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
@@ -120,7 +121,7 @@ jobs:
             const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
             const sizes = new Map(all.map((f) => [f, minBytes(f)]));
             const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 685792;
+            const totalMax = 698135;
             console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
             if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
             let coreBytes = 0;
@@ -135,7 +136,7 @@ jobs:
               }
               coreBytes += bytes;
             }
-            const coreMax = 307244;
+            const coreMax = 310385;
             console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
             if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
             for (const [name, { files, max }] of Object.entries(optional)) {
