@@ -22,7 +22,7 @@ import {
   type PersonalLoad,
   type PersonalSlot,
 } from "../core/internal";
-import { runSharedRender } from "../core/request-scope";
+import { clearRequestScope, getRequestScope, runSharedRender } from "../core/request-scope";
 import type { Parts } from "../http/delivery";
 import type { ImageLayout } from "../images/optimize";
 import type { Layout, Page, Site, View } from "../index";
@@ -116,6 +116,7 @@ export async function document(
   build?: DocumentBuild,
   live?: Live,
 ): Promise<DocumentResult> {
+  if (build && getRequestScope()) return clearRequestScope(() => document(root, site, page, manifest, build, live));
   const prep = live?.prepared;
   const config = prep?.config ?? build?.config ?? resolveConfig(site);
   const output = prep ? prep.output : filename(page.path);

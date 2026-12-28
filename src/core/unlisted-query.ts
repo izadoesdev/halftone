@@ -41,6 +41,46 @@ export function attachUnlistedQueryWarning(
   });
 }
 
+const PRIVATE_HEADERS = new Set([
+  "cookie",
+  "authorization",
+  "proxy-authorization",
+  "x-forwarded-for",
+  "x-real-ip",
+  "cf-connecting-ip",
+  "fly-client-ip",
+  "forwarded",
+]);
+
+/** Dev-only: warn once by header name when a shared revalidate render reads a private request header. */
+export function attachPrivateHeaderWarning(request: Request, pathname: string): void {
+  const raw = request.headers;
+  const warnIfPrivate = (name: unknown) => {
+    const lower = String(name).toLowerCase();
+    if (!PRIVATE_HEADERS.has(lower)) return;
+    const dedupeKey = `${pathname}|hdr|${lower}`;
+    if (warnedKeys.has(dedupeKey)) return;
+    warnedKeys.add(dedupeKey);
+    console.warn(
+      `[bloodjet] ${pathname} read private header "${lower}" during a shared revalidate render; it is always empty because revalidate caches one copy across visitors. Move visitor-specific logic into <Personal> or remove revalidate.`,
+    );
+  };
+  const proxy = new Proxy(raw, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      if (prop === "get" || prop === "has") {
+        return (name: string) => {
+          warnIfPrivate(name);
+          return (value as (n: string) => unknown).call(target, name);
+        };
+      }
+      return value.bind(target);
+    },
+  });
+  Object.defineProperty(request, "headers", { value: proxy, configurable: true });
+}
+
 /** Dev-only: parse from canonical URL and warn once only if user code reads a stripped searchParams key. */
 export function resolveDevSearchParams(
   request: Request,

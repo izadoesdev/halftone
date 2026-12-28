@@ -28,6 +28,7 @@ export interface RequestScope {
   draft?: boolean;
   locked?: boolean;
   caching?: boolean;
+  sharedPath?: string;
   publicSent?: boolean;
   sentResponse?: Response;
   onCookieRead?: () => void;
@@ -42,6 +43,7 @@ const sharedRenderStorage = new AsyncLocalStorage<boolean>();
 
 export const isSharedRender = () => Boolean(sharedRenderStorage.getStore() || storage.getStore()?.locked);
 export const runSharedRender = <T>(fn: () => T): T => sharedRenderStorage.run(true, fn);
+export const clearRequestScope = <T>(fn: () => T): T => storage.exit(fn);
 const inFlightAfter = new Set<Promise<void>>();
 
 function need(name: string): RequestScope {
@@ -75,6 +77,12 @@ export const getRequest = () => need("getRequest").request;
 
 export function getClient(): ClientInfo {
   const scope = need("getClient");
+  if (scope.sharedPath) {
+    throw new Error(`${scope.sharedPath} is shared between visitors by revalidate and cannot use client`);
+  }
+  if (scope.caching) {
+    throw new Error("Cannot access client inside cached() — pass only public values in the cache key");
+  }
   if (scope.client) return scope.client;
   const parsed = URL.parse(scope.request.url);
   const proto: "http" | "https" = parsed?.protocol === "https:" ? "https" : "http";
@@ -92,6 +100,9 @@ export function getContext() {
       return getClient();
     },
     get cookies() {
+      if (scope.sharedPath) {
+        throw new Error(`${scope.sharedPath} is shared between visitors by revalidate and cannot use cookies`);
+      }
       if (scope.caching) {
         throw new Error("Cannot access cookies inside cached() — pass only public values in the cache key");
       }

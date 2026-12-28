@@ -183,25 +183,39 @@ export function runSyncRequestScope<T>(
   return out;
 }
 
-function runIsolatedCacheScope<T>(fn: () => T, collector?: PageCacheCollector): T {
+const EMPTY_LOCALS: Record<string, unknown> = Object.freeze({});
+
+function runIsolatedCacheScope<T>(
+  fn: () => T,
+  opts?: {
+    request?: Request;
+    params?: Record<string, string | string[]>;
+    sharedPath?: string;
+    collector?: PageCacheCollector;
+  },
+): T {
   const outer = getRequestScope();
   const isolated: RequestScope = {
-    request: ISOLATED_REQUEST,
-    locals: {},
+    request: opts?.request ?? ISOLATED_REQUEST,
+    locals: EMPTY_LOCALS,
+    params: opts?.params,
     dedupe: new Map(),
     after: [],
     locked: true,
     caching: true,
-    collect: collector ?? outer?.collect,
+    sharedPath: opts?.sharedPath,
+    collect: opts?.collector ?? outer?.collect,
     cacheEvents: outer?.cacheEvents,
   };
   return runInScope(isolated, fn);
 }
 
-export async function runPageScope<T>(fn: () => Promise<T>): Promise<{ value: T; collector: PageCacheCollector }> {
+export function runPageScope<T>(
+  opts: { request: Request; params?: Record<string, string | string[]>; sharedPath: string },
+  fn: (collector: PageCacheCollector) => Promise<T>,
+): Promise<T> {
   const collector: PageCacheCollector = { tags: new Set(), gens: new Map() };
-  const value = await runIsolatedCacheScope(fn, collector);
-  return { value, collector };
+  return runIsolatedCacheScope(() => fn(collector), { ...opts, collector });
 }
 
 function serializePlainJson(value: unknown, sortKeys = false): string {

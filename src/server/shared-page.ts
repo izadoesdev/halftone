@@ -1,6 +1,6 @@
 import { visitorResponse } from "./status";
 import { EMPTY_PARAMS } from "../core/page-context";
-import { attachUnlistedQueryWarning } from "../core/unlisted-query";
+import { attachPrivateHeaderWarning, attachUnlistedQueryWarning } from "../core/unlisted-query";
 import {
   buildCdnHeaders,
   type CacheEntry,
@@ -18,7 +18,6 @@ import {
 } from "../batteries/cache";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { asset, privatePage, setHeaders, uncached } from "../http/delivery";
-import { runSharedRender } from "../core/request-scope";
 import type { View } from "../index";
 import type { PersonalRenderer } from "../render/document";
 import {
@@ -323,56 +322,64 @@ export function shared(
       [pathTag, ...baseTags],
       async (hasStale) => {
         const anonReq = new Request(anonUrl);
-        if (dev && unlisted.length > 0) attachUnlistedQueryWarning(anonReq, anonUrl, pathname, unlisted);
-        const { value: reply, collector } = await runPageScope(() => render(anonReq, params));
-        const status = reply instanceof Response ? reply.status : (reply.status ?? 200);
-        if (hasStale && status >= 500) throw new Error(`Shared page refresh returned HTTP ${status}`);
-        if (reply instanceof Response) return bypassPair((r) => visitorResponse(reply, r), `status-${status}`);
-        if (status !== 200) {
-          const stripped = await stripAgentOnly((await page(reply, anonReq, params)).html);
-          return bypassPair((r) => privatePage(r, { html: stripped }, reply.status, reply.headers), `status-${status}`);
+        if (dev) {
+          attachPrivateHeaderWarning(anonReq, pathname);
+          if (unlisted.length > 0) attachUnlistedQueryWarning(anonReq, anonUrl, pathname, unlisted);
         }
+        return runPageScope({ request: anonReq, params, sharedPath: routePattern ?? pathname }, async (collector) => {
+          const reply = await render(anonReq, params);
+          const status = reply instanceof Response ? reply.status : (reply.status ?? 200);
+          if (hasStale && status >= 500) throw new Error(`Shared page refresh returned HTTP ${status}`);
+          if (reply instanceof Response) return bypassPair((r) => visitorResponse(reply, r), `status-${status}`);
+          if (status !== 200) {
+            const stripped = await stripAgentOnly((await page(reply, anonReq, params)).html);
+            return bypassPair(
+              (r) => privatePage(r, { html: stripped }, reply.status, reply.headers),
+              `status-${status}`,
+            );
+          }
 
-        const rh = reply.headers ? new Headers(reply.headers) : undefined;
-        if (rh?.has("Set-Cookie")) throw new Error(NO_COOKIE_ERR);
-        let doc: { html: string; personal?: PersonalRenderer };
-        try {
-          doc = await runSharedRender(() => page(reply, anonReq, params));
-        } catch (cause) {
-          const ctrl = toControlFlow?.(cause);
-          if (ctrl) return bypassPair((r) => visitorResponse(ctrl, r), "control-flow");
-          throw cause;
-        }
-        const cleanHtml = await stripAgentOnly(doc.html);
-        if (rh && isPrivateHeaders(rh)) {
-          return bypassPair((r) => privatePage(r, { html: cleanHtml }, 200, reply.headers), "private-header");
-        }
+          const rh = reply.headers ? new Headers(reply.headers) : undefined;
+          if (rh?.has("Set-Cookie")) throw new Error(NO_COOKIE_ERR);
+          let doc: { html: string; personal?: PersonalRenderer };
+          try {
+            doc = await page(reply, anonReq, params);
+          } catch (cause) {
+            const ctrl = toControlFlow?.(cause);
+            if (ctrl) return bypassPair((r) => visitorResponse(ctrl, r), "control-flow");
+            throw cause;
+          }
+          const cleanHtml = await stripAgentOnly(doc.html);
+          if (rh && isPrivateHeaders(rh)) {
+            return bypassPair((r) => privatePage(r, { html: cleanHtml }, 200, reply.headers), "private-header");
+          }
 
-        const ttl = collector.minTtl !== undefined ? Math.min(seconds, collector.minTtl) : seconds;
-        const swr = optSwr ?? Math.max(ttl, 86400);
-        const userTags = [...new Set([...staticTags, ...collector.tags])];
-        const cdn = buildCdnHeaders(ttl, swr, userTags, cacheQuery);
-        const { stored, mdText, twinPath } = await buildStored(
-          reply,
-          doc.html,
-          cleanHtml,
-          pathname,
-          params,
-          config,
-          opts,
-          cdn,
-        );
-        const raw = JSON.stringify(stored);
-        const pair = await buildPair(store, key, raw);
-        if (doc.personal) attachPersonal(pair, doc.personal, opts, config, reply.headers, mdText, twinPath);
-        return {
-          raw,
-          value: pair,
-          tags: [pathTag, ...userTags.map((t) => `u:${t}`)],
-          ttlMs: ttl * 1000,
-          swrMs: swr * 1000,
-          gens: collector.gens,
-        };
+          const ttl = collector.minTtl !== undefined ? Math.min(seconds, collector.minTtl) : seconds;
+          const swr = optSwr ?? Math.max(ttl, 86400);
+          const userTags = [...new Set([...staticTags, ...collector.tags])];
+          const cdn = buildCdnHeaders(ttl, swr, userTags, cacheQuery);
+          const { stored, mdText, twinPath } = await buildStored(
+            reply,
+            doc.html,
+            cleanHtml,
+            pathname,
+            params,
+            config,
+            opts,
+            cdn,
+          );
+          const raw = JSON.stringify(stored);
+          const pair = await buildPair(store, key, raw);
+          if (doc.personal) attachPersonal(pair, doc.personal, opts, config, reply.headers, mdText, twinPath);
+          return {
+            raw,
+            value: pair,
+            tags: [pathTag, ...userTags.map((t) => `u:${t}`)],
+            ttlMs: ttl * 1000,
+            swrMs: swr * 1000,
+            gens: collector.gens,
+          };
+        });
       },
       (raw) => buildPair(store, key, raw),
       (resolved, outcome, reason, ttlMs, ageMs, entry) => {
