@@ -35,8 +35,9 @@ export function encodeProps(
     if (v instanceof URL) return tag("L", v.href);
     if (v instanceof RegExp) return tag("R", [v.source, v.flags]);
     if (v instanceof Uint8Array) return tag("U", Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64"));
-    if (seen.has(v)) fail(path, key, "contains a circular reference");
-    seen.add(v);
+    const obj = v as object;
+    if (seen.has(obj)) fail(path, key, "contains a circular reference");
+    seen.add(obj);
     try {
       if (Array.isArray(v)) return Array.from({ length: v.length }, (_, i) => enc(v[i], `${key}[${i}]`));
       if (v instanceof Map)
@@ -60,7 +61,7 @@ export function encodeProps(
       }
       return hasTag ? tag("O", out) : out;
     } finally {
-      seen.delete(v);
+      seen.delete(obj);
     }
   }
 

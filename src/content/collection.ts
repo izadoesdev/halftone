@@ -300,7 +300,7 @@ async function validateData<T>(
     }
   }
   const res = await schema["~standard"].validate(raw);
-  if (!res.issues) return res.value;
+  if (!res.issues && "value" in res) return res.value;
   const errors: Record<string, string[]> = {};
   const formErrors: string[] = [];
   for (const issue of res.issues) {

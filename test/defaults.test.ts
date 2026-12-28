@@ -1025,3 +1025,48 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
     expect(JSON.parse(probe.stdout.toString().trim())).toEqual([]);
   });
 });
+
+test("Round 5: all bloodjet package.json exports type-check cleanly when user tsconfig has strict: false", async () => {
+  const dir = mkdtempSync(join(import.meta.dir, ".r5-strict-false-"));
+  try {
+    const pkg = (await Bun.file(join(import.meta.dir, "../package.json")).json()) as {
+      exports: Record<string, string>;
+    };
+    const paths: Record<string, string[]> = {};
+    const imports: string[] = [];
+    let i = 0;
+    for (const [k, v] of Object.entries(pkg.exports)) {
+      if (typeof v !== "string" || (!v.endsWith(".ts") && !v.endsWith(".tsx"))) continue;
+      const spec = k === "." ? "bloodjet" : "bloodjet/" + k.slice(2);
+      paths[spec] = [join(import.meta.dir, "..", v.slice(2))];
+      imports.push(`import * as m${i++} from ${JSON.stringify(spec)}; void m${i - 1};`);
+    }
+    await Bun.write(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2022",
+          module: "esnext",
+          moduleResolution: "bundler",
+          jsx: "react-jsx",
+          jsxImportSource: "preact",
+          noEmit: true,
+          skipLibCheck: true,
+          strict: false,
+          types: ["bun"],
+          paths,
+        },
+        include: ["all.tsx"],
+      }),
+    );
+    await Bun.write(join(dir, "all.tsx"), imports.join("\n") + "\n");
+    const tc = Bun.spawnSync([process.execPath, "check", "--no-script", "--no-pretty"], {
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(tc.exitCode, tc.stdout.toString() + tc.stderr.toString()).toBe(0);
+  } finally {
+    rmSafe(dir);
+  }
+});

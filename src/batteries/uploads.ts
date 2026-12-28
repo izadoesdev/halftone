@@ -208,7 +208,8 @@ export function createUploader(options: UploaderOptions) {
           done = true;
           break;
         }
-        head = head.length ? Buffer.concat([head, n.value]) : n.value;
+        const chunk = n.value as Uint8Array;
+        head = head.length ? Buffer.concat([head, chunk]) : chunk;
       }
       if (!head.length) fail(400, "EMPTY_FILE", "Upload body is empty");
       const mime = detectMime(head.subarray(0, PEEK));

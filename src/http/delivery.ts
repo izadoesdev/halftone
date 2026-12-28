@@ -235,9 +235,9 @@ export function privateMarkdown(req: Request, markdown: string, status = 200, ex
   const ae = req.headers.get("accept-encoding");
   const format =
     markdown.length >= 512
-      ? choose(ae, "identity", undefined, "gzip")
+      ? choose<"identity" | "gzip">(ae, "identity", undefined, "gzip")
       : ae?.includes(";")
-        ? choose(ae, "identity")
+        ? choose<"identity" | "gzip">(ae, "identity")
         : "identity";
   if (!format) return unacceptable();
   if (format === "gzip") {
@@ -259,9 +259,9 @@ export function privatePage(
   const ae = req.headers.get("accept-encoding");
   const canGzip = parts !== undefined || html.length >= 512;
   const format = canGzip
-    ? choose(ae, "identity", undefined, "gzip")
+    ? choose<"identity" | "gzip">(ae, "identity", undefined, "gzip")
     : ae && ae.includes(";")
-      ? choose(ae, "identity")
+      ? choose<"identity" | "gzip">(ae, "identity")
       : "identity";
   if (!format) return unacceptable();
   const gzip = format === "gzip";

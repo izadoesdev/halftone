@@ -188,14 +188,14 @@ export function defineEnv<
         continue;
       }
       if (result && "then" in result) die(`Async env "${k}"`);
-      if (result.issues) {
+      if ("issues" in result && result.issues) {
         if (!raw) {
           if (srv && defer) defd = true;
           else miss.push(k);
         } else
           bad[k] = result.issues.length ? result.issues.map((i) => scrub(i.message || "invalid", raw)) : ["invalid"];
         if (!defd) continue;
-      } else val = result.value;
+      } else if ("value" in result) val = result.value;
       if (srv) {
         Object.defineProperty(env, k, {
           enumerable: true,

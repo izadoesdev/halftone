@@ -387,23 +387,21 @@ type ImageProps =
 /** Responsive image (local build-time or remote on-demand/CDN). Use priority for the LCP image. */
 export function Image({ src, alt, priority, widths, layout, placeholder, quality, ...props }: ImageProps) {
   if ((props as any).fill !== undefined) throw new Error('<Image>: use layout="full-width"');
-  if (src[0] === "/" && src[1] !== "/") src = `./public${src}` as typeof src;
-  const remote = !src.startsWith("./");
-  return (
-    <img
-      {...props}
-      src={src}
-      alt={alt}
-      loading={priority ? "eager" : (props.loading ?? "lazy")}
-      fetchpriority={priority ? "high" : props.fetchpriority}
-      data-avif={remote ? undefined : ""}
-      data-remote={remote ? "" : undefined}
-      data-widths={widths?.join(" ")}
-      data-layout={layout}
-      data-placeholder={placeholder}
-      data-quality={quality}
-    />
-  );
+  const resolved: string = src[0] === "/" && src[1] !== "/" ? `./public${src}` : src;
+  const remote = !resolved.startsWith("./");
+  return h("img", {
+    ...(props as Record<string, unknown>),
+    src: resolved,
+    alt,
+    loading: priority ? "eager" : (props.loading ?? "lazy"),
+    fetchpriority: priority ? "high" : props.fetchpriority,
+    "data-avif": remote ? undefined : "",
+    "data-remote": remote ? "" : undefined,
+    "data-widths": widths?.join(" "),
+    "data-layout": layout,
+    "data-placeholder": placeholder,
+    "data-quality": quality,
+  });
 }
 
 /** The same responsive hint as a priority Image, usable inside an inert template. */

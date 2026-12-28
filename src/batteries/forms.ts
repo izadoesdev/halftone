@@ -135,7 +135,7 @@ async function validate<S extends Validator>(
       : { ok: true, data: out as Out<S> };
   }
   const result = await schema["~standard"].validate(input);
-  if (!result.issues) return { ok: true, data: result.value as Out<S> };
+  if (!result.issues && "value" in result) return { ok: true, data: result.value as Out<S> };
   const errors: Record<string, string[]> = {};
   const formErrors: string[] = [];
   for (const issue of result.issues) {
