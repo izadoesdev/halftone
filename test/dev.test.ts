@@ -526,13 +526,21 @@ test("liveReload patches body/title in-place without reload and falls back when 
   await fast.notify({ id: "b4", pub: 0 });
   expect(fast.reloads).toBe(1);
 
-  // 3. Fallback to full reload when page contains a hydrated island and body HTML changes.
+  // 3. Preserve hydrated island DOM node when only surrounding body HTML changes; reload when island props change.
   let islandHtml =
-    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Island</title><script type="module" src="/_bloodjet/dev.js"></script></head><body><div data-island="0"><button>1</button></div><p>Old</p></body></html>';
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Island</title>' +
+    '<script type="module" src="/_bloodjet/dev.js"></script></head><body>' +
+    `<div data-island="0" data-props='{"n":1}'><button>1</button></div><p>Old</p></body></html>`;
   const withIsland = runHarness(islandHtml, "i1", () => islandHtml);
   await withIsland.notify({ id: "i1", pub: 0 });
+  const mountedIsland = withIsland.doc.body.querySelector("[data-island]");
   islandHtml = islandHtml.replace("<p>Old</p>", "<p>New</p>");
   await withIsland.notify({ id: "i2", pub: 0 });
+  expect(withIsland.reloads).toBe(0);
+  expect(withIsland.doc.body.querySelector("[data-island]")).toBe(mountedIsland);
+  expect(withIsland.doc.body.outerHTML).toContain("<p>New</p>");
+  islandHtml = islandHtml.replace("data-props='{\"n\":1}'", "data-props='{\"n\":2}'");
+  await withIsland.notify({ id: "i3", pub: 0 });
   expect(withIsland.reloads).toBe(1);
 
   // 4. Fallback to full reload when recovering from a development error page.

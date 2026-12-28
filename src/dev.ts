@@ -1,6 +1,7 @@
 import { type BigIntStats, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { createBuildCache } from "./build";
+import { createBuildCache, rebuildStyle } from "./build";
+import { refreshBundle } from "./refresh";
 import type { ObservabilityRuntime } from "./batteries/observability";
 import type { Middleware, RealtimeServer, Site } from "./index";
 import { match, type Route } from "./live";
@@ -30,7 +31,10 @@ export function inputChanges(root: string, getDistDir?: () => string) {
     }
   };
 
-  return () => {
+  const hinted = new Set<string>();
+  const poll = () => {
+    for (const p of hinted) changed.add(p);
+    hinted.clear();
     const distPath = (getDistDir ? resolve(root, getDistDir()) : resolve(root, "dist")).replaceAll("\\", "/");
     for (const [path, input] of inputs) {
       const current = statSync(path, { bigint: true, throwIfNoEntry: false }),
@@ -105,6 +109,8 @@ export function inputChanges(root: string, getDistDir?: () => string) {
     changed = new Set<string>();
     return updates;
   };
+  poll.touch = (path: string) => hinted.add(path);
+  return poll;
 }
 
 export type Snapshot = {
@@ -128,8 +134,31 @@ export type Snapshot = {
   imageHandler?: (req: Request) => Promise<Response>;
   observability?: Site["observability"];
   navigation: boolean;
+  css?: [string, string, string?][];
+  hmr?: [string, string][];
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
+
+async function rewriteHtmlUrls(files: Files, swaps: [string, string][]): Promise<Files> {
+  if (!swaps.length) return files;
+  const next: Files = new Map(files);
+  const htmlKeys: string[] = [];
+  for (const key of files.keys()) if (key.endsWith(".html")) htmlKeys.push(key);
+  await Promise.all(
+    htmlKeys.map(async (key) => {
+      const blob = files.get(key)!;
+      const text = await blob.text();
+      let updated = text;
+      for (const [oldUrl, newUrl] of swaps) {
+        if (updated.includes(oldUrl)) updated = updated.replaceAll(oldUrl, newUrl);
+      }
+      if (updated !== text) {
+        next.set(key, new Blob([updated], { type: blob.type || "text/html;charset=utf-8" }));
+      }
+    }),
+  );
+  return next;
+}
 
 export function devSite(
   root: string,
@@ -145,14 +174,208 @@ export function devSite(
   let valid = false;
   let pub = 0;
   let publicTouched = false;
+  let ssrDirty = false;
+  let closed = false;
+  const ssrDirtyFiles = new Set<string>();
+  const cssSwaps: [string, string][] = [];
   const poll = inputChanges(root, () => distDir);
-  let current: Snapshot | undefined, pending: Promise<Snapshot> | undefined, failure: { error: unknown } | undefined;
+  let current: Snapshot | undefined;
+  let pending: Promise<Snapshot> | undefined;
+  let failure: { error: unknown } | undefined;
+  const prefix = root.endsWith("/") ? root : root + "/";
 
-  async function refresh(retry: boolean) {
+  const keepPrevious = (key: string, blob: Blob) => {
+    previous.delete(key);
+    previous.set(key, blob);
+    while (previous.size > 32) {
+      const oldest = previous.keys().next().value;
+      if (oldest === undefined) break;
+      previous.delete(oldest);
+    }
+  };
+
+  const formatChanged = (paths: Iterable<string>) => {
+    const list: string[] = [];
+    for (const path of paths) {
+      if (path === root) continue;
+      list.push(path.startsWith(prefix) ? path.slice(prefix.length) : path);
+    }
+    return list.sort();
+  };
+
+  const normPath = (p: string) => p.replaceAll("\\", "/");
+
+  async function tryCssFastPath(changed: Set<string>, started: number): Promise<Snapshot | undefined> {
+    if (!current || !cache.styleEntries.size) return;
+    const files = [...changed].filter((p) => p !== root).map(normPath);
+    if (!files.length || files.some((f) => !f.endsWith(".css"))) return;
+
+    const affected: NonNullable<ReturnType<typeof cache.styleEntries.get>>[] = [];
+    for (const meta of cache.styleEntries.values()) {
+      if (files.some((f) => meta.inputs.has(f))) affected.push(meta);
+    }
+    if (!affected.length) return;
+    for (const f of files) {
+      if (!affected.some((m) => m.inputs.has(f))) return;
+    }
+
+    const pairs: [string, string, string?][] = [];
+    const nextFiles: Files = new Map(current.files);
+    for (const meta of affected) {
+      const built = await rebuildStyle(meta, root);
+      if (closed || !current) return;
+      const firstBlob = built.files.values().next().value;
+      const inlineCss = firstBlob && firstBlob.size <= 65_536 ? await firstBlob.text() : undefined;
+      const oldUrl = meta.url;
+      const newUrl = built.urls[0];
+      if (oldUrl !== newUrl) {
+        const oldLocal = oldUrl.slice(current.config.basePath.length);
+        const oldBlob = current.files.get(oldLocal);
+        if (oldBlob) {
+          keepPrevious(oldLocal, oldBlob);
+          nextFiles.delete(oldLocal);
+        }
+        const oldMap = current.files.get(`${oldLocal}.map`);
+        if (oldMap) {
+          keepPrevious(`${oldLocal}.map`, oldMap);
+          nextFiles.delete(`${oldLocal}.map`);
+        }
+        pairs.push([oldUrl, newUrl, inlineCss]);
+        cssSwaps.push([oldUrl, newUrl]);
+      }
+      for (const [url, blob] of built.files) nextFiles.set(url, blob);
+      cache.bundles.set(meta.entry, built);
+      meta.url = newUrl;
+      meta.inputs = built.inputs;
+    }
+    current = {
+      ...current,
+      id: Bun.randomUUIDv7(),
+      files: nextFiles,
+      css: pairs.length ? pairs : undefined,
+      hmr: undefined,
+    };
+    onBuild?.({ ms: Math.round(performance.now() - started), changed: formatChanged(changed), initial: false });
+    return current;
+  }
+
+  async function tryIslandFastPath(changed: Set<string>, started: number): Promise<Snapshot | undefined> {
+    if (!current || !cache.refresh || !cache.refreshEntries.size) return;
+    const files = [...changed].filter((p) => p !== root).map(normPath);
+    if (!files.length) return;
+    const isCode = (p: string) => /\.(?:[cm]?[jt]sx?|css)$/.test(p);
+    if (files.some((f) => !isCode(f) || statSync(f, { throwIfNoEntry: false })?.isDirectory())) return;
+    const siteTsx = normPath(resolve(root, "site.tsx"));
+    const siteTs = normPath(resolve(root, "site.ts"));
+    if (files.some((f) => f === siteTsx || f === siteTs)) return;
+    if (files.some((f) => f.includes("/routes/") || f.endsWith("/routes"))) return;
+    if (files.some((f) => cache.styleEntries.has(f) || cache.pageInputs.has(f))) return;
+
+    const affected: NonNullable<ReturnType<typeof cache.refreshEntries.get>>[] = [];
+    for (const meta of cache.refreshEntries.values()) {
+      if (files.some((f) => meta.inputs.has(f))) affected.push(meta);
+    }
+    if (!affected.length) return;
+    for (const f of files) {
+      if (!affected.some((m) => m.inputs.has(f))) return;
+    }
+
+    const hmrPairs: [string, string][] = [];
+    const cssPairs: [string, string, string?][] = [];
+    const nextFiles: Files = new Map(current.files);
+    for (const meta of affected) {
+      const built = await refreshBundle(
+        root,
+        meta.entry,
+        meta.assets,
+        meta.clients,
+        cache.refresh,
+        meta.publicDefines,
+        meta.plugins,
+      );
+      if (closed || !current) return;
+      const newJs = built.urls.find((u) => u.endsWith(".js"));
+      if (!newJs) return;
+      const newCss = built.urls.find((u) => u.endsWith(".css"));
+      if (newJs !== meta.url) {
+        const oldBlob = current.files.get(meta.url);
+        if (oldBlob) {
+          keepPrevious(meta.url, oldBlob);
+          nextFiles.delete(meta.url);
+        }
+        hmrPairs.push([meta.url, newJs]);
+      }
+      if (meta.css && newCss && newCss !== meta.css) {
+        const oldCssBlob = current.files.get(meta.css);
+        if (oldCssBlob) {
+          keepPrevious(meta.css, oldCssBlob);
+          nextFiles.delete(meta.css);
+        }
+        const newCssBlob = built.files.get(newCss);
+        const inline = newCssBlob && newCssBlob.size <= 65_536 ? await newCssBlob.text() : undefined;
+        cssPairs.push([meta.css, newCss, inline]);
+      }
+      for (const [url, blob] of built.files) nextFiles.set(url, blob);
+      cache.bundles.set(meta.key, built);
+      meta.url = newJs;
+      meta.css = newCss;
+      meta.inputs = built.inputs;
+    }
+
+    ssrDirty = true;
+    for (const file of files) ssrDirtyFiles.add(file);
+    current = {
+      ...current,
+      id: Bun.randomUUIDv7(),
+      files: nextFiles,
+      hmr: hmrPairs.length ? hmrPairs : undefined,
+      css: cssPairs.length ? cssPairs : undefined,
+    };
+    onBuild?.({ ms: Math.round(performance.now() - started), changed: formatChanged(changed), initial: false });
+    return current;
+  }
+
+  async function refresh(retry: boolean, allowFastPath: boolean) {
+    if (closed && current) return current;
     let changed = poll();
-    if (valid && current && !changed.size) return current;
+    if (!allowFastPath && cssSwaps.length && current && !changed.size && !ssrDirty) {
+      const swaps = cssSwaps.splice(0);
+      const updatedFiles = await rewriteHtmlUrls(current.files, swaps);
+      for (const [key, entry] of cache.pages) {
+        const blob = updatedFiles.get(key);
+        if (blob) cache.pages.set(key, { ...entry, blob });
+      }
+      current = { ...current, files: updatedFiles, css: undefined, hmr: undefined };
+      return current;
+    }
+    const forceSsrFlush = !allowFastPath && ssrDirty;
+    if (valid && current && !changed.size && !forceSsrFlush) return current;
     if (failure && !changed.size && !retry) throw failure.error;
     failure = undefined;
+    const started = performance.now();
+
+    if (allowFastPath && valid && current && changed.size) {
+      try {
+        const fastCss = await tryCssFastPath(changed, started);
+        if (fastCss) return fastCss;
+        const fastIsland = await tryIslandFastPath(changed, started);
+        if (fastIsland) return fastIsland;
+      } catch (error) {
+        valid = false;
+        ssrDirty = true;
+        for (const file of changed) ssrDirtyFiles.add(file);
+        failure = { error };
+        throw error;
+      }
+    }
+
+    cssSwaps.length = 0;
+    const pendingSsr = ssrDirty ? new Set(ssrDirtyFiles) : undefined;
+    if (ssrDirty) {
+      ssrDirty = false;
+      ssrDirtyFiles.clear();
+    }
+
     const normRoot = root.replaceAll("\\", "/");
     const isPublic = (path: string) => {
       const p = path.replaceAll("\\", "/");
@@ -160,8 +383,6 @@ export function devSite(
     };
     const initial = !current;
     const edited = new Set<string>();
-    const prefix = root.endsWith("/") ? root : root + "/";
-    const started = performance.now();
 
     for (let attempt = 0; attempt < 3; attempt++) {
       for (const path of changed) {
@@ -173,7 +394,11 @@ export function devSite(
         const { compile } = await graph.import<typeof import("./build")>(import.meta.dir + "/build.tsx");
         const { loadSite } = await graph.import<typeof import("./render")>(import.meta.dir + "/render.tsx");
         const { serverRoutes } = await graph.import<typeof import("./live")>(import.meta.dir + "/live.ts");
-        const files = await graph.run(compile, root, { cache, changed: valid ? changed : undefined });
+        const files = await graph.run(compile, root, {
+          cache,
+          changed: valid ? changed : undefined,
+          ssrChanged: valid ? pendingSsr : undefined,
+        });
         const {
           config,
           rules,
@@ -258,8 +483,9 @@ export function devSite(
         return current?.files.get(path) ?? previous.get(path);
     },
     build: () => (failure ? "" : (current?.id ?? "")),
-    load: () => (pending ??= refresh(true).finally(() => (pending = undefined))),
-    check: () => (pending ??= refresh(false).finally(() => (pending = undefined))),
+    load: () => (pending ??= refresh(true, false).finally(() => (pending = undefined))),
+    touch: (path: string) => poll.touch(resolve(root, path)),
+    check: () => (pending ??= refresh(false, true).finally(() => (pending = undefined))),
     render(snapshot: Snapshot, path: string, req: Request, client?: ClientInfo) {
       const found = match(snapshot.routes, path);
       const dec = path.includes("%") ? decodePathname(path) : null;
@@ -282,7 +508,7 @@ export function devSite(
         if (finished) return;
         finished = true;
         snapshot.rendering--;
-        if (!snapshot.rendering && snapshot !== current) snapshot.graph.dispose();
+        if (!snapshot.rendering && snapshot.graph !== current?.graph) snapshot.graph.dispose();
       };
       return snapshot.graph
         .run(async () => handler(req, found.params, undefined, client))
@@ -302,6 +528,7 @@ export function devSite(
         );
     },
     close() {
+      closed = true;
       session.dispose();
       current = undefined;
       pending = undefined;
@@ -399,19 +626,28 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   }
   if (failed !== undefined) styleError(document.querySelector("pre")!);
 
+  const styleHref = (el: Element) => el.getAttribute("href") ?? el.getAttribute("data-bloodjet-live-css") ?? "";
   const styles = (root: Element) => [
-    ...root.querySelectorAll<HTMLLinkElement | HTMLStyleElement>(
-      `link[rel="stylesheet"][href^="${assetBase}"],style[data-bloodjet-css]`,
+    ...root.querySelectorAll<HTMLElement>(
+      `link[rel="stylesheet"][href^="${assetBase}"],` +
+        `style[data-bloodjet-live-css^="${assetBase}"],style[data-bloodjet-css]`,
     ),
   ];
-  function blankStyleNode(el: HTMLLinkElement | HTMLStyleElement) {
-    if (el.tagName === "STYLE") {
+  const isInlinedStyle = (el: Element) => el.tagName.toLowerCase() === "style" && el.hasAttribute("data-bloodjet-css");
+  const blankStyleNode = (el: Element) => {
+    if (isInlinedStyle(el)) {
       el.textContent = "";
       el.setAttribute("data-bloodjet-css", "");
+    } else if (el.tagName.toLowerCase() === "style") {
+      const link = document.createElement("link");
+      link.setAttribute("rel", "stylesheet");
+      link.setAttribute("href", "");
+      el.after(link);
+      el.remove();
     } else {
-      (el as HTMLLinkElement).href = "";
+      el.setAttribute("href", "");
     }
-  }
+  };
   const hasPublicStyle = () => !!page.querySelector(`link[rel="stylesheet"][href^="/"]:not([href^="${assetBase}"])`);
   const entryEl = (root: Element) =>
     [
@@ -423,12 +659,44 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       .map((attr) => `${attr.name}=${attr.value}`)
       .sort()
       .join("\0");
+  const islandSig = (el: Element) => {
+    const id = el.getAttribute("data-island") ?? "";
+    const enh = el.getAttribute("data-e") ?? "";
+    const scope = el.getAttribute("data-scope") ?? "";
+    const props = el.getAttribute("data-props") ?? "";
+    return `${id}\0${enh}\0${scope}\0${props}`;
+  };
+  const propsBagsSig = (root: Element) =>
+    [...root.querySelectorAll("template[data-bj-p]")]
+      .map((el) => `${el.getAttribute("data-bj-p") ?? ""}=${el.getAttribute("data-props") ?? ""}`)
+      .sort()
+      .join("\0");
 
-  function outline(r: HTMLElement) {
-    const copy = r.cloneNode(true) as HTMLElement;
-    for (const el of copy.querySelectorAll("[data-island],[data-bj-p],noscript")) {
+  type MarkerRange = { key: string; start: Comment; end: Comment };
+  function topMarkerRanges(root: Element): MarkerRange[] {
+    if (typeof document.createTreeWalker !== "function") return [];
+    const walker = document.createTreeWalker(root, 128);
+    const ranges: MarkerRange[] = [];
+    const stack: Comment[] = [];
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      const text = (node as Comment).data;
+      if (text.startsWith("$i:")) {
+        stack.push(node as Comment);
+      } else if (text === "/$i" && stack.length) {
+        const start = stack.pop()!;
+        if (!stack.length && start.parentNode === node.parentNode) {
+          ranges.push({ key: start.data, start, end: node as Comment });
+        }
+      }
+    }
+    return ranges;
+  }
+
+  function outline(root: HTMLElement) {
+    const copy = root.cloneNode(true) as HTMLElement;
+    for (const el of copy.querySelectorAll("[data-island],[data-e],[data-bj-p],noscript")) {
       el.textContent = "";
-      el.removeAttribute("data-props");
     }
     if (typeof document.createTreeWalker === "function") {
       const walker = document.createTreeWalker(copy, 128);
@@ -449,34 +717,134 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     for (const el of copy.querySelectorAll('link[rel="modulepreload"]')) el.remove();
     return copy.outerHTML;
   }
-  const headOutline = (r: HTMLElement) => {
-    const head = r.querySelector("head");
+
+  function headOutline(root: HTMLElement) {
+    const head = root.querySelector("head");
     if (!head) return "";
     const copy = head.cloneNode(true) as HTMLElement;
-    for (const el of copy.querySelectorAll("title")) el.remove();
+    for (const el of copy.querySelectorAll('title,link[rel="modulepreload"]')) el.remove();
     for (const el of styles(copy)) blankStyleNode(el);
-    return copy.outerHTML;
-  };
-
-  function patchBody(before: HTMLElement, after: HTMLElement) {
-    const nextBody = after.querySelector("body");
-    if (
-      !nextBody ||
-      !document.body ||
-      attrSignature(before) !== attrSignature(after) ||
-      headOutline(before) !== headOutline(after)
-    )
-      return false;
-    if (
-      page.querySelector("[data-island],[data-bj-p]") ||
-      after.querySelector("[data-island],[data-bj-p]") ||
-      document.body.querySelector("script") ||
-      nextBody.querySelector("script")
-    ) {
-      return false;
+    for (const el of copy.querySelectorAll(`script[type="module"][src^="${assetBase}"]`)) {
+      if (!el.getAttribute("src")?.endsWith("/dev.js")) el.setAttribute("src", "");
     }
+    for (const el of copy.querySelectorAll("meta[content]")) {
+      if (el.hasAttribute("name") || el.hasAttribute("property")) el.setAttribute("content", "");
+    }
+    return copy.outerHTML;
+  }
+
+  function staticOutline(root: HTMLElement) {
+    const body = root.querySelector("body");
+    if (!body) return "";
+    const copy = body.cloneNode(true) as HTMLElement;
+    copy.querySelector("#bloodjet-error")?.remove();
+    for (const el of copy.querySelectorAll('[aria-live="polite"][role="status"]')) el.remove();
+    for (const el of copy.querySelectorAll("[data-bj-p]")) el.remove();
+    for (const el of copy.querySelectorAll("[data-island],[data-e],noscript")) el.textContent = "";
+    for (const el of copy.querySelectorAll("details,dialog")) el.removeAttribute("open");
+    if (typeof document.createTreeWalker === "function") {
+      const walker = document.createTreeWalker(copy, 128);
+      const ranges: [Node, Node][] = [];
+      const stack: Node[] = [];
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const text = (node as Comment).data;
+        if (text.startsWith("$i:")) stack.push(node);
+        else if (text === "/$i" && stack.length) ranges.push([stack.pop()!, node]);
+      }
+      for (const [start, end] of ranges) {
+        while (start.nextSibling && start.nextSibling !== end) start.nextSibling.remove();
+      }
+    }
+    return copy.outerHTML;
+  }
+
+  function swapLink(link: HTMLElement, href: string, inlineCss?: string) {
+    if (styleHref(link) === href) return;
+    const nonce = link.getAttribute("nonce") || page.querySelector("[nonce]")?.getAttribute("nonce") || "";
+    const hasMetaCsp = !!page.querySelector('meta[http-equiv="Content-Security-Policy"]');
+    if (inlineCss !== undefined && (nonce || !hasMetaCsp)) {
+      const style = document.createElement("style");
+      style.setAttribute("data-bloodjet-live-css", href);
+      if (nonce) style.setAttribute("nonce", nonce);
+      style.textContent = inlineCss;
+      link.after(style);
+      link.remove();
+      return;
+    }
+    const fresh = document.createElement("link") as HTMLLinkElement;
+    fresh.setAttribute("rel", "stylesheet");
+    if (nonce) fresh.setAttribute("nonce", nonce);
+    fresh.onload = () => link.remove();
+    fresh.onerror = () => fresh.remove();
+    fresh.setAttribute("href", href);
+    link.after(fresh);
+  }
+
+  /** Patch static body HTML in place, preserving hydrated [data-island] and comment-marker islands. */
+  function patchBody(before: HTMLElement, after: HTMLElement): string | null {
+    const nextBody = after.querySelector("body");
+    if (!nextBody || !document.body) return "document body changed";
+    if (attrSignature(before) !== attrSignature(after)) return "html attributes changed";
+    if (headOutline(before) !== headOutline(after)) return "head elements changed";
+    if (document.body.querySelector("script") || nextBody.querySelector("script")) {
+      return "inline body script changed";
+    }
+
+    // 1. Match legacy [data-island] wrappers.
+    const liveIslands = [...document.body.querySelectorAll<HTMLElement>("[data-island],[data-e]")];
+    const nextIslands = [...nextBody.querySelectorAll<HTMLElement>("[data-island],[data-e]")];
+    if (liveIslands.length !== nextIslands.length) return "island count changed";
+    const liveBuckets = new Map<string, HTMLElement[]>();
+    for (const el of liveIslands) {
+      const sig = islandSig(el);
+      let list = liveBuckets.get(sig);
+      if (!list) liveBuckets.set(sig, (list = []));
+      list.push(el);
+    }
+    const matchedEl = new Map<HTMLElement, HTMLElement>();
+    for (const placeholder of nextIslands) {
+      const list = liveBuckets.get(islandSig(placeholder));
+      if (!list?.length) return "island props or order changed";
+      matchedEl.set(placeholder, list.shift()!);
+    }
+
+    // 2. Match wrapperless comment-marker islands (<!--$i:...-->...<!--/$i-->) & props bags.
+    if (propsBagsSig(before) !== propsBagsSig(after)) return "island props or order changed";
+    const liveRanges = topMarkerRanges(document.body);
+    const nextRanges = topMarkerRanges(nextBody);
+    if (liveRanges.length !== nextRanges.length) return "island count changed";
+    const rangeBuckets = new Map<string, MarkerRange[]>();
+    for (const range of liveRanges) {
+      let list = rangeBuckets.get(range.key);
+      if (!list) rangeBuckets.set(range.key, (list = []));
+      list.push(range);
+    }
+    const matchedRange = new Map<Comment, { live: MarkerRange; nextEnd: Comment }>();
+    for (const nextRange of nextRanges) {
+      const list = rangeBuckets.get(nextRange.key);
+      if (!list?.length) return "island props or order changed";
+      matchedRange.set(nextRange.start, { live: list.shift()!, nextEnd: nextRange.end });
+    }
+
+    const liveStyles = styles(page);
+    const nextStyles = styles(after);
+    if (liveStyles.length !== nextStyles.length) return "stylesheet count changed";
+
     const nextTitle = after.querySelector("title")?.textContent;
     if (nextTitle != null && document.title !== nextTitle) document.title = nextTitle;
+    const liveHead = page.querySelector("head");
+    const nextHead = after.querySelector("head");
+    if (liveHead && nextHead) {
+      const liveMetas = [...liveHead.querySelectorAll("meta[content]")];
+      const nextMetas = [...nextHead.querySelectorAll("meta[content]")];
+      if (liveMetas.length === nextMetas.length) {
+        for (let i = 0; i < liveMetas.length; i++) {
+          const val = nextMetas[i].getAttribute("content") ?? "";
+          if (liveMetas[i].getAttribute("content") !== val) liveMetas[i].setAttribute("content", val);
+        }
+      }
+    }
     for (const attr of [...document.body.attributes]) {
       if (!nextBody.hasAttribute(attr.name)) document.body.removeAttribute(attr.name);
     }
@@ -485,11 +853,334 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         document.body.setAttribute(attr.name, attr.value);
       }
     }
-    const nodes = [...nextBody.childNodes].map((node) =>
-      typeof document.importNode === "function" ? document.importNode(node, true) : node.cloneNode(true),
-    );
-    document.body.replaceChildren(...nodes);
-    return true;
+
+    // Snapshot live comment-marker slices before morphing.
+    const liveSlices = new Map<Comment, Node[]>();
+    const liveSliceStartSet = new Set<Node>();
+    for (const { live } of matchedRange.values()) {
+      const slice: Node[] = [live.start];
+      for (let cur = live.start.nextSibling; cur; cur = cur.nextSibling) {
+        slice.push(cur);
+        if (cur === live.end) break;
+      }
+      liveSlices.set(live.start, slice);
+      liveSliceStartSet.add(live.start);
+    }
+    const matchedLiveEls = new Set<HTMLElement>(matchedEl.values());
+
+    // Capture focus, selection, open details/dialog, uncontrolled static form values, and scroll for replaced nodes.
+    const canMorph = typeof document.body.insertBefore === "function";
+    type ActiveSnap = { el: HTMLElement; id: string; start?: number | null; end?: number | null; dir?: string | null };
+    const rawActive = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    const activeSnap: ActiveSnap | null =
+      rawActive && rawActive !== document.body && document.body.contains?.(rawActive)
+        ? {
+            el: rawActive,
+            id: rawActive.id || "",
+            start: "selectionStart" in rawActive ? (rawActive as HTMLInputElement).selectionStart : undefined,
+            end: "selectionEnd" in rawActive ? (rawActive as HTMLInputElement).selectionEnd : undefined,
+            dir: "selectionDirection" in rawActive ? (rawActive as HTMLInputElement).selectionDirection : undefined,
+          }
+        : null;
+    const winScroll: [number, number] =
+      typeof window !== "undefined" ? [window.scrollX ?? 0, window.scrollY ?? 0] : [0, 0];
+    const openById = new Set<string>();
+    const formById = new Map<string, { val?: string; checked?: boolean; opts?: boolean[] }>();
+    const scrollById = new Map<string, [number, number]>();
+    if (canMorph) {
+      for (const el of document.body.querySelectorAll<HTMLElement>("[id]")) {
+        const tag = el.tagName.toLowerCase();
+        if ((tag === "details" || tag === "dialog") && (el as HTMLDetailsElement).open) openById.add(el.id);
+        if (tag === "input") {
+          const inp = el as HTMLInputElement;
+          if (inp.type === "checkbox" || inp.type === "radio") formById.set(el.id, { checked: inp.checked });
+          else formById.set(el.id, { val: inp.value });
+        } else if (tag === "textarea") {
+          formById.set(el.id, { val: (el as HTMLTextAreaElement).value });
+        } else if (tag === "select") {
+          const sel = el as HTMLSelectElement;
+          formById.set(el.id, { opts: [...sel.options].map((o) => o.selected) });
+        }
+        if (el.scrollTop || el.scrollLeft) scrollById.set(el.id, [el.scrollLeft, el.scrollTop]);
+      }
+    }
+
+    for (let i = 0; i < liveStyles.length; i++) {
+      const cur = liveStyles[i];
+      const target = nextStyles[i];
+      if (isInlinedStyle(cur) && isInlinedStyle(target)) {
+        if (cur.textContent !== target.textContent) cur.textContent = target.textContent;
+        cur.setAttribute("data-bloodjet-css", target.getAttribute("data-bloodjet-css") || "");
+      } else if (isInlinedStyle(cur) !== isInlinedStyle(target)) {
+        return "stylesheet delivery mode changed";
+      } else {
+        swapLink(cur, styleHref(target));
+      }
+    }
+
+    const hasLiveIslands = matchedEl.size > 0 || matchedRange.size > 0;
+    const cloneChildren = (parent: Node, target: Element) => {
+      const kids = [...parent.childNodes];
+      for (let i = 0; i < kids.length; i++) {
+        const child = kids[i];
+        if (
+          child.nodeType === 1 &&
+          ((child as Element).hasAttribute("data-bj-p") ||
+            ((child as Element).getAttribute("role") === "status" &&
+              (child as Element).getAttribute("aria-live") === "polite"))
+        ) {
+          continue;
+        }
+        const rangeHit = child.nodeType === 8 ? matchedRange.get(child as Comment) : undefined;
+        if (rangeHit) {
+          for (const liveNode of liveSlices.get(rangeHit.live.start)!) target.append(liveNode);
+          while (i < kids.length && kids[i] !== rangeHit.nextEnd) i++;
+          continue;
+        }
+        const liveEl = matchedEl.get(child as HTMLElement);
+        if (liveEl) {
+          target.append(liveEl);
+          continue;
+        }
+        if (!hasLiveIslands && typeof document.importNode === "function") {
+          target.append(document.importNode(child, true));
+          continue;
+        }
+        const copy = child.cloneNode(false);
+        if (child.childNodes?.length) cloneChildren(child, copy as Element);
+        target.append(copy);
+      }
+    };
+
+    const cloneSingle = (child: ChildNode): Node => {
+      if (!hasLiveIslands && typeof document.importNode === "function") return document.importNode(child, true);
+      const copy = child.cloneNode(false);
+      if (child.childNodes?.length) cloneChildren(child, copy as Element);
+      return copy;
+    };
+
+    type Unit =
+      | { kind: "range"; start: Comment; nodes: Node[] }
+      | { kind: "island"; el: HTMLElement }
+      | { kind: "node"; node: ChildNode };
+
+    const toUnits = (parent: Node, isNext: boolean): Unit[] => {
+      const out: Unit[] = [];
+      const kids = [...parent.childNodes];
+      for (let i = 0; i < kids.length; i++) {
+        const child = kids[i];
+        if (child.nodeType === 1 && (child as Element).hasAttribute("data-bj-p")) continue;
+        if (child.nodeType === 8) {
+          if (isNext) {
+            const hit = matchedRange.get(child as Comment);
+            if (hit) {
+              out.push({ kind: "range", start: hit.live.start, nodes: liveSlices.get(hit.live.start)! });
+              while (i < kids.length && kids[i] !== hit.nextEnd) i++;
+              continue;
+            }
+          } else if (liveSliceStartSet.has(child)) {
+            const slice = liveSlices.get(child as Comment)!;
+            out.push({ kind: "range", start: child as Comment, nodes: slice });
+            const end = slice[slice.length - 1];
+            while (i < kids.length && kids[i] !== end) i++;
+            continue;
+          }
+        }
+        if (child.nodeType === 1) {
+          if (isNext) {
+            const liveEl = matchedEl.get(child as HTMLElement);
+            if (liveEl) {
+              out.push({ kind: "island", el: liveEl });
+              continue;
+            }
+          } else if (matchedLiveEls.has(child as HTMLElement)) {
+            out.push({ kind: "island", el: child as HTMLElement });
+            continue;
+          }
+        }
+        out.push({ kind: "node", node: child });
+      }
+      return out;
+    };
+
+    const unitFirstNode = (u: Unit | undefined): Node | null =>
+      !u ? null : u.kind === "range" ? u.nodes[0] : u.kind === "island" ? u.el : u.node;
+
+    const removeUnit = (u: Unit) => {
+      if (u.kind === "node") (u.node as ChildNode).remove();
+    };
+
+    const syncAttrs = (liveEl: Element, nextEl: Element) => {
+      const tag = liveEl.tagName.toLowerCase();
+      const keepOpen = tag === "details" || tag === "dialog";
+      for (const attr of [...liveEl.attributes]) {
+        if (keepOpen && attr.name === "open" && !nextEl.hasAttribute("open")) continue;
+        if (!nextEl.hasAttribute(attr.name)) liveEl.removeAttribute(attr.name);
+      }
+      for (const attr of [...nextEl.attributes]) {
+        if (liveEl.getAttribute(attr.name) !== attr.value) liveEl.setAttribute(attr.name, attr.value);
+      }
+    };
+
+    const canMorphEl = (a: ChildNode, b: ChildNode): boolean => {
+      if (a.nodeType !== 1 || b.nodeType !== 1) return false;
+      const ea = a as Element;
+      const eb = b as Element;
+      if (ea.tagName !== eb.tagName) return false;
+      const ida = ea.getAttribute("id") ?? "";
+      const idb = eb.getAttribute("id") ?? "";
+      return ida === idb;
+    };
+
+    const morphChildren = (liveParent: Element, nextParent: Element) => {
+      const liveUnits = toUnits(liveParent, false);
+      const nextUnits = toUnits(nextParent, true);
+      let li = 0;
+      for (let ni = 0; ni < nextUnits.length; ni++) {
+        const nu = nextUnits[ni];
+        const lu = liveUnits[li];
+        const anchor = unitFirstNode(lu);
+
+        if (nu.kind === "range") {
+          if (lu?.kind === "range" && lu.start === nu.start) {
+            li++;
+            continue;
+          }
+          const idx = liveUnits.findIndex((u, k) => k > li && u.kind === "range" && u.start === nu.start);
+          if (idx !== -1) {
+            while (li < idx) {
+              if (liveUnits[li].kind === "node") removeUnit(liveUnits[li]);
+              li++;
+            }
+            li++;
+            continue;
+          }
+          for (const node of nu.nodes) liveParent.insertBefore(node, anchor);
+          continue;
+        }
+        if (nu.kind === "island") {
+          if (lu?.kind === "island" && lu.el === nu.el) {
+            li++;
+            continue;
+          }
+          const idx = liveUnits.findIndex((u, k) => k > li && u.kind === "island" && u.el === nu.el);
+          if (idx !== -1) {
+            while (li < idx) {
+              if (liveUnits[li].kind === "node") removeUnit(liveUnits[li]);
+              li++;
+            }
+            li++;
+            continue;
+          }
+          liveParent.insertBefore(nu.el, anchor);
+          continue;
+        }
+
+        // Regular static node
+        if (lu?.kind === "node") {
+          if (lu.node.nodeType === nu.node.nodeType && (lu.node.nodeType === 3 || lu.node.nodeType === 8)) {
+            if (lu.node.nodeValue !== nu.node.nodeValue) lu.node.nodeValue = nu.node.nodeValue;
+            li++;
+            continue;
+          }
+          if (canMorphEl(lu.node, nu.node)) {
+            const liveEl = lu.node as Element;
+            const nextEl = nu.node as Element;
+            const tag = liveEl.tagName.toLowerCase();
+            syncAttrs(liveEl, nextEl);
+            if (tag === "textarea") {
+              const ta = liveEl as HTMLTextAreaElement;
+              if (ta.value === ta.defaultValue) {
+                const nextText = nextEl.textContent ?? "";
+                if (ta.textContent !== nextText) ta.textContent = nextText;
+              }
+            } else {
+              morphChildren(liveEl, nextEl);
+            }
+            li++;
+            continue;
+          }
+          // Incompatible regular node: insert if lu matches the next desired unit, else replace lu in place.
+          const nextNu = nextUnits[ni + 1];
+          if (nextNu?.kind === "node" && canMorphEl(lu.node, nextNu.node)) {
+            liveParent.insertBefore(cloneSingle(nu.node), anchor);
+          } else {
+            liveParent.insertBefore(cloneSingle(nu.node), anchor);
+            removeUnit(lu);
+            li++;
+          }
+          continue;
+        }
+        // lu is an island or undefined: insert static node before anchor without touching the island!
+        liveParent.insertBefore(cloneSingle(nu.node), anchor);
+      }
+      while (li < liveUnits.length) {
+        if (liveUnits[li].kind === "node") removeUnit(liveUnits[li]);
+        li++;
+      }
+    };
+
+    if (canMorph) {
+      morphChildren(document.body, nextBody);
+      // Restore state if any keyed element was replaced during morph.
+      for (const id of openById) {
+        const el = document.getElementById(id) as HTMLDetailsElement | null;
+        if (el && !el.open) el.open = true;
+      }
+      for (const [id, st] of formById) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const tag = el.tagName.toLowerCase();
+        if (tag === "input") {
+          const inp = el as HTMLInputElement;
+          if (st.checked !== undefined && inp.checked !== st.checked) inp.checked = st.checked;
+          if (st.val !== undefined && inp.value !== st.val) inp.value = st.val;
+        } else if (tag === "textarea" && st.val !== undefined) {
+          const ta = el as HTMLTextAreaElement;
+          if (ta.value !== st.val) ta.value = st.val;
+        } else if (tag === "select" && st.opts) {
+          const sel = el as HTMLSelectElement;
+          st.opts.forEach((selected, idx) => {
+            if (sel.options[idx] && sel.options[idx].selected !== selected) sel.options[idx].selected = selected;
+          });
+        }
+      }
+      for (const [id, [sx, sy]] of scrollById) {
+        const el = document.getElementById(id);
+        if (el && (el.scrollLeft !== sx || el.scrollTop !== sy)) {
+          el.scrollLeft = sx;
+          el.scrollTop = sy;
+        }
+      }
+      if (activeSnap) {
+        const target = activeSnap.el.isConnected
+          ? activeSnap.el
+          : activeSnap.id
+            ? document.getElementById(activeSnap.id)
+            : null;
+        if (target && document.activeElement !== target) {
+          target.focus({ preventScroll: true });
+          if (activeSnap.start != null && activeSnap.end != null && "setSelectionRange" in target) {
+            try {
+              (target as HTMLInputElement).setSelectionRange(
+                activeSnap.start,
+                activeSnap.end,
+                (activeSnap.dir as "forward" | "backward" | "none" | undefined) ?? undefined,
+              );
+            } catch {}
+          }
+        }
+      }
+      if (typeof window !== "undefined" && (window.scrollX !== winScroll[0] || window.scrollY !== winScroll[1])) {
+        window.scrollTo(winScroll[0], winScroll[1]);
+      }
+    } else {
+      const nextFragment = document.createElement("div");
+      cloneChildren(nextBody, nextFragment);
+      document.body.replaceChildren(...[...nextFragment.childNodes]);
+    }
+    if (staticOutline(page) !== staticOutline(after)) return "static DOM verification mismatch";
+    return null;
   }
 
   let running = false;
@@ -497,14 +1188,26 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   let publicChanged = false;
   let lastPub: number | undefined;
   let activeSocket: WebSocket | undefined;
+  type BloodjetGlobal = { $bloodjet?: { update(url: string): Promise<string | null> } };
+
+  function notifyAndReload(reason: string) {
+    if (activeSocket?.readyState === 1 && reason) {
+      activeSocket.send(JSON.stringify({ reloadReason: reason }));
+    }
+    location.reload();
+  }
 
   function forwardClientError(text: string) {
     if (activeSocket?.readyState === 1 && text) {
       activeSocket.send(JSON.stringify({ clientError: text.slice(0, 800) }));
     }
   }
+  const notifyDevUpdate = () => {
+    if (typeof dispatchEvent === "function") dispatchEvent(new Event("bloodjet:dev-update"));
+  };
   if (typeof addEventListener === "function") {
     addEventListener("bloodjet:nav", (ev: Event) => {
+      for (const el of page.querySelectorAll("style[data-bloodjet-live-css]")) el.remove();
       const html = (ev as CustomEvent<{ html?: string }>).detail?.html;
       if (html) source = Promise.resolve(parse(html));
     });
@@ -518,6 +1221,46 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     });
   }
 
+  async function applyFastCss(pairs: [string, string, string?][]) {
+    let swapped = false;
+    const map = new Map(pairs.map(([oldHref, nextHref, inlineCss]) => [oldHref, { nextHref, inlineCss }]));
+    for (const link of styles(page)) {
+      const hit = map.get(styleHref(link));
+      if (!hit) continue;
+      swapLink(link, hit.nextHref, hit.inlineCss);
+      swapped = true;
+    }
+    if (swapped) {
+      const prev = await source;
+      for (const link of styles(prev)) {
+        const hit = map.get(styleHref(link));
+        if (hit) link.setAttribute("href", hit.nextHref);
+      }
+      source = Promise.resolve(prev);
+      notifyDevUpdate();
+    }
+    return swapped;
+  }
+
+  async function applyFastHmr(pairs: [string, string][], cssPairs?: [string, string, string?][]) {
+    if (cssPairs?.length) await applyFastCss(cssPairs);
+    const prev = await source;
+    const scriptNode = entryEl(page);
+    const currentUrl = scriptNode?.getAttribute("src") ?? entry(prev);
+    if (!currentUrl) return true;
+    const nextUrl = new Map(pairs).get(currentUrl);
+    if (!nextUrl) return false;
+    const { $bloodjet } = globalThis as BloodjetGlobal;
+    if (!$bloodjet) return (notifyAndReload("refresh runtime not loaded"), true);
+    const reason = await $bloodjet.update(nextUrl);
+    if (reason) return (notifyAndReload(reason), true);
+    scriptNode?.setAttribute("src", nextUrl);
+    entryEl(prev)?.setAttribute("src", nextUrl);
+    source = Promise.resolve(prev);
+    notifyDevUpdate();
+    return true;
+  }
+
   async function update() {
     if (running) {
       queued = true;
@@ -529,76 +1272,99 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         queued = false;
         const reloadPublic = publicChanged;
         publicChanged = false;
-        if (failed !== undefined || (reloadPublic && hasPublicStyle())) return location.reload();
-        const before = await source,
-          res = await fetch(location.href);
-        if (!res.ok) return location.reload();
-        const after = parse(await res.text()),
-          links = styles(page),
-          next = styles(after);
-        if (next.length !== links.length) return location.reload();
-        if (links.some((el, idx) => el.tagName !== next[idx].tagName)) return location.reload();
-        const swapStyles = () =>
-          Promise.all(
-            links.map((el, idx) => {
-              const target = next[idx];
-              if (el.tagName === "STYLE") {
-                if (el.textContent !== target.textContent) el.textContent = target.textContent;
-                el.setAttribute("data-bloodjet-css", target.getAttribute("data-bloodjet-css") || "");
-                return;
-              }
-              const href = target.getAttribute("href")!;
-              if (el.getAttribute("href") === href) return;
-              return new Promise<void>((done) => {
-                const fresh = el.cloneNode() as HTMLLinkElement;
-                fresh.onload = () => {
-                  el.remove();
-                  done();
-                };
-                fresh.onerror = () => {
-                  fresh.remove();
-                  done();
-                };
-                fresh.href = href;
-                el.after(fresh);
-              });
-            }),
-          );
+        if (failed !== undefined) return notifyAndReload("recovered from error");
+        if (reloadPublic && hasPublicStyle()) return notifyAndReload("public stylesheet changed");
+        const before = await source;
+        const res = await fetch(location.href);
+        if (!res.ok) return notifyAndReload(`page returned HTTP ${res.status}`);
+        const after = parse(await res.text());
+        const links = styles(page);
+        const next = styles(after);
+        if (next.length !== links.length) return notifyAndReload("stylesheet count changed");
+        let patched = false;
         if (outline(before) !== outline(after)) {
-          await swapStyles();
-          if (!patchBody(before, after)) return location.reload();
-          source = Promise.resolve(after);
-          continue;
+          const patchErr = patchBody(before, after);
+          if (patchErr) return notifyAndReload(patchErr);
+          patched = true;
         }
         const script = entry(after);
-        if (script !== entry(before)) {
-          const { $bloodjet } = globalThis as { $bloodjet?: { update(url: string): Promise<boolean> } };
-          if (!script || !(await $bloodjet?.update(script))) return location.reload();
+        if (script !== entry(page) || script !== entry(before)) {
+          const { $bloodjet } = globalThis as BloodjetGlobal;
+          if (!script || !$bloodjet) return notifyAndReload("island script changed without refresh runtime");
+          const reason = await $bloodjet.update(script);
+          if (reason) return notifyAndReload(reason);
+          entryEl(page)?.setAttribute("src", script);
         }
         const nextBuild = after.querySelector('meta[name="bloodjet-build"]')?.getAttribute("content");
         if (nextBuild) page.querySelector('meta[name="bloodjet-build"]')?.setAttribute("content", nextBuild);
         source = Promise.resolve(after);
-        if (typeof dispatchEvent === "function") dispatchEvent(new Event("bloodjet:dev-update"));
-        await swapStyles();
+        notifyDevUpdate();
+        if (!patched) {
+          for (const [i, link] of links.entries()) {
+            const target = next[i];
+            if (isInlinedStyle(link) && isInlinedStyle(target)) {
+              if (link.textContent !== target.textContent) link.textContent = target.textContent;
+              link.setAttribute("data-bloodjet-css", target.getAttribute("data-bloodjet-css") || "");
+            } else if (isInlinedStyle(link) !== isInlinedStyle(target)) {
+              return notifyAndReload("stylesheet delivery mode changed");
+            } else {
+              swapLink(link, styleHref(target));
+            }
+          }
+        }
       } while (queued);
     } finally {
       running = false;
     }
   }
 
-  const connect = () => {
-    const socket = new WebSocket(new URL(devUrl, location.href.replace(/^http/, "ws")));
-    activeSocket = socket;
-    socket.onmessage = ({ data }) => {
-      const { id, pub, error } = JSON.parse(data);
-      if (failed === undefined) overlay(error);
-      if (error) return;
-      if (lastPub !== undefined && pub !== undefined && pub !== lastPub) publicChanged = true;
-      lastPub = pub;
-      if (current !== undefined && current !== id) void update();
-      current = id;
-    };
-    socket.onclose = () => setTimeout(connect, 500);
+  let fastChain: Promise<void> = Promise.resolve();
+  const enqueue = (task: () => Promise<void>) => {
+    fastChain = fastChain.then(task, task);
   };
+
+  function connect() {
+    const socket = new WebSocket(new URL(devUrl, location.href));
+    activeSocket = socket;
+    socket.onmessage = (event) => {
+      const { id, pub, error, css, hmr } = JSON.parse(event.data) as {
+        id?: string;
+        pub?: number;
+        error?: string;
+        css?: [string, string, string?][];
+        hmr?: [string, string][];
+      };
+      if (error !== undefined) {
+        current = "";
+        overlay(error);
+        return;
+      }
+      overlay();
+      const pubMoved = lastPub !== undefined && pub !== undefined && pub !== lastPub;
+      if (pub !== undefined) lastPub = pub;
+      if (pubMoved) publicChanged = true;
+      if (id === current && !pubMoved) return;
+      current = id;
+      if (failed === undefined && !pubMoved) {
+        if (hmr?.length) {
+          enqueue(async () => {
+            if (!(await applyFastHmr(hmr, css))) await update();
+          });
+          return;
+        }
+        if (css?.length) {
+          enqueue(async () => {
+            if (!(await applyFastCss(css))) await update();
+          });
+          return;
+        }
+      }
+      enqueue(() => update());
+    };
+    socket.onclose = () => {
+      if (activeSocket === socket) activeSocket = undefined;
+      setTimeout(connect, 1000);
+    };
+  }
   connect();
 }

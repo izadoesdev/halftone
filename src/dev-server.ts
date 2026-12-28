@@ -121,13 +121,13 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         recheck = false;
         const next = JSON.stringify(
           await site.check().then(
-            ({ id, pub }) => {
+            ({ id, pub, css, hmr }) => {
               lastBuildError = null;
               if (id !== loggedBuild) {
                 logged = "";
                 loggedBuild = id;
               }
-              return { id, pub };
+              return { id, pub, ...(css?.length ? { css } : {}), ...(hmr?.length ? { hmr } : {}) };
             },
             (error) => ({ error: log(error) }),
           ),
@@ -152,7 +152,9 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     if (!watcher)
       try {
         watcher = watch(root, { recursive: true }, (_, name) => {
-          if (!name || !isIgnoredWatch(name)) void check();
+          if (name && isIgnoredWatch(name)) return;
+          if (name) site.touch(String(name));
+          void check();
         });
         watcher.on("error", () => {});
       } catch {}
@@ -188,7 +190,12 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       message(ws, raw) {
         if (activeRt?.owns?.(ws)) return activeRt.websocket.message?.(ws, raw);
         try {
-          const msg = JSON.parse(String(raw))?.clientError;
+          const parsed = JSON.parse(String(raw));
+          if (typeof parsed?.reloadReason === "string" && parsed.reloadReason.trim()) {
+            if (options?.logBuilds) console.log(`  reloaded (${parsed.reloadReason.slice(0, 200)})`);
+            return;
+          }
+          const msg = parsed?.clientError;
           if (typeof msg !== "string" || !msg.trim()) return;
           const text = "[browser] " + msg.slice(0, 800);
           runtimeErrors.push({ kind: "runtime", ts: new Date().toISOString(), message: text });
