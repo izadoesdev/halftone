@@ -53,6 +53,7 @@ jobs:
           TEST_POSTGRES_URL: postgres://bloodjet:bloodjet@127.0.0.1:5432/bloodjet_test
           TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/bloodjet_test
       - run: bun run build
+      - run: bun scripts/smoke-e2e.ts
       - name: Verify minified source, line-length, install, dependency, and client JS budgets
         run: |
           set -euo pipefail

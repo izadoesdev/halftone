@@ -85,6 +85,35 @@ describe("og: renderOg, formats, debug, strictCss, glyphs, SSRF & peer checks", 
     expect(ignored.warnings).toEqual([]);
   });
 
+  test("renders hostile text, nested components, and inline styles identically via src/ssr.ts", async () => {
+    const { renderToString } = await import("preact-render-to-string");
+    const { renderServer } = await import("../src/ssr");
+    const Badge = ({ label }: { label: string }) => (
+      <span style={{ padding: "4px 8px", background: "#1e293b", color: "#38bdf8" }}>{label}</span>
+    );
+    const NestedCard = () => (
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          width: "100%",
+          height: "100%",
+          padding: 32,
+          background: "#0f172a",
+          color: "#fff",
+        }}
+      >
+        <Badge label={"<script>alert('&\"')</script>"} />
+        <h1 style={{ fontSize: 40, margin: 0 }}>{'A & B < C > "D"'}</h1>
+      </div>
+    );
+    const vnode = <NestedCard />;
+    expect(await renderServer(vnode)).toBe(renderToString(vnode));
+    const out = await renderOg(vnode, { width: 400, height: 200 });
+    expect(out.bytes.slice(0, 4)).toEqual(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    expect(out.bytes.length).toBeGreaterThan(500);
+  });
+
   test("validates dimensions, format, quality, and peer version compatibility", async () => {
     await expect(renderOg(card("Bad"), { width: 0 })).rejects.toMatchObject({ code: "INVALID_OPTIONS" });
     await expect(renderOg(card("Bad"), { height: 4096 })).rejects.toMatchObject({ code: "INVALID_OPTIONS" });

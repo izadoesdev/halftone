@@ -1,16 +1,33 @@
 /**
- * Cross-platform end-to-end smoke test (macOS, Windows, Linux):
- * init -> dev (request static + edit + verify live reload + clean stop)
- * -> build -> start (request static, live, and api + clean stop).
+ * Cross-platform packed-install end-to-end smoke test (macOS, Windows, Linux):
+ * bun pm pack -> packed `bloodjet init` -> `bun check` (starter + all exports)
+ * -> `bloodjet dev` (request static + edit + live reload + clean stop)
+ * -> `bloodjet build` -> `bloodjet check` -> `bloodjet start` (static, live, api + clean stop).
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const repoRoot = resolve(import.meta.dir, "..");
-const cli = resolve(repoRoot, "src/cli.ts");
+const pkgJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as {
+  exports: Record<string, string>;
+};
 const tmp = mkdtempSync(join(tmpdir(), "bj-e2e-smoke-"));
+const packDir = join(tmp, "pack");
+const toolDir = join(tmp, "tool");
 const appDir = join(tmp, "app");
+mkdirSync(packDir, { recursive: true });
+mkdirSync(toolDir, { recursive: true });
+
+function runBin(binPath: string, args: string[], cwd: string, env?: Record<string, string>) {
+  const cmd = process.platform === "win32" ? ["cmd", "/c", binPath, ...args] : [binPath, ...args];
+  return Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+}
+
+function spawnBin(binPath: string, args: string[], cwd: string, env?: Record<string, string>) {
+  const cmd = process.platform === "win32" ? ["cmd", "/c", binPath, ...args] : [binPath, ...args];
+  return Bun.spawn(cmd, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+}
 
 function freePort(): number {
   const s = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
@@ -42,19 +59,54 @@ async function stopClean(proc: Bun.Subprocess) {
 }
 
 try {
-  // 1. bloodjet init
-  const init = Bun.spawnSync([process.execPath, cli, "init", appDir], { stdout: "pipe", stderr: "pipe" });
+  // 0. Pack bloodjet tarball and install CLI into a clean outside-the-repo folder
+  const pack = Bun.spawnSync([process.execPath, "pm", "pack", "--destination", packDir, "--quiet"], {
+    cwd: repoRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (pack.exitCode !== 0) throw new Error(`pack failed: ${pack.stderr.toString()}`);
+  const tgzName = readdirSync(packDir).find((f) => f.endsWith(".tgz"));
+  if (!tgzName) throw new Error("bun pm pack produced no tarball");
+  const tgz = join(packDir, tgzName);
+
+  writeFileSync(
+    join(toolDir, "package.json"),
+    JSON.stringify({ name: "bj-tool", private: true, dependencies: { bloodjet: `file:${tgz}`, preact: "^11.3.0" } }),
+  );
+  const toolInst = Bun.spawnSync([process.execPath, "install"], { cwd: toolDir, stdout: "pipe", stderr: "pipe" });
+  if (toolInst.exitCode !== 0) throw new Error(`tool install failed: ${toolInst.stderr.toString()}`);
+  const binName = process.platform === "win32" ? "bloodjet.cmd" : "bloodjet";
+  const toolBin = join(toolDir, "node_modules", ".bin", binName);
+
+  // 1. Packed `bloodjet init` + install default dependencies only
+  const init = runBin(toolBin, ["init", appDir], tmp);
   if (init.exitCode !== 0) {
     throw new Error(`init failed (${init.exitCode}): ${init.stderr.toString()}\n${init.stdout.toString()}`);
   }
-  // Link local bloodjet + preact so the scaffolded app resolves the repo under test without network
   const pkg = JSON.parse(await Bun.file(join(appDir, "package.json")).text());
-  pkg.dependencies.bloodjet = `file:${repoRoot}`;
+  pkg.dependencies.bloodjet = `file:${tgz}`;
   writeFileSync(join(appDir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
   const inst = Bun.spawnSync([process.execPath, "install"], { cwd: appDir, stdout: "pipe", stderr: "pipe" });
   if (inst.exitCode !== 0) {
     throw new Error(`install failed (${inst.exitCode}): ${inst.stderr.toString()}`);
   }
+  const appBin = join(appDir, "node_modules", ".bin", binName);
+
+  // 1b. Type-check starter AND every public export from the packed install (bun check)
+  const exportSpecs = Object.keys(pkgJson.exports).map((k) => (k === "." ? "bloodjet" : `bloodjet/${k.slice(2)}`));
+  writeFileSync(
+    join(appDir, "_all-exports.ts"),
+    exportSpecs.map((s, i) => `import * as e${i} from ${JSON.stringify(s)};`).join("\n") +
+      `\nexport const all = [${exportSpecs.map((_, i) => `e${i}`).join(", ")}];\n`,
+  );
+  const tc = Bun.spawnSync([process.execPath, "check"], { cwd: appDir, stdout: "pipe", stderr: "pipe" });
+  if (tc.exitCode !== 0) {
+    throw new Error(
+      `bun check failed on packed starter + all exports:\n${tc.stdout.toString()}${tc.stderr.toString()}`,
+    );
+  }
+  rmSync(join(appDir, "_all-exports.ts"));
 
   // Add a live page and an api/ endpoint alongside the static home page
   mkdirSync(join(appDir, "api"), { recursive: true });
@@ -77,13 +129,9 @@ export default {
 `;
   writeFileSync(join(appDir, "site.tsx"), makeSite("SMOKE_V1"));
 
-  // 2. bloodjet dev + one edit + clean stop
+  // 2. Packed `bloodjet dev` + one edit + clean stop
   const devPort = freePort();
-  const devProc = Bun.spawn([process.execPath, cli, "dev", appDir], {
-    env: { ...process.env, PORT: String(devPort), HOST: "127.0.0.1" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const devProc = spawnBin(appBin, ["dev"], appDir, { PORT: String(devPort), HOST: "127.0.0.1" });
   try {
     const v1 = await waitForOk(`http://127.0.0.1:${devPort}/`, devProc);
     if (!v1.includes("SMOKE_V1")) throw new Error(`dev initial HTML missing SMOKE_V1: ${v1.slice(0, 200)}`);
@@ -103,19 +151,21 @@ export default {
     await stopClean(devProc);
   }
 
-  // 3. bloodjet build
-  const build = Bun.spawnSync([process.execPath, cli, "build", appDir], { stdout: "pipe", stderr: "pipe" });
+  // 3. Packed `bloodjet build` + `bloodjet check`
+  const build = runBin(appBin, ["build"], appDir);
   if (build.exitCode !== 0) {
     throw new Error(`build failed (${build.exitCode}): ${build.stderr.toString()}\n${build.stdout.toString()}`);
   }
+  const bjCheck = runBin(appBin, ["check"], appDir);
+  if (bjCheck.exitCode !== 0) {
+    throw new Error(
+      `bloodjet check failed (${bjCheck.exitCode}): ${bjCheck.stderr.toString()}\n${bjCheck.stdout.toString()}`,
+    );
+  }
 
-  // 4. bloodjet start + static, live, and api requests + clean stop
+  // 4. Packed `bloodjet start` + static, live, and api requests + clean stop
   const startPort = freePort();
-  const startProc = Bun.spawn([process.execPath, cli, "start", appDir], {
-    env: { ...process.env, PORT: String(startPort), HOST: "127.0.0.1" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const startProc = spawnBin(appBin, ["start"], appDir, { PORT: String(startPort), HOST: "127.0.0.1" });
   try {
     const staticHtml = await waitForOk(`http://127.0.0.1:${startPort}/`, startProc);
     if (!staticHtml.includes("SMOKE_V2_EDITED")) throw new Error("start static / missing SMOKE_V2_EDITED");
@@ -135,7 +185,8 @@ export default {
   }
 
   console.log(
-    `E2E smoke passed on ${process.platform} (${process.arch}): init, dev+edit, build, start (static/live/api), clean stop.`,
+    `Packed E2E smoke passed on ${process.platform} (${process.arch}): ` +
+      "init, bun check, dev+edit, build, bloodjet check, start (static/live/api), clean stop.",
   );
 } finally {
   for (let i = 0; i < 5; i++) {
