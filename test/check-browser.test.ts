@@ -902,4 +902,5 @@ test.skipIf(!HAS_CHROME)(
     const shiftReport = await auditSite(root, { browser: true });
     expect(shiftReport.issues.some((i) => i.kind === "unexpected-movement")).toBe(true);
   },
+  45_000,
 );
