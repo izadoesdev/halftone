@@ -178,6 +178,8 @@ test("live file pages and layouts hydrate load, visible, idle, and only islands 
         "--no-sandbox",
         "--disable-gpu",
         "--disable-dev-shm-usage",
+        "--no-first-run",
+        `--user-data-dir=${root}/.cdp-${Bun.randomUUIDv7()}`,
         "--remote-debugging-port=0",
         "about:blank",
       ],

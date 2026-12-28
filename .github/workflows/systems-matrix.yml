@@ -25,13 +25,27 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.5.0"
+      - name: Cache Redis binary on macOS
+        if: runner.os == 'macOS'
+        id: redis-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/redis-bin
+          key: redis-7.4.2-${{ runner.os }}-${{ runner.arch }}
       - name: Install Redis on macOS
         if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        run: brew install redis
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/redis-bin"
+          if [ ! -x "$HOME/.local/redis-bin/redis-server" ]; then
+            TMP="$(mktemp -d)"
+            curl -fsSL https://github.com/redis/redis/archive/refs/tags/7.4.2.tar.gz | tar -xz -C "$TMP"
+            make -C "$TMP/redis-7.4.2/src" -j"$(sysctl -n hw.ncpu)" MALLOC=libc BUILD_TLS=no redis-server >/dev/null
+            cp "$TMP/redis-7.4.2/src/redis-server" "$HOME/.local/redis-bin/redis-server"
+            rm -rf "$TMP"
+          fi
+          echo "$HOME/.local/redis-bin" >> "$GITHUB_PATH"
+          "$HOME/.local/redis-bin/redis-server" --version
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Typecheck

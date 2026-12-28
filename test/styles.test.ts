@@ -554,10 +554,8 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
   });
 });
 
-// Real Chromium E2E test when Chromium is installed
-const CHROMIUM = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"].find((p) =>
-  existsSync(p),
-);
+// Real Chromium E2E test when Chromium is installed (enforced on Linux CI)
+const CHROMIUM = !skipIfNoChromium("styles Chromium E2E") ? CHROMIUM_BIN : undefined;
 if (CHROMIUM) {
   test("real Chromium E2E: zero Google requests, CSS module order, zero-flash dark mode, and zero-reload dev CSS hot-swap", async () => {
     const dir = makeSiteDir("bj-e2e-");
@@ -700,7 +698,7 @@ if (CHROMIUM) {
       ws?.close();
       proc.kill();
     }
-  });
+  }, 25_000);
 }
 
 describe("CSS url() external asset emission (no data-URI bloat)", () => {

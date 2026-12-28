@@ -1194,7 +1194,8 @@ export async function publish(
     } catch (error) {
       const code = (error as Bun.SystemError)?.code;
       if ((code === "EPERM" || code === "EBUSY" || code === "ENOTEMPTY") && process.platform === "win32") {
-        await cp(temp, dist, { recursive: true, force: true });
+        await Promise.all([...files].map(([name, data]) => Bun.write(dist + name, data)));
+        if (!files.has(manifestPath)) await Bun.write(dist + manifestPath, "");
       } else {
         if (replace) await rename(temp + "-previous", dist);
         throw error;
