@@ -31,7 +31,6 @@ export interface CheckFinding {
   element?: string;
   moved?: { from: [number, number, number, number]; to: [number, number, number, number] };
   shot?: string;
-  repro?: string[];
   pages?: string[];
 }
 
@@ -62,7 +61,18 @@ export interface CheckReport {
   browser?: BrowserCheckSummary;
 }
 
-const ERROR_FILES = new Set(["401.html", "403.html", "404.html", "500.html"]);
+export const ERROR_FILES = new Set(["401.html", "403.html", "404.html", "500.html"]);
+export const BCP47_RE = /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|\d{3}))?$/;
+
+export function safeDecode(value: string): string {
+  if (!value.includes("%")) return value;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // Malformed percent-encoding in an authored URL: keep the raw string so link checks still report it.
+    return value;
+  }
+}
 
 export function pagePathOf(rawRel: string, trailingSlash = true): string {
   const rel = rawRel.replaceAll("\\", "/");
@@ -73,9 +83,10 @@ export function pagePathOf(rawRel: string, trailingSlash = true): string {
   return "/" + rel;
 }
 
-const dynImport = <T>(p: string): Promise<T> => import(p);
-const isProjectDir = (dir: string) =>
-  ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((f) => existsSync(join(dir, f)));
+export const dynImport = <T>(specifier: string): Promise<T> => import(specifier);
+
+export const isProjectDir = (dir: string) =>
+  ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((entry) => existsSync(join(dir, entry)));
 
 export async function compileToTempDist(
   root: string,
