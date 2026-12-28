@@ -1466,8 +1466,11 @@ export const feed = rt.channel<{ id: string }, any>("feed:[id]", { public: true,
   );
   writeFileSync(
     join(dir, "api/push.ts"),
-    `import { h } from "preact";
+    `import { h } from ${JSON.stringify(process.cwd() + "/node_modules/preact")};
 import { feed } from "../channels";
+export function GET() {
+  return Response.json({ subs: feed.subscribers({ id: "1" }) });
+}
 export async function POST(req: Request) {
   const body = await req.json();
   if (body.kind === "obj") await feed.publish({ id: "1" }, { html: body.html });
@@ -1541,7 +1544,9 @@ export default {
         ?.value as T;
 
     while ((await ev<string>("document.readyState")) !== "complete") await Bun.sleep(20);
-    await Bun.sleep(150);
+    while (((await (await fetch(`${srv.url.origin}/api/push`)).json()) as { subs: number }).subs < 1) {
+      await Bun.sleep(20);
+    }
 
     // Attack: untrusted { html } with mXSS + onerror + svg + iframe
     await post({
@@ -1573,7 +1578,7 @@ export default {
     await srv.stop(true);
     void h;
   }
-});
+}, 30_000);
 
 test("F-13: WS ping 'p' uses dedicated rate budget (busy honest client keeps ponging; ping flood closes 1008)", async () => {
   const rt = createRealtime({ maxMessagesPerSecond: 3 });

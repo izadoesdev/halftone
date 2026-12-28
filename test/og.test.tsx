@@ -586,12 +586,50 @@ describe("og: burst queue (50 & 200 cards), stuck-render concurrency cap & missi
     expect(pWhileStillStuck.status).toBe(503);
     expect(peak).toBe(2);
 
-    // Release stuck renders -> slots are freed and subsequent requests succeed with 200
+    // Release stuck renders -> wait for native PNG encoding to finish releasing slots (running === 0 only means render() returned)
     releaseStuck();
-    for (let i = 0; i < 50 && running > 0; i++) await Bun.sleep(10);
-    const recovered = await handler(new Request("https://example.com" + uAfter));
-    expect(recovered.status).toBe(200);
+    const deadline = Date.now() + 3000;
+    let recovered = await handler(new Request("https://example.com" + uAfter));
+    while (recovered.status === 503 && Date.now() < deadline) {
+      await Bun.sleep(25);
+      recovered = await handler(new Request("https://example.com" + uAfter));
+    }
+    expect(recovered.status, "OG handler did not recover to 200 after stuck renders released").toBe(200);
     expect(peak).toBe(2);
+
+    // Also verify a stuck render that throws after timeout still releases its slot cleanly
+    let releaseThrow!: () => void;
+    const throwGate = new Promise<void>((r) => (releaseThrow = r));
+    const throwHandler = createOgHandler({
+      secret: SECRET_A,
+      maxConcurrency: 1,
+      maxQueue: 0,
+      timeoutMs: 40,
+      width: 300,
+      height: 150,
+      render: async (_req, p) => {
+        if (p.boom) {
+          await throwGate;
+          throw new Error("stuck boom");
+        }
+        return card("ok");
+      },
+    });
+    const [uBoom, uOk] = await Promise.all([
+      signOgUrl("/_bloodjet/og", { boom: true }, SECRET_A),
+      signOgUrl("/_bloodjet/og", { ok: true }, SECRET_A),
+    ]);
+    const rBoom = await throwHandler(new Request("https://example.com" + uBoom));
+    expect(rBoom.status).toBe(504);
+    expect((await throwHandler(new Request("https://example.com" + uOk))).status).toBe(503);
+    releaseThrow();
+    const throwDeadline = Date.now() + 2000;
+    let afterThrow = await throwHandler(new Request("https://example.com" + uOk));
+    while (afterThrow.status === 503 && Date.now() < throwDeadline) {
+      await Bun.sleep(15);
+      afterThrow = await throwHandler(new Request("https://example.com" + uOk));
+    }
+    expect(afterThrow.status, "OG slot leaked after throwing stuck render").toBe(200);
   });
 
   test("logs actionable missing-glyph warnings at build (per page) and live (once per route) without failing", async () => {

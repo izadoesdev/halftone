@@ -6,14 +6,20 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   let current = failed ?? (visit?.serverTiming?.find(({ name }) => name === "bloodjet")?.description || undefined);
   const domParser = typeof DOMParser === "function" ? new DOMParser() : null;
   const parse = (html: string) => (domParser ?? new DOMParser()).parseFromString(html, "text/html").documentElement;
-  const parsed = page.cloneNode(true) as HTMLElement;
   const activeTheme = (globalThis as { __bloodjetTheme?: { attr?: string } }).__bloodjetTheme;
-  if (activeTheme) {
-    parsed.removeAttribute("style");
-    parsed.removeAttribute("class");
-    if (activeTheme.attr) parsed.removeAttribute(activeTheme.attr);
-  }
-  let sourceElement: HTMLElement = parsed;
+  const snapshotPage = () => {
+    const copy = page.cloneNode(true) as HTMLElement;
+    copy.removeAttribute("data-bj-loading");
+    copy.removeAttribute("aria-busy");
+    if (activeTheme) {
+      copy.removeAttribute("style");
+      copy.removeAttribute("class");
+      if (activeTheme.attr) copy.removeAttribute(activeTheme.attr);
+    }
+    return copy;
+  };
+  let sourceElement: HTMLElement = snapshotPage();
+  let sourcePath = location.pathname;
   type EnhEntry = { sig: string; tpl: HTMLElement; host: HTMLElement | null };
   const captureEnh = () =>
     [...document.body.querySelectorAll<HTMLElement>("template[data-e]")].map((tpl) => {
@@ -276,7 +282,13 @@ footer [aria-expanded=true]:before{content:"−"}
     for (const el of copy.querySelectorAll("meta[content]")) {
       if (el.hasAttribute("name") || el.hasAttribute("property")) el.setAttribute("content", "");
     }
-    return copy.outerHTML;
+    const elems = copy.children
+      ? [...copy.children]
+      : ([...copy.childNodes].filter((n) => "outerHTML" in n) as Element[]);
+    return elems
+      .map((el) => el.outerHTML)
+      .sort()
+      .join("");
   }
 
   function staticOutline(root: HTMLElement, hasMarkers = true, hasEnh = true) {
@@ -773,6 +785,7 @@ footer [aria-expanded=true]:before{content:"−"}
       for (const el of page.querySelectorAll("style[data-bloodjet-live-css]")) el.remove();
       const html = (ev as CustomEvent<{ html?: string }>).detail?.html;
       if (html) sourceElement = parse(html);
+      sourcePath = location.pathname;
       liveEnh = captureEnh();
     });
     addEventListener("error", (event: ErrorEvent) => {
@@ -846,6 +859,11 @@ footer [aria-expanded=true]:before{content:"−"}
         publicChanged = false;
         if (failed !== undefined) return notifyAndReload("recovered from error");
         if (reloadPublic && hasPublicStyle()) return notifyAndReload("public stylesheet changed");
+        if (sourcePath !== location.pathname) {
+          sourceElement = snapshotPage();
+          sourcePath = location.pathname;
+          liveEnh = captureEnh();
+        }
         const before = sourceElement;
         const pushed = pendingPush;
         pendingPush = null;

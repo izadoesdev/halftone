@@ -631,6 +631,7 @@ export default {
       //    liveReload must reject the mismatched /a/ push, fetch /b/, and keep Page B content.
       await evalJs("window.__dropNextPathSend = true; document.getElementById('to-b').click();");
       await waitFor('location.pathname === "/b/" && document.querySelector("h1")?.textContent === "PageB-v2"');
+      expect(await evalJs<string>("window.__marker")).toBe("alive");
       await evalJs("window.__fetches.length = 0;");
 
       write(dir, "content.ts", 'export const VER = "v3";\n');
