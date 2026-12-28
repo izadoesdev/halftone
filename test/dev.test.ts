@@ -56,7 +56,7 @@ test("dev shares a build across redirects and concurrent pages, and keeps the pr
     "site.tsx",
     `const id = Bun.randomUUIDv7();
     const data = await Bun.file(import.meta.dir + "/app/data.txt").text();
-    export default {style:"app/theme.css", pages: ["/", "/about"].map(path => ({
+    export default {style:"app/theme.css", inlineStyles: false, pages: ["/", "/about"].map(path => ({
       path, meta: { title: id }, body: <main>{data}</main>
     }))}`,
   );
@@ -161,7 +161,9 @@ test("dev recovers from a malformed site on first use and keeps existing assets 
   using server = dev(root, 0);
   expect((await fetch(server.url)).status).toBe(500);
   await write("app.css", "body { color: red }");
-  const source = 'export default { style: "app.css", pages: [{path:"/", meta: { title: "Home" }, body:"Ready"}] }';
+  const source =
+    'export default { style: "app.css", inlineStyles: false, ' +
+    'pages: [{path:"/", meta: { title: "Home" }, body:"Ready"}] }';
   await write("site.tsx", source);
   const html = await (await fetch(server.url)).text();
   const url = new URL(html.match(/href="([^"]+\.css)"/)![1], server.url);

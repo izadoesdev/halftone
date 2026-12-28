@@ -617,13 +617,19 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       return false;
     }
 
-    const currentStyles = queryAll<HTMLLinkElement>(document.head, "link[rel=stylesheet]");
-    const nextStyles = queryAll<HTMLLinkElement>(nextDoc, "link[rel=stylesheet]");
-    const hasStyle = (list: HTMLLinkElement[], item: HTMLLinkElement) =>
-      list.some((existing) => readAttr(existing, "href") === readAttr(item, "href"));
+    const styleSel = "link[rel=stylesheet],[data-bloodjet-css]";
+    const styleKey = (el: Element) => readAttr(el, "href") || readAttr(el, "data-bloodjet-css");
+    const currentStyles = queryAll<HTMLElement>(document.head, styleSel);
+    const nextStyles = queryAll<HTMLElement>(nextDoc, styleSel);
+    const hasStyle = (list: Element[], item: Element) => list.some((e) => styleKey(e) === styleKey(item));
+    const liveNonce = query<HTMLElement>(document.head, "[nonce]")?.nonce;
     const addedStyles = nextStyles
-      .filter((link) => !hasStyle(currentStyles, link))
-      .map((link) => document.head.appendChild(document.adoptNode(link)));
+      .filter((el) => !hasStyle(currentStyles, el))
+      .map((el) => {
+        const node = document.adoptNode(el) as HTMLElement;
+        if (!readAttr(node, "href") && liveNonce) node.nonce = liveNonce;
+        return document.head.appendChild(node);
+      });
 
     for (const link of queryAll<HTMLLinkElement>(nextDoc.head, "link[rel=modulepreload]")) {
       ensurePreloadLink(readAttr(link, "href"));
@@ -631,9 +637,10 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
     const scriptSrcs = [...new Set(islandScripts.map((el) => readAttr(el, "src")).filter(Boolean))];
     const stylePromises = addedStyles.map(
-      (link) =>
+      (node) =>
+        readAttr(node, "href") &&
         new Promise((resolve) => {
-          link.onload = link.onerror = resolve;
+          node.onload = node.onerror = resolve;
           setTimeout(resolve, STYLE_TIMEOUT_MS);
         }),
     );

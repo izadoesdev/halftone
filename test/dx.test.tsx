@@ -195,8 +195,8 @@ export default {
   const autoHtml = await (await fetch(new URL("/live-auto/", srv.url))).text();
   expect(autoHtml).toContain(">7<");
   expect(autoHtml).toContain("Auto:OFF");
-  const scripts = [...autoHtml.matchAll(/<script type="module" src="([^"]+)"/g)].map((m) => m[1]);
-  const preloads = [...autoHtml.matchAll(/<link rel="modulepreload" href="([^"]+)"/g)].map((m) => m[1]);
+  const scripts = [...autoHtml.matchAll(/<script type="module"[^>]* src="([^"]+)"/g)].map((m) => m[1]);
+  const preloads = [...autoHtml.matchAll(/<link rel="modulepreload"[^>]* href="([^"]+)"/g)].map((m) => m[1]);
   expect(scripts).toHaveLength(2);
   expect(preloads).toHaveLength(1); // Shared Preact chunk loaded once
   for (const asset of [...scripts, ...preloads]) {

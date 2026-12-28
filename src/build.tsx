@@ -776,14 +776,7 @@ export async function compile(
         }
       }
       if (useDevRefresh) devPlugins.set(key, plugins);
-      if (
-        next &&
-        !clients &&
-        entry.endsWith(".css") &&
-        !built.tailwind &&
-        !site.inlineStyles &&
-        !entry.endsWith(".module.css")
-      ) {
+      if (next && !clients && entry.endsWith(".css") && !built.tailwind && !entry.endsWith(".module.css")) {
         const cssUrl = built.urls.find((u) => u.endsWith(".css"));
         if (cssUrl) {
           next.styleEntries.set(entry, {
@@ -818,10 +811,39 @@ export async function compile(
     return hit;
   };
   const entrySource = siteEntry ? (assets[siteEntry] ?? (await Bun.file(siteEntry).text())) : "";
+  const inlineLimit =
+    site.inlineStyles === false || site.inlineStyles === 0
+      ? 0
+      : typeof site.inlineStyles === "number" && site.inlineStyles > 0
+        ? site.inlineStyles
+        : 16_384;
+  const inlinedCssKeys = new Set<string>();
+  const externalCssKeys = new Set<string>();
+  const inlinePlainCss = async (urls: string[]) => {
+    if (!inlineLimit) return undefined;
+    let remaining = inlineLimit;
+    let inlined: Record<string, string> | undefined;
+    for (const url of urls) {
+      if (!url.endsWith(".css")) continue;
+      const localKey = toLocalKey(url);
+      const blob = files.get(localKey);
+      if (blob && blob.size <= remaining) {
+        remaining -= blob.size;
+        inlined ??= {};
+        inlined[url] = (await blob.text())
+          .replace(/\n?\/\*# sourceMappingURL=[^\n*]+\*\/\s*$/g, "")
+          .replace(/<\/(style)/gi, "<\\/$1")
+          .trimEnd();
+        inlinedCssKeys.add(localKey);
+      } else {
+        externalCssKeys.add(localKey);
+      }
+    }
+    return inlined;
+  };
   const needsPageStyles = Boolean(
     site.fonts?.length ||
       site.darkMode ||
-      site.inlineStyles ||
       site.layout?.style ||
       Array.isArray(site.style) ||
       site.pages.some((item) => item.fonts?.length || Array.isArray(item.style)) ||
@@ -951,7 +973,7 @@ export async function compile(
           inlineFor: pageStyleState?.inlineFor,
         });
         const urls = orderUrls([queued.cssPlaceholder, queued.placeholder]);
-        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : undefined;
+        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : await inlinePlainCss(urls);
         return {
           urls,
           darkHead: pageStyleState?.darkHead,
@@ -993,7 +1015,7 @@ export async function compile(
         }
         const devUrls = devResult.length ? orderUrls(devResult) : undefined;
         const urls = devUrls ?? orderUrls([]);
-        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : undefined;
+        const inlineCss = pageStyleState ? await pageStyleState.inlineFor(urls) : await inlinePlainCss(urls);
         return {
           urls,
           dev: devUrls,
@@ -1024,7 +1046,9 @@ export async function compile(
         }
         if (devResult.length) devUrls = orderUrls(devResult);
       }
-      const inlineCss = pageStyleState ? await pageStyleState.inlineFor(devUrls ?? urls) : undefined;
+      const inlineCss = pageStyleState
+        ? await pageStyleState.inlineFor(devUrls ?? urls)
+        : await inlinePlainCss(devUrls ?? urls);
       return {
         urls,
         dev: devUrls,
@@ -1124,7 +1148,9 @@ export async function compile(
       if (navBuild && jsOnly.length) routeJsUrls.set(output, jsOnly);
       const entryJs = jsOnly[0]!;
       const cssOnly = realUrls.filter((u) => u.endsWith(".css"));
-      const inlinedCss = info.inlineFor && cssOnly.length ? await info.inlineFor(cssOnly) : undefined;
+      const inlinedCss = cssOnly.length
+        ? await (info.inlineFor ? info.inlineFor(cssOnly) : inlinePlainCss(cssOnly))
+        : undefined;
       const cssTags = cssOnly
         .map((u) =>
           inlinedCss?.[u] !== undefined
@@ -1134,19 +1160,19 @@ export async function compile(
         .join("");
       const preloadTags = jsOnly
         .filter((u) => u !== entryJs)
-        .map((u) => `<link rel="modulepreload" href="${u}">`)
+        .map((u) => `<link rel="modulepreload" fetchpriority="low" href="${u}">`)
         .join("");
       const store = output.includes("[") ? patterns : files;
       const blob = store.get(output);
       if (blob) {
         let html = await blob.text();
         const ph = info.placeholder;
-        const scriptTag = `<script type="module" src="${entryJs}"></script>${preloadTags}`;
-        const preloadTag = `<link rel="modulepreload" href="${entryJs}">${preloadTags}`;
+        const scriptTag = `<script type="module" fetchpriority="low" src="${entryJs}"></script>${preloadTags}`;
+        const preloadTag = `<link rel="modulepreload" fetchpriority="low" href="${entryJs}">${preloadTags}`;
         html = html
           .replace(`<link rel="stylesheet" href="${info.cssPlaceholder}">`, () => cssTags)
-          .replace(`<script type="module" src="${ph}"></script>`, () => scriptTag)
-          .replace(`<link rel="modulepreload" href="${ph}">`, () => preloadTag)
+          .replace(`<script type="module" fetchpriority="low" src="${ph}"></script>`, () => scriptTag)
+          .replace(`<link rel="modulepreload" fetchpriority="low" href="${ph}">`, () => preloadTag)
           .replaceAll(ph, entryJs);
         store.set(output, new Blob([html], { type: "text/html;charset=utf-8" }));
       }
@@ -1154,6 +1180,7 @@ export async function compile(
       if (route) {
         const cIdx = route.urls.indexOf(info.cssPlaceholder);
         if (cIdx !== -1) route.urls.splice(cIdx, 1, ...cssOnly);
+        if (inlinedCss) route.inlineCss = { ...route.inlineCss, ...inlinedCss };
         const idx = route.urls.indexOf(info.placeholder);
         if (idx !== -1) route.urls.splice(idx, 1, ...jsOnly);
       }
@@ -1163,6 +1190,12 @@ export async function compile(
     }
   }
   pageStyles?.pruneInlined();
+  for (const key of inlinedCssKeys) {
+    if (!externalCssKeys.has(key)) {
+      files.delete(key);
+      files.delete(`${key}.map`);
+    }
+  }
 
   if (!files.has("/index.html")) throw new Error("The site needs a home page at /");
   if (routesDir) {

@@ -2385,7 +2385,7 @@ test.skipIf(!CHROMIUM)(
     await publish(root);
     using server = await start(root, 0);
 
-    // 1. Plain page without islands sends zero executable island scripts (only nav boot because navigation:true; verify non-nav separately)
+    // 1. Plain page without islands emits zero island props/defer scripts
     const plainRes = await fetch(new URL("/plain/", server.url));
     const plainHtml = await plainRes.text();
     expect(plainHtml).not.toContain("data-bj-p");
@@ -2401,7 +2401,7 @@ test.skipIf(!CHROMIUM)(
     expect(rA).toMatch(/<script nonce="[^"]+" type="module"[^>]* src="\/_bloodjet\/[^"]+\.js"><\/script>/);
     expect(rB).toMatch(/<script nonce="[^"]+" type="module"[^>]* src="\/_bloodjet\/[^"]+\.js"><\/script>/);
 
-    // 3. Real Chromium with strict nonce CSP: /defer-only/ (out-of-order Defers, CSS, load/visible/idle/enhance) + /both/ (Personal + Defer + failing slot + shell island) + soft nav!
+    // 3. Real Chromium with strict nonce CSP: Defer-only, Personal+Defer, failing slot, shell island & soft nav
     const page = await (await getBrowser())!.openPage(new URL("/defer-only/", server.url).href);
     await Bun.sleep(700);
     expect(await page.evalJs(`getComputedStyle(document.getElementById("d-slow")).color`)).toBe("rgb(11, 22, 33)");

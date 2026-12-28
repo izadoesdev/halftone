@@ -218,7 +218,7 @@ test("renders private requests independently, reuses build assets and ships a st
   expect(fallback).toContain("Visitor");
   expect(fallback).toContain('rel="preload" as="image"');
   expect(fallback).toContain("imagesrcset=");
-  const script = fallback.match(/<script type="module" src="([^"]+)"/)![1];
+  const script = fallback.match(/<script type="module"[^>]* src="([^"]+)"/)![1];
   expect(Bun.file(root + "/dist" + script).size).toBeLessThan(1024);
   using production = await start(root, 0);
   using development = dev(root, 0);
@@ -256,7 +256,7 @@ test("delays the Preact runtime for visible and idle islands until their trigger
   await publish(root);
   const html = await home();
   expect(html).toContain("<button>visible</button>");
-  const url = html.match(/<script type="module" src="([^"]+)"/)![1];
+  const url = html.match(/<script type="module"[^>]* src="([^"]+)"/)![1];
   const entry = await Bun.file(root + "/dist" + url).text();
   expect(entry).toContain("IntersectionObserver");
   expect(entry).toContain("requestIdleCallback");
@@ -464,11 +464,11 @@ test("one lazy island takes one deferred request and shared styles load only onc
   for (const path of ["", "both/"]) {
     const html = await Bun.file(root + "/dist/" + path + "index.html").text();
     expect(html).not.toContain("modulepreload");
-    const styles = [...html.matchAll(/rel="stylesheet" href="([^"]+)"/g)];
+    const styles = [...html.matchAll(/<style data-bloodjet-css="([^"]+)">([\s\S]*?)<\/style>/g)];
     expect(styles).toHaveLength(1);
-    const css = await Bun.file(root + "/dist" + styles[0][1]).text();
+    const css = styles[0][2];
     expect(css).toContain(".a");
-    const entry = await Bun.file(root + "/dist" + html.match(/type="module" src="([^"]+)"/)![1]).text();
+    const entry = await Bun.file(root + "/dist" + html.match(/type="module"[^>]* src="([^"]+)"/)![1]).text();
     if (path) {
       expect(css).toContain(".b");
       expect(entry).toContain("modulepreload");

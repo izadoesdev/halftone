@@ -511,7 +511,11 @@ test("zero-downtime builds retain previous hashed assets, health flips to 503 on
   const dir = await makeSite({
     "style.css": "body{color:red}",
     "site.tsx": `import type { Site } from "bloodjet";
-    export default { style: "style.css", pages: [{ path: "/", body: <main><h1>v1</h1></main> }] } satisfies Site;`,
+    export default {
+      style: "style.css",
+      inlineStyles: false,
+      pages: [{ path: "/", body: <main><h1>v1</h1></main> }],
+    } satisfies Site;`,
   });
   await publish(dir, { json: true });
   const css1 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0]!.replaceAll("\\", "/");

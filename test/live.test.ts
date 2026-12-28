@@ -319,7 +319,7 @@ test("a slow part streams after the page, brings its islands and waits its turn 
       expect(times.at(-1)! - times[0]).toBeGreaterThan(80);
       expect(parts[0]).toContain("Shell");
       expect(parts[0]).toContain("Loading");
-      expect(parts[0]).toMatch(/<script type="module" async src="[^"]+"><\/script>/);
+      expect(parts[0]).toMatch(/<script type="module" async fetchpriority="low" src="[^"]+"><\/script>/);
       const html = parts.join("");
       expect(html.indexOf("<p>Sorry</p>")).toBeLessThan(html.indexOf("&lt;Slow>"));
       expect(html.indexOf("&lt;Slow>")).toBeLessThan(html.indexOf("Nested"));
@@ -359,7 +359,7 @@ test("dev islands get a bundle that keeps state, and production does not", async
   using server = dev(root, 0);
   const scripts = async () => {
     const html = await (await fetch(server.url)).text();
-    return html.match(/type="module" src="(\/_bloodjet\/(?!dev)[^"]+)"/)![1];
+    return html.match(/type="module"[^>]* src="(\/_bloodjet\/(?!dev)[^"]+)"/)![1];
   };
   const first = await scripts();
   expect(await Bun.file(root + "/dist" + first).exists()).toBe(false);
@@ -460,7 +460,7 @@ test("dev tracks enhance client versions separately from islands so unchanged en
   using server = dev(root, 0);
   const entryCode = async () => {
     const html = await (await fetch(server.url)).text();
-    const url = html.match(/type="module" src="(\/_bloodjet\/(?!dev)[^"]+)"/)![1];
+    const url = html.match(/type="module"[^>]* src="(\/_bloodjet\/(?!dev)[^"]+)"/)![1];
     return await (await fetch(new URL(url, server.url))).text();
   };
   const v1 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];

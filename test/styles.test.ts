@@ -93,7 +93,7 @@ describe("Lead #1: CSS Modules emit scoped CSS in production (static + live + is
     writeFileSync(join(dir, "home.css"), ".cascade{--s:page;color:purple}");
     writeFileSync(
       join(dir, "big.css"),
-      Array.from({ length: 220 }, (_, i) => `.big-${i}{margin:${i}px;padding:${i}px}`).join("\n"),
+      Array.from({ length: 600 }, (_, i) => `.big-${i}{margin:${i}px;padding:${i}px}`).join("\n"),
     );
     writeFileSync(
       join(dir, "site.tsx"),
@@ -492,8 +492,7 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
     using server = await start(dir, 0);
     const html = await (await fetch(new URL("/", server.url))).text();
 
-    const cssHref = html.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
-    expect(await (await fetch(new URL(cssHref, server.url))).text()).toContain("teal");
+    expect(html).toMatch(/<style data-bloodjet-css="\/_bloodjet\/[^"]+\.css">[^<]*teal/);
     const fontHref = html.match(/href="(\/_bloodjet\/fonts\/[^"]+\.woff2)"/)![1]!;
     expect((await fetch(new URL(fontHref, server.url))).status).toBe(200);
     const imgs = [...html.matchAll(/<img[^>]+src="(\/_bloodjet\/[^"]+)"/g)].map((m) => m[1]!);
@@ -750,6 +749,7 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
         "export default {",
         '  basePath: "/app",',
         '  style: "site.css",',
+        "  inlineStyles: false,",
         '  pages: [{ path: "/", meta: { title: "Assets" }, body: <main><Card /><Widget /></main> }],',
         "} satisfies Site;",
       ].join("\n"),
@@ -806,9 +806,8 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
     );
     const cdnFiles = await compile(cdnDir);
     const cdnHtml = await cdnFiles.get("/index.html")!.text();
-    const cdnCssPath = cdnHtml.match(/href="https:\/\/cdn\.example\.com(\/_bloodjet\/[^"]+\.css)"/)![1]!;
-    const cdnCss = await cdnFiles.get(cdnCssPath)!.text();
-    expect(cdnCss).toMatch(/url\(https:\/\/cdn\.example\.com\/_bloodjet\/[a-z0-9]+\.svg\?v=2#check\)/);
+    expect(cdnHtml).toMatch(/data-bloodjet-css="https:\/\/cdn\.example\.com\/_bloodjet\/[^"]+\.css"/);
+    expect(cdnHtml).toMatch(/url\(https:\/\/cdn\.example\.com\/_bloodjet\/[a-z0-9]+\.svg\?v=2#check\)/);
 
     // Missing CSS asset fails with exact file:line:reason
     writeFileSync(
@@ -989,3 +988,185 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
     });
   }
 });
+
+test("first-paint defaults: inline <=16KB CSS, fetchpriority=low, CSP & soft-nav in Chromium", async () => {
+  const { createHash } = await import("node:crypto");
+  const dir = makeSiteDir("bj-fp-");
+  writeFileSync(
+    join(dir, "small.css"),
+    'body { background: rgb(12, 34, 56); color: rgb(240, 244, 248); } .tag::after { content: "<style>"; }\n',
+  );
+  writeFileSync(join(dir, "page-b.css"), "#b-title { color: rgb(220, 40, 90); }\n");
+  writeFileSync(
+    join(dir, "huge.css"),
+    Array.from({ length: 650 }, (_, i) => `.huge-${i}{margin:${i}px;padding:${i}px}`).join("\n"),
+  );
+  writeFileSync(
+    join(dir, "widget.tsx"),
+    `import { useState } from "preact/hooks";
+     import { island } from "bloodjet";
+     function Counter() {
+       const [n, setN] = useState(0);
+       return <button id="fp-btn" onClick={() => setN((c) => c + 1)}>C:{n}</button>;
+     }
+     export default island(import.meta, Counter);`,
+  );
+  writeFileSync(
+    join(dir, "site.tsx"),
+    `import type { Site } from "bloodjet";
+     import { csp } from "bloodjet/server";
+     import Counter from "./widget";
+     export default {
+       style: "small.css",
+       navigation: true,
+       middleware: csp(),
+       pages: [
+         {
+           path: "/",
+           meta: { title: "FP" },
+           body: <main><h1>Small CSS</h1><a id="to-b" href="/page-b/">B</a><Counter /></main>,
+         },
+         {
+           path: "/page-b/",
+           meta: { title: "B" },
+           style: "page-b.css",
+           body: <main><h1 id="b-title">Page B</h1></main>,
+         },
+         { path: "/huge/", meta: { title: "Huge" }, style: "huge.css", body: <main><h1>Huge</h1></main> },
+         {
+           path: "/live/",
+           meta: { title: "Live" },
+           body: <main><Counter /></main>,
+           render: () => <main><h1>Live FP</h1><Counter /></main>,
+         },
+       ],
+     } satisfies Site;`,
+  );
+
+  await publish(dir);
+  const rawIndex = await Bun.file(join(dir, "dist/index.html")).text();
+  const rawHuge = await Bun.file(join(dir, "dist/huge/index.html")).text();
+  expect(rawIndex).toMatch(/<style data-bloodjet-css="\/_bloodjet\/[^"]+\.css">/);
+  expect(rawIndex).not.toContain("sourceMappingURL");
+  expect(rawIndex).not.toContain(`<link rel="stylesheet"`);
+  expect(rawIndex).toMatch(/<script type="module" fetchpriority="low" src="\/_bloodjet\/[^"]+\.js"><\/script>/);
+  expect(rawHuge).toMatch(/<style data-bloodjet-css="\/_bloodjet\/[^"]+\.css">/);
+  expect(rawHuge).toMatch(/<link rel="stylesheet" href="\/_bloodjet\/[^"]+\.css">/);
+
+  using server = await start(dir, 0);
+  const liveRes = await fetch(new URL("/live/", server.url));
+  const liveNonce = liveRes.headers.get("content-security-policy")!.match(/'nonce-([^']+)'/)![1]!;
+  const liveHtml = await liveRes.text();
+  expect(liveHtml).toContain(`<style nonce="${liveNonce}" data-bloodjet-css="`);
+  expect(liveHtml).toContain('content:"<style>"');
+  expect(liveHtml).not.toContain('content:"<style nonce="');
+  expect(liveHtml).toContain(`<script nonce="${liveNonce}" type="module" fetchpriority="low" src="`);
+
+  const hashDir = makeSiteDir("bj-fp-hash-");
+  writeFileSync(join(hashDir, "small.css"), "body { background: rgb(18, 52, 86); }\n");
+  writeFileSync(
+    join(hashDir, "site.tsx"),
+    `import type { Site } from "bloodjet";
+     export default {
+       style: "small.css",
+       pages: [{ path: "/", meta: { title: "HashCSP" }, body: <main><h1>Hash</h1></main> }],
+     } satisfies Site;`,
+  );
+  await publish(hashDir);
+  const hashHtml0 = await Bun.file(join(hashDir, "dist/index.html")).text();
+  const hashCss0 = hashHtml0.match(/<style data-bloodjet-css="[^"]+">([\s\S]*?)<\/style>/)![1]!;
+  const exactSha = createHash("sha256").update(hashCss0).digest("base64");
+  writeFileSync(
+    join(hashDir, "site.tsx"),
+    `import type { Site } from "bloodjet";
+     export default {
+       style: "small.css",
+       headers: [{
+         match: "/*",
+         set: { "Content-Security-Policy": "default-src 'self'; style-src 'self' 'sha256-${exactSha}'" },
+       }],
+       pages: [{ path: "/", meta: { title: "HashCSP" }, body: <main><h1>Hash</h1></main> }],
+     } satisfies Site;`,
+  );
+  await publish(hashDir);
+  using hashServer = await start(hashDir, 0);
+
+  if (CHROMIUM) {
+    const port = 9500 + Math.floor(Math.random() * 300);
+    const proc = Bun.spawn(
+      [CHROMIUM, "--headless=new", "--no-sandbox", "--disable-gpu", `--remote-debugging-port=${port}`, "about:blank"],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    let ws: WebSocket | undefined;
+    try {
+      let wsUrl = "";
+      for (let i = 0; i < 40; i++) {
+        try {
+          const list = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as {
+            type: string;
+            webSocketDebuggerUrl?: string;
+          }[];
+          const page = list.find((t) => t.type === "page");
+          if (page?.webSocketDebuggerUrl) {
+            wsUrl = page.webSocketDebuggerUrl;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(100);
+      }
+      ws = new WebSocket(wsUrl);
+      await new Promise<void>((r) => {
+        ws!.onopen = () => r();
+      });
+      let seq = 0;
+      const pending = new Map<number, { res(v: any): void; rej(e: any): void }>();
+      const violations: string[] = [];
+      ws.onmessage = (event) => {
+        const msg = JSON.parse(String(event.data));
+        if (msg.id && pending.has(msg.id)) {
+          const entry = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) entry.rej(new Error(msg.error.message));
+          else entry.res(msg.result);
+        } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
+          violations.push(JSON.stringify(msg.params.args));
+        }
+      };
+      const send = (method: string, params?: Record<string, unknown>) =>
+        new Promise<any>((res, rej) => {
+          const id = ++seq;
+          pending.set(id, { res, rej });
+          ws!.send(JSON.stringify({ id, method, params }));
+        });
+      const evalJs = async (expression: string) =>
+        (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })).result?.value;
+
+      await send("Page.enable");
+      await send("Runtime.enable");
+
+      await send("Page.navigate", { url: new URL("/live/", server.url).href });
+      await Bun.sleep(500);
+      expect(await evalJs("getComputedStyle(document.body).backgroundColor")).toBe("rgb(12, 34, 56)");
+      await evalJs('document.getElementById("fp-btn").click()');
+      await Bun.sleep(80);
+      expect(await evalJs('document.getElementById("fp-btn").textContent')).toBe("C:1");
+
+      await send("Page.navigate", { url: new URL("/", server.url).href });
+      await Bun.sleep(500);
+      await evalJs('window.__navAlive = 1; document.getElementById("to-b").click()');
+      await Bun.sleep(500);
+      expect(await evalJs("window.__navAlive")).toBe(1);
+      expect(await evalJs("location.pathname")).toBe("/page-b/");
+      expect(await evalJs('getComputedStyle(document.getElementById("b-title")).color')).toBe("rgb(220, 40, 90)");
+
+      await send("Page.navigate", { url: new URL("/", hashServer.url).href });
+      await Bun.sleep(400);
+      expect(await evalJs("getComputedStyle(document.body).backgroundColor")).toBe("rgb(18, 52, 86)");
+      expect(violations).toEqual([]);
+    } finally {
+      ws?.close();
+      proc.kill();
+      await proc.exited;
+    }
+  }
+}, 30000);

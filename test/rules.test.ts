@@ -397,6 +397,7 @@ test("basePath prefixes routes, assets, canonical URLs, sitemaps, and redirects 
       origin: "https://example.org",
       basePath: "/app",
       style: "style.css",
+      inlineStyles: false,
       redirects: [{ from: "/old", to: "/about/", status: 301 }],
       pages: [
         { path: "/", meta: { title: "Home" }, body: "App Home" },
@@ -542,8 +543,8 @@ test("assetPrefix, allowedDevOrigins, maxRequestBodySize, and zero production so
   await write("site.tsx", siteCode);
   await publish(root);
   const html1 = await Bun.file(root + "/dist/index.html").text();
-  expect(html1).toMatch(/<link rel="stylesheet" href="\/_bloodjet\/[^"]+\.css">/);
-  expect(html1).toMatch(/<script type="module" src="\/_bloodjet\/[^"]+\.js"><\/script>/);
+  expect(html1).toMatch(/<style data-bloodjet-css="\/_bloodjet\/[^"]+\.css">/);
+  expect(html1).toMatch(/<script type="module" fetchpriority="low" src="\/_bloodjet\/[^"]+\.js"><\/script>/);
 
   const script1 = html1.match(/src="(\/_bloodjet\/[^"]+\.js)"/)![1];
   expect(await Bun.file(root + "/dist" + script1 + ".map").exists()).toBe(false);
@@ -592,6 +593,7 @@ test("assetPrefix, allowedDevOrigins, maxRequestBodySize, and zero production so
       `export default {
         assetPrefix: "https://cdn.example.com/_bloodjet/",
         style: "style.css",
+        inlineStyles: false,
         pages: [{ path: "/", meta: { title: "CDN" }, body: "CDN" }],
       };`,
     );

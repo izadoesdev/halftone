@@ -23,6 +23,7 @@ test("Site.middleware protects static pages, .md twins, Accept: text/markdown, H
     export default {
       origin: "https://acme.example",
       style: "style.css",
+      inlineStyles: false,
       middleware(req, _ctx, next) {
         const p = new URL(req.url).pathname;
         if ((p.startsWith("/members") || p.startsWith("/account")) && req.headers.get("authorization") !== "Bearer ok") {

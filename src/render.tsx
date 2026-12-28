@@ -391,12 +391,16 @@ const prefetchLinks = (site: Site, config: ResolvedConfig, endpointPaths?: reado
 
 export const swap = `<script>function $defer(i){var q='[data-defer="'+i+'"]',t=document.querySelector("template"+q),d=document.querySelector("div"+q);if(t&&d){d.replaceChildren(t.content);d.removeAttribute("data-defer");t.remove();window.$mount&&$mount(d)}document.currentScript&&document.currentScript.remove()}</script>`;
 const stampTags = (html: string, nonce?: string) =>
-  nonce ? html.replace(/<(script|style)(?=[\s>])/g, `<$1 nonce="${nonce}"`) : html;
+  nonce
+    ? html.replace(/<(style|script)(?=[\s>])([^>]*)>([\s\S]*?)<\/\1>/g, (full, tag, attrs, body) =>
+        attrs.includes("nonce=") ? full : `<${tag} nonce="${nonce}"${attrs}>${body}</${tag}>`,
+      )
+    : html;
 
 const deferredTail = (entries: string | Iterable<string> | undefined, nonce?: string) => {
   const na = nonce ? ` nonce="${nonce}"` : "";
   const list = typeof entries === "string" ? [entries] : entries ? [...entries] : [];
-  const start = list.map((u) => `<script${na} type="module" async src="${u}"></script>`).join("");
+  const start = list.map((u) => `<script${na} type="module" async fetchpriority="low" src="${u}"></script>`).join("");
   return start + (na ? swap.replace("<script>", `<script${na}>`) : swap);
 };
 
@@ -560,20 +564,25 @@ export function headTags(
   const tags: string[] = [];
   if (extras?.darkHead) tags.push(extras.darkHead);
   if (extras?.fontHead) tags.push(extras.fontHead);
+  const hasExternalCss = urls.some((u) => u.endsWith(".css") && extras?.inlineCss?.[u] === undefined);
+  const styleTags: string[] = [];
+  const jsTags: string[] = [];
   for (const url of urls) {
     if (url.endsWith(".css")) {
       const inlined = extras?.inlineCss?.[url];
-      tags.push(
+      styleTags.push(
         inlined !== undefined
           ? `<style data-bloodjet-css="${url}">${inlined}</style>`
           : `<link rel="stylesheet" href="${url}">`,
       );
     } else if (entries.has(url) && !deferred) {
-      tags.push(`<script type="module" src="${url}"></script>`);
+      jsTags.push(`<script type="module" fetchpriority="low" src="${url}"></script>`);
     } else {
-      tags.push(`<link rel="modulepreload" href="${url}">`);
+      jsTags.push(`<link rel="modulepreload" fetchpriority="low" href="${url}">`);
     }
   }
+  if (hasExternalCss) tags.push(...styleTags, ...jsTags);
+  else tags.push(...jsTags, ...styleTags);
   if (site.viewTransitions) tags.push(transitions);
   if (site.prefetch) {
     const kind = site.prefetch === "prerender" ? "prerender" : "prefetch";
@@ -585,11 +594,12 @@ export function headTags(
     if (nav.params && Object.keys(nav.params).length) {
       tags.push(`<meta name="bloodjet-params" content="${Bun.escapeHTML(JSON.stringify(nav.params))}">`);
     }
-    tags.push(`<script type="module" src="${nav.navUrl}" data-bj-nav=""></script>`);
+    tags.push(`<script type="module" fetchpriority="low" src="${nav.navUrl}" data-bj-nav=""></script>`);
   }
   // Dev compares pages as they arrived, so it runs before anything else.
   if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
-  if (telemetry) tags.push(`<script type="module" async src="${Bun.escapeHTML(telemetry)}"></script>`);
+  if (telemetry)
+    tags.push(`<script type="module" async fetchpriority="low" src="${Bun.escapeHTML(telemetry)}"></script>`);
   return { entry: firstJs, entries, tags };
 }
 
@@ -1474,7 +1484,9 @@ export async function document(
   }
   if (deferred) {
     const end = result.lastIndexOf("</body>");
-    const tailEntries = [...entries].map((u) => `<script${na} type="module" async src="${u}"></script>`).join("");
+    const tailEntries = [...entries]
+      .map((u) => `<script${na} type="module" async fetchpriority="low" src="${u}"></script>`)
+      .join("");
     const swapTag = na ? swap.replace("<script>", `<script${na}>`) : swap;
     return {
       html: finish(result.slice(0, end)) + (entries.size > 1 ? tailEntries + swapTag : deferredTail(entry, nonce)),

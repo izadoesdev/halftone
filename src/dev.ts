@@ -139,7 +139,13 @@ export type Snapshot = {
 };
 export type BuildInfo = { ms: number; changed: string[]; initial: boolean };
 
-async function rewriteHtmlUrls(files: Files, swaps: [string, string][]): Promise<Files> {
+const stripInlineCss = (css: string) =>
+  css
+    .replace(/\n?\/\*# sourceMappingURL=[^\n*]+\*\/\s*$/g, "")
+    .replace(/<\/(style)/gi, "<\\/$1")
+    .trimEnd();
+
+async function rewriteHtmlUrls(files: Files, swaps: [string, string, string?][]): Promise<Files> {
   if (!swaps.length) return files;
   const next: Files = new Map(files);
   const htmlKeys: string[] = [];
@@ -149,8 +155,21 @@ async function rewriteHtmlUrls(files: Files, swaps: [string, string][]): Promise
       const blob = files.get(key)!;
       const text = await blob.text();
       let updated = text;
-      for (const [oldUrl, newUrl] of swaps) {
-        if (updated.includes(oldUrl)) updated = updated.replaceAll(oldUrl, newUrl);
+      for (const [oldUrl, newUrl, inlineCss] of swaps) {
+        if (!updated.includes(oldUrl)) continue;
+        if (inlineCss !== undefined) {
+          const marker = `data-bloodjet-css="${oldUrl}">`;
+          let pos = updated.indexOf(marker);
+          while (pos !== -1) {
+            const bodyStart = pos + marker.length;
+            const bodyEnd = updated.indexOf("</style>", bodyStart);
+            if (bodyEnd === -1) break;
+            const rep = `data-bloodjet-css="${newUrl}">${inlineCss}`;
+            updated = updated.slice(0, pos) + rep + updated.slice(bodyEnd);
+            pos = updated.indexOf(marker, pos + rep.length);
+          }
+        }
+        updated = updated.replaceAll(oldUrl, newUrl);
       }
       if (updated !== text) {
         next.set(key, new Blob([updated], { type: blob.type || "text/html;charset=utf-8" }));
@@ -177,7 +196,7 @@ export function devSite(
   let ssrDirty = false;
   let closed = false;
   const ssrDirtyFiles = new Set<string>();
-  const cssSwaps: [string, string][] = [];
+  const cssSwaps: [string, string, string?][] = [];
   const poll = inputChanges(root, () => distDir);
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
@@ -224,12 +243,15 @@ export function devSite(
     for (const meta of affected) {
       const built = await rebuildStyle(meta, root);
       if (closed || !current) return;
-      const firstBlob = built.files.values().next().value;
-      const inlineCss = firstBlob && firstBlob.size <= 65_536 ? await firstBlob.text() : undefined;
-      const oldUrl = meta.url;
       const newUrl = built.urls[0];
+      const newLocal = newUrl.slice(current.config.basePath.length);
+      const cssBlob = built.files.get(newLocal) ?? built.files.values().next().value;
+      const oldUrl = meta.url;
+      const oldLocal = oldUrl.slice(current.config.basePath.length);
+      const wasExternal = current.files.has(oldLocal);
+      if (!wasExternal && cssBlob && cssBlob.size > 16_384) return;
+      const inlineCss = cssBlob && cssBlob.size <= 65_536 ? stripInlineCss(await cssBlob.text()) : undefined;
       if (oldUrl !== newUrl) {
-        const oldLocal = oldUrl.slice(current.config.basePath.length);
         const oldBlob = current.files.get(oldLocal);
         if (oldBlob) {
           keepPrevious(oldLocal, oldBlob);
@@ -241,9 +263,12 @@ export function devSite(
           nextFiles.delete(`${oldLocal}.map`);
         }
         pairs.push([oldUrl, newUrl, inlineCss]);
-        cssSwaps.push([oldUrl, newUrl]);
+        cssSwaps.push([oldUrl, newUrl, inlineCss]);
       }
-      for (const [url, blob] of built.files) nextFiles.set(url, blob);
+      for (const [url, blob] of built.files) {
+        if (!wasExternal && (url === newLocal || url === `${newLocal}.map`)) continue;
+        nextFiles.set(url, blob);
+      }
       cache.bundles.set(meta.entry, built);
       meta.url = newUrl;
       meta.inputs = built.inputs;
@@ -312,7 +337,7 @@ export function devSite(
           nextFiles.delete(meta.css);
         }
         const newCssBlob = built.files.get(newCss);
-        const inline = newCssBlob && newCssBlob.size <= 65_536 ? await newCssBlob.text() : undefined;
+        const inline = newCssBlob && newCssBlob.size <= 65_536 ? stripInlineCss(await newCssBlob.text()) : undefined;
         cssPairs.push([meta.css, newCss, inline]);
       }
       for (const [url, blob] of built.files) nextFiles.set(url, blob);
@@ -624,7 +649,8 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   }
   if (failed !== undefined) styleError(document.querySelector("pre")!);
 
-  const styleHref = (el: Element) => el.getAttribute("href") ?? el.getAttribute("data-bloodjet-live-css") ?? "";
+  const styleHref = (el: Element) =>
+    el.getAttribute("href") ?? el.getAttribute("data-bloodjet-live-css") ?? el.getAttribute("data-bloodjet-css") ?? "";
   const styles = (root: Element) => [
     ...root.querySelectorAll<HTMLElement>(
       `link[rel="stylesheet"][href^="${assetBase}"],` +
@@ -1225,14 +1251,25 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     for (const link of styles(page)) {
       const hit = map.get(styleHref(link));
       if (!hit) continue;
-      swapLink(link, hit.nextHref, hit.inlineCss);
+      if (isInlinedStyle(link) && hit.inlineCss !== undefined) {
+        link.textContent = hit.inlineCss;
+        link.setAttribute("data-bloodjet-css", hit.nextHref);
+      } else {
+        swapLink(link, hit.nextHref, hit.inlineCss);
+      }
       swapped = true;
     }
     if (swapped) {
       const prev = await source;
       for (const link of styles(prev)) {
         const hit = map.get(styleHref(link));
-        if (hit) link.setAttribute("href", hit.nextHref);
+        if (!hit) continue;
+        if (isInlinedStyle(link) && hit.inlineCss !== undefined) {
+          link.textContent = hit.inlineCss;
+          link.setAttribute("data-bloodjet-css", hit.nextHref);
+        } else {
+          link.setAttribute("href", hit.nextHref);
+        }
       }
       source = Promise.resolve(prev);
       notifyDevUpdate();

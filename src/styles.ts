@@ -53,7 +53,10 @@ export function createStyleCache(): StyleCache {
 }
 
 export function escapeInlineCss(css: string): string {
-  return css.replace(/<\/(style)/gi, "<\\/$1");
+  return css
+    .replace(/\n?\/\*# sourceMappingURL=[^\n*]+\*\/\s*$/g, "")
+    .replace(/<\/(style)/gi, "<\\/$1")
+    .trimEnd();
 }
 
 export function asStyleList(input?: string | readonly string[]): string[] {
@@ -730,8 +733,8 @@ export async function createPageStyles(options: {
       ? await discoverServerStyles(options.siteEntry, assets)
       : { siteCss: [] as string[], moduleCss: [] as string[], moduleClasses: new Map<string, string[]>() };
   const darkHead = darkModeHead(site.darkMode) || undefined;
-  let inlineLimit = 0;
-  if (site.inlineStyles === true) inlineLimit = 4096;
+  let inlineLimit = 16_384;
+  if (site.inlineStyles === false || site.inlineStyles === 0) inlineLimit = 0;
   else if (typeof site.inlineStyles === "number" && site.inlineStyles > 0) inlineLimit = site.inlineStyles;
 
   const inlinedKeys = new Set<string>();
@@ -779,12 +782,14 @@ export async function createPageStyles(options: {
 
       const inlineFor = async (urls: string[]) => {
         if (!inlineLimit) return undefined;
+        let remaining = inlineLimit;
         let inlined: Record<string, string> | undefined;
         for (const url of urls) {
           if (!url.endsWith(".css")) continue;
           const localKey = options.toLocalKey(url);
           const blob = options.files.get(localKey);
-          if (blob && blob.size <= inlineLimit) {
+          if (blob && blob.size <= remaining) {
+            remaining -= blob.size;
             inlined ??= {};
             inlined[url] = escapeInlineCss(await blob.text());
             inlinedKeys.add(localKey);

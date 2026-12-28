@@ -542,7 +542,7 @@ test("observability.client injects async browser telemetry bundle, rejects unsaf
   });
   await publish(dir, { json: true });
   const html = await Bun.file(join(dir, "dist/index.html")).text();
-  const match = html.match(/<script type="module" async src="(\/_bloodjet\/[^"]+\.js)"><\/script>/);
+  const match = html.match(/<script type="module" async[^>]* src="(\/_bloodjet\/[^"]+\.js)"><\/script>/);
   expect(match).toBeTruthy();
   expect(Bun.file(join(dir, "dist", match![1])).size).toBeLessThan(3500);
 

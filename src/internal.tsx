@@ -154,9 +154,9 @@ export function formatLateAssets(urls: readonly string[], entryUrls: ReadonlySet
     if (url.endsWith(".css")) {
       out += `<link rel="stylesheet" href="${url}">`;
     } else if (entryUrls.has(url)) {
-      out += `<script${na} type="module" src="${url}"></script>`;
+      out += `<script${na} type="module" fetchpriority="low" src="${url}"></script>`;
     } else {
-      out += `<link rel="modulepreload" href="${url}">`;
+      out += `<link rel="modulepreload" fetchpriority="low" href="${url}">`;
     }
   }
   return out;

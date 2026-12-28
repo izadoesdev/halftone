@@ -31,7 +31,7 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
     const C=enhance(import.meta,()=><strong>content</strong>,"./client.ts");
     const version=await Bun.file(import.meta.dir+"/version").text();
     const body=<img src="./icon.svg"/>;
-    export default {style:"base.css",assets:{"data.json":"["+version+"]"},pages:[
+    export default {style:"base.css",inlineStyles:false,assets:{"data.json":"["+version+"]"},pages:[
       {path:"/",meta: { title: "" },body,style:"base.css",render:()=>body},
       {path:"/a",meta: { title: "" },body:<C/>,style:"section.css"},
       {path:"/b",meta: { title: "" },body:<em>plain</em>,style:"section.css"}
@@ -89,7 +89,7 @@ test("production accounts for compressed resources once and never replaces a goo
   const site = (limit: number) =>
     write(
       "site.tsx",
-      `export default {style:"style.css",maxTransferBytes:${limit},pages:[{
+      `export default {style:"style.css",inlineStyles:false,maxTransferBytes:${limit},pages:[{
     path:"/",meta: { title: "test" },body:<><script src="/x.js"/><link rel="modulepreload" href="/x.js"/><script src="https://cdn.example.com/file.js?private=123"/></>
   }]}`,
     );

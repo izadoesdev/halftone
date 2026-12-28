@@ -94,7 +94,7 @@ function splicePlaceholder(html: string, deferId: string, content: string): stri
   return html;
 }
 
-/** Build a per-visitor renderer around a cached public HTML shell with in-order, out-of-order Personal and Defer slots. */
+/** Build a per-visitor renderer around a cached public shell for in-order/out-of-order Personal and Defer slots. */
 export function makePersonalRenderer(options: PersonalShellOptions): PersonalRenderer {
   const { shellHtml, personalSlots, deferredTailHtml, createScope, shellUrls, renderNode, localize, stampHtml } =
     options;
@@ -275,7 +275,8 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
           const { id, res } = next;
           waiting.delete(`p${id}`);
           if (!res.html.includes("./")) {
-            yield `${res.assets}<template data-defer="p${id}">${res.html}</template><script${na}>$defer("p${id}")</script>`;
+            yield `${res.assets}<template data-defer="p${id}">${res.html}</template>` +
+              `<script${na}>$defer("p${id}")</script>`;
           } else {
             const preloads: string[] = [];
             const localized = await localize(res.html, preloads);
