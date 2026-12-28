@@ -98,8 +98,6 @@ Place HTTP endpoints in `api/*.ts` or `api/items/[id].ts` exporting `GET`, `POST
 ```ts
 import type { Context } from "bloodjet";
 
-export const originCheck = false; // omit for default same-origin CSRF check on mutations
-
 export function GET(_req: Request, { params }: Context<"/api/items/[id]">) {
   return Response.json({ id: params.id });
 }
