@@ -1,4 +1,4 @@
-import { decodeEntities } from "./parse";
+import { decodeEntities } from "../core/markdown";
 import type { ContentEntry } from "./collection";
 
 export type SearchDoc = {
@@ -18,20 +18,16 @@ export type SearchHit = {
 };
 
 export function buildSearchIndex(
-  entries: readonly ContentEntry<any>[],
+  entries: readonly ContentEntry<unknown>[],
   options?: { extraFields?: readonly string[] },
 ): SearchDoc[] {
   const docs: SearchDoc[] = [];
   for (const entry of entries) {
     const data = entry.data as Record<string, unknown>;
     if (entry.draft || data.noindex || data.searchable === false) continue;
-    const title = typeof data.title === "string" ? data.title : entry.slug;
-    const description =
-      typeof data.description === "string"
-        ? data.description
-        : typeof data.summary === "string"
-          ? data.summary
-          : undefined;
+    const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+    const title = str(data.title) ?? entry.slug;
+    const description = str(data.description) ?? str(data.summary);
     const tags = Array.isArray(data.tags) ? data.tags.map(String) : undefined;
     const extras = (options?.extraFields ?? [])
       .flatMap((field) => data[field])

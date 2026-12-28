@@ -4,6 +4,9 @@ import { tpl } from "../core/jsx-precompile";
 import {
   computeReadingTime,
   ContentSyntaxError,
+  FORBIDDEN_KEYS,
+  formatLocation,
+  lineAt,
   renderMarkdownHtml,
   type RenderedMarkdown,
   type RenderMarkdownOptions,
@@ -25,19 +28,7 @@ export type RenderMdxOptions = RenderMarkdownOptions & {
   data?: Record<string, unknown>;
 };
 
-const FORBIDDEN_PROPS = new Set(["__proto__", "constructor", "prototype", "dangerouslySetInnerHTML"]);
-
-function lineAt(text: string, index: number, offset: number): number {
-  let line = offset;
-  for (let i = 0; i < index; i++) {
-    if (text.charCodeAt(i) === 10) line++;
-  }
-  return line;
-}
-
-function whereStr(filePath?: string, line?: number): string {
-  return filePath ? `${filePath}${line ? `:${line}` : ""}` : `line ${line ?? 1}`;
-}
+const isForbiddenProp = (key: string) => FORBIDDEN_KEYS.has(key) || key === "dangerouslySetInnerHTML";
 
 function scanBalanced(source: string, start: number, open: string, close: string): number {
   let depth = 0;
@@ -66,7 +57,7 @@ function parseLiteralExpression(raw: string, filePath?: string, line?: number): 
   const len = raw.length;
   const fail = () => {
     throw new ContentSyntaxError(
-      `Unsupported JavaScript expression "{${raw.trim()}}" in ${whereStr(filePath, line)}. ` +
+      `Unsupported JavaScript expression "{${raw.trim()}}" in ${formatLocation(filePath, line)}. ` +
         `Use a JSON literal prop or configure the \`mdx\` hook with @mdx-js/mdx.`,
       filePath,
       line,
@@ -155,8 +146,12 @@ function parseLiteralExpression(raw: string, filePath?: string, line?: number): 
           key = idMatch![0];
           pos += key.length;
         }
-        if (FORBIDDEN_PROPS.has(key)) {
-          throw new ContentSyntaxError(`Forbidden prop key "${key}" in ${whereStr(filePath, line)}.`, filePath, line);
+        if (isForbiddenProp(key)) {
+          throw new ContentSyntaxError(
+            `Forbidden prop key "${key}" in ${formatLocation(filePath, line)}.`,
+            filePath,
+            line,
+          );
         }
         skipWs();
         if (raw[pos] !== ":") fail();
@@ -210,7 +205,7 @@ function parseJsxProps(raw: string, filePath?: string, line?: number): Record<st
     if (!match) {
       if (/\S/.test(raw[i])) {
         throw new ContentSyntaxError(
-          `Invalid JSX attribute syntax near "${raw.slice(i, i + 20).trim()}" in ${whereStr(filePath, line)}.`,
+          `Invalid JSX attribute syntax near "${raw.slice(i, i + 20).trim()}" in ${formatLocation(filePath, line)}.`,
           filePath,
           line,
         );
@@ -219,9 +214,9 @@ function parseJsxProps(raw: string, filePath?: string, line?: number): Record<st
       continue;
     }
     const key = match[1];
-    if (FORBIDDEN_PROPS.has(key) || /^on[a-z]/i.test(key)) {
+    if (isForbiddenProp(key) || /^on[a-z]/i.test(key)) {
       throw new ContentSyntaxError(
-        `Blocked prop "${key}" in ${whereStr(filePath, line)}. ` +
+        `Blocked prop "${key}" in ${formatLocation(filePath, line)}. ` +
           `Event handlers and dangerouslySetInnerHTML are blocked in MDX props; put interactivity in an island.`,
         filePath,
         line,
@@ -233,7 +228,7 @@ function parseJsxProps(raw: string, filePath?: string, line?: number): Record<st
       const end = scanBalanced(raw, i - 1, "{", "}");
       if (end < 0) {
         throw new ContentSyntaxError(
-          `Unclosed "{" expression on prop "${key}" in ${whereStr(filePath, line)}.`,
+          `Unclosed "{" expression on prop "${key}" in ${formatLocation(filePath, line)}.`,
           filePath,
           line,
         );
@@ -253,6 +248,28 @@ type ComponentSlot = {
   childLineOffset: number;
   block: boolean;
 };
+
+function findClosingTag(source: string, compName: string, tagEnd: number): { children: string; end: number } | null {
+  const openRe = new RegExp(`<${compName}(?=[\\s/>])`, "g");
+  const closeRe = new RegExp(`</${compName}\\s*>`, "g");
+  let depth = 1;
+  let cursor = tagEnd;
+  while (depth > 0 && cursor < source.length) {
+    openRe.lastIndex = closeRe.lastIndex = cursor;
+    const openMatch = openRe.exec(source);
+    const closeMatch = closeRe.exec(source);
+    if (!closeMatch) return null;
+    if (openMatch && openMatch.index < closeMatch.index) {
+      depth++;
+      cursor = openMatch.index + openMatch[0].length;
+    } else if (--depth === 0) {
+      return { children: source.slice(tagEnd, closeMatch.index), end: closeMatch.index + closeMatch[0].length };
+    } else {
+      cursor = closeMatch.index + closeMatch[0].length;
+    }
+  }
+  return null;
+}
 
 function extractMdxSlots(
   source: string,
@@ -291,7 +308,7 @@ function extractMdxSlots(
     }
     if (esmLine) {
       throw new ContentSyntaxError(
-        `Unsupported ESM import/export in ${whereStr(filePath, line)}. ` +
+        `Unsupported ESM import/export in ${formatLocation(filePath, line)}. ` +
           `Register components via defineCollection({ components }) or configure the \`mdx\` hook with @mdx-js/mdx.`,
         filePath,
         line,
@@ -299,7 +316,7 @@ function extractMdxSlots(
     }
     if (jsxComment) {
       throw new ContentSyntaxError(
-        `Unsupported JSX comment in ${whereStr(filePath, line)}. ` +
+        `Unsupported JSX comment in ${formatLocation(filePath, line)}. ` +
           `Use HTML comments or configure the \`mdx\` hook with @mdx-js/mdx.`,
         filePath,
         line,
@@ -309,7 +326,7 @@ function extractMdxSlots(
       const tagEnd = scanBalanced(source, match.index, "<", ">");
       if (tagEnd < 0) {
         throw new ContentSyntaxError(
-          `Unclosed <${compName}> opening tag in ${whereStr(filePath, line)}.`,
+          `Unclosed <${compName}> opening tag in ${formatLocation(filePath, line)}.`,
           filePath,
           line,
         );
@@ -318,34 +335,15 @@ function extractMdxSlots(
       let end = tagEnd;
       let children: string | undefined;
       if (!selfClosing) {
-        const openRe = new RegExp(`<${compName}(?=[\\s/>])`, "g");
-        const closeRe = new RegExp(`</${compName}\\s*>`, "g");
-        let depth = 1;
-        let cursor = tagEnd;
-        let closed = false;
-        while (depth > 0 && cursor < source.length) {
-          openRe.lastIndex = closeRe.lastIndex = cursor;
-          const om = openRe.exec(source);
-          const cm = closeRe.exec(source);
-          if (!cm) break;
-          if (om && om.index < cm.index) {
-            depth++;
-            cursor = om.index + om[0].length;
-          } else if (--depth === 0) {
-            children = source.slice(tagEnd, cm.index);
-            end = cm.index + cm[0].length;
-            closed = true;
-          } else {
-            cursor = cm.index + cm[0].length;
-          }
-        }
-        if (!closed) {
+        const closing = findClosingTag(source, compName, tagEnd);
+        if (!closing) {
           throw new ContentSyntaxError(
-            `Unclosed <${compName}> component in ${whereStr(filePath, line)}. Add a matching </${compName}> tag.`,
+            `Unclosed <${compName}> component in ${formatLocation(filePath, line)}. Add a matching </${compName}> tag.`,
             filePath,
             line,
           );
         }
+        ({ children, end } = closing);
       }
       const atLineStart = match.index === 0 || source[match.index - 1] === "\n";
       const atLineEnd = end >= source.length || /^[ \t]*\n/.test(source.slice(end));

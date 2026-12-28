@@ -36,7 +36,9 @@ export async function checkLinks(
       if (hash) {
         try {
           hash = decodeURIComponent(hash);
-        } catch {}
+        } catch {
+          // Malformed percent-encoding in URL fragment: compare raw hash.
+        }
       }
       if (!ids) {
         issues.push({ filePath: entry.filePath, slug: entry.slug, href, reason: "broken-link" });

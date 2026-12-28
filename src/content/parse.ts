@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import type { VNode } from "preact";
 import { tpl } from "../core/jsx-precompile";
+import { decodeEntities } from "../core/markdown";
 
 export type TocEntry = { depth: number; id: string; text: string };
 export type ReadingTime = { words: number; minutes: number };
@@ -37,41 +38,38 @@ export type SharedParseState = {
   images: string[];
 };
 
-export class FrontmatterError extends Error {
+class LocatedError extends Error {
   constructor(
     message: string,
     readonly filePath?: string,
     readonly line?: number,
   ) {
     super(message);
-    this.name = "FrontmatterError";
   }
 }
 
-export class ContentSyntaxError extends Error {
-  constructor(
-    message: string,
-    readonly filePath?: string,
-    readonly line?: number,
-  ) {
-    super(message);
-    this.name = "ContentSyntaxError";
-  }
+export class FrontmatterError extends LocatedError {
+  override name = "FrontmatterError";
+}
+
+export class ContentSyntaxError extends LocatedError {
+  override name = "ContentSyntaxError";
 }
 
 export const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const IMAGE_EXT = /\.(?:png|jpe?g|webp|avif|gif|svg|ico)$/i;
-const ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  colon: ":",
-  tab: "\t",
-  newline: "\n",
-  nbsp: " ",
-};
+// Extra named entities attackers use to obfuscate javascript:/data: schemes in URL attributes.
+const URL_ENTITIES: Record<string, string> = { colon: ":", tab: "\t", newline: "\n" };
+
+export function lineAt(text: string, index: number, offset: number): number {
+  let line = offset;
+  for (let i = 0; i < index; i++) if (text.charCodeAt(i) === 10) line++;
+  return line;
+}
+
+export function formatLocation(filePath?: string, line?: number): string {
+  return filePath ? `${filePath}${line ? `:${line}` : ""}` : `line ${line ?? 1}`;
+}
 
 export function assertSafeObject(value: unknown, filePath?: string): void {
   if (!value || typeof value !== "object") return;
@@ -122,11 +120,12 @@ export function parseFrontmatter(
       try {
         Bun.YAML.parse(lines.slice(0, i + 1).join("\n"));
       } catch {
+        // Expected parse error while pinpointing the first failing YAML line; outer `err` holds the message.
         line = i + 2;
         break;
       }
     }
-    const where = filePath ? `${filePath}:${line}` : `line ${line}`;
+    const where = formatLocation(filePath, line);
     const detail = err instanceof Error ? err.message : String(err);
     throw new FrontmatterError(
       `Invalid YAML in ${where}: ${detail}\n  ${line} | ${lines[line - 2] ?? ""}\n  Fix: ${hint}`,
@@ -143,14 +142,16 @@ export function parseFrontmatter(
   return { data: parsed as Record<string, unknown>, body, bodyLine };
 }
 
-export function decodeEntities(input: string, passes = 1): string {
+function decodeUrlEntities(input: string): string {
   let out = input;
-  for (let pass = 0; pass < passes && out.includes("&"); pass++) {
-    const next = out.replace(/&(?:#x([0-9a-fA-F]+);?|#(\d+);?|([a-zA-Z]+);)/g, (m, hex, dec, name) => {
-      const cp = hex ? parseInt(hex, 16) : dec ? parseInt(dec, 10) : 0;
-      if (cp > 0 && cp <= 0x10ffff) return String.fromCodePoint(cp);
-      return name ? (ENTITIES[name.toLowerCase()] ?? m) : m;
-    });
+  for (let pass = 0; pass < 3 && out.includes("&"); pass++) {
+    const next = decodeEntities(out).replace(
+      /&(?:#x([0-9a-f]+)|#(\d+)|(colon|tab|newline));?/gi,
+      (m, hex, dec, name) => {
+        const cp = hex ? parseInt(hex, 16) : dec ? parseInt(dec, 10) : 0;
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : (URL_ENTITIES[name?.toLowerCase()] ?? m);
+      },
+    );
     if (next === out) break;
     out = next;
   }
@@ -158,7 +159,7 @@ export function decodeEntities(input: string, passes = 1): string {
 }
 
 function sanitizeUrl(raw: string, isImage: boolean): string | null {
-  const decoded = decodeEntities(raw, 3).trim();
+  const decoded = decodeUrlEntities(raw).trim();
   const compact = decoded.replace(/[\x00-\x1f\x7f\s]+/g, "");
   if (!compact || compact.startsWith("\\")) return null;
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1].toLowerCase();
@@ -191,7 +192,7 @@ export function resolveLocalImage(
     return { url: src, local: false };
   }
   const clean = src.split(/[?#]/, 1)[0];
-  const where = opts.filePath ? `${opts.filePath}${opts.line ? `:${opts.line}` : ""}` : "Markdown";
+  const where = opts.filePath ? formatLocation(opts.filePath, opts.line) : "Markdown";
   const fail = (msg: string): never => {
     throw new ContentSyntaxError(`${where}: ${msg}`, opts.filePath, opts.line);
   };
@@ -215,12 +216,6 @@ export function computeReadingTime(markdown: string): ReadingTime {
   return { words, minutes: words ? Math.max(1, Math.ceil(words / 200)) : 0 };
 }
 
-function lineOf(text: string, needle: string, offset: number): number | undefined {
-  const idx = text.indexOf(needle);
-  if (idx < 0) return undefined;
-  return offset + text.slice(0, idx).split("\n").length - 1;
-}
-
 const HOOK_RE = new RegExp(
   [
     `(^[ \\t]{0,3}(\`{3,}|~{3,})([^\\n]*)\\n[\\s\\S]*?(?:^[ \\t]{0,3}\\2[ \\t]*(?:\\n|$)|$))`,
@@ -230,6 +225,67 @@ const HOOK_RE = new RegExp(
   ].join("|"),
   "gm",
 );
+
+function injectHeadingIds(html: string, state: SharedParseState): string {
+  return html.replace(/<h([1-6])(\s[^>]*)?>([\s\S]*?)<\/h\1>/g, (_, depth: string, attrs = "", inner: string) => {
+    const text = decodeEntities(inner.replace(/<[^>]+>/g, "")).trim();
+    const idMatch = /\bid=(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+    let id = idMatch ? (idMatch[1] ?? idMatch[2] ?? "") : "";
+    if (!idMatch) {
+      const base =
+        text
+          .toLowerCase()
+          .normalize("NFKC")
+          .replace(/\p{M}+/gu, "")
+          .replace(/[^\p{L}\p{N}\s_-]+/gu, "")
+          .replace(/[\s_-]+/g, "-")
+          .replace(/^-+|-+$/g, "") || "section";
+      const n = state.slugs.get(base) ?? 0;
+      state.slugs.set(base, n + 1);
+      id = n ? `${base}-${n}` : base;
+    }
+    state.toc.push({ depth: Number(depth), id, text });
+    return `<h${depth}${idMatch ? attrs : `${attrs} id="${Bun.escapeHTML(id)}"`}>${inner}</h${depth}>`;
+  });
+}
+
+function rewriteLinksAndImages(
+  html: string,
+  norm: string,
+  options: RenderMarkdownOptions | undefined,
+  state: SharedParseState,
+): string {
+  return html.replace(/<(a|img)\s([^>]*?)\s*\/?>/gi, (_, rawTag: string, attrs: string) => {
+    const isImg = rawTag.toLowerCase() === "img";
+    const attrRe = isImg
+      ? /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+      : /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+    let isLocal = false;
+    const next = attrs
+      .replace(attrRe, (__, dq?: string, sq?: string, bare?: string) => {
+        const safe = sanitizeUrl(dq ?? sq ?? bare ?? "", isImg);
+        if (!safe) return "";
+        if (!isImg) {
+          if (/^(?:\/|\.\.?\/|#)/.test(safe)) state.links.push(safe);
+          return `href="${Bun.escapeHTML(safe)}"`;
+        }
+        const idx = norm.indexOf(safe);
+        const resolved = resolveLocalImage(safe, {
+          ...options,
+          line: idx >= 0 ? lineAt(norm, idx, options?.lineOffset ?? 1) : undefined,
+        });
+        isLocal = resolved.local;
+        state.images.push(resolved.url);
+        return `src="${Bun.escapeHTML(resolved.url)}"`;
+      })
+      .trim();
+    if (!isImg) return next ? `<a ${next}>` : "<a>";
+    if (!next) return "<img/>";
+    const loading = isLocal && !/\bloading=/i.test(next) ? ' loading="lazy"' : "";
+    const avif = isLocal && !/\bdata-avif\b/i.test(next) ? ' data-avif=""' : "";
+    return `<img ${next}${loading}${avif}/>`;
+  });
+}
 
 export function renderMarkdownHtml(
   markdown: string,
@@ -290,60 +346,9 @@ export function renderMarkdownHtml(
     );
   }
 
-  html = html.replace(/<h([1-6])(\s[^>]*)?>([\s\S]*?)<\/h\1>/g, (_, depth: string, attrs = "", inner: string) => {
-    const text = decodeEntities(inner.replace(/<[^>]+>/g, "")).trim();
-    const idMatch = /\bid=(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
-    let id = idMatch ? (idMatch[1] ?? idMatch[2] ?? "") : "";
-    if (!idMatch) {
-      const base =
-        text
-          .toLowerCase()
-          .normalize("NFKC")
-          .replace(/\p{M}+/gu, "")
-          .replace(/[^\p{L}\p{N}\s_-]+/gu, "")
-          .replace(/[\s_-]+/g, "-")
-          .replace(/^-+|-+$/g, "") || "section";
-      const n = state.slugs.get(base) ?? 0;
-      state.slugs.set(base, n + 1);
-      id = n ? `${base}-${n}` : base;
-    }
-    state.toc.push({ depth: Number(depth), id, text });
-    return `<h${depth}${idMatch ? attrs : `${attrs} id="${Bun.escapeHTML(id)}"`}>${inner}</h${depth}>`;
-  });
-
-  if (allowHtml) {
-    html = html.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-  }
-
-  html = html.replace(/<(a|img)\s([^>]*?)\s*\/?>/gi, (_, rawTag: string, attrs: string) => {
-    const isImg = rawTag.toLowerCase() === "img";
-    const attrRe = isImg
-      ? /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
-      : /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
-    let isLocal = false;
-    const next = attrs
-      .replace(attrRe, (__, dq?: string, sq?: string, bare?: string) => {
-        const safe = sanitizeUrl(dq ?? sq ?? bare ?? "", isImg);
-        if (!safe) return "";
-        if (!isImg) {
-          if (/^(?:\/|\.\.?\/|#)/.test(safe)) state.links.push(safe);
-          return `href="${Bun.escapeHTML(safe)}"`;
-        }
-        const resolved = resolveLocalImage(safe, {
-          ...options,
-          line: lineOf(norm, safe, options?.lineOffset ?? 1),
-        });
-        isLocal = resolved.local;
-        state.images.push(resolved.url);
-        return `src="${Bun.escapeHTML(resolved.url)}"`;
-      })
-      .trim();
-    if (!isImg) return next ? `<a ${next}>` : "<a>";
-    if (!next) return "<img/>";
-    const loading = isLocal && !/\bloading=/i.test(next) ? ' loading="lazy"' : "";
-    const avif = isLocal && !/\bdata-avif\b/i.test(next) ? ' data-avif=""' : "";
-    return `<img ${next}${loading}${avif}/>`;
-  });
+  html = injectHeadingIds(html, state);
+  if (allowHtml) html = html.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  html = rewriteLinksAndImages(html, norm, options, state);
 
   if (maths.length) {
     html = html
