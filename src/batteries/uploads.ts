@@ -65,6 +65,8 @@ export interface UploaderOptions {
 
 const ACTIVE_EXT_RE = /\.(?:html?|xhtml|svg|xml|m?js)$/i;
 const PEEK = 4096;
+/** Files up to this size are checked in memory and written once; larger ones stream through `_pending/`. */
+const IN_MEMORY = 256 << 10;
 
 /** Create a streaming, magic-byte-verified uploader with direct uploads and private downloads. */
 export function createUploader(options: UploaderOptions) {
@@ -145,25 +147,13 @@ export function createUploader(options: UploaderOptions) {
     ...(meta ? { meta } : {}),
   });
 
-  async function verifyStored(
-    key: string,
-    blob: Blob,
-    size: number,
-    mime: DetectedMime,
-    checkText: boolean,
-    canDelete: boolean,
-  ) {
-    try {
-      if (checkText && mime === "text/plain" && size > PEEK) {
-        for await (const _ of guardText(blob.stream())) {
-          // validate entire text stream
-        }
+  async function checkContent(blob: Blob, mime: DetectedMime) {
+    if (mime === "text/plain") {
+      for await (const _ of guardText(blob.stream())) {
+        // validate entire text stream
       }
-      if (mime === "application/zip") await checkZipBomb(blob, size, options.zip);
-    } catch (e) {
-      if (canDelete) await tryDelete(key);
-      throw e;
     }
+    if (mime === "application/zip") await checkZipBomb(blob, blob.size, options.zip);
   }
 
   async function promote(
@@ -185,6 +175,24 @@ export function createUploader(options: UploaderOptions) {
       return copied.etag ?? fallbackEtag;
     } finally {
       await tryDelete(src);
+    }
+  }
+
+  /** The whole file is in memory: check it, then write it once under its final key. */
+  async function writeChecked(bytes: Uint8Array, mime: DetectedMime, fn: string | undefined, overwrite: boolean) {
+    await checkContent(new Blob([bytes as Uint8Array<ArrayBuffer>]), mime);
+    const key = makeKey(mime, bytes.length, fn);
+    try {
+      const { etag } = await storage.create!(key, bytes, {
+        contentType: mime,
+        contentDisposition: safeMeta(mime, "attachment", fn).disp,
+        acl: options.acl,
+        overwrite,
+      });
+      return resOf(key, bytes.length, mime, fn, etag);
+    } catch (e) {
+      if (e instanceof UploadError) throw e;
+      fail(502, "STORAGE_ERROR", "Storage write failed");
     }
   }
 
@@ -218,6 +226,20 @@ export function createUploader(options: UploaderOptions) {
       }
 
       const overwrite = opts.overwrite ?? defaultOverwrite;
+      const parts = [head];
+      if (!opts.stageKey && storage.create) {
+        for (let size = head.length; !done && size < IN_MEMORY; ) {
+          const n = await gen.next();
+          if (n.done) {
+            done = true;
+            break;
+          }
+          const chunk = n.value as Uint8Array;
+          parts.push(chunk);
+          size += chunk.length;
+        }
+        if (done) return await writeChecked(Buffer.concat(parts), mime, ref.filename, overwrite);
+      }
       const useStaging = !opts.stageKey && Boolean(storage.copy);
       const targetKey = opts.stageKey
         ? validateKey(opts.stageKey)
@@ -235,7 +257,7 @@ export function createUploader(options: UploaderOptions) {
       const owned = useStaging || Boolean(opts.stageKey) || !existed;
 
       const chunks = (async function* () {
-        yield head;
+        yield* parts;
         if (!done) for await (const c of gen) yield c;
       })();
       const bodyStream = (
@@ -257,7 +279,12 @@ export function createUploader(options: UploaderOptions) {
 
       const size = r.size ?? ref.size;
       if (mime === "application/zip") {
-        await verifyStored(targetKey, await storage.read(targetKey), size, mime, false, owned);
+        try {
+          await checkZipBomb(await storage.read(targetKey), size, options.zip);
+        } catch (e) {
+          if (owned) await tryDelete(targetKey);
+          throw e;
+        }
       }
       if (opts.stageKey || !useStaging) {
         return resOf(targetKey, size, mime, ref.filename, r.etag, r.url);
@@ -418,7 +445,12 @@ export function createUploader(options: UploaderOptions) {
         await tryDelete(src);
         fail(415, "UNSUPPORTED_MEDIA_TYPE", "Detected file type mismatch");
       }
-      await verifyStored(src, blob, st.size, det, true, true);
+      try {
+        await checkContent(blob, det);
+      } catch (e) {
+        await tryDelete(src);
+        throw e;
+      }
       const etag = await promote(src, dst, det, d.f, Boolean(d.ow), st.etag);
       return resOf(dst, st.size, det, d.f, etag, undefined, d.meta);
     },

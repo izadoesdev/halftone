@@ -76,5 +76,5 @@ export const GET = (req: Request, ctx: Context<"[...key]">) =>
 | Feature | Behavior |
 | --- | --- |
 | API & direct uploads | Raw API: `uploads.receive(req)`. Direct (up to 5 GiB): `presignPut({ mime, size, filename, meta })` + `complete(req)` (catch `UploadError` → `err.toResponse()`), mount `uploads.handle(req)` on `GET`/`PUT /api/files` in dev, call `uploadDirect(file, { presignUrl, completeUrl, onProgress, signal })` (`bloodjet/uploads/client`). |
-| Safety & replacement | Private by default (`publicUrl`/`acl` opts in). Stages to `_pending/`, promoting after size, MIME, and ZIP checks (`overwrite: true` replaces keys). `image/*`/`text/*` exclude SVG/HTML; active downloads get `attachment` + `CSP: sandbox`. |
+| Safety & replacement | Private by default (`publicUrl`/`acl` opts in). Files up to 256 KB are checked in memory and written once; larger ones stage in `_pending/` until size, MIME, and ZIP checks pass (`overwrite: true` replaces keys). `image/*`/`text/*` exclude SVG/HTML; active downloads get `attachment` + `CSP: sandbox`. |
 | Limits, S3 & downloads | Raise `Site.limits.body` above 128 MiB. On S3, allow CORS `PUT` + `Content-Type` and 1-day `_pending/` + multipart expiry. `download()` supports `HEAD`/`Range`; `presignGet()` signs URLs. |

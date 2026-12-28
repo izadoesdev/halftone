@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { CHROME_FLAGS, findChrome } from "./_chrome";
 import { skipIfNoSymlinks } from "./_platform";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -462,11 +463,16 @@ describe("aborts, storage errors, signed URLs, concurrency, and browser client",
   test("cleans up aborted/truncated uploads and wraps custom storage failures as 502", async () => {
     const d = join(dir, "abort");
     const up = createUploader({ storage: localStorage(d), maxBytes: 1024 * 1024, accept: ["image/png"] });
-    const big = new Uint8Array(8192);
-    big.set(PNG);
-    expect(
-      (await up.receive(new Request("http://localhost/up", { method: "PUT", body: dripStream([big], true) }))).status,
-    ).toBe(400);
+    const put = async (body: BodyInit) =>
+      (await up.receive(new Request("http://localhost/up", { method: "PUT", body }))).status;
+    const small = new Uint8Array(8192);
+    small.set(PNG);
+    expect(await put(dripStream([small], true))).toBe(400);
+    // Small files are checked in memory, so a broken one never reaches the disk.
+    expect(existsSync(d)).toBe(false);
+    const large = new Uint8Array(400_000);
+    large.set(PNG);
+    expect(await put(dripStream([large, large], true))).toBe(400);
     expect(
       (
         await up.receive(

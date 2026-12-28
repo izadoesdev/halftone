@@ -1,4 +1,4 @@
-import { link, lstat, mkdir, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { link, lstat, mkdir, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { randomId, timingSafeEqual, toBase64Url } from "../core/crypto";
 import { fail, UploadError } from "./uploads-inspect";
@@ -32,6 +32,8 @@ export interface UploadStorage {
   read(key: string): Promise<Blob>;
   delete(key: string): Promise<void>;
   copy?(src: string, dst: string, opts: PutOptions): Promise<{ etag?: string }>;
+  /** Write a small, already checked file in one step. Must fail with `keyExists` unless `overwrite` is set. */
+  create?(key: string, bytes: Uint8Array, opts: PutOptions): Promise<{ etag?: string }>;
   presign?(key: string, opts: PresignStorageOptions): string;
   url?(key: string): string | undefined;
   readonly secret?: string;
@@ -144,7 +146,8 @@ export function openToken(tok: string, secret: string): TokenPayload {
   return out;
 }
 
-async function s3Copy(
+/** One signed PUT: uploads `source` when it is bytes, or copies the object it names. */
+async function s3Put(
   c: {
     ak: string;
     sk: string;
@@ -154,7 +157,7 @@ async function s3Copy(
     ep?: string;
     vhost?: boolean;
   },
-  src: string,
+  source: string | Uint8Array,
   dst: string,
   o: PutOptions,
 ) {
@@ -164,14 +167,19 @@ async function s3Copy(
   const uri = vh ? `/${encPath(dst)}` : `/${rfc3986(c.bkt)}/${encPath(dst)}`;
   const amz = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
   const date = amz.slice(0, 8);
-  const empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const body = typeof source === "string" ? undefined : (source as Uint8Array<ArrayBuffer>);
+  const bodyHash = new Bun.CryptoHasher("sha256").update(body ?? "").digest("hex");
   const hdrs: Record<string, string> = {
     "content-type": o.contentType,
     host,
-    "x-amz-content-sha256": empty,
-    "x-amz-copy-source": `/${rfc3986(c.bkt)}/${encPath(src)}`,
+    "x-amz-content-sha256": bodyHash,
     "x-amz-date": amz,
-    "x-amz-metadata-directive": "REPLACE",
+    ...(typeof source === "string"
+      ? {
+          "x-amz-copy-source": `/${rfc3986(c.bkt)}/${encPath(source)}`,
+          "x-amz-metadata-directive": "REPLACE",
+        }
+      : {}),
     ...(o.overwrite ? {} : { "if-none-match": "*" }),
     ...(o.contentDisposition ? { "content-disposition": o.contentDisposition } : {}),
     ...(o.acl ? { "x-amz-acl": o.acl } : {}),
@@ -179,7 +187,7 @@ async function s3Copy(
   };
   const ks = Object.keys(hdrs).sort();
   const scope = `${date}/${c.reg}/s3/aws4_request`;
-  const canon = ["PUT", uri, "", ks.map((k) => `${k}:${hdrs[k]}\n`).join(""), ks.join(";"), empty].join("\n");
+  const canon = ["PUT", uri, "", ks.map((k) => `${k}:${hdrs[k]}\n`).join(""), ks.join(";"), bodyHash].join("\n");
   const k1 = sha(`AWS4${c.sk}`, date).digest();
   const k2 = sha(k1, c.reg).digest();
   const k3 = sha(k2, "s3").digest();
@@ -191,6 +199,7 @@ async function s3Copy(
   const res = await fetch(`${base.protocol}//${host}${uri}`, {
     method: "PUT",
     headers: { ...send, Authorization: auth },
+    body,
   });
   const text = await res.text();
   if (res.status === 412) {
@@ -199,7 +208,8 @@ async function s3Copy(
   if (!res.ok || text.includes("<Error>")) {
     fail(502, "STORAGE_ERROR", "Storage operation failed");
   }
-  return { etag: /<ETag>([^<]+)<\/ETag>/.exec(text)?.[1]?.replace(/&quot;/g, '"') };
+  const copiedEtag = /<ETag>([^<]+)<\/ETag>/.exec(text)?.[1]?.replace(/&quot;/g, '"');
+  return { etag: copiedEtag ?? res.headers.get("etag") ?? undefined };
 }
 
 /** S3-compatible storage adapter backed by Bun.s3 with streaming multipart and SigV4 CopyObject. */
@@ -257,7 +267,9 @@ export function s3Storage(
     ...(cfg
       ? {
           copy: (s: string, d: string, p: PutOptions) =>
-            s3Copy(cfg, validateKey(s), validateKey(d), { ...p, acl: p.acl ?? defAcl }),
+            s3Put(cfg, validateKey(s), validateKey(d), { ...p, acl: p.acl ?? defAcl }),
+          create: (k: string, bytes: Uint8Array, p: PutOptions) =>
+            s3Put(cfg, bytes, validateKey(k), { ...p, acl: p.acl ?? defAcl }),
         }
       : {}),
     presign: (k, p) =>
@@ -297,6 +309,7 @@ export function localStorage(
     if ((await lstat(full).catch(() => null))?.isSymbolicLink()) {
       fail(400, "INVALID_KEY", "Symlinks are refused");
     }
+    if (mk && parent === root) return full;
     const rp = await realpath(mk ? parent : full).catch(() => realpath(parent).catch(() => r));
     if (rp !== r && !rp.startsWith(r + sep)) {
       fail(400, "INVALID_KEY", "Symlink escapes storage root");
@@ -342,6 +355,21 @@ export function localStorage(
         fail(502, "STORAGE_ERROR", "Storage write failed");
       }
       return { key, size, ...(options.publicUrl ? { url: pubUrl(options.publicUrl, key) } : {}) };
+    },
+    async create(key, bytes, o) {
+      const full = await safePath(key, true);
+      const tmp = resolve(root, `.tmp-${Bun.randomUUIDv7()}`);
+      try {
+        await writeFile(tmp, bytes);
+        if (o.overwrite) await rename(tmp, full);
+        else await link(tmp, full);
+      } catch (e) {
+        if ((e as { code?: string } | null)?.code === "EEXIST") keyExists(key);
+        fail(502, "STORAGE_ERROR", "Storage write failed");
+      } finally {
+        await rm(tmp, { force: true }).catch(() => {});
+      }
+      return {};
     },
     async copy(src, dst, o) {
       const srcPath = await safePath(src);
