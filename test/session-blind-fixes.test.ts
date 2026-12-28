@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSession, hashPassword, sqliteSessionStore, type SessionStore } from "../src/batteries/session";
 import { publish } from "../src/build";
+import { type ChromeInstance, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 
 const SECRET = "s1_test_secret_material_at_least_32_bytes_long!!";
@@ -16,58 +17,12 @@ function makeDir(prefix: string): string {
   return d;
 }
 
-function findChrome(): string {
-  const candidates = [
-    process.env.CHROME_PATH,
-    Bun.which("chromium"),
-    Bun.which("chromium-browser"),
-    Bun.which("google-chrome"),
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ];
-  for (const bin of candidates) {
-    if (bin && existsSync(bin)) return bin;
-  }
-  throw new Error("Could not find Chrome/Chromium binary");
-}
-
-let chromeProc: ReturnType<typeof Bun.spawn> | undefined;
-let chromeHttpBase = "";
+let chromeInstance: ChromeInstance | undefined;
 
 async function getChromeBase(): Promise<string> {
-  if (chromeHttpBase) return chromeHttpBase;
-  const profile = makeDir("bj-sess-chrome-");
-  chromeProc = Bun.spawn(
-    [
-      findChrome(),
-      "--headless=new",
-      "--no-sandbox",
-      "--disable-gpu",
-      `--user-data-dir=${profile}`,
-      "--remote-debugging-port=0",
-      "about:blank",
-    ],
-    { stdout: "ignore", stderr: "pipe" },
-  );
-  const reader = (chromeProc.stderr as ReadableStream<Uint8Array>).getReader();
-  let buf = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("Chromium exited early: " + buf);
-    buf += new TextDecoder().decode(value);
-    const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
-    if (m) {
-      chromeHttpBase = m[1]!.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*/, "");
-      void (async () => {
-        try {
-          while (!(await reader.read()).done) {}
-        } catch {}
-      })();
-      return chromeHttpBase;
-    }
-  }
+  if (chromeInstance?.isAlive()) return chromeInstance.httpBase;
+  chromeInstance = await launchChrome();
+  return chromeInstance.httpBase;
 }
 
 async function openIsolatedPage() {
@@ -189,11 +144,7 @@ afterAll(async () => {
       p.kill("SIGKILL");
     } catch {}
   }
-  if (chromeProc) {
-    try {
-      chromeProc.kill("SIGKILL");
-    } catch {}
-  }
+  await chromeInstance?.close();
   while (dirs.length) await rmSafe(dirs.pop()!);
 });
 

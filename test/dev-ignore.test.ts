@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inputChanges, isIgnoredDevPath } from "../src/dev";
 import { dev } from "../src/dev-server";
+import { type ChromeInstance, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 
 const dirs: string[] = [];
@@ -14,64 +14,18 @@ const makeDir = (prefix: string) => {
   return d;
 };
 
-let chromeProc: ReturnType<typeof Bun.spawn> | undefined;
-let chromeHttpBase = "";
+let chromeInstance: ChromeInstance | undefined;
 
-function findChrome(): string {
-  const candidates = [
-    process.env.CHROME_PATH,
-    Bun.which("chromium"),
-    Bun.which("chromium-browser"),
-    Bun.which("google-chrome"),
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/usr/bin/google-chrome",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ];
-  for (const bin of candidates) {
-    if (bin && existsSync(bin)) return bin;
-  }
-  throw new Error("Could not find Chrome/Chromium binary");
-}
-
-async function getChromeBase(): Promise<string> {
-  if (chromeHttpBase) return chromeHttpBase;
-  const profile = mkdtempSync(join(tmpdir(), "bj-devign-chrome-"));
-  dirs.push(profile);
-  chromeProc = Bun.spawn(
-    [
-      findChrome(),
-      "--headless=new",
-      "--no-sandbox",
-      "--disable-gpu",
-      `--user-data-dir=${profile}`,
-      "--remote-debugging-port=0",
-      "about:blank",
-    ],
-    { stdout: "ignore", stderr: "pipe" },
-  );
-  const reader = (chromeProc.stderr as ReadableStream<Uint8Array>).getReader();
-  let buf = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("Chromium exited early: " + buf);
-    buf += new TextDecoder().decode(value);
-    const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
-    if (m) {
-      chromeHttpBase = m[1]!.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*/, "");
-      void (async () => {
-        try {
-          while (!(await reader.read()).done) {}
-        } catch {}
-      })();
-      return chromeHttpBase;
-    }
-  }
+async function getChrome(): Promise<ChromeInstance> {
+  if (chromeInstance?.isAlive()) return chromeInstance;
+  chromeInstance = await launchChrome();
+  return chromeInstance;
 }
 
 async function openTab(url: string) {
-  const base = await getChromeBase();
-  const target: any = await (await fetch(`${base}/json/new?about:blank`, { method: "PUT" })).json();
+  const chrome = await getChrome();
+  const base = chrome.httpBase;
+  const target = await chrome.newTab();
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise<void>((res, rej) => {
     ws.onopen = () => res();
@@ -117,11 +71,7 @@ async function openTab(url: string) {
 }
 
 afterAll(async () => {
-  if (chromeProc) {
-    try {
-      chromeProc.kill("SIGKILL");
-    } catch {}
-  }
+  await chromeInstance?.close();
   while (dirs.length) await rmSafe(dirs.pop()!);
 });
 

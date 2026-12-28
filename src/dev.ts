@@ -161,9 +161,11 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
     return updates;
   };
   poll.touch = (path: string) => {
-    if (path === root || inputs.get(path)?.children) return;
-    if (isIgnoredDevPath(toRel(path), currentDist(), false, isImported)) return;
-    hinted.add(path);
+    const rel = toRel(path);
+    const key = rel ? root + "/" + rel : path;
+    if (path === root || inputs.get(path)?.children || inputs.get(key)?.children) return;
+    if (isIgnoredDevPath(rel, currentDist(), false, isImported)) return;
+    hinted.add(key);
   };
   poll.watch = (paths: Iterable<string>) => {
     const next = new Set(paths);
