@@ -46,7 +46,7 @@ Observability in Bloodjet is opt-in and zero-cost when unused (0 B client JS, no
   - `observability.shutdown` (graceful drain and shutdown hooks)
   - `observability.client` (browser errors + Core Web Vitals beacon)
   - `observability.silent` (suppress dev request lines)
-  - OpenTelemetry (`@opentelemetry/api` spans, W3C `traceparent` propagation, `trackJob`)
+  - OpenTelemetry (`@opentelemetry/api` spans, W3C `traceparent` propagation)
 - **Requires `bun add evlog`:**
   - `evlog.config.ts` (or `src/evlog.config.ts`)
   - Any `evlog`-specific key in `Site.observability`: `drain`, `enrich`, `keep`, `include`, `exclude`, `routes`, `plugins`, `sampling`, `redact`, `pretty`, `service`, `environment`, `minLevel`, `stringify` (structured wide events, drains, sampling, and `evlog` redaction pipelines)
@@ -57,11 +57,11 @@ If your site configures `evlog.config.ts` or any `evlog`-specific `Site.observab
 
 Every HTTP request emits **one** wide event when the response (or streamed `<Defer>` body) finishes or aborts, including `route` (pattern, e.g. `/posts/[slug]/`), `render` (`static` | `live` | `shared` | `api` | `redirect` | `error`), `cache` (`hit` | `miss` | `stale`), `status`, `durationMs`, `requestId`, `aborted` (on client disconnect), and `traceId`/`spanId`/`traceFlags` when OpenTelemetry is active.
 
-Access the typed request logger via `ctx.log` in pages, actions, `api/` endpoints, and middleware, or `useLogger()` from `bloodjet/observability` anywhere deeper in the call stack — including inside streamed `<Defer>`, `after()` (automatically forked with `_parentRequestId`), `revalidate`, and `trackJob()`.
+Access the typed request logger via `ctx.log` in pages, actions, `api/` endpoints, and middleware, or `useLogger()` from `bloodjet/observability` anywhere deeper in the call stack — including inside streamed `<Defer>`, `after()` (automatically forked with `_parentRequestId`), and `revalidate`.
 
 ```ts
 import type { Context } from "bloodjet";
-import { useLogger, after, trackJob, getRequestId } from "bloodjet/observability";
+import { useLogger, after, getRequestId } from "bloodjet/observability";
 
 export async function POST(req: Request, ctx: Context) {
   ctx.log.set({ order: { id: "ord_1" } });
@@ -71,7 +71,7 @@ export async function POST(req: Request, ctx: Context) {
 }
 ```
 
-Other Bloodjet batteries (`jobs`, `session`, `ratelimit`, `cache`) attach fields through the same `useLogger().set({ ... })` hook — no second logger needed.
+Other Bloodjet batteries (`session`, `ratelimit`, `cache`) attach fields through the same `useLogger().set({ ... })` hook — no second logger needed.
 
 ## Safety defaults & structured errors
 
@@ -82,8 +82,8 @@ Other Bloodjet batteries (`jobs`, `session`, `ratelimit`, `cache`) attach fields
 
 ## Error hook, OpenTelemetry, health, shutdown & browser vitals
 
-- Create `instrumentation.ts` (or `src/instrumentation.ts`) with `register()`, `onError(error, ctx)`, and `shutdown()`. `onError` catches pages, `Page.error` boundaries, streamed `<Defer>`, actions, `api/`, middleware, revalidation, `after()`/`trackJob()`, and process errors; hook failures are isolated and never stall responses.
-- Install `@opentelemetry/api` + `@opentelemetry/sdk-node` and start `NodeSDK` in `instrumentation.ts` `register()` (call `sdk.shutdown()` in `shutdown()`). Bloodjet extracts W3C `traceparent`, emits stable HTTP SemConv spans, propagates context across `<Defer>` (`bloodjet.defer`), `after()`, and `trackJob(name, fn, { traceparent?, links? })`.
+- Create `instrumentation.ts` (or `src/instrumentation.ts`) with `register()`, `onError(error, ctx)`, and `shutdown()`. `onError` catches pages, `Page.error` boundaries, streamed `<Defer>`, actions, `api/`, middleware, revalidation, `after()`, and process errors; hook failures are isolated and never stall responses.
+- Install `@opentelemetry/api` + `@opentelemetry/sdk-node` and start `NodeSDK` in `instrumentation.ts` `register()` (call `sdk.shutdown()` in `shutdown()`). Bloodjet extracts W3C `traceparent`, emits stable HTTP SemConv spans, propagates context across `<Defer>` (`bloodjet.defer`), and `after()`.
 - `GET`/`HEAD` `/healthz` (`200 {"status":"ok"}`) and `/readyz` (`200 {"status":"ready"}`, `503 {"status":"unready"}` on failed `health.check`, `503 {"status":"draining"}` during shutdown). Disable with `health: false`.
 - On `SIGTERM`/`SIGINT`, `bloodjet start` flips `/readyz` to `503`, drains open requests/streams up to `shutdownTimeoutMs` (default `10000` ms), flushes `after()` + `onError()` + `evlog` drain pipelines (slow/dead drains never block HTTP responses), and calls `shutdown()`.
 - Set `observability.client: "/api/telemetry"` for opt-in browser error + Core Web Vitals (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`) beacon reporting (~1.4 KB Brotli; 0 B when unset).

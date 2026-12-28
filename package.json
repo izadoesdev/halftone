@@ -48,7 +48,6 @@
     "./forms/idempotency": "./src/forms-idempotency.ts",
     "./session": "./src/batteries/session.ts",
     "./draft": "./src/batteries/draft.ts",
-    "./jobs": "./src/batteries/jobs.ts",
     "./deploy": "./src/deploy.ts",
     "./i18n": "./src/i18n.ts",
     "./uploads": "./src/batteries/uploads.ts",

@@ -536,7 +536,6 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
         ["CartIsland", "declare function CartIsland(p: any): any;"],
         ["loc", "declare const loc: string;"],
         ["t", "declare const t: any;"],
-        ["queue", 'declare const queue: ReturnType<typeof import("bloodjet/jobs").createQueue>;'],
         ["RootLayout", "declare function RootLayout(p: any): any;"],
         ["FilterCtx", "declare const FilterCtx: any;"],
         ["store", "declare const store: any;"],

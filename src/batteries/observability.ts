@@ -30,7 +30,6 @@ export type ErrorContext = {
   method?: string;
   path?: string;
   route?: string;
-  job?: string;
   traceId?: string;
   spanId?: string;
   traceFlags?: string;
@@ -117,16 +116,6 @@ export const reportError = (e: unknown, c?: Partial<ErrorContext>) => {
   const r = als.getStore()?.rt ?? curRt;
   r ? r.report(e, c) : console.error(o.em(e));
 };
-export async function trackJob<T>(
-  name: string,
-  fn: () => T | Promise<T>,
-  opts?: { traceparent?: string; links?: readonly string[] },
-): Promise<T> {
-  const ot = await o.gOt();
-  const r = als.getStore()?.rt ?? curRt;
-  const body = () => unit({ job: name }, fn, (e) => r?.report(e, { source: "job", job: name }));
-  return ot ? o.cSp(ot, `job ${name}`, { attrs: { "job.name": name }, ...opts }, body) : body();
-}
 
 export async function initObservability(
   root: string,
@@ -241,7 +230,6 @@ export async function initObservability(
       method: p?.method ?? s?.method,
       path: p?.path ?? s?.path,
       route: p?.route ?? s?.route,
-      ...(p?.job && { job: p.job }),
       ...o.tids(s?.sp),
       ...(safeLc && { context: safeLc }),
       ...(p?.request && { request: p.request }),

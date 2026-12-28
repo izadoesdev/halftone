@@ -16,7 +16,6 @@ import {
   scrubSensitiveKeys,
   getRequestId,
   reportError,
-  trackJob,
   useLogger,
 } from "../src/batteries/observability";
 import { reportBrowser, type BrowserReport } from "../src/batteries/vitals.client";
@@ -76,14 +75,13 @@ test("unused observability loads zero observability code and ships 0 B client JS
   expect(JSON.parse(out.trim().split("\n").pop()!)).toEqual({ status: 200, hasReqId: false, loaded: false });
 });
 
-test("request IDs, health & readiness, ctx.log/useLogger across Defer/after/jobs, EvlogError responses, and unified onError", async () => {
+test("request IDs, health & readiness, ctx.log/useLogger across Defer/after, EvlogError responses, and unified onError", async () => {
   const events: Array<{
     err: unknown;
     source: string;
     route?: string;
     path?: string;
     requestId?: string;
-    job?: string;
     context?: Record<string, unknown>;
   }> = [];
   let ready = true;
@@ -98,7 +96,6 @@ test("request IDs, health & readiness, ctx.log/useLogger across Defer/after/jobs
         route: ctx.route,
         path: ctx.path,
         requestId: ctx.requestId,
-        job: ctx.job,
         context: ctx.context,
       });
     },
@@ -264,12 +261,6 @@ test("request IDs, health & readiness, ctx.log/useLogger across Defer/after/jobs
     const rAfter = await fetch(server.url + "api/after", { headers: { "x-request-id": "rid-after" } });
     expect(await rAfter.json()).toEqual({ reqId: "rid-after" });
 
-    await expect(
-      trackJob("nightly-sync", async () => {
-        throw new Error("job-boom");
-      }),
-    ).rejects.toThrow("job-boom");
-
     await (await fetch(server.url + "reval/")).text();
     await Bun.sleep(80);
     await (await fetch(server.url + "reval/")).text();
@@ -287,8 +278,7 @@ test("request IDs, health & readiness, ctx.log/useLogger across Defer/after/jobs
     expect(by("stream").length).toBe(1);
     expect(by("stream")[0].requestId).toBe("rid-stream");
     expect(by("revalidate").length).toBe(1);
-    expect(by("job").length).toBe(2);
-    expect(by("job").some((e) => e.job === "nightly-sync")).toBe(true);
+    expect(by("job").length).toBe(1);
   } finally {
     await server.stop();
     delete (globalThis as Record<string, unknown>).__obsTest;
