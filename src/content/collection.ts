@@ -178,10 +178,27 @@ function buildFeedMeta<T>(entry: ContentEntry<T>): Omit<FeedItem, "url"> | undef
   }) as Omit<FeedItem, "url">;
 }
 
+const BLOG_SEGMENT_RE = /^(?:blog|posts|articles|journal)$/i;
+
+function isBlogCollection(basePath?: string, dir?: string): boolean {
+  for (const raw of [basePath, dir]) {
+    if (!raw) continue;
+    if (
+      raw
+        .replaceAll("\\", "/")
+        .split("/")
+        .some((seg) => BLOG_SEGMENT_RE.test(seg))
+    )
+      return true;
+  }
+  return false;
+}
+
 function buildCollectionPage<T>(
   entry: ContentEntry<T>,
   imgCtx: { rootDir: string; contentDir?: string; allowOutsideImages?: boolean },
   render?: PageBuilder<T>,
+  autoBlogJsonLd = false,
 ): Page {
   const data = entry.data as Rec;
   const title = strField(data, "title");
@@ -216,6 +233,18 @@ function buildCollectionPage<T>(
           images: cover ? [cover] : undefined,
         })
       : undefined;
+  const autoJsonLd =
+    autoBlogJsonLd && !hidden && title && pub
+      ? compact({
+          "@context": "https://schema.org",
+          "@type": "BlogPosting",
+          headline: title,
+          datePublished: pub,
+          dateModified: mod,
+          description,
+          author: author ? { "@type": "Person", name: author } : undefined,
+        })
+      : undefined;
   const baseMeta = compact({
     title,
     description,
@@ -224,6 +253,7 @@ function buildCollectionPage<T>(
     canonical: strField(data, "canonical", "canonicalURL"),
     robots: hidden ? { index: false } : undefined,
     openGraph: og,
+    jsonLd: autoJsonLd,
   }) as Metadata;
   const mdCopy = entry.filePath.endsWith(".mdx")
     ? undefined
@@ -476,7 +506,8 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
 
     async pages(render, opts) {
       const items = await loadAll(wantDrafts(opts));
-      return items.map((entry) => buildCollectionPage(entry, imgCtx, render));
+      const blogLd = isBlogCollection(basePath, options.dir);
+      return items.map((entry) => buildCollectionPage(entry, imgCtx, render, blogLd));
     },
 
     async feedItems(map) {

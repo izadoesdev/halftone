@@ -668,3 +668,39 @@ console.log(Object.keys(require.cache).some((k) => k.includes("/src/content/")))
     expect(emptyProc.stdout.toString().trim()).toBe("false");
   });
 });
+
+test("defineCollection auto-emits BlogPosting JSON-LD only for blog/journal collections, never events/jobs/releases", async () => {
+  await Bun.write(
+    join(root, "content/journal/planes.md"),
+    "---\ntitle: Hand Planes\ndate: 2026-10-01\nsummary: Setting the iron.\nauthor: Ada\n---\n\nBody text.\n",
+  );
+  await Bun.write(
+    join(root, "content/events/open-house.md"),
+    "---\ntitle: Open House\ndate: 2026-11-15\nsummary: Visit the shop.\n---\n\nCome by.\n",
+  );
+  await Bun.write(
+    join(root, "site.tsx"),
+    `import type { Site } from "bloodjet";
+    import { defineCollection } from "bloodjet/content";
+    const journal = defineCollection({ dir: "content/journal", basePath: "/journal/" });
+    const events = defineCollection({ dir: "content/events", basePath: "/events/" });
+    export default {
+      origin: "https://example.com",
+      meta: { title: "Shop", description: "Woodshop" },
+      pages: [
+        { path: "/", meta: { title: "Home", description: "Home" }, body: <main><h1>Home</h1><a href="/journal/planes/">Planes</a><a href="/events/open-house/">Open House</a></main> },
+        ...(await journal.pages()),
+        ...(await events.pages()),
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  const journalHtml = await Bun.file(join(root, "dist/journal/planes/index.html")).text();
+  const eventHtml = await Bun.file(join(root, "dist/events/open-house/index.html")).text();
+  expect(journalHtml).toContain('"@type":"BlogPosting"');
+  expect(journalHtml).toContain('"headline":"Hand Planes"');
+  expect(journalHtml).toContain('"name":"Ada"');
+  expect(eventHtml).not.toContain("BlogPosting");
+  const report = await auditSite(root);
+  expect(report.issues.filter((i) => i.kind === "invalid-jsonld")).toHaveLength(0);
+});
