@@ -5,7 +5,7 @@ import { brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { version } from "../../package.json";
 import { auditSite, scanHtml } from "../check/check";
 import type { PagePanelData } from "./panel";
-import { filename } from "../routing/route-match";
+import { filename, isValidRoutePath } from "../routing/route-match";
 import type { Snapshot } from "./site";
 import { createMcpHandler, defineTool } from "../batteries/mcp";
 
@@ -161,8 +161,9 @@ async function inspectDevPage(state: DevMcpState, rawPath: string, summary = fal
       (pattern.includes("[") && RegExp("^" + pattern.replace(/\[.*?\]/g, "[^/]+") + "$").test(normalizedPath))
     );
   });
-  const outputPath = filename(page?.path ?? normalizedPath);
-  const pageMeta = snap?.pageMeta?.get(outputPath);
+  const targetPath = page?.path ?? normalizedPath;
+  const outputPath = isValidRoutePath(targetPath) ? filename(targetPath) : "";
+  const pageMeta = outputPath ? snap?.pageMeta?.get(outputPath) : undefined;
   const modeReason = page && snap?.modeReasons?.get(page.path);
   const routeFile = snap?.routeManifest?.routes.find((route) => route.id === page?.path)?.file;
   const errorReason = !snap
@@ -297,7 +298,17 @@ export async function devPanelResponse(req: Request, state: DevMcpState, rebuild
     return new Response(null, { status: 204 });
   }
   const searchParams = new URL(req.url).searchParams;
-  const data = await inspectDevPage(state, searchParams.get("path") ?? "/", searchParams.has("summary"));
+  const rawPath = searchParams.get("path") ?? "/";
+  const pathOnly = rawPath.split("?")[0] || "/";
+  if (
+    !pathOnly.startsWith("/") ||
+    pathOnly.startsWith("//") ||
+    /[\x00-\x1f\x7f\\]/.test(pathOnly) ||
+    pathOnly.split("/").some((s) => s === "." || s === "..")
+  ) {
+    return new Response("Invalid path", { status: 400, headers: { "Cache-Control": "no-store" } });
+  }
+  const data = await inspectDevPage(state, rawPath, searchParams.has("summary"));
   return Response.json({ ...data, rebuildMs });
 }
 

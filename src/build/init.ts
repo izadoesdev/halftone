@@ -4,7 +4,7 @@ import { version } from "../../package.json";
 
 const TEMPLATES_DIR = resolve(import.meta.dir, "../../templates");
 const STARTER_FILES = ["site.tsx", "boost.ts", "engine.svg", "style.css", "mark.png"] as const;
-const GITIGNORE = "node_modules/\ndist/\n.bloodjet-cache/\n.bloodjet-*/\n";
+const GITIGNORE = "node_modules/\ndist/\n.bloodjet-cache/\n.bloodjet-*/\n.env\n.env.*\n!.env.example\n";
 const TSCONFIG =
   JSON.stringify(
     {
