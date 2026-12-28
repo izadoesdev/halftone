@@ -1,5 +1,27 @@
 # Caching, Revalidation, Dedupe & `after()`
 
+Reuse a page or the result of a server function across requests. Cache a result when several visitors can safely see the same data for a while.
+
+## Run an example
+
+Replace `site.tsx` in a fresh starter and run `bun run dev`.
+
+```tsx
+import { cached } from "bloodjet/server";
+
+export default {
+  pages: [{
+    path: "/",
+    async render() {
+      const time = await cached("clock", () => Date.now(), { ttl: 60 });
+      return <time>{time}</time>;
+    },
+  }],
+};
+```
+
+Reload the page within a minute. The timestamp stays the same even though the page renders again.
+
 Bloodjet uses **one shared cache store** for both `page.revalidate` pages (including `<Personal>` shells) and `cached()` data. Nothing is cached implicitly.
 
 ## Caching Data with `cached()`

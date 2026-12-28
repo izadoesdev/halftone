@@ -1,5 +1,18 @@
 # Deployment
 
+Build your site for a static host, a Bun server, Docker, a standalone executable or Vercel. Choose the server build when you need live pages, form actions or API routes.
+
+## Run an example
+
+In a starter project, stop the dev server and run the production build locally.
+
+```sh
+bun run build --target server
+bun run start
+```
+
+Open `http://127.0.0.1:4381/` to check the result.
+
 `bloodjet build [dir] [--target static|server|docker|binary|vercel]` builds `dist/` and optionally emits deployment artifacts. Unused targets add 0 B of client JS and load nothing at runtime.
 
 ## Targets

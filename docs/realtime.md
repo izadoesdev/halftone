@@ -1,8 +1,25 @@
 # Realtime (`bloodjet/realtime`)
 
-Typed WebSocket and Server-Sent Events (SSE) channels built on Bun's native server and `Bun.redis`. Unused sites pay **0 B** of server load and **0 B** of client JavaScript.
+Send updates to connected browsers without refreshing the page. Use a channel when several people need to see the same changes, such as the number of seats left at a show.
 
-## Quick start: a live page fragment (0 lines of client code)
+## Run an example
+
+In a fresh starter, save this as `example.ts` and run `bun example.ts`.
+
+```ts
+import { createRealtime } from "bloodjet/realtime";
+
+const rt = createRealtime();
+const shows = rt.channel<{ city: string }, { seats: number }>(
+  "shows:[city]", { history: 20 },
+);
+const id = await shows.publish({ city: "Amman" }, { seats: 12 });
+console.log(Boolean(id));
+```
+
+This publishes a seat count to the Amman channel and prints `true` when it gets an event ID. To display updates in a browser, connect the channel to `Live`.
+
+## Update part of a page without writing client code
 
 ```ts
 // channels.ts
@@ -51,6 +68,8 @@ export async function POST(req: Request) {
 ```
 
 `<Live>` renders initial HTML on the server and ships `<1.5 KB` Brotli (`~590 B` with `transport="sse"`) only on pages that render it. Supported `mode` values: `"update"` (default), `"replace"`, `"append"`, `"prepend"`, `"remove"`, `"text"`. Pass `max={50}` on append/prepend feeds to cap DOM size. DOM mutations are strictly scoped inside the `<Live>` container and `<script>` tags are stripped.
+
+Typed WebSocket and Server-Sent Events (SSE) channels built on Bun's native server and `Bun.redis`. Unused sites pay **0 B** of server load and **0 B** of client JavaScript.
 
 ## Auth, per-channel authorization, and revocation
 

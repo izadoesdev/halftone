@@ -1,5 +1,25 @@
 # Styles, Tailwind CSS v4 & Self-Hosted Fonts
 
+Share stylesheets and self-hosted fonts across pages. Set them on the site when you want every page to use the same typography.
+
+## Run an example
+
+In a fresh starter, put a licensed WOFF2 file named `brand.woff2` beside `style.css`. Replace `site.tsx` with this code and run `bun run dev`.
+
+```tsx
+import { localFont } from "bloodjet/fonts";
+
+const brand = localFont({ src: "./brand.woff2" });
+export default {
+  fonts: [brand],
+  style: "style.css",
+  inlineStyles: true,
+  pages: [{ path: "/", body: <h1 class={brand.className}>Amman</h1> }],
+};
+```
+
+The heading uses the local font. Bloodjet adds a preload link for the font file.
+
 Bloodjet handles plain CSS, CSS Modules, Tailwind CSS v4, self-hosted fonts, critical CSS inlining, and zero-flash dark
 mode with zero extra config and 0 B of client JavaScript when unused.
 

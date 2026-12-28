@@ -1,5 +1,31 @@
 # Routing, Forms & Middleware
 
+Routes connect URLs to pages and API endpoints. Use a dynamic route when one page should handle many URLs, such as a schedule for each city.
+
+## Run an example
+
+Replace `site.tsx` in a fresh starter and run `bun run dev`.
+
+```tsx
+import type { Layout, Site } from "bloodjet";
+
+const Shell: Layout = ({ children }) => <main>{children}</main>;
+const Schedule: Layout = ({ children }) => <section>{children}</section>;
+
+export default {
+  pages: [
+    { path: "/", body: <a href="/shows/Amman/">Shows</a> },
+    {
+      path: "/shows/[city]/",
+      layout: [Shell, Schedule],
+      render: (_, { params }) => <article>{params.city}</article>,
+    },
+  ],
+} satisfies Site;
+```
+
+Open `/shows/Amman/`. The route puts `Amman` in `params.city` and renders the article inside both layouts.
+
 ## File-Based Routes (`routes/` or `src/routes/`)
 
 Define pages and HTTP endpoints in `routes/` (or `src/routes/`). Keep `site.tsx` (optional) for site-wide settings (`origin`, `meta`, `style`, `basePath`, `trailingSlash`, `middleware`, `redirects`, `rewrites`, `headers`).
@@ -65,6 +91,28 @@ export default function Post(_req: Request, { params }: Context<"/posts/[slug]/"
 - Set `revalidate: 60` on a live page to share one anonymous rendered copy across visitors with background refresh. Call `await revalidate("/news/")` from `bloodjet/server` to invalidate.
 
 ## Forms, Validation & Server Actions
+
+Handle form submissions on the server with a page action. Use an action when a form should work even with JavaScript turned off.
+
+### Run an example
+
+Replace `site.tsx` in a fresh starter and run `bun run dev`.
+
+```tsx
+import { redirect, type Site } from "bloodjet";
+
+export default {
+  pages: [{
+    path: "/",
+    render: () => <form method="post">
+      <button>Sign</button>
+    </form>,
+    async action() { return redirect("/signed/"); },
+  }, { path: "/signed/", body: <h1>Signed</h1> }],
+} satisfies Site;
+```
+
+Submit the form to open `/signed/`.
 
 Plain `<form method="post">` works with **0 B of JavaScript**. Import helpers from `bloodjet/forms` (server), `bloodjet/forms/client` (optional browser enhancement and typed island calls), and `bloodjet/forms/idempotency` (optional atomic double-submit protection).
 

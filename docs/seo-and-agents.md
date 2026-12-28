@@ -1,6 +1,29 @@
 # SEO, Sitemaps, Markdown Twins & MCP
 
-Good SEO and agent readability are **enabled by default** with zero client JavaScript.
+Publish HTML for search engines and Markdown for agents from the same page. Set a title, description and public URL when you want the page to appear in search results.
+
+## Run an example
+
+Replace `site.tsx` in a fresh starter and run `bun run build`.
+
+```tsx
+import { webSite } from "bloodjet/seo";
+
+const origin = "http://127.0.0.1:4381";
+export default {
+  origin,
+  meta: {
+    title: "Shows in Amman",
+    description: "Dates and venues for shows in Amman.",
+    jsonLd: webSite({ name: "Shows", url: origin }),
+  },
+  pages: [{ path: "/", body: <h1>Shows in Amman</h1> }],
+};
+```
+
+Compare `dist/index.html` with `dist/index.md`, then look for the page in `dist/llms.txt` and `dist/sitemap.xml`. Set `origin` to your public URL before deploying.
+
+Bloodjet generates these files by default without adding client JavaScript.
 
 ## Unified Metadata (`meta: Metadata`)
 

@@ -1,6 +1,25 @@
 # Database (`bloodjet/db`)
 
-Zero-dependency database access over `Bun.SQL` for SQLite, PostgreSQL, and MySQL/MariaDB, split into three lazy entry points so apps load only what they use:
+Query SQLite, PostgreSQL, MySQL or MariaDB using SQL. Use an in-memory database when you want to try a query without setting up a server.
+
+## Run an example
+
+In a fresh starter, save this as `example.ts` and run `bun example.ts`.
+
+```ts
+import { openDb } from "bloodjet/db";
+
+const db = openDb(":memory:");
+const city = "Amman";
+const rows = await db.sql`SELECT ${city} AS city`;
+console.log(rows[0].city);
+```
+
+The query prints `Amman`. The SQL tag passes `city` as a parameter.
+
+## Database modules
+
+Bloodjet uses `Bun.SQL` without an extra driver. Each of the three modules loads only when you use it.
 
 - `bloodjet/db` (`<= 6 KB`) — `openDb`, `raw`, `sql` (queries, transactions, health checks).
 - `bloodjet/db/migrate` — `migrate`, `migrationStatus` (loaded only by `bloodjet db`, explicit imports, or `testDb({ migrations })`).

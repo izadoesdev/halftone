@@ -1,6 +1,19 @@
 # Observability
 
-Observability in Bloodjet is opt-in and zero-cost when unused (0 B client JS, not loaded at startup, no per-request work).
+Log incoming requests and trace server errors back to the request that caused them. Start with the development log when a page returns an unexpected response.
+
+## Run an example
+
+Replace `site.tsx` in a fresh starter and run `bun run dev`.
+
+```tsx
+export default {
+  observability: true,
+  pages: [{ path: "/", render: () => <h1>Amman</h1> }],
+};
+```
+
+Visit `/` and check the terminal for the request. The response carries an `X-Request-Id` header. Install `evlog` for structured events.
 
 ## Native evlog setup (1 command + 1 line)
 
@@ -16,11 +29,13 @@ import type { Site } from "bloodjet";
 export default {
   meta: { title: "My App" },
   observability: true, // or pass evlog options directly: { drain, enrich, keep, include, exclude, routes, plugins }
-  pages: [/* ... */],
+  pages: [{ path: "/", render: () => <h1>Amman</h1> }],
 } satisfies Site;
 ```
 
 ## What requires `evlog` vs. what works without it
+
+Observability in Bloodjet is opt-in and zero-cost when unused (0 B client JS, not loaded at startup, no per-request work).
 
 `evlog` is an **optional peer dependency** (`evlog` `^2.41.0`) — production installs of `bloodjet` do not pull it in unless you add it.
 

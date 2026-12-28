@@ -1,17 +1,40 @@
 # Background Jobs & Schedules (`bloodjet/jobs`)
 
-Durable, transactional background jobs and recurring schedules stored in your app's own SQLite or PostgreSQL database. Zero runtime dependencies, 0 B of client JavaScript, and not loaded unless imported.
+Queue work in your database to run later. Use a background job when a visitor can leave before the work finishes.
+
+## Run an example
+
+In a fresh starter, save this as `example.ts` and run `bun example.ts`.
+
+```ts
+import { openDb } from "bloodjet/db";
+import { createQueue } from "bloodjet/jobs";
+
+const queue = createQueue({ db: openDb(":memory:") });
+const publish = queue.define<string>("publish", async city => {
+  console.log(city);
+});
+await queue.init();
+await publish.enqueue("Amman");
+await queue.drain();
+```
+
+The worker prints `Amman` when `drain()` runs the queued job. Use a persistent database if jobs must survive a restart.
 
 ## Delivery Guarantee
 
-**Transactional At-Least-Once Delivery with Fencing-Token Ownership.**
+Jobs can run more than once. Make each handler safe to retry, especially when it affects another service.
+
+Bloodjet stores jobs and recurring schedules in your SQLite or PostgreSQL database. The queue loads only when imported, has no runtime dependencies and sends no JavaScript to the browser.
+
+Each worker claims a job with a fencing token. The queue guarantees at least one delivery and uses the token to reject writes from a worker that lost its claim.
 
 - **Atomic enqueue (`{ tx }`)**: jobs enqueued inside `db.transaction(async (tx) => ...)` commit or roll back with your application rows.
 - **Exclusive claiming**: Postgres uses `FOR UPDATE SKIP LOCKED` over partial indexes; SQLite uses `BEGIN IMMEDIATE` + WAL.
 - **At-least-once & fencing**: if a worker dies (`SIGKILL`) or stalls past `leaseMs`, another worker reclaims the job (`attempts = attempts + 1`). Every heartbeat, completion, retry, and dead-letter write checks `WHERE id = $id AND status = 'running' AND worker = $wid AND attempts = $attempt`, so a stale worker can never overwrite a new attempt and gets `ctx.signal` aborted immediately on lease loss. Handlers must still be idempotent for external side effects.
 - **Bounded poison jobs**: `attempts` increments atomically at claim time before user code runs, so a job that crashes the process on every attempt moves to `dead` after `1 + retries` attempts.
 
-## Quickstart
+## Configure a worker
 
 ```ts
 import { openDb } from "bloodjet/db";

@@ -1,6 +1,24 @@
 # Bloodjet Documentation
 
-Bloodjet is a fast Bun web framework that renders static HTML at build time, dynamic HTML on request, or shared SWR pages with `revalidate`. Static pages ship 0 B of client JavaScript by default.
+Build a site with Bun that serves static pages and renders live pages on request. Start with the sample site when you want to try a form and an interactive counter in the same project.
+
+## New Project Setup
+
+With Bun 1.5.0 or newer, run these commands in an empty directory.
+
+```sh
+bunx github:izadoesdev/halftone#parity init my-app
+cd my-app
+bun install
+bun run dev
+```
+
+Open `http://127.0.0.1:4381/` and edit `site.tsx` to change the page.
+
+The entry file is `site.tsx` (or `src/site.tsx`, never both) default-exporting `{ pages, ... } satisfies Site`.
+Set `"jsx": "react-jsx"` and `"jsxImportSource": "preact"` in `tsconfig.json`.
+
+Bloodjet can also share a page across requests and refresh it in the background with `revalidate`. Static pages ship 0 B of client JavaScript by default.
 
 ## Package Entry Points
 
@@ -13,18 +31,6 @@ Bloodjet is a fast Bun web framework that renders static HTML at build time, dyn
 - `bloodjet/server` — `cached`, `revalidate`, `revalidateTag`, `dedupe`, `after`, `memoryCacheStore`, `sqliteCacheStore`, `redisCacheStore`
 - `bloodjet/prefetch` — `onIntent`
 - `bloodjet/test` — `createTestApp`, `renderIsland`, `TestClient`
-
-## New Project Setup
-
-```sh
-bunx github:izadoesdev/halftone#parity init my-app
-cd my-app
-bun install
-bun run dev
-```
-
-Entry file is `site.tsx` (or `src/site.tsx`, never both) default-exporting `{ pages, ... } satisfies Site`.
-Set `"jsx": "react-jsx"` and `"jsxImportSource": "preact"` in `tsconfig.json`.
 
 ## Complete Example: Data, Form & Island
 
@@ -105,6 +111,9 @@ export default {
 - [Styles, Tailwind CSS v4 & Self-Hosted Fonts](./styles-and-fonts.md)
 - [CLI & Dev MCP](./cli-and-dev.md)
 - [Testing](./testing.md)
+- [Environment variables](./env.md)
+- [Images](./images.md)
+- [Streaming](./streaming.md)
 - [Internationalization (`bloodjet/i18n`)](./i18n.md)
 - [File Uploads (`bloodjet/uploads`)](./uploads.md)
 - [API Keys (`bloodjet/api-keys`)](./api-keys.md)

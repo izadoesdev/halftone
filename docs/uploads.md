@@ -1,12 +1,36 @@
 # File Uploads & Storage
 
+Check file size and type before storing uploads locally or in S3-compatible storage. Use an uploader when visitors need to attach a file to a form.
+
+## Run an example
+
+In a fresh starter, save this as `example.ts` and run `bun example.ts` in development.
+
+```ts
+import { createUploader, localStorage } from "bloodjet/uploads";
+
+const uploads = createUploader({
+  storage: localStorage("./.uploads"),
+  maxBytes: 1024 * 1024, accept: ["text/plain"],
+});
+const file = new File(["Amman"], "cities.txt", { type: "text/plain" });
+const body = new FormData();
+body.set("file", file);
+const saved = await uploads.upload(new Request("http://localhost/upload", {
+  method: "POST", body,
+}));
+console.log(saved.size);
+```
+
+The example saves a text file under `.uploads` and prints its size in bytes (`5`).
+
+## Setup
+
 `bloodjet/uploads` provides streaming file uploads (through your server or straight to S3-compatible
 storage with `Bun.s3`), local disk storage in development, magic-byte MIME and ZIP-bomb validation,
 private downloads, and an optional `< 1 KB` browser progress helper (`bloodjet/uploads/client`).
 
 Unused, it costs **0 B** of client JavaScript and is never loaded at startup.
-
-## Setup
 
 Create a shared uploader (for example in `lib/uploads.ts`). Use `localStorage` in development and
 `s3Storage` in production:

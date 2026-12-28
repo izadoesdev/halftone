@@ -1,10 +1,29 @@
 # Rate Limiting (`bloodjet/ratelimit`)
 
+Limit how many requests each visitor can make per minute. Set a limit when repeated calls from one client could slow down a busy route.
+
+## Run an example
+
+Replace `site.tsx` in a fresh starter and run `bun run dev`.
+
+```tsx
+import { rateLimit } from "bloodjet/ratelimit";
+
+const limit = rateLimit({ limit: 60, window: "1m" });
+export default {
+  middleware: { match: ["/shows/"], handle: limit },
+  pages: [
+    { path: "/", body: <a href="/shows/">Shows</a> },
+    { path: "/shows/", body: <h1>Shows</h1> },
+  ],
+};
+```
+
+Only `/shows/` has a limit. By default, requests from the same IP address share an allowance. Here a visitor can make a burst of 60 requests. The allowance refills at one request per second. When it runs out, the next request gets a `429` response.
+
 > **Deploying behind a proxy or CDN?** By default `trustProxy` is unset (ignores `X-Forwarded-For` / `Forwarded` so clients cannot spoof IPs). Behind nginx, ALB, Cloudflare, or Fly, **all visitors share the proxy's IP** until you set `trustProxy: 1` (rightmost hop count) or a trusted header like `trustProxy: "cf-connecting-ip"`. Bloodjet logs one warning the first time a forwarding header arrives while `trustProxy` is unset; pass `trustProxy: false` to silence it on direct-to-origin servers.
 
-Zero-dependency count-parameterized GCRA (linear leaky bucket) rate limiting built on Bloodjet's shared `AtomicStore` (`src/shared/atomic-store.ts`). Unused sites pay 0 B of client JS, 0 startup load, and 0 per-request overhead.
-
-## Quick Start
+## Share limits across workers
 
 Use one limiter in middleware, API endpoints, or page actions:
 
@@ -57,6 +76,8 @@ const guard = rateLimitAll(perMin, perDay); // one atomic step (Memory, SQLite t
   - `await lim.check(id, ctx, { cost: tokensUsed, record: "always" })` records usage even if it exceeds the limit, throttling follow-up requests until the debt drains.
 
 ## Stores (`AtomicStore`) & Memory Eviction
+
+Zero-dependency count-parameterized GCRA (linear leaky bucket) rate limiting built on Bloodjet's shared `AtomicStore` (`src/shared/atomic-store.ts`). Unused sites pay 0 B of client JS, 0 startup load, and 0 per-request overhead.
 
 - **Default in-memory store (`memoryAtomicStore({ maxCounters: 100_000, onFull: "evict" })`):** single-process, monotonic `performance.now()` clock (immune to NTP jumps), bounded O(1) two-generation map. **Note:** flooding `maxCounters` distinct keys rotates older keys out, which can unblock a previously blocked key (we evict rather than locking out new legitimate visitors). For **login, OTP, or password reset limits**, use **`sqliteAtomicStore` or `redisAtomicStore`** and put an IP limiter before any per-email limiter.
 - **`sqliteAtomicStore(path)`:** single-host multi-process (`WORKERS=N`), `bun:sqlite` WAL + `busy_timeout` + `BEGIN IMMEDIATE` (cold-start safe across parallel processes).

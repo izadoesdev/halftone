@@ -1,8 +1,27 @@
 # Content Collections (`bloodjet/content`)
 
-Load folders of Markdown (`.md`) and MDX (`.mdx`)—or remote APIs/CMS records—with typed front matter, automatic SEO integration, build-time code highlighting and math hooks, and 0 B of client JavaScript unless a component is an island.
+Turn Markdown files into pages on your site. Use a collection when posts or guides share a URL structure and a set of fields.
+
+## Run an example
+
+In a fresh starter, save this as `example.ts` and run `bun example.ts`.
+
+```ts
+import { defineCollection } from "bloodjet/content";
+
+const notes = defineCollection({
+  basePath: "/notes",
+  load: () => [{ slug: "tour", body: "# Tour dates" }],
+});
+const [note] = await notes.all();
+console.log(note.url, note.html);
+```
+
+The example prints `/notes/tour/` and the HTML for the heading. It supplies the Markdown directly so you can try it without creating a file.
 
 ## Entry points (lazy-loaded only when used)
+
+Load folders of Markdown (`.md`) and MDX (`.mdx`)—or remote APIs/CMS records—with typed front matter, automatic SEO integration, build-time code highlighting and math hooks, and 0 B of client JavaScript unless a component is an island.
 
 - `bloodjet/content` — `defineCollection`, `parseFrontmatter`, `renderMarkdown`, `checkLinks` (lazy), `FrontmatterError`, `ContentSyntaxError`, `ContentValidationError`
 - `bloodjet/content/mdx` — `renderMdx`, `renderMdxWithHook` (loaded only when `.mdx` files are present)

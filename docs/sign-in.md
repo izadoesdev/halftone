@@ -1,14 +1,28 @@
 # Sign-In & Authentication
 
-Bloodjet recommends [Better Auth](https://better-auth.com) for sign-in, OAuth, sessions, and account management. Mount its Web `Request`/`Response` handler under `api/auth/[...all].ts` and use plain HTML `<form method="post">` page actions so sign-in pages ship **0 B of client JavaScript**.
+Add Google and GitHub sign-in to a Bloodjet site with Better Auth. Use Better Auth when you want one account system for passwords, social sign-in and sessions.
 
-> Do not use `arctic` — it was deprecated in July 2026.
+## Run an example
+
+From the root of the Bloodjet repository, run the example app.
+
+```sh
+cd examples/sign-in
+bun install
+bun run dev
+```
+
+Open `/login/` and create a local account with an email and password. For Google or GitHub, register the callback URLs in step 3 and set the corresponding provider credentials.
 
 ## 1. Install
 
 ```bash
 bun add better-auth
 ```
+
+Bloodjet recommends [Better Auth](https://better-auth.com) for sign-in, OAuth, sessions, and account management. Mount its Web `Request`/`Response` handler under `api/auth/[...all].ts` and use plain HTML `<form method="post">` page actions so sign-in pages ship **0 B of client JavaScript**.
+
+> Do not use `arctic` — it was deprecated in July 2026.
 
 For PostgreSQL, also install `pg`:
 
@@ -264,6 +278,20 @@ export default {
 - **Optional Better Auth plugins:** `organization()` and `twoFactor()` are built into `better-auth` (0 extra packages, 0 B client JS with HTML forms). `@better-auth/api-key` adds ~0.2 MB (1 pkg). `@better-auth/passkey` adds ~3.2 MB (24 pkgs) on the server; pair it with `bloodjet/passkey/client` via `enhance()` (Section 7) to ship ~1.4 KB brotli on `/login/` instead of ~14.4 KB brotli from `better-auth/client`.
 
 ## 7. Passkeys (`@better-auth/passkey` + `bloodjet/passkey/client`)
+
+Let visitors sign in with a passkey on their device. Check browser support before offering a passkey alongside your other sign-in methods.
+
+### Run an example
+
+In a fresh starter, save this as `example.ts` and run `bun example.ts`.
+
+```ts
+import { supportsAutofill, supportsPasskeys } from "bloodjet/passkey/client";
+
+console.log(supportsPasskeys(), await supportsAutofill());
+```
+
+Running this in Bun prints `false false`. In a browser the two checks report support for passkeys and autofill. Registration and verification still need a server.
 
 Use Better Auth's `@better-auth/passkey` plugin on the server so passkeys share your `user` and `session` tables, and use Bloodjet's `bloodjet/passkey/client` (~1.1 KB brotli standalone) with `enhance()` in the browser so `/login/` ships ~1.4 KB brotli instead of ~14.5 KB brotli from `better-auth/client` + `@better-auth/passkey/client`, while public pages keep **0 B** of JS.
 

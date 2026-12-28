@@ -1,5 +1,20 @@
 # CLI & Dev MCP
 
+Use the Bloodjet command line to run, build and check your site. Check a fresh build before publishing to catch broken links and missing page metadata.
+
+## Run an example
+
+In a starter project, build the site and check the generated files.
+
+```sh
+bun run build
+bun run bloodjet check
+```
+
+The first command writes `dist/`. The second reports problems in that directory.
+
+## Commands
+
 All commands are non-interactive, require Bun 1.5.0+, and support `--json` with deterministic exit codes (`0` success, `1` failure, `2` usage/IO error) and stable `reason` codes on failure.
 
 - `bloodjet init [dir] [--agents] [--json]` — scaffold a new site (or `--agents` to add `AGENTS.md` + `CLAUDE.md` without overwriting existing files).

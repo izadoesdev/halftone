@@ -1,10 +1,27 @@
 # API Keys (`bloodjet/api-keys`)
 
-Zero-dependency API key management for Bun 1.5.0+ on SQLite or Postgres (`Bun.SQL`), sharing Bloodjet's single GCRA rate limiter (`bloodjet/ratelimit` + `AtomicStore`). Unused sites pay 0 B of client JS, 0 startup load, and 0 per-request overhead.
+Issue and verify API keys with specific permissions. Use a separate key when you need to revoke one integration’s access without affecting others.
 
-## Quick Start
+## Run an example
 
-Create a key store backed by SQLite or Postgres, issue a key (shown once), and verify it in middleware, `api/` endpoints, or `bloodjet/mcp`:
+In a fresh starter, save this as `example.ts` and run `bun example.ts`.
+
+```ts
+import { createApiKeys } from "bloodjet/api-keys";
+
+const keys = createApiKeys({ db: ":memory:" });
+const { key } = await keys.create({
+  owner: "studio", scopes: ["shows:read"],
+});
+const result = await keys.verify(key, { scopes: "shows:read" });
+console.log(result.ok);
+```
+
+The check prints `true` because the key grants `shows:read`. The in-memory database lasts for this run only.
+
+## Store keys in SQLite or PostgreSQL
+
+On Bun 1.5.0 or newer, create a key store with `Bun.SQL`. Show the key once when you issue it. Verify it in middleware, `api/` endpoints or `bloodjet/mcp`.
 
 ```ts
 // keys.ts
@@ -121,6 +138,8 @@ await keys.revokeOwner("org_acme");
 ```
 
 ## Security & Failure Behaviour
+
+API keys use the same GCRA rate limiter as `bloodjet/ratelimit` and share its `AtomicStore` interface. The module has no extra dependencies. When unused, it adds 0 B of client JavaScript and does no work at startup or on requests.
 
 - **Format:** `<prefix>_<12-char id><43-char CSPRNG Base62 secret (256-bit)><6-char Base62 CRC32>`. Double-click selectable, scanner-friendly (`\bsk_live_[0-9A-Za-z]{61}\b`), and invalid/truncated/huge/Unicode keys fail offline in `< 1 µs` with 0 DB queries.
 - **Storage & Lookup:** Looks up one row by public `id`, hashes with SHA-256 (or HMAC-SHA256 when `secret` is set), and compares in constant time with `timingSafeEqual` (including a dummy digest on unknown IDs). Plaintext keys are never stored, logged, or returned again.

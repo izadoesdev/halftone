@@ -1,21 +1,16 @@
 # Open Graph Images (`bloodjet/og`)
 
-Bloodjet generates Open Graph social preview cards (`1200×630` PNG, JPEG, or WebP) from Preact JSX at build time for static pages and on demand via HMAC-signed URLs for live routes.
+Generate a social preview image for each page people share. Use the page title and description when you want new pages to get their own preview automatically.
 
-## Installation & Engine Version
+## Run an example
 
-`@takumi-rs/core` is an **optional peer dependency** — sites that do not configure `og` pay 0 bytes of dependencies and 0 ms at startup.
+Install the renderer in a fresh starter.
 
 ```bash
 bun add @takumi-rs/core@2.23.2
 ```
 
-- **Tested range:** `>=2.23.2 <2.25.0` (verified against `2.23.2`, released 2026-12-12).
-- **Older versions (`<2.22`):** `renderOg` checks for `Renderer.inner.needs` and `Renderer.inner.render` at startup and throws `MISSING_PEER` (`Need @takumi-rs/core >=2.23.2 <2.25.0`) instead of crashing with an obscure error.
-- **Newer versions (`>=2.25.0`):** Bun warns on peer range mismatch. If a future Takumi release changes `inner.needs` or `inner.render`, `renderOg` fails fast with `MISSING_PEER` rather than silently producing blank or mis-rendered cards.
-- **Platform support:** **Tested on Linux x64 only. macOS and Windows are not tested.**
-
-## Static Pages (`Site.og` & `Page.og`)
+Replace `site.tsx` with this code and run `bun run build`.
 
 ```tsx
 import type { Site } from "bloodjet";
@@ -36,6 +31,21 @@ export default {
   ],
 } satisfies Site;
 ```
+
+Look for `og:image` in `dist/index.html`. The home page has a generated image and `/private/` opts out.
+
+## Installation & Engine Version
+
+`@takumi-rs/core` is an **optional peer dependency** — sites that do not configure `og` pay 0 bytes of dependencies and 0 ms at startup.
+
+- **Tested range:** `>=2.23.2 <2.25.0` (verified against `2.23.2`, released 2026-12-12).
+- **Older versions (`<2.22`):** `renderOg` checks for `Renderer.inner.needs` and `Renderer.inner.render` at startup and throws `MISSING_PEER` (`Need @takumi-rs/core >=2.23.2 <2.25.0`) instead of crashing with an obscure error.
+- **Newer versions (`>=2.25.0`):** Bun warns on peer range mismatch. If a future Takumi release changes `inner.needs` or `inner.render`, `renderOg` fails fast with `MISSING_PEER` rather than silently producing blank or mis-rendered cards.
+- **Platform support:** **Tested on Linux x64 only. macOS and Windows are not tested.**
+
+## Static Pages (`Site.og` & `Page.og`)
+
+Bloodjet generates Open Graph social preview cards (`1200×630` PNG, JPEG, or WebP) from JSX at build time for static pages and on demand via HMAC-signed URLs for live routes.
 
 - Content-hashed assets are written to `/_bloodjet/og-<hash>.png` and cached in `.bloodjet-cache/og/`.
 - To emit deterministic paths (e.g. `/og.png` and `/posts/<slug>/index.png`), set `og.path`:

@@ -1,5 +1,21 @@
 # Testing
 
+Test pages and API responses in memory with Bun. Start with a request to your home page when you want to catch routing or rendering errors before deploying.
+
+## Run an example
+
+Save this as `site.test.ts` next to `site.tsx` in a fresh starter and run `bun test`.
+
+```ts
+import { expect, test } from "bun:test";
+import { createTestApp } from "bloodjet/test";
+
+test("home page", async () => {
+  using app = await createTestApp(import.meta.dir);
+  expect((await app.get("/")).status).toBe(200);
+});
+```
+
 Import `createTestApp` and `renderIsland` from `bloodjet/test` to test pages, forms, API endpoints, authentication, and islands directly with `bun test` — no server, no port, and no `dist/` directory needed.
 
 ## Requesting Pages

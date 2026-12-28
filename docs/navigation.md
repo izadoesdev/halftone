@@ -1,5 +1,26 @@
 # Navigation
 
+Let the browser load linked pages before a visitor opens them. Turn on prefetching when readers often follow a predictable path, such as moving from a list to a detail page.
+
+## Run an example
+
+Replace `site.tsx` in a fresh starter and run `bun run dev`.
+
+```tsx
+export default {
+  prefetch: true,
+  viewTransitions: true,
+  pages: [
+    { path: "/", body: <a href="/shows/">Shows</a> },
+    { path: "/shows/", body: <a href="/">Home</a> },
+  ],
+};
+```
+
+Follow the Shows link and return home. Browsers that support these options can prepare the next page and animate the transition.
+
+## Browser navigation
+
 Bloodjet ships **0 B of navigation JavaScript** by default and uses native browser features first:
 
 - `prefetch: true | "prerender"` on `Site` emits `<script type="speculationrules">` (0 B executable JS),

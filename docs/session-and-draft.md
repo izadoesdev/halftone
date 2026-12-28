@@ -1,8 +1,25 @@
 # Sessions, Cookies, Password Login, and Draft Mode
 
-Bloodjet ships zero-dependency session management, signed/encrypted cookies, timing-safe Argon2id password login, and signed draft previews on Bun 1.5.0+. Unused modules are never loaded and ship 0 B of client JavaScript.
+Keep visitors signed in between requests to your site. Use a session when a visitor needs to move from a public page to a private account page.
 
-## Quick start: sessions (`bloodjet/session`)
+## Run an example
+
+In a fresh starter, save this as `example.ts` and run `bun example.ts`.
+
+```ts
+import { createSession } from "bloodjet/session";
+
+const sessions = createSession<{ userId: string }>({
+  secrets: [crypto.getRandomValues(new Uint8Array(32)).toHex()],
+});
+const cookies = new Bun.CookieMap();
+await sessions.regenerate(cookies, { userId: "ada" });
+console.log((await sessions.get(cookies))?.userId);
+```
+
+This prints `ada`. The temporary secret changes on every run. In a deployed app, share a persistent secret across processes.
+
+## Configure sessions (`bloodjet/session`)
 
 Set `BLOODJET_SESSION_SECRET` (at least 32 UTF-8 bytes) or pass `{ secrets }`. Missing or short secrets throw immediately at startup so production refuses to boot without a valid key.
 
@@ -117,3 +134,7 @@ export function GET(request: Request, ctx: Context) {
 // In a revalidate page render or nested CMS loader:
 const isDraft = ctx.draft || draftMode.isEnabled();
 ```
+
+## Runtime requirements
+
+On Bun 1.5.0 or newer, sessions, signed and encrypted cookies, timing-safe Argon2id password login and signed draft previews need no extra dependencies. Unused modules stay unloaded and ship 0 B of client JavaScript.
