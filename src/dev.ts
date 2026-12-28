@@ -355,7 +355,7 @@ export function devSite(
       const oldUrl = meta.url;
       const oldLocal = oldUrl.slice(current.config.basePath.length);
       const wasExternal = current.files.has(oldLocal);
-      if (!wasExternal && cssBlob && cssBlob.size > 16_384) return;
+      if (!wasExternal && cssBlob && Bun.gzipSync(await cssBlob.bytes()).length > 8_192) return;
       const inlineCss = cssBlob && cssBlob.size <= 65_536 ? stripInlineCss(await cssBlob.text()) : undefined;
       if (oldUrl !== newUrl) {
         const oldBlob = current.files.get(oldLocal);
