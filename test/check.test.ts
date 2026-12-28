@@ -76,9 +76,8 @@ test("bloodjet check detects all SEO & integrity defects with page, sourceFile, 
         },
         {
           path: "/account/",
-          meta: { title: "Account" },
-          body: null,
-          render: () => <main><h1>Account</h1></main>,
+          meta: { title: "Account", description: "Account settings" },
+          body: <main><h1>Account</h1></main>,
         },
       ],
     } satisfies Site;`,
@@ -134,13 +133,24 @@ test("bloodjet check detects all SEO & integrity defects with page, sourceFile, 
   expect(await passProc.exited).toBe(0);
 });
 
+const cardPng = (() => {
+  const b = new Uint8Array(33);
+  b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  const v = new DataView(b.buffer);
+  v.setUint32(16, 800);
+  v.setUint32(20, 450);
+  b.set([8, 2, 0, 0, 0], 24);
+  return b;
+})();
+
 test("bloodjet check passes cleanly on a well-formed site and stays unloaded during normal builds", async () => {
+  await write("public/og.png", cardPng);
   await write(
     "site.tsx",
     `import type { Site } from "bloodjet";
     export default {
       origin: "https://acme.example",
-      meta: { title: { default: "Acme", template: "%s · Acme" } },
+      meta: { title: { default: "Acme", template: "%s · Acme" }, openGraph: { images: ["/og.png"] } },
       pages: [
         { path: "/", meta: { description: "Acme home" }, body: <main><h1>Acme</h1><a href="/about/">About</a></main> },
         { path: "/about/", meta: { title: "About", description: "About Acme" }, body: <main><h1>About</h1><a href="/">Home</a></main> },
@@ -239,12 +249,14 @@ test("check skips placeholder content on live/noindex pages, respects trailingSl
 });
 
 test("bloodjet check avoids false alarms on /404 #anchors, relative ../ sibling links, i18n fallbacks, non-English canonicals/anchors, and trailingSlash: false", async () => {
+  await write("public/og.png", cardPng);
   await write(
     "site.tsx",
     `import type { Site } from "bloodjet";
     export default {
       origin: "https://acme.example",
       trailingSlash: false,
+      meta: { openGraph: { images: ["/og.png"] } },
       pages: [
         {
           path: "/",
@@ -311,7 +323,7 @@ test("bloodjet check avoids false alarms on /404 #anchors, relative ../ sibling 
   // Add a real non-English Unicode built page with percent-encoded canonical & anchor
   await Bun.write(
     root + "/dist/de/über/index.html",
-    `<!doctype html><html lang="de"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Über uns</title><meta name="description" content="Über unsere Seite"/><link rel="canonical" href="https://acme.example/de/%C3%BCber"/></head><body><main><h1 id="über-uns">Über uns</h1><a href="#%C3%BCber-uns">Abschnitt</a><a href="/">Start</a></main></body></html>`,
+    `<!doctype html><html lang="de"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Über uns</title><meta name="description" content="Über unsere Seite"/><link rel="canonical" href="https://acme.example/de/%C3%BCber"/><meta property="og:image" content="https://acme.example/og.png"/></head><body><main><h1 id="über-uns">Über uns</h1><a href="#%C3%BCber-uns">Abschnitt</a><a href="/">Start</a></main></body></html>`,
   );
   const idxHtml = await Bun.file(root + "/dist/index.html").text();
   await Bun.write(root + "/dist/index.html", idxHtml.replace("</main>", '<a href="/de/%C3%BCber">Deutsch</a></main>'));

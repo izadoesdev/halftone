@@ -1,3 +1,4 @@
+import { hasDotTraversal } from "./route-match";
 import type { ResolvedConfig } from "./rules";
 
 export type JsonLdNode = {
@@ -24,29 +25,60 @@ const JSONLD_MAP: Record<string, string> = {
   "\u2028": "\\u2028",
   "\u2029": "\\u2029",
 };
-const cleanLd = (v: unknown): unknown =>
+function flattenLd(v: unknown, out: JsonLdNode[] = []): JsonLdNode[] {
+  if (!v || typeof v !== "object") return out;
+  if (Array.isArray(v)) for (const x of v) flattenLd(x, out);
+  else if (Array.isArray((v as Record<string, unknown>)["@graph"]))
+    flattenLd((v as Record<string, unknown>)["@graph"], out);
+  else out.push(v as JsonLdNode);
+  return out;
+}
+
+const cleanLd = (v: unknown, nested = false): unknown =>
   Array.isArray(v)
-    ? v.filter((x) => x !== undefined).map(cleanLd)
+    ? v.filter((x) => x !== undefined).map((x) => cleanLd(x, true))
     : v && typeof v === "object"
       ? Object.fromEntries(
           Object.entries(v as Record<string, unknown>)
-            .filter(([, x]) => x !== undefined)
-            .map(([k, x]) => [k, cleanLd(x)]),
+            .filter(([k, x]) => x !== undefined && (!nested || k !== "@context"))
+            .map(([k, x]) => [k, cleanLd(x, true)]),
         )
       : v;
 
-export function serializeJsonLd(input: JsonLdNode | readonly JsonLdNode[]): string {
-  const payload = Array.isArray(input)
-    ? {
-        "@context": "https://schema.org",
-        "@graph": (input as readonly JsonLdNode[]).map(({ "@context": _, ...rest }) => rest),
-      }
-    : { "@context": (input as JsonLdNode)["@context"] ?? "https://schema.org", ...(input as JsonLdNode) };
-  return JSON.stringify(cleanLd(payload)).replace(/[<>&\u2028\u2029]/g, (c) => JSONLD_MAP[c]);
+const hasLdType = (nodes: readonly JsonLdNode[], type: string) => nodes.some((n) => asList(n["@type"]).includes(type));
+
+export const routePatternToRegex = (pattern: string) =>
+  new RegExp(
+    `^${pattern
+      .replace(/\/+$/, "")
+      .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
+      .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
+      .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
+      .replace(/\[\.\.\.\w+\]/g, ".+")
+      .replace(/\[\w+\]/g, "[^/]+")}/?$`,
+  );
+
+export function createSitePageChecker(paths: readonly string[]) {
+  const exact = new Set<string>();
+  const dyn: RegExp[] = [];
+  for (const p of paths) p.includes("[") ? dyn.push(routePatternToRegex(p)) : exact.add(p.replace(/\/+$/, "") || "/");
+  return (p: string) => exact.has(p.replace(/\/+$/, "") || "/") || dyn.some((r) => r.test(p));
 }
 
-export const jsonLdScript = (input: JsonLdNode | readonly JsonLdNode[]): string =>
-  `<script type="application/ld+json">${serializeJsonLd(input)}</script>`;
+export function serializeJsonLd(input: JsonLdNode | readonly JsonLdNode[]): string {
+  const flat = flattenLd(input);
+  if (!flat.length) return "";
+  const payload =
+    flat.length === 1
+      ? { "@context": flat[0]["@context"] ?? "https://schema.org", ...flat[0] }
+      : { "@context": "https://schema.org", "@graph": flat };
+  return JSON.stringify(cleanLd(payload, false)).replace(/[<>&\u2028\u2029]/g, (c) => JSONLD_MAP[c]);
+}
+
+export const jsonLdScript = (input: JsonLdNode | readonly JsonLdNode[]): string => {
+  const body = serializeJsonLd(input);
+  return body ? `<script type="application/ld+json">${body}</script>` : "";
+};
 
 export const breadcrumbs = (items: readonly BreadcrumbItem[]): JsonLdNode => ({
   "@context": "https://schema.org",
@@ -110,7 +142,12 @@ function localizedLocaleSegment(seg: string, lang?: string): string | null {
   return null;
 }
 
-export function breadcrumbsFromPath(path: string, origin: string, options?: BreadcrumbsFromPathOptions): JsonLdNode {
+export function breadcrumbsFromPath(
+  path: string,
+  origin: string,
+  options?: BreadcrumbsFromPathOptions,
+  hasPath?: (sitePath: string) => boolean,
+): JsonLdNode {
   const trailingSlash = options?.trailingSlash ?? true;
   const basePath = (options?.basePath ?? "").replace(/\/+$/, "");
   const cleanOrigin = origin.replace(/\/+$/, "");
@@ -126,6 +163,7 @@ export function breadcrumbsFromPath(path: string, origin: string, options?: Brea
   for (let i = 0, acc = ""; i < segments.length; i++) {
     const seg = segments[i];
     acc += "/" + seg;
+    if (hasPath && i < segments.length - 1 && !hasPath(acc)) continue;
     const keySlash = acc + "/";
     let decoded = seg;
     try {
@@ -383,7 +421,7 @@ export function resolveMetadata(opts: {
     if (l.jsonLd !== undefined) {
       const byId = new Map<string, number>();
       const next: JsonLdNode[] = [];
-      for (const n of [...(jsonLd ?? []), ...asList(l.jsonLd)]) {
+      for (const n of [...(jsonLd ?? []), ...flattenLd(l.jsonLd)]) {
         const id = typeof n["@id"] === "string" ? n["@id"] : undefined;
         if (id && byId.has(id)) next[byId.get(id)!] = n;
         else {
@@ -439,6 +477,51 @@ export function buildCanonicalUrl(pagePath: string, origin: string, config: Reso
 export const isNoindex = (r: ResolvedMetadata, errorPage: boolean, preview: boolean): boolean =>
   preview || errorPage || (!!r.robots && /\b(?:noindex|none)\b/i.test(r.robots));
 
+// 600x315 is Meta/OG's minimum for a full-width link preview card (above X's 300x157 and OG's 200x200 floor)
+// while rejecting 512x512 app icons, 180-256px touch icons/avatars, and small header logos.
+const RASTER_EXT_RE = /\.(?:png|jpe?g|webp|avif|gif)$/i;
+const NON_CARD_RE =
+  /(?:^|[^a-z])(?:logo(?:type|mark)?|(?:word|brand)mark|favicon|icon|apple-touch|badge|sprite|emoji|avatar)(?:$|[^a-z])/i;
+
+export async function pickDefaultSocialImage(
+  bodyHtml: string,
+  probe: (
+    decoded: string,
+    ext: string,
+    raw: string,
+  ) => Promise<{ url?: string; width: number; height: number } | undefined>,
+): Promise<{ url: string; alt?: string } | undefined> {
+  if (!bodyHtml.includes("<img")) return;
+  for (const m of bodyHtml.matchAll(/<img\b([^>]*)>/gi)) {
+    const a: Record<string, string> = {};
+    for (const [, k, q1, q2, q3] of m[1].matchAll(/([a-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+      a[k.toLowerCase()] = q1 ?? q2 ?? q3 ?? "";
+    }
+    const raw = (a.src ?? "").trim();
+    if (!raw || raw.startsWith("//") || (!raw.startsWith("./") && !raw.startsWith("/"))) continue;
+    let clean: string;
+    try {
+      clean = decodeURIComponent(raw.split(/[?#]/, 1)[0]);
+    } catch {
+      continue;
+    }
+    if (/[\\\0]/.test(clean) || hasDotTraversal(clean.replace(/^\.\//, "")) || !RASTER_EXT_RE.test(clean)) continue;
+    if (
+      a["aria-hidden"] === "true" ||
+      /^(?:presentation|none)$/.test(a.role ?? "") ||
+      (+a.width > 0 && +a.width < 200) ||
+      (+a.height > 0 && +a.height < 200) ||
+      NON_CARD_RE.test(`${clean} ${a.alt ?? ""} ${a.class ?? ""} ${a.id ?? ""}`)
+    ) {
+      continue;
+    }
+    const d = await probe(clean, clean.slice(clean.lastIndexOf(".") + 1).toLowerCase(), raw);
+    if (d && d.width >= 600 && d.height >= 315 && d.width <= d.height * 4 && d.height <= d.width * 4) {
+      return { url: d.url ?? raw, ...(a.alt ? { alt: a.alt } : {}) };
+    }
+  }
+}
+
 export function renderSeoHead(opts: {
   resolved: ResolvedMetadata;
   pagePath: string;
@@ -447,8 +530,20 @@ export function renderSeoHead(opts: {
   errorPage: boolean;
   preview: boolean;
   markdownAlternate?: string;
+  defaultSocialImage?: SocialImage;
+  hasPagePath?: (sitePath: string) => boolean;
 }): string {
-  const { resolved: r, pagePath, origin, config, errorPage, preview, markdownAlternate } = opts;
+  const {
+    resolved: r,
+    pagePath,
+    origin,
+    config,
+    errorPage,
+    preview,
+    markdownAlternate,
+    defaultSocialImage,
+    hasPagePath,
+  } = opts;
   const dirAttr = r.dir === "ltr" || r.dir === "rtl" || r.dir === "auto" ? ` dir="${r.dir}"` : "";
   const out = [`<!doctype html><html lang="${esc(r.lang)}"${dirAttr}><head><meta charset="utf-8"/>`];
   const pushMeta = (attr: "name" | "property", pairs: readonly [string, string | readonly string[] | undefined][]) => {
@@ -535,6 +630,7 @@ export function renderSeoHead(opts: {
     const ogUrl = og.url ? resolveMetaUrl(og.url, origin, { field: "openGraph.url" }) : canonicalHref;
     const ogType = og.type ?? "website";
     ogImgs.push(...asList(og.images));
+    if (!ogImgs.length && defaultSocialImage) ogImgs.push(defaultSocialImage);
     if (ogTitle || ogDesc || ogUrl || ogImgs.length || og.siteName) {
       pushMeta("property", [
         ["og:title", ogTitle],
@@ -589,23 +685,37 @@ export function renderSeoHead(opts: {
     }
   }
 
-  const nodes: JsonLdNode[] = [...(r.jsonLd ?? [])];
+  const nodes = flattenLd(r.jsonLd ?? []);
+  if (pagePath === "/" && origin && !errorPage && !hasLdType(nodes, "WebSite")) {
+    const siteName = (r.openGraph !== false && r.openGraph.siteName) || r.title;
+    if (siteName) {
+      nodes.push({
+        "@type": "WebSite",
+        name: siteName,
+        url: canonicalHref ?? buildCanonicalUrl("/", origin, config),
+        description: r.description,
+        inLanguage: r.lang,
+      });
+    }
+  }
   if (r.breadcrumbs !== false && origin && !errorPage && (typeof r.breadcrumbs === "object" || pagePath !== "/")) {
-    const hasBc = nodes.some(
-      (n) => n["@type"] === "BreadcrumbList" || (Array.isArray(n["@type"]) && n["@type"].includes("BreadcrumbList")),
-    );
-    if (!hasBc)
+    if (!hasLdType(nodes, "BreadcrumbList"))
       nodes.push(
-        breadcrumbsFromPath(pagePath, origin, {
-          lang: r.lang,
-          siteName: r.openGraph !== false ? r.openGraph.siteName : undefined,
-          trailingSlash: config.trailingSlash,
-          basePath: config.basePath,
-          ...(typeof r.breadcrumbs === "object" ? r.breadcrumbs : {}),
-        }),
+        breadcrumbsFromPath(
+          pagePath,
+          origin,
+          {
+            lang: r.lang,
+            siteName: r.openGraph !== false ? r.openGraph.siteName : undefined,
+            trailingSlash: config.trailingSlash,
+            basePath: config.basePath,
+            ...(typeof r.breadcrumbs === "object" ? r.breadcrumbs : {}),
+          },
+          hasPagePath,
+        ),
       );
   }
-  if (nodes.length) out.push(jsonLdScript(nodes.length === 1 ? nodes[0] : nodes));
+  if (nodes.length) out.push(jsonLdScript(nodes));
   return out.join("");
 }
 

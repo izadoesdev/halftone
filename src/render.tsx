@@ -65,6 +65,9 @@ import {
   resolveMetadata,
   type Metadata,
   type ResolvedMetadata,
+  createSitePageChecker,
+  pickDefaultSocialImage,
+  type SocialImage,
 } from "./seo";
 
 export type Files = Map<string, Blob>;
@@ -299,6 +302,7 @@ export type Manifest = {
   telemetry?: string;
   buildId?: string;
   navUrl?: string;
+  socialImage?: SocialImage;
 };
 export type NavProvider = typeof import("./navigation").NavigationProvider;
 export type NavBuild = { buildId: string; navUrl: string; layoutIds: Map<Layout, string>; Provider: NavProvider };
@@ -474,6 +478,13 @@ export function resolvePageMeta(
   });
 }
 
+const pageCheckers = new WeakMap<Site, (sitePath: string) => boolean>();
+const getSitePageChecker = (site: Site) =>
+  pageCheckers.get(site) ??
+  pageCheckers
+    .set(site, createSitePageChecker((site.pages ?? []).filter((p) => !errorPages.has(p.path)).map((p) => p.path)))
+    .get(site)!;
+
 function renderPageSeo(
   site: Site,
   page: Page,
@@ -482,6 +493,7 @@ function renderPageSeo(
   config: ResolvedConfig,
   errorPage: boolean,
   preview: boolean,
+  defaultSocialImage?: SocialImage,
 ) {
   return renderSeoHead({
     resolved,
@@ -491,6 +503,8 @@ function renderPageSeo(
     errorPage,
     preview,
     markdownAlternate: mdAlternateHref(site, page, pagePath, config),
+    defaultSocialImage,
+    hasPagePath: getSitePageChecker(site),
   });
 }
 
@@ -660,6 +674,7 @@ export type PreparedLive = {
   defaultHeadBase: string | null;
   defaultPrefix: string | null;
   defaultDeferredPrefix: string | null;
+  socialImage?: SocialImage;
   hasDefer: boolean;
   counts?: Uint32Array;
   nav?: NavBuild;
@@ -736,7 +751,10 @@ export function prepareLive(
     pageHeadHtml !== null
   ) {
     const resolved = resolvePageMeta(site, page, cfg, layouts, undefined, siteManifestPath, feedAlternates);
-    const base = renderPageSeo(site, page, page.path, resolved, cfg, errorPage, preview) + siteHeadHtml + pageHeadHtml;
+    const base =
+      renderPageSeo(site, page, page.path, resolved, cfg, errorPage, preview, manifest.socialImage) +
+      siteHeadHtml +
+      pageHeadHtml;
     if (!base.includes("./")) {
       defaultHeadBase = base;
       defaultPrefix = base + tagsHtml + "</head>" + bodyTag;
@@ -760,6 +778,7 @@ export function prepareLive(
     defaultHeadBase,
     defaultPrefix,
     defaultDeferredPrefix,
+    socialImage: manifest.socialImage,
     hasDefer: false,
     counts: route.clients.length ? new Uint32Array(route.clients.length) : undefined,
     nav,
@@ -904,7 +923,7 @@ export function renderLiveSync(
     prep.feedAlternates,
   );
   const head =
-    renderPageSeo(site, page, path, resolved, prep.config, prep.errorPage, prep.preview) +
+    renderPageSeo(site, page, path, resolved, prep.config, prep.errorPage, prep.preview, prep.socialImage) +
     prep.siteHeadHtml +
     prep.pageHeadHtml;
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, view.bodyAttrs);
@@ -1286,8 +1305,41 @@ export async function document(
       viewMeta: live.view.meta,
     });
   }
+  let defaultSocialImage: SocialImage | undefined;
+  if (!errPage && resolvedMeta.openGraph !== false && resolvedMeta.openGraph.images === undefined) {
+    if (!build || page.render) {
+      defaultSocialImage = manifest.socialImage;
+    } else {
+      const realRoot = realpathSync.native(root);
+      const bp = config.basePath;
+      const picked = await pickDefaultSocialImage(bodyHtml, async (clean, ext, raw) => {
+        if (clean.startsWith("./")) {
+          for (const base of [realRoot, resolve(realRoot, "src")]) {
+            try {
+              const full = realpathSync.native(resolve(base, clean));
+              const d = full.startsWith(realRoot + sep) ? await probeImageFile(full, ext) : undefined;
+              if (d && d.format !== "svg") return { url: raw, ...d };
+            } catch {}
+          }
+          return;
+        }
+        const pub = build.publicFile?.(bp && clean.startsWith(bp + "/") ? clean.slice(bp.length) : clean);
+        const d = pub && (await probeImageFile(pub, ext));
+        if (d && d.format !== "svg") return { url: bp && !clean.startsWith(bp + "/") ? bp + clean : clean, ...d };
+      });
+      if (picked && page.path === "/") {
+        manifest.socialImage =
+          picked.url[0] === "."
+            ? { ...picked, url: (await build.optimize(picked.url, undefined, "", false)).asset.src }
+            : picked;
+      }
+      defaultSocialImage = picked ?? (page.path === "/" ? undefined : manifest.socialImage);
+    }
+  }
   const headBase =
-    renderPageSeo(site, page, path, resolvedMeta, config, errPage, preview) + siteHeadHtml + pageHeadHtml;
+    renderPageSeo(site, page, path, resolvedMeta, config, errPage, preview, defaultSocialImage) +
+    siteHeadHtml +
+    pageHeadHtml;
 
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, live ? view.bodyAttrs : undefined);
   // Live fast path for dynamic routes or custom metadata with no local ./ references.

@@ -9,7 +9,6 @@ import {
   breadcrumbs,
   breadcrumbsFromPath,
   event,
-  graph,
   jobPosting,
   localBusiness,
   organization,
@@ -212,7 +211,7 @@ test("metadata inherits Site -> Layout -> Page -> View with title templates and 
     expect(types).toContain("Article");
     expect(types).toContain("BreadcrumbList");
     const bc = ld["@graph"].find((n: any) => n["@type"] === "BreadcrumbList");
-    expect(bc.itemListElement.map((x: any) => x.name)).toEqual(["Home", "Docs", "Getting Started"]);
+    expect(bc.itemListElement.map((x: any) => x.name)).toEqual(["Home", "Getting Started"]);
 
     // Absolute title + custom viewport (no duplicate viewport!) + custom canonical + breadcrumbs: false
     const customHtml = await (await get("/custom-title/")).text();
@@ -302,7 +301,7 @@ test("JSON-LD helpers cover supported rich-result types and safely escape malici
   expect(parsed["@type"]).toBe("BlogPosting");
   expect(parsed.headline).toBe(malicious);
 
-  const combined = graph(
+  const combined = [
     person({ name: "Ada", worksFor: "Analytical Engine Co" }),
     profilePage({ mainEntity: person({ name: "Ada" }) }),
     product({ name: "Widget", brand: "Acme", offers: { price: 19, priceCurrency: "USD" } }),
@@ -329,7 +328,8 @@ test("JSON-LD helpers cover supported rich-result types and safely escape malici
     }),
     review({ itemReviewed: product({ name: "Widget" }), author: "Sam", reviewRating: { ratingValue: 5 } }),
     breadcrumbs([{ name: "Home", url: "https://acme.example/" }, { name: "Blog" }]),
-  );
+  ];
+
   const g = JSON.parse(serializeJsonLd(combined));
   expect(g["@graph"].length).toBe(11);
 

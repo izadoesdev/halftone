@@ -23,7 +23,7 @@ Bloodjet can also share a page across requests and refresh it in the background 
 ## Package Entry Points
 
 - `bloodjet` — `Site`, `Page`, `View`, `Context`, `RouteParams`, `Handler`, `Layout`, `Metadata`, `withMeta`, `Image`, `ImagePreload`, `Defer`, `ErrorBoundary`, `island`, `enhance`, `redirect`, `notFound`, `unauthorized`, `forbidden`
-- `bloodjet/seo` — JSON-LD helpers (`article`, `blogPosting`, `webSite`, `organization`, `person`, `product`, `breadcrumbs`, `breadcrumbsFromPath`, `graph`, `serializeJsonLd`, ...), `htmlToMarkdown`, `AI_SEARCH_BOTS`, `AI_TRAINING_BOTS`, `submitIndexNow`
+- `bloodjet/seo` — JSON-LD helpers (`article`, `blogPosting`, `webSite`, `organization`, `person`, `product`, `breadcrumbs`, `breadcrumbsFromPath`, `serializeJsonLd`, ...), `htmlToMarkdown`, `AI_SEARCH_BOTS`, `AI_TRAINING_BOTS`, `submitIndexNow`
 - `bloodjet/fonts` — `googleFont`, `localFont`, `resolveFont`, `extractFontMetrics`
 - `bloodjet/mcp` — opt-in Streamable HTTP (`2026-07-28`, `2025-11-25`, `2025-06-18`) MCP server (`createMcpHandler`, `defineTool`, `defineResource`, `pageResources`)
 - `bloodjet/build` — `cacheJSON`, `compile`

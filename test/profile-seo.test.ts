@@ -73,9 +73,8 @@ test("docs/seo-and-agents.md code samples compile, run, and pass bloodjet check 
   const files = await compile(dir);
   await publish(dir);
   const report = await auditSite(dir);
-  expect(report.issues).toEqual([]);
   expect(report.errors).toBe(0);
-  expect(report.warnings).toBe(0);
+  expect(report.issues.map((i) => i.kind)).toEqual(["missing-social-image"]);
 
   // Zero client JS when Site.navigation is not enabled
   const jsFiles = [...files.keys()].filter((k) => k.endsWith(".js"));
@@ -487,7 +486,7 @@ test("public/*.html wins over root catch-all /[...slug]/ across trailingSlash tr
         origin: "https://verify.example",
         trailingSlash: ${cfg.trailingSlash},
         ${cfg.basePath ? `basePath: "${cfg.basePath}",` : ""}
-        meta: { title: "Home", description: "Home page description." },
+        meta: { title: "Home", description: "Home page description.", openGraph: { images: ["${cfg.basePath}/card.png"] } },
         pages: [
           { path: "/", body: <main><h1>Home</h1><a href="${cfg.basePath}${aboutPath}">About</a></main> },
           { path: "${aboutPath}", meta: { title: "About", description: "About description." }, body: <main><h1>About</h1><a href="${cfg.basePath ? (cfg.trailingSlash ? cfg.basePath + "/" : cfg.basePath) : "/"}">Home</a></main> },
@@ -496,7 +495,12 @@ test("public/*.html wins over root catch-all /[...slug]/ across trailingSlash tr
       } satisfies Site;
       `,
     );
+    const card = new Uint8Array(33);
+    card.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(card.buffer).setUint32(16, 800);
+    new DataView(card.buffer).setUint32(20, 450);
     mkdirSync(resolve(dir, "public/verify"), { recursive: true });
+    writeFileSync(resolve(dir, "public/card.png"), card);
     writeFileSync(resolve(dir, "public/google1234567890abcdef.html"), googleBody);
     writeFileSync(resolve(dir, "public/verify/bing.html"), nestedBody);
 

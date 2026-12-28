@@ -40,7 +40,6 @@ const ld = (type: string, fields: Record<string, unknown>): JsonLdNode => ({
   "@type": type,
   ...fields,
 });
-const stripCtx = ({ "@context": _, ...rest }: JsonLdNode) => rest;
 const isNode = (x: Record<string, unknown>): x is JsonLdNode | JsonLdRef => "@type" in x || "@id" in x;
 const asAuthor = (a: AuthorInput): JsonLdNode | JsonLdRef =>
   typeof a === "string"
@@ -56,9 +55,6 @@ export function ref(target: string | { "@id"?: string }): JsonLdRef {
   if (!id) throw new Error("ref() needs @id");
   return { "@id": id };
 }
-
-export const graph = (...nodes: JsonLdNode[]): JsonLdNode =>
-  ({ "@context": "https://schema.org", "@graph": nodes.map(stripCtx) }) as unknown as JsonLdNode;
 
 export const webSite = (i: {
   name: string;

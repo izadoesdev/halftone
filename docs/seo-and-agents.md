@@ -54,25 +54,21 @@ export default {
 } satisfies Site;
 ```
 
-Each page gets its own title, description, matching social tags, canonical, `.md` twin, `llms.txt` entry, and `sitemap.xml` URL. With `Site.navigation`, client transitions sync all `<head>` tags and JSON-LD.
-
 ## Metadata, Search Console & `bloodjet check`
 
-- `meta` inherits `Site -> Layout (withMeta) -> Page -> View` without duplicate tags (`title`, `description`, `lang`, `canonical`, `robots`, `alternates`, `icons`, `verification`, `Site.manifest`). Child `title`/`description`/`canonical` overrides automatically sync `openGraph` and `twitter`; previews emit `noindex, nofollow` and `Disallow: /`.
-- **Search Console**: verify with `meta.verification` (e.g. `{ google, bing }`) first, or place a non-colliding `.html` verification file in `public/`. Then submit `sitemap.xml`, inspect a new URL, and request indexing.
-- `bloodjet/seo` JSON-LD: `webSite`, `organization`, `person` (supports `alternateName`, `disambiguatingDescription`, `worksFor`, `award`, `sameAs`), `profilePage`, `ref` (shared `@id`), `article`, `blogPosting`, `product`, `softwareApplication`, `event`, `jobPosting`, `localBusiness`, `videoObject`, `recipe`, `review`, `breadcrumbs`, `graph`. Nested pages emit breadcrumbs automatically (`breadcrumbs: false` disables).
-- `sitemap.xml` auto-generates from `Site.origin` (splits >50k URLs / 50 MiB, skips error/`noindex`, supports `lastmod`, `Page.sitemap.params`, images, hreflang). `Site.robots` separates AI search from training bots; `Site.feeds` emits RSS/Atom; `bloodjet indexnow` submits URLs.
-- Indexable pages serve `.md` twins (`Accept: text/markdown`) and `llms.txt`/`llms-full.txt` (`data-ai-ignore`, `data-ai-content`, `data-ai-only`, `Page.markdown`, `Page.llms: false`). Private live pages send `no-store` and run `Site.middleware`.
-- `bloodjet check` flags missing/duplicate titles & descriptions, `og:url` mismatches, heading issues (`h1`, skipped levels), dangling JSON-LD `@id` refs, sitemap omissions, broken links/assets, and bad canonicals, ignoring `noindex`, cross-URL canonicals, and `public/` HTML files.
+- `meta` inherits `Site -> Layout (withMeta) -> Page -> View` without duplicates (`title`, `description`, `lang`, `canonical`, `robots`, `alternates`, `icons`, `verification`, `Site.manifest`). Share cards default on static builds to each page's first local raster image (>=600x315, skipping icons/logos) or the home image when no explicit page/site image is set, with `twitter:card` automatic; previews emit `noindex, nofollow` and `Disallow: /`; `Site.navigation` syncs all `<head>` tags and JSON-LD.
+- **Search Console**: verify with `meta.verification` (`{ google, bing }`) or a non-colliding `public/*.html`, then submit `sitemap.xml`, inspect a new URL, and request indexing.
+- `bloodjet/seo` JSON-LD accepts arrays directly: `webSite`, `organization`, `person` (`alternateName`, `disambiguatingDescription`, `worksFor`, `award`, `sameAs`), `profilePage`, `ref`, `article`, `blogPosting`, `product`, `softwareApplication`, `event`, `jobPosting`, `localBusiness`, `videoObject`, `recipe`, `review`, `breadcrumbs`. With `Site.origin`, `/` gets default `WebSite` JSON-LD and nested pages get breadcrumbs for existing routes (`breadcrumbs: false` disables).
+- `sitemap.xml` builds from `Site.origin`, skipping error/`noindex` pages (`Site.robots` splits AI search vs training; `Site.feeds` emits RSS/Atom; `bloodjet indexnow` submits). Indexable pages serve `.md` twins (`Accept: text/markdown`) and `llms.txt` (`data-ai-ignore`, `data-ai-content`, `data-ai-only`, `Page.markdown`, `Page.llms: false`).
+- `bloodjet check` flags missing/duplicate titles & descriptions, missing social image (once per site), `og:url` mismatches, heading gaps, broken breadcrumbs, dangling `@id` refs, sitemap omissions, broken links/assets, and bad canonicals, ignoring `noindex`, cross-URL canonicals, and `public/` HTML.
 
 ## Opt-In App MCP (`bloodjet/mcp`)
 
-Set `MCP_TOKEN` and pass `token: Bun.env.MCP_TOKEN` (fails closed if unset or empty; compared in constant time; use `auth` for custom checks):
+Pass `token: Bun.env.MCP_TOKEN` (fails closed if unset/empty; constant-time compare; use `auth` for custom checks):
 ```ts
 import { createMcpHandler, defineTool, pageResources } from "bloodjet/mcp";
 export const POST = createMcpHandler({
-  name: "my-site", version: "1.0.0",
-  token: Bun.env.MCP_TOKEN,
+  name: "my-site", version: "1.0.0", token: Bun.env.MCP_TOKEN,
   tools: [defineTool({ name: "echo", description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, handler: ({ text }: { text: string }) => text })],
   resources: pageResources({ distDir: import.meta.dir + "/../dist", pages: [{ path: "/" }] }),
 });

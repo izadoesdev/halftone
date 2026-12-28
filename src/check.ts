@@ -7,6 +7,7 @@ import type { Site } from "./index";
 import { loadSite } from "./render";
 import { scanEndpoints } from "./live";
 import { resolveMiddleware } from "./rules";
+import { routePatternToRegex } from "./seo";
 
 export type CheckSeverity = "error" | "warning";
 
@@ -71,6 +72,8 @@ type PageScan = {
   hreflangs: { code: string; href: string; line: number }[];
   socialImages: { prop: string; url: string; line: number }[];
   imgs: { src: string; srcset: string[]; hasWidth: boolean; hasHeight: boolean; line: number }[];
+  hasOg: boolean;
+  bcUrls: [string, number][];
   ldRefs: [string, number][];
   ids: Set<string>;
   refs: PageRef[];
@@ -156,12 +159,29 @@ function parseAttributes(raw: string) {
   return { attrs, present };
 }
 
-function collectLdIds(val: unknown, line: number, ids: Set<string>, refs: [string, number][]) {
+function collectLdIds(
+  val: unknown,
+  line: number,
+  ids: Set<string>,
+  refs: [string, number][],
+  bcUrls: [string, number][],
+) {
   if (!val || typeof val !== "object") return;
   const o = val as Record<string, unknown>;
   const id = typeof o["@id"] === "string" ? o["@id"].trim() : "";
   if (id) o["@type"] ? ids.add(id) : Object.keys(o).length === 1 && refs.push([id, line]);
-  for (const c of Object.values(o)) collectLdIds(c, line, ids, refs);
+  const t = o["@type"];
+  if (
+    Array.isArray(o.itemListElement) &&
+    (t === "BreadcrumbList" || (Array.isArray(t) && t.includes("BreadcrumbList")))
+  ) {
+    for (const el of o.itemListElement) {
+      const it = (el as { item?: string | { "@id"?: string; url?: string } } | null)?.item;
+      const u = typeof it === "string" ? it : (it?.["@id"] ?? it?.url);
+      if (typeof u === "string" && u.trim()) bcUrls.push([u.trim(), line]);
+    }
+  }
+  for (const c of Object.values(o)) collectLdIds(c, line, ids, refs, bcUrls);
 }
 
 function auditJsonLd(
@@ -170,6 +190,7 @@ function auditJsonLd(
   add: (kind: string, severity: CheckSeverity, line: number, detail: string, fix: string) => void,
   ids: Set<string>,
   refs: [string, number][],
+  bcUrls: [string, number][],
 ) {
   if (inner.includes("</script")) {
     add("invalid-jsonld", "error", line, "JSON-LD contains </script", "Use serializeJsonLd() from bloodjet/seo.");
@@ -183,7 +204,7 @@ function auditJsonLd(
     if (!parsed["@context"]) {
       add("invalid-jsonld", "error", line, "JSON-LD missing @context", 'Set "@context": "https://schema.org".');
     }
-    collectLdIds(parsed, line, ids, refs);
+    collectLdIds(parsed, line, ids, refs, bcUrls);
     const nodes = Array.isArray(parsed["@graph"]) ? parsed["@graph"] : [parsed];
     for (const node of nodes) {
       if (!node?.["@type"]) {
@@ -242,6 +263,8 @@ function scanHtml(
   const socialImages: PageScan["socialImages"] = [];
   const imgs: PageScan["imgs"] = [];
   let ogUrl: [string, number] | null = null;
+  let hasOg = false;
+  const bcUrls: [string, number][] = [];
   const ldRefs: [string, number][] = [];
   const ids = new Set<string>();
   const refs: PageRef[] = [];
@@ -280,7 +303,7 @@ function scanHtml(
       } else if (tag === "script") {
         if (attrs.src) refs.push({ kind: "initial", raw: attrs.src, line: startLine });
         if ((attrs.type ?? "").trim().toLowerCase() === "application/ld+json") {
-          auditJsonLd(inner, startLine, add, ldIds, ldRefs);
+          auditJsonLd(inner, startLine, add, ldIds, ldRefs, bcUrls);
         }
       }
       continue;
@@ -308,6 +331,7 @@ function scanHtml(
         descLine = startLine;
       }
       if (name === "robots" && /\b(?:noindex|none)\b/i.test(content)) noindex = true;
+      if (prop.startsWith("og:")) hasOg = true;
       if ((prop === "og:image" || name === "twitter:image") && content) {
         socialImages.push({ prop: prop || name, url: content, line: startLine });
       } else if (prop === "og:url" && content) {
@@ -428,6 +452,8 @@ function scanHtml(
     hreflangs,
     socialImages,
     imgs,
+    hasOg,
+    bcUrls,
     ldRefs,
     ids,
     refs,
@@ -569,20 +595,10 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   };
   const origin = site?.origin ? new URL(site.origin).origin : undefined;
   let needsOriginHint = false;
-  const toRouteRe = (pattern: string) =>
-    new RegExp(
-      `^${pattern
-        .replace(/\/+$/, "")
-        .replace(/[.*+?^${}()|[\]\\]/g, (c) => (c === "[" || c === "]" ? c : "\\" + c))
-        .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
-        .replace(/\/\[\[\w+\]\]/g, "(?:/[^/]+)?")
-        .replace(/\[\.\.\.\w+\]/g, ".+")
-        .replace(/\[\w+\]/g, "[^/]+")}/?$`,
-    );
   const dynamicRoutes = [
     ...(site?.pages ?? []).filter((pg) => pg.path.includes("[")).map((pg) => pg.path),
     ...endpointPatterns,
-  ].map(toRouteRe);
+  ].map(routePatternToRegex);
   const liveMdEntries =
     site?.markdown === false
       ? []
@@ -592,7 +608,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
             const r = pg.meta?.robots;
             return !(typeof r === "string" ? /\b(?:noindex|none)\b/i.test(r) : r?.index === false);
           })
-          .map((pg) => ({ path: pg.path, re: pg.path.includes("[") ? toRouteRe(pg.path) : null }));
+          .map((pg) => ({ path: pg.path, re: pg.path.includes("[") ? routePatternToRegex(pg.path) : null }));
   const redirectFroms = new Set((site?.redirects ?? []).map((r) => r.from));
 
   for (const page of pages) {
@@ -812,7 +828,8 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         continue;
       }
       if (!origin || parsed.origin === origin) {
-        if (!files.has(parsed.pathname)) {
+        const imgPath = stripBase(safeDecode(parsed.pathname));
+        if (!files.has(imgPath)) {
           push(
             "unusable-social-image",
             "error",
@@ -823,7 +840,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
             "Add the image to public/ or reference ./.",
           );
         } else {
-          const dims = await probeImageFile(join(distDir, parsed.pathname.slice(1)));
+          const dims = await probeImageFile(join(distDir, imgPath.slice(1)));
           if (dims && (dims.width < 200 || dims.height < 200)) {
             push(
               "unusable-social-image",
@@ -943,7 +960,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
   }
 
-  if (pages.length > 1) {
+  if (pages.length > 1 && livePaths.size === 0) {
     for (const page of pages) {
       if (page.page !== "/" && !ERROR_FILES.has(page.rel) && !page.noindex && !incoming.get(page.page)) {
         push(
@@ -1000,8 +1017,46 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     }
   }
 
+  for (const p of pages) {
+    for (const [raw, ln] of p.bcUrls) {
+      const u = URL.parse(raw, origin);
+      if (!u || !/^https?:$/.test(u.protocol) || (origin && u.origin !== origin)) continue;
+      const target = stripBase(safeDecode(u.pathname));
+      if (!findPage(target) && !redirectFroms.has(target) && !dynamicRoutes.some((re) => re.test(target))) {
+        push(
+          "broken-breadcrumb",
+          "error",
+          p.page,
+          p.rel,
+          ln,
+          `BreadcrumbList URL "${raw}" is missing`,
+          `Create "${target}" or update BreadcrumbList on ${p.page}.`,
+        );
+      }
+    }
+  }
+
+  if (origin) {
+    const ogOff = new Set(site?.pages?.filter((pg) => pg.og === false).map((pg) => findPage(pg.path)));
+    const missingOg = pages.filter(
+      (p) => indexable(p) && p.hasOg && !ogOff.has(p) && !p.socialImages.some((i) => i.prop === "og:image"),
+    );
+    if (missingOg.length > 0) {
+      const first = missingOg.find((p) => p.page === "/") ?? missingOg[0];
+      push(
+        "missing-social-image",
+        "warning",
+        first.page,
+        first.rel,
+        1,
+        `${missingOg.length} indexable page(s) have no og:image`,
+        "Add a local raster image (>=600x315), set Site.meta.openGraph.images, or enable Site.og.",
+      );
+    }
+  }
+
   // Live pages have no built HTML, so entities they define are unknown here.
-  const liveRes = (site?.pages ?? []).filter((pg) => pg.render).map((pg) => toRouteRe(pg.path));
+  const liveRes = (site?.pages ?? []).filter((pg) => pg.render).map((pg) => routePatternToRegex(pg.path));
   const onLivePage = (id: string) => {
     const path = id.startsWith("#") ? null : URL.parse(id, origin ?? "http://localhost")?.pathname;
     return !!path && liveRes.some((re) => re.test(stripBase(path)));

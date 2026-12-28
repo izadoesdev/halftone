@@ -1117,7 +1117,7 @@ export async function compile(
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
   const outputToPathMap = new Map<string, string>();
-  await mapPool(validatedPages, maxConcurrency, async ({ page, output }) => {
+  const buildPage = async ({ page, output }: (typeof validatedPages)[number]) => {
     const built = await document(root, site, page, manifest, build);
     if (!built.blob) throw new Error("Missing static document");
     outputToPathMap.set(output, page.path);
@@ -1130,7 +1130,10 @@ export async function compile(
       paths.set(output, js);
     }
     (output.includes("[") ? patterns : files).set(output, built.blob);
-  });
+  };
+  const homeEntry = validatedPages.find((v) => v.output === "/index.html");
+  if (homeEntry) await buildPage(homeEntry);
+  await mapPool(homeEntry ? validatedPages.filter((v) => v !== homeEntry) : validatedPages, maxConcurrency, buildPage);
   const autoClients = [...registeredClients.values()].filter(
     (c) =>
       siteRelPath(root, c.path) !== null ||
