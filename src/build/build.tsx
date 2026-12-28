@@ -35,8 +35,8 @@ import { registeredClients } from "../core/internal";
 import { scanEndpoints } from "../routing/endpoints";
 import { reportBuild } from "./report";
 import { isPublicMiddleware } from "../routing/rules";
-import { buildSummary } from "../core/terminal";
-import { buildCanonicalUrl, isNoindex, resolveMetadata, serializeManifest } from "../seo/seo";
+import { isNoindex, resolveMetadata, serializeManifest } from "../seo/seo";
+import { checkPublicHtmlCollisions, collectGeneratedAssets, collectPublicFiles } from "./public-files";
 import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "../seo/sitemaps";
 
 export { cacheJSON } from "../core/cache";
@@ -576,8 +576,6 @@ export const createBuildCache = () => ({
   routeScan: undefined as import("../routing/routes").RouteTreeScan | undefined,
   prefetchCache: undefined as { key: string; rules: string } | undefined,
   assets: "",
-  clientExports: new Map<string, { exportName: string; wantsProps?: boolean }>(),
-  socialImage: undefined as Manifest["socialImage"],
   lastNav: undefined as { url: string; bundle: Bundle } | undefined,
 });
 type BuildCache = ReturnType<typeof createBuildCache>;
@@ -697,45 +695,13 @@ export async function compile(
       const p = path.replaceAll("\\", "/");
       return p === normRoot + "/public" || p.startsWith(normRoot + "/public/");
     });
-  const files: Files = new Map(reusePublic ? before.publicFiles : undefined);
-  if (!reusePublic) {
-    const realRoot = realpathSync(root);
-    const locLow = config.localAssetPrefix.toLowerCase();
-    const scanned = [
-      ...new Bun.Glob("public/**/*").scanSync({ cwd: root }),
-      ...new Bun.Glob("public/.well-known/**/*").scanSync({ cwd: root }),
-    ];
-    for (const raw of scanned) {
-      const name = raw.replaceAll("\\", "/");
-      const p = name.slice(6);
-      const low = p.toLowerCase();
-      const allowed =
-        p === "/_headers" ||
-        p === "/_redirects" ||
-        /^\/\.well-known(?:\/[\w-][\w.-]*)+$/.test(p) ||
-        /^\/(?:[\w-]+\/)*[\w-][\w.-]*\.\w+$/.test(p);
-      if (
-        !allowed ||
-        low.startsWith(assetPrefix) ||
-        low.startsWith(locLow) ||
-        /^\/api\//i.test(p) ||
-        Bun.resolveSync("./" + name, realRoot) !== resolve(realRoot, name)
-      ) {
-        throw new Error(`Invalid public asset path: ${p}`);
-      }
-      files.set(p, Bun.file(resolve(root, name)));
-    }
-  }
+  const { files, publicHtml } = collectPublicFiles(
+    root,
+    config.localAssetPrefix,
+    reusePublic ? before.publicFiles : undefined,
+  );
   if (next) next.publicFiles = new Map(files);
-  const publicHtml = [...files.keys()].filter((k) => /\.html$/i.test(k));
-
-  const assets: Record<string, string> = {};
-  for (const [name, data] of Object.entries(site.assets ?? {})) {
-    if (!/^(?:[\w-]+\/)*[\w-][\w.-]*\.\w+$/.test(name) || typeof data !== "string")
-      throw new Error("Invalid generated asset: " + name);
-    assets[root + "/" + name] = data;
-    if (srcDir !== root) assets[srcDir + "/" + name] = data;
-  }
+  const assets = collectGeneratedAssets(root, srcDir, site.assets);
   for (const [k, v] of [
     ["limits.transfer", site.limits?.transfer],
     ["limits.js", site.limits?.js],
@@ -1242,26 +1208,9 @@ export async function compile(
     return { page, output };
   };
   const validatedPages = site.pages.map(registerPage);
-  const checkPublicHtmlCollisions = () => {
-    if (!publicHtml.length) return;
-    const owned = new Map(
-      validatedPages.filter((v) => !v.output.includes("[")).map((v) => [v.output.toLowerCase(), v.page.path]),
-    );
-    for (const p of fileRoutes?.lazy?.discoveredPaths ?? []) {
-      if (!p.includes("[")) {
-        try {
-          owned.set(filename(p).toLowerCase(), p);
-        } catch {}
-      }
-    }
-    for (const ep of build.endpointPaths) if (!/[[:*]/.test(ep)) owned.set(ep.toLowerCase(), ep);
-    for (const p of publicHtml) {
-      const low = p.toLowerCase();
-      const hit = errorOutputs.has(low) ? low : owned.get(low);
-      if (hit) throw new Error(`Public file "${p}" collides with "${hit}". Remove it or use meta.verification.`);
-    }
-  };
-  checkPublicHtmlCollisions();
+  const verifyPublicCollisions = () =>
+    checkPublicHtmlCollisions(publicHtml, validatedPages, fileRoutes?.lazy?.discoveredPaths, build.endpointPaths);
+  verifyPublicCollisions();
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
   const outputToPathMap = new Map<string, string>();
@@ -1454,7 +1403,7 @@ export async function compile(
   };
 
   const finishTail = async () => {
-    checkPublicHtmlCollisions();
+    verifyPublicCollisions();
     const autoClients = [...registeredClients.values()].filter(
       (c) =>
         siteRelPath(root, c.path) !== null ||
@@ -1570,7 +1519,6 @@ export async function compile(
 
     await emitRouteTypes();
     if (navBuild) {
-      const navCfg = typeof site.navigation === "object" ? site.navigation : {};
       const routeSets: string[][] = [];
       const routeSizes: number[] = [];
       const setIndex = new Map<string, number>();
@@ -1899,7 +1847,6 @@ export async function compile(
         config.publicAssetPrefix,
         prodJsSeeds,
       );
-    if (!cache) await images.prune();
     const guard = secretGuard();
     if (guard) {
       const textRe = /\.(?:m?[jt]s|cjs|css|map|json|html|md|txt|xml|webmanifest)$/i;
@@ -1948,7 +1895,6 @@ export async function compile(
       addEntry(resolve(root, "site.tsx"));
       addEntry(resolve(root, "site.ts"));
       for (const r of fileRoutes?.manifest.routes ?? []) if (r.file) addEntry(r.file);
-      const rootPrefix = (root.endsWith("/") ? root : root + "/").replaceAll("\\", "/");
       while (queue.length) {
         const file = queue.pop()!;
         if (islandFiles.has(file)) continue;
