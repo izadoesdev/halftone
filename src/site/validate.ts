@@ -259,9 +259,22 @@ export function validateProjectLayout(root: string, site: Site, entryFiles: read
   }
 }
 
+const NEXT_OG_FILES = new Set(["opengraph-image", "twitter-image"]);
+const NEXT_ICON_FILES = new Set(["icon", "apple-icon"]);
+
 export function validateSpecialRouteName(fullPath: string, lowStem: string, lowExt: string): void {
   const renamed = FILE_RENAMES[lowStem];
   if (renamed) throw new Error(`Unexpected route file "${fullPath}". Rename it to "${renamed}${lowExt}".`);
+  if (NEXT_OG_FILES.has(lowStem)) {
+    throw new Error(
+      `Unexpected route file "${fullPath}". Use Site.og.render or per-page meta.openGraph.images / og instead.`,
+    );
+  }
+  if (NEXT_ICON_FILES.has(lowStem)) {
+    throw new Error(
+      `Unexpected route file "${fullPath}". Put icons in public/ (e.g. public/favicon.ico) or set Site.meta.icons instead.`,
+    );
+  }
 }
 
 export type CandidateRouteFile = { fullPath: string; stem: string; lowExt: string };

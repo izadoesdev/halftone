@@ -199,7 +199,7 @@ function classifyRouteFile(absPath: string, name: string, node: DirectoryNode, a
     }
     node.files[key] = fullPath;
     specials.push(fullPath);
-  } else if (name[0] !== "_" && /^\.[tj]sx?$/.test(lowExt)) {
+  } else if (name[0] !== "_" && /^\.(?:[tj]sx?|png|jpe?g|webp|svg|ico)$/.test(lowExt)) {
     validateSpecialRouteName(fullPath, lowStem, lowExt);
     if (/^\.[tj]sx$/.test(lowExt) && /^[a-z]/.test(stem)) candidates.push({ fullPath, stem, lowExt });
   }

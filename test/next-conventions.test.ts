@@ -117,4 +117,31 @@ describe("Next.js migration guardrails: zero-overhead resolver/loader errors, ze
     const files = await compile(okDir);
     expect(await files.get("/index.html")!.text()).toContain("<!--$i:");
   });
+
+  test("Next.js opengraph-image, icon, and apple-icon files in routes/ give one clear error (private _assets/ stays quiet)", async () => {
+    const ogDir = makeProject({
+      "routes/page.tsx": "export default function Home() { return <h1>Hi</h1>; }\n",
+      "routes/opengraph-image.tsx": "export default function Og() { return <div>OG</div>; }\n",
+    });
+    await expect(compile(ogDir)).rejects.toThrow(/opengraph-image\.tsx.*Site\.og\.render/);
+
+    const iconDir = makeProject({
+      "routes/page.tsx": "export default function Home() { return <h1>Hi</h1>; }\n",
+      "routes/icon.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>',
+    });
+    await expect(compile(iconDir)).rejects.toThrow(/icon\.svg.*Site\.meta\.icons/);
+
+    const appleDir = makeProject({
+      "routes/page.tsx": "export default function Home() { return <h1>Hi</h1>; }\n",
+      "routes/apple-icon.png": "png",
+    });
+    await expect(compile(appleDir)).rejects.toThrow(/apple-icon\.png.*Site\.meta\.icons/);
+
+    const okDir = makeProject({
+      "routes/page.tsx": "export default function Home() { return <h1>Hi</h1>; }\n",
+      "routes/_assets/icon.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>',
+    });
+    const files = await compile(okDir);
+    expect(await files.get("/index.html")!.text()).toContain("<h1>Hi</h1>");
+  });
 });
