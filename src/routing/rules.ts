@@ -38,7 +38,11 @@ export interface HeaderRule {
 export type MiddlewareConfig = Middleware | { match?: readonly string[]; handle: Middleware };
 
 export type TrustProxyConfig =
-  false | number | string | readonly string[] | { cidrs: readonly string[]; header?: string };
+  | false
+  | number
+  | string
+  | readonly string[]
+  | { cidrs?: readonly string[]; hops?: number; header?: string; host?: boolean };
 
 export interface ResolvedConfig {
   basePath: string;

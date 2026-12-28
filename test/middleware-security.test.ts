@@ -364,7 +364,7 @@ test("shared src/origin.ts: api/ endpoints block cross-site browser mutations, a
   );
   await write(
     "site.tsx",
-    `import type { Site } from "bloodjet"; export default { origin: "https://shop.example", trustProxy: ["127.0.0.1"], pages: [{ path: "/", meta: { title: "Shop" }, body: "Shop" }, { path: "/checkout/", meta: { title: "Checkout" }, body: null, render: ({ result }) => <main>{String(result ?? "ready")}</main>, action: () => "ordered" }] } satisfies Site;`,
+    `import type { Site } from "bloodjet"; export default { origin: "https://shop.example", trustProxy: { cidrs: ["127.0.0.1"], host: true }, pages: [{ path: "/", meta: { title: "Shop" }, body: "Shop" }, { path: "/checkout/", meta: { title: "Checkout" }, body: null, render: ({ result }) => <main>{String(result ?? "ready")}</main>, action: () => "ordered" }] } satisfies Site;`,
   );
 
   await publish(root, { json: true });
@@ -501,6 +501,7 @@ test("unified Site.trustProxy: hops, named header, CIDRs, { cidrs, header }, Env
   expect(() => compileTrustProxy(["::ffff:10.0.0.0/8"])).toThrow(/prefix >= 96/);
 
   const fly = compileTrustProxy("fly-client-ip")!;
+  const flyHost = compileTrustProxy({ header: "fly-client-ip", host: true })!;
   expect(
     resolveClient(
       new Request("http://app.internal/a", {
@@ -513,6 +514,20 @@ test("unified Site.trustProxy: hops, named header, CIDRs, { cidrs, header }, Env
       }),
       "172.19.0.1",
       fly,
+    ),
+  ).toEqual({ ip: "198.51.100.12", proto: "https", host: "app.internal", origin: "https://app.internal" });
+  expect(
+    resolveClient(
+      new Request("http://app.internal/a", {
+        headers: {
+          Host: "app.internal",
+          "Fly-Client-IP": "198.51.100.12",
+          "X-Forwarded-Proto": "https",
+          "X-Forwarded-Host": "flyapp.dev",
+        },
+      }),
+      "172.19.0.1",
+      flyHost,
     ),
   ).toEqual({ ip: "198.51.100.12", proto: "https", host: "flyapp.dev", origin: "https://flyapp.dev" });
 
@@ -548,6 +563,8 @@ test("unified Site.trustProxy: hops, named header, CIDRs, { cidrs, header }, Env
   ).toBe("8.8.8.8");
 
   const hops1 = compileTrustProxy(1)!,
+    hops1Host = compileTrustProxy({ hops: 1, host: true })!,
+    hops1Fwd = compileTrustProxy({ hops: 1, header: "forwarded" })!,
     hops2 = compileTrustProxy(2)!;
   expect(
     resolveClient(
@@ -561,6 +578,20 @@ test("unified Site.trustProxy: hops, named header, CIDRs, { cidrs, header }, Env
       }),
       "127.0.0.1",
       hops1,
+    ),
+  ).toEqual({ ip: "198.51.100.42", proto: "http", host: "127.0.0.1", origin: "http://127.0.0.1" });
+  expect(
+    resolveClient(
+      new Request("http://127.0.0.1/a", {
+        headers: {
+          Host: "127.0.0.1",
+          "X-Forwarded-For": "9.9.9.9, 198.51.100.42",
+          "X-Forwarded-Proto": "https, http",
+          "X-Forwarded-Host": "evil.com, real.example",
+        },
+      }),
+      "127.0.0.1",
+      hops1Host,
     ),
   ).toEqual({ ip: "198.51.100.42", proto: "http", host: "real.example", origin: "http://real.example" });
   expect(
@@ -579,7 +610,7 @@ test("unified Site.trustProxy: hops, named header, CIDRs, { cidrs, header }, Env
         },
       }),
       "127.0.0.1",
-      hops1,
+      hops1Fwd,
     ),
   ).toEqual({ ip: "2001:db8::7", proto: "https", host: "app.example:8443", origin: "https://app.example:8443" });
 

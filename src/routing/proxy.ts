@@ -49,38 +49,11 @@ export function normalizeIp(raw: string): string | null {
 }
 
 export type CompiledTrustProxy =
-  | { kind: "hops"; hops: number }
-  | { kind: "header"; header: string }
-  | { kind: "list"; list: BlockList; header?: string };
+  | { kind: "hops"; hops: number; header?: string; trustHost: boolean }
+  | { kind: "header"; header: string; trustHost: boolean }
+  | { kind: "list"; list: BlockList; header?: string; trustHost: boolean };
 
-export function compileTrustProxy(cfg: TrustProxyConfig | boolean | undefined): CompiledTrustProxy | null {
-  if (!cfg) return null;
-  if (cfg === true) {
-    throw new Error("Site.trustProxy cannot be true (allows IP spoofing). Use a hop count, header, or CIDRs.");
-  }
-  if (typeof cfg === "number") {
-    if (!Number.isSafeInteger(cfg) || cfg < 0) {
-      throw new Error("Site.trustProxy hop count must be a non-negative integer");
-    }
-    return { kind: "hops", hops: cfg };
-  }
-  if (typeof cfg === "string") {
-    const header = cfg.trim().toLowerCase();
-    if (!header || !HDR_RE.test(header) || header === "x-forwarded-for" || header === "forwarded") {
-      throw new Error(`Invalid Site.trustProxy header "${cfg}": use a hop count or CIDR list for XFF/Forwarded.`);
-    }
-    return { kind: "header", header };
-  }
-
-  const obj = typeof cfg === "object" && !Array.isArray(cfg) ? (cfg as { cidrs?: unknown; header?: unknown }) : null;
-  const cidrs = Array.isArray(cfg) ? cfg : obj && Array.isArray(obj.cidrs) ? obj.cidrs : null;
-  if (!cidrs) throw new Error("Site.trustProxy must be false, a hop count, header, CIDR[], or { cidrs, header }");
-  const header = obj?.header;
-  if (header !== undefined && (typeof header !== "string" || !HDR_RE.test(header.trim()))) {
-    throw new Error(`Invalid Site.trustProxy.header: "${String(header)}"`);
-  }
-  if (!cidrs.length) return null;
-
+function compileCidrList(cidrs: readonly unknown[]): BlockList {
   const list = new BlockList();
   for (const entry of cidrs) {
     if (typeof entry !== "string" || !entry.trim()) throw new Error(`Invalid Site.trustProxy CIDR: "${String(entry)}"`);
@@ -98,11 +71,72 @@ export function compileTrustProxy(cfg: TrustProxyConfig | boolean | undefined): 
     }
     list.addSubnet(ip, bits, kind === 4 ? "ipv4" : "ipv6");
   }
-  return {
-    kind: "list",
-    list,
-    header: typeof header === "string" ? header.trim().toLowerCase() : undefined,
-  };
+  return list;
+}
+
+export function compileTrustProxy(cfg: TrustProxyConfig | boolean | undefined): CompiledTrustProxy | null {
+  if (!cfg) return null;
+  if (cfg === true) {
+    throw new Error("Site.trustProxy cannot be true (allows IP spoofing). Use a hop count, header, or CIDRs.");
+  }
+  if (typeof cfg === "number") {
+    if (!Number.isSafeInteger(cfg) || cfg < 0) {
+      throw new Error("Site.trustProxy hop count must be a non-negative integer");
+    }
+    return { kind: "hops", hops: cfg, trustHost: false };
+  }
+  if (typeof cfg === "string") {
+    const header = cfg.trim().toLowerCase();
+    if (!header || !HDR_RE.test(header) || header === "x-forwarded-for" || header === "forwarded") {
+      throw new Error(`Invalid Site.trustProxy header "${cfg}": use a hop count or CIDR list for XFF/Forwarded.`);
+    }
+    return { kind: "header", header, trustHost: false };
+  }
+  if (Array.isArray(cfg)) {
+    return cfg.length ? { kind: "list", list: compileCidrList(cfg), trustHost: false } : null;
+  }
+
+  const obj =
+    typeof cfg === "object" ? (cfg as { cidrs?: unknown; hops?: unknown; header?: unknown; host?: unknown }) : null;
+  if (!obj) {
+    throw new Error("Site.trustProxy must be false, a hop count, header, CIDR[], or { cidrs, hops, header, host }");
+  }
+  if (obj.host !== undefined && typeof obj.host !== "boolean") {
+    throw new Error("Site.trustProxy.host must be a boolean");
+  }
+  const trustHost = obj.host === true;
+  let header: string | undefined;
+  if (obj.header !== undefined) {
+    if (typeof obj.header !== "string" || !obj.header.trim() || !HDR_RE.test(obj.header.trim())) {
+      throw new Error(`Invalid Site.trustProxy.header: "${String(obj.header)}"`);
+    }
+    header = obj.header.trim().toLowerCase();
+    if (header === "x-forwarded-for") {
+      throw new Error(
+        `Invalid Site.trustProxy.header "${obj.header}": omit header to use X-Forwarded-For with hops or cidrs.`,
+      );
+    }
+  }
+  if (obj.hops !== undefined && obj.cidrs !== undefined) {
+    throw new Error("Site.trustProxy cannot set both hops and cidrs");
+  }
+  if (obj.hops !== undefined) {
+    if (typeof obj.hops !== "number" || !Number.isSafeInteger(obj.hops) || obj.hops < 0) {
+      throw new Error("Site.trustProxy hop count must be a non-negative integer");
+    }
+    return { kind: "hops", hops: obj.hops, header, trustHost };
+  }
+  if (obj.cidrs !== undefined) {
+    if (!Array.isArray(obj.cidrs)) throw new Error("Site.trustProxy.cidrs must be an array");
+    return obj.cidrs.length ? { kind: "list", list: compileCidrList(obj.cidrs), header, trustHost } : null;
+  }
+  if (header !== undefined) {
+    if (header === "forwarded") {
+      throw new Error('Invalid Site.trustProxy header "forwarded": use a hop count or CIDR list for XFF/Forwarded.');
+    }
+    return { kind: "header", header, trustHost };
+  }
+  throw new Error("Site.trustProxy must be false, a hop count, header, CIDR[], or { cidrs, hops, header, host }");
 }
 
 function parseForwardedFor(val: string): string | null {
@@ -163,12 +197,7 @@ export function resolveClient(req: Request, peerIp: string | undefined, trusted:
     return idx;
   };
 
-  const singleHeader = trusted.kind === "header" || trusted.kind === "list" ? trusted.header : undefined;
-  if (singleHeader) {
-    const val = req.headers.get(singleHeader);
-    const parsed = val ? normalizeIp(val.split(",", 1)[0]) : null;
-    if (parsed) ip = parsed;
-  } else {
+  if (trusted.header === "forwarded") {
     const fwd = req.headers.get("forwarded");
     if (fwd) {
       const items = fwd.split(",").map((part) => {
@@ -188,12 +217,21 @@ export function resolveClient(req: Request, peerIp: string | undefined, trusted:
         return rec;
       });
       const idx = walkRight(items.map((it) => (it.for ? parseForwardedFor(it.for) : null)));
-      const hop = items[Math.min(idx, items.length - 1)];
-      const p = hop?.proto?.toLowerCase();
-      if (p === "http" || p === "https") proto = p;
-      if (hop?.host && isValidHost(hop.host)) host = hop.host;
-      return { ip, proto, host, origin: `${proto}://${host}` };
+      if (idx < items.length) {
+        const hop = items[idx]!;
+        const p = hop.proto?.toLowerCase();
+        if (p === "http" || p === "https") proto = p;
+        if (hop.host && isValidHost(hop.host)) host = hop.host;
+      }
     }
+    return { ip, proto, host, origin: `${proto}://${host}` };
+  }
+
+  if (trusted.header) {
+    const val = req.headers.get(trusted.header);
+    const parsed = val ? normalizeIp(val.split(",", 1)[0]) : null;
+    if (parsed) ip = parsed;
+  } else {
     const xff = req.headers.get("x-forwarded-for");
     if (xff)
       walkRight(
@@ -207,13 +245,16 @@ export function resolveClient(req: Request, peerIp: string | undefined, trusted:
 
   const xp = pickRight(req.headers.get("x-forwarded-proto"), hopsUsed)?.toLowerCase();
   if (xp === "http" || xp === "https") proto = xp;
-  const xh = pickRight(req.headers.get("x-forwarded-host"), hopsUsed);
-  if (xh && isValidHost(xh)) {
-    host = xh;
-    const xport = pickRight(req.headers.get("x-forwarded-port"), hopsUsed);
-    const isDefault = (proto === "https" && xport === "443") || (proto === "http" && xport === "80");
-    if (xport && PORT_RE.test(xport) && Number(xport) <= 65535 && !host.includes(":") && !isDefault) {
-      host = `${host}:${xport}`;
+  if (trusted.trustHost) {
+    const xh = pickRight(req.headers.get("x-forwarded-host"), hopsUsed);
+    if (xh && isValidHost(xh)) {
+      host = xh;
+      const xport = pickRight(req.headers.get("x-forwarded-port"), hopsUsed);
+      const isDefault = (proto === "https" && xport === "443") || (proto === "http" && xport === "80");
+      const hasPort = host.startsWith("[") ? host.includes("]:") : host.includes(":");
+      if (xport && PORT_RE.test(xport) && Number(xport) <= 65535 && !hasPort && !isDefault) {
+        host = `${host}:${xport}`;
+      }
     }
   }
   return { ip, proto, host, origin: `${proto}://${host}` };
