@@ -4,12 +4,44 @@ import { resolve } from "node:path";
 const FRAMEWORK_DIR = import.meta.dir.replaceAll("\\", "/") + "/";
 const FRAME_RE =
   /(?:at\s+(?:([^\n(]+?)\s+\()?|^\s+)((?:[a-zA-Z]:)?[^\s():]+\.(?:[cm]?[jt]sx?|css)):(\d+)(?::(\d+))?\)?/gm;
-const ENTRIES = ["site.tsx", "src/site.tsx", "index.tsx", "app.tsx", "src/index.tsx", "src/app.tsx"];
+const ENTRIES = [
+  "site.tsx",
+  "src/site.tsx",
+  "bloodjet.config.ts",
+  "index.tsx",
+  "app.tsx",
+  "src/index.tsx",
+  "src/app.tsx",
+];
 
 type Hint = { message?: string; fix: string; file?: string; needles?: (string | RegExp)[] };
 type Frame = { fn?: string; file: string; line: number; col: number };
 
+const PKG_HINTS: [RegExp, string][] = [
+  [/^next\/link$/, 'Use <a href="..."> or Link from "bloodjet/navigation".'],
+  [/^next\/image$/, 'Use <Image> from "bloodjet".'],
+  [/^next\/(?:navigation|router)$/, 'Use redirect() from "bloodjet" or "bloodjet/navigation".'],
+  [/^next\/headers$/, "Use request.headers and ctx.cookies in render()/action()."],
+  [/^next\/font/, 'Use localFont()/googleFont() from "bloodjet/fonts".'],
+  [/^next(?:\/|$)/, 'Use Bloodjet built-ins (meta, <Image>, redirect(), "bloodjet/navigation") instead of next/*.'],
+  [/^astro:content$/, 'Use defineCollection() from "bloodjet/content".'],
+  [/^astro:transitions$/, "View transitions are built in via Site.viewTransitions."],
+  [/^astro:/, "Use Bloodjet built-in APIs instead of astro:*."],
+  [/^(?:react-router(?:-dom)?|@remix-run\/)/, 'Use Bloodjet routes/, <a href>, redirect(), and "bloodjet/navigation".'],
+];
+const packageFix = (spec: string) => PKG_HINTS.find(([r]) => r.test(spec))?.[1] ?? `Run "bun add ${spec}".`;
+
 const HINTS: [RegExp, string, (string | RegExp)[]?][] = [
+  [
+    /\b(?:window|document|localStorage|sessionStorage|navigator)\b.*is not defined/i,
+    'Move browser-only code into useEffect() in an island, or use island(import.meta, Component, "only").',
+    [/\b(?:window|document|localStorage|sessionStorage|navigator)\b/],
+  ],
+  [
+    /Invalid (?:redirect|rewrite|header) rule/i,
+    "Check redirects/rewrites ({ from, to }) and headers ({ match, set }) in site.tsx.",
+    ["source", "destination", "redirects", "rewrites", "headers"],
+  ],
   [
     /Cannot use use\w+ in server/i,
     "Move interactive code into an island(import.meta, Component) file.",
@@ -123,7 +155,7 @@ function resolveHint(msg: string, root?: string): Hint {
   }
   if ((match = /Cannot find (?:module|package) ['"]([^'"]+)['"] (?:imported )?from ['"]?([^\s'"]+)['"]?/.exec(msg))) {
     const [, spec, from] = match;
-    const fix = /^[./]/.test(spec) ? `Add "${spec}" or check path and casing.` : `Run "bun add ${spec}".`;
+    const fix = /^[./]/.test(spec) ? `Add "${spec}" or check path and casing.` : packageFix(spec);
     return { file: isRegularFile(from) ? from : defaultEntryFile(root), needles: [spec], fix };
   }
   if ((match = /Could not resolve:\s*["']([^"']+)["']/.exec(msg))) {
@@ -133,7 +165,7 @@ function resolveHint(msg: string, root?: string): Hint {
         ? 'Set "jsxImportSource": "preact" in tsconfig.json.'
         : spec.startsWith(".")
           ? `Create "${spec}" or fix the import path.`
-          : `Run "bun add ${spec}".`;
+          : packageFix(spec);
     return { needles: [spec], fix };
   }
   if ((match = /Invalid route: (.+)/.exec(msg))) {
@@ -141,7 +173,11 @@ function resolveHint(msg: string, root?: string): Hint {
     const apiFile = root && route.startsWith("/api/") ? resolve(root, route.slice(1) + ".ts") : undefined;
     const fix = route.startsWith("/api/")
       ? "Use unique segments and [param] names in api/*.ts."
-      : "Use lowercase letters, digits, hyphens, and valid [param] segments.";
+      : /\/:[a-zA-Z_]\w*/.test(route)
+        ? `Use [param] instead of :param (e.g. "${route.replace(/\/:([a-zA-Z_]\w*)/g, "/[$1]")}").`
+        : route.includes("*")
+          ? 'Use [...slug] instead of "*" for catch-all routes.'
+          : "Use valid path segments and [param] / [...slug] dynamic segments.";
     return { file: apiFile && isRegularFile(apiFile) ? apiFile : undefined, needles: [route], fix };
   }
   if ((match = /EADDRINUSE|Is port (\d+) in use/i.exec(msg))) {
@@ -175,32 +211,57 @@ function formatOne(item: unknown, root?: string): string {
       .join("\n");
   }
 
-  const file = frame?.file ?? hint.file ?? defaultEntryFile(root);
-  const lines = file ? readSourceLines(file) : null;
-  let line = frame?.line ?? 1;
-  let col = frame?.col ?? 1;
+  const normR = root?.replaceAll("\\", "/");
+  const rootPrefix = normR ? (normR.endsWith("/") ? normR : normR + "/") : undefined;
+  const userFrame =
+    frame && (!rootPrefix || frame.file.replaceAll("\\", "/").startsWith(rootPrefix)) ? frame : undefined;
+  let msgFile: string | undefined;
+  let msgLine: number | undefined;
+  if (!userFrame && !hint.file && root) {
+    for (const m of clean.matchAll(
+      /(?:^|[\s"'(])((?:\/|src\/|routes\/|api\/)?[^\s"'():]+\.(?:[cm]?[jt]sx?|css))(?::(\d+))?/g,
+    )) {
+      const cand = m[1].startsWith("/") ? m[1] : resolve(root, m[1]);
+      if (
+        isRegularFile(cand) &&
+        !cand.includes("/node_modules/") &&
+        !cand.replaceAll("\\", "/").startsWith(FRAMEWORK_DIR)
+      ) {
+        msgFile = cand;
+        if (m[2]) msgLine = Number(m[2]);
+        break;
+      }
+    }
+  }
+  const file = userFrame?.file ?? hint.file ?? msgFile ?? defaultEntryFile(root) ?? frame?.file;
+  const fileLines = file ? readSourceLines(file) : null;
+  let line = userFrame?.line ?? msgLine ?? (file === frame?.file ? frame?.line : undefined) ?? 1;
+  let col = userFrame?.col ?? (file === frame?.file ? frame?.col : undefined) ?? 1;
   let len = 1;
 
-  if (lines) {
+  if (fileLines) {
     const routeToken = /(?:^|\s)(\/[^\s"']+)/.exec(clean)?.[1];
     const needles: (string | RegExp)[] = [
       ...(hint.needles ?? []),
       ...(routeToken && routeToken !== "/" ? [routeToken] : []),
     ];
-    const needsLookup = !frame || needles.length > 0 || line > lines.length || !lines[line - 1]?.trim();
-    if (frame && needsLookup) {
+    const needsLookup =
+      (!userFrame && !msgLine) || needles.length > 0 || line > fileLines.length || !fileLines[line - 1]?.trim();
+    if (needsLookup && !msgLine) {
       const quoted = /'([^']{2,40})'|"([^"]{2,40})"/.exec(clean);
       if (quoted) needles.push(quoted[1] ?? quoted[2]);
-      if (clean.length >= 3 && clean.length <= 60) needles.push(clean);
-      if (frame.fn && frame.fn !== "anonymous") needles.push(frame.fn);
+      if (frame) {
+        if (clean.length >= 3 && clean.length <= 60) needles.push(clean);
+        if (frame.fn && frame.fn !== "anonymous") needles.push(frame.fn);
+      }
     }
-    const found = needsLookup && needles.length > 0 ? findNeedle(lines, needles) : undefined;
+    const found = needsLookup && needles.length > 0 ? findNeedle(fileLines, needles) : undefined;
     if (found) {
       line = found.line;
       col = found.col;
       len = found.len;
-    } else if (line > lines.length) {
-      line = Math.max(1, lines.length);
+    } else if (line > fileLines.length) {
+      line = Math.max(1, fileLines.length);
       col = 1;
     }
   }
@@ -208,7 +269,7 @@ function formatOne(item: unknown, root?: string): string {
   const out = [heading];
   if (file) {
     out.push(`    at ${file}:${line}:${col}`);
-    if (lines) out.push(formatSnippet(lines, line, col, len));
+    if (fileLines) out.push(formatSnippet(fileLines, line, col, len));
   }
   out.push(`Fix: ${hint.fix}`);
   return out.join("\n");
