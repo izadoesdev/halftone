@@ -1,15 +1,18 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtemp, rm, mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { publish } from "../src/build";
 import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
+import { redactError } from "../src/internal";
 import { getShutdown } from "../src/shutdown";
 import {
   after,
+  assertEvlogAvailable,
   extractEvlogError,
   isSensitiveKey,
+  redactText,
   scrubSensitiveKeys,
   getRequestId,
   reportError,
@@ -695,4 +698,308 @@ test("field-name redaction hides sensitive keys at any depth/casing without fals
   expect(isSensitiveKey("tokenCount")).toBe(false);
   expect(isSensitiveKey("secretary")).toBe(false);
   expect(isSensitiveKey("apiKey")).toBe(true);
+});
+
+test("missing evlog fails fast with one clear line in build, start, CLI, and dev overlay while non-evlog features keep working", async () => {
+  // 1. observability: { drain } without evlog installed
+  const dirDrain = await makeSite({
+    "site.tsx": `
+      import type { Site } from ${bjImport};
+      export default {
+        meta: { title: "Missing Evlog" },
+        observability: { drain: () => {} },
+        pages: [{ path: "/", body: <main>hi</main> }],
+      } satisfies Site;
+    `,
+  });
+  let buildErr: Error | undefined;
+  try {
+    await publish(dirDrain);
+  } catch (e) {
+    buildErr = e as Error;
+  }
+  expect(buildErr).toBeDefined();
+  expect(buildErr!.message).not.toContain("\n");
+  expect(buildErr!.message).toContain("observability.drain");
+  expect(buildErr!.message).toContain("evlog");
+  expect(buildErr!.message).toContain("bun add evlog");
+
+  // CLI bloodjet build prints exactly one clear line and exits non-zero
+  const cliBuild = Bun.spawnSync([process.execPath, join(repoRoot, "src/cli.ts"), "build"], {
+    cwd: dirDrain,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(cliBuild.exitCode).not.toBe(0);
+  const cliLines = cliBuild.stderr.toString().trim().split(/\r?\n/).filter(Boolean);
+  expect(cliLines.length).toBe(1);
+  expect(cliLines[0]).toContain("observability.drain");
+  expect(cliLines[0]).toContain("bun add evlog");
+
+  // dev shows the missing-evlog error in the normal HTML dev error overlay and recovers once fixed
+  const devSrv = dev(dirDrain, 0);
+  try {
+    const rErr = await fetch(`http://127.0.0.1:${devSrv.port}/`);
+    expect(rErr.status).toBe(500);
+    const overlayHtml = await rErr.text();
+    expect(overlayHtml).toContain("observability.drain");
+    expect(overlayHtml).toContain("bun add evlog");
+
+    // Removing drain leaves non-evlog observability working without evlog
+    await Bun.write(
+      join(dirDrain, "site.tsx"),
+      `
+        import type { Site } from ${bjImport};
+        export default {
+          meta: { title: "No Evlog Needed" },
+          observability: { health: true, onError: () => {}, silent: true },
+          pages: [{ path: "/", body: <main>recovered</main> }],
+        } satisfies Site;
+      `,
+    );
+    let rOk: Response | undefined;
+    for (let i = 0; i < 40; i++) {
+      rOk = await fetch(`http://127.0.0.1:${devSrv.port}/`);
+      if (rOk.status === 200) break;
+      await Bun.sleep(50);
+    }
+    expect(rOk!.status).toBe(200);
+    expect(await rOk!.text()).toContain("recovered");
+  } finally {
+    devSrv.stop(true);
+  }
+
+  // 2. start() fails fast when site built cleanly first, then evlog.config.ts is added without evlog
+  const dirStart = await makeSite({
+    "site.tsx": `
+      import type { Site } from ${bjImport};
+      export default {
+        meta: { title: "Start Fail" },
+        observability: { health: true, onError: () => {}, silent: true },
+        pages: [{ path: "/", body: <main>ok</main> }],
+      } satisfies Site;
+    `,
+  });
+  await publish(dirStart);
+  await Bun.write(join(dirStart, "evlog.config.ts"), "export default { service: 'demo' };\n");
+  let startErr: Error | undefined;
+  try {
+    await start(dirStart, 0);
+  } catch (e) {
+    startErr = e as Error;
+  }
+  expect(startErr).toBeDefined();
+  expect(startErr!.message).not.toContain("\n");
+  expect(startErr!.message).toContain("evlog.config.ts");
+  expect(startErr!.message).toContain("bun add evlog");
+
+  // Also fails at build time when evlog.config.ts exists with observability omitted
+  const dirCfg = await makeSite({
+    "evlog.config.ts": "export default { service: 'cfg-only' };\n",
+    "site.tsx": `
+      import type { Site } from ${bjImport};
+      export default {
+        meta: { title: "Cfg Only" },
+        pages: [{ path: "/", body: <main>hi</main> }],
+      } satisfies Site;
+    `,
+  });
+  expect(() => assertEvlogAvailable(dirCfg, undefined)).toThrow(/evlog\.config\.ts.*bun add evlog/);
+  let cfgBuildErr: Error | undefined;
+  try {
+    await publish(dirCfg);
+  } catch (e) {
+    cfgBuildErr = e as Error;
+  }
+  expect(cfgBuildErr).toBeDefined();
+  expect(cfgBuildErr!.message).toContain("evlog.config.ts");
+  expect(cfgBuildErr!.message).toContain("bun add evlog");
+});
+
+test("without evlog, server console errors redact URL credentials and inline secrets", async () => {
+  expect(redactError(new Error("connect postgres://root:hunter2secret@db/x failed"))).toContain(
+    "postgres://root:***@db/x",
+  );
+  expect(redactError(new Error("connect postgres://root:hunter2secret@db/x failed"))).not.toContain("hunter2secret");
+  expect(
+    redactText("postgres://root:hunter2secret@db/x Bearer secretToken123456 sk-proj-abc123456789012345"),
+  ).not.toMatch(/hunter2secret|secretToken123456|sk-proj-abc123456789012345/);
+
+  const dir = await makeSite({
+    "api/leak.ts": `
+      export function GET() {
+        throw new Error("db down: postgres://root:hunter2secret@db/x bearer Bearer secretToken123456 key sk-proj-abc123456789012345");
+      }
+    `,
+    "site.tsx": `
+      import type { Site } from ${bjImport};
+      export default {
+        meta: { title: "Redact Console" },
+        observability: true,
+        pages: [{ path: "/", body: <main>ok</main> }],
+      } satisfies Site;
+    `,
+  });
+  await publish(dir);
+  const captured: string[] = [];
+  const origErr = console.error;
+  console.error = (...args: unknown[]) => {
+    captured.push(args.map((a) => String(a)).join(" "));
+  };
+  const srv = await start(dir, 0);
+  try {
+    const res = await fetch(`${srv.url}api/leak`);
+    expect(res.status).toBe(500);
+  } finally {
+    await srv.stop();
+    console.error = origErr;
+  }
+  const joined = captured.join("\n");
+  expect(joined).toContain("postgres://root:***@db/x");
+  expect(joined).not.toContain("hunter2secret");
+  expect(joined).not.toContain("secretToken123456");
+  expect(joined).not.toContain("sk-proj-abc123456789012345");
+});
+
+test("real evlog integration runs in CI (optional peer + devDep): wide events, redaction, createError, and non-blocking drain", async () => {
+  const pkg = await Bun.file(join(repoRoot, "package.json")).json();
+  expect(pkg.peerDependencies?.evlog).toBeTruthy();
+  expect(pkg.peerDependenciesMeta?.evlog?.optional).toBe(true);
+  expect(pkg.devDependencies?.evlog).toBeTruthy();
+  expect(pkg.dependencies?.evlog).toBeUndefined();
+
+  const evlogPkgDir = join(repoRoot, "node_modules/evlog");
+  const events: Record<string, unknown>[] = [];
+  (globalThis as any).__bjRealEvlogEvents = events;
+
+  const dir = await makeSite({
+    "evlog.config.ts": `
+      export default {
+        service: "ci-evlog-site",
+        environment: "test",
+        pretty: false,
+        drain: (ctx: any) => {
+          (globalThis as any).__bjRealEvlogEvents.push(ctx.event);
+        },
+      };
+    `,
+    "api/order.ts": `
+      import { after, useLogger } from ${obsImport};
+      export async function POST(_req: Request, ctx: any) {
+        ctx.log.set({
+          order: { id: "ord_ci_1", tokenCount: 42 },
+          user: { apiKey: "zzTOPzz", secretary: "Alice" },
+          dbUrl: "postgres://root:hunter2secret@db/x",
+        });
+        after(async () => {
+          await Bun.sleep(5);
+          useLogger().set({ receiptSent: true });
+        });
+        return Response.json({ ok: true });
+      }
+    `,
+    "api/bad.ts": `
+      import { createError } from "evlog";
+      export function GET() {
+        throw createError({
+          status: 422,
+          message: "Invalid coupon",
+          why: "Coupon expired",
+          fix: "Use a current code",
+        });
+      }
+    `,
+    "site.tsx": `
+      import type { Site } from ${bjImport};
+      export default {
+        meta: { title: "Real Evlog CI" },
+        pages: [
+          { path: "/", body: <main>static home</main> },
+          {
+            path: "/live/",
+            mode: "live",
+            render: async (_p, ctx) => {
+              ctx.log.set({ section: "dashboard" });
+              return <main>live</main>;
+            },
+          },
+        ],
+      } satisfies Site;
+    `,
+  });
+  await mkdir(join(dir, "node_modules"), { recursive: true });
+  await symlink(evlogPkgDir, join(dir, "node_modules/evlog"), "junction");
+
+  await publish(dir);
+  const srv = await start(dir, 0);
+  try {
+    const rHome = await fetch(srv.url);
+    expect(rHome.status).toBe(200);
+    expect(rHome.headers.get("x-request-id")).toBeTruthy();
+
+    const rLive = await fetch(`${srv.url}live/`);
+    expect(rLive.status).toBe(200);
+
+    const rOrder = await fetch(`${srv.url}api/order`, { method: "POST" });
+    expect(rOrder.status).toBe(200);
+
+    const rBad = await fetch(`${srv.url}api/bad`);
+    expect(rBad.status).toBe(422);
+    const badJson = (await rBad.json()) as Record<string, unknown>;
+    expect(badJson.message).toBe("Invalid coupon");
+    expect(badJson.why).toBe("Coupon expired");
+    expect(badJson.fix).toBe("Use a current code");
+    expect(badJson.requestId).toBeTruthy();
+
+    await Bun.sleep(60);
+  } finally {
+    await srv.stop();
+    delete (globalThis as any).__bjRealEvlogEvents;
+  }
+
+  const orderEvt = events.find((e) => e.path === "/api/order");
+  expect(orderEvt).toBeDefined();
+  expect(orderEvt!.service).toBe("ci-evlog-site");
+  expect(orderEvt!.render).toBe("api");
+  const serialized = JSON.stringify(orderEvt);
+  expect(serialized).not.toContain("zzTOPzz");
+  expect(serialized).not.toContain("hunter2secret");
+  expect((orderEvt!.order as any)?.tokenCount).toBe(42);
+  expect((orderEvt!.user as any)?.secretary).toBe("Alice");
+
+  const liveEvt = events.find((e) => e.path === "/live/");
+  expect(liveEvt).toBeDefined();
+  expect(liveEvt!.section).toBe("dashboard");
+
+  const homeEvt = events.find((e) => e.path === "/");
+  expect(homeEvt).toBeDefined();
+  expect(homeEvt!.render).toBe("static");
+
+  // Slow/dead drain configured via Site.observability.drain never blocks HTTP responses
+  const dirSlow = await makeSite({
+    "site.tsx": `
+      import type { Site } from ${bjImport};
+      export default {
+        meta: { title: "Slow Drain" },
+        shutdownTimeoutMs: 250,
+        observability: {
+          pretty: false,
+          drain: () => new Promise(() => {}),
+        },
+        pages: [{ path: "/", mode: "live", render: () => <main>fast</main> }],
+      } satisfies Site;
+    `,
+  });
+  await mkdir(join(dirSlow, "node_modules"), { recursive: true });
+  await symlink(evlogPkgDir, join(dirSlow, "node_modules/evlog"), "junction");
+  await publish(dirSlow);
+  const srvSlow = await start(dirSlow, 0);
+  try {
+    const t0 = performance.now();
+    const res = await fetch(srvSlow.url);
+    expect(res.status).toBe(200);
+    expect(performance.now() - t0).toBeLessThan(1000);
+  } finally {
+    await srvSlow.stop();
+  }
 });

@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { hash } from "./cache";
@@ -1028,13 +1028,19 @@ export async function compile(
     },
   };
 
-  let telemetryUrl: string | undefined;
-  const clientOpt = typeof site.observability === "object" ? site.observability?.client : undefined;
-  if (clientOpt) {
-    const { buildTelemetry } = await import("./batteries/observability");
-    telemetryUrl = (await buildTelemetry(root, clientOpt, assets, bundle, bundleOptions, files, toLocalKey)).url;
-  }
-  const manifest: Manifest = { routes: {}, assets: {}, ...(telemetryUrl ? { telemetry: telemetryUrl } : {}) },
+  const obs = site.observability;
+  const telemetry =
+    obs || existsSync(root + "/evlog.config.ts") || existsSync(srcDir + "/evlog.config.ts")
+      ? await (await import("./batteries/observability")).buildTelemetry(
+          root,
+          obs,
+          assets,
+          bundle,
+          bundleOptions,
+          files,
+        )
+      : undefined;
+  const manifest: Manifest = { routes: {}, assets: {}, ...(telemetry && { telemetry }) },
     paths = new Map<string, number>(),
     shapes = new Map<string, string>(),
     ciShapes = new Map<string, string>(),

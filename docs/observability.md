@@ -20,7 +20,23 @@ export default {
 } satisfies Site;
 ```
 
-Without `evlog` installed, `observability: true` prints a short sanitized dev request line and errors (never bodies, headers, or query values) while keeping request IDs, `onError`, OpenTelemetry, `/healthz`, `/readyz`, graceful shutdown, and browser telemetry working.
+## What requires `evlog` vs. what works without it
+
+`evlog` is an **optional peer dependency** (`evlog` `^2.41.0`) — production installs of `bloodjet` do not pull it in unless you add it.
+
+- **Works without `evlog`:**
+  - `observability: true` (short sanitized dev request logs, `X-Request-Id`, and redacted server console errors)
+  - `observability.health` (`/healthz` and `/readyz` probes)
+  - `observability.onError` and `instrumentation.ts` (`register`, `onError`, `shutdown`)
+  - `observability.shutdown` (graceful drain and shutdown hooks)
+  - `observability.client` (browser errors + Core Web Vitals beacon)
+  - `observability.silent` (suppress dev request lines)
+  - OpenTelemetry (`@opentelemetry/api` spans, W3C `traceparent` propagation, `trackJob`)
+- **Requires `bun add evlog`:**
+  - `evlog.config.ts` (or `src/evlog.config.ts`)
+  - Any `evlog`-specific key in `Site.observability`: `drain`, `enrich`, `keep`, `include`, `exclude`, `routes`, `plugins`, `sampling`, `redact`, `pretty`, `service`, `environment`, `minLevel`, `stringify` (structured wide events, drains, sampling, and `evlog` redaction pipelines)
+
+If your site configures `evlog.config.ts` or any `evlog`-specific `Site.observability` key without `evlog` installed, `bloodjet build` and `bloodjet start` stop immediately with a single-line error naming the missing dependency and install command (`bun add evlog`), and `bloodjet dev` displays the same error in the dev error overlay.
 
 ## Wide events: `ctx.log` & `useLogger()`
 
@@ -45,6 +61,7 @@ Other Bloodjet batteries (`jobs`, `session`, `ratelimit`, `api-keys`, `cache`) a
 
 - Incoming `X-Request-Id` is validated against `/^[A-Za-z0-9._-]{1,128}$/` (else replaced with `Bun.randomUUIDv7()`), echoed on every response including `500`s.
 - With `evlog`, Bloodjet enables all built-in redaction rules (`secrets`, `email`, `creditCard`, `jwt`, `bearer`, `apiKeys`, `privateKey`, `urlPassword`, `ipv4`, `phone`, `iban`) plus SSN, provider API key (`sk-`, `ghp_`, `AKIA`, `xox*`, `AIza`), and ANSI/OSC/bidi log-injection stripping unless overridden via `redact`.
+- Without `evlog`, Bloodjet applies the same secret redaction (URL passwords like `postgres://user:pass@host/db`, Bearer tokens, PEM keys, provider API keys, SSNs, and inline `password=`/`token=`/`apiKey=`/`secret=` values) to its server console error output.
 - Structured `evlog` errors (`createError({ message, status, why, fix, link })`) return safe JSON `{ message, why, fix, link, status, requestId }` from `api/` endpoints and render `Why`/`Fix`/`Docs` on the dev error screen. Production never exposes internal messages or stack traces for unexpected errors.
 
 ## Error hook, OpenTelemetry, health, shutdown & browser vitals

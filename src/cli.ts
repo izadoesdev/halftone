@@ -57,11 +57,12 @@ function errorReason(message: string): string {
 async function main() {
   const argv = Bun.argv.slice(2);
   const wantJson = argv.includes("--json");
+  const isPlain = (m: string) => m.startsWith("Site.middleware covers static") || m.includes("Run: bun add evlog");
   const emitError = (label: string, error: unknown, reason: string, fix: string, where?: string, code = 1) => {
     const message = error instanceof Error ? error.message : String(error);
     if (wantJson) {
       console.log(JSON.stringify({ ok: false, reason, error: message, ...(where ? { where } : {}), fix }));
-    } else if (message.startsWith("Site.middleware covers static")) {
+    } else if (isPlain(message)) {
       console.error(message);
     } else {
       console.error(`${label}: ${message}${where ? `\n  Where: ${where}` : ""}\n  Fix: ${fix}`);
@@ -154,7 +155,7 @@ async function main() {
       command === "build" &&
       resolvedReason !== "port_in_use" &&
       !isBloodErr &&
-      !message.startsWith("Site.middleware covers static");
+      !isPlain(message);
     if (isBuildDiag) {
       console.error(redactCli(formatDevError(error, root)));
       process.exitCode = 1;

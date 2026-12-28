@@ -1,40 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ClientInfo } from "../shared/request-scope";
-import {
-  BUILTINS,
-  buildTelemetry,
-  childSpan,
-  cl,
-  clientIpOf,
-  createHealth,
-  devErrMeta,
-  devErrPrefix,
-  em,
-  endReqSpan,
-  extractEvlogError,
-  find1,
-  getEvlog,
-  getOtel,
-  isSensitiveKey,
-  JH,
-  jr,
-  KEYS,
-  mountServer,
-  pathnameOf,
-  RID,
-  race,
-  runDevFetch,
-  SSN,
-  STRIP,
-  scrubSensitiveKeys,
-  startReqSpan,
-  tids,
-  toE,
-  withId,
-  wrapStaticRoute,
-} from "./otel";
+import * as o from "./otel";
 
-export { buildTelemetry, extractEvlogError, isSensitiveKey, scrubSensitiveKeys };
+export {
+  assertEvlogAvailable,
+  buildTelemetry,
+  extractEvlogError,
+  isSensitiveKey,
+  redactText,
+  scrubSensitiveKeys,
+} from "./otel";
 
 type R = Record<string, unknown>;
 export type ErrorSource = "page" | "stream" | "action" | "api" | "middleware" | "job" | "revalidate" | "process";
@@ -84,7 +59,7 @@ let scrubEnabled = true;
 const scrubLogger = (log: RequestLogger) => {
   if (!scrubEnabled) return;
   const ctx = log.getContext?.();
-  if (ctx && typeof ctx === "object") log.set(scrubSensitiveKeys(ctx));
+  if (ctx && typeof ctx === "object") log.set(o.scrubSensitiveKeys(ctx));
 };
 
 export const noopLogger: RequestLogger = Object.freeze({
@@ -94,7 +69,7 @@ export const noopLogger: RequestLogger = Object.freeze({
   },
   error: (e) => {
     const c = als.getStore()?.ctx;
-    if (c) c.error = em(e);
+    if (c) c.error = o.em(e);
   },
   audit() {},
   fork: async (_: string, f: () => unknown) => {
@@ -114,12 +89,12 @@ const unit = async <T>(f: R, fn: () => T | Promise<T>, onE?: (e: unknown) => voi
     }
   }
   const log = ev.c.createRequestLogger(f);
-  log.set({ ...f, ...tids() });
+  log.set({ ...f, ...o.tids() });
   const go = async () => {
     try {
       return await fn();
     } catch (e) {
-      log.error(toE(e));
+      log.error(o.toE(e));
       onE?.(e);
       throw e;
     } finally {
@@ -140,17 +115,17 @@ export const after = (fn: () => unknown) => {
 };
 export const reportError = (e: unknown, c?: Partial<ErrorContext>) => {
   const r = als.getStore()?.rt ?? curRt;
-  r ? r.report(e, c) : console.error(em(e));
+  r ? r.report(e, c) : console.error(o.em(e));
 };
 export async function trackJob<T>(
   name: string,
   fn: () => T | Promise<T>,
   opts?: { traceparent?: string; links?: readonly string[] },
 ): Promise<T> {
-  const o = await getOtel();
+  const ot = await o.gOt();
   const r = als.getStore()?.rt ?? curRt;
   const body = () => unit({ job: name }, fn, (e) => r?.report(e, { source: "job", job: name }));
-  return o ? childSpan(o, `job ${name}`, { attrs: { "job.name": name }, ...opts }, body) : body();
+  return ot ? o.cSp(ot, `job ${name}`, { attrs: { "job.name": name }, ...opts }, body) : body();
 }
 
 export async function initObservability(
@@ -160,9 +135,10 @@ export async function initObservability(
   devReqs?: any[],
   resolveClient?: (req: Request, peerIp?: string) => ClientInfo,
 ) {
+  o.assertEvlogAvailable(root, raw);
   const cfg: ObservabilityConfig = typeof raw === "object" && raw ? raw : {};
-  const ip = find1(root, "instrumentation.ts");
-  const ep = find1(root, "evlog.config.ts");
+  const ip = o.f1(root, "instrumentation.ts");
+  const ep = o.f1(root, "evlog.config.ts");
   const instr = ip
     ? await (instrs.get(ip) ??
         (instrs.set(
@@ -178,8 +154,8 @@ export async function initObservability(
     : undefined;
   const [fcfg, evl, otel] = await Promise.all([
     ep ? import(ep).then((m) => m.default) : undefined,
-    getEvlog(root).then((e) => (ev = e)),
-    getOtel(root),
+    o.gEv(root).then((e) => (ev = e)),
+    o.gOt(root),
   ]);
   const hooks = [instr?.onError, cfg.onError].filter((h): h is OnErrorHook => typeof h === "function");
   const bg = new Set<Promise<void>>();
@@ -190,6 +166,7 @@ export async function initObservability(
   let staticSimple = false;
   let envFields: R = { service: "bloodjet", environment: mode === "dev" ? "development" : "production" };
   let store: any;
+  curSt = undefined;
   const merged: any = { ...fcfg, ...cfg };
   const redactOn = merged.redact !== false;
   scrubEnabled = redactOn;
@@ -206,9 +183,7 @@ export async function initObservability(
     : undefined;
 
   if (evl) {
-    const red = !redactOn
-      ? false
-      : { builtins: BUILTINS, ...merged.redact, patterns: [...(merged.redact?.patterns ?? []), SSN, KEYS, STRIP] };
+    const red = o.mkRed(merged.redact);
     envFields = {
       service: merged.service ?? "bloodjet",
       environment: merged.environment ?? (mode === "dev" ? "development" : "production"),
@@ -227,7 +202,7 @@ export async function initObservability(
       ...baseMw,
       enrich: async (c: any) => {
         if (userEnrich) await userEnrich(c);
-        if (redactOn) scrubSensitiveKeys(c.event);
+        if (redactOn) o.scrubSensitiveKeys(c.event);
         push?.(c.event);
       },
     };
@@ -258,7 +233,8 @@ export async function initObservability(
       s.seen.add(err);
     }
     const lc = s?.log.getContext();
-    const safeLc = lc && Object.keys(lc).length ? (redactOn ? scrubSensitiveKeys(structuredClone(lc)) : lc) : undefined;
+    const safeLc =
+      lc && Object.keys(lc).length ? (redactOn ? o.scrubSensitiveKeys(structuredClone(lc)) : lc) : undefined;
     const ctx: ErrorContext = {
       source: p?.source ?? "page",
       requestId: p?.requestId ?? s?.id,
@@ -266,25 +242,26 @@ export async function initObservability(
       path: p?.path ?? s?.path,
       route: p?.route ?? s?.route,
       ...(p?.job && { job: p.job }),
-      ...tids(s?.sp),
+      ...o.tids(s?.sp),
       ...(safeLc && { context: safeLc }),
       ...(p?.request && { request: p.request }),
     };
-    if (!evl) console.error(`[bloodjet] ${ctx.source} ${cl(ctx.path ?? "")} req=${ctx.requestId ?? "-"}: ${em(err)}`);
+    if (!evl)
+      console.error(`[bloodjet] ${ctx.source} ${o.cl(ctx.path ?? "")} req=${ctx.requestId ?? "-"}: ${o.em(err)}`);
     for (const h of hooks) {
       track(
         inHook.run(true, async () => {
           try {
             await h(err, ctx);
           } catch (e) {
-            console.error("[bloodjet] onError:", em(e));
+            console.error("[bloodjet] onError:", o.em(e));
           }
         }),
       );
     }
   };
 
-  const health = createHealth(cfg.health);
+  const health = o.mkH(cfg.health);
   const onProc = (e: unknown) => report(e, { source: "process" });
   if (mode === "prod") {
     process.on("unhandledRejection", onProc);
@@ -294,8 +271,8 @@ export async function initObservability(
   const rt = {
     health,
     report,
-    devErrMeta,
-    devErrPrefix,
+    devErrMeta: o.errM,
+    devErrPrefix: o.errP,
     getLogger: (): RequestLogger => als.getStore()?.log ?? noopLogger,
     setMeta(m: { route?: string; render?: RenderKind; cache?: CacheState }) {
       const s = als.getStore();
@@ -319,11 +296,11 @@ export async function initObservability(
       const p = s?.oc ?? otel?.context.active();
       return {
         runDefer: <T>(f: () => T): T =>
-          !s ? f() : inS(s, () => (otel && p ? childSpan(otel, "bloodjet.defer", { parent: p }, f) : f())),
+          !s ? f() : inS(s, () => (otel && p ? o.cSp(otel, "bloodjet.defer", { parent: p }, f) : f())),
         onDeferError: (e: unknown) => {
           if (!(req.signal?.aborted && e instanceof Error && e.name === "AbortError")) {
             inS(s, () => {
-              s?.log.error(toE(e));
+              s?.log.error(o.toE(e));
               report(e, { source: "stream", route: route ?? s?.route, request: req });
             });
           }
@@ -336,19 +313,19 @@ export async function initObservability(
       onErr?: (e: unknown, r: Request) => Response,
     ) {
       if (otel || (evl && !staticSimple)) return rt.wrap(fn, { route, render: "static" }, onErr);
-      return wrapStaticRoute(fn, route, onErr, {
+      return o.wrapSt(fn, route, onErr, [
         health,
         evl,
         mw,
         staticMw,
         envFields,
-        silent: !!merged.silent,
+        !!merged.silent,
         mode,
         resolveClient,
         push,
         track,
         report,
-      });
+      ]);
     },
     wrap<A extends unknown[]>(
       fn: (req: Request, ...a: A) => Response | Promise<Response>,
@@ -357,14 +334,13 @@ export async function initObservability(
     ) {
       return async (req: Request, ...a: A): Promise<Response> => {
         const t0 = performance.now();
-        const path = pathnameOf(req.url);
-        const rid = req.headers.get("x-request-id");
-        const id = rid && RID.test(rid) ? rid : Bun.randomUUIDv7();
-        const { sp, oc } = otel ? startReqSpan(otel, req, path, meta?.route) : { sp: undefined, oc: undefined };
+        const path = o.pOf(req.url);
+        const id = o.rId(req);
+        const { sp, oc } = otel ? o.reqSp(otel, req, path, meta?.route) : { sp: undefined, oc: undefined };
         const probe = !!health && (path === health.livePath || path === health.readyPath);
         const h = integ?.start({ req, path, id }, probe ? { ...mw, exclude: [path] } : mw);
         const log: RequestLogger = h?.logger ?? noopLogger;
-        const srv = a[0] && typeof (a[0] as any).requestIP === "function" ? (a[0] as Bun.Server<any>) : undefined;
+        const srv = (a[0] as any)?.requestIP ? (a[0] as Bun.Server<any>) : undefined;
         const sc = {
           id,
           method: req.method,
@@ -381,37 +357,37 @@ export async function initObservability(
           rt,
         };
         const end = (st: number, err?: unknown, ab = false) => {
-          const dur = Math.round((performance.now() - t0) * 100) / 100;
+          const d = o.dur(t0);
           const render: RenderKind = sc.render ?? (st >= 300 && st < 400 ? "redirect" : st >= 400 ? "error" : "static");
           const cache = sc.cache ?? (st === 304 || render === "static" ? "hit" : undefined);
-          const clientIp = clientIpOf(req, srv, resolveClient);
-          endReqSpan(sp, st, err);
+          const ip = o.ipOf(req, srv, resolveClient);
+          o.endSp(sp, st, err);
           const f = {
             ...(sc.route && { route: sc.route }),
             render,
             ...(cache && { cache }),
-            ...(clientIp && { ip: clientIp }),
+            ...(ip && { ip }),
             ...(ab && { aborted: true }),
-            ...tids(sp),
+            ...o.tids(sp),
           };
           if (!probe || st !== 200) {
             if (h && !h.skipped) {
               log.set(f);
               const done = h.finish(err !== undefined ? { status: st, error: err } : { status: st });
-              if (done && typeof done.then === "function") track(done.catch(() => {}));
+              if (done?.then) track(done.catch(() => {}));
             } else if (!evl) {
               const evt: R = {
                 timestamp: new Date().toISOString(),
                 method: req.method,
                 path,
                 status: st,
-                durationMs: dur,
+                durationMs: d,
                 requestId: id,
                 ...f,
                 ...sc.ctx,
               };
-              push?.(redactOn ? scrubSensitiveKeys(evt) : evt);
-              if (mode === "dev" && !cfg.silent) console.log(`${req.method} ${cl(path)} ${st} ${dur}ms req=${id}`);
+              push?.(redactOn ? o.scrubSensitiveKeys(evt) : evt);
+              if (mode === "dev" && !cfg.silent) console.log(`${req.method} ${o.cl(path)} ${st} ${d}ms req=${id}`);
             }
           }
           if (sc.after?.length) {
@@ -434,7 +410,7 @@ export async function initObservability(
         };
         return inS(sc, async () => {
           try {
-            const out = withId(await fn(req, ...a), id);
+            const out = o.wId(await fn(req, ...a), id);
             if (out.headers.has("X-Accel-Buffering") && out.body) {
               let done = false;
               const fin = (ab: boolean) => {
@@ -454,17 +430,17 @@ export async function initObservability(
             return out;
           } catch (err) {
             const api = sc.render === "api";
-            const ee = api ? extractEvlogError(err) : null;
+            const ee = api ? o.extractEvlogError(err) : null;
             const st = ee ? ee.status : 500;
             report(err, { source: api ? "api" : "page", request: req });
             end(st, err);
             if (api) {
-              return jr(ee ? { ...ee, requestId: id } : { error: "Internal Server Error", requestId: id }, st, {
-                ...JH,
+              return o.jr(ee ? { ...ee, requestId: id } : { error: "Internal Server Error", requestId: id }, st, {
+                ...o.JH,
                 "X-Request-Id": id,
               });
             }
-            if (onErr) return withId(onErr(err, req), id);
+            if (onErr) return o.wId(onErr(err, req), id);
             throw err;
           }
         });
@@ -477,20 +453,19 @@ export async function initObservability(
       native: boolean,
       onErr: () => Response,
       isProtected?: (p: string) => boolean,
-    ) => mountServer(rt, health, routes, fixed, all, native, onErr, isProtected),
+    ) => o.mount(rt, health, routes, fixed, all, native, onErr, isProtected),
     devFetch: (
       req: Request,
       p: string,
       fn: (r: Request) => Promise<Response | undefined>,
       err: (e: unknown) => Response,
-    ) => runDevFetch(rt, health, req, p, fn, err),
+    ) => o.devF(rt, health, req, p, fn, err),
     async flush() {
       while (bg.size) await Promise.all([...bg]);
     },
-    /** Final log drain & user shutdown hook — registered into core src/shutdown.ts (no own signal handlers). */
     shutdown(timeoutMs = 5_000) {
       return (stopping ??= (async () => {
-        await race(
+        await o.race(
           Promise.allSettled([
             rt.flush(),
             evl?.t.flushPendingDrains(timeoutMs),
@@ -505,7 +480,7 @@ export async function initObservability(
             try {
               await fn();
             } catch (e) {
-              console.error("[bloodjet] shutdown:", em(e));
+              console.error("[bloodjet] shutdown:", o.em(e));
             }
           }
         }
@@ -513,7 +488,7 @@ export async function initObservability(
           process.off("unhandledRejection", onProc);
           process.off("uncaughtException", onProc);
         }
-        if (curRt === rt) curRt = undefined;
+        if (curRt === rt) curRt = curSt = undefined;
       })());
     },
   };

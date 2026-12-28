@@ -34,10 +34,10 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     (config || hasObs(root)
       ? (obsPromise ??= import("./batteries/observability")
           .then((m) => m.initObservability(root, config, "dev", recentRequests))
-          .then((runtime) => {
-            devObs = runtime;
-            return runtime;
-          }))
+          .then(
+            (runtime) => ((devObs = runtime), runtime),
+            (err) => ((obsPromise = undefined), Promise.reject(err)),
+          ))
       : undefined);
   const site = devSite(
     root,

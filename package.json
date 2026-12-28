@@ -86,13 +86,17 @@
   "peerDependencies": {
     "preact": "^11.3.0",
     "sharp": "^0.35.0",
-    "@takumi-rs/core": ">=2.23.2 <2.25.0"
+    "@takumi-rs/core": ">=2.23.2 <2.25.0",
+    "evlog": "^2.41.0"
   },
   "peerDependenciesMeta": {
     "sharp": {
       "optional": true
     },
     "@takumi-rs/core": {
+      "optional": true
+    },
+    "evlog": {
       "optional": true
     }
   },
@@ -102,7 +106,8 @@
     "preact": "^11.3.0",
     "sharp": "0.35.6",
     "preact-render-to-string": "^6.8.4",
-    "@takumi-rs/core": "2.23.2"
+    "@takumi-rs/core": "2.23.2",
+    "evlog": "^2.41.0"
   },
   "dependencies": {
     "@prefresh/core": "1.5.11"

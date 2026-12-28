@@ -82,8 +82,11 @@ export const secretGuard = (): SecretGuard | undefined =>
   (globalThis as Record<symbol, SecretGuard | undefined>)[Symbol.for("bloodjet.secrets")];
 export function redactError(error: unknown): string {
   const g = secretGuard();
-  const text = error instanceof Error ? (error.stack ?? error.message) : String(error);
-  return g ? g.redact(text) : text;
+  const t = (error instanceof Error ? (error.stack ?? error.message) : String(error)).replace(
+    /([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:)[^@\s/]+@/gi,
+    "$1***@",
+  );
+  return g ? g.redact(t) : t;
 }
 
 /** @internal Tracks islands/enhancements registered at module import time for import-graph discovery. */
