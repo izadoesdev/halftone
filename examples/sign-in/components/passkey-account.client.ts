@@ -76,8 +76,8 @@ export default function mount(root: HTMLElement) {
         const body = (await verRes.json().catch(() => null)) as { message?: string } | null;
         throw new Error(body?.message ?? "Could not save passkey.");
       }
-      showStatus("Passkey added.");
       await refreshList();
+      showStatus("Passkey added.");
     } catch (err) {
       showStatus(passkeyErrorMessage(err));
     } finally {

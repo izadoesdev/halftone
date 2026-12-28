@@ -28,7 +28,7 @@ import {
   useSelectedLayoutSegments,
 } from "../src/navigation";
 
-const repoRoot = resolve(import.meta.dir, "..");
+const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
 const tmpDir = (name: string) => {
   const dir = resolve(import.meta.dir, `.nav-${name}-${Bun.randomUUIDv7()}`);
   mkdirSync(dir, { recursive: true });

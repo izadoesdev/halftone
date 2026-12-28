@@ -195,11 +195,12 @@ export async function buildTelemetry(
   if (!cc.url || !/^\/(?!\/)|^https?:\/\//i.test(cc.url)) {
     throw new Error("observability.client url must start with / or http(s)://");
   }
+  const vitals = JSON.stringify(`${import.meta.dir}/vitals.client.ts`);
   const b = await bundle(
     entry,
     assets,
     {
-      [entry]: `import { reportBrowser } from "${import.meta.dir}/vitals.client.ts"; reportBrowser(${JSON.stringify(cc)});`,
+      [entry]: `import { reportBrowser } from ${vitals}; reportBrowser(${JSON.stringify(cc)});`,
     },
     false,
     opts,
