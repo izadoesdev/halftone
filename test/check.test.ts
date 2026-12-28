@@ -506,3 +506,28 @@ test("bloodjet check accepts external https:// og:image when Site.origin is unse
   expect(report.issues.filter((i) => i.kind === "unusable-social-image")).toHaveLength(0);
   expect(report.errors).toBe(0);
 });
+
+test("bloodjet check warns when importing site.tsx creates a SQLite file at build time", async () => {
+  await write(
+    "site.tsx",
+    `import { Database } from "bun:sqlite";
+    import type { Site } from "bloodjet";
+    const db = new Database(import.meta.dir + "/eager.sqlite");
+    db.run("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)");
+    export default {
+      meta: { title: "DB", description: "DB" },
+      pages: [{ path: "/", meta: { title: "DB", description: "DB" }, body: <main><h1>DB</h1></main> }],
+    } satisfies Site;`,
+  );
+  const cli = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "check", "--json", root], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(cli.exitCode).toBe(0);
+  const report = JSON.parse(cli.stdout.toString());
+  const hit = report.issues.find((i: { kind: string }) => i.kind === "sqlite-at-build");
+  expect(hit).toBeDefined();
+  expect(hit.severity).toBe("warning");
+  expect(hit.detail).toContain("eager.sqlite");
+  expect(hit.fix).toContain("lazily");
+});

@@ -1,5 +1,5 @@
 import { importUserModule } from "../core/project-state";
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { errorPages } from "../core/constants";
 import { pageSources } from "../core/internal";
@@ -124,6 +124,33 @@ export function resolveSiteEntry(directory: string): {
 
 export const isExactLivePage = (s: Partial<Site>, p: Page) =>
   !!(p.render && !pageSources.has(p) && s.trailingSlash !== false && p.path !== "/" && !errorPages.has(p.path));
+
+const SQLITE_FILE_RE = /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i;
+const SQLITE_SKIP_DIRS = new Set(["node_modules", "dist", ".git"]);
+
+/** Snapshot SQLite files in project root and immediate subfolders (used by both build and check). */
+export function listSqliteFiles(root: string): Set<string> {
+  const out = new Set<string>();
+  try {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (entry.isFile() && SQLITE_FILE_RE.test(entry.name)) {
+        out.add(entry.name);
+      } else if (entry.isDirectory() && !entry.name.startsWith(".") && !SQLITE_SKIP_DIRS.has(entry.name)) {
+        for (const sub of readdirSync(resolve(root, entry.name), { withFileTypes: true })) {
+          if (sub.isFile() && SQLITE_FILE_RE.test(sub.name)) out.add(`${entry.name}/${sub.name}`);
+        }
+      }
+    }
+  } catch {
+    // Directory may not exist yet; ignore.
+  }
+  return out;
+}
+
+/** Return primary SQLite files created since `before` (ignoring -wal/-shm/-journal sidecars). */
+export function diffCreatedSqliteFiles(root: string, before: ReadonlySet<string>): string[] {
+  return [...listSqliteFiles(root)].filter((f) => !before.has(f) && !/-(?:wal|shm|journal)$/i.test(f)).sort();
+}
 
 export function assertValidSite(site: unknown, entry: string, allowOmittedPages = false): asserts site is Site {
   if (!site || typeof site !== "object") {

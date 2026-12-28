@@ -63,6 +63,7 @@ export interface CheckOptions {
   browser?: boolean;
   pages?: string[];
   shotsDir?: string;
+  sqliteBefore?: ReadonlySet<string>;
 }
 
 export interface CheckReport {

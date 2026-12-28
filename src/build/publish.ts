@@ -1,10 +1,9 @@
-import { readdirSync } from "node:fs";
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { errorOutputs, errorPages, manifestPath, type Files, type Manifest } from "../core/constants";
 import { filename } from "../routing/route-match";
 import { isPublicMiddleware } from "../routing/rules";
-import type { loadSite } from "../site/load";
+import { diffCreatedSqliteFiles, listSqliteFiles, type loadSite } from "../site/load";
 
 const STATIC_HOSTS = [
   ["BLOODJET_STATIC_HOST", "1"],
@@ -59,25 +58,6 @@ async function preservePrevAssets(root: string, prevDist: string, nextFiles: Fil
   } catch {
     // Previous-asset preservation is best-effort for deploy skew; never fail a completed build.
   }
-}
-
-const SQLITE_FILE_RE = /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i;
-
-function listSqliteFiles(root: string): Set<string> {
-  const out = new Set<string>();
-  try {
-    for (const entry of readdirSync(root, { withFileTypes: true })) {
-      if (entry.isFile() && SQLITE_FILE_RE.test(entry.name)) out.add(entry.name);
-      else if (entry.isDirectory() && entry.name === "data") {
-        for (const sub of readdirSync(resolve(root, "data"), { withFileTypes: true })) {
-          if (sub.isFile() && SQLITE_FILE_RE.test(sub.name)) out.add("data/" + sub.name);
-        }
-      }
-    }
-  } catch {
-    // Directory may not exist yet; ignore.
-  }
-  return out;
 }
 
 export async function publish(
@@ -231,9 +211,7 @@ export async function publish(
       const shown = relative(root, deploy.files?.[0] ?? deploy.outDir).replaceAll("\\", "/") || ".";
       console.log(`  Deploy target ${deploy.target} -> ${shown}`);
     }
-    const createdSqlite = [...listSqliteFiles(root)].filter(
-      (f) => !sqliteBefore.has(f) && !/-(?:wal|shm|journal)$/i.test(f),
-    );
+    const createdSqlite = diffCreatedSqliteFiles(root, sqliteBefore);
     if (createdSqlite.length) {
       console.warn(
         `Note: Created SQLite file (${createdSqlite.join(", ")}) during build. Open databases lazily inside handlers so read-only builds succeed.`,

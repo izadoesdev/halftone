@@ -4,7 +4,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { Site } from "../index";
 import { scanEndpoints } from "../routing/endpoints";
-import { loadSite } from "../site/load";
+import { diffCreatedSqliteFiles, listSqliteFiles, loadSite } from "../site/load";
 import { scanHtml } from "./html";
 import { runStaticSiteChecks } from "./rules";
 import {
@@ -154,6 +154,7 @@ function mergeBrowserIssues(staticIssues: CheckFinding[], browserIssues: CheckFi
 export async function auditSite(targetDir: string, options: CheckOptions = {}): Promise<CheckReport> {
   const started = performance.now();
   const root = resolve(targetDir);
+  const sqliteBefore = options.sqliteBefore ?? (isProjectDir(root) ? listSqliteFiles(root) : undefined);
   const target = await resolveCheckTarget(root, options);
   let distDir = target.distDir;
   let built: { distDir: string; files: Map<string, Blob>; cleanup: () => void } | undefined;
@@ -172,6 +173,20 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     const htmls: string[] = [];
     const issues: CheckFinding[] = [];
     const push: IssuePush = (issue) => issues.push({ sourceFile: target.sourceFile, ...issue });
+    if (sqliteBefore) {
+      const createdSqlite = diffCreatedSqliteFiles(root, sqliteBefore);
+      if (createdSqlite.length) {
+        push({
+          kind: "sqlite-at-build",
+          severity: "warning",
+          page: "/",
+          file: createdSqlite[0]!,
+          line: 1,
+          detail: `Created SQLite file (${createdSqlite.join(", ")}) during build.`,
+          fix: "Open databases lazily inside handlers so read-only builds succeed.",
+        });
+      }
+    }
 
     await walkDist({
       dir: distDir,
@@ -398,12 +413,13 @@ export async function runCheckCli(rawArgs: string[]) {
   const typeErrors: CheckFinding[] = [];
   let built: { distDir: string; files: Map<string, Blob>; cleanup: () => void } | undefined;
   let report: CheckReport;
+  const sqliteBefore = isProjectDir(absTarget) ? listSqliteFiles(absTarget) : undefined;
   try {
     if (isProjectDir(absTarget)) {
       built = await compileToTempDist(absTarget);
       typeErrors.push(...runProjectTypeCheck(absTarget));
     }
-    report = await auditSite(target, { ...options, distDir: built?.distDir, files: built?.files });
+    report = await auditSite(target, { ...options, distDir: built?.distDir, files: built?.files, sqliteBefore });
   } finally {
     built?.cleanup();
   }
