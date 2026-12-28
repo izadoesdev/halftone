@@ -91,6 +91,7 @@ test.skipIf(!hasPinnedBlood())(
       "site.tsx",
       `export default {
         style: "style.css",
+        inlineStyles: false,
         pages: [
           { path: "/", meta: { title: "Home" }, body: ${JSON.stringify(big)} },
           { path: "/work/", meta: { title: "Work" }, body: "Work page" },
