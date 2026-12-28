@@ -109,7 +109,7 @@ jobs:
               "forms-client": { files: ["src/client/forms-client.ts"], max: 3718 },
               session: { files: ["src/batteries/session.ts"], max: 14437 },
               draft: { files: ["src/batteries/draft.ts"], max: 1230 },
-              styles: { files: ["src/styles/styles.ts"], max: 32095 },
+              styles: { files: ["src/styles/index.ts","src/styles/discover.ts","src/styles/process.ts","src/styles/page-fonts.ts","src/styles/page-styles.ts"], max: 32095 },
               fonts: { files: ["src/styles/fonts.ts"], max: 17513 },
               deploy: { files: ["src/build/deploy.ts"], max: 11780 },
               "i18n": { files: ["src/batteries/i18n.ts"], max: 10238 },

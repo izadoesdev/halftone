@@ -425,7 +425,7 @@ async function bundle(
     }));
   } catch (error) {
     if (!code && root) {
-      throw (await import("../styles/styles")).formatCssBuildError(error, root);
+      throw (await import("../styles")).formatCssBuildError(error, root);
     }
     throw formatBuildError(error, root);
   }
@@ -453,7 +453,7 @@ async function bundle(
   }
   const files: Files = new Map();
   if (outputs.some((item) => item.path.endsWith(".css.map"))) {
-    await (await import("../styles/styles")).attachCssMapUrls(outputs, files, css, (path) => loc + path.slice(2));
+    await (await import("../styles")).attachCssMapUrls(outputs, files, css, (path) => loc + path.slice(2));
   } else {
     for (const o of outputs) {
       if (css && o.path.endsWith(".css") && o.path !== css) continue;
@@ -569,7 +569,7 @@ export const createBuildCache = () => ({
   pageInputs: new Set<string>(),
   importScan: new Map<string, string[]>(),
   publicFiles: new Map<string, Blob>(),
-  styles: undefined as import("../styles/styles").StyleCache | undefined,
+  styles: undefined as import("../styles").StyleCache | undefined,
   routeTypesKey: "",
   routeTypesFastKey: "",
   layoutTreeVersion: -1,
@@ -743,8 +743,8 @@ export async function compile(
     if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new Error(`${k} must be a non-negative integer`);
   const budget = site.limits?.js;
   const publicDefines = site.env?.publicDefines();
-  let stylesModulePromise: Promise<typeof import("../styles/styles")> | undefined;
-  const loadStyles = () => (stylesModulePromise ??= import("../styles/styles"));
+  let stylesModulePromise: Promise<typeof import("../styles")> | undefined;
+  const loadStyles = () => (stylesModulePromise ??= import("../styles"));
   let styleCache = before?.styles;
   const getStyleCache = async () => {
     if (!styleCache) styleCache = (await loadStyles()).createStyleCache();
@@ -770,7 +770,7 @@ export async function compile(
   const ignoredCssUrlRe = /^(?:\/|#|\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/;
   const createCssPlugin = (
     usedTailwind: TailwindTracker,
-    cssAssets: import("../styles/styles").CssAssetTracker,
+    cssAssets: import("../styles").CssAssetTracker,
     publicPrefix: string,
     localPrefix: string,
   ): Bun.BunPlugin => ({
@@ -832,7 +832,7 @@ export async function compile(
       const old = reusable && before.bundles.get(key);
       const staleTailwind = Boolean(old && old.tailwind && updates.length > 0);
       const usedTailwind: TailwindTracker = { value: false, deps: new Set() };
-      const cssAssets: import("../styles/styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
+      const cssAssets: import("../styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
       const useDevRefresh = Boolean(clients && runtime);
       const plugins = [
         createCssPlugin(
@@ -948,7 +948,7 @@ export async function compile(
       /(?:from|import)\s+["']\./.test(entrySource),
   );
   const unmeasuredFonts = new Map<string, string>();
-  let pageStyles: Awaited<ReturnType<typeof import("../styles/styles").createPageStyles>> | null = null;
+  let pageStyles: Awaited<ReturnType<typeof import("../styles").createPageStyles>> | null = null;
   const initPageStyles = async () => {
     const styleCache = await getStyleCache();
     return (await loadStyles()).createPageStyles({
@@ -1468,7 +1468,7 @@ export async function compile(
       const nav = !!site.navigation;
       const byKey = new Map<string, string[]>();
       const sharedTw: TailwindTracker = { value: false, deps: new Set() };
-      const sharedCssAssets: import("../styles/styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
+      const sharedCssAssets: import("../styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
       const sharedOpts: BundleOptions = {
         ...bundleOptions,
         plugins: [createCssPlugin(sharedTw, sharedCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
@@ -1835,7 +1835,7 @@ export async function compile(
         next?.bundles.set(cacheKey, cachedIslands);
       } else {
         const islandTw: TailwindTracker = { value: false, deps: new Set() };
-        const islandCssAssets: import("../styles/styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
+        const islandCssAssets: import("../styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
         const islandOpts: BundleOptions = {
           ...bundleOptions,
           plugins: [createCssPlugin(islandTw, islandCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],

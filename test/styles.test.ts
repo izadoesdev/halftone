@@ -18,7 +18,7 @@ import { dev } from "../src/dev/dev-server";
 import { extractFontMetrics, googleFont, localFont, resolveFont } from "../src/styles/fonts";
 import { auditSite } from "../src/check/check";
 import { start } from "../src/server/serve";
-import { darkModeHead, escapeInlineCss, extractCandidates, validateCssSyntax } from "../src/styles/styles";
+import { darkModeHead, escapeInlineCss, extractCandidates, validateCssSyntax } from "../src/styles";
 
 const REPO = resolve(import.meta.dir, "..");
 const HANKEN = resolve(REPO, "example/public/hanken.woff2");
@@ -548,7 +548,7 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
         "-e",
         `import { compile } from ${JSON.stringify(resolve(REPO, "src/build/build.tsx"))};
          await compile(${JSON.stringify(dir)});
-         const loaded = Object.keys(require.cache).filter((k) => /src\\/(?:fonts|styles)\\.ts$/.test(k));
+         const loaded = Object.keys(require.cache).filter((k) => /src\\/styles\\/(?:fonts|index|discover|process|page-fonts|page-styles)\\.ts$/.test(k));
          console.log(JSON.stringify(loaded));`,
       ],
       { stdout: "pipe", stderr: "pipe" },
@@ -1129,7 +1129,7 @@ test("first-paint defaults: inline <=8KB gz CSS, fetchpriority=low, CSP & soft-n
 }, 30000);
 
 test("Tailwind stylesheets import package CSS through the style condition, style field, subpaths and linked packages", async () => {
-  const { resolveCssImport } = await import("../src/styles/styles");
+  const { resolveCssImport } = await import("../src/styles");
   const root = join(import.meta.dir, ".css-pkg-" + Bun.randomUUIDv7());
   const pkg = async (dir: string, manifest: object, ...files: string[]) => {
     await Bun.write(join(root, dir, "package.json"), JSON.stringify(manifest));

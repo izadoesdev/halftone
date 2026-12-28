@@ -27,7 +27,7 @@ import type { OgConfig, OgPageConfig, OgRenderer } from "./render/og";
 import type { Metadata, WebManifest } from "./seo/seo";
 import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./seo/sitemaps";
 import type { FontSpec } from "./styles/fonts";
-import type { DarkModeOption } from "./styles/styles";
+import type { DarkModeOption } from "./styles";
 import type { CacheStore } from "./core/cache-store";
 import type { ImageLayout } from "./images/images";
 import type { ImageLoader, ImageRouteOptions } from "./images/image-route";
