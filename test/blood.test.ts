@@ -133,12 +133,16 @@ test.skipIf(!hasPinnedBlood())(
       ["/", { headers: { "Accept-Encoding": "*;q=0" } }],
       ["/", { method: "HEAD", headers: { "Accept-Encoding": "br" } }],
       ["/", { method: "POST" }],
+      ["/", { method: "POST", headers: { Accept: "text/html" } }],
       ["/work?from=home", {}],
       ["/work?", {}],
       [cssPath, { headers: { "Accept-Encoding": "br, gzip" } }],
       ["/data.txt", { headers: { Range: "bytes=2-6" } }],
       ["/data.txt", { headers: { Range: "bytes=999-" } }],
       ["/missing/", { headers: { "Accept-Encoding": "br, gzip" } }],
+      ["/missing/", { headers: { Accept: "application/json" } }],
+      ["/missing/", { headers: { Accept: "text/html;q=0.1, text/plain" } }],
+      ["/missing/", { method: "HEAD", headers: { Accept: "text/plain" } }],
     ] as [string, BunFetchRequestInit][]) {
       const a = await req(bunServer.url, path, init);
       const b = await req(bloodServer.url, path, init);
@@ -201,6 +205,27 @@ test.skipIf(!hasPinnedBlood())(
     }
   },
   // The first run downloads the locked Blood packages and compiles the server.
+  60_000,
+);
+
+test.skipIf(!hasPinnedBlood())(
+  "Blood negotiates built-in 404s for browsers and wildcard clients",
+  async () => {
+    await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Home" }, body: "Home" }] }');
+    await publish(root);
+    using server = await startBlood(root, 0);
+    for (const [accept, type] of [
+      ["*/*", "text/plain"],
+      ["text/html, */*;q=0.8", "text/html"],
+      ["text/html;q=0, */*", "text/plain"],
+    ]) {
+      const res = await fetch(new URL("/absent/", server.url), { headers: { accept } });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-type")).toContain(type);
+      expect(res.headers.get("vary")).toContain("Accept");
+      await res.arrayBuffer();
+    }
+  },
   60_000,
 );
 

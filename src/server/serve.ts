@@ -621,7 +621,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
       )
     : undefined;
   const fallback = (req: Request) =>
-    serve404 && acceptsErrorHtml(req.headers.get("accept")) ? serve404(req) : status(notFound, req)!;
+    serve404 && acceptsErrorHtml(req.headers.get("accept"), status.authored404)
+      ? serve404(req)
+      : status(notFound, req)!;
   const dynamic = registerDynamicRoutes(
     allRoutes,
     useNativeRoutes,

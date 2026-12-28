@@ -15,12 +15,15 @@ const plain = {
   500: "Internal Server Error",
 };
 
+export const isAuthoredStatus = (page?: string | Blob) =>
+  typeof page === "string" && !page.includes("data-default-status");
+
 export function statusResponse(
   status: ErrorStatus,
   req?: Request,
   page?: string | Blob,
   localAssetPrefix?: string,
-  authored = typeof page === "string" && !page.includes("data-default-status"),
+  authored = isAuthoredStatus(page),
 ) {
   const html = !req || acceptsErrorHtml(req.headers.get("accept"), authored);
   const headers = html
@@ -53,10 +56,7 @@ export function buildStatusResponder(
   };
 }
 
-export async function loadStatusResponder(
-  read: (path: string) => Blob | undefined,
-  inMemory = false,
-): Promise<StatusResponder> {
+export async function loadStatusResponder(read: (path: string) => Blob | undefined, inMemory = false) {
   const pages = new Map<string, string>();
   await Promise.all(
     [401, 403, 404].map(async (status) => {
@@ -65,5 +65,10 @@ export async function loadStatusResponder(
       if (file && (inMemory ? file.size > 0 : await (file as Bun.BunFile).exists())) pages.set(path, await file.text());
     }),
   );
-  return buildStatusResponder((path) => pages.get(path));
+  return Object.assign(
+    buildStatusResponder((path) => pages.get(path)),
+    {
+      authored404: isAuthoredStatus(pages.get("/404.html")),
+    },
+  );
 }

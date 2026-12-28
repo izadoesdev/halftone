@@ -145,13 +145,23 @@ fn RouteTable.has_with_slash(t: RouteTable, path: [u8]) -> bool {
     }
 }
 
+@derive(std.Json)
+struct Index {
+    rows: Vec<Row>,
+    authored: bool,
+    method_html: str,
+}
+
 pub struct Site {
+    authored: bool,
+    method_html: str,
     table: RouteTable,
     trailing_slash: bool = true,
 }
 
 pub fn load(index_path: str) -> Site needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let rows: Vec<Row> = std.json.decode(std.sys.Fs.read_text(index_path)?)?
+    let index: Index = std.json.decode(std.sys.Fs.read_text(index_path)?)?
+    let rows = index.rows
     let keys: Vec<std.bytes.Bytes> = Vec.with_capacity(rows.len())
     let values: Vec<Asset> = Vec.with_capacity(rows.len())
     let fallback: u64 = EMPTY_SLOT
@@ -205,7 +215,7 @@ pub fn load(index_path: str) -> Site needs { std.sys.Fs } fails { std.sys.IoErro
             values.push(move a)
         }
     }
-    Site { table: RouteTable.build(move keys, move values, fallback) }
+    Site { table: RouteTable.build(move keys, move values, fallback), authored: index.authored, method_html: index.method_html }
 }
 
 fn parse_ipv4(host: str) -> u32 fails { std.Malformed } {
@@ -302,6 +312,41 @@ fn parse_q_millis(s: str) -> i64 {
     val
 }
 
+struct Weighted {
+    name: str,
+    q: i64,
+}
+
+fn weighted(part: str) -> Weighted {
+    let semi: u64 = part.len()
+    let j: u64 = 0
+    while j < part.len() {
+        if part.byte(j) == 59u8 { semi = j; break }
+        j = j + 1
+    }
+    let name = part[0..semi].trim().lower()
+    let q: i64 = 1000
+    if semi < part.len() {
+        let p_idx = semi + 1
+        while p_idx < part.len() {
+            let p_start = p_idx
+            while p_idx < part.len() && part.byte(p_idx) != 59u8 { p_idx = p_idx + 1 }
+            let param = part[p_start..p_idx].trim()
+            if p_idx < part.len() { p_idx = p_idx + 1 }
+            if param.len() >= 2 && (param.byte(0) == 113u8 || param.byte(0) == 81u8) {
+                let eq: u64 = 1
+                while eq < param.len() && (param.byte(eq) == 32u8 || param.byte(eq) == 9u8) { eq = eq + 1 }
+                if eq < param.len() && param.byte(eq) == 61u8 {
+                    let parsed = parse_q_millis(param[eq + 1..param.len()].trim())
+                    q = parsed
+                    break
+                }
+            }
+        }
+    }
+    Weighted { name, q }
+}
+
 pub fn choose(a: Asset, header: str) -> Option<u64> {
     if header.len() == 0 || header == "identity" { return .Some(0) }
     if header == "br, gzip" || header == "gzip, deflate, br" || header == "gzip, deflate, br, zstd" || header == "br" {
@@ -327,32 +372,9 @@ pub fn choose(a: Asset, header: str) -> Option<u64> {
         if i < len { i = i + 1 }
         if part.len() == 0 { continue }
 
-        let semi: u64 = part.len()
-        let j: u64 = 0
-        while j < part.len() {
-            if part.byte(j) == 59u8 { semi = j; break }
-            j = j + 1
-        }
-        let name = part[0..semi].trim().lower()
-        let q: i64 = 1000
-        if semi < part.len() {
-            let p_idx = semi + 1
-            while p_idx < part.len() {
-                let p_start = p_idx
-                while p_idx < part.len() && part.byte(p_idx) != 59u8 { p_idx = p_idx + 1 }
-                let param = part[p_start..p_idx].trim()
-                if p_idx < part.len() { p_idx = p_idx + 1 }
-                if param.len() >= 2 && (param.byte(0) == 113u8 || param.byte(0) == 81u8) {
-                    let eq: u64 = 1
-                    while eq < param.len() && (param.byte(eq) == 32u8 || param.byte(eq) == 9u8) { eq = eq + 1 }
-                    if eq < param.len() && param.byte(eq) == 61u8 {
-                        let parsed = parse_q_millis(param[eq + 1..param.len()].trim())
-                        q = if parsed < 0 { 0 } else { parsed }
-                        break
-                    }
-                }
-            }
-        }
+        let token = weighted(part)
+        let name = token.name
+        let q = if token.q < 0 { 0 } else { token.q }
         if name == "br" { br_q = q }
         else if name == "gzip" { gz_q = q }
         else if name == "identity" { id_q = q }
@@ -422,7 +444,7 @@ fn scan_headers(rx: [u8], span: std.bytes.Span) -> ScannedHeaders {
     out
 }
 
-fn collect_all_ae(rx: [u8], span: std.bytes.Span) -> str {
+fn collect_header(rx: [u8], span: std.bytes.Span, name: str) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
     let pos = span.off.to_u64()
     let limit = pos + span.len.to_u64()
@@ -437,7 +459,7 @@ fn collect_all_ae(rx: [u8], span: std.bytes.Span) -> str {
         if pos < limit && rx[pos] == 13u8 { pos = pos + 1 }
         if pos < limit && rx[pos] == 10u8 { pos = pos + 1 }
         if colon >= line_end { continue }
-        if colon - line_start == 15 && eq_ci_bytes(rx, line_start, 15, "accept-encoding") {
+        if colon - line_start == name.len() && eq_ci_bytes(rx, line_start, name.len(), name) {
             let v0 = colon + 1
             while v0 < line_end && (rx[v0] == 32u8 || rx[v0] == 9u8) { v0 = v0 + 1 }
             let v1 = line_end
@@ -463,15 +485,45 @@ fn empty(mut tx: std.bytes.Bytes, status: str, headers: str, date: [u8], close: 
     tx.push_str("Content-Length: 0\r\n\r\n")
 }
 
-fn plain_missing(mut tx: std.bytes.Bytes, head: bool, date: [u8], close: bool) {
-    begin(mut tx, "404 Not Found", date, close)
-    tx.push_str("Cache-Control: no-store\r\nContent-Type: text/plain;charset=utf-8\r\nContent-Length: 14\r\n\r\n")
-    if !head { tx.push_str("Page not found") }
+// Match acceptsErrorHtml without parsing media ranges on successful asset requests.
+fn error_html(header: str, authored: bool) -> bool {
+    let html: i64 = -1
+    let text: i64 = -1
+    let wildcard: i64 = -1
+    let plain: i64 = 0
+    let md: i64 = -1
+    let start: u64 = 0
+    for i in 0..=header.len() {
+        if i < header.len() && header.byte(i) != 44u8 { continue }
+        let token = weighted(header[start..i].trim())
+        start = i + 1
+        let name = token.name
+        let q = token.q
+        if q < 0 { continue }
+        if name == "text/html" || name == "application/xhtml+xml" {
+            if html != 0 && (q == 0 || q > html) { html = q }
+        } else if name == "text/plain" || name == "application/json" {
+            if q > plain { plain = q }
+        } else if name == "text/markdown" || name == "text/x-markdown" {
+            if md != 0 && (q == 0 || q > md) { md = q }
+        } else if name == "text/*" {
+            if text != 0 && (q == 0 || q > text) { text = q }
+        } else if name == "*/*" {
+            if wildcard != 0 && (q == 0 || q > wildcard) { wildcard = q }
+        }
+    }
+    if html < 0 { return authored && plain == 0 && text != 0 && (text > 0 || wildcard != 0) }
+    html > 0 && html >= plain && html >= md
+}
+
+fn plain_error(mut tx: std.bytes.Bytes, body: str, head: bool) {
+    tx.push_str("Cache-Control: no-store\r\nVary: Accept\r\nX-Content-Type-Options: nosniff\r\nContent-Type: text/plain;charset=utf-8\r\nContent-Length: ${body.len()}\r\n\r\n")
+    if !head { tx.push_str(body) }
 }
 
 fn reply_with_scanned(a: Asset, head: http.RequestHead, scanned: ScannedHeaders, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
     let ae = if scanned.ae_multi {
-        collect_all_ae(rx, head.headers)
+        collect_header(rx, head.headers, "accept-encoding")
     } else if scanned.ae_len > 0 {
         http.text(rx, scanned.ae_off, scanned.ae_off + scanned.ae_len) catch { _ => "" }
     } else {
@@ -544,7 +596,13 @@ impl http.Handler for Site {
     fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
     fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         if !(req.head.method is .Get | .Head) {
-            empty(mut tx, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", date, close)
+            begin(mut tx, "405 Method Not Allowed", date, close)
+            tx.push_str("Allow: GET, HEAD\r\n")
+            if error_html(collect_header(rx, req.head.headers, "accept"), false) {
+                tx.push_str(h.method_html)
+            } else {
+                plain_error(mut tx, "Method Not Allowed", false)
+            }
             return
         }
         let path = http.path_bytes(rx, req.head)
@@ -561,11 +619,12 @@ impl http.Handler for Site {
             empty(mut tx, "308 Permanent Redirect", "Location: $path_str/$query\r\n", date, close)
             return
         }
-        if h.table.fallback != EMPTY_SLOT {
+        if h.table.fallback != EMPTY_SLOT && error_html(collect_header(rx, req.head.headers, "accept"), h.authored) {
             let scanned = scan_headers(rx, req.head.headers)
             reply_with_scanned(h.table.values[h.table.fallback], req.head, scanned, rx, date, close, mut tx)
         } else {
-            plain_missing(mut tx, req.head.method is .Head, date, close)
+            begin(mut tx, "404 Not Found", date, close)
+            plain_error(mut tx, "Page not found", req.head.method is .Head)
         }
     }
 }

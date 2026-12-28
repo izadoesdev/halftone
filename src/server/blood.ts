@@ -3,6 +3,7 @@ import { chmod, copyFile, lstat, mkdir, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { crc32 } from "node:zlib";
+import { isAuthoredStatus, statusResponse } from "./status";
 import { hash } from "../core/cache";
 import { asset, fileHeaders, httpCache, prepare } from "../http/delivery";
 import { scanEndpoints } from "../routing/endpoints";
@@ -91,6 +92,7 @@ async function prepareBloodSite(root: string): Promise<{ indexPath: string; hybr
   }
   await prepare(root, distFiles);
 
+  let authored = false;
   const cache = httpCache(root),
     distEntries = [...distFiles.entries()],
     rows = new Array(distEntries.length);
@@ -101,12 +103,9 @@ async function prepareBloodSite(root: string): Promise<{ indexPath: string; hybr
       digest = hash(raw);
     const missing = name === "404.html",
       path = missing ? "" : key.replace(/\/index\.html$/, "/");
-    const serve = await asset(
-      cache,
-      blob,
-      fileHeaders(key, config.localAssetPrefix, missing ? "no-store" : "no-cache"),
-      missing ? 404 : 200,
-    );
+    if (missing) authored = isAuthoredStatus(new TextDecoder().decode(raw));
+    const headers = fileHeaders(key, config.localAssetPrefix, missing ? "no-store" : "no-cache");
+    const serve = await asset(cache, blob, missing ? { ...headers, Vary: "Accept" } : headers, missing ? 404 : 200);
     const variants = [];
     for (const encoding of ["identity", "br", "gzip"]) {
       const res = serve(new Request("http://localhost/", { headers: { "Accept-Encoding": encoding } }));
@@ -138,7 +137,11 @@ async function prepareBloodSite(root: string): Promise<{ indexPath: string; hybr
     indexPath = bloodDir + "/index.json",
     temp = `${indexPath}.${Bun.randomUUIDv7()}`;
   await mkdir(bloodDir, { recursive: true });
-  await Bun.write(temp, JSON.stringify(rows));
+  const method = statusResponse(405);
+  const html = await method.text();
+  const headers = Array.from(method.headers, ([k, v]) => `${k}: ${v}\r\n`).join("");
+  const method_html = `${headers}Content-Length: ${Buffer.byteLength(html)}\r\n\r\n${html}`;
+  await Bun.write(temp, JSON.stringify({ rows, authored, method_html }));
   await rename(temp, indexPath);
   return { indexPath, hybrid };
 }
