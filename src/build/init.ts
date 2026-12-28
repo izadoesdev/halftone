@@ -4,7 +4,7 @@ import { version } from "../../package.json";
 import { resolveInstallSpec } from "../core/source";
 
 const TEMPLATES_DIR = resolve(import.meta.dir, "../../templates");
-const STARTER_FILES = ["site.tsx", "counter.tsx", "style.css", "mark.svg"] as const;
+const STARTER_FILES = ["site.tsx", "boost.ts", "engine.svg", "style.css", "mark.png"] as const;
 const GITIGNORE = "node_modules/\ndist/\n.bloodjet-cache/\n.bloodjet-*/\n";
 const TSCONFIG =
   JSON.stringify(
@@ -90,7 +90,7 @@ export async function init(directory: string, options?: { agentsOnly?: boolean; 
     type: "module",
     scripts: { dev: "bloodjet dev", build: "bloodjet build", start: "bloodjet start", check: "bloodjet check" },
     dependencies: { bloodjet: resolveInstallSpec(), preact: "^11.3.0" },
-    devDependencies: { "@types/bun": "^1.4.5" },
+    devDependencies: { "@types/bun": "^1.5.0" },
   };
 
   await Promise.all([

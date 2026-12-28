@@ -664,8 +664,11 @@ test("bloodjet init scaffolds a buildable site and refuses non-empty directories
     await rm(plain, { force: true, recursive: true });
   }
   using server = await start(target, 0);
-  expect(await (await fetch(server.url)).text()).toContain("Hello from Bloodjet");
-  const missing = await fetch(new URL("/missing/", server.url));
+  const home = await (await fetch(server.url)).text();
+  expect(home).toContain("<output>");
+  expect(home).toContain('type="module"');
+  expect((await fetch(new URL("/index.md", server.url))).ok).toBeTrue();
+  const missing = await fetch(new URL("/missing/", server.url), { headers: { Accept: "text/html" } });
   expect(missing.status).toBe(404);
   expect(await missing.text()).not.toContain('type="module"');
 }, 25_000);

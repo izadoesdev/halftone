@@ -206,6 +206,9 @@ export async function publish(
     );
   } else {
     console.log(`Bloodjet built ${pages} pages and ${assets} assets in ${durationMs} ms`);
+    if (!site.origin && site.sitemap !== false && !files.has("/sitemap.xml")) {
+      console.log("Set Site.origin to your public URL to generate sitemap.xml and link it from robots.txt.");
+    }
     if (protectedStatic.length) {
       console.log(
         `Note: Site.middleware protects static page(s) in dist/ (${protectedStatic.join(", ")}); ` +
