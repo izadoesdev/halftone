@@ -561,7 +561,7 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
       const subPath = safeNorm(rest);
       if (prefix === "as-needed" && pathLoc === defaultLocale) {
         return prefetch
-          ? { locale: pathLoc, pathname: subPath, status: 204 }
+          ? { locale: pathLoc, pathname: subPath, status: prefetchStatus }
           : redir(pathLoc, subPath, subPath, 307, true);
       }
       if (pathname.split("/")[1] !== pathLoc.toLowerCase()) {

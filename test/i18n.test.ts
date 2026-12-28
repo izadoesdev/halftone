@@ -700,3 +700,12 @@ test("unused feature guarantee: site without bloodjet/i18n never loads src/i18n.
   expect(proc.exitCode).toBe(0);
   expect(proc.stdout.toString().trim()).toBe("0");
 });
+
+test("switching back to the default language answers a browser preload with 425, so the click still navigates", () => {
+  const i18n = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en", prefix: "as-needed" });
+  const resolve = (headers: Record<string, string>) =>
+    i18n.resolve(new Request("https://x.test" + i18n.href("en", "/pricing/", { switch: true }), { headers }));
+  expect(resolve({ "sec-purpose": "prefetch" }).status).toBe(425);
+  expect(resolve({ "x-bloodjet-prefetch": "1" }).status).toBe(204);
+  expect(resolve({})).toMatchObject({ status: 307, redirect: "/pricing/", setCookie: true });
+});
