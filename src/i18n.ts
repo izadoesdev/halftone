@@ -407,7 +407,6 @@ function createCatalogStore<L extends string, M extends Catalog>(
   return { t, load };
 }
 
-/** Configure path or domain i18n, typed messages, RTL, SEO alternates, and crawler-safe middleware. */
 export interface I18nInstance<L extends string, M extends Catalog = Catalog> {
   readonly locales: readonly L[];
   readonly defaultLocale: L;
@@ -422,6 +421,7 @@ export interface I18nInstance<L extends string, M extends Catalog = Catalog> {
   pages(specs: LocalizedPage<L, M>[]): Page[];
   rewrites(paths: readonly string[]): RewriteRule[];
 }
+/** Configure path or domain i18n, typed messages, RTL, SEO alternates, and crawler-safe middleware. */
 export function createI18n<const L extends string, const D extends L, const Ms extends Partial<Record<L, Catalog>>>(
   config: Omit<I18nConfig<L, Catalog>, "defaultLocale" | "messages"> & {
     defaultLocale: D;

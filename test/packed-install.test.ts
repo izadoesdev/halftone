@@ -135,14 +135,9 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   const inst = runCmd([process.execPath, "install"], installDir);
   expect(inst.exitCode, inst.stderr.toString()).toBe(0);
 
-  const binName = process.platform === "win32" ? "bloodjet.cmd" : "bloodjet";
-  const bjBin = join(installDir, "node_modules", ".bin", binName);
-  const runBin = (args: string[], cwd: string, env?: Record<string, string>) =>
-    process.platform === "win32" ? runCmd(["cmd", "/c", bjBin, ...args], cwd, env) : runCmd([bjBin, ...args], cwd, env);
-
   // 2. Scaffold starter via packed `bloodjet init`, install from tarball, and run check/build/dev/start.
   const starterDir = join(base, "starter");
-  const initRes = runBin(["init", starterDir], base);
+  const initRes = runCmd([process.execPath, "run", "bloodjet", "init", starterDir], installDir);
   expect(initRes.exitCode, initRes.stderr.toString()).toBe(0);
   const starterPkgPath = join(starterDir, "package.json");
   const starterPkg = JSON.parse(readFileSync(starterPkgPath, "utf8"));
@@ -154,23 +149,18 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   const starterCheck = runCmd([process.execPath, "check"], starterDir);
   expect(starterCheck.exitCode, starterCheck.stdout.toString() + starterCheck.stderr.toString()).toBe(0);
 
-  const starterBin = join(starterDir, "node_modules", ".bin", binName);
-  const runStarterBin = (args: string[], env?: Record<string, string>) =>
-    process.platform === "win32"
-      ? runCmd(["cmd", "/c", starterBin, ...args], starterDir, env)
-      : runCmd([starterBin, ...args], starterDir, env);
+  const starterCli = [process.execPath, join(starterDir, "node_modules", "bloodjet", "src", "cli.ts")];
 
-  const bjBuildRes = runStarterBin(["build"]);
+  const bjBuildRes = runCmd([...starterCli, "build"], starterDir);
   expect(bjBuildRes.exitCode, bjBuildRes.stdout.toString() + bjBuildRes.stderr.toString()).toBe(0);
   expect(existsSync(join(starterDir, "dist", "index.html"))).toBe(true);
 
-  const bjCheckRes = runStarterBin(["check"]);
+  const bjCheckRes = runCmd([...starterCli, "check"], starterDir);
   expect(bjCheckRes.exitCode, bjCheckRes.stdout.toString() + bjCheckRes.stderr.toString()).toBe(0);
 
   // dev + edit + clean stop from packed install
   const devPort = freePort();
-  const devCmd = process.platform === "win32" ? ["cmd", "/c", starterBin, "dev"] : [starterBin, "dev"];
-  const devProc = Bun.spawn(devCmd, {
+  const devProc = Bun.spawn([...starterCli, "dev"], {
     cwd: starterDir,
     env: { ...process.env, PORT: String(devPort), HOST: "127.0.0.1" },
     stdout: "pipe",
@@ -199,8 +189,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
 
   // start + HTTP verify + clean stop from packed install
   const startPort = freePort();
-  const startCmd = process.platform === "win32" ? ["cmd", "/c", starterBin, "start"] : [starterBin, "start"];
-  const startProc = Bun.spawn(startCmd, {
+  const startProc = Bun.spawn([...starterCli, "start"], {
     cwd: starterDir,
     env: { ...process.env, PORT: String(startPort), HOST: "127.0.0.1" },
     stdout: "pipe",

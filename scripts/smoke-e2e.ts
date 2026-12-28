@@ -19,14 +19,15 @@ const appDir = join(tmp, "app");
 mkdirSync(packDir, { recursive: true });
 mkdirSync(toolDir, { recursive: true });
 
-function runBin(binPath: string, args: string[], cwd: string, env?: Record<string, string>) {
-  const cmd = process.platform === "win32" ? ["cmd", "/c", binPath, ...args] : [binPath, ...args];
-  return Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+const installedCli = (dir: string) => [process.execPath, join(dir, "node_modules", "bloodjet", "src", "cli.ts")];
+
+function runCli(dir: string, args: string[]) {
+  return Bun.spawnSync([...installedCli(dir), ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
 }
 
-function spawnBin(binPath: string, args: string[], cwd: string, env?: Record<string, string>) {
-  const cmd = process.platform === "win32" ? ["cmd", "/c", binPath, ...args] : [binPath, ...args];
-  return Bun.spawn(cmd, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+function spawnCli(dir: string, args: string[], env: Record<string, string>) {
+  const cmd = [...installedCli(dir), ...args];
+  return Bun.spawn(cmd, { cwd: dir, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
 }
 
 function freePort(): number {
@@ -76,11 +77,13 @@ try {
   );
   const toolInst = Bun.spawnSync([process.execPath, "install"], { cwd: toolDir, stdout: "pipe", stderr: "pipe" });
   if (toolInst.exitCode !== 0) throw new Error(`tool install failed: ${toolInst.stderr.toString()}`);
-  const binName = process.platform === "win32" ? "bloodjet.cmd" : "bloodjet";
-  const toolBin = join(toolDir, "node_modules", ".bin", binName);
 
   // 1. Packed `bloodjet init` + install default dependencies only
-  const init = runBin(toolBin, ["init", appDir], tmp);
+  const init = Bun.spawnSync([process.execPath, "run", "bloodjet", "init", appDir], {
+    cwd: toolDir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   if (init.exitCode !== 0) {
     throw new Error(`init failed (${init.exitCode}): ${init.stderr.toString()}\n${init.stdout.toString()}`);
   }
@@ -91,7 +94,6 @@ try {
   if (inst.exitCode !== 0) {
     throw new Error(`install failed (${inst.exitCode}): ${inst.stderr.toString()}`);
   }
-  const appBin = join(appDir, "node_modules", ".bin", binName);
 
   // 1b. Type-check starter AND every public export from the packed install (bun check)
   const exportSpecs = Object.keys(pkgJson.exports).map((k) => (k === "." ? "bloodjet" : `bloodjet/${k.slice(2)}`));
@@ -131,7 +133,7 @@ export default {
 
   // 2. Packed `bloodjet dev` + one edit + clean stop
   const devPort = freePort();
-  const devProc = spawnBin(appBin, ["dev"], appDir, { PORT: String(devPort), HOST: "127.0.0.1" });
+  const devProc = spawnCli(appDir, ["dev"], { PORT: String(devPort), HOST: "127.0.0.1" });
   try {
     const v1 = await waitForOk(`http://127.0.0.1:${devPort}/`, devProc);
     if (!v1.includes("SMOKE_V1")) throw new Error(`dev initial HTML missing SMOKE_V1: ${v1.slice(0, 200)}`);
@@ -152,11 +154,11 @@ export default {
   }
 
   // 3. Packed `bloodjet build` + `bloodjet check`
-  const build = runBin(appBin, ["build"], appDir);
+  const build = runCli(appDir, ["build"]);
   if (build.exitCode !== 0) {
     throw new Error(`build failed (${build.exitCode}): ${build.stderr.toString()}\n${build.stdout.toString()}`);
   }
-  const bjCheck = runBin(appBin, ["check"], appDir);
+  const bjCheck = runCli(appDir, ["check"]);
   if (bjCheck.exitCode !== 0) {
     throw new Error(
       `bloodjet check failed (${bjCheck.exitCode}): ${bjCheck.stderr.toString()}\n${bjCheck.stdout.toString()}`,
@@ -165,7 +167,7 @@ export default {
 
   // 4. Packed `bloodjet start` + static, live, and api requests + clean stop
   const startPort = freePort();
-  const startProc = spawnBin(appBin, ["start"], appDir, { PORT: String(startPort), HOST: "127.0.0.1" });
+  const startProc = spawnCli(appDir, ["start"], { PORT: String(startPort), HOST: "127.0.0.1" });
   try {
     const staticHtml = await waitForOk(`http://127.0.0.1:${startPort}/`, startProc);
     if (!staticHtml.includes("SMOKE_V2_EDITED")) throw new Error("start static / missing SMOKE_V2_EDITED");
