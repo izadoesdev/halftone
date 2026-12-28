@@ -1,6 +1,6 @@
 import { h, type ComponentChildren, type JSX } from "preact";
 import { redirect, type Context, type StatusSymbol } from "./index";
-import { checkOrigin, isOriginChecked, type OriginCheckOptions } from "./origin";
+import { checkOrigin, isOriginChecked, markOriginChecked, type OriginCheckOptions } from "./origin";
 import { getRequestScope, isSharedRender } from "./shared/request-scope";
 
 export { checkOrigin, type OriginCheckOptions };
@@ -51,8 +51,8 @@ export interface FormProps extends Omit<JSX.IntrinsicElements["form"], "method">
 }
 
 type Payload =
-  | { kind: "form"; entries: [string, unknown][]; values: FormValues; meta: Record<string, string> }
-  | { kind: "json"; value: unknown };
+  | { kind: "form"; entries: [string, unknown][]; values: FormValues; meta: Record<string, string>; raw?: Blob }
+  | { kind: "json"; value: unknown; raw?: Blob };
 type Replay = { status: number; location: string };
 type TokenSlot = { exp: number; pending?: Promise<Replay | null>; outcome?: Replay };
 
@@ -218,7 +218,7 @@ async function readPayload(req: Request, opts?: ActionOptions): Promise<Payload 
     if (json) {
       const raw = JSON.parse(await blob.text());
       const bad = safeJson(raw);
-      return bad ? err(400, [bad]) : payloadCache.set(req, { kind: "json", value: raw }).get(req)!;
+      return bad ? err(400, [bad]) : payloadCache.set(req, { kind: "json", value: raw, raw: blob }).get(req)!;
     }
     const fd = await new Response(blob, { headers: { "content-type": ct } }).formData();
     const entries: [string, unknown][] = [];
@@ -233,7 +233,7 @@ async function readPayload(req: Request, opts?: ActionOptions): Promise<Payload 
           def(values, k, add(has(values, k) ? values[k] : undefined, v));
       }
     }
-    return payloadCache.set(req, { kind: "form", entries, values, meta }).get(req)!;
+    return payloadCache.set(req, { kind: "form", entries, values, meta, raw: blob }).get(req)!;
   } catch {
     return err(400, [json ? "Invalid JSON" : "Invalid form"]);
   }
@@ -410,6 +410,14 @@ export function formAction(schemaOrHandler: any, handlerOrOpts?: any, maybeOpts?
   return runAction(schemaOrHandler, handlerOrOpts, maybeOpts, true);
 }
 
+function replayRequest(req: Request, p: Payload): Request {
+  const next = new Request(req.url, { method: req.method, headers: req.headers, body: p.raw });
+  p.raw = undefined;
+  payloadCache.set(next, p);
+  if (isOriginChecked(req)) markOriginChecked(next);
+  return next;
+}
+
 export function actions<M extends Record<string, (req: Request, ctx: Context) => any>>(map: M, opts?: ActionOptions) {
   const keys = Object.keys(map).filter((k) => !BAD.has(k));
   const list = keys.join(", ");
@@ -417,9 +425,11 @@ export function actions<M extends Record<string, (req: Request, ctx: Context) =>
     if (!originOk(req, opts)) return err(403, ["Forbidden origin"]);
     let name = new URL(req.url).searchParams.get("_action") ?? "";
     let values: FormValues = {};
+    let parsed: Payload | undefined;
     if (!name) {
       const p = await readPayload(req, opts);
       if (isFail(p)) return p;
+      parsed = p;
       if (p.kind === "form") {
         name = p.meta._action ?? "";
         values = p.values;
@@ -432,8 +442,9 @@ export function actions<M extends Record<string, (req: Request, ctx: Context) =>
         : "No actions configured.";
       return err(400, [msg], {}, values);
     }
-    actionNames.set(req, name);
-    const out = await map[name]!(req, ctx);
+    const callReq = parsed ? replayRequest(req, parsed) : req;
+    actionNames.set(callReq, name);
+    const out = await map[name]!(callReq, ctx);
     return out && typeof out === "object" && !(out instanceof Response) && "ok" in out ? { ...out, action: name } : out;
   };
 }
