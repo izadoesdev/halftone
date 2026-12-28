@@ -15,8 +15,14 @@ const plain = {
   500: "Internal Server Error",
 };
 
-export function statusResponse(status: ErrorStatus, req?: Request, page?: string | Blob, localAssetPrefix?: string) {
-  const html = !req || acceptsErrorHtml(req.headers.get("accept"));
+export function statusResponse(
+  status: ErrorStatus,
+  req?: Request,
+  page?: string | Blob,
+  localAssetPrefix?: string,
+  authored = typeof page === "string" && !page.includes("data-default-status"),
+) {
+  const html = !req || acceptsErrorHtml(req.headers.get("accept"), authored);
   const headers = html
     ? fileHeaders("/" + status + ".html", localAssetPrefix, "no-store")
     : { ...NO_STORE, "Content-Type": "text/plain;charset=utf-8" };
@@ -32,15 +38,17 @@ export function buildStatusResponder(
   read: (path: string) => Blob | string | undefined,
   localAssetPrefix?: string,
   request?: Request,
+  pages?: readonly { path: string }[],
 ): StatusResponder {
   return (reply, req) => {
     const status = reply === notFound ? 404 : reply === unauthorized ? 401 : reply === forbidden ? 403 : undefined;
     if (!status) return;
     const scope = getRequestScope();
     const page = read("/" + status + ".html");
-    const response = statusResponse(status, req ?? request ?? scope?.request, page, localAssetPrefix);
+    const authored = pages?.some((p) => p.path === "/" + status);
+    const response = statusResponse(status, req ?? request ?? scope?.request, page, localAssetPrefix, authored);
     if (scope?.caching || !scope?.request)
-      shared.set(response, (visitor) => statusResponse(status, visitor, page, localAssetPrefix));
+      shared.set(response, (visitor) => statusResponse(status, visitor, page, localAssetPrefix, authored));
     return response;
   };
 }

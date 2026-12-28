@@ -22,8 +22,6 @@ type Appearance = {
   name?: string;
   home?: string;
   signIn?: string;
-  css?: string;
-  shell?: string;
 };
 
 const arrow =
@@ -31,20 +29,18 @@ const arrow =
 const escape = Bun.escapeHTML;
 
 // Only build-time information belongs here. The retry link resolves against the current document.
-export function errorPage(status: ErrorStatus, appearance: Appearance = {}, retry = false) {
-  const { lang = "en", dir, name, home = "/", signIn, css = "", shell } = appearance;
+export function errorContent(status: ErrorStatus, appearance: Appearance = {}, retry = false) {
+  const { lang = "en", dir, home = "/", signIn } = appearance;
   const ar = /^ar(?:-|$)/i.test(lang);
   const [title, help] = (ar ? arabic : english)[status];
   const login = status === 401 && signIn;
   const label = login ? (ar ? "تسجيل الدخول" : "Sign in") : ar ? "العودة إلى الرئيسية" : "Back to home";
   const again = status === 500 && retry ? `<a data-retry href="">${ar ? "حاول مرة أخرى" : "Try again"}</a>` : "";
   const split = !ar && status === 401 ? title.lastIndexOf(" ") : title.indexOf(" ");
-  const content = `<div id="status-page" lang="${ar ? "ar" : "en"}"><h1>${title.slice(0, split)}<br>${title.slice(split + 1)}<sup dir="ltr">${status}</sup></h1><div><p>${help}</p><div>${again}<a href="${escape(login || home)}">${again || login ? "" : arrow}${label}</a></div></div></div>`;
-  const body = shell?.replace("{{status}}", () => content) ?? `<main>${content}</main>`;
-  return `<!doctype html><html lang="${escape(lang)}"${dir ? ` dir="${escape(dir)}"` : ""}><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><link rel="icon" href="data:,"><title>${title}${name ? " · " + escape(name) : ""}</title><style>
+  const content = `<h1>${title.slice(0, split)}<br>${title.slice(split + 1)}<sup dir="ltr">${status}</sup></h1><div><p>${help}</p><div>${again}<a href="${escape(login || home)}">${again || login ? "" : arrow}${label}</a></div></div>`;
+  const css = `
 :where(html){color-scheme:light dark;color:light-dark(#202423,#f0f1ed);background:light-dark(#fafaf8,#151818);font:18px/1.55 system-ui,sans-serif}
 :where(body){margin:0;min-height:100svh;display:flex;flex-direction:column;overflow-wrap:anywhere}
-</style>${css}<style>
 body>main:only-child{margin-block:auto}
 #status-page{width:min(84vw,100%,1000px);box-sizing:border-box;margin:clamp(1rem,7vh,7rem) auto;text-align:start}
 #status-page h1{margin:0;font-size:clamp(2rem,9vw,136px);line-height:${ar ? "1.2" : "1"};letter-spacing:${ar ? "normal" : "-.04em"};font-weight:500}
@@ -60,5 +56,12 @@ ${dir === "rtl" ? "#status-page svg{transform:scaleX(-1)}" : ""}
 @media(max-width:760px){#status-page h1{font-size:${status === 405 || status === 500 ? "11vw" : "14vw"}}#status-page>div{align-items:start;flex-direction:column}}
 @media(min-width:600px) and (max-height:540px){#status-page{margin-block:1rem}#status-page h1{font-size:12vh}#status-page>div{flex-direction:row;align-items:center;gap:.5em}#status-page p{max-width:55%}}
 @media(prefers-reduced-motion:no-preference){#status-page a{transition:opacity .2s}}
-</style><body>${body}</body></html>`;
+`;
+  return { title, content, css, language: ar ? "ar" : "en" };
+}
+
+export function errorPage(status: ErrorStatus, appearance: Appearance = {}, retry = false) {
+  const { lang = "en", dir, name } = appearance;
+  const { title, content, css, language } = errorContent(status, appearance, retry);
+  return `<!doctype html><html lang="${escape(lang)}"${dir ? ` dir="${escape(dir)}"` : ""}><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><link rel="icon" href="data:,"><title>${title}${name ? " · " + escape(name) : ""}</title><style>${css}</style><body><main><div id="status-page" data-default-status="" lang="${language}">${content}</div></main></body></html>`;
 }

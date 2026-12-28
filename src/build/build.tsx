@@ -1,4 +1,4 @@
-import { emitErrorPages } from "./error-pages";
+import { defaultErrors } from "./error-pages";
 import { collectLoadedCssModules, loadBuiltCssModules } from "../styles/loaded-css";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -604,12 +604,24 @@ export async function compile(
   verifyPublicCollisions();
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
+  const defaults = defaultErrors(site, config, fileRoutes?.rootLayout);
+  const statusBuild = { ...build, prefetchRules: "" };
+  const authored = new Set(validatedPages.map(({ output }) => output));
+  for (const page of defaults.pages) {
+    const output = page.path + ".html";
+    if (!authored.has(output)) validatedPages.push({ page, output });
+  }
+  if (!authored.has("/500.html")) files.set("/500.html", defaults.standalone(500));
+  let warned = false;
   const buildPage = async (entry: ValidatedPage) => {
     try {
-      await renderValidatedPage(entry, loadedSite, out, build, toLocalKey);
+      const generated = errorOutputs.has(entry.output) && !authored.has(entry.output);
+      await renderValidatedPage(entry, loadedSite, out, generated ? statusBuild : build, toLocalKey);
     } catch (error) {
       if (!errorOutputs.has(entry.output)) throw error;
-      console.warn("Unable to render " + entry.page.path + ". Using the built-in error page.", error);
+      if (!warned) console.warn("Unable to render the error layout. Using standalone error pages.", error);
+      warned = true;
+      files.set(entry.output, defaults.standalone(Number(entry.page.path.slice(1)) as 401 | 403 | 404 | 500));
     }
   };
   const processPageMarkdown = createMarkdownProcessor(
@@ -652,12 +664,6 @@ export async function compile(
         pageStyles ? (p, h, u) => pageStyles!.verifyPageCss(p, h, u) : undefined,
       );
     }
-    const errorStyles = pageStyles
-      ? (await pageStyles.forPage({ path: "/404", body: null }, site.layout ? [site.layout] : [], "")).order([])
-      : site.style
-        ? await bundler.link(resolveStyle(site.style as string))
-        : [];
-    await emitErrorPages(site, config, files, errorStyles, toLocalKey, Boolean(cache));
     pruneInlinedCss();
     if (!validatedPages.some((v) => v.output === "/index.html")) throw new Error("The site needs a home page at /");
     await emitRouteTypes();
@@ -687,6 +693,8 @@ export async function compile(
       ]),
     );
     if (report || site.limits?.js !== undefined || (!cache && site.limits?.transfer !== undefined)) {
+      // The site's budgets apply to pages it declares, including its own error pages.
+      for (const output of errorOutputs) if (!authored.has(output)) out.paths.delete(output);
       await reportBuild(
         root,
         new Map([...files, ...out.patterns]),
@@ -724,7 +732,7 @@ export async function compile(
   };
 
   // Step 5: Render pages (lazy dev path or full build — same steps)
-  if (useLazy) {
+  if (useLazy && (fileRoutes?.lazy || authored.has("/index.html"))) {
     const lazy = await createLazyBuild(
       priorityPaths!,
       loadedSite,

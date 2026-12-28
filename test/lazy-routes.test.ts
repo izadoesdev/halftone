@@ -250,9 +250,10 @@ test("lazy routes/: unloaded pages, API routes, dynamic/catch-all, nested layout
     expect(authed.status).toBe(200);
     expect(await authed.text()).toContain("SecretMember");
     // Custom 404 error page
-    const plain = await fetch(base + "/app/nope-missing");
-    expect(plain.status).toBe(404);
-    expect(plain.headers.get("content-type")).toStartWith("text/plain");
+    const wildcard = await fetch(base + "/app/nope-missing", { headers: { Accept: "*/*" } });
+    expect(wildcard.status).toBe(404);
+    expect(wildcard.headers.get("content-type")).toStartWith("text/html");
+    expect(await wildcard.text()).toContain("Custom404");
     const miss = await fetch(base + "/app/nope-missing", { headers: { Accept: "text/html" } });
     expect(miss.status).toBe(404);
     expect(await miss.text()).toContain("Custom404");

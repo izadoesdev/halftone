@@ -42,6 +42,7 @@ export interface LazyFileRoutes {
 }
 
 export interface CompiledFileRoutes {
+  rootLayout?: Layout;
   pages: Page[];
   endpoints: FileEndpoint[];
   manifest: RouteManifest;
@@ -249,7 +250,7 @@ async function createLazyCompiledRoutes(
     return { pages: addedPages, endpoints: addedEndpoints };
   };
 
-  await compiler.getScope(scan.rootNode);
+  const root = await compiler.getScope(scan.rootNode);
   const initNodes: DirectoryNode[] = [];
   for (const path of priorityPaths) {
     for (const node of matchScanNodes(scan, path, errorPages).nodes) {
@@ -263,6 +264,7 @@ async function createLazyCompiledRoutes(
     endpoints,
     modeReasons,
     manifest,
+    rootLayout: root.scope.layouts[0]?.component,
     scan,
     lazy: {
       remainingCount: () => pendingTemplate.length - compiledNodes.size,
@@ -349,6 +351,7 @@ export async function compileFileRoutes(
     pages,
     endpoints,
     modeReasons: out.modeReasons,
+    rootLayout: (await compiler.getScope(scan.rootNode)).scope.layouts[0]?.component,
     manifest: { version: 1, basePath, trailingSlash, routes: out.routes, layouts, errorPages: out.errorPages },
   };
 }

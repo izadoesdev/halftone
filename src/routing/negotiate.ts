@@ -33,10 +33,11 @@ export function negotiateAccept(accept: string | null): "markdown" | "html" {
   return mdQ >= (htmlQ ?? textQ ?? anyQ ?? 0) ? "markdown" : "html";
 }
 
-// Wildcard clients (including curl) get a short text response.
-export function acceptsErrorHtml(accept: string | null) {
-  if (!accept) return false;
-  const { htmlQ, mdQ, plainQ } = acceptQuality(accept);
+// Explicitly authored pages keep their normal HTML response for wildcard clients.
+export function acceptsErrorHtml(accept: string | null, authored = false) {
+  if (!accept) return authored;
+  const { htmlQ, mdQ, plainQ, textQ, anyQ } = acceptQuality(accept);
+  if (authored && htmlQ === undefined) return plainQ === 0 && (textQ ?? anyQ ?? 1) > 0;
   return !!htmlQ && htmlQ >= Math.max(mdQ ?? 0, plainQ);
 }
 

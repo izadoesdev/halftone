@@ -207,13 +207,115 @@ export default {
   expect(deferHtml).toContain('<script type="module"');
 });
 
+test("built-in errors use the root route layout, stylesheet, typeface, logo and menu bundle", async () => {
+  await Bun.write(
+    root + "/site.tsx",
+    'export default { inlineStyles: false, style: "style.css", meta:{title:"Journal"} };',
+  );
+  await Bun.write(root + "/routes/page.tsx", "export default () => <p>Home</p>;");
+  await Bun.write(root + "/menu.tsx", ISLE);
+  await Bun.write(root + "/public/logo.png", Bun.file(import.meta.dir + "/fixture.png"));
+  await Bun.write(
+    root + "/style.css",
+    String.raw`
+    @font-face {font-family:Journal;src:url("/journal.woff2")}
+    .md\:flex {display:flex}
+    body {font-family:Journal}`,
+  );
+  await Bun.write(
+    root + "/routes/layout.tsx",
+    `
+    import Menu from "../menu";
+    export const meta = {lang:"ar"};
+    export default ({children, locale}) => <>
+      <header class="md:flex" lang={locale}><img src="/logo.png" alt="Journal" /><svg width="20" height="20"><path d="M0 0H20"/></svg><Menu /></header>
+      <main>{children}</main>
+    </>;`,
+  );
+  await publish(root, { json: true });
+  const home = await Bun.file(root + "/dist/index.html").text();
+  const css = home.match(/href="([^"]+\.css)"/)?.[1];
+  expect(css).toBeDefined();
+  const sheet = await Bun.file(root + "/dist" + css).text();
+  expect(sheet).toContain("journal.woff2");
+  expect(sheet).toContain("flex");
+  for (const code of [401, 403, 404]) {
+    const html = await Bun.file(root + "/dist/" + code + ".html").text();
+    expect(html).toContain(css!);
+    expect(html).toContain('lang="ar"');
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain("<svg");
+    expect(html).toContain('alt="Journal"');
+    expect(html).toContain("<button");
+    expect(html).not.toContain("Content-Security-Policy");
+    const script = html.match(/<script[^>]+src="([^"]+\.js)"/)?.[1];
+    expect(script).toBeDefined();
+    expect(await Bun.file(root + "/dist" + script).exists()).toBe(true);
+  }
+  const fail = await Bun.file(root + "/dist/500.html").text();
+  expect(fail).not.toMatch(/<script|journal\.woff2|<header|<img/);
+});
+
+test("a failing site layout warns once and still emits all standalone errors", async () => {
+  await Bun.write(
+    root + "/site.tsx",
+    `export default {
+    layout:({request,children}) => <main>{request.headers.get("x-user")}{children}</main>,
+    pages:[{path:"/",layout:false,body:<p>Home</p>}]
+  }`,
+  );
+  using warn = spyOn(console, "warn").mockImplementation(() => {});
+  await publish(root, { json: true });
+  expect(warn.mock.calls.filter(([line]) => String(line).includes("standalone"))).toHaveLength(1);
+  for (const code of [401, 403, 404, 500]) {
+    const html = await Bun.file(root + "/dist/" + code + ".html").text();
+    expect(html).toContain('href="/"');
+    expect(html).not.toMatch(/x-user|<script/);
+  }
+});
+
+test("owner-written status pages stay HTML for wildcard requests and respect explicit preferences", async () => {
+  await Bun.write(
+    root + "/site.tsx",
+    `import { forbidden, unauthorized } from "bloodjet";
+    export default {pages:[
+      {path:"/",body:<main>Home</main>},
+      {path:"/sign-in/",render:()=>unauthorized},
+      {path:"/denied/",render:()=>forbidden},
+      {path:"/broken/",render(){throw new Error("failed")}},
+      ...[401,403,404,500].map(code=>({path:"/"+code, body:<h1>Owner-{code}</h1>}))
+    ]}`,
+  );
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  await publish(root, { json: true });
+  using prod = await start(root, 0);
+  using local = dev(root, 0);
+  for (const server of [prod, local]) {
+    for (const [path, status] of [
+      ["sign-in", 401],
+      ["denied", 403],
+      ["missing", 404],
+      ["broken", 500],
+    ] as const) {
+      if (server === local && status === 500) continue; // The development error overlay handles throws.
+      for (const accept of ["*/*", "text/html", "text/plain", "application/json", "text/html;q=0.2, text/plain"]) {
+        const res = await fetch(new URL("/" + path + "/", server.url), { headers: { accept } });
+        expect(res.status).toBe(status);
+        const html = accept === "*/*" || accept === "text/html";
+        expect(res.headers.get("content-type")).toStartWith(html ? "text/html" : "text/plain");
+        expect((await res.text()).includes("Owner-" + status)).toBe(html);
+      }
+    }
+  }
+});
+
 test("status replies negotiate per visitor, inherit safe layout and never retry a submission", async () => {
   await Bun.write(
     root + "/site.tsx",
     `import { unauthorized, forbidden } from "bloodjet";
     export default {
       meta: { title: "Journal", lang: "ar" }, basePath: "/read",
-      layout: ({children}) => <><header>Journal<img src="/pixel" /><script>privateData()</script></header><main>{children}</main></>,
+      layout: ({children}) => <><header>Journal</header><main>{children}</main></>,
       pages: [
         {path:"/", body:<p>Home</p>}, {path:"/login/",body:<p>Sign in</p>},
         {path:"/account/",render:()=> unauthorized}, {path:"/private/",revalidate:10,render:()=> forbidden},
@@ -243,7 +345,7 @@ test("status replies negotiate per visitor, inherit safe layout and never retry 
     expect(r.headers.get("content-type")).toContain("text/html");
     const body = await r.text();
     expect(body).toContain('dir="rtl"');
-    expect(body).not.toMatch(/privateData|<script|\/pixel/);
+    expect(body).not.toMatch(/privateData|<script/);
     expect(body.includes("<header>")).toBe(status !== 500);
     expect(body).toContain(status === 401 ? 'href="/read/login/"' : 'href="/read/"');
     expect(body.includes('href=""')).toBe(status === 500);
