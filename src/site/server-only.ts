@@ -19,7 +19,7 @@ const deny = (p: string, by?: string): never => {
 const conv = (p: string, r: string) => !/(?:^|\/)node_modules\//.test(p) && CONV.test(rel(p, r));
 
 export const assertServerOnly = () => {
-  if ((process as any).browser || (typeof window !== "undefined" && typeof Bun === "undefined"))
+  if ((process as { browser?: boolean }).browser || (typeof window !== "undefined" && typeof Bun === "undefined"))
     throw new Error("Server-only in browser");
 };
 assertServerOnly();

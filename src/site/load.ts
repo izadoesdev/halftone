@@ -86,7 +86,9 @@ function canonicalRoot(directory: string): string {
       if (import.meta.dir.endsWith(suffix)) return import.meta.dir.slice(0, -suffix.length);
       return real;
     }
-  } catch {}
+  } catch {
+    // Directory may not exist yet or realpath may fail; fall back to resolved path.
+  }
   return abs;
 }
 

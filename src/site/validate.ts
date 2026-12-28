@@ -151,7 +151,7 @@ export function validateSiteKeys(site: unknown, entry: string, allowOmittedPages
   }
   for (const p of pages ?? []) {
     if (!p || typeof p !== "object") continue;
-    for (const k of Object.keys(p as unknown as Record<string, unknown>)) {
+    for (const k of Object.keys(p)) {
       if (PAGE_KEYS.has(k)) continue;
       if (META_KEYS.has(k))
         throw new Error(`Unknown Page option "${k}" on "${p.path}" in ${entry}. Put it in meta: { ${k}: ... }.`);

@@ -13,7 +13,7 @@ export type StandardSchemaV1<I = unknown, O = I> = {
 type S1<O = unknown> = StandardSchemaV1<unknown, O>;
 export type EnvSchemaMap = Record<string, S1>;
 type Opt<T> = { optional?: boolean; default?: T; secret?: boolean };
-type Out<S> = S extends StandardSchemaV1<any, infer O> ? O : never;
+type Out<S> = S extends StandardSchemaV1<infer _I, infer O> ? O : never;
 type F<T, O> = S1<O extends { optional: true } ? T | undefined : T>;
 type P<T, X extends object = {}> = <O extends Opt<T> & Partial<X> = {}>(o?: O) => F<T, O>;
 export type DefinedEnv<S extends EnvSchemaMap = EnvSchemaMap, U extends EnvSchemaMap = EnvSchemaMap> = Readonly<
@@ -28,13 +28,14 @@ const S_NAME = /(^|_)(SECRET|TOKEN|PASS(W(OR)?D)?|KEY|PRIVATE|CREDENTIAL)S?($|_)
 const NO_SEC = /(^|_)(PUBLIC|PUBLISHABLE|SITE)_KEY$|_KEY_ID$/i;
 const S_VAL =
   /^(sk_(live|test)_|rk_(live|test)_|whsec_|gh[pous]_|github_pat_|glpat-|xox[bpoa]-|AKIA[0-9A-Z]{16}|-----BEGIN )/;
-const die = (m: string): never => {
+function die(m: string): never {
   throw new Error(m);
-};
-const isBr = () => !!(process as any).browser || (typeof window !== "undefined" && typeof Bun === "undefined");
+}
+const isBrowser = () =>
+  !!(process as { browser?: boolean }).browser || (typeof window !== "undefined" && typeof Bun === "undefined");
 const scrub = (m: string, r: unknown) => (typeof r === "string" && r.length >= 3 ? m.replaceAll(r, "[REDACTED]") : m);
 
-const mk = (fn: (s: string) => unknown, o?: Opt<any>, sec?: boolean): any => ({
+const mk = <T>(fn: (s: string) => T, o?: Opt<T>, sec?: boolean): S1<T | undefined> & { [TAG]?: boolean } => ({
   [TAG]: sec ?? o?.secret,
   "~standard": {
     version: 1,
@@ -72,7 +73,7 @@ export const e = {
   enum: <const T extends readonly [string, ...string[]], O extends Opt<T[number]> = {}>(
     vs: T,
     o?: O,
-  ): F<T[number], O> => mk((s) => (vs.includes(s) ? s : die(vs.join("|"))), o),
+  ): F<T[number], O> => mk((s) => (vs.includes(s) ? s : die(vs.join("|"))), o) as F<T[number], O>,
 };
 
 export class EnvValidationError extends Error {
@@ -126,7 +127,9 @@ function reg(k: string, v: string, warn = true) {
   const vs = new Set([v, he, ha, ha.replaceAll("&quot;", '"'), JSON.stringify(v).slice(1, -1)]);
   try {
     vs.add(encodeURIComponent(v));
-  } catch {}
+  } catch {
+    // Lone surrogates cannot be URI-encoded; raw secret variant is already registered.
+  }
   if (v.length >= 6) vs.add(Buffer.from(v).toString("base64"));
   if (v.length >= 10) vs.add(v.toUpperCase()).add(v.toLowerCase());
   for (const x of vs) g.l.push([x, k]);
@@ -148,7 +151,7 @@ export function defineEnv<
   skipServerValidation?: boolean;
 }): DefinedEnv<S, U> {
   const src = opts.source ?? Bun.env,
-    br = isBr(),
+    br = isBrowser(),
     defer = !!opts.skipServerValidation;
   const own = (x: string) => (Object.hasOwn(src, x) ? src[x] : undefined);
   const miss: string[] = [],
@@ -167,7 +170,7 @@ export function defineEnv<
       }
       let raw = own(k),
         f = srv && !raw ? own(`${k}_FILE`) : undefined,
-        r: any,
+        result: ReturnType<S1["~standard"]["validate"]>,
         defd = false,
         val: unknown;
       if (f) {
@@ -179,29 +182,27 @@ export function defineEnv<
         }
       }
       try {
-        r = sc["~standard"].validate(raw);
+        result = sc["~standard"].validate(raw);
       } catch (x) {
         bad[k] = [scrub(x instanceof Error ? x.message : String(x), raw)];
         continue;
       }
-      if (r?.then) die(`Async env "${k}"`);
-      if (r.issues) {
+      if (result && "then" in result) die(`Async env "${k}"`);
+      if (result.issues) {
         if (!raw) {
           if (srv && defer) defd = true;
           else miss.push(k);
         } else
-          bad[k] = r.issues.length
-            ? r.issues.map((i: { message?: string }) => scrub(i.message || "invalid", raw))
-            : ["invalid"];
+          bad[k] = result.issues.length ? result.issues.map((i) => scrub(i.message || "invalid", raw)) : ["invalid"];
         if (!defd) continue;
-      } else val = r.value;
+      } else val = result.value;
       if (srv) {
         Object.defineProperty(env, k, {
           enumerable: true,
-          get: () => (isBr() ? die(`Server env "${k}" blocked`) : defd ? die(`Server env "${k}" missing`) : val),
+          get: () => (isBrowser() ? die(`Server env "${k}" blocked`) : defd ? die(`Server env "${k}" missing`) : val),
         });
         if (!defd && typeof val === "string") {
-          const ex = (sc as any)[TAG] as boolean | undefined;
+          const ex = (sc as S1 & { [TAG]?: boolean })[TAG];
           if (ex === true || (ex !== false && ((S_NAME.test(k) && !NO_SEC.test(k)) || S_VAL.test(val)))) reg(k, val);
           const pw = ex !== false ? URL.parse(val)?.password : "";
           if (pw) {
