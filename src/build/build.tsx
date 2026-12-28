@@ -1,3 +1,4 @@
+import { collectLoadedCssModules, loadBuiltCssModules } from "../styles/loaded-css";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -423,6 +424,7 @@ export async function compile(
     useLazy ? treeVersion : undefined,
   );
   if (loadedOut) loadedOut.value = loadedSite;
+  loadBuiltCssModules("", resolve(directory));
   const {
     root,
     entry: siteEntry,
@@ -660,7 +662,7 @@ export async function compile(
     }
     await emitTailFiles(site, config, validatedPages, files, preview, mwProtects, before, next, processPageMarkdown);
     if (cache && needsAuto) await bundler.bundleDevAutoIslands(autoClients, out.manifest);
-    writeManifest(files, out.manifest, Boolean(site.middleware), unmeasuredFonts);
+    writeManifest(files, out.manifest, Boolean(site.middleware), unmeasuredFonts, await collectLoadedCssModules(root));
     const upToSeeds = computeUpToSeeds(out.manifest, validatedPages, toLocalKey);
     if (next)
       for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);

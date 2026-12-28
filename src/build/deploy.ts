@@ -1,3 +1,4 @@
+import { loadBuiltCssModules } from "../styles/loaded-css";
 import { realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
@@ -94,9 +95,15 @@ function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
     const n = realpathSync(abs).replaceAll("\\", "/");
     return n.startsWith(normRoot + "/") ? n.slice(normRoot.length) : n;
   };
+  const cssModules = loadBuiltCssModules(distDir);
   return {
     name: "bloodjet-stable-island-ids",
     setup(build) {
+      if (cssModules)
+        build.onLoad({ filter: /\.module\.css$/ }, (args) => {
+          const classMap = cssModules[toStable(args.path).slice(1)];
+          return classMap ? { contents: `export default ${JSON.stringify(classMap)};`, loader: "js" } : undefined;
+        });
       build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
         const p = args.path.replaceAll("\\", "/");
         if (
@@ -109,7 +116,7 @@ function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
         const text = await Bun.file(args.path).text();
         if (!text.includes("import.meta")) return;
         const id = toStable(args.path);
-        const dir = dirname(realpathSync(args.path)).replaceAll("\\", "/");
+        const dir = dirname(id);
         const meta = `({path:${JSON.stringify(id)},dir:${JSON.stringify(dir)}})`;
         const rewritten = text
           .replace(

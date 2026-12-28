@@ -63,6 +63,7 @@ export type Manifest = {
   navUrl?: string;
   socialImage?: SocialImage;
   unmeasuredFonts?: [string, string][];
+  cssModules?: Record<string, Record<string, string>>;
 };
 export type NavProvider = typeof import("../render/navigation").NavigationProvider;
 export type NavBuild = { buildId: string; navUrl: string; layoutIds: Map<Layout, string>; Provider: NavProvider };

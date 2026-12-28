@@ -19,10 +19,17 @@ export function writeManifest(
   manifest: Manifest,
   hasMiddleware: boolean,
   unmeasuredFonts: ReadonlyMap<string, string>,
+  cssModules?: Record<string, Record<string, string>>,
 ): void {
+  if (cssModules) manifest.cssModules = cssModules;
   if (hasMiddleware) manifest.middleware = true;
   if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
-  if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length) {
+  if (
+    Object.keys(manifest.routes).length ||
+    manifest.middleware ||
+    manifest.unmeasuredFonts?.length ||
+    manifest.cssModules
+  ) {
     files.set(manifestPath, textBlob(JSON.stringify(manifest)));
   }
 }

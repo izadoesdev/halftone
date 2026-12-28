@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { dirname, extname, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { hash } from "../core/cache";
 import { IN_NODE_MODULES, readTextIfExists, tryResolve } from "./discover";
 
@@ -559,6 +559,7 @@ export async function attachCssMapUrls(
   files: Map<string, Blob>,
   entryCss: string | undefined,
   fileUrl: (path: string) => string,
+  root?: string,
 ): Promise<void> {
   const mapPaths = new Set(outputs.filter((item) => item.path.endsWith(".css.map")).map((item) => item.path));
   for (const output of outputs) {
@@ -573,6 +574,14 @@ export async function attachCssMapUrls(
         const mapName = `${output.path.slice(output.path.lastIndexOf("/") + 1)}.map`;
         blob = new Blob([`${text}\n/*# sourceMappingURL=${mapName} */\n`], { type: output.type });
       }
+    }
+    if (root && output.path.endsWith(".css.map")) {
+      const map = JSON.parse(await blob.text()) as { sources?: string[] };
+      map.sources &&= map.sources.map((source) => {
+        const rel = relative(root, resolve(source)).replaceAll("\\", "/");
+        return rel.startsWith("..") ? basename(source) : rel;
+      });
+      blob = new Blob([JSON.stringify(map)], { type: output.type });
     }
     files.set(fileUrl(output.path), blob);
   }

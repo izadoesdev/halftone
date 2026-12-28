@@ -1,12 +1,16 @@
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { manifestPath, type Manifest } from "../core/constants";
 
 const CSS_LOG_KEY = Symbol.for("bloodjet.loadedCss");
 const CSS_PLUGIN_KEY = Symbol.for("bloodjet.cssPlugin");
 const CSS_ROOT_KEY = Symbol.for("bloodjet.cssRoot");
 const CSS_GRAPH_ID = Symbol("bloodjet.cssGraph");
 
+type CssModuleMap = Record<string, Record<string, string>>;
 export type LoadedCssEntry = { importers: Set<string>; roots: Set<string> };
 export type LoadedCssLog = {
+  built?: Map<string, CssModuleMap>;
   modules: Map<string, LoadedCssEntry>;
   plain: Map<string, LoadedCssEntry>;
   graphs: Map<string, symbol>;
@@ -67,6 +71,33 @@ export function hasLoadedCssForRoot(root: string): boolean {
   return false;
 }
 
+export const loadBuiltCssModules = (distDir: string, root?: string): CssModuleMap | undefined => {
+  let classMaps: CssModuleMap | undefined;
+  try {
+    classMaps = (JSON.parse(readFileSync(join(distDir, manifestPath.slice(1)), "utf8")) as Manifest).cssModules;
+  } catch {
+    // Static-only sites have no manifest.
+  }
+  if (root) {
+    const builtByRoot = (getCssLog().built ??= new Map());
+    const rootKey = normDir(root);
+    if (classMaps) builtByRoot.set(rootKey, classMaps);
+    else builtByRoot.delete(rootKey);
+  }
+  return classMaps;
+};
+
+export async function collectLoadedCssModules(root: string): Promise<CssModuleMap | undefined> {
+  const prefix = normDir(root) + "/";
+  const collected: CssModuleMap = {};
+  for (const modulePath of getCssLog().modules.keys()) {
+    if (!modulePath.startsWith(prefix) || modulePath.includes("/node_modules/")) continue;
+    const mod = (await import(modulePath).catch(() => null)) as { default?: Record<string, string> } | null;
+    if (mod?.default) collected[modulePath.slice(prefix.length)] = { ...mod.default };
+  }
+  return Object.keys(collected).length ? collected : undefined;
+}
+
 export function enableCssModuleTracking(root: string): void {
   const g = globalThis as Record<symbol, unknown>;
   g[CSS_ROOT_KEY] = normDir(root);
@@ -115,7 +146,13 @@ export function enableCssModuleTracking(root: string): void {
       });
       build.onLoad({ filter: /\.css$/ }, ({ path }) => {
         record(path);
-        return undefined;
+        if (!path.endsWith(".module.css")) return undefined;
+        const activeRoot = g[CSS_ROOT_KEY] as string | undefined;
+        if (!activeRoot) return undefined;
+        const normalizedPath = path.replaceAll("\\", "/");
+        if (!normalizedPath.startsWith(activeRoot + "/")) return undefined;
+        const classMap = getCssLog().built?.get(activeRoot)?.[normalizedPath.slice(activeRoot.length + 1)];
+        return classMap ? { exports: { default: classMap, ...classMap }, loader: "object" } : undefined;
       });
     },
   });

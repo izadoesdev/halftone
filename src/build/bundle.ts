@@ -182,7 +182,13 @@ export async function bundle(
   }
   const files: Files = new Map();
   if (outputs.some((item) => item.path.endsWith(".css.map"))) {
-    await (await import("../styles")).attachCssMapUrls(outputs, files, css, (path) => loc + path.slice(2));
+    await (await import("../styles")).attachCssMapUrls(
+      outputs,
+      files,
+      css,
+      (path) => loc + path.slice(2),
+      options?.root || root,
+    );
   } else {
     for (const o of outputs) {
       if (css && o.path.endsWith(".css") && o.path !== css) continue;

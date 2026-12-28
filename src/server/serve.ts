@@ -1,3 +1,4 @@
+import { loadBuiltCssModules } from "../styles/loaded-css";
 import { resolve } from "node:path";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { assetPrefix, errorOutputs, type Files, manifestPath, mapPool, mdPagePath } from "../core/constants";
@@ -57,6 +58,7 @@ export async function loadStartConfig(root: string): Promise<
   }
 > {
   try {
+    loadBuiltCssModules(resolve(root, "dist"), root);
     const resolved = await importSiteEntry(root);
     const { site } = resolved;
     return {
