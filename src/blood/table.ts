@@ -3,12 +3,11 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import { version as bloodjetVersion } from "../../package.json";
-import { hash } from "../core/cache";
 import { errorOutputs, isStaticProtected, type Manifest, manifestPath, mapPool } from "../core/constants";
 import { prepare } from "../http/delivery";
 import { scanEndpoints } from "../routing/endpoints";
 import { outputToPath } from "../routing/route-match";
-import { createAppHandler, hasObs, type loadStartConfig } from "../server/serve";
+import { createAppHandler, hasObs, loadStartConfig } from "../server/serve";
 import { isAuthoredStatus } from "../server/status";
 import { bloodSourceHash } from "./compiler";
 
@@ -203,10 +202,15 @@ function findRouteEndpointFiles(root: string, routesDir?: string): string[] {
   return out.sort();
 }
 
+const loadedRoots = new Set<string>();
+
 async function analyzeSite(root: string) {
-  // Load in a fresh ModuleGraph so edits to site.tsx or imported rule files bypass Bun's module cache.
+  // First load in a fresh process imports directly; repeat in-process loads use a fresh ModuleGraph to bypass cache.
   let rt: SiteRuntime;
-  {
+  if (!loadedRoots.has(root)) {
+    loadedRoots.add(root);
+    rt = await loadStartConfig(root);
+  } else {
     using graph = new Bun.ModuleGraph();
     const { loadStartConfig: freshLoad } = await graph.import<typeof import("../server/serve")>(
       resolve(import.meta.dir, "../server/serve.ts"),
@@ -251,22 +255,22 @@ async function analyzeSite(root: string) {
       bunReasons.push("previous hashed assets need Bun");
   } catch {}
 
-  const staticFiles = new Map<string, Blob>();
-  const diskEntries: { key: string; internalPath: string; page: boolean }[] = [];
+  const allDistRels: string[] = [];
+  const diskEntries: { key: string; diskRel: string; internalPath: string; page: boolean }[] = [];
   let diskCount = 0;
-  for (const raw of [
-    ...new Bun.Glob("**/*").scanSync({ cwd: distDir }),
-    ...new Bun.Glob(".well-known/**/*").scanSync({ cwd: distDir }),
-  ]) {
+  for (const raw of new Bun.Glob("**/*").scanSync({ cwd: distDir, dot: true })) {
     const diskRel = raw.replaceAll("\\", "/");
+    allDistRels.push(diskRel);
     const key = "/" + (/[^\x00-\x7f]/.test(diskRel) ? diskRel.normalize("NFC") : diskRel);
     if (key === manifestPath || errorOutputs.has(key)) continue;
+    // Match serve.ts: ignore hidden files except /.well-known/
+    if (diskRel[0] === "." && !diskRel.startsWith(".well-known/")) continue;
     diskCount++;
     const page = key.endsWith("/index.html");
     const internalPath = page ? outputToPath(key, config.trailingSlash) : key;
-    diskEntries.push({ key, internalPath, page });
-    if (!liveOutputs.has(key)) staticFiles.set(key, Bun.file(`${distDir}/${diskRel}`));
+    diskEntries.push({ key, diskRel, internalPath, page });
   }
+  allDistRels.sort();
 
   const hasMiddleware = Boolean(rt.middleware || manifestMiddleware);
   if (hasMiddleware) {
@@ -295,7 +299,7 @@ async function analyzeSite(root: string) {
   if (config.basePath && rules.headers.length > 0)
     bunReasons.push("basePath + Site.headers needs Bun for outside-basePath 404 headers");
 
-  return { rt, distDir, staticFiles, diskEntries, diskCount, liveOutputs, hasMiddleware, skipAllStatic, bunReasons };
+  return { rt, distDir, allDistRels, diskEntries, diskCount, liveOutputs, hasMiddleware, skipAllStatic, bunReasons };
 }
 
 type SiteAnalysis = Awaited<ReturnType<typeof analyzeSite>>;
@@ -353,29 +357,24 @@ function computeHonestTableKey(
     observability: skipAllStatic,
     rules: { redirects: rt.rules.redirects, rewrites: rt.rules.rewrites, headers: rt.rules.headers },
     bunReasons,
-    candidates: sortedCandidates,
   });
   if (resolvedJson === null) return null;
 
-  const parts = [resolvedJson];
-  for (const rel of [...new Bun.Glob("**/*").scanSync({ cwd: distDir, dot: true })].sort()) {
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(resolvedJson);
+  hasher.update("\0c:");
+  hasher.update(sortedCandidates.join("\n"));
+  hasher.update("\0d:");
+  const distLines: string[] = [];
+  for (const rel of info.allDistRels) {
     const st = lstatSync(`${distDir}/${rel}`, { throwIfNoEntry: false });
-    if (st) parts.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+    if (st) distLines.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
   }
-  try {
-    const httpDir = `${root}/.bloodjet-cache/http`;
-    const list = readdirSync(httpDir).sort();
-    let total = 0,
-      maxMtime = 0;
-    for (const f of list) {
-      const st = statSync(`${httpDir}/${f}`, { throwIfNoEntry: false });
-      if (st) (total += st.size), (maxMtime = Math.max(maxMtime, st.mtimeMs));
-    }
-    parts.push(`http:${list.length}:${total}:${Math.trunc(maxMtime)}`);
-  } catch {
-    parts.push("http:0");
-  }
-  return hash(parts.join("\n"));
+  hasher.update(distLines.join("\n"));
+  // .bloodjet-cache/http is content-addressed by dist/ bytes (already hashed above); stat the directory itself for deletions.
+  const httpSt = statSync(`${root}/.bloodjet-cache/http`, { throwIfNoEntry: false });
+  hasher.update(httpSt ? `\0h:${Math.trunc(httpSt.mtimeMs)}` : "\0h:0");
+  return hasher.digest("hex");
 }
 
 function exactSourceOf(re: RegExp): string | null {
@@ -387,10 +386,17 @@ function collectSafeCandidates(info: SiteAnalysis, complete: boolean): string[] 
   const { rt, diskEntries, liveOutputs, hasMiddleware, skipAllStatic } = info;
   if (skipAllStatic) return [];
   const { config, rules } = rt;
-  const isSafe = (p: string) =>
-    (!hasMiddleware ||
-      (Boolean(rt.mwMatches) && !(isStaticProtected(p, config.localAssetPrefix) && rt.mwMatches!(p)))) &&
-    !isShadowedByDynamicRule(p, rules);
+  const hasDynamicRules =
+    rules.redirects.some((r) => classifyRedirect(r) !== null) ||
+    rules.rewrites.some((r) => classifyRewrite(r) !== null) ||
+    rules.headers.some((h) => classifyHeader(h) !== null);
+  const isSafe =
+    !hasMiddleware && !hasDynamicRules
+      ? () => true
+      : (p: string) =>
+          (!hasMiddleware ||
+            (Boolean(rt.mwMatches) && !(isStaticProtected(p, config.localAssetPrefix) && rt.mwMatches!(p)))) &&
+          (!hasDynamicRules || !isShadowedByDynamicRule(p, rules));
 
   const candidates = new Set<string>();
   const add = (p: string) => {
@@ -482,7 +488,7 @@ async function writeAtomic(target: string, data: Uint8Array | string): Promise<v
 export async function buildBloodTable(rootDir: string): Promise<BloodTableInfo> {
   const root = resolve(rootDir);
   const info = await analyzeSite(root);
-  const { rt, distDir, staticFiles, diskCount, skipAllStatic, bunReasons } = info;
+  const { rt, distDir, diskEntries, diskCount, liveOutputs, skipAllStatic, bunReasons } = info;
   const { config, rules } = rt;
   const complete = bunReasons.length === 0;
   const bloodDir = `${root}/.bloodjet-cache/blood`;
@@ -513,6 +519,9 @@ export async function buildBloodTable(rootDir: string): Promise<BloodTableInfo> 
   }
 
   if (!skipAllStatic) {
+    const staticFiles = new Map<string, Blob>();
+    for (const e of diskEntries)
+      if (!liveOutputs.has(e.key)) staticFiles.set(e.key, Bun.file(`${distDir}/${e.diskRel}`));
     const f404 = Bun.file(`${distDir}/404.html`);
     if (complete && (await f404.exists())) staticFiles.set("/404.html", f404);
     await prepare(root, staticFiles);

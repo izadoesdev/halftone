@@ -299,7 +299,11 @@ async function main() {
           allowStaticFallback,
         });
         if (engine === "blood") {
-          await (await import("./blood/compiler")).resolveBloodBinary(root);
+          const [{ resolveBloodBinary }, { buildBloodTable }] = await Promise.all([
+            import("./blood/compiler"),
+            import("./blood/table"),
+          ]);
+          await Promise.all([resolveBloodBinary(root), buildBloodTable(root)]);
         }
       }
     } else if (command === "dev") {

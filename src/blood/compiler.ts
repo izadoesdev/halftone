@@ -26,13 +26,16 @@ export const bloodSupportsHost =
   (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||
   (process.platform === "darwin" && process.arch === "arm64");
 
-export async function bloodSourceHash(): Promise<string> {
-  const [pkg, lock, src] = await Promise.all(
+let cachedSourceHash: Promise<string> | undefined;
+
+export function bloodSourceHash(): Promise<string> {
+  return (cachedSourceHash ??= Promise.all(
     ["package.blood", "package.lock", "src/main.blood"].map((f) => Bun.file(`${staticPkgDir}/${f}`).text()),
-  );
-  return new Bun.CryptoHasher("sha256")
-    .update(`${bloodVersion}:${BLOOD_BUILD_FLAGS.join(" ")}:${pkg}:${lock}:${src}`)
-    .digest("hex");
+  ).then(([pkg, lock, src]) =>
+    new Bun.CryptoHasher("sha256")
+      .update(`${bloodVersion}:${BLOOD_BUILD_FLAGS.join(" ")}:${pkg}:${lock}:${src}`)
+      .digest("hex"),
+  ));
 }
 
 function findCompiler(root: string): string | undefined {

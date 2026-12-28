@@ -64,10 +64,12 @@ async function bootBlood(root: string, port: number): Promise<BootedBlood> {
   const host = await resolveBloodHost(Bun.env.HOST ?? "127.0.0.1");
   // Report a taken port once up front, before building tables or compiling Blood.
   if (port > 0) await checkPortAvailable(host, port);
-  const { tablePath, hybrid } = await buildBloodTable(root);
-  const binary = await resolveBloodBinary(root, {
-    onCompile: () => console.log(`Compiling Blood ${bloodVersion} native engine (cached for future starts)...`),
-  });
+  const [{ tablePath, hybrid }, binary] = await Promise.all([
+    buildBloodTable(root),
+    resolveBloodBinary(root, {
+      onCompile: () => console.log(`Compiling Blood ${bloodVersion} native engine (cached for future starts)...`),
+    }),
+  ]);
   const listenPort = port || freePort(host);
   return {
     host,

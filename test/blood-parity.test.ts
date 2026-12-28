@@ -1058,3 +1058,31 @@ test.skipIf(!hasPinnedBlood())(
   },
   90_000,
 );
+
+test.skipIf(!hasPinnedBlood())(
+  "bloodjet build --engine blood prebuilds table.bjtb so first start reuses it without rebuilding",
+  async () => {
+    await write(
+      "site.tsx",
+      'export default { pages: [{ path: "/", meta: { title: "Pre" }, body: "<main><h1>Prebuilt Table</h1></main>" }] };',
+    );
+    const built = Bun.spawnSync([process.execPath, cliPath, "build", root, "--engine", "blood", "--json"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(built.exitCode, built.stderr.toString()).toBe(0);
+    const tablePath = `${root}/.bloodjet-cache/blood/table.bjtb`;
+    const metaPath = `${root}/.bloodjet-cache/blood/table.meta`;
+    expect(existsSync(tablePath)).toBe(true);
+    expect(existsSync(metaPath)).toBe(true);
+    const mtimeBefore = Bun.file(tablePath).lastModified;
+
+    await Bun.sleep(20);
+    using srv = await startBlood(root, 0, "1");
+    const res = await fetch(srv.url);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("Prebuilt Table");
+    expect(Bun.file(tablePath).lastModified).toBe(mtimeBefore);
+  },
+  60_000,
+);
