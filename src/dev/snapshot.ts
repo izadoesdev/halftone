@@ -39,6 +39,8 @@ export type Snapshot = {
   pageMeta?: Map<string, { clients: { name?: string; path: string; mode: string }[]; personal: boolean }>;
   css?: [string, string, string?][];
   hmr?: [string, string][];
+  /** True on fast CSS/island snapshots whose files map still holds pre-edit HTML until SSR/URL flush. */
+  htmlStale?: true;
   hasLlms?: boolean;
   liveOutputs?: ReadonlySet<string>;
   ensure?: (path: string, req?: Request) => Promise<boolean>;

@@ -140,7 +140,7 @@ export function devSite(
         const blob = updatedFiles.get(key);
         if (blob) cache.pages.set(key, { ...entry, blob });
       }
-      current = { ...current, files: updatedFiles, css: undefined, hmr: undefined };
+      current = { ...current, files: updatedFiles, css: undefined, hmr: undefined, htmlStale: undefined };
       return current;
     }
     const forceSsrFlush = !allowFastPath && ssrDirty;

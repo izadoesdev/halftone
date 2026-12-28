@@ -121,6 +121,7 @@ export async function tryCssFastPath(
       files: nextFiles,
       css: swaps.length ? swaps : undefined,
       hmr: undefined,
+      htmlStale: true,
     },
     swaps,
   };
@@ -198,6 +199,7 @@ export async function tryIslandFastPath(
       files: nextFiles,
       hmr: hmrPairs.length ? hmrPairs : undefined,
       css: cssPairs.length ? cssPairs : undefined,
+      htmlStale: true,
     },
     dirtyFiles: files,
   };

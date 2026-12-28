@@ -1,6 +1,8 @@
 import { watch, type FSWatcher } from "node:fs";
 import type { RealtimeServer } from "../index";
+import { resolvePushableHtml } from "./push-html";
 import type { devSite } from "./site";
+import type { Snapshot } from "./snapshot";
 import type { DevState } from "./state";
 
 const CHANNEL = "bloodjet";
@@ -14,6 +16,7 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
   let bgTimer: Timer | undefined;
   let watcher: FSWatcher | undefined;
   let activeRealtime: RealtimeServer | undefined;
+  const devSockets = new Set<Bun.ServerWebSocket<unknown>>();
   const tabPaths = new Map<unknown, string>();
 
   const activeTabs = () => (tabPaths.size ? new Set(tabPaths.values()) : undefined);
@@ -34,6 +37,36 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
     );
   };
 
+  async function broadcastBuild(snapshot: Snapshot | undefined, fallbackMessage: string) {
+    if (
+      !snapshot ||
+      snapshot.htmlStale ||
+      snapshot.css?.length ||
+      snapshot.hmr?.length ||
+      !tabPaths.size ||
+      !devSockets.size
+    ) {
+      server?.publish(CHANNEL, fallbackMessage);
+      return;
+    }
+    const htmlByKey = new Map<string, string>();
+    for (const socket of devSockets) {
+      if (socket.readyState !== 1) continue;
+      const tabPath = tabPaths.get(socket);
+      const pushable = resolvePushableHtml(snapshot, tabPath);
+      if (!pushable) {
+        socket.send(fallbackMessage);
+        continue;
+      }
+      let html = htmlByKey.get(pushable.key);
+      if (html === undefined) {
+        html = await pushable.blob.text();
+        htmlByKey.set(pushable.key, html);
+      }
+      socket.send(JSON.stringify({ id: snapshot.id, pub: snapshot.pub, path: tabPath, html }));
+    }
+  }
+
   async function check() {
     if (checking) {
       recheck = true;
@@ -44,9 +77,12 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
       do {
         recheck = false;
         let bg: { id: string; complete: () => Promise<boolean> } | undefined;
+        let builtSnapshot: Snapshot | undefined;
         const next = JSON.stringify(
           await site.check(activeTabs()).then(
-            ({ id, pub, css, hmr, complete }) => {
+            (snapshot) => {
+              builtSnapshot = snapshot;
+              const { id, pub, css, hmr, complete } = snapshot;
               state.clearBuildError(id);
               if (complete) bg = { id, complete };
               return { id, pub, ...(css?.length ? { css } : {}), ...(hmr?.length ? { hmr } : {}) };
@@ -54,7 +90,10 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
             (error) => ({ error: state.log(error) }),
           ),
         );
-        if (next !== status) server?.publish(CHANNEL, (status = next));
+        if (next !== status) {
+          status = next;
+          await broadcastBuild(builtSnapshot, next);
+        }
         if (bg) runBackground(bg.id, bg.complete);
         setTimeout(() => {
           if (watcher && site.sweep()) void check();
@@ -94,6 +133,7 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
   const websocket: Bun.WebSocketHandler<unknown> = {
     open(ws) {
       if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.open?.(ws);
+      devSockets.add(ws);
       ws.subscribe(CHANNEL);
       if (status) ws.send(status);
       startWatching();
@@ -117,6 +157,7 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
       }
     },
     close(ws, code, reason) {
+      devSockets.delete(ws);
       tabPaths.delete(ws);
       if (ws.data !== undefined) {
         if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.close?.(ws, code, reason);

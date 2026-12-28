@@ -3,6 +3,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import * as hostPreact from "preact";
 import * as hostPreactHooks from "preact/hooks";
+import { launchChrome } from "./_chrome";
 import { buildPackagePathFilter } from "../src/dev/framework-sharing";
 import { dev } from "../src/dev/server";
 import { devSite } from "../src/dev/site";
@@ -444,4 +445,196 @@ export default {
     expect(posixRe.test("/home/user/app/src/index.tsx")).toBe(false);
     expect(posixRe.test("/opt/bloodjet-app/src/index.tsx")).toBe(false);
   });
+
+  test("WebSocket HTML push delivers fresh static HTML directly, skips live routes, and settles on the second of two quick edits", async () => {
+    const dir = makeTmp("ws-push");
+    write(dir, "data.ts", 'export const TEXT = "init-0";\n');
+    write(
+      dir,
+      "site.tsx",
+      `import { TEXT } from "./data";
+export default {
+  origin: "https://ws.test",
+  pages: [
+    { path: "/", meta: { title: "Static", description: "d" }, body: <main><h1>{TEXT}</h1></main> },
+    { path: "/live/", meta: { title: "Live", description: "d" }, body: null, render: () => <main><h1>live-{TEXT}</h1></main> },
+  ],
+};
+`,
+    );
+
+    const server = dev(dir, 0);
+    const base = `http://127.0.0.1:${server.port}`;
+    const wsUrl = `ws://127.0.0.1:${server.port}/_bloodjet/dev.js`;
+    try {
+      expect(await (await fetch(`${base}/`)).text()).toContain("init-0");
+      const openWs = (path: string) =>
+        new Promise<{ ws: WebSocket; msgs: Record<string, unknown>[] }>((resolveWs, rejectWs) => {
+          const msgs: Record<string, unknown>[] = [];
+          const ws = new WebSocket(wsUrl, { headers: { Origin: base } } as never);
+          ws.onopen = () => {
+            ws.send(JSON.stringify({ path }));
+            resolveWs({ ws, msgs });
+          };
+          ws.onmessage = (ev) => {
+            msgs.push(JSON.parse(String(ev.data)));
+          };
+          ws.onerror = rejectWs;
+        });
+
+      const staticTab = await openWs("/");
+      const liveTab = await openWs("/live/");
+      await Bun.sleep(60);
+      staticTab.msgs.length = 0;
+      liveTab.msgs.length = 0;
+
+      // Two quick edits in a row: the tab must end on the second edit's HTML.
+      write(dir, "data.ts", 'export const TEXT = "quick-edit-1";\n');
+      await Bun.sleep(5);
+      write(dir, "data.ts", 'export const TEXT = "quick-edit-2";\n');
+
+      const deadline = Date.now() + 3000;
+      while (
+        Date.now() < deadline &&
+        (!staticTab.msgs.some((m) => String(m.html ?? "").includes("quick-edit-2")) || !liveTab.msgs.length)
+      ) {
+        await Bun.sleep(10);
+      }
+
+      const finalStaticMsg = staticTab.msgs.at(-1);
+      const finalLiveMsg = liveTab.msgs.at(-1);
+      expect(finalStaticMsg?.path).toBe("/");
+      expect(typeof finalStaticMsg?.html).toBe("string");
+      expect(String(finalStaticMsg?.html)).toContain("quick-edit-2");
+      expect(String(finalStaticMsg?.html)).not.toContain("quick-edit-1");
+      expect(finalLiveMsg?.html).toBeUndefined();
+      expect(typeof finalLiveMsg?.id).toBe("string");
+
+      staticTab.ws.close();
+      liveTab.ws.close();
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("Chromium: two quick pushed edits end on the second and a navigated tab ignores pushed HTML for the previous page", async () => {
+    const dir = makeTmp("ws-push-chrome");
+    write(dir, "content.ts", 'export const VER = "v0";\n');
+    write(
+      dir,
+      "site.tsx",
+      `import { VER } from "./content";
+export default {
+  origin: "https://push-chrome.test",
+  navigation: true,
+  pages: [
+    { path: "/", meta: { title: "Home", description: "d" }, body: <main><h1>Home</h1></main> },
+    { path: "/a/", meta: { title: "Page A", description: "d" }, body: <main><h1 data-page="a">PageA-{VER}</h1><a id="to-b" href="/b/">Go B</a></main> },
+    { path: "/b/", meta: { title: "Page B", description: "d" }, body: <main><h1 data-page="b">PageB-{VER}</h1></main> },
+  ],
+};
+`,
+    );
+
+    const server = dev(dir, 0);
+    const chrome = await launchChrome();
+    if (!chrome) {
+      await server.stop(true);
+      return;
+    }
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      const list = (await (await fetch(`http://127.0.0.1:${chrome.port}/json/list`)).json()) as {
+        webSocketDebuggerUrl?: string;
+        type?: string;
+      }[];
+      const pageTarget = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl) ?? list[0]!;
+      const cdpWs = new WebSocket(pageTarget.webSocketDebuggerUrl!);
+      await new Promise<void>((res, rej) => {
+        cdpWs.onopen = () => res();
+        cdpWs.onerror = rej;
+      });
+      let seq = 0;
+      const pending = new Map<number, { res: (v: unknown) => void; rej: (e: unknown) => void }>();
+      cdpWs.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: unknown };
+        if (msg.id && pending.has(msg.id)) {
+          const p = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) p.rej(msg.error);
+          else p.res(msg.result);
+        }
+      };
+      const send = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<unknown>((res, rej) => {
+          const id = ++seq;
+          pending.set(id, { res, rej });
+          cdpWs.send(JSON.stringify({ id, method, params }));
+        });
+      const evalJs = async <T,>(expression: string): Promise<T> =>
+        (
+          (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
+            result?: { value?: T };
+          }
+        )?.result?.value as T;
+      const waitFor = async (expression: string, ms = 5000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          if (await evalJs<boolean>(expression)) return;
+          await Bun.sleep(15);
+        }
+        throw new Error(`Timed out waiting for: ${expression}`);
+      };
+
+      await send("Page.enable");
+      await send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          const OrigWS = window.WebSocket;
+          window.__fetches = [];
+          window.__dropNextPathSend = false;
+          const origFetch = window.fetch.bind(window);
+          window.fetch = (...args) => { window.__fetches.push(String(args[0])); return origFetch(...args); };
+          window.WebSocket = class extends OrigWS {
+            send(data) {
+              if (window.__dropNextPathSend && typeof data === "string" && data.includes('"path"')) {
+                window.__dropNextPathSend = false;
+                return;
+              }
+              return super.send(data);
+            }
+          };
+        })();`,
+      });
+      await send("Page.navigate", { url: `${base}/a/` });
+      await waitFor('document.querySelector("h1")?.textContent === "PageA-v0"');
+      await Bun.sleep(150);
+      await evalJs('window.__marker = "alive"; window.__fetches.length = 0;');
+
+      // 1. Two quick edits in a row: tab must settle on v2 without reloading and without an HTTP fetch.
+      write(dir, "content.ts", 'export const VER = "v1";\n');
+      await Bun.sleep(5);
+      write(dir, "content.ts", 'export const VER = "v2";\n');
+      await waitFor('document.querySelector("h1")?.textContent === "PageA-v2"');
+      expect(await evalJs<string>("window.__marker")).toBe("alive");
+      expect((await evalJs<string[]>("window.__fetches")).filter((u) => !u.includes("/_bloodjet/"))).toEqual([]);
+
+      // 2. Navigate to /b/ while dropping the client's updated { path: "/b/" } message so the server still pushes /a/'s HTML:
+      //    liveReload must reject the mismatched /a/ push, fetch /b/, and keep Page B content.
+      await evalJs("window.__dropNextPathSend = true; document.getElementById('to-b').click();");
+      await waitFor('location.pathname === "/b/" && document.querySelector("h1")?.textContent === "PageB-v2"');
+      await evalJs("window.__fetches.length = 0;");
+
+      write(dir, "content.ts", 'export const VER = "v3";\n');
+      await waitFor('document.querySelector("h1")?.textContent === "PageB-v3"');
+      expect(await evalJs<string>("window.__marker")).toBe("alive");
+      expect(await evalJs<string>("document.querySelector('h1')?.getAttribute('data-page')")).toBe("b");
+      expect(await evalJs<string>("document.body.innerHTML")).not.toContain("PageA-v3");
+      expect(await evalJs<string[]>("window.__fetches")).toContain(`${base}/b/`);
+
+      cdpWs.close();
+    } finally {
+      await chrome.close();
+      await server.stop(true);
+    }
+  }, 30_000);
 });

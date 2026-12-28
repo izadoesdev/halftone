@@ -24,6 +24,7 @@ import {
 } from "../server/serve";
 import type { DevCacheEvent } from "./mcp";
 import { mountDevPanel } from "./panel";
+import { resolveStaticKey } from "./push-html";
 import { devSite } from "./site";
 import type { Snapshot } from "./snapshot";
 import { createDevState } from "./state";
@@ -35,15 +36,6 @@ const decodeNormalized = (path: string) => {
   const decoded = path.includes("%") || /[^\x00-\x7f]/.test(path) ? decodePathname(path) : null;
   return { decoded, normalized: decoded && !decoded.hasSlash ? decoded.normalized : path };
 };
-
-function resolveStaticKey(normPath: string, config: ResolvedConfig, files: Snapshot["files"]): string | undefined {
-  if (normPath.endsWith("/index.html") || errorOutputs.has(normPath)) return undefined;
-  if (normPath === "/") return "/index.html";
-  if (config.trailingSlash) return normPath.endsWith("/") ? normPath + "index.html" : normPath;
-  if (normPath.endsWith("/")) return undefined;
-  if (files.has(normPath + "/index.html")) return normPath + "/index.html";
-  return files.has(normPath) ? normPath : undefined;
-}
 
 export function dev(root: string, port: number, options?: { logBuilds?: boolean; maxRequestBodySize?: number }) {
   let devObs: ObservabilityRuntime | undefined;

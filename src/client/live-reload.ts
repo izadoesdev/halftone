@@ -696,6 +696,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   let publicChanged = false;
   let lastPub: number | undefined;
   let activeSocket: WebSocket | undefined;
+  let pendingPush: { path: string; html: string } | null = null;
   type BloodjetGlobal = { $bloodjet?: { update(url: string): Promise<string | null> } };
 
   function notifyAndReload(reason: string) {
@@ -795,9 +796,17 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
         if (failed !== undefined) return notifyAndReload("recovered from error");
         if (reloadPublic && hasPublicStyle()) return notifyAndReload("public stylesheet changed");
         const before = await source;
-        const res = await fetch(location.href);
-        if (!res.ok) return notifyAndReload(`page returned HTTP ${res.status}`);
-        const after = parse(await res.text());
+        const pushed = pendingPush;
+        pendingPush = null;
+        let nextHtml: string;
+        if (pushed && pushed.path === location.pathname && !location.search) {
+          nextHtml = pushed.html;
+        } else {
+          const res = await fetch(location.href);
+          if (!res.ok) return notifyAndReload(`page returned HTTP ${res.status}`);
+          nextHtml = await res.text();
+        }
+        const after = parse(nextHtml);
         const links = styles(page);
         const next = styles(after);
         if (next.length !== links.length) return notifyAndReload("stylesheet count changed");
@@ -870,14 +879,17 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
     activeSocket = socket;
     socket.onopen = sendPath;
     socket.onmessage = (event) => {
-      const { id, pub, error, css, hmr } = JSON.parse(event.data) as {
+      const { id, pub, error, css, hmr, path, html } = JSON.parse(event.data) as {
         id?: string;
         pub?: number;
         error?: string;
         css?: [string, string, string?][];
         hmr?: [string, string][];
+        path?: string;
+        html?: string;
       };
       if (error !== undefined) {
+        pendingPush = null;
         current = "";
         overlay(error);
         return;
@@ -888,6 +900,7 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
       if (pubMoved) publicChanged = true;
       if (id === current && !pubMoved) return;
       current = id;
+      pendingPush = typeof html === "string" && path === location.pathname && !location.search ? { path, html } : null;
       if (failed === undefined && !pubMoved) {
         if (hmr?.length) {
           enqueue(async () => {
