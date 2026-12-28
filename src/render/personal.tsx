@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import type { ComponentChildren, VNode } from "preact";
-import type { Parts } from "../core/delivery";
+import type { Parts } from "../http/delivery";
 import type { Context } from "../index";
 import {
   IdScope,

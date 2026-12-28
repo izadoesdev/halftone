@@ -26,7 +26,7 @@ import {
   type Manifest,
   type NavBuild,
 } from "../core/constants";
-import { document } from "../render/render";
+import { document } from "../render/document";
 import { filename } from "../routing/route-match";
 import { hasLoadedCssForRoot } from "../styles/loaded-css";
 import { isExactLivePage, loadSite } from "../site/load";
@@ -1389,8 +1389,8 @@ export async function compile(
     }
   };
   const doneMd = new Map<string, { llms?: import("../seo/llms").LlmsPageEntry; dirty: boolean }>();
-  let mdModPromise: Promise<typeof import("../core/markdown")> | undefined;
-  const getMdMod = () => (mdModPromise ??= import("../core/markdown"));
+  let mdModPromise: Promise<typeof import("../seo/markdown")> | undefined;
+  const getMdMod = () => (mdModPromise ??= import("../seo/markdown"));
   const mdFrontmatter = typeof site.markdown === "object" && !!site.markdown.frontmatter;
   const processPageMarkdown = async ({ page, output }: (typeof validatedPages)[number]) => {
     if (site.markdown === false || errorOutputs.has(output) || output.includes("[")) return undefined;

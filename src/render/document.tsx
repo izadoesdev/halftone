@@ -14,7 +14,7 @@ import {
   type RenderCache,
   type Route,
 } from "../core/constants";
-import type { Parts } from "../core/delivery";
+import type { Parts } from "../http/delivery";
 import {
   Deferred,
   escapeJsonForScript,

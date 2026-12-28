@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { asset, httpCache, prepare } from "../src/core/delivery";
+import { asset, httpCache, prepare } from "../src/http/delivery";
 import { rmSafe } from "./_platform";
 
 let root: string;

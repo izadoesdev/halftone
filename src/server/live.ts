@@ -3,7 +3,7 @@ import { redactError, secretGuard } from "../core/internal";
 import { readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Fragment, h, isValidElement, type ComponentType } from "preact";
-import { document, type PersonalRenderer } from "../render/render";
+import { document, type PersonalRenderer } from "../render/document";
 import {
   errorPages,
   manifestPath,
@@ -26,7 +26,7 @@ import {
   setHeaders,
   uncached,
   type Parts,
-} from "../core/delivery";
+} from "../http/delivery";
 import {
   createAgentDetector,
   htmlLinkHeader,
@@ -505,7 +505,7 @@ function shared(
           }
           const rendered = await page(reply, anonRequest, params);
           const stripped = rendered.html.includes("data-ai-only")
-            ? (await import("../core/markdown")).stripAgentOnlyHtml(rendered.html)
+            ? (await import("../seo/markdown")).stripAgentOnlyHtml(rendered.html)
             : rendered.html;
           return {
             value: {
@@ -529,7 +529,7 @@ function shared(
         }
         const rawHtml = renderedDoc.html;
         const cleanHtml = rawHtml.includes("data-ai-only")
-          ? (await import("../core/markdown")).stripAgentOnlyHtml(rawHtml)
+          ? (await import("../seo/markdown")).stripAgentOnlyHtml(rawHtml)
           : rawHtml;
         if (replyHeaders && isPrivateHeaders(replyHeaders)) {
           return {
@@ -572,7 +572,7 @@ function shared(
 
         const stored: StoredPage = { html: cleanHtml, headers: Object.fromEntries(htmlHeaders) };
         if (mdText !== null) {
-          const { estimateTokens } = await import("../core/markdown");
+          const { estimateTokens } = await import("../seo/markdown");
           const baseMd: Record<string, string> = {
             "Content-Type": "text/markdown; charset=utf-8",
             ...cdn,
@@ -612,7 +612,7 @@ function shared(
             const res = renderVisitor(req, ctx as Context);
             const finish = async (doc: { html: string; parts?: Parts }) => {
               const cleaned = doc.html.includes("data-ai-only")
-                ? { html: (await import("../core/markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
+                ? { html: (await import("../seo/markdown")).stripAgentOnlyHtml(doc.html), parts: doc.parts }
                 : doc;
               return privatePage(req, cleaned, 200, personalExtra);
             };
@@ -919,7 +919,7 @@ function pageRoute(
       const out = await page.markdown({ path: pagePath, html: rawHtml, params: params as Record<string, string> });
       return out.endsWith("\n") ? out : out + "\n";
     }
-    const { htmlToMarkdown } = await import("../core/markdown");
+    const { htmlToMarkdown } = await import("../seo/markdown");
     const canonical = site.origin ? buildCanonicalUrl(pagePath, site.origin, config) : config.basePath + pagePath;
     return htmlToMarkdown(rawHtml, {
       origin: site.origin,
@@ -978,7 +978,7 @@ function pageRoute(
     const notFoundRes = () =>
       out(toStatusResponse(notFound) ?? new Response("Page not found", { status: 404, headers: noStore }));
     const stripAi = async (s: string) =>
-      s.includes("data-ai-only") ? (await import("../core/markdown")).stripAgentOnlyHtml(s) : s;
+      s.includes("data-ai-only") ? (await import("../seo/markdown")).stripAgentOnlyHtml(s) : s;
 
     if (explicitMd || negotiatedMd) {
       if (!mdEnabled) {

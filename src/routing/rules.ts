@@ -1,7 +1,7 @@
 import { isValidHost } from "./proxy";
 export { isValidHost, stripHopByHop } from "./proxy";
 import { isAbsolute, resolve, sep } from "node:path";
-import { mergeVary } from "../core/delivery";
+import { mergeVary } from "../http/delivery";
 import type { Middleware, Site } from "../index";
 import type { ClientInfo } from "../core/request-scope";
 

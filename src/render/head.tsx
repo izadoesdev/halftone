@@ -41,7 +41,7 @@ export async function mdHeaders(
     explicit: boolean;
   },
 ): Promise<Record<string, string>> {
-  const { estimateTokens } = await import("../core/markdown");
+  const { estimateTokens } = await import("../seo/markdown");
   const canonical = opts.origin
     ? buildCanonicalUrl(pagePath, opts.origin, opts.config)
     : opts.config.basePath + pagePath;

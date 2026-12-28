@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import { hash } from "../core/cache";
-import { asset, fileHeaders, httpCache, prepare } from "../core/delivery";
+import { asset, fileHeaders, httpCache, prepare } from "../http/delivery";
 import { scanEndpoints } from "../routing/endpoints";
 import { errorOutputs, manifestPath, mapPool } from "../core/constants";
 import { importSiteEntry } from "../site/load";

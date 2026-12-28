@@ -1,6 +1,6 @@
 import { buildLine } from "../core/terminal";
 import type { Files } from "../core/constants";
-import { prepare } from "../core/delivery";
+import { prepare } from "../http/delivery";
 import type { Site } from "../index";
 
 const jsScanner = new Bun.Transpiler({ loader: "js" });

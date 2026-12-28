@@ -12,6 +12,7 @@ const TIER: Record<string, number> = {
   styles: 1,
   seo: 1,
   images: 1,
+  http: 1,
   render: 2,
   build: 3,
   server: 4,

@@ -1,6 +1,6 @@
 import { isPrefetchRequest } from "../render/navigation";
 import { watch, type FSWatcher } from "node:fs";
-import { asset, fileHeaders } from "../core/delivery";
+import { asset, fileHeaders } from "../http/delivery";
 import { devSite } from "./dev";
 import { liveReload } from "../client/live-reload";
 import { mountDevPanel } from "./dev-panel";

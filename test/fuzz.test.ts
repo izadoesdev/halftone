@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { filename } from "../src/routing/route-match";
-import { asset, mergeVary, setHeaders } from "../src/core/delivery";
+import { asset, mergeVary, setHeaders } from "../src/http/delivery";
 import { match } from "../src/server/live";
 import { canonicalMarkdownRedirect, negotiateAccept, toMarkdownPath } from "../src/routing/negotiate";
 import {

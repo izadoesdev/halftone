@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { isPrefetchRequest } from "../render/navigation";
 import { resolve } from "node:path";
-import { asset, fileHeaders, httpCache, uncached } from "../core/delivery";
+import { asset, fileHeaders, httpCache, uncached } from "../http/delivery";
 import { errorPage } from "../core/error-page";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import type { Middleware, Site } from "../index";

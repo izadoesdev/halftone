@@ -1,6 +1,6 @@
 import { promisify } from "node:util";
 import { brotliCompress, constants, createGzip } from "node:zlib";
-import { contentCache, hash as key } from "./cache";
+import { contentCache, hash as key } from "../core/cache";
 
 const text = /^(text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:xml|json|javascript|wasm)\b)/;
 const compressible = (size: number, mime: string) => size >= 128 && text.test(mime);

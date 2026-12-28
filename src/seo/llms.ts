@@ -1,5 +1,5 @@
 /** llmstxt.org v2.1 `llms.txt` and `llms-full.txt` generators (enabled by default). */
-import { escapeMdText } from "../core/markdown";
+import { escapeMdText } from "./markdown";
 import { toMarkdownPath } from "../routing/negotiate";
 
 export type LlmsLink = { title: string; url: string; description?: string };
