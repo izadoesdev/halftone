@@ -1531,6 +1531,33 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     const upToMatch = /initial JS up to (\d+) B/.exec(rootLine);
     expect(Number(upToMatch?.[1] ?? 0)).toBeGreaterThan(5000);
     expect(aboutLine).toContain("initial JS 0 B");
+
+    // Live page with built-in <Live> and no static body also prints "initial JS up to X B" (not 0 B)
+    const rtDir = makeSiteDir("bj-report-rt-");
+    writeFileSync(
+      join(rtDir, "site.tsx"),
+      [
+        `import { createRealtime, Live } from ${JSON.stringify(resolve(import.meta.dir, "../src/batteries/realtime.ts"))};`,
+        "const rt = createRealtime();",
+        'const ch = rt.channel("feed");',
+        "export default { realtime: rt, pages: [",
+        '  { path: "/", meta: { title: "Feed" }, render: () => <main><Live id="f" channel={ch}>boot</Live></main> },',
+        '  { path: "/about/", meta: { title: "Static" }, body: <main><h1>About</h1></main> },',
+        "] };",
+      ].join("\n"),
+    );
+    const rtLogs: string[] = [];
+    console.log = (...a: unknown[]) => rtLogs.push(a.join(" "));
+    try {
+      await publish(rtDir);
+    } finally {
+      console.log = origLog;
+    }
+    const rtRootLine = rtLogs.find((l) => l.trimStart().startsWith("/ [live]")) ?? "";
+    const rtAboutLine = rtLogs.find((l) => l.trimStart().startsWith("/about/ [static]")) ?? "";
+    const rtUpTo = /initial JS up to (\d+) B/.exec(rtRootLine);
+    expect(Number(rtUpTo?.[1] ?? 0)).toBeGreaterThan(500);
+    expect(rtAboutLine).toContain("initial JS 0 B");
   });
 
   test("real Chromium slow-font CLS stays 0 at phone and desktop for plain CSS @font-face", async () => {

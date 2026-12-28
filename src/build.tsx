@@ -1383,22 +1383,6 @@ export async function compile(
     }
   }
 
-  const upToPages = new Map<string, number>();
-  const isl = Object.entries(manifest.islands ?? {});
-  for (const { page, output } of isl.length ? validatedPages : []) {
-    const r = manifest.routes[output];
-    if (!page.render && !r?.personal) continue;
-    const tied = new Set(r?.clients);
-    const seen = new Set(r?.urls);
-    let extra = 0;
-    for (const [k, urls] of isl) {
-      if (!tied.has(k))
-        for (const u of urls)
-          if (u.endsWith(".js") && !seen.has(u) && seen.add(u)) extra += files.get(toLocalKey(u))?.size ?? 0;
-    }
-    if (extra) upToPages.set(output, (paths.get(output) ?? 0) + extra);
-  }
-
   if (site.markdown !== false) {
     const { htmlToMarkdown, stripAgentOnlyHtml } = await import("./markdown");
     const mdFrontmatter = typeof site.markdown === "object" && !!site.markdown.frontmatter;
@@ -1655,6 +1639,21 @@ export async function compile(
   if (unmeasuredFonts.size) manifest.unmeasuredFonts = [...unmeasuredFonts];
   if (Object.keys(manifest.routes).length || manifest.middleware || manifest.unmeasuredFonts?.length)
     files.set(manifestPath, textBlob(JSON.stringify(manifest)));
+  const upToPages = new Map<string, number>();
+  const isl = Object.entries(manifest.islands ?? {});
+  for (const { page, output } of isl.length ? validatedPages : []) {
+    const r = manifest.routes[output];
+    if (!page.render && !r?.personal) continue;
+    const tied = new Set(r?.clients);
+    const seen = new Set(r?.urls);
+    let extra = 0;
+    for (const [k, urls] of isl) {
+      if (!tied.has(k))
+        for (const u of urls)
+          if (u.endsWith(".js") && !seen.has(u) && seen.add(u)) extra += files.get(toLocalKey(u))?.size ?? 0;
+    }
+    if (extra) upToPages.set(output, (paths.get(output) ?? 0) + extra);
+  }
   if (next)
     for (const image of next.images.values()) for (const [name, f] of image.files) files.set(toLocalKey(name), f);
   const outputModes = new Map(
