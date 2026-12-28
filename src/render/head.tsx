@@ -12,7 +12,7 @@ import {
   type NavBuild,
   type Route,
 } from "../core/constants";
-import { getTplNode } from "../core/jsx-precompile";
+import { getTplNode } from "../core/jsx-runtime";
 import { escapeJsonForScript, type Mode } from "../core/internal";
 import type { BodyAttrs, Layout, Page, Site } from "../index";
 import { markdownLinkHeader, toMarkdownPath } from "../routing/negotiate";

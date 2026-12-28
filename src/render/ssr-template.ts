@@ -1,4 +1,4 @@
-import { attr, attrEnum, attrStyle, escapeHtml, type TplOp } from "../core/jsx-precompile";
+import { attr, attrEnum, attrStyle, escapeHtml, type TplOp } from "../core/jsx-runtime";
 import type { CapturedHooks, RenderOutput } from "./ssr-hooks";
 
 const FUSED_TPL = new WeakMap<readonly string[], { ops: readonly TplOp[]; chunks: readonly string[] | null }>();

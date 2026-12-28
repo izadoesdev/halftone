@@ -1,23 +1,24 @@
 import { Fragment, options, type VNode } from "preact";
-import { getTplNode } from "../core/jsx-precompile";
+import { describeInvalidObject, getTplNode } from "../core/jsx-runtime";
+export { describeInvalidObject };
 import { forbidden, notFound, unauthorized } from "../index";
 
-export const OPT_DIFF = "__b";
-export const OPT_RENDER = "__r";
-export const OPT_DIFFED = "diffed";
-export const OPT_COMMIT = "__c";
-export const OPT_SKIP_EFFECTS = "__s";
-export const OPT_ROOT = "__";
+const OPT_DIFF = "__b";
+const OPT_RENDER = "__r";
+const OPT_DIFFED = "diffed";
+const OPT_COMMIT = "__c";
+const OPT_SKIP_EFFECTS = "__s";
+const OPT_ROOT = "__";
 export const VNODE_COMPONENT = "__c";
 export const VNODE_CHILDREN = "__k";
 export const VNODE_PARENT = "__";
 export const VNODE_MASK = "__m";
 export const COMP_VNODE = "__v";
 export const COMP_DIRTY = "__d";
-export const COMP_BITS = "__g";
+const COMP_BITS = "__g";
 export const COMP_NEXT_STATE = "__s";
 export const COMP_CHILD_SUSPEND = "__c";
-export const DIRTY_BIT = 1 << 3;
+const DIRTY_BIT = 1 << 3;
 
 export const EMPTY_OBJ: Record<string, unknown> = {};
 export const EMPTY_ARR: unknown[] = [];
@@ -53,16 +54,6 @@ export function isRecoverableError(error: unknown): boolean {
   return error !== null && typeof error === "object" && (error as { $$typeof?: unknown }).$$typeof === RECOVERABLE_TYPE;
 }
 
-export function describeInvalidObject(value: object): string {
-  const proto = Object.getPrototypeOf(value);
-  if (proto === Object.prototype || proto === null) {
-    const keys = Object.keys(value);
-    const preview = keys.slice(0, 5).join(", ") + (keys.length > 5 ? ", ..." : "");
-    return `object with keys {${preview}}`;
-  }
-  return Object.prototype.toString.call(value);
-}
-
 export function setDirty(component: Record<string, unknown>) {
   if (component[COMP_BITS] !== undefined) {
     component[COMP_BITS] = (component[COMP_BITS] as number) | DIRTY_BIT;
@@ -71,7 +62,7 @@ export function setDirty(component: Record<string, unknown>) {
   }
 }
 
-export function unsetDirty(component: Record<string, unknown>) {
+function unsetDirty(component: Record<string, unknown>) {
   if (component[COMP_BITS] !== undefined) {
     component[COMP_BITS] = (component[COMP_BITS] as number) & ~DIRTY_BIT;
   } else {

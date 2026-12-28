@@ -11,7 +11,7 @@ import {
   unwrapSignal,
   VOID_TAGS,
   XML_NS,
-} from "../core/jsx-precompile";
+} from "../core/jsx-runtime";
 import {
   ASYNC_BAIL,
   ASYNC_FN_CTOR,
