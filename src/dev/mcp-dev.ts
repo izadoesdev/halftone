@@ -37,7 +37,7 @@ export interface DevErrorEntry {
 export interface DevMcpState {
   root: string;
   port: number;
-  getSnapshot: () => Promise<Snapshot | null>;
+  getSnapshot: (complete?: boolean, priority?: ReadonlySet<string>) => Promise<Snapshot | null>;
   getBuildError: () => DevErrorEntry | null;
   getRuntimeErrors: () => DevErrorEntry[];
   getRecentRequests: () => DevRequestLog[];
@@ -129,22 +129,22 @@ const CMSG: Record<string, string> = {
   error: "Error",
 };
 
-async function inspectDevPage(state: DevMcpState, rawPath: string): Promise<PagePanelData> {
+async function inspectDevPage(state: DevMcpState, rawPath: string, summary = false): Promise<PagePanelData> {
   const path = rawPath.split("?")[0] || "/",
-    snap = await state.getSnapshot(),
+    snap = await state.getSnapshot(false, new Set([path])),
     last = state.lastPages?.get(path),
     bp = snap?.config.basePath,
     tr = (p: string) => p.replace(/\/+$/, "") || "/",
     eff = bp && path.startsWith(bp) ? path.slice(bp.length) || "/" : path,
-    e0 = tr(eff),
-    site = snap?.site,
+    e0 = tr(eff);
+  if (snap?.ensure && !(last && last.s >= 400)) await snap.ensure(eff);
+  const site = snap?.site,
     page = site?.pages?.find((p) => {
       const a = tr(p.path);
       return a === e0 || (a.includes("[") && RegExp("^" + a.replace(/\[.*?\]/g, "[^/]+") + "$").test(e0));
     }),
-    out = filename(page?.path ?? e0);
-  if (snap?.ensure) await snap.ensure(eff);
-  const pm = snap?.pageMeta?.get(out),
+    out = filename(page?.path ?? e0),
+    pm = snap?.pageMeta?.get(out),
     fr = page && snap?.modeReasons?.get(page.path),
     rFile = snap?.routeManifest?.routes.find((r) => r.id === page?.path)?.file,
     errR = !snap
@@ -177,7 +177,7 @@ async function inspectDevPage(state: DevMcpState, rawPath: string): Promise<Page
     sf = error?.file ? rel(error.file) : (rFile ?? (snap?.entry ? rel(snap.entry) : "")),
     sl =
       error?.line ||
-      (sf && (rFile || page)
+      (!summary && sf && (rFile || page)
         ? (
             await Bun.file(join(state.root, sf))
               .text()
@@ -200,7 +200,7 @@ async function inspectDevPage(state: DevMcpState, rawPath: string): Promise<Page
           ]
         : [],
     ),
-    clients = pm?.clients ?? [],
+    clients = summary ? [] : (pm?.clients ?? []),
     items = await Promise.all(
       clients.map(async (c) => {
         const f = rel(c.path);
@@ -260,7 +260,10 @@ export const devPanelResponse = async (req: Request, state: DevMcpState): Promis
     ? new Response("Forbidden", { status: 403 })
     : req.method === "POST"
       ? (state.hidePanel?.(), new Response(null, { status: 204 }))
-      : Response.json(await inspectDevPage(state, new URL(req.url).searchParams.get("path") ?? "/"));
+      : (() => {
+          const sp = new URL(req.url).searchParams;
+          return inspectDevPage(state, sp.get("path") ?? "/", sp.has("summary")).then(Response.json);
+        })();
 
 export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promise<Response> {
   const mcp = createMcpHandler({

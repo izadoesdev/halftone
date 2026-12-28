@@ -398,3 +398,66 @@ test("dev page inspector matches bloodjet check verbatim, hides on full-screen e
     await rmSafe(dir);
   }
 }, 25_000);
+
+test("dev panel inspects only the open page without forcing complete() on unopened routes, and defers JS sizing until opened", async () => {
+  const dir = resolve(import.meta.dir, `.panel-light-${Bun.randomUUIDv7()}`);
+  const marker = resolve(dir, ".unopened-compiled");
+  try {
+    mkdirSync(resolve(dir, "routes/open"), { recursive: true });
+    mkdirSync(resolve(dir, "routes/unopened"), { recursive: true });
+    writeFileSync(
+      resolve(dir, "counter.tsx"),
+      `import { useState } from "preact/hooks";
+import { island } from "bloodjet";
+export default island(import.meta, function Counter() {
+  const [n, setN] = useState(0);
+  return <button onClick={() => setN(n + 1)}>{n}</button>;
+}, "load");
+`,
+    );
+    writeFileSync(
+      resolve(dir, "site.tsx"),
+      `import type { Site } from "bloodjet";
+export default { origin: "https://example.com", pages: [{ path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> }] } satisfies Site;
+`,
+    );
+    writeFileSync(
+      resolve(dir, "routes/open/page.tsx"),
+      `import Counter from "../../counter";
+export const meta = { title: "Open", description: "Open page" };
+export default function Open() { return <main><h1>Open</h1><Counter /></main>; }
+`,
+    );
+    // If panel forced s.complete(), this unopened route would compile and write the marker file
+    writeFileSync(
+      resolve(dir, "routes/unopened/page.tsx"),
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(marker)}, "ran");
+export const meta = { title: "Unopened", description: "Should not run for /open/" };
+export default function Unopened() { return <main><h1>Unopened</h1></main>; }
+`,
+    );
+
+    using srv = dev(dir, 0);
+    const base = srv.url.origin;
+    expect((await fetch(base + "/open/")).status).toBe(200);
+
+    // Closed panel (?summary=1): returns badge info without JS bundling and without compiling unopened routes
+    const sum = await (await fetch(base + "/_bloodjet/panel?path=/open/&summary=1")).json();
+    expect(sum.mode).toBe("static");
+    expect(sum.status).toBe(200);
+    expect(sum.problems).toEqual([]);
+    expect(sum.js).toEqual({ total: 0, items: [] });
+    expect(await Bun.file(marker).exists()).toBe(false);
+
+    // Opened panel (full): returns source line + JS bundle sizes, still without compiling unopened routes
+    const full = await (await fetch(base + "/_bloodjet/panel?path=/open/")).json();
+    expect(full.mode).toBe("static");
+    expect(full.source).toBe("routes/open/page.tsx:3");
+    expect(full.js.total).toBeGreaterThan(2000);
+    expect(full.js.items.map((x: { name: string }) => x.name)).toEqual(["Counter", "Preact runtime"]);
+    expect(await Bun.file(marker).exists()).toBe(false);
+  } finally {
+    await rmSafe(dir);
+  }
+});

@@ -94,15 +94,18 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     get port() {
       return boundPort;
     },
-    getSnapshot: () =>
-      site.load(activeTabs()).then(
+    getSnapshot: (complete = true, priority?: ReadonlySet<string>) => {
+      const tabs = activeTabs();
+      const want = priority ? new Set([...(tabs ?? []), ...priority]) : tabs;
+      return site.load(want).then(
         async (s) => {
           lastBuildError = null;
-          if (s.complete) await s.complete();
+          if (complete && s.complete) await s.complete();
           return s;
         },
         (e) => (recordError("build", e), null),
-      ),
+      );
+    },
     getBuildError: () => lastBuildError,
     getRuntimeErrors: () => [...runtimeErrors],
     getRecentRequests: () => [...recentRequests],
