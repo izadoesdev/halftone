@@ -42,6 +42,7 @@ test("declarative redirects: 301/308, param interpolation, when conditions, open
   await write(
     "site.tsx",
     `export default {
+      allowedOrigins: ["vip.example.test", "wrong.example.test"],
       redirects: [
         { from: "/legacy/:slug", to: "/posts/:slug/", status: 301 },
         { from: "/docs-old/*rest", to: "/guides/:rest", status: 308 },
@@ -150,6 +151,7 @@ test("internal rewrites (max 1 pass), external proxy rewrites (hop-by-hop stripp
   await write(
     "site.tsx",
     `export default {
+      allowedOrigins: ["spoofed.client.test"],
       rewrites: [
         { from: "/alias/:name", to: "/target/:name/" },
         { from: "/loop-a", to: "/loop-b" },

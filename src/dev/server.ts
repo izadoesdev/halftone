@@ -8,7 +8,13 @@ import { mdHeaders } from "../render/head";
 import { isPrefetchRequest } from "../render/navigation";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "../routing/negotiate";
 import { decodePathname } from "../routing/route-match";
-import { applyHeaders, isAllowedDevOrigin, normalizeHostRequest, type ResolvedConfig } from "../routing/rules";
+import {
+  applyHeaders,
+  isAllowedDevHost,
+  isAllowedDevOrigin,
+  normalizeHostRequest,
+  type ResolvedConfig,
+} from "../routing/rules";
 import { match, setPeer } from "../server/live";
 import {
   buildStatusResponder,
@@ -37,7 +43,11 @@ const decodeNormalized = (path: string) => {
   return { decoded, normalized: decoded && !decoded.hasSlash ? decoded.normalized : path };
 };
 
-export function dev(root: string, port: number, options?: { logBuilds?: boolean; maxRequestBodySize?: number }) {
+export function dev(
+  root: string,
+  port: number,
+  options?: { logBuilds?: boolean; maxRequestBodySize?: number; host?: string },
+) {
   let devObs: ObservabilityRuntime | undefined;
   let obsPromise: Promise<ObservabilityRuntime> | undefined;
   let devMcpPromise: Promise<(req: Request) => Promise<Response>> | undefined;
@@ -101,9 +111,11 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
     return respondAsset(req);
   }
 
+  const bindHost = options?.host ?? "127.0.0.1";
+  const warnedBlockedHosts = new Set<string>();
   const server: Bun.Server<unknown> = Bun.serve({
     port,
-    hostname: "127.0.0.1",
+    hostname: bindHost,
     maxRequestBodySize: options?.maxRequestBodySize ?? Number.MAX_SAFE_INTEGER,
     idleTimeout: 60,
     development: false,
@@ -114,7 +126,8 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
       if (checked instanceof Response) return checked;
       const req = checked !== rawReq ? setPeer(checked, rawReq) : setPeer(checked, srv);
       const reqStart = performance.now();
-      const urlPath = new URL(req.url).pathname;
+      const parsedUrl = new URL(req.url);
+      const urlPath = parsedUrl.pathname;
       const basePath = site.config()?.basePath ?? "";
       const subPath = basePath && urlPath.startsWith(basePath) ? urlPath.slice(basePath.length) : urlPath;
 
@@ -122,11 +135,36 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         const mcpModule = await import("./mcp");
         return subPath === "/_bloodjet/panel"
           ? mcpModule.devPanelResponse(req, state.mcp, rebuildMs)
-          : mcpModule.devCacheView(req);
+          : mcpModule.devCacheView(req, state.mcp.port);
       }
       if (subPath === "/_bloodjet/mcp") {
         devMcpPromise ??= import("./mcp").then(({ createDevMcpHandler }) => createDevMcpHandler(state.mcp));
         return (await devMcpPromise)(req);
+      }
+
+      const rawHost = rawReq.headers.get("host");
+      const isAllowedNow = (allowed?: readonly string[], siteOrigin?: string) =>
+        isAllowedDevHost(rawHost, { allowedOrigins: allowed, origin: siteOrigin, bindHost });
+      if (!isAllowedNow()) {
+        let cfg = site.config();
+        let originVal = site.origin();
+        if (!cfg) {
+          const snap = await site.load().catch(() => undefined);
+          cfg = snap?.config;
+          originVal = snap?.origin;
+        }
+        if (!isAllowedNow(cfg?.allowedOrigins, originVal)) {
+          const blocked = rawHost ?? parsedUrl.host;
+          const msg = `Blocked dev request for Host "${blocked}". Add "${blocked}" to Site.allowedOrigins in site.tsx to allow it.`;
+          if (warnedBlockedHosts.size < 64 && !warnedBlockedHosts.has(blocked)) {
+            warnedBlockedHosts.add(blocked);
+            console.warn(`[bloodjet] ${msg}`);
+          }
+          return new Response(msg, {
+            status: 403,
+            headers: { "Content-Type": "text/plain;charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
       }
 
       const obs =
@@ -196,7 +234,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
             (s) => s.config,
             () => undefined,
           ));
-        return isAllowedDevOrigin(req.headers.get("origin"), host, wsCfg?.allowedOrigins) &&
+        return isAllowedDevOrigin(req.headers.get("origin"), host, wsCfg?.allowedOrigins, site.origin(), bindHost) &&
           server.upgrade(req, { data: undefined })
           ? undefined
           : new Response(null, { status: 403 });

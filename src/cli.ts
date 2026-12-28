@@ -16,7 +16,7 @@ const HELP = `Bloodjet ${version}
 Usage: bloodjet <command> [dir] [options]
 
   init      Scaffold a starter site (--agents adds AGENTS.md and CLAUDE.md)
-  dev       Live-reload dev server (default 127.0.0.1:4381)
+  dev       Live-reload dev server (default 127.0.0.1:4381, --host to bind)
   build     Write dist/ (--target static|server|docker|binary|vercel, --engine bun|blood, --fast)
   start     Serve dist/ (WORKERS=N|max on Linux, --engine bun|blood)
   check     Type-check and audit links, SEO, and headings (--browser for live UI)
@@ -86,6 +86,7 @@ async function main() {
   let engine = Bun.env.BLOODJET_ENGINE ?? "bun";
   let engineFlag = false;
   let portText = Bun.env.PORT ?? "4381";
+  let host: string | undefined;
   let target: string | undefined;
   let outfile: string | undefined;
   let cross: string | undefined;
@@ -106,6 +107,8 @@ async function main() {
       engineFlag = true;
     } else if (arg === "--port" || arg === "-p" || arg.startsWith("--port=")) {
       portText = arg.includes("=") ? arg.slice(7) : (argv[++i] ?? "");
+    } else if (arg === "--host" || arg.startsWith("--host=")) {
+      host = arg.includes("=") ? arg.slice(7) : (argv[++i] ?? "");
     } else if (arg === "--target" || arg.startsWith("--target=")) {
       target = arg.includes("=") ? arg.slice(9) : (argv[++i] ?? "");
     } else if (arg === "--outfile" || arg === "-o" || arg.startsWith("--outfile=")) {
@@ -202,6 +205,7 @@ async function main() {
       ...(command === "start" || (command === "build" && engineFlag) ? ["--engine", engine] : []),
       "--port",
       String(port),
+      ...(host ? ["--host", host] : []),
       ...(target !== undefined ? ["--target", target] : []),
       ...(outfile ? ["--outfile", outfile] : []),
       ...(cross ? ["--cross", cross] : []),
@@ -307,7 +311,7 @@ async function main() {
         }
       }
     } else if (command === "dev") {
-      const server = (await import("./dev/server")).dev(root, port, { logBuilds: true });
+      const server = (await import("./dev/server")).dev(root, port, { logBuilds: true, ...(host ? { host } : {}) });
       console.log(serverLine("dev", server.url));
     } else if (command === "start") {
       if (engine !== "bun" && engine !== "blood") {

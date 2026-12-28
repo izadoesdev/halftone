@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { isValidHost } from "./proxy";
 export { isValidHost, stripHopByHop } from "./proxy";
 import { isAbsolute, resolve, sep } from "node:path";
@@ -240,22 +241,78 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
   };
 }
 
-export function isAllowedDevOrigin(originHeader: string | null, host: string, allowedOrigins?: readonly string[]) {
-  const parsed = URL.parse(originHeader ?? "");
+const isLoopbackHostname = (hostname: string) =>
+  hostname === "127.0.0.1" ||
+  hostname === "localhost" ||
+  hostname.endsWith(".localhost") ||
+  hostname === "[::1]" ||
+  hostname === "::1";
+
+function matchesAllowedEntry(parsed: URL, entry: string): boolean {
+  const trimmed = entry.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("://")) {
+    const target = URL.parse(trimmed);
+    return !!target && target.host.toLowerCase() === parsed.host.toLowerCase();
+  }
+  if (trimmed.startsWith("*.")) {
+    const suffix = trimmed.slice(1).toLowerCase();
+    const hostname = parsed.hostname.toLowerCase();
+    return hostname.endsWith(suffix) && hostname.length > suffix.length;
+  }
+  const lower = trimmed.toLowerCase();
+  return parsed.host.toLowerCase() === lower || parsed.hostname.toLowerCase() === lower;
+}
+
+/** Allow loopback, *.localhost, LAN IPs/*.local on wildcard --host, Site.origin, and Site.allowedOrigins in dev. */
+export function isAllowedDevHost(
+  rawHost: string | null,
+  opts?: { allowedOrigins?: readonly string[]; origin?: string; bindHost?: string },
+): boolean {
+  if (rawHost === null) return true;
+  const parsed = URL.parse("http://" + rawHost);
   if (!parsed) return false;
-  if (parsed.host === host) return true;
+  const hostname = parsed.hostname.toLowerCase();
+  if (isLoopbackHostname(hostname)) return true;
+  const bind = opts?.bindHost?.toLowerCase();
+  if (bind && !isLoopbackHostname(bind)) {
+    if (bind === "0.0.0.0" || bind === "::" || bind === "[::]") {
+      const bare = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+      if (isIP(bare) !== 0 || hostname.endsWith(".local")) return true;
+    } else if (hostname === bind || hostname === `[${bind}]`) {
+      return true;
+    }
+  }
+  if (opts?.origin) {
+    const so = URL.parse(opts.origin);
+    if (so && so.hostname.toLowerCase() === hostname) return true;
+  }
+  for (const entry of opts?.allowedOrigins ?? []) {
+    if (matchesAllowedEntry(parsed, entry)) return true;
+  }
+  return false;
+}
+
+export function isAllowedDevOrigin(
+  originHeader: string | null,
+  host: string,
+  allowedOrigins?: readonly string[],
+  siteOrigin?: string,
+  bindHost?: string,
+) {
+  const parsed = URL.parse(originHeader ?? "");
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return false;
+  if (parsed.host.toLowerCase() === host.toLowerCase()) {
+    return isAllowedDevHost(host, { allowedOrigins, origin: siteOrigin, bindHost });
+  }
+  if (siteOrigin && URL.parse(siteOrigin)?.origin === parsed.origin) return true;
   for (const entry of allowedOrigins ?? []) {
     const trimmed = entry.trim();
     if (!trimmed) continue;
     if (trimmed.includes("://")) {
       if (URL.parse(trimmed)?.origin === parsed.origin) return true;
-    } else if (trimmed.startsWith("*.")) {
-      const suffix = trimmed.slice(1).toLowerCase();
-      const hostname = parsed.hostname.toLowerCase();
-      if (hostname.endsWith(suffix) && hostname.length > suffix.length) return true;
-    } else {
-      const lower = trimmed.toLowerCase();
-      if (parsed.host.toLowerCase() === lower || parsed.hostname.toLowerCase() === lower) return true;
+    } else if (matchesAllowedEntry(parsed, trimmed)) {
+      return true;
     }
   }
   return false;

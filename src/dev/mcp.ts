@@ -70,7 +70,8 @@ export { formatServerTiming, parseErrorLocation };
 const isLoopbackUrl = (raw: string, expectedPort: number, requireHttp = false) => {
   const u = URL.parse(raw);
   if (!u || (requireHttp && u.protocol !== "http:" && u.protocol !== "https:")) return false;
-  if (!LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) return false;
+  const host = u.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host) && !host.endsWith(".localhost")) return false;
   return (u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80) === expectedPort;
 };
 
@@ -454,7 +455,10 @@ export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promi
         );
 }
 
-export function devCacheView(req: Request): Response {
+export function devCacheView(req: Request, expectedPort?: number): Response {
+  if (expectedPort !== undefined && !isLoopbackDevRequest(req, expectedPort)) {
+    return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
   const sym = Symbol.for("bloodjet.devCacheEvents");
   const events =
     (

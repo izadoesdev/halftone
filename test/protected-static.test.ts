@@ -385,7 +385,9 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
       expect((await rawGet(port, "/account/", bad)).status).toBe(400);
     }
 
-    // 2. Real hosts (underscores for Docker/K8s, empty port x:, trailing dot, uppercase, IPv6) -> 200!
+    // 2. Real hosts (underscores for Docker/K8s, empty port x:, trailing dot, uppercase, IPv6) -> 200 on prod;
+    //    on loopback dev, non-loopback hosts are rejected (403 DNS-rebinding protection) while loopback/Site.origin -> 200.
+    const isDevServer = open === dev;
     for (const h of [
       "example.com",
       "EXAMPLE.com",
@@ -404,9 +406,16 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
       "a-.com",
       "-a.com",
     ]) {
-      expect((await rawGet(port, "/", h)).status).toBe(200);
-      expect((await rawGet(port, "/live/", h)).status).toBe(200);
-      expect((await rawGet(port, "/account/", h)).status).toBe(401);
+      const allowed = h.startsWith("localhost:") || h.startsWith("[::1]:") || h.toLowerCase() === "example.com";
+      if (isDevServer && !allowed) {
+        expect((await rawGet(port, "/", h)).status).toBe(403);
+        expect((await rawGet(port, "/live/", h)).status).toBe(403);
+        expect((await rawGet(port, "/account/", h)).status).toBe(403);
+      } else {
+        expect((await rawGet(port, "/", h)).status).toBe(200);
+        expect((await rawGet(port, "/live/", h)).status).toBe(200);
+        expect((await rawGet(port, "/account/", h)).status).toBe(401);
+      }
     }
 
     // 3. HTTP/1.0 without Host (HAProxy health checks): public pages 200, protected pages 401; HTTP/1.1 without Host 400

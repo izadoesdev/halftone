@@ -285,6 +285,7 @@ export function devSite(
 
   return {
     config: () => current?.config,
+    origin: () => current?.origin,
     rules: () => current?.rules,
     asset(path: string) {
       if (path.startsWith(current?.config.localAssetPrefix ?? assetPrefix))

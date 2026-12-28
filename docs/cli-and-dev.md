@@ -14,7 +14,7 @@ Requires Bun 1.5.0+. Every command is non-interactive, supports `--json`, and ex
 | Command | Purpose |
 | --- | --- |
 | `bloodjet init [dir]` | Scaffold starter (`--agents` adds `AGENTS.md` and `CLAUDE.md` without overwriting). |
-| `bloodjet dev [dir]` | Live-reload server on `127.0.0.1:4381` (`PORT` / `--port`), dev MCP at `/_bloodjet/mcp`, browser error forwarding. |
+| `bloodjet dev [dir]` | Live-reload server on `127.0.0.1:4381` (`PORT` / `--port`, explicit `--host` to bind non-loopback; ignores `HOST` from `.env`), dev MCP at `/_bloodjet/mcp`, browser error forwarding. Blocks unexpected `Host` headers against DNS rebinding (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`, plus literal IPs and `*.local` on `--host 0.0.0.0`); add tunnel or custom dev hostnames to `Site.allowedOrigins` in `site.tsx`. |
 | `bloodjet check [dir]` | Type-check and audit links, SEO, headings, canonicals, JSON-LD, and hreflang without writing `dist/` (`--browser` for live UI, `--fail-on error\|warning\|none`). |
 | `bloodjet build [dir]` | Write `dist/` (`--target static\|server\|docker\|binary\|vercel`, `--engine bun\|blood`, `--fast`). |
 | `bloodjet start [dir]` | Serve `dist/` (`PORT`, `HOST`, `WORKERS=N\|max` on Linux, `--engine bun\|blood`). Never mounts `/_bloodjet/mcp`. |
