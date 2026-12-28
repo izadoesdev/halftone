@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { dev } from "../src/dev-server";
+import { linkDirSync, rmSafe } from "./_platform";
 
 test("route-reuse: content edits stay O(1) across 51 & 500 routes while add/rename/delete, middleware.ts, and content-driven staticParams() always update HTML, sitemap, llms.txt, .md, and types", async () => {
   const dir = join(import.meta.dir, `.route-reuse-${Bun.randomUUIDv7()}`);
@@ -11,7 +12,7 @@ test("route-reuse: content edits stay O(1) across 51 & 500 routes while add/rena
     mkdirSync(join(dir, "routes/blog/[slug]"), { recursive: true });
     mkdirSync(join(dir, "routes/blog/pinned"), { recursive: true });
     mkdirSync(join(dir, "data"), { recursive: true });
-    symlinkSync(nm, join(dir, "node_modules"));
+    linkDirSync(nm, join(dir, "node_modules"));
     writeFileSync(join(dir, "package.json"), `{"type":"module"}`);
     writeFileSync(join(dir, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     writeFileSync(
@@ -111,6 +112,6 @@ export default function Post(_req: Request, ctx: any) { return <h1>Post:{ctx.par
     await waitHtml("/p0/", "P0 v2", 200);
   } finally {
     await srv?.stop(true);
-    rmSync(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 }, 25000);
