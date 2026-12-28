@@ -47,7 +47,7 @@ export async function prepare(root: string, files: Map<string, Blob>, quality = 
   return sizes;
 }
 
-function choose<T>(header: string | null, plain: T, br?: T, gzip?: T) {
+export function choose<T>(header: string | null, plain: T, br?: T, gzip?: T) {
   if (!header) return plain;
   if (!header.includes(";")) {
     if (br && /(?:^|,)\s*(?:br|\*)\s*(?:,|$)/i.test(header)) return br;
@@ -444,24 +444,29 @@ async function snapshot(
   return { body, plain, br, gzip, modified };
 }
 
+export type AssetResponder = ((req: Request) => Response) & { hasBr: boolean; hasGzip: boolean };
+
 export async function asset(
   cache: Cache | undefined,
   file: Blob | RawAsset,
   headers: Record<string, string>,
   status = 200,
-) {
+): Promise<AssetResponder> {
   const { body, plain, br, gzip, modified } = await snapshot(cache, file, headers, status);
-  return (req: Request) => {
-    const response = choose(req.headers.get("accept-encoding"), plain, br, gzip);
-    if (!response) return unacceptable();
-    if (status !== 200) return response.full.clone();
-    const res = precondition(req.headers, response.tag, modified);
-    if (res === 304) return response.valid.clone();
-    if (res === 412) return new Response(null, { status: 412 });
-    if (response === plain && req.method === "GET") {
-      const part = partial(req.headers, body, response.full.headers);
-      if (part) return part;
-    }
-    return response.full.clone();
-  };
+  return Object.assign(
+    (req: Request) => {
+      const response = choose(req.headers.get("accept-encoding"), plain, br, gzip);
+      if (!response) return unacceptable();
+      if (status !== 200) return response.full.clone();
+      const res = precondition(req.headers, response.tag, modified);
+      if (res === 304) return response.valid.clone();
+      if (res === 412) return new Response(null, { status: 412 });
+      if (response === plain && req.method === "GET") {
+        const part = partial(req.headers, body, response.full.headers);
+        if (part) return part;
+      }
+      return response.full.clone();
+    },
+    { hasBr: Boolean(br), hasGzip: Boolean(gzip) },
+  );
 }

@@ -17,7 +17,7 @@ import {
   runPageScope,
 } from "../batteries/cache";
 import type { ObservabilityRuntime } from "../batteries/observability";
-import { asset, privatePage, setHeaders, uncached } from "../http/delivery";
+import { asset, type AssetResponder, choose, privatePage, setHeaders, uncached } from "../http/delivery";
 import type { View } from "../index";
 import type { PersonalRenderer } from "../render/document";
 import {
@@ -43,12 +43,12 @@ import {
 } from "./request-context";
 
 type SharedPair = {
-  html: Handler;
+  html: Handler | AssetResponder;
   personal?: (request: Request, params: Params, current?: RequestContext) => Response | Promise<Response>;
   plainBytes: Uint8Array<ArrayBuffer>;
-  markdown?: Handler;
+  markdown?: AssetResponder;
   mdBytes?: Uint8Array<ArrayBuffer>;
-  markdownExplicit?: Handler;
+  markdownExplicit?: AssetResponder;
 };
 
 type StoredPage = {
@@ -100,16 +100,6 @@ const mdLinkHdr = (ok: boolean, vary: string, twin: string, base: string, llms?:
 const EMPTY = new Uint8Array(0) as Uint8Array<ArrayBuffer>;
 const bypassPair = (html: Handler, bypass: string) => ({ value: { html, plainBytes: EMPTY }, bypass });
 
-function pickEncoding(req: Request, compress: boolean): Encoding | null {
-  if (!compress) return "plain";
-  const ae = req.headers.get("accept-encoding");
-  if (!ae) return "plain";
-  if (ae.includes(";")) return null;
-  if (ae.includes("br")) return "br";
-  if (ae.includes("gzip")) return "gzip";
-  return "plain";
-}
-
 const PRECOND_HEADERS = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "range"];
 const hasPrecondition = (h: Headers) => PRECOND_HEADERS.some((k) => h.has(k));
 
@@ -118,8 +108,8 @@ function buildPair(store: CacheStore, key: string, raw: string): SharedPair | Pr
     const s = JSON.parse(raw) as StoredPage;
     const plainBytes = new TextEncoder().encode(s.html) as Uint8Array<ArrayBuffer>;
     const html = await asset(uncached, new Blob([plainBytes], { type: "text/html;charset=utf-8" }), s.headers, 200);
-    let markdown: Handler | undefined;
-    let markdownExplicit: Handler | undefined;
+    let markdown: AssetResponder | undefined;
+    let markdownExplicit: AssetResponder | undefined;
     let mdBytes: Uint8Array<ArrayBuffer> | undefined;
     if (s.md !== undefined && s.mdHeaders && s.mdExpHeaders) {
       mdBytes = new TextEncoder().encode(s.md) as Uint8Array<ArrayBuffer>;
@@ -147,27 +137,37 @@ function tryFast(
     pair.markdown !== undefined && ((accept !== null && accept.includes("markdown")) || detector !== null);
   const asMd = checkMd && wantsMarkdown(req, detector);
   if (req.method !== "GET" || hasPrecondition(req.headers)) return null;
-  const enc = pickEncoding(req, true);
-  if (enc === null) return null;
+  const handler = (asMd ? pair.markdown! : pair.html) as AssetResponder;
+  const enc = choose<Encoding>(
+    req.headers.get("accept-encoding"),
+    "plain",
+    handler.hasBr ? "br" : undefined,
+    handler.hasGzip ? "gzip" : undefined,
+  );
+  if (!enc) return null;
   const ageSec = (ageMs / 1000) | 0;
   if (slot.bake.sec !== ageSec) slot.bake = { sec: ageSec };
   const variant = asMd ? (`md-${enc}` as const) : enc;
   let baked = slot.bake[variant];
   if (!baked) {
-    const base = (asMd ? pair.markdown! : pair.html)(req) as Response;
+    const base = handler(req);
+    if (base.status !== 200) return base;
+    const ce = base.headers.get("content-encoding");
+    const produced: Encoding = ce === "br" ? "br" : ce === "gzip" ? "gzip" : "plain";
+    const producedVariant = asMd ? (`md-${produced}` as const) : produced;
     const hdrs = Object.fromEntries(base.headers);
     hdrs["cache-status"] = formatCacheStatus("hit", "fresh", ttlMs, ageMs);
     hdrs.age = String(ageSec);
-    if (enc === "plain") {
+    if (produced === "plain") {
       baked = new Response(asMd ? pair.mdBytes : pair.plainBytes, { status: base.status, headers: hdrs });
-      slot.bake[variant] = baked;
+      slot.bake[producedVariant] = baked;
     } else {
       const target = slot.bake;
       void base
         .clone()
         .bytes()
         .then((bytes) => {
-          target[variant] = new Response(bytes, { status: base.status, headers: hdrs });
+          target[producedVariant] = new Response(bytes, { status: base.status, headers: hdrs });
         });
       return patchHeaders(base, (h) => {
         h.set("Cache-Status", hdrs["cache-status"]);
