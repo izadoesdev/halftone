@@ -7,7 +7,8 @@ import { safeLocalPath, SsrfError, type SafeFetchOptions } from "../core/ssrf";
 import { loadSafeImage } from "../images/safe";
 import type { Page, Site } from "../index";
 import type { ResolvedConfig } from "../routing/rules";
-import type { ResolvedMetadata } from "../seo/head";
+import { resolveMetadata, type ResolvedMetadata } from "../seo/head";
+import { defaultOg } from "./default-og";
 import { renderServer } from "./ssr";
 
 export { SsrfError };
@@ -67,7 +68,7 @@ export interface OgContext {
 }
 export type OgRenderer = (ctx: OgContext) => ComponentChildren | Promise<ComponentChildren>;
 export interface OgConfig extends OgOptions {
-  render: OgRenderer;
+  render?: OgRenderer;
   path?: string | ((ctx: OgContext) => string);
   secret?: Secrets;
   alt?: string;
@@ -318,7 +319,9 @@ function activeOg(site: Site, page: Page, meta?: ResolvedMetadata, skip = false,
   if (hasImages(viewMeta) || (!page.og && hasImages(page.meta))) return null;
   const pageOg = typeof page.og === "function" ? { render: page.og } : page.og;
   const render = pageOg?.render ?? site.og?.render;
-  return render ? { ...site.og, ...pageOg, render } : null;
+  if (!render && (meta?.openGraph.images !== undefined || (meta?.twitter && meta.twitter.images !== undefined)))
+    return null;
+  return { ...site.og, ...pageOg, render };
 }
 
 function siteSecrets(site: Site, dev: boolean) {
@@ -383,13 +386,15 @@ export function createSiteOgBuilder(
 ) {
   const disk = contentCache(root, "og", "*.{png,jpg,webp}");
   const loadFonts = siteFonts(site, root, srcDir);
-  async function attach(page: Page, meta: ResolvedMetadata, skip: boolean, out: string) {
+  async function attach(page: Page, meta: ResolvedMetadata, skip: boolean, out: string, hasImage = false) {
     const config = out.includes("[") ? null : activeOg(site, page, meta, skip);
-    if (!config) return;
+    if (!config || (!config.render && (hasImage || page.render || (!site.og && !page.og && !meta.title)))) return;
     const size = dims(config);
     const ext = EXT[size.format];
     const ctx = makeCtx(page.path, meta, site.origin);
-    const html = await toHtml(await config.render(ctx));
+    const html = config.render
+      ? await toHtml(await config.render(ctx))
+      : defaultOg(ctx, site, root, size.width, size.height);
     const stamps = [...html.matchAll(LOCAL_REF)].map(([, refPath]) => {
       try {
         const info = statSync(safeLocalPath(refPath!, root));
@@ -405,8 +410,10 @@ export function createSiteOgBuilder(
     let bytes = hit?.bytes;
     if (!bytes) {
       const rendered = await renderOg(html, { ...config, ...size, root, lang: meta.lang, fonts });
-      if (rendered.warnings.length) logWarn(page.path, rendered.warnings);
-      else await disk.write(key, ext, rendered.bytes);
+      if (rendered.warnings.length) {
+        logWarn(page.path, rendered.warnings);
+        if (!config.render) return;
+      } else await disk.write(key, ext, rendered.bytes);
       bytes = rendered.bytes;
     }
     const customPath = typeof config.path === "function" ? config.path(ctx) : config.path;
@@ -429,15 +436,15 @@ export async function attachLiveOg(
   meta: ResolvedMetadata,
   cfg: ResolvedConfig,
   skip: boolean,
-  live: { path: string; params?: Params; dev: boolean; viewMeta?: Site["meta"] },
+  live: { hasImage?: boolean; path: string; params?: Params; dev: boolean; viewMeta?: Site["meta"] },
 ) {
   const config = activeOg(site, page, meta, skip, live.viewMeta);
-  if (!config) return;
+  if (!config || (!config.render && live.hasImage)) return;
   const payload = {
     route: page.path,
     path: live.path.slice(0, 256),
-    title: meta.title.slice(0, 300),
-    description: meta.description?.slice(0, 500),
+    title: config.render ? meta.title.slice(0, 300) : Array.from(meta.title).slice(0, 180).join(""),
+    description: config.render ? meta.description?.slice(0, 500) : undefined,
     params: live.params ?? {},
     lang: meta.lang,
   };
@@ -468,13 +475,16 @@ export function createSiteOgRoute(root: string, site: Site, dev: boolean) {
       const config = page ? activeOg(site, page) : null;
       if (!page || !config) throw fail("FORBIDDEN", "Unknown OG route.", 404);
       const meta = {
+        ...resolveMetadata({ layers: [site.meta, page.meta] }),
         title: String(params.title ?? ""),
         description: params.description as string | undefined,
         lang: String(params.lang ?? "en"),
-      } as ResolvedMetadata;
+      };
       const ctx = makeCtx(String(params.path ?? page.path), meta, site.origin, (params.params as Params) ?? {});
       const fonts = await loadFonts(config.fonts);
-      return { element: await config.render(ctx), options: { ...config, lang: meta.lang, root, fonts } };
+      const { width, height } = dims(config);
+      const element = config.render ? await config.render(ctx) : defaultOg(ctx, site, root, width, height);
+      return { element, options: { ...config, lang: meta.lang, root, fonts } };
     },
   });
   return { path: "/_bloodjet/og/[token]", methods: { GET } };

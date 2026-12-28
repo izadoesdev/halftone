@@ -8,6 +8,10 @@ Install the optional renderer (`>=2.23.2 <2.25.0`, tested on Linux x64):
 bun add @takumi-rs/core@2.23.2
 ```
 
+With the renderer installed in your project, static pages without a social image get a title card. It uses your site name and a local PNG, JPEG or WebP icon when available. Set `page.og: false` to skip a page. For scripts outside the bundled font, supply `Site.fonts` or `og.fonts`. If glyphs are missing, the build warns and omits the default card.
+
+Live pages need a signing secret. Set `og: { secret: Bun.env.BLOODJET_OG_SECRET }` to use the same design. To draw your own card, supply `render`.
+
 ```tsx
 import type { Site } from "bloodjet";
 

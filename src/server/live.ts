@@ -902,7 +902,7 @@ export async function serverRoutes(
       }
     }
   }
-  if (manifestExists && (site.og || (site.pages ?? []).some((p) => p.og && p.render))) {
+  if (manifestExists && (site.pages ?? []).some((p) => p.render && p.og !== false && (p.og || site.og))) {
     routes.push((await import("../render/og")).createSiteOgRoute(projectRoot, site, !!files));
   }
 

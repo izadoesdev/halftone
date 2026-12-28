@@ -78,7 +78,7 @@ export type DocumentBuild = {
   publicFile?: (path: string) => Blob | undefined;
   config?: ResolvedConfig;
   scanCache?: Map<string, string[]>;
-  og?: { attach: (p: Page, m: ResolvedMetadata, s: boolean, o: string) => Promise<void> };
+  og?: { attach: (p: Page, m: ResolvedMetadata, s: boolean, o: string, hasImage: boolean) => Promise<void> };
   nav?: NavBuild;
   mwMatches?: MiddlewareMatcher | null;
   endpointPaths?: readonly string[];

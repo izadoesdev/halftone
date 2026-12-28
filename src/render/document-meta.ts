@@ -71,16 +71,18 @@ export async function buildHeadAndMeta(
   );
   const isErrorPage = prep ? prep.errorPage : errorOutputs.has(ctx.output);
   const preview = prep ? prep.preview : isPreviewDeployment(ctx.site);
-  if (ctx.build?.og) await ctx.build.og.attach(ctx.page, resolvedMeta, isErrorPage || preview, ctx.output);
+  const socialImage = await pickPageSocialImage(ctx, resolvedMeta, isErrorPage, bodyHtml);
+  if (ctx.build?.og)
+    await ctx.build.og.attach(ctx.page, resolvedMeta, isErrorPage || preview, ctx.output, !!socialImage);
   else if (ctx.live && ctx.page.og !== false && (ctx.page.og || ctx.site.og)) {
     await (await import("./og")).attachLiveOg(ctx.site, ctx.page, resolvedMeta, ctx.config, isErrorPage || preview, {
+      hasImage: !!socialImage,
       path,
       params: ctx.live.params ?? ctx.live.visitor?.context.params,
       dev: ctx.live.dev,
       viewMeta: ctx.live.view.meta,
     });
   }
-  const socialImage = await pickPageSocialImage(ctx, resolvedMeta, isErrorPage, bodyHtml);
   return {
     headBase:
       renderPageSeo(ctx.site, ctx.page, path, resolvedMeta, ctx.config, isErrorPage, preview, socialImage) +

@@ -528,7 +528,7 @@ export async function compile(
   };
 
   const og =
-    site.og || site.pages.some((p) => p.og)
+    site.og || site.pages.some((p) => p.og) || existsSync(resolve(root, "node_modules/@takumi-rs/core"))
       ? (await import("../render/og")).createSiteOgBuilder(root, site, config, files, srcDir)
       : undefined;
   let navBuild: NavBuild | undefined;

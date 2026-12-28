@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { linkDir } from "./_platform";
 import { compile } from "../src/build/build";
 import { auditSite } from "../src/check/check";
 import { match, serverRoutes } from "../src/server/live";
@@ -436,6 +437,44 @@ export default site;
       expect(cachedOg).toBeTruthy();
       const verified = await verifyOgUrl<{ params: Record<string, string> }>(cachedOg![1]!, SECRET_A);
       expect(verified?.params).toEqual({ id: "42" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("installed renderer fills only missing public images and uses the local icon", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bj-default-og-"));
+    try {
+      const build = async (icon: boolean) => {
+        const dir = join(root, String(icon));
+        mkdirSync(join(dir, "node_modules"), { recursive: true });
+        await linkDir(join(process.cwd(), "node_modules/@takumi-rs"), join(dir, "node_modules/@takumi-rs"));
+        writeFileSync(join(dir, "icon.png"), PNG_1X1);
+        writeFileSync(
+          join(dir, "site.tsx"),
+          `export default {
+          origin: "https://example.org",
+          meta: { title: "Journal", icons: ${icon ? '{icon:"./icon.png"}' : "{}"} },
+          pages: [
+            { path: "/", meta: { title: "L'été & l'hiver ".repeat(30) }, body: <main>Story</main> },
+            { path: "/manual/", meta: { openGraph: { images: ["/cover.png"] } }, body: <main>Cover</main> },
+            { path: "/private/", meta: { robots: "noindex" }, body: <main>Private</main> },
+            { path: "/skip/", og: false, body: <main>Skip</main> }
+          ]
+        }`,
+        );
+        const files = await compile(dir);
+        const html = await files.get("/index.html")!.text();
+        const url = html.match(/property="og:image" content="https:\/\/example.org([^"]+)"/)?.[1];
+        expect(url).toBeDefined();
+        expect(await files.get("/manual/index.html")!.text()).toContain("cover.png");
+        for (const route of ["skip", "private"])
+          expect(await files.get("/" + route + "/index.html")!.text()).not.toContain("og:image");
+        const bytes = await files.get(url!)!.bytes();
+        expect(pngDims(bytes)).toEqual({ width: 1200, height: 630 });
+        return bytes;
+      };
+      expect(await build(true)).not.toEqual(await build(false));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
