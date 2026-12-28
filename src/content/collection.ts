@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { h, type ComponentChildren, type ComponentType } from "preact";
+import { mapPool } from "../core/constants";
 import type { Page } from "../index";
 import type { FeedItem } from "../seo/feeds";
 import { W3C_DATE_RE } from "../seo/sitemaps";
@@ -130,8 +131,14 @@ const CACHE_KEY = Symbol.for("bloodjet.content.cache");
 
 const getBuildCtx = () => (globalThis as Record<symbol, { root: string; dev: boolean } | undefined>)[BUILD_CTX];
 const getCache = () => ((globalThis as Record<symbol, Map<string, CacheRecord>>)[CACHE_KEY] ??= new Map());
-const compact = <T extends Rec>(obj: T) =>
-  Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
+function compact<T extends Rec>(obj: T): Partial<T> {
+  const out: Rec = {};
+  for (const k in obj) {
+    const v = obj[k];
+    if (v !== undefined) out[k] = v;
+  }
+  return out as Partial<T>;
+}
 
 function strField(data: Rec, ...keys: string[]): string | undefined {
   for (const key of keys) if (typeof data[key] === "string") return data[key] as string;
@@ -466,9 +473,16 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
           .some((s) => s === "node_modules" || s === ".git" || s === "dist" || s.startsWith(".bloodjet-"));
         if (!skip && !excludes.some((g) => g.match(norm))) rels.push(norm);
       }
-      for (const rel of rels.sort()) add(await readLocal(rel));
+      rels.sort();
+      const loaded = new Array<ContentEntry<T>>(rels.length);
+      await mapPool(rels, 64, async (rel, i) => {
+        loaded[i] = await readLocal(rel);
+      });
+      for (let i = 0; i < loaded.length; i++) add(loaded[i]!);
     } else if (options.load) {
-      for (const item of await options.load()) {
+      const rawItems = [...(await options.load())];
+      const loaded = new Array<ContentEntry<T>>(rawItems.length);
+      await mapPool(rawItems, 64, async (item, i) => {
         const slug = String(item.slug);
         const filePath = item.filePath ?? `external:${slug}`;
         const raw = item.data ?? {};
@@ -476,8 +490,9 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
         const data = await validateData(options.schema, raw, filePath, slug);
         const record = data as Rec;
         const lastmod = toIsoDate(item.lastmod) ?? pickDate(record, MOD_KEYS) ?? pickDate(record, PUB_KEYS);
-        add(await createEntry(slug, filePath, data, item.body ?? "", 1, lastmod));
-      }
+        loaded[i] = await createEntry(slug, filePath, data, item.body ?? "", 1, lastmod);
+      });
+      for (let i = 0; i < loaded.length; i++) add(loaded[i]!);
     }
 
     return entries.sort((a, b) => a.slug.localeCompare(b.slug));

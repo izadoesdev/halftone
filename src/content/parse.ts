@@ -89,7 +89,8 @@ export function parseFrontmatter(
   raw: string,
   filePath?: string,
 ): { data: Record<string, unknown>; body: string; bodyLine: number } {
-  const text = (raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).replace(/\r\n?/g, "\n");
+  const stripped = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const text = stripped.includes("\r") ? stripped.replace(/\r\n?/g, "\n") : stripped;
   const open = /^---[ \t]*(?:\n|$)/.exec(text);
   if (!open) return { data: {}, body: text, bodyLine: 1 };
 
@@ -101,7 +102,8 @@ export function parseFrontmatter(
 
   const yaml = rest.slice(0, close.index);
   const body = rest.slice(close.index + close[0].length);
-  const bodyLine = yaml.split("\n").length + 2;
+  let bodyLine = 3;
+  for (let i = 0; i < yaml.length; i++) if (yaml.charCodeAt(i) === 10) bodyLine++;
   if (!yaml.trim()) return { data: {}, body, bodyLine };
 
   let parsed: unknown;

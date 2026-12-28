@@ -729,3 +729,35 @@ test("renderMdx ignores ESM import/export, JSX comments, and component tags insi
     "Unsupported ESM import/export",
   );
 });
+
+test("defineCollection parallel reads preserve sorted order, deterministic duplicate-slug error, and async external load", async () => {
+  const postsDir = join(root, "posts");
+  await mkdir(postsDir, { recursive: true });
+  await Promise.all(
+    Array.from({ length: 120 }, (_, i) => {
+      const id = String(119 - i).padStart(3, "0");
+      return Bun.write(join(postsDir, `p-${id}.md`), `---\ntitle: Post ${id}\n---\nBody ${id}\n`);
+    }),
+  );
+  const col = defineCollection({ dir: "posts", root });
+  const entries = await col.all();
+  expect(entries).toHaveLength(120);
+  expect(entries[0]!.slug).toBe("p-000");
+  expect(entries[119]!.slug).toBe("p-119");
+  expect(entries.every((e, i) => e.slug === `p-${String(i).padStart(3, "0")}`)).toBe(true);
+
+  await Bun.write(join(postsDir, "z-dup.md"), `---\nslug: dup\ntitle: Z\n---\nZ\n`);
+  await Bun.write(join(postsDir, "a-dup.md"), `---\nslug: dup\ntitle: A\n---\nA\n`);
+  await expect(col.all()).rejects.toThrow(/Duplicate content slug "dup" in ".*z-dup\.md" and ".*a-dup\.md"/);
+
+  const ext = defineCollection({
+    root,
+    load: async () => [
+      { slug: "c", data: { n: 3 }, body: "C" },
+      { slug: "a", data: { n: 1 }, body: "A" },
+      { slug: "b", data: { n: 2 }, body: "B" },
+    ],
+    schema: async (d) => ({ n: Number(d.n) }),
+  });
+  expect((await ext.all()).map((e) => e.slug)).toEqual(["a", "b", "c"]);
+});
