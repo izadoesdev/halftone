@@ -167,7 +167,7 @@ describe("0 B opt-in guarantee & client bundle budget", () => {
     const lazyRaw = new Uint8Array(await lazyOut.arrayBuffer());
     const lazyBr = brotliCompressSync(lazyRaw, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } });
     expect(stubBr.length).toBeLessThanOrEqual(900);
-    expect(lazyBr.length).toBeLessThanOrEqual(6230);
+    expect(lazyBr.length).toBeLessThanOrEqual(6330);
   });
 
   test("sites without Site.navigation ship 0 B navigation JS and never emit outlets or bloodjet-build", async () => {
@@ -922,8 +922,190 @@ export default {
     } finally {
       proc?.kill(9);
       srv?.stop(true);
-      rmSafe(userDataDir);
+      await rmSafe(userDataDir);
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(skipIfNoChromium("query-replace-focus"))(
+    "real Chromium: fast typing in a search box during query-only replace navigations keeps focus, caret, and loses zero characters",
+    async () => {
+      const dir = tmpDir("query-replace-focus");
+      const userDataDir = resolve(import.meta.dir, `.nav-chrome-qrf-${Bun.randomUUIDv7()}`);
+      mkdirSync(userDataDir, { recursive: true });
+      let srv: Awaited<ReturnType<typeof start>> | undefined;
+      let proc: ReturnType<typeof Bun.spawn> | undefined;
+      try {
+        writeFileSync(
+          dir + "/search.tsx",
+          `import { island } from "${repoRoot}/src/index.tsx";
+          function SearchBox({ q }: { q: string }) {
+            return (
+              <input
+                type="search"
+                defaultValue={q}
+                aria-label="Search items"
+                onInput={(e) => {
+                  const val = (e.currentTarget as HTMLInputElement).value;
+                  const w = window as unknown as {
+                    __t?: ReturnType<typeof setTimeout>;
+                    __bloodjetNav?: { replace: (h: string) => Promise<void> };
+                  };
+                  clearTimeout(w.__t);
+                  w.__t = setTimeout(() => {
+                    void w.__bloodjetNav?.replace(val ? "/?q=" + encodeURIComponent(val) : "/");
+                  }, 25);
+                }}
+              />
+            );
+          }
+          export default island(import.meta, SearchBox, "load");`,
+        );
+        writeFileSync(
+          dir + "/site.tsx",
+          `import type { Site } from "${repoRoot}/src/index.tsx";
+          import SearchBox from "./search";
+          const ITEMS = ["bloodjet", "bloodhound", "blueprint", "fast-search", "focus-keep"];
+          export default {
+            navigation: true,
+            meta: { title: "Search", description: "Live search" },
+            pages: [{
+              path: "/",
+              render: async ({ searchParams }) => {
+                const q = String(searchParams.q ?? "");
+                await Bun.sleep(40);
+                const hits = ITEMS.filter((x) => !q || x.includes(q.toLowerCase()));
+                return (
+                  <main>
+                    <h1>Search</h1>
+                    <SearchBox q={q} />
+                    <p id="echo">{q}</p>
+                    <ul id="hits">{hits.map((h) => <li key={h}>{h}</li>)}</ul>
+                  </main>
+                );
+              },
+            }],
+          } satisfies Site;`,
+        );
+        await publish(dir);
+        srv = await start(dir, 0);
+        proc = Bun.spawn(
+          [
+            CHROMIUM_BIN!,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--no-first-run",
+            "--disable-background-networking",
+            `--user-data-dir=${userDataDir}`,
+            "--remote-debugging-port=0",
+            "about:blank",
+          ],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        const reader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        let wsUrl = "";
+        while (!wsUrl) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value);
+          const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+          if (m) wsUrl = m[1]!;
+        }
+        reader.releaseLock();
+        const cdpPort = new URL(wsUrl).port;
+        const tab = (await (
+          await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, { method: "PUT" })
+        ).json()) as { webSocketDebuggerUrl: string };
+        const ws = new WebSocket(tab.webSocketDebuggerUrl);
+        await new Promise<void>((res, rej) => {
+          ws.onopen = () => res();
+          ws.onerror = rej;
+        });
+        let seq = 1;
+        const cdp = (method: string, params: Record<string, unknown> = {}) =>
+          new Promise<Record<string, unknown>>((resolve, reject) => {
+            const id = seq++;
+            const onMsg = (ev: MessageEvent) => {
+              const msg = JSON.parse(String(ev.data)) as {
+                id?: number;
+                result?: Record<string, unknown>;
+                error?: unknown;
+              };
+              if (msg.id !== id) return;
+              ws.removeEventListener("message", onMsg);
+              if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+              else resolve(msg.result ?? {});
+            };
+            ws.addEventListener("message", onMsg);
+            ws.send(JSON.stringify({ id, method, params }));
+          });
+        const evalJs = async <T,>(expression: string): Promise<T> => {
+          const r = (await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
+            result?: { value: T };
+          };
+          return r.result!.value;
+        };
+        await cdp("Page.enable");
+        await cdp("Page.navigate", { url: `http://127.0.0.1:${srv.port}/` });
+        for (let i = 0; i < 60; i++) {
+          if (await evalJs<boolean>('Boolean(document.querySelector("input[type=search]") && window.__bloodjetNav)'))
+            break;
+          await Bun.sleep(50);
+        }
+        await Bun.sleep(150);
+        await evalJs('document.querySelector("input[type=search]").focus()');
+        const phrase = "bloodjet";
+        for (const ch of phrase) {
+          await cdp("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch, key: ch });
+          await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: ch });
+          await Bun.sleep(18);
+        }
+        for (let i = 0; i < 60; i++) {
+          if ((await evalJs<string>('document.getElementById("echo")?.textContent || ""')) === phrase) break;
+          await Bun.sleep(40);
+        }
+        const afterFast = await evalJs<{
+          focused: boolean;
+          val: string;
+          caret: number | null;
+          echo: string;
+          hits: number;
+        }>(`(() => {
+          const el = document.querySelector("input[type=search]");
+          return {
+            focused: document.activeElement === el,
+            val: el?.value || "",
+            caret: el?.selectionStart ?? null,
+            echo: document.getElementById("echo")?.textContent || "",
+            hits: document.querySelectorAll("#hits li").length,
+          };
+        })()`);
+        expect(afterFast).toEqual({ focused: true, val: "bloodjet", caret: 8, echo: "bloodjet", hits: 1 });
+
+        await evalJs(`(() => {
+          const el = document.querySelector("input[type=search]");
+          el.setSelectionRange(5, 5);
+          return window.__bloodjetNav.replace("/?q=blood");
+        })()`);
+        await Bun.sleep(80);
+        const midCaret = await evalJs<{ focused: boolean; val: string; caret: number | null }>(`(() => {
+          const el = document.querySelector("input[type=search]");
+          return { focused: document.activeElement === el, val: el?.value || "", caret: el?.selectionStart ?? null };
+        })()`);
+        ws.close();
+        expect(midCaret).toEqual({ focused: true, val: "bloodjet", caret: 5 });
+      } finally {
+        proc?.kill(9);
+        srv?.stop(true);
+        await rmSafe(userDataDir);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    45_000,
+  );
 });

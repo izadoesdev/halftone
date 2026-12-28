@@ -104,10 +104,8 @@ const compileLivePattern = (p: string) =>
   new RegExp(
     `^${p
       .replace(/[.+?^${}()|\\]/g, "\\$&")
-      .replace(/\/\[\[\.\.\.\w+\]\]/g, "(?:/.*)?")
-      .replace(/\[\[\.\.\.\w+\]\]/g, ".*")
-      .replace(/\[\.\.\.\w+\]/g, ".+")
-      .replace(/\[\w+\]/g, "[^/]+")}$`,
+      .replace(/(\/)?\[\[\.\.\.\w+\]\]/g, (_, slash) => (slash ? "(?:/.*)?" : ".*"))
+      .replace(/\[(\.\.\.)?\w+\]/g, (_, rest) => (rest ? ".+" : "[^/]+"))}$`,
   );
 
 function encodeFormBody(fd: FormData, source: Element | null): BodyInit {
@@ -137,7 +135,7 @@ function scrollAndFocusHash(hash: string): void {
   if (!t) return;
   t.scrollIntoView();
   if (!t.hasAttribute("tabindex") && t.tabIndex < 0) {
-    t.setAttribute("tabindex", "-1");
+    t.tabIndex = -1;
     t.addEventListener("blur", () => t.removeAttribute("tabindex"), { once: true });
   }
   t.focus({ preventScroll: true });
@@ -156,7 +154,7 @@ function restoreFocus(s: EntryViewState): void {
     : s.focusTestId
       ? query<HTMLElement>(document, `[data-testid="${CSS.escape(s.focusTestId)}"]`)
       : null;
-  if (t && document.contains(t)) t.focus({ preventScroll: true });
+  t?.focus({ preventScroll: true });
 }
 
 function markBusy(el: Element | null, attr: string, on: boolean) {
@@ -191,7 +189,7 @@ function hasUnknownExecutableScripts(
 /** Initialize Bloodjet's opt-in in-page navigation runtime. Zero bytes shipped unless enabled. */
 export function initNavigation(opts: NavigationClientOptions = {}): NavigationController {
   const basePath = (opts.basePath ?? "").replace(/\/$/, "");
-  const nav = typeof window !== "undefined" ? window.navigation : undefined;
+  const nav = (globalThis as { navigation?: Navigation }).navigation;
   if (!nav) {
     return new Proxy({ basePath } as NavigationController, {
       get: (target, prop) => (prop in target ? basePath : noop),
@@ -249,19 +247,14 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
   let destroyed = false;
   let privateEpoch = 0;
   let redirectEpoch = 0;
+  let queryReplace = false;
 
   const clearPrivateCache = () => {
     privateEpoch++;
     for (const [key, entry] of cache) if (entry.oneShot) cache.delete(key);
   };
-  const clearCaches = () => {
-    cache.clear();
-    staticCache.clear();
-  };
-  const clearAll = () => {
-    clearPrivateCache();
-    clearCaches();
-  };
+  const clearCaches = () => (cache.clear(), staticCache.clear());
+  const clearAll = () => (clearPrivateCache(), clearCaches());
 
   const inScope = (u: URL) =>
     u.origin === location.origin &&
@@ -330,9 +323,8 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
   const setPending = (source: Element | null, busy: boolean) => {
     if (pendingEl && pendingEl !== source) markBusy(pendingEl, "data-bj-pending", false);
-    pendingEl = busy ? source : null;
     markBusy(rootEl, "data-bj-loading", busy);
-    markBusy(source, "data-bj-pending", busy);
+    markBusy((pendingEl = busy ? source : null), "data-bj-pending", busy);
   };
 
   const announcer =
@@ -367,21 +359,15 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
       if (nextVal !== null) rootEl.setAttribute(attr, nextVal), managedHtmlAttrs.add(attr);
       else if (managedHtmlAttrs.delete(attr)) rootEl.removeAttribute(attr);
     }
-    for (const name of [...managedBodyAttrs]) {
+    for (const name of managedBodyAttrs) {
       if (!nextDoc.body.hasAttribute(name)) doc.body.removeAttribute(name), managedBodyAttrs.delete(name);
     }
-    for (const attr of [...nextDoc.body.attributes]) {
-      doc.body.setAttribute(attr.name, attr.value);
-      managedBodyAttrs.add(attr.name);
+    for (const { name, value } of nextDoc.body.attributes) {
+      doc.body.setAttribute(name, value);
+      managedBodyAttrs.add(name);
     }
     for (const n of managedHead) n.remove();
     managedHead = new Set(queryAll(nextDoc.head, HEAD_SYNC_SELECTOR).map((n) => doc.head.appendChild(n)));
-
-    const nextParams = readMeta(nextDoc, "bloodjet-params");
-    const paramsMeta = query<HTMLMetaElement>(doc.head, "meta[name=bloodjet-params]");
-    if (!nextParams) paramsMeta?.remove();
-    else if (paramsMeta) paramsMeta.content = nextParams;
-    else doc.head.append(mk("meta", { name: "bloodjet-params", content: nextParams }));
   };
 
   const fetchDoc = (
@@ -584,6 +570,18 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         : queryAll(nextDoc.body, "template[data-bj-p]").filter((el) => !swapSource.contains(el));
 
     const swapDom = () => {
+      const active = queryReplace ? (doc.activeElement as HTMLInputElement | null) : null;
+      const savedInput =
+        active && "selectionStart" in active && swapTarget.contains(active)
+          ? ([
+              active.id,
+              active.tagName,
+              queryAll(swapTarget, active.tagName).indexOf(active),
+              active.value,
+              active.selectionStart,
+              active.selectionEnd,
+            ] as const)
+          : null;
       unmountIslands(swapTarget);
       const nextNodes: Node[] = [...swapSource.childNodes, ...extraPropsBags];
       if (swapTarget === doc.body) nextNodes.push(announcer);
@@ -595,9 +593,25 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
         for (const r of islandResults) r.mod?.default?.(swapTarget);
         if (islandResults.every((r) => !r.mod?.default)) win.$mount?.(swapTarget);
       }
+      if (savedInput) {
+        const [id, tag, index, value, start, end] = savedInput;
+        const target = (id && doc.getElementById(id)) || queryAll(swapTarget, tag)[index];
+        if (target && "selectionStart" in target) {
+          const input = target as HTMLInputElement;
+          input.value = value;
+          input.focus({ preventScroll: true });
+          try {
+            if (start != null) input.setSelectionRange(start, end);
+          } catch {}
+        }
+      }
     };
 
-    const svt = viewTransitions && !matchMedia("(prefers-reduced-motion:reduce)").matches && doc.startViewTransition;
+    const svt =
+      !queryReplace &&
+      viewTransitions &&
+      !matchMedia("(prefers-reduced-motion:reduce)").matches &&
+      doc.startViewTransition;
     if (svt) {
       try {
         const tr = (svt as (o: unknown) => ViewTransition).call(doc, { update: swapDom, types: [direction] });
@@ -613,7 +627,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     if (isTraverse && restoreView) {
       if (restoreView.y > 0) {
         requestAnimationFrame(() => {
-          if (!destroyed && Math.abs(window.scrollY - restoreView.y) > 4) window.scrollTo(0, restoreView.y);
+          if (!destroyed && Math.abs(scrollY - restoreView.y) > 4) scrollTo(0, restoreView.y);
         });
       }
       restoreFocus(restoreView);
@@ -785,9 +799,11 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
 
     const cur = nav.currentEntry;
     const fromIdx = cur?.index ?? 0;
-    if (cur) capSet(viewStates, cur.key, { y: window.scrollY, ...captureFocus() }, MAX_VIEW_STATES);
-    const scrollMode = keepScroll ? "manual" : "after-transition";
-    const hasSavedFocus = navType === "traverse" && viewStates.has(navEvent.destination.key);
+    queryReplace =
+      navType === "replace" && !formData && parseUrl(cur?.url || location.href)?.pathname === destUrl.pathname;
+    if (cur) capSet(viewStates, cur.key, { y: scrollY, ...captureFocus() }, MAX_VIEW_STATES);
+    const scrollMode = keepScroll || queryReplace ? "manual" : "after-transition";
+    const hasSavedFocus = queryReplace || (navType === "traverse" && viewStates.has(navEvent.destination.key));
     navEvent.intercept({
       scroll: scrollMode,
       focusReset: hasSavedFocus ? "manual" : scrollMode,
@@ -846,7 +862,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
   };
 
   function observeVisibleLinks() {
-    if (!viewportPrefetch || !canNetworkPrefetch() || !("IntersectionObserver" in window)) return;
+    if (!viewportPrefetch || !canNetworkPrefetch() || !("IntersectionObserver" in win)) return;
     viewportObserver?.disconnect();
     viewportObserver = new IntersectionObserver((entries) => {
       const main: URL[] = [];
@@ -871,7 +887,7 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     if (!canNetworkPrefetch()) return;
     const u =
       staleTimeMs > 0 &&
-      query(doc.head, 'meta[name="bloodjet-build"][data-cache="1"]') &&
+      query(doc.head, "meta[name=bloodjet-build][data-cache='1']") &&
       isStaticOrSharedPage(location.pathname)
         ? parseUrl(location.pathname)
         : null;
@@ -879,17 +895,17 @@ export function initNavigation(opts: NavigationClientOptions = {}): NavigationCo
     if (viewportPrefetch) observeVisibleLinks();
   };
   if (doc.readyState === "complete") runIdle();
-  else listen(window, "load", () => setTimeout(runIdle, 0));
+  else listen(win, "load", () => setTimeout(runIdle, 0));
 
-  listen(window, "bloodjet:dev-update", () => {
+  listen(win, "bloodjet:dev-update", () => {
     buildId = readMeta(doc, "bloodjet-build") || buildId;
     clearAll();
   });
 
-  const cs = (window as Window & { cookieStore?: EventTarget }).cookieStore;
+  const cs = (win as Window & { cookieStore?: EventTarget }).cookieStore;
   if (cs) listen(cs, "change", clearPrivateCache);
-  listen(doc, "visibilitychange", () => doc.visibilityState === "hidden" && clearPrivateCache());
-  listen(window, "pageshow", (e) => (e as PageTransitionEvent).persisted && clearPrivateCache());
+  listen(doc, "visibilitychange", () => doc.hidden && clearPrivateCache());
+  listen(win, "pageshow", (e) => (e as PageTransitionEvent).persisted && clearPrivateCache());
 
   const controller: NavigationController & { _handle?: (event: NavigateEvent, fromIndex?: number) => Promise<void> } = {
     basePath,
