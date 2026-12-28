@@ -190,7 +190,39 @@ const CLIENT_HOOKS: Record<number, string> = {
 };
 const islandsCtxKey = (Islands as unknown as { __c?: string }).__c;
 const hooksOpt = options as { __h?: (comp: any, idx: number, type: number) => void; __bjHookGuard?: boolean };
-let activeSyncGuard: { violation: Error | null } | null = null;
+let syncGuard = false,
+  syncErr: Error | null = null;
+const loggedIssues = new Set<string>();
+export type ServerRenderIssueKind = "server-hook" | "form-missing-method";
+let issueListener: ((kind: ServerRenderIssueKind, page: string, error: Error) => void) | null = null;
+
+export function onServerRenderIssue(fn: ((kind: ServerRenderIssueKind, page: string, error: Error) => void) | null) {
+  issueListener = fn;
+}
+
+function reportIssue(kind: ServerRenderIssueKind, path: string, err: Error, fatal: boolean) {
+  issueListener?.(kind, path, err);
+  if (fatal) throw err;
+  const k = kind + path;
+  if (!loggedIssues.has(k) && loggedIssues.add(k)) console.error(`[bloodjet] ${path}: ${err.message}`);
+}
+
+function afterRender(page: Page, html: string, err: Error | null, fatal: boolean) {
+  if (err) reportIssue("server-hook", page.path, err, fatal);
+  if (!page.action || html.includes("<!--$i:") || html.includes("data-e=") || html.includes("data-defer=")) return;
+  const forms = html.match(/<form\b[^>]*>/gi);
+  if (
+    forms &&
+    !forms.some((t) => /\bmethod\s*=\s*["']?post\b/i.test(t)) &&
+    forms.some((t) => !/\b(?:method|action)\s*=/i.test(t) && !/\brole\s*=\s*["']?search\b/i.test(t))
+  ) {
+    const k = "f:" + page.path;
+    if (!loggedIssues.has(k) && loggedIssues.add(k))
+      console.warn(
+        `[bloodjet] Page "${page.path}" has action() but <form> lacks method="post". Add method="post" or use <Form>.`,
+      );
+  }
+}
 
 function ensureHookGuard() {
   if (hooksOpt.__bjHookGuard) return;
@@ -200,17 +232,18 @@ function ensureHookGuard() {
     prev?.(comp, idx, type);
     const hookName = CLIENT_HOOKS[type];
     if (!hookName) return;
-    const provider = islandsCtxKey ? comp?.context?.[islandsCtxKey] : undefined;
-    const reg = provider?.props?.value;
+    const reg = islandsCtxKey ? comp?.context?.[islandsCtxKey]?.props?.value : undefined;
+    if (reg === "nested") return;
     // Never throw inside options.__h: preact/hooks resets currentHook AFTER __h returns.
     const box = reg as { __bjGuard?: { violation: Error | null }; __bjEnhance?: number } | null | undefined;
-    const target = box?.__bjGuard ?? (!provider ? activeSyncGuard : null);
-    if (target && !target.violation) {
-      const n = comp?.__v?.type?.displayName || comp?.__v?.type?.name || "Component";
-      target.violation = new Error(
-        `Cannot use ${hookName} in ${box?.__bjEnhance ? "enhance()" : "server"} component <${n}>. Move it to its own file with island(import.meta, ${n}).`,
-      );
-    }
+    const target = box?.__bjGuard;
+    if (target ? target.violation : !syncGuard || syncErr) return;
+    const n = comp?.__v?.type?.displayName || comp?.__v?.type?.name || "Component";
+    const err = new Error(
+      `Cannot use ${hookName} in ${box?.__bjEnhance ? "enhance()" : "server"} component <${n}>. Move it to its own file with island(import.meta, ${n}).`,
+    );
+    if (target) target.violation = err;
+    else syncErr = err;
   };
 }
 
@@ -782,6 +815,7 @@ export function prepareLive(
       defaultDeferredPrefix = base + deferredTagsHtml + "</head>" + bodyTag;
     }
   }
+  ensureHookGuard();
   return {
     output,
     route,
@@ -851,59 +885,59 @@ export function renderLiveSync(
   let bodyHtml: string;
   const counts = prep.counts;
   try {
-    if (live.dev) ensureHookGuard();
+    syncErr = null;
+    syncGuard = true;
     if (!counts) {
       // Zero-island route: skip Islands.Provider, Deferred.Provider, Map, and closures completely.
-      const guard = live.dev ? { violation: null as Error | null } : null;
-      if (guard) activeSyncGuard = guard;
-      let rendered: string | Promise<string>;
-      try {
-        rendered = renderServer(content, undefined, true);
-      } finally {
-        if (guard) activeSyncGuard = null;
-      }
-      if (guard?.violation) throw guard.violation;
+      const rendered = renderServer(content, undefined, true);
+      syncGuard = false;
+      const hookErr = syncErr;
+      syncErr = null;
       if (typeof rendered !== "string") {
+        if (hookErr) reportIssue("server-hook", page.path, hookErr, live.dev);
         prep.hasDefer = true;
         return null;
       }
       bodyHtml = rendered;
+      if (hookErr || page.action) afterRender(page, bodyHtml, hookErr, live.dev);
     } else {
       const propsBag: string[] = [];
       const ids = (live.ids ??= new Map());
       counts.fill(0);
-      const guardBox = live.dev ? { violation: null as Error | null } : undefined;
-      const register = Object.assign(
-        (
-          sourcePath: string,
-          mode: Mode,
-          _typed?: boolean,
-          _ref?: unknown,
-          _name?: string,
-          suffix = "",
-          propsJson = "{}",
-        ): [number | string, [string, number], number, string] => {
-          const source = mode + ":" + sourcePath + suffix;
-          let id = ids.get(source);
-          if (id === undefined) {
-            id = prep.route.clients.indexOf(islandKey(root, live.keys, sourcePath, mode, suffix));
-            if (id === -1) throw DYNAMIC_ISLAND;
-            ids.set(source, id);
-          }
-          const propIdx = propsBag.push(propsJson) - 1;
-          return [id, [`I${id}-${counts[id]++}`, 0], propIdx, ""];
-        },
-        guardBox ? { __bjGuard: guardBox } : {},
-      );
+      const register = (
+        sourcePath: string,
+        mode: Mode,
+        _typed?: boolean,
+        _ref?: unknown,
+        _name?: string,
+        suffix = "",
+        propsJson = "{}",
+      ): [number | string, [string, number], number, string] => {
+        const source = mode + ":" + sourcePath + suffix;
+        let id = ids.get(source);
+        if (id === undefined) {
+          id = prep.route.clients.indexOf(islandKey(root, live.keys, sourcePath, mode, suffix));
+          if (id === -1) throw DYNAMIC_ISLAND;
+          ids.set(source, id);
+        }
+        const propIdx = propsBag.push(propsJson) - 1;
+        return [id, [`I${id}-${counts[id]++}`, 0], propIdx, ""];
+      };
       const rendered = renderServer(<Islands.Provider value={register}>{content}</Islands.Provider>, undefined, true);
-      if (guardBox?.violation) throw guardBox.violation;
+      syncGuard = false;
+      const hookErr = syncErr;
+      syncErr = null;
       if (typeof rendered !== "string") {
+        if (hookErr) reportIssue("server-hook", page.path, hookErr, live.dev);
         prep.hasDefer = true;
         return null;
       }
       bodyHtml = rendered + propsTag("", propsBag);
+      if (hookErr || page.action) afterRender(page, bodyHtml, hookErr, live.dev);
     }
   } catch (error) {
+    syncGuard = false;
+    syncErr = null;
     if (error === DYNAMIC_ISLAND) return null;
     if (error === ASYNC_BAIL) {
       prep.hasDefer = true;
@@ -1047,9 +1081,8 @@ export async function document(
     clients.push({ path, mode, typed, ref, name });
     return route.clients.push(key) - 1;
   }
-  const checkHooks = Boolean(build || live?.dev);
-  if (checkHooks) ensureHookGuard();
-  const hookState = checkHooks ? { violation: null as Error | null } : null;
+  ensureHookGuard();
+  const hookState = { violation: null as Error | null };
   function createScope(
     scope: string,
     shared?: { bagId: string; propsBag: string[] },
@@ -1076,7 +1109,7 @@ export async function document(
       const propIdx = mode === "enhance" ? -1 : propsBag.push(propsJson) - 1;
       return [id, [maskPrefix, 0], propIdx, bagId];
     };
-    const register = hookState ? Object.assign(rawRegister, { __bjGuard: hookState }) : rawRegister;
+    const register = Object.assign(rawRegister, { __bjGuard: hookState });
     const takeAssets = (n?: string) => {
       const urls = targetUrls.filter((url) => !seenUrls.has(url));
       for (const url of urls) seenUrls.add(url);
@@ -1130,7 +1163,7 @@ export async function document(
           );
           const partWasAsync = typeof rendered !== "string";
           let html = partWasAsync ? await rendered : rendered;
-          if (hookState?.violation) throw hookState.violation;
+          afterRender(page, html, hookState.violation, Boolean(build || live?.dev));
           if (streams) {
             if (partWasAsync) html = reorderPropsBag(html, "D" + id, scope.propsBag);
             return { html: html + propsTag("D" + id, scope.propsBag), assets: () => scope.takeAssets(live?.nonce) };
@@ -1191,7 +1224,7 @@ export async function document(
   const renderedBody = build ? runSharedRender(renderTree) : renderTree();
   const bodyWasAsync = typeof renderedBody !== "string";
   let bodyHtml = bodyWasAsync ? await renderedBody : renderedBody;
-  if (hookState?.violation) throw hookState.violation;
+  afterRender(page, bodyHtml, hookState.violation, Boolean(build || live?.dev));
   const hadStaticDefer = !streams && jobs.length > 0;
   if (hadStaticDefer) {
     // Finished parts can add more of their own.
