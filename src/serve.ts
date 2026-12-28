@@ -1,4 +1,3 @@
-import { enableReactCompat } from "./compat";
 import { resolve } from "node:path";
 import { asset, fileHeaders, httpCache, uncached } from "./delivery";
 import { errorPage } from "./error-page";
@@ -12,7 +11,7 @@ import {
   assetPrefix,
   errorOutputs,
   manifestPath,
-  resolveSiteEntry,
+  importSiteEntry,
   loadStatusResponder,
   mapPool,
   mdHeaders,
@@ -306,9 +305,8 @@ export async function loadStartConfig(root: string): Promise<
   }
 > {
   try {
-    const resolved = resolveSiteEntry(root);
-    if (resolved.entry) enableReactCompat(resolved.root);
-    const site: Site = resolved.entry ? (await import(resolved.entry)).default : {};
+    const resolved = await importSiteEntry(root);
+    const { site } = resolved;
     return {
       ...resolveSiteRuntime(site, resolved.root),
       hasSiteEntry: true,

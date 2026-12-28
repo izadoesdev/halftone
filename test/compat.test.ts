@@ -228,3 +228,93 @@ export default {
   expect(jsEntries[0][1].size).toBeLessThan(14600);
   expect(await files.get("/about/index.html")!.text()).not.toContain("<script");
 });
+
+test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (and docker bundle precompiles too)", async () => {
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join, resolve } = await import("node:path");
+  const root = mkdtempSync(join(tmpdir(), "bj-precompile-cli-"));
+  const cli = resolve(import.meta.dir, "../src/cli.ts");
+  try {
+    mkdirSync(join(root, "routes/file-check"), { recursive: true });
+    writeFileSync(
+      join(root, "site.tsx"),
+      `import type { Site } from "bloodjet";
+      export default {
+        origin: "https://precompile.test",
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: <main>Home</main> },
+          {
+            path: "/site-check/",
+            meta: { title: "Site Check" },
+            render: () => {
+              const mk = () => <section class="ok"><span>from-site</span></section>;
+              const vnode = mk();
+              const precompiled = Array.isArray((vnode as { props?: { tpl?: unknown } }).props?.tpl);
+              return <main data-site-precompiled={String(precompiled)}>{vnode}</main>;
+            },
+          },
+        ],
+      } satisfies Site;`,
+    );
+    writeFileSync(
+      join(root, "routes/file-check/page.tsx"),
+      `export const live = true;
+      export const meta = { title: "File Check" };
+      export default function Page() {
+        const mk = () => <article class="ok"><h2>from-route</h2></article>;
+        const vnode = mk();
+        const precompiled = Array.isArray((vnode as { props?: { tpl?: unknown } }).props?.tpl);
+        return <main data-route-precompiled={String(precompiled)}>{vnode}</main>;
+      }`,
+    );
+
+    const build = Bun.spawnSync([process.execPath, cli, "build", root], { stdout: "pipe", stderr: "pipe" });
+    expect(build.exitCode).toBe(0);
+
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+
+    const proc = Bun.spawn([process.execPath, cli, "start", root], {
+      env: { ...process.env, PORT: String(port), HOST: "127.0.0.1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      let ready = false;
+      for (let i = 0; i < 120; i++) {
+        if (proc.exitCode !== null) break;
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/`);
+          if (r.status === 200) {
+            ready = true;
+            break;
+          }
+        } catch {}
+        await Bun.sleep(25);
+      }
+      expect(ready).toBe(true);
+
+      const siteHtml = await (await fetch(`http://127.0.0.1:${port}/site-check/`)).text();
+      expect(siteHtml).toContain('data-site-precompiled="true"');
+
+      const routeHtml = await (await fetch(`http://127.0.0.1:${port}/file-check/`)).text();
+      expect(routeHtml).toContain('data-route-precompiled="true"');
+    } finally {
+      proc.kill("SIGTERM");
+      await proc.exited;
+    }
+
+    // Verify bundled deploy output (--target docker) also precompiles user site JSX
+    const dockerBuild = Bun.spawnSync([process.execPath, cli, "build", root, "--target", "docker"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(dockerBuild.exitCode).toBe(0);
+    const bundled = await Bun.file(join(root, ".bloodjet/docker/server.js")).text();
+    expect(bundled).toContain('<section class="ok"><span>from-site</span></section>');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

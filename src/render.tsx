@@ -179,20 +179,27 @@ export function assertValidSite(site: unknown, entry: string, allowOmittedPages 
   }
 }
 
-export async function loadSite(directory: string, dev = false) {
-  enableJsxPrecompile();
+/** Resolve and import user site code with JSX precompilation and React compat enabled in one shared place. */
+export async function importSiteEntry(directory: string, validate = false) {
   const resolved = resolveSiteEntry(directory);
+  enableJsxPrecompile();
   enableReactCompat(resolved.root);
+  let site: Site = {};
+  if (resolved.entry) {
+    const raw: unknown = (await import(resolved.entry)).default;
+    if (validate) assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
+    site = (raw ?? {}) as Site;
+  }
+  return { ...resolved, site };
+}
+
+export async function loadSite(directory: string, dev = false) {
+  const resolved = resolveSiteEntry(directory);
   const key = Symbol.for("bloodjet.build");
   const prev = (globalThis as Record<symbol, unknown>)[key];
   (globalThis as Record<symbol, unknown>)[key] = { root: resolved.root, dev };
   try {
-    let rawSite: Site = {};
-    if (resolved.entry) {
-      const raw: unknown = (await import(resolved.entry)).default;
-      assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
-      rawSite = raw;
-    }
+    const { site: rawSite } = await importSiteEntry(directory, true);
     const runtime = resolveSiteRuntime(rawSite, resolved.root);
     let fileRoutes: CompiledFileRoutes | undefined;
     let pages = rawSite.pages ?? [];

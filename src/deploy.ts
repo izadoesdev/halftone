@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import type { Site } from "./index";
+import { jsxPrecompilePlugin } from "./jsx-precompile";
 import { scanEndpoints } from "./live";
 import { toMarkdownPath } from "./negotiate";
 import {
@@ -194,7 +195,7 @@ async function bundleEntry(
     target: "bun",
     minify: true,
     external: ["sharp"],
-    plugins: [islandIdPlugin(o.root, o.distDir)],
+    plugins: [islandIdPlugin(o.root, o.distDir), jsxPrecompilePlugin()],
     ...buildOpts,
   });
   if (!res.success) throw new Error(`${name} target failed:\n${res.logs.map((l) => l.message).join("\n")}`);

@@ -6,7 +6,7 @@ import { hash } from "./cache";
 import { asset, fileHeaders, httpCache, prepare } from "./delivery";
 import type { Site } from "./index";
 import { scanEndpoints } from "./live";
-import { errorOutputs, manifestPath, mapPool, resolveSiteEntry } from "./render";
+import { errorOutputs, importSiteEntry, manifestPath, mapPool } from "./render";
 import { compileRules, resolveConfig } from "./rules";
 import { serverLine } from "./terminal";
 import { parseWorkerCount } from "./workers";
@@ -31,9 +31,9 @@ export async function prepareBloodIndex(root: string) {
     rules = compileRules({}),
     srcDir = resolve(root);
   try {
-    const resolved = resolveSiteEntry(root);
+    const resolved = await importSiteEntry(root);
     srcDir = resolved.srcDir;
-    const site: Site = resolved.entry ? (await import(resolved.entry)).default : {};
+    const { site } = resolved;
     if (site.middleware) throw new Error(MW_ERR);
     config = resolveConfig(site, resolved.root);
     rules = compileRules(site);

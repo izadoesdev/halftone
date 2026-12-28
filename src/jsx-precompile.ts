@@ -742,10 +742,8 @@ export function precompileJsx(source: string, isTsx: boolean): string | null {
 
 const PLUGIN_KEY = Symbol.for("bloodjet.jsxPrecompile");
 
-export function enableJsxPrecompile() {
-  if (process.browser || Reflect.get(globalThis, PLUGIN_KEY)) return;
-  Reflect.set(globalThis, PLUGIN_KEY, true);
-  Bun.plugin({
+export function jsxPrecompilePlugin(): Bun.BunPlugin {
+  return {
     name: "bloodjet-jsx-precompile",
     setup(build) {
       build.onLoad({ filter: /\.[jt]sx$/ }, async (args) => {
@@ -758,5 +756,11 @@ export function enableJsxPrecompile() {
           : { contents: compiled, loader: "js" };
       });
     },
-  });
+  };
+}
+
+export function enableJsxPrecompile() {
+  if (process.browser || Reflect.get(globalThis, PLUGIN_KEY)) return;
+  Reflect.set(globalThis, PLUGIN_KEY, true);
+  Bun.plugin(jsxPrecompilePlugin());
 }
