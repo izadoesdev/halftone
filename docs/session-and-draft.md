@@ -40,9 +40,9 @@ await session.regenerate(ctx, data, { ephemeral: true });
 await session.clear(ctx);
 
 // Sign out everywhere (requires a SessionStore with deleteByUser):
-await session.revokeAll(user.userId);
+await session.revokeAll(user!.userId);
 // Or sign out all other devices after a password change:
-await session.revokeAll(user.userId, { except: ctx });
+await session.revokeAll(user!.userId, { except: ctx });
 ```
 
 ### Flash messages (Post / Redirect / Get)
@@ -106,7 +106,7 @@ Set `BLOODJET_DRAFT_SECRET` (>= 32 bytes) or `Site.draftSecret`. Valid `__bloodj
 
 ```ts
 import { draftMode } from "bloodjet/draft";
-import { redirect } from "bloodjet";
+import { redirect, type Context } from "bloodjet";
 
 // api/preview.ts
 export function GET(request: Request, ctx: Context) {

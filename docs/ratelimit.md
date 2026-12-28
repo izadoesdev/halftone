@@ -20,8 +20,7 @@ const loginIp = rateLimit({ limit: 20, window: "1m", name: "login-ip", store, on
 const loginEmail = rateLimit({ limit: 5, window: "1m", name: "login-email", store, onError: "closed" });
 
 export default {
-  middleware: apiLimit,
-  middlewareMatch: ["/api/*"],
+  middleware: { match: ["/api/*"], handle: apiLimit },
   pages: [
     {
       path: "/login/",
@@ -48,8 +47,8 @@ export default {
 - **All-or-nothing multi-limit (`rateLimitAll`):** combine limiters sharing one `AtomicStore` so a request rejected by the daily or org limit never consumes the per-minute or per-key limit:
 
 ```ts
-const perMin = rateLimit({ limit: 60, window: "1m", name: "min", store, key: (_, c) => c?.locals.customerId as string });
-const perDay = rateLimit({ limit: 1000, window: "1d", name: "day", store, key: (_, c) => c?.locals.customerId as string });
+const perMin = rateLimit({ limit: 60, window: "1m", name: "min", store, key: (_, c) => c?.locals?.customerId as string });
+const perDay = rateLimit({ limit: 1000, window: "1d", name: "day", store, key: (_, c) => c?.locals?.customerId as string });
 const guard = rateLimitAll(perMin, perDay); // one atomic step (Memory, SQLite tx, or single Redis Lua)
 ```
 

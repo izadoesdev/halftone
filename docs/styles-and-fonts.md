@@ -110,11 +110,13 @@ export default {
 ## Critical CSS Inlining & Dark Mode Without a Flash
 
 ```tsx
+import type { Site } from "bloodjet";
+
 export default {
   darkMode: true,     // "class" (.dark) | "attribute" (data-theme) | config object
-  inlineStyles: true, // inline stylesheets <= 4096 B (or pass a byte limit)
+  inlineStyles: true, // inline stylesheets <= 16 KB per page (or pass a byte limit)
   style: "style.css",
-  pages: [...],
+  pages: [{ path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> }],
 } satisfies Site;
 ```
 

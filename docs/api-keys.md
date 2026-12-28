@@ -88,7 +88,7 @@ export const POST = createMcpHandler({
       name: "list_items",
       description: "List items for the key owner",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
-      handler: (_input, { auth }) => ({ owner: auth.owner }),
+      handler: (_input, { auth }) => ({ owner: (auth as { owner?: string } | undefined)?.owner }),
     }),
   ],
 });

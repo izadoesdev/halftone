@@ -24,7 +24,10 @@ const products = await cached(
 Set `revalidate` (seconds), optional `swr`, optional `tags`, and optional `cacheQuery` on a live page:
 
 ```tsx
-{
+import type { Page } from "bloodjet";
+import { cached } from "bloodjet/server";
+
+export const catalogPage: Page = {
   path: "/catalog/",
   meta: { title: "Catalog" },
   body: null,
@@ -37,7 +40,7 @@ Set `revalidate` (seconds), optional `swr`, optional `tags`, and optional `cache
     const items = await cached(["catalog", sort], () => loadItems(sort), { ttl: 60, tags: ["items"] });
     return <main>{items.map((i) => <p key={i.id}>{i.name}</p>)}</main>;
   },
-}
+};
 ```
 
 - **Query-string allowlist (`cacheQuery`)**: by default, ALL query parameters (`?utm_source=...`, `?fbclid=...`, or `?junk=1..15000`) are ignored for the cache key and stripped from `render(request)` so ad links and floods cannot empty the cache. List only the query parameter names a page actually uses in `cacheQuery`; in `bloodjet dev`, reading `request.url` when unlisted params were stripped logs a warning.
@@ -68,10 +71,10 @@ Configure `Site.cache` in `site.tsx` (defaults to bounded in-memory LRU synced a
 import { sqliteCacheStore, redisCacheStore } from "bloodjet/server";
 
 // Single host, multiple processes (crash-safe SQLite WAL; never loads Redis):
-export default { cache: sqliteCacheStore(".bloodjet-cache/cache.sqlite"), pages: [...] };
+export const singleHost = { cache: sqliteCacheStore(".bloodjet-cache/cache.sqlite"), pages: [] };
 
 // Multi-host cluster (Bun.redis with atomic Lua invalidation & failover; never loads SQLite):
-export default { cache: redisCacheStore(Bun.env.REDIS_URL), pages: [...] };
+export const multiHost = { cache: redisCacheStore(Bun.env.REDIS_URL), pages: [] };
 ```
 
 Custom stores only need `get`, `set`, `delete`, and `deleteByTag`.

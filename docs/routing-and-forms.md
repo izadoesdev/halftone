@@ -44,21 +44,38 @@ Islands (`island(import.meta, Component, "load" | "visible" | "idle" | "only" | 
 Pre-render dynamic, optional, or catch-all routes to static HTML at build time. Any segment value `href()` can encode (including spaces like `"b c"` and Unicode like `"café"`) is accepted; only `""`, `"."`, `".."`, control characters, and single-segment separators are refused.
 
 ```tsx
+import type { Context } from "bloodjet";
+
 export const staticParams = () => [{ slug: "hello" }, { slug: "b c" }, { slug: "café" }];
 export const dynamicParams = false; // default true renders unknown params on demand
 export const meta = (p: Record<string, string | string[]>) => ({ title: `Post: ${p.slug}` });
 
-export default function Post(_req: Request, { params }: PageContext<"/posts/[slug]/">) {
+export default function Post(_req: Request, { params }: Context<"/posts/[slug]/">) {
   return <article><h1>{params.slug}</h1></article>;
 }
 ```
 
 ### Typed Params & Links (Zero Manual Build Step)
 
+`bloodjet dev` and `bloodjet build` atomically maintain `.bloodjet/routes.d.ts` (untouched when unchanged) and `bloodjet-env.d.ts`. Run `bloodjet typegen` only if you want types in CI without a full build.
+
+- Global types (no imports needed): `PageContext<"/docs/[...path]/">`, `RouteContext<"/api/items/[id]">`, `RouteParams<P>`, `RoutePath`, `Href`.
+- Typed URL builder: `import { href, redirect } from "bloodjet"` — `href("/posts/[slug]/", { slug: "hello world" })` validates route + params at compile time, refuses `"."`/`".."` traversal, and encodes per RFC 3986 §3.3 (`@`, `+`, `:`, `=` stay readable).
+- Wrap slow async subtrees in `<Defer fallback={<p>Loading...</p>} error={<p>Unavailable</p>}>{async (signal) => ...}</Defer>` (outside `island()`).
+- Set `revalidate: 60` on a live page to share one anonymous rendered copy across visitors with background refresh. Call `await revalidate("/news/")` from `bloodjet/server` to invalidate.
+
+## Forms, Validation & Server Actions
+
+Plain `<form method="post">` works with **0 B of JavaScript**. Import helpers from `bloodjet/forms` (server), `bloodjet/forms/client` (optional browser enhancement and typed island calls), and `bloodjet/forms/idempotency` (optional atomic double-submit protection).
+
+### Plain page forms (`Page.action`)
+
 Add `action(request, ctx)` to a live page (`render` is required). `<form method="post">` works with zero JavaScript and checks same-origin CSRF automatically (`403` on cross-site browser posts).
 
 ```tsx
-{
+import { redirect, type Context, type Page } from "bloodjet";
+
+export const contactPage: Page = {
   path: "/contact/",
   meta: { title: "Contact", description: "Send us a message." },
   render: (_, { result }: Context<string, { error?: string }>) => ({
@@ -77,32 +94,21 @@ Add `action(request, ctx)` to a live page (`render` is required). `<form method=
     if (!email.includes("@")) return { error: "Enter a valid email address." };
     return redirect("/thanks/"); // default status 303 (supports 301|302|303|307|308)
   },
-}
+};
 ```
 
 - Return data from `action` to re-render with `ctx.result`.
 - Return `undefined` for a `303` PRG redirect back to the same URL, or `redirect("/...")` to go elsewhere.
-
-`bloodjet dev` and `bloodjet build` atomically maintain `.bloodjet/routes.d.ts` (untouched when unchanged) and `bloodjet-env.d.ts`. Run `bloodjet typegen` only if you want types in CI without a full build.
-
-- Global types (no imports needed): `PageContext<"/docs/[...path]/">`, `RouteContext<"/api/items/[id]">`, `RouteParams<P>`, `RoutePath`, `Href`.
-- Typed URL builder: `import { href, redirect } from "bloodjet"` — `href("/posts/[slug]/", { slug: "hello world" })` validates route + params at compile time, refuses `"."`/`".."` traversal, and encodes per RFC 3986 §3.3 (`@`, `+`, `:`, `=` stay readable).
-- Wrap slow async subtrees in `<Defer fallback={<p>Loading...</p>} error={<p>Unavailable</p>}>{async (signal) => ...}</Defer>` (outside `island()`).
-- Set `revalidate: 60` on a live page to share one anonymous rendered copy across visitors with background refresh. Call `await revalidate("/news/")` from `bloodjet/server` to invalidate.
-
-## Forms, Validation & Server Actions
-
-Plain `<form method="post">` works with **0 B of JavaScript**. Import helpers from `bloodjet/forms` (server), `bloodjet/forms/client` (optional browser enhancement and typed island calls), and `bloodjet/forms/idempotency` (optional atomic double-submit protection).
 
 ### Typed page forms (zero JS)
 
 Use `formAction(schema, handler, options?)` on `Page.action`. `schema` accepts **any Standard Schema v1 library** (Zod, Valibot, ArkType, etc.) or a plain `(raw) => data | fail(...)` function. On failure, Bloodjet re-renders with HTTP `422`, `ctx.result.errors`, and `ctx.result.values` (whole-word secrets such as passwords, PINs, tokens, card numbers, IBANs, SSNs, files, and `_`-prefixed fields are redacted; ordinary fields like `shippingAddress`, `opinion`, `company_secretary`, and `tokens_used` are kept). Empty HTML form strings (`""`) become `undefined` before schema validation by default (`emptyAsUndefined: true`) while preserving what the user typed in `values`.
 
 ```tsx
-import { redirect, type Context } from "bloodjet";
+import { redirect, type Context, type Page } from "bloodjet";
 import { fail, formAction, type FormResult } from "bloodjet/forms";
 
-{
+export const contactFormPage: Page = {
   path: "/contact/",
   meta: { title: "Contact" },
   render: (_, { result }: Context<string, FormResult>) => {
@@ -112,7 +118,7 @@ import { fail, formAction, type FormResult } from "bloodjet/forms";
       body: (
         <form method="post" noValidate>
           <label htmlFor="email">Email</label>
-          <input id="email" name="email" type="email" value={failed ? (result.values.email ?? "") : ""} aria-invalid={failed && result.errors.email ? "true" : undefined} />
+          <input id="email" name="email" type="email" value={failed ? String(result.values.email ?? "") : ""} aria-invalid={failed && result.errors.email ? "true" : undefined} />
           {failed && result.errors.email && <p role="alert">{result.errors.email[0]}</p>}
           <button type="submit">Send</button>
         </form>
@@ -123,7 +129,7 @@ import { fail, formAction, type FormResult } from "bloodjet/forms";
     (d) => (String(d.email ?? "").includes("@") ? { email: String(d.email).trim() } : fail({ email: "Enter a valid email address." })),
     async ({ email }) => { await saveLead(email); return redirect("/thanks/"); },
   ),
-}
+};
 ```
 
 - Return `undefined` to redirect back via PRG (`303`). Return `redirect("/...")` to go elsewhere.

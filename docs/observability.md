@@ -45,6 +45,7 @@ Every HTTP request emits **one** wide event when the response (or streamed `<Def
 Access the typed request logger via `ctx.log` in pages, actions, `api/` endpoints, and middleware, or `useLogger()` from `bloodjet/observability` anywhere deeper in the call stack — including inside streamed `<Defer>`, `after()` (automatically forked with `_parentRequestId`), `revalidate`, and `trackJob()`.
 
 ```ts
+import type { Context } from "bloodjet";
 import { useLogger, after, trackJob, getRequestId } from "bloodjet/observability";
 
 export async function POST(req: Request, ctx: Context) {
