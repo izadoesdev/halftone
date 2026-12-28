@@ -1,6 +1,6 @@
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { errorPages, manifestPath, type Files, type Manifest } from "../core/constants";
+import { errorOutputs, errorPages, manifestPath, type Files, type Manifest } from "../core/constants";
 import { filename } from "../routing/route-match";
 import { isPublicMiddleware } from "../routing/rules";
 import type { loadSite } from "../site/load";
@@ -187,8 +187,8 @@ export async function publish(
         quiet: !!options.json,
       })
     : undefined;
-  const pages = [...files.keys()].filter((p) => p.endsWith(".html")).length;
-  const assets = files.size - pages - Number(files.has(manifestPath));
+  const pages = [...files.keys()].filter((p) => p.endsWith(".html") && !errorOutputs.has(p)).length;
+  const assets = [...files.keys()].filter((p) => !p.endsWith(".html") && p !== manifestPath).length;
   const durationMs = Math.round(performance.now() - start);
   if (options?.json) {
     console.log(

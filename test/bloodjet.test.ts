@@ -141,7 +141,7 @@ test("serves the built snapshot, negotiates compression and validates caches", a
   const moved = await get("/work?from=home", { redirect: "manual" });
   expect(moved.status).toBe(308);
   expect(moved.headers.get("location")).toBe("/work/?from=home");
-  const missing = await get("/site.tsx");
+  const missing = await get("/site.tsx", { headers: { Accept: "text/html" } });
   expect(missing.status).toBe(404);
   expect(await missing.text()).toContain("Missing page");
 });

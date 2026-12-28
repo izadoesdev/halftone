@@ -1,27 +1,61 @@
-import { errorPage } from "../core/error-page";
+import { errorPage, type ErrorStatus } from "../core/error-page";
+import { getRequestScope } from "../core/request-scope";
+import { fileHeaders } from "../http/delivery";
 import { forbidden, notFound, unauthorized } from "../index";
+import { acceptsErrorHtml } from "../routing/negotiate";
+import { NO_STORE } from "./request-context";
 
-export type StatusResponder = (reply: unknown) => Response | undefined;
-export const STATUS_PAGES: readonly [symbol, string, number, string][] = [
-  [notFound, "/404.html", 404, "Page not found"],
-  [unauthorized, "/401.html", 401, "Unauthorized"],
-  [forbidden, "/403.html", 403, "Forbidden"],
-];
+export type StatusResponder = (reply: unknown, req?: Request) => Response | undefined;
+const plain = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Page not found",
+  405: "Method Not Allowed",
+  500: "Internal Server Error",
+};
+
+export function statusResponse(status: ErrorStatus, req?: Request, page?: string | Blob, localAssetPrefix?: string) {
+  const html = !req || acceptsErrorHtml(req.headers.get("accept"));
+  const headers = html
+    ? fileHeaders("/" + status + ".html", localAssetPrefix, "no-store")
+    : { ...NO_STORE, "Content-Type": "text/plain;charset=utf-8" };
+  const body = html ? (page ?? errorPage(status, {}, req?.method === "GET")) : plain[status];
+  return new Response(req?.method === "HEAD" ? null : body, { status, headers: { ...headers, Vary: "Accept" } });
+}
+
+// Shared renders have an anonymous request. Negotiate again per visitor, including coalesced requests.
+const shared = new WeakMap<Response, (req: Request) => Response>();
+export const visitorResponse = (res: Response, req: Request) => shared.get(res)?.(req) ?? res.clone();
+
+export function buildStatusResponder(
+  read: (path: string) => Blob | string | undefined,
+  localAssetPrefix?: string,
+  request?: Request,
+): StatusResponder {
+  return (reply, req) => {
+    const status = reply === notFound ? 404 : reply === unauthorized ? 401 : reply === forbidden ? 403 : undefined;
+    if (!status) return;
+    const scope = getRequestScope();
+    const page = read("/" + status + ".html");
+    const response = statusResponse(status, req ?? request ?? scope?.request, page, localAssetPrefix);
+    if (scope?.caching || !scope?.request)
+      shared.set(response, (visitor) => statusResponse(status, visitor, page, localAssetPrefix));
+    return response;
+  };
+}
 
 export async function loadStatusResponder(
   read: (path: string) => Blob | undefined,
   inMemory = false,
 ): Promise<StatusResponder> {
-  const [r404, r401, r403] = await Promise.all(
-    STATUS_PAGES.map(async ([, p, status, fallback]) => {
-      const f = read(p);
-      const exists = f ? (inMemory ? f.size > 0 : await (f as Bun.BunFile).exists()) : false;
-      const htmlFallback = !exists && status === 404;
-      const body = exists && f ? await f.text() : htmlFallback ? errorPage(404) : fallback;
-      const type = exists || htmlFallback ? "text/html;charset=utf-8" : "text/plain;charset=utf-8";
-      return () => new Response(body, { status, headers: { "Cache-Control": "no-store", "Content-Type": type } });
+  const pages = new Map<string, string>();
+  await Promise.all(
+    [401, 403, 404].map(async (status) => {
+      const path = "/" + status + ".html";
+      const file = read(path);
+      if (file && (inMemory ? file.size > 0 : await (file as Bun.BunFile).exists())) pages.set(path, await file.text());
     }),
   );
-  return (reply) =>
-    reply === notFound ? r404() : reply === unauthorized ? r401() : reply === forbidden ? r403() : undefined;
+  return buildStatusResponder((path) => pages.get(path));
 }

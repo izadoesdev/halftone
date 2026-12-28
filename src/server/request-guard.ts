@@ -4,7 +4,6 @@ import type { ObservabilityRuntime } from "../batteries/observability";
 import { isStaticProtected, noLog } from "../core/constants";
 import { errorPage } from "../core/error-page";
 import { type ClientInfo, runRequestScope } from "../core/request-scope";
-import { fileHeaders } from "../http/delivery";
 import type { Middleware } from "../index";
 import { canonicalMarkdownRedirect } from "../routing/negotiate";
 import {
@@ -24,7 +23,8 @@ import {
   validateRedirectLocation,
 } from "../routing/rules";
 import { NO_STORE, setPeer } from "./request-context";
-import { STATUS_PAGES, type StatusResponder } from "./status";
+import { statusResponse, type StatusResponder } from "./status";
+export { buildStatusResponder } from "./status";
 
 export { isStaticProtected };
 
@@ -66,14 +66,14 @@ export const redirect = (req: Request, strip = false) => {
   return redirectTo((strip ? u.pathname.slice(0, -1) : u.pathname + "/") + u.search);
 };
 
-export const methodNotAllowed = (methods: Record<string, unknown>, allow?: string) =>
-  new Response(null, {
-    status: 405,
-    headers: {
-      Allow: allow ?? [...Object.keys(methods), ...(methods.GET ? ["HEAD"] : [])].join(", "),
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+export function methodNotAllowed(req: Request, methods?: Record<string, unknown>, allow?: string) {
+  const response = statusResponse(405, req);
+  response.headers.set(
+    "Allow",
+    allow ?? (methods ? [...Object.keys(methods), ...(methods.GET ? ["HEAD"] : [])].join(", ") : "GET, HEAD"),
+  );
+  return response;
+}
 
 export function acceptHostRequest(
   rawReq: Request,
@@ -127,7 +127,7 @@ export async function prepareRequest(
   if (base.kind === "miss") return base;
   if (base.kind === "redirect") {
     const ok = isReadMethod(req.method) || req.method === "POST";
-    return { kind: "response", response: ok ? redirectTo(base.location) : methodError.clone() };
+    return { kind: "response", response: ok ? redirectTo(base.location) : methodNotAllowed(req) };
   }
 
   const originalPath = base.internalPath;
@@ -135,7 +135,15 @@ export async function prepareRequest(
   if (redirected) {
     return {
       kind: "response",
-      response: applyHeaders(redirected, rules, req, url, originalPath, undefined, clientHost),
+      response: applyHeaders(
+        redirected.status === 400 ? statusResponse(400, req) : redirected,
+        rules,
+        req,
+        url,
+        originalPath,
+        undefined,
+        clientHost,
+      ),
     };
   }
 
@@ -145,7 +153,7 @@ export async function prepareRequest(
   const rewritten = evaluateRewrites(rules, req, url, originalPath, clientHost);
   if (rewritten) {
     if (rewritten.kind === "invalid") {
-      return { kind: "response", response: new Response("Invalid rewrite target", { status: 400, headers: NO_STORE }) };
+      return { kind: "response", response: statusResponse(400, req) };
     }
     if (rewritten.kind === "proxy") {
       const proxied = await proxyRewrite(req, rewritten.url, rewritten.allowPrivate, {
@@ -185,7 +193,7 @@ async function runStaticMiddleware(
   obs?: ObservabilityRuntime,
 ): Promise<Response> {
   const mapped = canonicalMiddlewareRequest(req, config);
-  if (!mapped) return new Response("Invalid path", { status: 400, headers: NO_STORE });
+  if (!mapped) return statusResponse(400, req);
   if (mapped !== req) setPeer(mapped, req);
   const allowPublic = middleware.public === true;
   const hasCreds = hasRequestCredentials(req);
@@ -286,24 +294,6 @@ export function createStaticGuard(
             const checked = normalizeHostRequest(rawReq, fallbackOrigin);
             return checked instanceof Response ? checked : done(handler(checked), checked);
           },
-  };
-}
-
-export function buildStatusResponder(
-  read: (path: string) => Blob | undefined,
-  localAssetPrefix: string,
-): StatusResponder {
-  return (reply) => {
-    for (const [sym, p, st, txt] of STATUS_PAGES) {
-      if (reply !== sym) continue;
-      const f = read(p);
-      if (f) return new Response(f, { status: st, headers: fileHeaders(p, localAssetPrefix, "no-store") });
-      if (st === 404) return missing.clone();
-      return new Response(txt, {
-        status: st,
-        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain;charset=utf-8" },
-      });
-    }
   };
 }
 

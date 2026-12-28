@@ -171,7 +171,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
 
   expect((await app.get("/nope/")).status).toBe(404);
   using log = spyOn(console, "error").mockImplementation(() => {});
-  const err500 = await app.get("/boom/");
+  const err500 = await app.get("/boom/", { headers: { Accept: "text/html" } });
   expect(err500.status).toBe(500);
   expect(await err500.text()).toContain("Custom 500");
   expect(log).toHaveBeenCalled();

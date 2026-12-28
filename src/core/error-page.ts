@@ -1,20 +1,64 @@
-// Stable, public error pages. Never interpolate an exception or a request URL.
-export function errorPage(status: 404 | 500) {
-  const title = status === 404 ? "Page not found" : "Server error";
-  const help =
-    status === 404
-      ? "Check the address or return home."
-      : "The server couldn't finish this request. Try again in a moment.";
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${status} · ${title}</title><style>
- :root{color-scheme:light dark;--accent:light-dark(#a20025,#ff6983);background:light-dark(#fffaf1,#170d14);color:light-dark(#190a10,#fffaf3);font:17px/1.55 system-ui,sans-serif}
- body{display:grid;align-items:center;margin:0;min-height:100svh}
- main{margin:6vw auto;width:min(88%,44rem)}
- strong{display:block;color:var(--accent);font:850 clamp(6rem,24vw,16rem)/1 system-ui;letter-spacing:-.095em}
- strong:after{content:"";display:inline-block;width:.61em;height:.22em;background:currentColor;clip-path:polygon(0 35%,100% 0,95% 43%,30% 50%,95% 60%,90% 100%,0 65%,64% 54%);margin-inline-start:.1em}
- h1{font-size:clamp(2rem,6vw,4rem);letter-spacing:-.055em;margin:1rem 0 0;line-height:1.05}
- a{display:inline-block;background:#bd002c;color:white;text-decoration:none;font-weight:700;padding:12px 24px;border-radius:4px;clip-path:polygon(0 0,100% 0,100% calc(100% - 10px),calc(100% - 12px) 100%,0 100%)}
- a:hover{background:#a20025}a:focus-visible{outline:2px solid;outline-offset:-5px}a:active{scale:.965}
- @media(prefers-reduced-motion:no-preference){a{transition:scale 140ms,background-color 140ms}}
- @media(forced-colors:active){a{clip-path:none;border:1px solid}}
- </style><main><strong>${status}</strong><h1>${title}</h1><p>${help}</p><a href="/">Back home</a></main></html>`;
+const english = {
+  400: ["Invalid request", "Check the address and try again."],
+  401: ["Sign in required", "You need to sign in to view this page."],
+  403: ["Access denied", "You don’t have permission to view this page."],
+  404: ["Page not found", "The link may be out of date. Check the address and try again."],
+  405: ["Action unavailable", "This page doesn’t support that action."],
+  500: ["Something went wrong", "This page couldn’t load. Try again in a moment."],
+};
+const arabic = {
+  400: ["طلب غير صالح", "تحقق من العنوان وحاول مرة أخرى."],
+  401: ["سجّل الدخول", "تحتاج إلى تسجيل الدخول لعرض هذه الصفحة."],
+  403: ["الدخول مرفوض", "ليس لديك إذن لعرض هذه الصفحة."],
+  404: ["الصفحة غير موجودة", "قد يكون الرابط قديمًا. تحقق من العنوان وحاول مرة أخرى."],
+  405: ["إجراء غير متاح", "هذه الصفحة لا تدعم هذا الإجراء."],
+  500: ["حدث خطأ", "تعذّر تحميل هذه الصفحة. حاول مرة أخرى بعد قليل."],
+};
+
+export type ErrorStatus = keyof typeof english;
+type Appearance = {
+  lang?: string;
+  dir?: string;
+  name?: string;
+  home?: string;
+  signIn?: string;
+  css?: string;
+  shell?: string;
+};
+
+const arrow =
+  '<svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M17 10H3m6-6-6 6 6 6"/></svg>';
+const escape = Bun.escapeHTML;
+
+// Only build-time information belongs here. The retry link resolves against the current document.
+export function errorPage(status: ErrorStatus, appearance: Appearance = {}, retry = false) {
+  const { lang = "en", dir, name, home = "/", signIn, css = "", shell } = appearance;
+  const ar = /^ar(?:-|$)/i.test(lang);
+  const [title, help] = (ar ? arabic : english)[status];
+  const login = status === 401 && signIn;
+  const label = login ? (ar ? "تسجيل الدخول" : "Sign in") : ar ? "العودة إلى الرئيسية" : "Back to home";
+  const again = status === 500 && retry ? `<a data-retry href="">${ar ? "حاول مرة أخرى" : "Try again"}</a>` : "";
+  const split = !ar && status === 401 ? title.lastIndexOf(" ") : title.indexOf(" ");
+  const content = `<div id="status-page" lang="${ar ? "ar" : "en"}"><h1>${title.slice(0, split)}<br>${title.slice(split + 1)}<sup dir="ltr">${status}</sup></h1><div><p>${help}</p><div>${again}<a href="${escape(login || home)}">${again || login ? "" : arrow}${label}</a></div></div></div>`;
+  const body = shell?.replace("{{status}}", () => content) ?? `<main>${content}</main>`;
+  return `<!doctype html><html lang="${escape(lang)}"${dir ? ` dir="${escape(dir)}"` : ""}><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><link rel="icon" href="data:,"><title>${title}${name ? " · " + escape(name) : ""}</title><style>
+:where(html){color-scheme:light dark;color:light-dark(#202423,#f0f1ed);background:light-dark(#fafaf8,#151818);font:18px/1.55 system-ui,sans-serif}
+:where(body){margin:0;min-height:100svh;display:flex;flex-direction:column;overflow-wrap:anywhere}
+</style>${css}<style>
+body>main:only-child{margin-block:auto}
+#status-page{width:min(84vw,100%,1000px);box-sizing:border-box;margin:clamp(1rem,7vh,7rem) auto;text-align:start}
+#status-page h1{margin:0;font-size:clamp(2rem,9vw,136px);line-height:${ar ? "1.2" : "1"};letter-spacing:${ar ? "normal" : "-.04em"};font-weight:500}
+#status-page sup{display:inline-block;vertical-align:top;font:500 max(.18em,14px)/1.2 system-ui;letter-spacing:0;opacity:.75;margin:.6em}
+#status-page>div{display:flex;justify-content:space-between;align-items:center;gap:1.4em;flex-wrap:wrap;border-top:1px solid #8888;margin-top:clamp(1.5rem,4vh,2.3rem);padding-top:clamp(.8rem,3vh,1.5rem)}
+#status-page p{margin:0;max-width:22em;text-wrap:pretty;opacity:.83}
+#status-page div div{display:flex;flex-wrap:wrap;gap:1.5em}
+#status-page a{display:inline-flex;align-items:center;gap:.55em;min-height:44px;white-space:nowrap;border-bottom:1px solid;color:inherit;text-decoration:none;font-weight:600}
+#status-page svg{width:1em;height:1em}
+#status-page a:focus-visible{outline:2px solid;outline-offset:5px}
+#status-page a:hover{opacity:.76}
+${dir === "rtl" ? "#status-page svg{transform:scaleX(-1)}" : ""}
+@media(max-width:760px){#status-page h1{font-size:${status === 405 || status === 500 ? "11vw" : "14vw"}}#status-page>div{align-items:start;flex-direction:column}}
+@media(min-width:600px) and (max-height:540px){#status-page{margin-block:1rem}#status-page h1{font-size:12vh}#status-page>div{flex-direction:row;align-items:center;gap:.5em}#status-page p{max-width:55%}}
+@media(prefers-reduced-motion:no-preference){#status-page a{transition:opacity .2s}}
+</style><body>${body}</body></html>`;
 }

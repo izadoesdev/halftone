@@ -2,29 +2,27 @@ import { loadBuiltCssModules } from "../styles/loaded-css";
 import { resolve } from "node:path";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { assetPrefix, errorOutputs, type Files, manifestPath, mapPool, mdPagePath } from "../core/constants";
-import { errorPage } from "../core/error-page";
 import { redactError } from "../core/internal";
 import type { ClientInfo } from "../core/request-scope";
 import { asset, fileHeaders, httpCache, uncached } from "../http/delivery";
-import type { Site } from "../index";
+import { notFound, type Site } from "../index";
 import { mdHeaders } from "../render/head";
 import { isPrefetchRequest } from "../render/navigation";
+import { acceptsErrorHtml } from "../routing/negotiate";
 import { scanEndpoints } from "../routing/endpoints";
 import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "../routing/negotiate";
 import { decodePathname, hasDotTraversal, outputToPath } from "../routing/route-match";
 import { type CompiledRules, loadClientResolver, normalizeHostRequest, type ResolvedConfig } from "../routing/rules";
 import { importSiteEntry, resolveSiteRuntime, type SiteRuntime } from "../site/load";
 import { match, type PreloadedEndpoint, type Route, serverRoutes } from "./live";
-import { NO_STORE, pathnameOf, setPeer } from "./request-context";
+import { pathnameOf, setPeer } from "./request-context";
 import {
   acceptHostRequest,
   createStaticGuard,
   hasObs,
   isReadMethod,
   mdRedirectPath,
-  methodError,
   methodNotAllowed,
-  missing,
   prepareRequest,
   redirect,
   redirectTo,
@@ -32,7 +30,7 @@ import {
   wirePath,
 } from "./request-guard";
 import { attachShutdown, installSignalHandlers, isDraining, runWithHookBucket, type ShutdownHook } from "./shutdown";
-import { loadStatusResponder } from "./status";
+import { loadStatusResponder, statusResponse } from "./status";
 
 export {
   buildStatusResponder,
@@ -175,7 +173,7 @@ function registerDynamicRoutes(
           const st = fixedMap.get(dec.normalized);
           if (st) {
             const h = st.methods[checked.method === "HEAD" ? "GET" : checked.method];
-            return h ? h(checked, clientFor(checked, rawReq, s)) : methodNotAllowed(st.methods, st.allow);
+            return h ? h(checked, clientFor(checked, rawReq, s)) : methodNotAllowed(checked, st.methods, st.allow);
           }
         }
         const found = match([route], pn);
@@ -325,7 +323,7 @@ function dispatchDynamic(dynamic: Route[], req: Request, pathname: string, ci: C
   const found = match(dynamic, pathname);
   if (!found) return undefined;
   const handle = found.route.methods[req.method === "HEAD" ? "GET" : req.method];
-  return handle ? handle(req, found.params, undefined, ci) : methodNotAllowed(found.route.methods);
+  return handle ? handle(req, found.params, undefined, ci) : methodNotAllowed(req, found.route.methods);
 }
 
 function createUnifiedDispatcher(
@@ -345,7 +343,7 @@ function createUnifiedDispatcher(
     const reads = isReadMethod(req.method);
     if (url.pathname === healthUrl && reads) return healthRes(req.method);
     const prepared = await prepareRequest(req, url, config, rules, ci.host);
-    if (prepared.kind === "miss") return reads ? fallback(req) : methodError.clone();
+    if (prepared.kind === "miss") return reads ? fallback(req) : methodNotAllowed(req);
     if (prepared.kind === "response") return softRedir ? softRedir(prepared.response, req) : prepared.response;
     const { effectivePath, effectiveReq, effectiveUrl } = prepared;
     const finish = (r: Response) => (softRedir ? softRedir(prepared.finish(r), req) : prepared.finish(r));
@@ -359,7 +357,7 @@ function createUnifiedDispatcher(
       fixedMap.get(effectivePath) ?? (normUnified !== effectivePath ? fixedMap.get(normUnified) : undefined);
     if (fixed) {
       const handle = fixed.methods[req.method === "HEAD" ? "GET" : req.method];
-      return finish(handle ? await handle(effectiveReq, ci) : methodNotAllowed(fixed.methods, fixed.allow));
+      return finish(handle ? await handle(effectiveReq, ci) : methodNotAllowed(req, fixed.methods, fixed.allow));
     }
     const dyn = dynamic.length ? dispatchDynamic(dynamic, effectiveReq, effectivePath, ci) : undefined;
     if (dyn) return finish(await dyn);
@@ -402,7 +400,7 @@ function createUnifiedDispatcher(
         (t) => !!fixedMap.get(t)?.page,
       );
       const tf = alt && fixedMap.get(alt);
-      return finish(tf ? methodNotAllowed(tf.methods, tf.allow) : methodError.clone());
+      return finish(tf ? methodNotAllowed(req, tf.methods, tf.allow) : methodNotAllowed(req));
     }
     const prev = await tryPrev(effectiveReq, effectivePath);
     return finish(prev ?? (await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq), ci)));
@@ -431,7 +429,7 @@ function createHttpDispatcher(
       ? globalMw
         ? guard.run(path, req, () => fallback(req), ci)
         : fallback(req)
-      : methodError.clone();
+      : methodNotAllowed(req);
   const dispatchUnified = createUnifiedDispatcher(
     config,
     rules,
@@ -461,7 +459,7 @@ function createHttpDispatcher(
         const hit = fixedMap.get(dec.normalized);
         if (hit) {
           const handle = hit.methods[verb];
-          return handle ? handle(req, ci) : methodNotAllowed(hit.methods, hit.allow);
+          return handle ? handle(req, ci) : methodNotAllowed(req, hit.methods, hit.allow);
         }
         if (
           (isReadMethod(req.method) || req.method === "POST") &&
@@ -473,7 +471,7 @@ function createHttpDispatcher(
       }
     }
     if (Object.hasOwn(routes, pathname)) {
-      if (!routes[pathname][verb]) return methodNotAllowed(routes[pathname], allowedMethods[pathname]);
+      if (!routes[pathname][verb]) return methodNotAllowed(req, routes[pathname], allowedMethods[pathname]);
       return fallback(req);
     }
     if (dynamic.length) {
@@ -495,7 +493,7 @@ function createHttpDispatcher(
       if (isPrefetchRequest(req)) return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
       return guard.run(pathname, req, () => fallback(req), ci);
     }
-    return methodError.clone();
+    return methodNotAllowed(req);
   };
 }
 
@@ -569,15 +567,8 @@ export async function createAppHandler(options: AppHandlerOptions) {
   const clientFor = (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) =>
     resolveClient(srv ? setPeer(req, srv) : req, srv?.requestIP(rawReq)?.address);
   const globalMw = Boolean(middleware && mwMatches?.("/"));
-  const guard = createStaticGuard(
-    config,
-    middleware ? await loadStatusResponder(blob, !!files) : () => undefined,
-    middleware,
-    mwMatches,
-    resolveClient,
-    obs,
-    softRedir,
-  );
+  const status = await loadStatusResponder(blob, !!files);
+  const guard = createStaticGuard(config, status, middleware, mwMatches, resolveClient, obs, softRedir);
 
   // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
   const mf = blob(manifestPath);
@@ -619,7 +610,18 @@ export async function createAppHandler(options: AppHandlerOptions) {
     }
   }
 
-  let fallback: (req: Request) => Response = () => missing.clone();
+  const cache = files || !root ? uncached : httpCache(root);
+  const page404 = blob("/404.html");
+  const serve404 = (await has(page404))
+    ? await asset(
+        cache,
+        page404!,
+        { ...fileHeaders("/404.html", config.localAssetPrefix, "no-store"), Vary: "Accept" },
+        404,
+      )
+    : undefined;
+  const fallback = (req: Request) =>
+    serve404 && acceptsErrorHtml(req.headers.get("accept")) ? serve404(req) : status(notFound, req)!;
   const dynamic = registerDynamicRoutes(
     allRoutes,
     useNativeRoutes,
@@ -632,7 +634,6 @@ export async function createAppHandler(options: AppHandlerOptions) {
     fixedMap,
   );
 
-  const cache = files || !root ? uncached : httpCache(root);
   await registerStaticFiles(
     diskEntries,
     allDisk,
@@ -652,20 +653,10 @@ export async function createAppHandler(options: AppHandlerOptions) {
     routes[assetPrefix + "health"] = { GET: (req) => healthRes(req.method) };
   }
 
-  const page404 = blob("/404.html");
-  if (await has(page404)) {
-    fallback = await asset(cache, page404!, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404);
-  }
   const page500 = blob("/500.html");
-  const serverError = (await has(page500))
-    ? new Response(await page500!.arrayBuffer(), {
-        status: 500,
-        headers: fileHeaders("/500.html", config.localAssetPrefix, "no-store"),
-      })
-    : new Response(errorPage(500), {
-        status: 500,
-        headers: { "Content-Type": "text/html;charset=utf-8", ...NO_STORE },
-      });
+  const html500 = (await has(page500)) ? await page500!.text() : undefined;
+  const noRetry = html500?.replace(/<a data-retry href="">[^<]*<\/a>/, "");
+  const serverError = (req?: Request) => statusResponse(500, req, req?.method === "GET" ? html500 : noRetry);
 
   const prevDir =
     root && !files ? resolve(root, Bun.env.PREVIOUS_ASSETS_DIR || ".bloodjet-cache/prev-assets") : undefined;
@@ -688,7 +679,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
     softRedir,
   );
 
-  const onErr = () => serverError.clone();
+  const onErr = (_error: unknown, req: Request) => serverError(req);
   if (obs) obs.mount(routes, fixedMap, allRoutes, useNativeRoutes, onErr, guard.hit);
   return {
     fetch: obs ? obs.wrap(fetchHttp, undefined, onErr) : fetchHttp,
@@ -711,7 +702,7 @@ export async function createFetch(root: string, files?: Files): Promise<(req: Re
       return await app.fetch(req);
     } catch (e) {
       console.error(redactError(e));
-      return app.serverError.clone();
+      return app.serverError(req);
     }
   };
 }
@@ -741,21 +732,32 @@ export async function start(
     development: false,
     error(error: Error) {
       console.error(redactError(error));
-      return app.serverError.clone();
+      return app.serverError();
     },
   };
   const { realtime, rtPath, origin } = app;
-  const onError = preloaded?.onError;
-  const callFetch = onError
-    ? async (req: Request, srv?: Bun.Server<unknown>) => {
-        try {
-          return await app.fetch(req, srv);
-        } catch (e) {
-          onError(e, new URL(req.url).pathname);
-          return app.serverError.clone();
-        }
+  // Bun's last-resort error hook has no request. Negotiate before losing the Accept header.
+  function recover(error: unknown, req: Request) {
+    if (preloaded?.onError) preloaded.onError(error, new URL(req.url).pathname);
+    else console.error(redactError(error));
+    return app.serverError(req);
+  }
+  function guarded<R extends Request>(fn: (req: R, srv?: Bun.Server<unknown>) => Response | Promise<Response>) {
+    return (req: R, srv?: Bun.Server<unknown>) => {
+      try {
+        const result = fn(req, srv);
+        return result instanceof Promise ? result.catch((error) => recover(error, req)) : result;
+      } catch (error) {
+        return recover(error, req);
       }
-    : app.fetch;
+    };
+  }
+  if (app.useNativeRoutes) {
+    for (const methods of Object.values(app.routes)) {
+      for (const method in methods) methods[method] = guarded(methods[method]);
+    }
+  }
+  const callFetch = guarded(app.fetch);
   const server: Bun.Server<unknown> = realtime
     ? Bun.serve({
         ...baseServe,

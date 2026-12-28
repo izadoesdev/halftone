@@ -335,7 +335,7 @@ test("vercel config.json routing serves live/shared/action/protected via functio
   const rPostStatic = await sim(new Request("http://127.0.0.1/app/about/", { method: "POST" }));
   expect(rPostStatic.status).toBe(405);
 
-  const r404In = await sim(new Request("http://127.0.0.1/app/nope/"));
+  const r404In = await sim(new Request("http://127.0.0.1/app/nope/", { headers: { Accept: "text/html" } }));
   expect(r404In.status).toBe(404);
   expect(await r404In.text()).toContain("CUSTOM404");
 
@@ -378,7 +378,7 @@ test("vercel static-only build handles trailingSlash: false, .md twins, redirect
   const rPostStatic = await sim(new Request("http://127.0.0.1/about", { method: "POST" }));
   expect(rPostStatic.status).toBe(405);
 
-  const r404 = await sim(new Request("http://127.0.0.1/missing"));
+  const r404 = await sim(new Request("http://127.0.0.1/missing", { headers: { Accept: "text/html" } }));
   expect(r404.status).toBe(404);
   expect(await r404.text()).toContain("Missing");
 });

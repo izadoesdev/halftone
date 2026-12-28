@@ -753,7 +753,7 @@ export async function initObservability(
       fixed: FixedRouteMap,
       all: { path: string }[],
       native: boolean,
-      onErr: () => Response,
+      onErr: (err: unknown, req: Request) => Response,
       isProtected?: (path: string) => boolean,
     ) {
       const livePaths = new Set(all.map((route) => route.path));

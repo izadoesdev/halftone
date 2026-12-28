@@ -366,12 +366,12 @@ test("unauthorized (401) and forbidden (403) symbols work in render, action, and
 
     for (const open of [start, dev]) {
       using server = await open(customRoot, 0);
-      const r401 = await fetch(new URL("/need-login/", server.url));
+      const r401 = await fetch(new URL("/need-login/", server.url), { headers: { Accept: "text/html" } });
       expect(r401.status).toBe(401);
       expect(r401.headers.get("cache-control")).toBe("no-store");
       expect(await r401.text()).toContain("<h1>Custom 401</h1>");
 
-      const r403 = await fetch(new URL("/admin/", server.url));
+      const r403 = await fetch(new URL("/admin/", server.url), { headers: { Accept: "text/html" } });
       expect(r403.status).toBe(403);
       expect(r403.headers.get("cache-control")).toBe("no-store");
       expect(await r403.text()).toContain("<h1>Custom 403</h1>");

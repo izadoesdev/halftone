@@ -1,3 +1,4 @@
+import { visitorResponse } from "./status";
 import { EMPTY_PARAMS } from "../core/page-context";
 import { attachUnlistedQueryWarning } from "../core/unlisted-query";
 import {
@@ -320,7 +321,7 @@ export function shared(
         const { value: reply, collector } = await runPageScope(() => render(anonReq, params));
         const status = reply instanceof Response ? reply.status : (reply.status ?? 200);
         if (hasStale && status >= 500) throw new Error(`Shared page refresh returned HTTP ${status}`);
-        if (reply instanceof Response) return bypassPair(() => reply.clone(), `status-${status}`);
+        if (reply instanceof Response) return bypassPair((r) => visitorResponse(reply, r), `status-${status}`);
         if (status !== 200) {
           const stripped = await stripAgentOnly((await page(reply, anonReq, params)).html);
           return bypassPair((r) => privatePage(r, { html: stripped }, reply.status, reply.headers), `status-${status}`);
@@ -333,7 +334,7 @@ export function shared(
           doc = await runSharedRender(() => page(reply, anonReq, params));
         } catch (cause) {
           const ctrl = toControlFlow?.(cause);
-          if (ctrl) return bypassPair(() => ctrl.clone(), "control-flow");
+          if (ctrl) return bypassPair((r) => visitorResponse(ctrl, r), "control-flow");
           throw cause;
         }
         const cleanHtml = await stripAgentOnly(doc.html);

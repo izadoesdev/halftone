@@ -1261,7 +1261,7 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
   expect(ebHtml).toContain("AFTER");
 
   // Thrown control flow inside async component bypasses ErrorBoundary & Page.error
-  const r404 = await get("/ctrl/404/");
+  const r404 = await get("/ctrl/404/", { headers: { Accept: "text/html" } });
   expect(r404.status).toBe(404);
   expect(await r404.text()).toContain("CUSTOM-404");
   expect((await get("/ctrl/401/")).status).toBe(401);

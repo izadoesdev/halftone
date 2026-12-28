@@ -4,7 +4,6 @@ import { linkDir } from "./_platform";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
 import { dev } from "../src/dev/server";
-import { errorPage } from "../src/core/error-page";
 import type { Context, Handler, RouteParams, Site } from "../src/index";
 import { start } from "../src/server/serve";
 import { buildLine, buildSummary, serverLine } from "../src/core/terminal";
@@ -124,11 +123,11 @@ export default {
   await publish(root, { json: true });
   using prod = await start(root, 0);
   for (const url of [...healthyUrls, "/bad/", "/throw-memo/", ...healthyUrls]) {
-    const res = await fetch(new URL(url, prod.url));
+    const res = await fetch(new URL(url, prod.url), { headers: { Accept: "text/html" } });
     const html = await res.text();
     if (url === "/throw-memo/") {
       expect(res.status).toBe(500);
-      expect(html).toBe(errorPage(500));
+      expect(html).not.toContain("throw-memo");
     } else if (url === "/bad/") {
       expect(res.status).toBe(200);
     } else {
@@ -208,6 +207,85 @@ export default {
   expect(deferHtml).toContain('<script type="module"');
 });
 
+test("status replies negotiate per visitor, inherit safe layout and never retry a submission", async () => {
+  await Bun.write(
+    root + "/site.tsx",
+    `import { unauthorized, forbidden } from "bloodjet";
+    export default {
+      meta: { title: "Journal", lang: "ar" }, basePath: "/read",
+      layout: ({children}) => <><header>Journal<img src="/pixel" /><script>privateData()</script></header><main>{children}</main></>,
+      pages: [
+        {path:"/", body:<p>Home</p>}, {path:"/login/",body:<p>Sign in</p>},
+        {path:"/account/",render:()=> unauthorized}, {path:"/private/",revalidate:10,render:()=> forbidden},
+        {path:"/failure/",render(){throw Error("privateData")},action(){throw Error("privateData")}},
+      ]
+    }`,
+  );
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  await publish(root, { json: true });
+  using srv = await start(root, 0);
+  const get = (path: string, accept = "text/html", method = "GET") =>
+    fetch(new URL("/read/" + path + "/", srv.url), { method, headers: { accept, origin: srv.url.origin } });
+  for (const [path, status] of [
+    ["account", 401],
+    ["private", 403],
+    ["gone", 404],
+    ["failure", 500],
+  ] as const) {
+    for (const accept of ["*/*", "application/json", "text/html;q=0, */*"]) {
+      const r = await get(path, accept);
+      expect(r.status).toBe(status);
+      expect(r.headers.get("content-type")).toContain("text/plain");
+      expect((await r.text()).length).toBeLessThan(32);
+    }
+    const r = await get(path);
+    expect(r.status).toBe(status);
+    expect(r.headers.get("content-type")).toContain("text/html");
+    const body = await r.text();
+    expect(body).toContain('dir="rtl"');
+    expect(body).not.toMatch(/privateData|<script|\/pixel/);
+    expect(body.includes("<header>")).toBe(status !== 500);
+    expect(body).toContain(status === 401 ? 'href="/read/login/"' : 'href="/read/"');
+    expect(body.includes('href=""')).toBe(status === 500);
+  }
+  const submitted = await get("failure", "text/html", "POST");
+  expect(submitted.status).toBe(500);
+  expect(await submitted.text()).not.toContain('href=""');
+  const head = await get("gone", "text/html", "HEAD");
+  expect(head.status).toBe(404);
+  expect(await head.text()).toBe("");
+});
+
+test("broken error layouts fall back to working pages", async () => {
+  await Bun.write(
+    root + "/site.tsx",
+    `export default {
+    layout: ({path,children}) => {
+      if (path === "/404" || path === "/500") throw Error("layout failure");
+      return <main>{children}</main>;
+    },
+    pages: [
+      {path:"/",body:<p>Home</p>}, {path:"/404",body:<p>Missing</p>}, {path:"/500",body:<p>Failed</p>},
+      {path:"/failure/",render(){ throw Error("secret failure"); }}
+    ]
+  }`,
+  );
+  using log = spyOn(console, "error").mockImplementation(() => {});
+  using warn = spyOn(console, "warn").mockImplementation(() => {});
+  await publish(root, { json: true });
+  using srv = await start(root, 0);
+  for (const [path, status] of [
+    ["/missing/", 404],
+    ["/failure/", 500],
+  ] as const) {
+    const r = await fetch(new URL(path, srv.url), { headers: { accept: "text/html" } });
+    expect(r.status).toBe(status);
+    const body = await r.text();
+    expect(body).toContain('href="/"');
+    expect(body).not.toMatch(/failure|<script/);
+  }
+});
+
 test("public fallback 404 and 500 error pages have no scripts or secret leakage, and prod never loads src/dev-errors.ts", async () => {
   await Bun.write(
     root + "/site.tsx",
@@ -224,20 +302,20 @@ export default {
   using log = spyOn(console, "error").mockImplementation(() => {});
   using srv = await start(root, 0);
 
-  const r404 = await fetch(new URL("/missing-secret-path", srv.url));
+  const r404 = await fetch(new URL("/missing-secret-path", srv.url), { headers: { Accept: "text/html" } });
   const t404 = await r404.text();
   expect(r404.status).toBe(404);
   expect(r404.headers.get("content-type")).toContain("text/html");
   expect(r404.headers.get("cache-control")).toBe("no-store");
-  expect(t404).toBe(errorPage(404));
+  expect(t404).not.toContain("<script");
   expect(t404).not.toContain("missing-secret-path");
 
-  const r500 = await fetch(new URL("/boom/", srv.url));
+  const r500 = await fetch(new URL("/boom/", srv.url), { headers: { Accept: "text/html" } });
   const t500 = await r500.text();
   expect(r500.status).toBe(500);
   expect(r500.headers.get("content-type")).toContain("text/html");
   expect(r500.headers.get("cache-control")).toBe("no-store");
-  expect(t500).toBe(errorPage(500));
+  expect(t500).toContain('href=""');
   expect(t500).not.toContain("TOP_SECRET_DB_TOKEN");
   expect(log).toHaveBeenCalled();
 

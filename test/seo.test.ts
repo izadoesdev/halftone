@@ -245,7 +245,7 @@ test("metadata inherits Site -> Layout -> Page -> View with title templates and 
     expect(sharedHtml).toContain('<link rel="canonical" href="https://acme.example/shared/"/>');
 
     // 404 has noindex and no canonical
-    const res404 = await get("/does-not-exist/");
+    const res404 = await fetch(new URL("/does-not-exist/", server.url), { headers: { Accept: "text/html" } });
     expect(res404.status).toBe(404);
     const html404 = await res404.text();
     expect(html404).toContain('<meta name="robots" content="noindex"/>');

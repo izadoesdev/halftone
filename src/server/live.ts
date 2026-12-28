@@ -25,7 +25,7 @@ import {
 import { createPrivateHeaderSet, type Parts, privateMarkdown, privatePage } from "../http/delivery";
 import { escapeJsonForScript, redactError, secretGuard } from "../core/internal";
 import { getRequestScope, runScope } from "../core/request-scope";
-import { type Context, Defer, type Middleware, type Page, redirect, type Site, type View } from "../index";
+import { type Context, Defer, forbidden, type Middleware, type Page, redirect, type Site, type View } from "../index";
 import { mdHeaders, pageMetaLayers } from "../render/head";
 import { type Live, prepareLive, renderLiveSync } from "../render/live-prep";
 import { document, type PersonalRenderer } from "../render/document";
@@ -79,7 +79,7 @@ import {
   type PreloadedEndpoint,
 } from "./endpoints";
 import { shared } from "./shared-page";
-import { loadStatusResponder, type StatusResponder } from "./status";
+import { loadStatusResponder, statusResponse, type StatusResponder } from "./status";
 
 export { revalidate };
 export { type Endpoint, type PreloadedEndpoint } from "./endpoints";
@@ -541,7 +541,7 @@ function createFormAction(env: PageEnv, action: NonNullable<Page["action"]>): Ha
       const msg = "Cross-site form post";
       return json
         ? jsonRes({ ok: false, status: 403, formErrors: [msg], fieldErrors: {} }, 403)
-        : new Response(msg, { status: 403, headers: NO_STORE });
+        : toStatus(forbidden, req)!;
     }
     markOriginChecked(req);
     return withScope(req, params, passed, ci, async (cur) => {
@@ -792,7 +792,7 @@ function wrapMiddlewareRoutes(
       route.methods[method] = async (request, params = emptyParams, _cur, client, srv, rawReq) => {
         const req = isAlias ? toCanonicalMdReq(request) : request;
         const mwReq = canonicalMiddlewareRequest(req, config);
-        if (!mwReq) return new Response("Invalid path", { status: 400, headers: NO_STORE });
+        if (!mwReq) return statusResponse(400, req);
         if (mwReq !== req) setPeer(mwReq, req);
         const relPath = stripBasePath(pathnameOf(req.url), config.basePath);
         if (!mwMatches(relPath)) return handle(req, params, undefined, client, srv, rawReq);

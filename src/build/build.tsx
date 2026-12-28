@@ -1,3 +1,4 @@
+import { emitErrorPages } from "./error-pages";
 import { collectLoadedCssModules, loadBuiltCssModules } from "../styles/loaded-css";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -603,7 +604,14 @@ export async function compile(
   verifyPublicCollisions();
 
   const maxConcurrency = Math.max(1, Math.min(32, validatedPages.length || 1));
-  const buildPage = (entry: ValidatedPage) => renderValidatedPage(entry, loadedSite, out, build, toLocalKey);
+  const buildPage = async (entry: ValidatedPage) => {
+    try {
+      await renderValidatedPage(entry, loadedSite, out, build, toLocalKey);
+    } catch (error) {
+      if (!errorOutputs.has(entry.output)) throw error;
+      console.warn("Unable to render " + entry.page.path + ". Using the built-in error page.", error);
+    }
+  };
   const processPageMarkdown = createMarkdownProcessor(
     site,
     config,
@@ -644,6 +652,12 @@ export async function compile(
         pageStyles ? (p, h, u) => pageStyles!.verifyPageCss(p, h, u) : undefined,
       );
     }
+    const errorStyles = pageStyles
+      ? (await pageStyles.forPage({ path: "/404", body: null }, site.layout ? [site.layout] : [], "")).order([])
+      : site.style
+        ? await bundler.link(resolveStyle(site.style as string))
+        : [];
+    await emitErrorPages(site, config, files, errorStyles, toLocalKey, Boolean(cache));
     pruneInlinedCss();
     if (!validatedPages.some((v) => v.output === "/index.html")) throw new Error("The site needs a home page at /");
     await emitRouteTypes();

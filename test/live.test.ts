@@ -58,7 +58,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     expect(moved.status).toBe(308);
     expect(moved.headers.get("location")).toBe("/shows/Oslo/?day=1");
     for (const path of ["/shows/nowhere/", "/shows/a/b/", "/shows//", "/shows/%E0%A4%A/"]) {
-      const missing = await get(path);
+      const missing = await get(path, { headers: { Accept: "text/html" } });
       expect(missing.status).toBe(404);
       expect(await missing.text()).toContain("Nothing here");
     }
@@ -526,7 +526,7 @@ test("middleware guards live pages and endpoints, passes locals, sets cookies an
     expect(allowed.headers.get("x-guard")).toBe("ok");
     expect(allowed.headers.get("set-cookie")).toContain("mw=yes");
     expect(await allowed.text()).toContain("User:ada");
-    const hidden = await get("/hidden/");
+    const hidden = await get("/hidden/", { headers: { Accept: "text/html" } });
     expect(hidden.status).toBe(404);
     expect(await hidden.text()).toContain("Custom 404");
     const shared = await get("/shared/", { headers: { Cookie: "user=ada" } });
@@ -628,7 +628,7 @@ test("custom /500 page serves production errors without appearing in sitemap or 
   expect(await Bun.file(root + "/dist/500.html").text()).toContain('content="noindex"');
   using log = spyOn(console, "error").mockImplementation(() => {});
   using server = await start(root, 0);
-  const boom = await fetch(new URL("/boom/", server.url));
+  const boom = await fetch(new URL("/boom/", server.url), { headers: { Accept: "text/html" } });
   expect(boom.status).toBe(500);
   expect(boom.headers.get("cache-control")).toBe("no-store");
   expect(await boom.text()).toContain("<h1>Custom 500</h1>");

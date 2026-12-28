@@ -16,6 +16,7 @@ import {
   type CheckSeverity,
   compileToTempDist,
   dynImport,
+  ERROR_FILES,
   type IssuePush,
   isProjectDir,
   pagePathOf,
@@ -197,7 +198,8 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         });
       }),
     );
-    if (!pages.length) {
+    const pageCount = pages.filter((page) => !ERROR_FILES.has(page.rel)).length;
+    if (!pageCount) {
       push({
         kind: "empty-build",
         severity: "error",
@@ -235,7 +237,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
       ? [`Set Site.origin in ${target.sourceFile} for absolute canonical, social, hreflang, and sitemap URLs.`]
       : undefined;
     if (!options.browser) {
-      return buildReport({ root: distDir, pages: pages.length, files: files.size, issues, started, hints });
+      return buildReport({ root: distDir, pages: pageCount, files: files.size, issues, started, hints });
     }
 
     const { auditSiteBrowser } = await dynImport<typeof import("./check-browser")>("./check-browser");
@@ -250,7 +252,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     const combined = mergeBrowserIssues(issues, browserReport.issues);
     return buildReport({
       root: distDir,
-      pages: Math.max(pages.length, browserReport.pages),
+      pages: Math.max(pageCount, browserReport.pages),
       files: files.size,
       issues: combined,
       started,
