@@ -74,6 +74,9 @@ type RegMap = BloodjetRegistry extends { routes: infer M }
   ? M
   : Record<string, Record<string, string | readonly string[] | undefined>>;
 type RegHref = BloodjetRegistry extends { href: infer H extends string } ? H : string;
+type AnyHref = RegHref | `${"#" | "?"}${string}` | `/${string}.${string}` | `${string}:${string}`;
+/** Paths you write out are checked against your routes; a string worked out at runtime is accepted. */
+export type CheckedHref<T extends string> = string extends T ? T : T extends AnyHref ? T : RegHref;
 
 /** Build a percent-encoded URL from a route pattern and typed params (RFC 3986 §3.3). */
 export function href<P extends keyof RegMap & string>(
@@ -187,8 +190,8 @@ function isSafeRedirect(loc: string): boolean {
   }
 }
 
-export function redirect(
-  location: RegHref | `http://${string}` | `https://${string}`,
+export function redirect<const T extends string>(
+  location: CheckedHref<T>,
   status: 301 | 302 | 303 | 307 | 308 = 303,
   headers?: HeadersInit,
 ) {

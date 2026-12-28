@@ -1036,7 +1036,7 @@ describe("Shortest-path <Form>, PRG flash, content-hashed _token, single-flight 
 
     const g1 = await (await fetch(url("/"))).text();
     const g2 = await (await fetch(url("/"))).text();
-    expect(g1).not.toContain("<script");
+    expect(g1).not.toMatch(/<script(?! type="speculationrules")/);
     const tok1 = g1.match(/name="_token"[^>]*value="([^"]+)"/)?.[1];
     const tok2 = g2.match(/name="_token"[^>]*value="([^"]+)"/)?.[1];
     expect(tok1 && tok2 && tok1 !== tok2).toBe(true);

@@ -1,6 +1,7 @@
 /** @jsxImportSource preact */
 import { createContext, type ComponentChildren, type JSX } from "preact";
 import { useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { CheckedHref } from "./index";
 
 export const NAV_HEADER = "X-Bloodjet-Nav";
 export const REDIRECT_HEADER = "X-Bloodjet-Redirect";
@@ -109,12 +110,12 @@ export function createSoftNavStatic<C>(
 }
 
 export interface Router {
-  push(href: string, opts?: { scroll?: boolean }): void | Promise<void>;
-  replace(href: string, opts?: { scroll?: boolean }): void | Promise<void>;
+  push<const T extends string>(href: CheckedHref<T>, opts?: { scroll?: boolean }): void | Promise<void>;
+  replace<const T extends string>(href: CheckedHref<T>, opts?: { scroll?: boolean }): void | Promise<void>;
   back(): void;
   forward(): void;
   refresh(): void | Promise<void>;
-  prefetch(href: string): void | Promise<void>;
+  prefetch<const T extends string>(href: CheckedHref<T>): void | Promise<void>;
   invalidate(): void;
 }
 
@@ -167,12 +168,12 @@ function readDomState(): ResolvedState {
 }
 
 const fallbackRouter: Router = {
-  push: (h, o) => clientNav()?.push(h, o) ?? (isBrowser ? location.assign(h) : undefined),
-  replace: (h, o) => clientNav()?.replace(h, o) ?? (isBrowser ? location.replace(h) : undefined),
+  push: (h: string, o) => clientNav()?.push(h, o) ?? (isBrowser ? location.assign(h) : undefined),
+  replace: (h: string, o) => clientNav()?.replace(h, o) ?? (isBrowser ? location.replace(h) : undefined),
   back: () => (clientNav() ? clientNav()!.back() : isBrowser && history.back()),
   forward: () => (clientNav() ? clientNav()!.forward() : isBrowser && history.forward()),
   refresh: () => clientNav()?.refresh() ?? (isBrowser ? location.reload() : undefined),
-  prefetch: (h) => clientNav()?.prefetch(h),
+  prefetch: (h: string) => clientNav()?.prefetch(h),
   invalidate: () => clientNav()?.invalidate(),
 };
 
@@ -291,9 +292,12 @@ function usePending(ref: { current: EventTarget | null } | null): FormPendingSta
 
 type NavElementOptions = { replace?: boolean; scroll?: boolean; reload?: boolean };
 
-export type LinkProps = Omit<Extract<JSX.IntrinsicElements["a"], { href: unknown }>, "href"> &
+export type LinkProps<T extends string = string> = Omit<
+  Extract<JSX.IntrinsicElements["a"], { href: unknown }>,
+  "href"
+> &
   NavElementOptions & {
-    href: string;
+    href: CheckedHref<T>;
     prefetch?: boolean | "intent";
   };
 
@@ -328,7 +332,7 @@ function renderNavEl(
 }
 
 /** Progressive semantic `<a>`. Works with 0 B JS; upgrades when `Site.navigation` is enabled. */
-export function Link({ href, prefetch = "intent", ...rest }: LinkProps) {
+export function Link<const T extends string>({ href, prefetch = "intent", ...rest }: LinkProps<T>) {
   return renderNavEl("a", rest, { href, "data-no-prefetch": prefetch === false ? "" : undefined });
 }
 

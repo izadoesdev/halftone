@@ -608,6 +608,20 @@ describe("Patch 0014: route types generated for site.tsx + api/ and plain tsc co
         const id: string = ctx.params.id;
         return Response.json({ id });
       }`,
+      "links.tsx": `import { redirect } from "bloodjet";
+        import { Link, useRouter } from "bloodjet/navigation";
+        declare const next: string;
+        export const fine = () => [redirect(next), redirect("https://a.example"), redirect("/?tab=1"),
+          <Link href={next}>a</Link>, <Link href="/">b</Link>, <Link href="#top">c</Link>, <Link href="?page=2">d</Link>,
+          <Link href="/guide.pdf">e</Link>, <Link href="mailto:a@b.co">f</Link>];
+        export const typos = () => [
+          // @ts-expect-error no such page
+          redirect("/abuot/"),
+          // @ts-expect-error no such page
+          useRouter().push("/abuot/"),
+          // @ts-expect-error no such page
+          <Link href="/abuot/">a</Link>,
+        ];`,
       "site.tsx": `import type { Site } from "bloodjet";
         export default { pages: [{ path: "/", meta: { title: "H", description: "D" }, body: <h1>H</h1> }] } satisfies Site;`,
     });

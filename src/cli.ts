@@ -63,7 +63,10 @@ async function main() {
         await runIndexNowCli(argv.slice(1), loadStartConfig);
       }
     } catch (err) {
-      emitError(`bloodjet ${sub}`, err, "command_failed", cliFixFor(err, sub), undefined, 2);
+      if (sub === "check" && !wantJson) {
+        console.error(redactCli(formatDevError(err, resolve(argv.slice(1).find((a) => a[0] !== "-") ?? "."))));
+        process.exitCode = 2;
+      } else emitError(`bloodjet ${sub}`, err, "command_failed", cliFixFor(err, sub), undefined, 2);
     }
     process.exit(process.exitCode ?? 0);
   }
