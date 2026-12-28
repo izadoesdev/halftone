@@ -1,1 +1,0 @@
-export const GET=(r:any,c:any)=>new Response(new ReadableStream({async start(s){await Bun.sleep(60);s.enqueue(new TextEncoder().encode("late "+c.cookies.get("u")));s.close()}}),{headers:{"cache-control":"public,max-age=60"}});

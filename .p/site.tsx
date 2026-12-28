@@ -1,7 +1,0 @@
-import {getContext} from "bloodjet/server";
-const pub=(res:any)=>new Response(res,{headers:{"cache-control":"public,max-age=60"}});
-const handle:any=async(r:Request,c:any,next:any)=>{const m=new URL(r.url).searchParams.get("m");
-if(m==="none")return next(); if(m==="get")return pub("c "+r.headers.get("cookie")); if(m==="ctx")return pub("c "+c.cookies.get("u")); if(m==="clone")return pub("c "+r.clone().headers.get("cookie")); if(m==="newreq")return pub("c "+new Request(r).headers.get("cookie")); if(m==="newhdr")return pub("c "+new Headers(r.headers).get("cookie")); if(m==="obj")return pub("c "+Object.fromEntries(r.headers).cookie); if(m==="getctx")return pub("c "+(getContext() as any).cookies.get("u")); if(m==="ctxreq")return pub("c "+(getContext() as any).request?.headers.get("cookie"));
-if(m==="set"){c.cookies.set("z","1");return next()} if(m==="keys"){return pub("k "+[...r.headers.keys()].length+JSON.stringify([...r.headers]).includes("alice"))} if(m==="timing"){const res=pub("x");setTimeout(()=>r.headers.get("cookie"),50);return res} return next()};
-handle.public=true;
-export default {origin:"https://a.example",middleware:{match:["/","/live/","/shared/","/api/pubc","/api/puba","/api/late"],handle},pages:[{path:"/",meta:{title:"t"},body:<p>static</p>},{path:"/live/",meta:{title:"l"},body:null,render:(_:any,c:any)=><p>{c.cookies.get("u")}</p>},{path:"/shared/",meta:{title:"s"},revalidate:60,body:null,render:()=><p>shared</p>}]};
