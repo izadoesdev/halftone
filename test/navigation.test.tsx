@@ -677,3 +677,16 @@ export default { navigation: true } satisfies Site;
     }
   });
 });
+
+test("NavigationContext never collides with Islands __cC0 inside Bun.ModuleGraph in dev", async () => {
+  const outer = await import("../src/navigation");
+  using g = new Bun.ModuleGraph();
+  const inner = await g.import<typeof import("../src/internal")>(import.meta.dir + "/../src/internal.tsx");
+  const navId =
+    (outer.NavigationContext as unknown as Record<string, unknown>).__c ??
+    (outer.NavigationContext as unknown as Record<string, unknown>)._id;
+  const islId =
+    (inner.Islands as unknown as Record<string, unknown>).__c ??
+    (inner.Islands as unknown as Record<string, unknown>)._id;
+  expect(navId).not.toBe(islId);
+});

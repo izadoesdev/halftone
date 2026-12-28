@@ -151,8 +151,13 @@ const fallbackRouter: Router = {
 };
 
 const navCtxKey = Symbol.for("bloodjet.NavigationContext");
-export const NavigationContext = ((globalThis as Record<symbol, unknown>)[navCtxKey] ??=
-  createContext<ResolvedState | null>(null)) as ReturnType<typeof createContext<ResolvedState | null>>;
+export const NavigationContext = ((globalThis as Record<symbol, unknown>)[navCtxKey] ??= (() => {
+  const ctx = createContext<ResolvedState | null>(null);
+  // Use a non-numeric context slot so a globalThis-shared context never collides with __cC0 inside Bun.ModuleGraph.
+  const raw = ctx as unknown as Record<string, unknown>;
+  for (const k of ["__c", "_id"]) if (k in raw) raw[k] = "__bjNav";
+  return ctx;
+})()) as ReturnType<typeof createContext<ResolvedState | null>>;
 type FormPendingState = { pending: boolean; error: string | null };
 const IDLE_STATUS: FormPendingState = { pending: false, error: null };
 const PendingContext = createContext<FormPendingState>(IDLE_STATUS);
