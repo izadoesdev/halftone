@@ -6,6 +6,24 @@ export const REACT_SPECIFIER = new RegExp(
     "|/(?:jsx-(?:dev-)?runtime|compiler-runtime))?$",
 );
 
+export const NEXT_SPECIFIER = /^next(?:\/|$)/;
+
+const NEXT_IMPORT_FIXES: readonly [RegExp, string][] = [
+  [/^next\/link$/, 'Use <a href="..."> or Link from "bloodjet/navigation".'],
+  [/^next\/image$/, 'Use <Image> from "bloodjet".'],
+  [/^next\/(?:navigation|router)$/, 'Use redirect() or notFound from "bloodjet" (or "bloodjet/navigation").'],
+  [/^next\/headers$/, "Use request.headers and cookies from the page object ({ request, cookies })."],
+  [/^next\/font(?:\/|$)/, 'Use googleFont() or localFont() from "bloodjet/fonts".'],
+  [/^next(?:\/|$)/, 'Use Bloodjet built-ins instead of "next/*".'],
+];
+
+export function checkNextPackage(specifier: string, importer?: string): never {
+  const fix =
+    NEXT_IMPORT_FIXES.find(([re]) => re.test(specifier))?.[1] ?? 'Use Bloodjet built-ins instead of "next/*".';
+  const where = importer ? ` in "${importer}"` : "";
+  throw new Error(`Unsupported import "${specifier}"${where}. ${fix}`);
+}
+
 export const INCOMPATIBLE_SPECIFIER =
   /^(?:@react-three\/fiber|@react-pdf\/renderer|@ariakit\/react|react-pdf|react-aria-components)(?:\/|$)/;
 
@@ -87,6 +105,9 @@ export function reactCompatPlugin(root: string, target: "browser" | "bun" = "bro
   return {
     name: "bloodjet-react-compat",
     setup(build) {
+      build.onResolve({ filter: NEXT_SPECIFIER }, ({ path, importer }) => {
+        checkNextPackage(path, importer);
+      });
       build.onResolve({ filter: INCOMPATIBLE_SPECIFIER }, ({ path }) => {
         checkIncompatiblePackage(path);
         return undefined;
@@ -111,6 +132,9 @@ export function enableReactCompat(root?: string) {
   Bun.plugin({
     name: "bloodjet-react-compat",
     setup(build) {
+      build.onResolve({ filter: NEXT_SPECIFIER }, ({ path, importer }) => {
+        checkNextPackage(path, importer);
+      });
       build.onResolve({ filter: INCOMPATIBLE_SPECIFIER }, ({ path }) => {
         checkIncompatiblePackage(path);
         return undefined;

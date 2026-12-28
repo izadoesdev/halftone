@@ -445,6 +445,7 @@ export function precompileJsx(source: string, isTsx: boolean): string | null {
   return header + body;
 }
 
+const USE_CLIENT_DIRECTIVE_RE = /^(?:\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/\s*))*["']use client["']\s*;?/;
 const PLUGIN_KEY = Symbol.for("bloodjet.jsxPrecompile");
 
 const precompileCache = ((globalThis as Record<symbol, Map<string, { raw: string; out: string | null }>>)[
@@ -467,6 +468,15 @@ export function jsxPrecompilePlugin(): Bun.BunPlugin {
         const isTsx = args.path.endsWith(".tsx");
         const source = await Bun.file(args.path).text();
         if (/[\\/]node_modules[\\/]/.test(args.path)) return { contents: source, loader: isTsx ? "tsx" : "jsx" };
+        if (
+          source.includes("use client") &&
+          USE_CLIENT_DIRECTIVE_RE.test(source) &&
+          !/\b(?:island|enhance)\s*\(/.test(source)
+        ) {
+          throw new Error(
+            `"${args.path}:1" uses "use client" without island(). Export default island(import.meta, Component) instead.`,
+          );
+        }
         const compiled = precompileJsxCached(args.path, source);
         return compiled === null
           ? { contents: source, loader: isTsx ? "tsx" : "jsx" }

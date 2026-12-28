@@ -205,6 +205,29 @@ function suggestedRoutePath(dir: string, relFile: string): string {
   return `${prefix}${clean}/page${ext}`;
 }
 
+const FOREIGN_ROUTE_DIRS = [
+  ["app", "**/page.{tsx,ts,jsx,js}"],
+  ["src/app", "**/page.{tsx,ts,jsx,js}"],
+  ["pages", "**/*.{tsx,jsx}"],
+  ["src/pages", "**/*.{tsx,jsx}"],
+] as const;
+
+export function scanForeignRouteFiles(root: string): { dir: string; f: string; abs: string; target: string }[] {
+  const found: { dir: string; f: string; abs: string; target: string }[] = [];
+  for (const [dir, glob] of FOREIGN_ROUTE_DIRS) {
+    const abs = join(root, dir);
+    if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const raw of new Bun.Glob(glob).scanSync({ cwd: abs })) {
+      const f = raw.replaceAll("\\", "/");
+      if (SKIP_NON_ROUTE.test(f)) continue;
+      if (!f.split("/").some((s) => s[0] === "_" || s[0] === ".")) {
+        found.push({ dir, f, abs: resolve(abs, f), target: suggestedRoutePath(dir, f) });
+      }
+    }
+  }
+  return found;
+}
+
 export function validateProjectLayout(root: string, site: Site, entryFiles: readonly string[] = []): void {
   if (!site.middleware) {
     for (const rel of ["middleware.ts", "src/middleware.ts"]) {
@@ -213,21 +236,7 @@ export function validateProjectLayout(root: string, site: Site, entryFiles: read
       }
     }
   }
-  const found: { dir: string; f: string; abs: string }[] = [];
-  for (const [dir, glob] of [
-    ["app", "**/page.{tsx,ts,jsx,js}"],
-    ["src/app", "**/page.{tsx,ts,jsx,js}"],
-    ["pages", "**/*.{tsx,jsx}"],
-    ["src/pages", "**/*.{tsx,jsx}"],
-  ] as const) {
-    const abs = join(root, dir);
-    if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) continue;
-    for (const raw of new Bun.Glob(glob).scanSync({ cwd: abs })) {
-      const f = raw.replaceAll("\\", "/");
-      if (SKIP_NON_ROUTE.test(f)) continue;
-      if (!f.split("/").some((s) => s[0] === "_" || s[0] === ".")) found.push({ dir, f, abs: resolve(abs, f) });
-    }
-  }
+  const found = scanForeignRouteFiles(root);
   if (!found.length) return;
   const { seen, unresolved } = collectReachable(entryFiles, root);
   if (unresolved) return;
