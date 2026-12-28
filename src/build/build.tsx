@@ -1,17 +1,13 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { hash } from "../core/cache";
 import { createImageCache, media } from "../images/optimize";
 import type { Layout, Page } from "../index";
 import { routeShape } from "../routing/route-match";
 import { toMarkdownPath } from "../routing/negotiate";
-import { clientPropsDecoder } from "../core/props";
-import { reactCompatPlugin } from "../site/compat";
 import { secretGuard } from "../core/internal";
 import { refreshBundle, refreshRuntime } from "./refresh";
-import { scanNonPunct } from "../core/jsx-precompile";
-import { serverOnlyPlugin } from "../site/server-only";
 import {
   assetPrefix,
   errorOutputs,
@@ -30,529 +26,31 @@ import { document } from "../render/document";
 import { filename } from "../routing/route-match";
 import { hasLoadedCssForRoot } from "../styles/loaded-css";
 import { isExactLivePage, loadSite } from "../site/load";
-import { prefetchLinks, resolvePageMeta, siteLayoutIds, islandKey, siteRelPath } from "../render/head";
+import { prefetchLinks, resolvePageMeta, siteLayoutIds, siteRelPath } from "../render/head";
 import { registeredClients } from "../core/internal";
 import { scanEndpoints } from "../routing/endpoints";
 import { reportBuild } from "./report";
 import { isPublicMiddleware } from "../routing/rules";
 import { isNoindex, resolveMetadata, serializeManifest } from "../seo/seo";
+import { bootstrap, detectEnhanceWantsProps, resolveClientExports } from "./bootstrap";
+import {
+  buildAutoIslandEntries,
+  bundle,
+  bundleMulti,
+  createCssBundleOpts,
+  rebuildStyle,
+  type Bundle,
+  type BundleOptions,
+  type CssPluginEnv,
+  type MultiEntry,
+  type RefreshEntryMeta,
+  type StyleEntryMeta,
+} from "./bundle";
 import { checkPublicHtmlCollisions, collectGeneratedAssets, collectPublicFiles } from "./public-files";
+export { detectEnhanceWantsProps, rebuildStyle, type Bundle, type RefreshEntryMeta, type StyleEntryMeta };
 import { expandRoutePattern, generateRobotsTxt, generateSitemaps, type SitemapEntry } from "../seo/sitemaps";
 
 export { cacheJSON } from "../core/cache";
-
-const PREACT_IMPORTS = 'import { Component, hydrate } from "preact";import { jsx } from "preact/jsx-runtime";';
-const SCOPE_CLASS = "class $s extends Component{render(){return(this.__m??=[this.props.p,0]),this.props.c}}";
-const NAV_SCOPE_CLASS =
-  "class $s extends Component{" +
-  "componentDidMount(){const b=globalThis.__bjP;" +
-  "if(b){this._sub={el:this.props.e,update:()=>this.forceUpdate()};b.s.add(this._sub)}}" +
-  "componentWillUnmount(){if(this._sub){globalThis.__bjP?.s.delete(this._sub);this._sub=null}}" +
-  "render(){this.__m??=[this.props.p,0];let c=this.props.c;const b=globalThis.__bjP;" +
-  "if(b)for(const v of b.p.values())if(v.host!==this.props.e)c=v.wrap(c);return c}}";
-const NAV_MOUNT_HELPER =
-  "const $w=(el,fn)=>{const prev=globalThis.__bjCur;" +
-  "globalThis.__bjCur=el;try{fn()}finally{globalThis.__bjCur=prev}};";
-const LAZY_ERR_NAV =
-  'console.error(x);try{if(navigator.onLine!==false&&sessionStorage.getItem("bj:cr")!==location.href)' +
-  '{sessionStorage.setItem("bj:cr",location.href);location.reload()}}catch{}';
-
-// Preact 11 parentDom adapter that hydrates/renders strictly between two HTML comment markers.
-const ISLAND_ROOT_HELPER = [
-  "const $f=(s,e)=>{const p=s.parentNode;return{",
-  "nodeType:1,namespaceURI:p.namespaceURI,",
-  "get firstChild(){return s.nextSibling===e?null:s.nextSibling},",
-  "get childNodes(){const a=[];for(let n=s.nextSibling;n&&n!==e;n=n.nextSibling)a.push(n);return a},",
-  "insertBefore(n,r){return p.insertBefore(n,r?.parentNode===p?r:e)}}};",
-].join("");
-const NAV_ISLAND_ROOT_HELPER = ISLAND_ROOT_HELPER.replace("}}};", "},removeChild(n){return p.removeChild(n)}}};");
-
-// Walks comment markers <!--$i:id:propIdx:scope:bag-->...<!--/$i--> in one pass (islands never nest markers).
-const findIslandsHelper = (live: boolean) =>
-  `const $g=r=>{const o={},w=document.createTreeWalker(r,128);let n,c;while(n=w.nextNode()){const d=n.data;if(d[0]=="$"&&d[1]=="i")c=[n,...d.slice(3).split(":")];else if(d=="/$i"&&c){(o[c[1]]||=[]).push([c[0],n,+c[2],c[3]${live ? ',c[4]||""' : ""}]);c=0}}return o};`;
-
-export function detectEnhanceWantsProps(src: string): boolean {
-  // Replace comments, strings, templates, and regexes with spaces so only real code tokens remain.
-  let clean = "";
-  let prevTok = "";
-  for (let i = 0; i < src.length; ) {
-    const ch = src[i];
-    const step = scanNonPunct(src, i, src.length, prevTok);
-    if (step) {
-      const [nextI, nextTok] = step;
-      const isCodeWord = ch !== '"' && ch !== "\x27" && ch !== "`" && ch !== "/";
-      clean += isCodeWord ? src.slice(i, nextI) : " ".repeat(nextI - i);
-      prevTok = nextTok;
-      i = nextI;
-      continue;
-    }
-    clean += ch;
-    if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") prevTok = ch;
-    i++;
-  }
-  if (/\barguments\b/.test(clean)) return true;
-  const defaults = [...clean.matchAll(/\bexport\s+default\b/g)];
-  if (defaults.length !== 1) return true;
-  let pos = defaults[0].index! + defaults[0][0].length;
-  const rest = clean.slice(pos);
-  const asyncMatch = /^\s*(?:async\s+)?/.exec(rest)!;
-  pos += asyncMatch[0].length;
-
-  // Check a parenthesized parameter list: must have no nested (), {}, [], comments, commas, or rest params.
-  const checkParenParams = (openIdx: number): number | null => {
-    const closeIdx = clean.indexOf(")", openIdx + 1);
-    if (closeIdx === -1) return null;
-    const rawParams = src.slice(openIdx + 1, closeIdx);
-    const cleanParams = clean.slice(openIdx + 1, closeIdx);
-    if (rawParams.includes("//") || rawParams.includes("/*")) return null;
-    if (/[({[\],]|\.\.\./.test(cleanParams)) return null;
-    return closeIdx;
-  };
-
-  const afterAsync = clean.slice(pos);
-  const fnHead = /^function(?:\s+[A-Za-z_$][\w$]*)?\s*\(/.exec(afterAsync);
-  if (fnHead) {
-    return checkParenParams(pos + fnHead[0].length - 1) === null;
-  }
-  if (afterAsync[0] === "(") {
-    const closeIdx = checkParenParams(pos);
-    if (closeIdx === null) return true;
-    const afterParen = clean.slice(closeIdx + 1);
-    return !/^\s*(?::[^(=>{}]+)?=>/.test(afterParen);
-  }
-  if (/^[A-Za-z_$][\w$]*\s*=>/.test(afterAsync)) return false;
-  return true;
-}
-
-function bootstrap(entry: string, clients: Client[], live = false, ids?: (number | string)[], nav = false) {
-  const modules: Record<string, string> = {};
-  const multi = live || nav;
-  const hasPreact = clients.some((c) => c.mode !== "enhance");
-  const hasLoad = clients.some((c) => c.mode === "load");
-  const hasOnly = clients.some((c) => c.mode === "only");
-  const hasEnhanceProps = clients.some((c) => c.mode === "enhance" && c.wantsProps !== false);
-  const hasEagerPreact = hasLoad || hasOnly;
-  const needsProps = hasPreact || hasEnhanceProps;
-  const eagerDecode = clients.some((c) => c.typed && (c.mode !== "enhance" || c.wantsProps !== false));
-  const lazyDecode = live && needsProps && !eagerDecode;
-  const preactFns = [...(hasLoad ? ["hydrate"] : []), ...(hasOnly || (nav && hasLoad) ? ["render"] : [])];
-
-  let imports = preactFns.length
-    ? `import { Component, ${preactFns.join(", ")} } from "preact";import { jsx } from "preact/jsx-runtime";`
-    : "";
-
-  let decodeDecl = "";
-  if (eagerDecode) {
-    decodeDecl = clientPropsDecoder;
-  } else if (lazyDecode) {
-    const decFile = `${entry}.props.js`;
-    modules[decFile] = `${clientPropsDecoder}export default $d;`;
-    const decSpec = JSON.stringify(decFile);
-    decodeDecl = `const $d=s=>s.includes('"$t"')?import(${decSpec}).then(m=>m.default(s)):JSON.parse(s);`;
-  }
-
-  const parseFn = eagerDecode || lazyDecode ? "$d" : "JSON.parse";
-  const bagsHelper = !hasPreact
-    ? ""
-    : multi
-      ? `const $b=(globalThis.$bjP||={}),$lb=r=>{for(const s of r.querySelectorAll("template[data-bj-p]")){` +
-        `$b[s.dataset.bjP]=${parseFn}(s.dataset.props);s.remove()}};`
-      : `let $t=document.querySelector("template[data-bj-p]"),$p=$t?${parseFn}($t.dataset.props):[];$t&&$t.remove();`;
-
-  const seenHelper = multi && (hasPreact || nav) ? "const $h=new WeakSet();" : "";
-  const hasLazyPreact = clients.some((c) => c.mode !== "enhance" && c.mode !== "load" && c.mode !== "only");
-  const idleHelper = clients.some((c) => c.mode === "idle" || c.mode === "visible")
-    ? "const $i=f=>window.requestIdleCallback?requestIdleCallback(f,{timeout:1500}):setTimeout(f);"
-    : "";
-  const runHelper =
-    !hasPreact || (!multi && !hasLazyPreact)
-      ? ""
-      : lazyDecode
-        ? `const $r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);const g=a=>{try{f(m,a?a[m[2]]:{})}catch(x){console.error(x)}},b=$b[m[4]];b?.then?b.then(g,console.error):g(b)};`
-        : multi
-          ? `const $r=(m,f)=>{if($h.has(m[0]))return;$h.add(m[0]);try{const b=$b[m[4]];f(m,b?b[m[2]]:{})}catch(x){console.error(x)}};`
-          : `const $r=(m,f)=>{try{f(m,$p[m[2]])}catch(x){console.error(x)}};`;
-
-  const enhCall = (fn: string, arg: string) =>
-    nav
-      ? `const c=${fn}(e${arg});if(typeof c==="function"){e.setAttribute("data-bj-e","");` +
-        `e._bjUnmount=()=>{e._bjUnmount=0;c()}}`
-      : `${fn}(e${arg})`;
-  const enhGuard = nav ? "if($h.has(t))return;$h.add(t);" : "";
-  const enhRm = nav ? "" : "t.remove();";
-  const enhancePropsHelper = !hasEnhanceProps
-    ? ""
-    : lazyDecode
-      ? `const $e=(t,f)=>{${enhGuard}const e=t.nextElementSibling||t.parentElement,s=t.dataset.props||"{}";${enhRm}` +
-        `const g=v=>{try{${enhCall("f", ",v")}}catch(x){console.error(x)}},p=${parseFn}(s);` +
-        `p?.then?p.then(g,console.error):g(p)};`
-      : `const $e=(t,f)=>{${enhGuard}const e=t.nextElementSibling||t.parentElement,s=t.dataset.props||"{}";${enhRm}` +
-        `try{${enhCall("f", `,${parseFn}(s)`)}}catch(x){console.error(x)}};`;
-
-  const preactHelpers = nav
-    ? NAV_SCOPE_CLASS + NAV_MOUNT_HELPER + NAV_ISLAND_ROOT_HELPER
-    : SCOPE_CLASS + ISLAND_ROOT_HELPER;
-  const preamble =
-    (hasEagerPreact ? preactHelpers : "") +
-    (hasPreact ? findIslandsHelper(multi) : "") +
-    decodeDecl +
-    bagsHelper +
-    seenHelper +
-    runHelper +
-    idleHelper +
-    enhancePropsHelper;
-
-  const rootArg = multi ? "root" : "document";
-  let body = hasPreact ? (multi ? `$lb(${rootArg});` : "") + `const $m=$g(${rootArg});` : "";
-  const importSpec = (exp: string | undefined, alias: string, spec: string) =>
-    exp && exp !== "default" ? `import {${exp} as ${alias}} from ${spec};` : `import ${alias} from ${spec};`;
-  for (const [idx, { path, mode, exportName, wantsProps }] of clients.entries()) {
-    const domId = ids ? ids[idx] : idx;
-    const id = idx;
-    const spec = JSON.stringify(path);
-    if (mode === "enhance") {
-      imports += importSpec(exportName, `C${id}`, spec);
-      const sel = `${rootArg}.querySelectorAll('template[data-e="${domId}"]')`;
-      if (wantsProps === false) {
-        const enhLoopGuard = nav ? "if($h.has(t))continue;$h.add(t);" : "";
-        body +=
-          `for(const t of ${sel}){${enhLoopGuard}const e=t.nextElementSibling||t.parentElement;${enhRm}` +
-          `try{${enhCall(`C${id}`, "")}}catch(x){console.error(x)}}`;
-      } else {
-        body += `for(const t of ${sel})$e(t,C${id});`;
-      }
-      continue;
-    }
-    const keyLit = JSON.stringify(domId);
-    if (mode === "load" || mode === "only") {
-      imports += importSpec(exportName, `C${id}`, spec);
-      const pExpr = multi || hasLazyPreact ? "p" : "$p[m[2]]";
-      const clearNodes = "while(m[0].nextSibling&&m[0].nextSibling!==m[1])m[0].nextSibling.remove();";
-      const mount = !nav
-        ? mode === "only"
-          ? `(()=>{${clearNodes}render(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))})()`
-          : `hydrate(jsx($s,{p:m[3],c:jsx(C${id},${pExpr})}),$f(m[0],m[1]))`
-        : mode === "only"
-          ? `{const fr=$f(m[0],m[1]);${clearNodes}` +
-            `$w(m[0],()=>render(jsx($s,{e:m[0],p:m[3],c:jsx(C${id},p)}),fr));` +
-            `m[0]._bjUnmount=()=>{m[0]._bjUnmount=0;render(null,fr)}}`
-          : `{const fr=$f(m[0],m[1]);const v=jsx($s,{e:m[0],p:m[3],c:jsx(C${id},p)});` +
-            `$w(m[0],()=>{if(root!==document){${clearNodes}render(v,fr)}else hydrate(v,fr)});` +
-            `m[0]._bjUnmount=()=>{m[0]._bjUnmount=0;render(null,fr)}}`;
-      body +=
-        multi || hasLazyPreact
-          ? `for(const m of $m[${keyLit}]||[])$r(m,(m,p)=>${mount});`
-          : `for(const m of $m[${keyLit}]||[])try{${mount}}catch(x){console.error(x)}`;
-      continue;
-    }
-
-    const lazy = `${entry}.${id}.js`;
-    const lazyImports = nav
-      ? 'import { Component, hydrate, render } from "preact";import { jsx } from "preact/jsx-runtime";'
-      : PREACT_IMPORTS;
-    const lazyScope = nav ? NAV_SCOPE_CLASS + NAV_MOUNT_HELPER : SCOPE_CLASS;
-    const lazyRoot = nav ? NAV_ISLAND_ROOT_HELPER : ISLAND_ROOT_HELPER;
-    const lazyFn = nav
-      ? "export default (s,e,sc,p,soft)=>{const fr=$f(s,e);const v=jsx($s,{e:s,p:sc,c:jsx(C,p)});" +
-        "$w(s,()=>{if(soft){while(s.nextSibling&&s.nextSibling!==e)s.nextSibling.remove();render(v,fr)}" +
-        "else hydrate(v,fr)});s._bjUnmount=()=>{s._bjUnmount=0;render(null,fr)}};"
-      : "export default (s,e,sc,p)=>hydrate(jsx($s,{p:sc,c:jsx(C,p)}),$f(s,e));";
-    modules[lazy] = [lazyImports, importSpec(exportName, "C", spec), lazyScope, lazyRoot, lazyFn].join("");
-
-    const lazySpec = JSON.stringify(lazy);
-    const lazyArgs = nav ? "m[0],m[1],m[3],p,root!==document" : "m[0],m[1],m[3],p";
-    const lazyErr = nav ? LAZY_ERR_NAV : "console.error(x)";
-    body +=
-      `{const list=$m[${keyLit}]||[];if(list.length){const mount=m=>$r(m,async(m,p)=>{try{` +
-      `(await import(${lazySpec})).default(${lazyArgs})}catch(x){${lazyErr}}});` +
-      `const all=()=>list.forEach(mount);`;
-    if (mode === "idle") {
-      body += (nav ? "if(root!==document)all();else " : "") + "$i(all);}}";
-    } else if (mode.startsWith("media:")) {
-      const mqStr = JSON.stringify(mode.slice(6));
-      body +=
-        `const mq=matchMedia(${mqStr});if(mq.matches)all();` +
-        `else{const on=e=>{if(e.matches){mq.removeEventListener("change",on);all()}};mq.addEventListener("change",on);}}}`;
-    } else {
-      body +=
-        'if("IntersectionObserver"in window){for(const m of list){const t=[];' +
-        "for(let n=m[0].nextSibling;n&&n!==m[1];n=n.nextSibling)if(n.nodeType===1)t.push(n);" +
-        "if(!t.some(x=>(x=x.getBoundingClientRect(),x.width||x.height))){$i(()=>mount(m));continue}" +
-        "const io=new IntersectionObserver(es=>{if(es.some(e=>e.isIntersecting)){io.disconnect();mount(m)}}," +
-        '{rootMargin:"200px"});t.forEach(x=>io.observe(x))}}else all();}}';
-    }
-  }
-
-  // A streamed part calls $mount once its islands are in the document.
-  const chain = "const $pm=globalThis.$mount;globalThis.$mount=r=>{$pm&&$pm(r);$run(r)};";
-  const mountTail = nav
-    ? `const $run=root=>{${body}};${live ? chain : ""}` + `if(!globalThis.$bjSoft)$run(document);export default $run;`
-    : live
-      ? `const $run=root=>{${body}};${chain}$run(document);`
-      : body;
-  modules[entry] = imports + preamble + mountTail;
-  return modules;
-}
-
-type TailwindTracker = { value: boolean; deps: Set<string> };
-import type { Bundle } from "../core/constants";
-export type { Bundle };
-export type StyleEntryMeta = {
-  entry: string;
-  url: string;
-  inputs: Set<string>;
-  options: BundleOptions;
-  assets: Record<string, string>;
-};
-export type RefreshEntryMeta = {
-  key: string;
-  entry: string;
-  clients: Client[];
-  url: string;
-  css?: string;
-  inputs: Set<string>;
-  assets: Record<string, string>;
-  publicDefines?: Record<string, string>;
-  plugins?: Bun.BunPlugin[];
-};
-const exportByRef = new WeakMap<Function, { exportName: string; wantsProps?: boolean }>();
-type BundleOptions = {
-  root?: string;
-  publicAssetPrefix?: string;
-  localAssetPrefix?: string;
-  define?: Record<string, string>;
-  cssSourcemap?: boolean;
-  plugins?: Bun.BunPlugin[];
-  usedTailwind?: TailwindTracker;
-};
-
-function formatBuildError(error: unknown, root: string): Error {
-  const list = error instanceof AggregateError && error.errors.length ? error.errors : [error];
-  const lines = list.map((item) => {
-    const pos = (item as { position?: { file?: string; line?: number; column?: number } })?.position;
-    const msg = (item as { message?: string })?.message ?? String(item);
-    if (!pos?.file) return msg;
-    const normRoot = root.replaceAll("\\", "/");
-    const normFile = pos.file.replaceAll("\\", "/");
-    const file = normFile.startsWith(normRoot + "/") ? normFile.slice(normRoot.length + 1) : normFile;
-    return `${file}:${pos.line ?? 0}:${pos.column ?? 0}: ${msg}`;
-  });
-  return new Error(`Client bundle failed:\n${lines.join("\n")}`, { cause: error });
-}
-
-async function resolveClientExports(root: string, clients: Client[]) {
-  const normRoot = root.replaceAll("\\", "/");
-  for (const client of clients) {
-    const normPath = client.path.replaceAll("\\", "/");
-    const rel = normPath.startsWith(normRoot + "/") ? normPath.slice(normRoot.length + 1) : normPath;
-    if (client.mode === "enhance") {
-      const src = await Bun.file(client.path).text();
-      const loader = client.path.endsWith(".tsx")
-        ? "tsx"
-        : client.path.endsWith(".ts")
-          ? "ts"
-          : client.path.endsWith(".jsx")
-            ? "jsx"
-            : "js";
-      const tr = new Bun.Transpiler({
-        loader,
-        target: "browser",
-        ...(loader === "tsx" || loader === "jsx"
-          ? { tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } } }
-          : {}),
-      });
-      if (!tr.scan(src).exports.includes("default")) {
-        throw new Error(`Enhance client "${rel}" must have a default export function (element, props) => void.`);
-      }
-      client.exportName = "default";
-      client.wantsProps = detectEnhanceWantsProps(loader === "tsx" || loader === "jsx" ? tr.transformSync(src) : src);
-      continue;
-    }
-    const mod = (await import(client.path)) as Record<string, unknown>;
-    if (mod.default === client.ref) {
-      client.exportName = "default";
-      continue;
-    }
-    const named = Object.entries(mod).find(([k, v]) => k !== "default" && v === client.ref);
-    if (named) {
-      client.exportName = named[0];
-      continue;
-    }
-    const cname = client.name || "Component";
-    throw new Error(
-      `Island "${cname}" in ${rel} is not exported. Export it as default (export default island(import.meta, ${cname})) or by name (export const ${cname} = island(import.meta, ${cname})).`,
-    );
-  }
-}
-
-export function rebuildStyle(meta: StyleEntryMeta, root: string) {
-  return bundle(meta.entry, meta.assets, undefined, false, meta.options, root);
-}
-
-async function bundle(
-  entry: string,
-  assets: Record<string, string>,
-  code?: Record<string, string>,
-  modulePreload = false,
-  options?: BundleOptions,
-  root = "",
-): Promise<Bundle> {
-  const pub = options?.publicAssetPrefix ?? assetPrefix;
-  const loc = options?.localAssetPrefix ?? assetPrefix;
-  const name = "[hash].[ext]";
-  let outputs: Bun.BuildArtifact[], metafile: Bun.BuildMetafile | undefined;
-  try {
-    ({ outputs, metafile } = await Bun.build({
-      metafile: true,
-      entrypoints: [entry],
-      files: { ...assets, ...code },
-      modulePreload,
-      target: "browser",
-      env: "disable",
-      define: options?.define,
-      plugins: [
-        ...(options?.plugins ?? []),
-        serverOnlyPlugin(options?.root || root),
-        ...(code ? [reactCompatPlugin(root || process.cwd(), "browser")] : []),
-      ],
-      jsx: { development: false, importSource: "preact" },
-      minify: true,
-      sourcemap: !code && options?.cssSourcemap ? "external" : "none",
-      splitting: !!code,
-      external: code ? [] : ["/*"],
-      publicPath: pub,
-      naming: { entry: name, asset: name, chunk: name },
-    }));
-  } catch (error) {
-    if (!code && root) {
-      throw (await import("../styles")).formatCssBuildError(error, root);
-    }
-    throw formatBuildError(error, root);
-  }
-  if (!metafile) throw new Error("Missing bundle metadata for " + entry);
-  const main = outputs.find((o) => (code ? o.kind === "entry-point" : o.path.endsWith(".css")))!;
-  const css = metafile.outputs[main.path].cssBundle,
-    eager = new Set([main.path]);
-  if (code) {
-    for (const path of eager) {
-      for (const dep of metafile.outputs[path].imports) {
-        if (dep.kind === "import-statement" && metafile.outputs[dep.path]) eager.add(dep.path);
-      }
-    }
-    if (
-      !modulePreload &&
-      outputs.some(
-        (o) =>
-          o.kind === "chunk" &&
-          !eager.has(o.path) &&
-          metafile.outputs[o.path].imports.some((dep) => dep.kind === "import-statement" && !eager.has(dep.path)),
-      )
-    ) {
-      return bundle(entry, assets, code, true, options, root);
-    }
-  }
-  const files: Files = new Map();
-  if (outputs.some((item) => item.path.endsWith(".css.map"))) {
-    await (await import("../styles")).attachCssMapUrls(outputs, files, css, (path) => loc + path.slice(2));
-  } else {
-    for (const o of outputs) {
-      if (css && o.path.endsWith(".css") && o.path !== css) continue;
-      files.set(loc + o.path.slice(2), o);
-    }
-  }
-  const urls = [...eager].map((p) => pub + p.slice(2));
-  if (css) urls.unshift(pub + css.slice(2));
-  const inputs = new Set(Object.keys(metafile.inputs).map((n) => resolve(n).replaceAll("\\", "/")));
-  if (options?.usedTailwind) {
-    for (const dep of options.usedTailwind.deps) inputs.add(dep.replaceAll("\\", "/"));
-  }
-  return { urls, files, inputs, tailwind: options?.usedTailwind?.value };
-}
-
-type MultiEntry = { key: string; entry: string; code: Record<string, string> };
-
-async function bundleMulti(
-  entries: MultiEntry[],
-  assets: Record<string, string>,
-  modulePreload = false,
-  options?: BundleOptions,
-  root = "",
-): Promise<{ files: Files; byKey: Map<string, string[]>; inputs: Set<string> }> {
-  const pub = options?.publicAssetPrefix ?? assetPrefix;
-  const loc = options?.localAssetPrefix ?? assetPrefix;
-  const name = "[hash].[ext]";
-  const virtual: Record<string, string> = { ...assets };
-  for (const e of entries) Object.assign(virtual, e.code);
-  let outputs: Bun.BuildArtifact[], metafile: Bun.BuildMetafile | undefined;
-  try {
-    ({ outputs, metafile } = await Bun.build({
-      metafile: true,
-      entrypoints: entries.map((e) => e.entry),
-      files: virtual,
-      modulePreload,
-      target: "browser",
-      env: "disable",
-      define: options?.define,
-      plugins: [
-        ...(options?.plugins ?? []),
-        serverOnlyPlugin(options?.root || root),
-        reactCompatPlugin(root || process.cwd(), "browser"),
-      ],
-      jsx: { development: false, importSource: "preact" },
-      minify: true,
-      sourcemap: "none",
-      splitting: true,
-      external: [],
-      publicPath: pub,
-      naming: { entry: name, asset: name, chunk: name },
-    }));
-  } catch (error) {
-    throw formatBuildError(error, root);
-  }
-  if (!metafile) throw new Error("Missing bundle metadata for multi-entry build");
-  const entryByBase = new Map(entries.map((e) => [basename(e.entry), e.key]));
-  const allEager = new Set<string>();
-  const keptCss = new Set<string>();
-  const byKey = new Map<string, string[]>();
-  for (const o of outputs) {
-    if (o.kind !== "entry-point") continue;
-    const ep = metafile.outputs[o.path]?.entryPoint;
-    const key = ep ? entryByBase.get(basename(ep)) : undefined;
-    if (!key) continue;
-    const css = metafile.outputs[o.path].cssBundle;
-    if (css) keptCss.add(css);
-    const eager = new Set([o.path]);
-    for (const p of eager) {
-      allEager.add(p);
-      for (const dep of metafile.outputs[p].imports) {
-        if (dep.kind === "import-statement" && metafile.outputs[dep.path]) eager.add(dep.path);
-      }
-    }
-    const urls = [...eager].map((p) => pub + p.slice(2));
-    if (css) urls.unshift(pub + css.slice(2));
-    byKey.set(key, urls);
-  }
-  if (
-    !modulePreload &&
-    outputs.some(
-      (o) =>
-        o.kind === "chunk" &&
-        !allEager.has(o.path) &&
-        metafile.outputs[o.path].imports.some((dep) => dep.kind === "import-statement" && !allEager.has(dep.path)),
-    )
-  ) {
-    return bundleMulti(entries, assets, true, options, root);
-  }
-  for (const o of outputs)
-    if (o.kind === "chunk" && metafile.outputs[o.path]?.cssBundle) keptCss.add(metafile.outputs[o.path].cssBundle!);
-  const files: Files = new Map();
-  for (const o of outputs) {
-    if (o.path.endsWith(".css") && keptCss.size && !keptCss.has(o.path)) continue;
-    files.set(loc + o.path.slice(2), o);
-  }
-  const inputs = new Set(Object.keys(metafile.inputs).map((n) => resolve(n).replaceAll("\\", "/")));
-  return { files, byKey, inputs };
-}
 
 export const createBuildCache = () => ({
   images: createImageCache(),
@@ -717,63 +215,14 @@ export async function compile(
     if (next) next.styles = styleCache;
     return styleCache;
   };
-  function mayNeedCssProcessing(rawSource: string): boolean {
-    if (
-      rawSource.includes("tailwindcss") ||
-      /@(?:theme|apply|utility|custom-variant|source|reference|plugin)\b/.test(rawSource)
-    ) {
-      return true;
-    }
-    const opens = (rawSource.match(/\{/g) ?? []).length;
-    const closes = (rawSource.match(/\}/g) ?? []).length;
-    const openParens = (rawSource.match(/\(/g) ?? []).length;
-    const closeParens = (rawSource.match(/\)/g) ?? []).length;
-    if (opens !== closes || openParens !== closeParens) return true;
-    if (rawSource.includes("/*") && !rawSource.includes("*/")) return true;
-    if (/(?:^|[{;\n])\s*(?!-)[a-zA-Z_-][a-zA-Z0-9_-]*\s*:\s*[;}]/.test(rawSource)) return true;
-    return false;
-  }
-  const ignoredCssUrlRe = /^(?:\/|#|\/\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/;
-  const createCssPlugin = (
-    usedTailwind: TailwindTracker,
-    cssAssets: import("../styles").CssAssetTracker,
-    publicPrefix: string,
-    localPrefix: string,
-  ): Bun.BunPlugin => ({
-    name: "bloodjet-styles",
-    setup(pluginBuild) {
-      pluginBuild.onResolve({ filter: /.*/ }, async (args) => {
-        if (args.kind !== "url-token") return;
-        const rawUrl = args.path.trim();
-        if (!rawUrl || ignoredCssUrlRe.test(rawUrl)) return;
-        const mod = await loadStyles();
-        const cache = await getStyleCache();
-        return mod.resolveCssUrlAsset(args, {
-          root,
-          assets,
-          publicPrefix,
-          localPrefix,
-          tracker: cssAssets,
-          cache: cache.assets,
-        });
-      });
-      pluginBuild.onLoad({ filter: /\.css$/ }, async ({ path }) => {
-        if (/[\\/]node_modules[\\/]/.test(path)) return;
-        const rawSource = assets[path] ?? (await Bun.file(path).text());
-        if (!mayNeedCssProcessing(rawSource)) return;
-        const mod = await loadStyles();
-        const compiled = await mod.processCssFile(path, rawSource, {
-          root,
-          distDir: config.distDir,
-          assets,
-          darkMode: site.darkMode,
-          getCache: getStyleCache,
-          usedTailwind,
-        });
-        if (compiled !== undefined) return { contents: compiled, loader: "css" };
-      });
-    },
-  });
+  const cssEnv: CssPluginEnv = {
+    root,
+    distDir: config.distDir,
+    assets,
+    darkMode: site.darkMode,
+    loadStyles,
+    getStyleCache,
+  };
   const bundleOptions: BundleOptions = {
     root,
     publicAssetPrefix: config.publicAssetPrefix,
@@ -797,17 +246,18 @@ export async function compile(
     return bundles.getOrInsertComputed(key, async () => {
       const old = reusable && before.bundles.get(key);
       const staleTailwind = Boolean(old && old.tailwind && updates.length > 0);
-      const usedTailwind: TailwindTracker = { value: false, deps: new Set() };
-      const cssAssets: import("../styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
       const useDevRefresh = Boolean(clients && runtime);
-      const plugins = [
-        createCssPlugin(
-          usedTailwind,
-          cssAssets,
-          useDevRefresh ? assetPrefix : config.publicAssetPrefix,
-          useDevRefresh ? assetPrefix : config.localAssetPrefix,
-        ),
-      ];
+      const {
+        options: optsWithCss,
+        usedTailwind,
+        cssAssets,
+        plugins,
+      } = createCssBundleOpts(
+        bundleOptions,
+        cssEnv,
+        useDevRefresh ? assetPrefix : config.publicAssetPrefix,
+        useDevRefresh ? assetPrefix : config.localAssetPrefix,
+      );
       const built =
         old && !staleTailwind && !updates.some((path) => old.inputs.has(path))
           ? old
@@ -818,7 +268,7 @@ export async function compile(
                 assets,
                 clients && bootstrap(entry, clients, live, undefined, !!site.navigation),
                 false,
-                { ...bundleOptions, plugins, usedTailwind },
+                optsWithCss,
                 root,
               );
       if (built !== old) {
@@ -1012,25 +462,7 @@ export async function compile(
     publicFile: (path: string) => files.get(path),
     async links(clients: Client[], page: Page, hasPersonal?: boolean, layouts: Layout[] = [], bodyHtml = "") {
       if (next) next.pageMeta.set(filename(page.path), { clients, personal: !!hasPersonal });
-      if (clients.length) {
-        const unresolved: Client[] = [];
-        for (const c of clients) {
-          if (c.exportName) continue;
-          const hit = c.ref ? exportByRef.get(c.ref as Function) : undefined;
-          if (hit) {
-            c.exportName = hit.exportName;
-            if (hit.wantsProps !== undefined) c.wantsProps = hit.wantsProps;
-          } else unresolved.push(c);
-        }
-        if (unresolved.length) {
-          await resolveClientExports(root, unresolved);
-          for (const c of unresolved) {
-            if (c.ref && c.exportName) {
-              exportByRef.set(c.ref as Function, { exportName: c.exportName, wantsProps: c.wantsProps });
-            }
-          }
-        }
-      }
+      if (clients.length) await resolveClientExports(root, clients, true);
       const entry = root + "/.bloodjet.js";
       if (!pageStyles && hasLoadedCssForRoot(root)) pageStyles = await initPageStyles();
       const pageStyleState = pageStyles ? await pageStyles.forPage(page, layouts, bodyHtml) : null;
@@ -1096,8 +528,11 @@ export async function compile(
       }
       const canRefresh =
         !!next && config.publicAssetPrefix === assetPrefix && clients.some((c) => c.mode !== "enhance");
-      const recordRefresh = (devResult: string[]) => {
-        const devKey = JSON.stringify([clients, true, next!.refresh!.url]);
+      const buildDevRefresh = async () => {
+        next!.refresh ??= await (cache!.refresh ?? refreshRuntime(root));
+        files.set(next!.refresh.url, next!.refresh.file);
+        const devResult = await link(entry, clients, true, next!.refresh);
+        const devKey = JSON.stringify([clients, true, next!.refresh.url]);
         const built = next!.bundles.get(devKey);
         const jsUrl = devResult.find((u) => u.endsWith(".js"));
         if (built && jsUrl && !built.tailwind) {
@@ -1113,52 +548,30 @@ export async function compile(
             plugins: devPlugins.get(devKey),
           });
         }
+        if (navBuild && devResult.length) {
+          routeJsUrls.set(
+            filename(page.path),
+            devResult.filter((u) => u.endsWith(".js")),
+          );
+        }
+        return devResult.length ? orderUrls(devResult) : undefined;
       };
       // Dev skips redundant minified prod bundles unless a client JS budget is configured.
-      if (canRefresh && budget === undefined) {
-        next!.refresh ??= await (cache!.refresh ?? refreshRuntime(root));
-        files.set(next!.refresh.url, next!.refresh.file);
-        const devResult = await link(entry, clients, true, next!.refresh);
-        recordRefresh(devResult);
-        if (navBuild && devResult.length) {
-          routeJsUrls.set(
-            filename(page.path),
-            devResult.filter((u) => u.endsWith(".js")),
-          );
-        }
-        const devUrls = devResult.length ? orderUrls(devResult) : undefined;
-        const urls = devUrls ?? orderUrls([]);
-        if (pageStyles) await pageStyles.verifyPageCss(page.path, bodyHtml ?? "", urls);
-        const inlineCss = await inlineCssFor(urls);
-        return {
-          urls,
-          dev: devUrls,
-          darkHead: pageStyleState?.darkHead,
-          fontHead,
-          inlineCss,
-        };
-      }
-      const clientUrls = clients.length ? await link(entry, clients, isLive) : [];
-      if (navBuild && clientUrls.length) {
-        routeJsUrls.set(
-          filename(page.path),
-          clientUrls.filter((u) => u.endsWith(".js")),
-        );
-      }
-      const urls = orderUrls(clientUrls);
+      let urls: string[];
       let devUrls: string[] | undefined;
-      if (canRefresh) {
-        next!.refresh ??= await (cache!.refresh ?? refreshRuntime(root));
-        files.set(next!.refresh.url, next!.refresh.file);
-        const devResult = await link(entry, clients, true, next!.refresh);
-        recordRefresh(devResult);
-        if (navBuild && devResult.length) {
+      if (canRefresh && budget === undefined) {
+        devUrls = await buildDevRefresh();
+        urls = devUrls ?? orderUrls([]);
+      } else {
+        const clientUrls = clients.length ? await link(entry, clients, isLive) : [];
+        if (navBuild && clientUrls.length) {
           routeJsUrls.set(
             filename(page.path),
-            devResult.filter((u) => u.endsWith(".js")),
+            clientUrls.filter((u) => u.endsWith(".js")),
           );
         }
-        if (devResult.length) devUrls = orderUrls(devResult);
+        urls = orderUrls(clientUrls);
+        if (canRefresh) devUrls = await buildDevRefresh();
       }
       if (pageStyles) await pageStyles.verifyPageCss(page.path, bodyHtml ?? "", devUrls ?? urls);
       const inlineCss = await inlineCssFor(devUrls ?? urls);
@@ -1416,30 +829,21 @@ export async function compile(
     if (sharedQueue.size > 0 || (!cache && needsAuto)) {
       const nav = !!site.navigation;
       const byKey = new Map<string, string[]>();
-      const sharedTw: TailwindTracker = { value: false, deps: new Set() };
-      const sharedCssAssets: import("../styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
-      const sharedOpts: BundleOptions = {
-        ...bundleOptions,
-        plugins: [createCssPlugin(sharedTw, sharedCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
-        usedTailwind: sharedTw,
-      };
+      const { options: sharedOpts, cssAssets: sharedCssAssets } = createCssBundleOpts(
+        bundleOptions,
+        cssEnv,
+        config.publicAssetPrefix,
+        config.localAssetPrefix,
+      );
       const entries: MultiEntry[] = [...sharedQueue.entries()].map(([key, item]) => {
         const entry = `${root}/.bloodjet.${item.id}.js`;
         return { key, entry, code: bootstrap(entry, item.clients, item.live, undefined, nav) };
       });
       const autoKeys: string[] = [];
       if (!cache && needsAuto) {
-        await resolveClientExports(root, autoClients);
-        for (const { path, mode, exportName, suffix, wantsProps } of autoClients) {
-          const key = islandKey(root, undefined, path, mode, suffix);
-          const entryFile = resolve(root, `.bloodjet-island-${key}.js`);
-          autoKeys.push(key);
-          entries.push({
-            key: "isl:" + key,
-            entry: entryFile,
-            code: bootstrap(entryFile, [{ path, mode, exportName, wantsProps }], true, [key], nav),
-          });
-        }
+        const auto = await buildAutoIslandEntries(root, autoClients, nav, "isl:");
+        autoKeys.push(...auto.keys);
+        entries.push(...auto.entries);
       }
       if (entries.length === 1) {
         const only = entries[0]!;
@@ -1763,16 +1167,7 @@ export async function compile(
     }
     // In dev mode (where sharedQueue is unused), keep cached auto-discovered islands for live/late routes.
     if (cache && needsAuto) {
-      await resolveClientExports(root, autoClients);
-      const islandEntries: MultiEntry[] = autoClients.map(({ path, mode, exportName, suffix, wantsProps }) => {
-        const key = islandKey(root, undefined, path, mode, suffix);
-        const entry = resolve(root, `.bloodjet-island-${key}.js`);
-        return {
-          key,
-          entry,
-          code: bootstrap(entry, [{ path, mode, exportName, wantsProps }], true, [key], !!site.navigation),
-        };
-      });
+      const { entries: islandEntries } = await buildAutoIslandEntries(root, autoClients, !!site.navigation);
       const cacheKey = "islands:" + JSON.stringify(islandEntries.map((e) => e.key).sort());
       const cachedIslands = reusable ? before.bundles.get(cacheKey) : undefined;
       const staleIslandTw = Boolean(cachedIslands && cachedIslands.tailwind && updates.length > 0);
@@ -1782,13 +1177,11 @@ export async function compile(
         manifest.islands = JSON.parse(cachedIslands.urls[0]);
         next?.bundles.set(cacheKey, cachedIslands);
       } else {
-        const islandTw: TailwindTracker = { value: false, deps: new Set() };
-        const islandCssAssets: import("../styles").CssAssetTracker = { files: new Map(), inputs: new Set() };
-        const islandOpts: BundleOptions = {
-          ...bundleOptions,
-          plugins: [createCssPlugin(islandTw, islandCssAssets, config.publicAssetPrefix, config.localAssetPrefix)],
+        const {
+          options: islandOpts,
           usedTailwind: islandTw,
-        };
+          cssAssets: islandCssAssets,
+        } = createCssBundleOpts(bundleOptions, cssEnv, config.publicAssetPrefix, config.localAssetPrefix);
         const built = await bundleMulti(islandEntries, assets, false, islandOpts, root);
         const islandFiles: Files = new Map(built.files);
         for (const [u, f] of built.files) files.set(u, f);
