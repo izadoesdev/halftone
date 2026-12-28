@@ -128,7 +128,9 @@ export class TestClient implements Disposable, AsyncDisposable {
           let value = c.value;
           try {
             value = decodeURIComponent(value);
-          } catch {}
+          } catch {
+            // Preserve raw cookie value when percent-encoding is malformed.
+          }
           this.#jar.set(key, { name: c.name, value, path: cp, secure: c.secure });
           this.cookies.set(c.name, value);
         }

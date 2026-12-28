@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export type ShutdownHook = () => void | Promise<void>;
 
 export interface ShutdownController {
-  readonly server: Bun.Server<any>;
+  readonly server: Bun.Server<unknown>;
   readonly drainTimeoutMs: number;
   isDraining(): boolean;
   beginDrain(): void;
@@ -14,7 +14,7 @@ export interface ShutdownController {
 const DEFAULT_DRAIN_MS = 10_000;
 const AFTER_DRAIN_MS = 5_000;
 
-const controllers = new WeakMap<Bun.Server<any>, ShutdownController>();
+const controllers = new WeakMap<Bun.Server<unknown>, ShutdownController>();
 const activeControllers = new Set<ShutdownController>();
 const hookBucketScope = new AsyncLocalStorage<Set<ShutdownHook>>();
 const serverScope = new AsyncLocalStorage<ShutdownController>();
@@ -31,7 +31,7 @@ export function runInServerScope<T>(ctrl: ShutdownController, fn: () => T): T {
 }
 
 /** True once shutdown/draining has started (for /readyz probes and observability). */
-export function isDraining(server?: Bun.Server<any>): boolean {
+export function isDraining(server?: Bun.Server<unknown>): boolean {
   if (server) return controllers.get(server)?.isDraining() ?? false;
   const scoped = serverScope.getStore();
   if (scoped) return scoped.isDraining();
@@ -40,7 +40,7 @@ export function isDraining(server?: Bun.Server<any>): boolean {
 }
 
 /** Register a per-server cleanup hook (e.g. closing DB pools, flushing telemetry) run in LIFO order after drain. */
-export function onShutdown(fn: ShutdownHook, server?: Bun.Server<any>): () => void {
+export function onShutdown(fn: ShutdownHook, server?: Bun.Server<unknown>): () => void {
   if (server) {
     const ctrl = controllers.get(server);
     if (ctrl) return ctrl.onShutdown(fn);
@@ -60,13 +60,13 @@ export function onShutdown(fn: ShutdownHook, server?: Bun.Server<any>): () => vo
   };
 }
 
-export function getShutdown(server: Bun.Server<any>): ShutdownController | undefined {
+export function getShutdown(server: Bun.Server<unknown>): ShutdownController | undefined {
   return controllers.get(server);
 }
 
 /** @internal Attach the single core shutdown lifecycle to a production Bun.Server. */
 export function attachShutdown(
-  server: Bun.Server<any>,
+  server: Bun.Server<unknown>,
   opts: {
     hooks: Set<ShutdownHook>;
     siteHook?: ShutdownHook;
@@ -200,7 +200,7 @@ export function attachShutdown(
 }
 
 /** @internal Wire SIGTERM + SIGINT on production start: 1st drains cleanly, 2nd exits immediately. */
-export function installSignalHandlers(server: Bun.Server<any>): void {
+export function installSignalHandlers(server: Bun.Server<unknown>): void {
   let shuttingDown = false;
   let delayTimer: Timer | undefined;
   const onSignal = (sig: NodeJS.Signals) => {

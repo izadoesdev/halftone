@@ -1,327 +1,52 @@
-import { existsSync } from "node:fs";
-import { isPrefetchRequest } from "../render/navigation";
 import { resolve } from "node:path";
-import { asset, fileHeaders, httpCache, uncached } from "../http/delivery";
-import { errorPage } from "../core/error-page";
 import type { ObservabilityRuntime } from "../batteries/observability";
-import type { Middleware, Site } from "../index";
+import { assetPrefix, errorOutputs, type Files, manifestPath, mapPool, mdPagePath } from "../core/constants";
+import { errorPage } from "../core/error-page";
 import { redactError } from "../core/internal";
-import { match, serverRoutes, setPeer, type PreloadedEndpoint, type Route } from "./live";
-import { scanEndpoints } from "../routing/endpoints";
-import { attachShutdown, installSignalHandlers, isDraining, runWithHookBucket, type ShutdownHook } from "./shutdown";
-import { decodePathname, hasDotTraversal } from "../routing/route-match";
-import { canonicalMarkdownRedirect, htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "../routing/negotiate";
-import { assetPrefix, errorOutputs, manifestPath, mapPool, mdPagePath, noLog, type Files } from "../core/constants";
-import { importSiteEntry, resolveSiteRuntime, type SiteRuntime } from "../site/load";
-import { loadStatusResponder, STATUS_PAGES, type StatusResponder } from "./status";
+import type { ClientInfo } from "../core/request-scope";
+import { asset, fileHeaders, httpCache, uncached } from "../http/delivery";
+import type { Site } from "../index";
 import { mdHeaders } from "../render/head";
-import { outputToPath } from "../routing/route-match";
+import { isPrefetchRequest } from "../render/navigation";
+import { scanEndpoints } from "../routing/endpoints";
+import { htmlLinkHeader, toMarkdownPath, wantsMarkdown } from "../routing/negotiate";
+import { decodePathname, hasDotTraversal, outputToPath } from "../routing/route-match";
+import { type CompiledRules, loadClientResolver, normalizeHostRequest, type ResolvedConfig } from "../routing/rules";
+import { importSiteEntry, resolveSiteRuntime, type SiteRuntime } from "../site/load";
+import { match, type PreloadedEndpoint, type Route, serverRoutes } from "./live";
+import { NO_STORE, pathnameOf, setPeer } from "./request-context";
 import {
-  applyHeaders,
-  canonicalMiddlewareRequest,
-  directClientInfo,
-  encodeLocation,
-  evaluateRedirects,
-  finalizeMiddlewareResponse,
-  hasRequestCredentials,
-  evaluateRewrites,
-  loadClientResolver,
-  normalizeHostRequest,
-  proxyRewrite,
-  validateRedirectLocation,
-  type CompiledRules,
-  type MiddlewareMatcher,
-  type ResolvedConfig,
-} from "../routing/rules";
-import { runRequestScope, type ClientInfo } from "../core/request-scope";
+  acceptHostRequest,
+  createStaticGuard,
+  hasObs,
+  isReadMethod,
+  mdRedirectPath,
+  methodError,
+  methodNotAllowed,
+  missing,
+  prepareRequest,
+  redirect,
+  redirectTo,
+  slashRedirectPath,
+  wirePath,
+} from "./request-guard";
+import { attachShutdown, installSignalHandlers, isDraining, runWithHookBucket, type ShutdownHook } from "./shutdown";
+import { loadStatusResponder } from "./status";
 
-const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-export const hasObs = (r: string) =>
-  ["instrumentation", "src/instrumentation", "evlog.config", "src/evlog.config"].some((f) =>
-    existsSync(resolve(r, f + ".ts")),
-  );
-export const missing = new Response(errorPage(404), {
-  status: 404,
-  headers: { "Content-Type": "text/html;charset=utf-8", ...NO_STORE },
-});
-export const methodError = new Response(null, {
-  status: 405,
-  headers: { Allow: "GET, HEAD", "X-Content-Type-Options": "nosniff" },
-});
-export const isReadMethod = (method: string) => method === "GET" || method === "HEAD";
-export function redirectTo(location: string): Response {
-  if (!validateRedirectLocation(location)) {
-    return new Response("Invalid redirect path", { status: 400, headers: NO_STORE });
-  }
-  return new Response(null, {
-    status: 308,
-    headers: {
-      Location: encodeLocation(location),
-      "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "strict-origin-when-cross-origin",
-    },
-  });
-}
-
-const redirect = (req: Request, strip = false) => {
-  const u = new URL(req.url);
-  return redirectTo((strip ? u.pathname.slice(0, -1) : u.pathname + "/") + u.search);
-};
-const methodNotAllowed = (methods: Record<string, unknown>, allow?: string) =>
-  new Response(null, {
-    status: 405,
-    headers: {
-      Allow: allow ?? [...Object.keys(methods), ...(methods.GET ? ["HEAD"] : [])].join(", "),
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
-
-function resolveBasePath(pathname: string, search: string, { basePath, trailingSlash }: ResolvedConfig) {
-  if (!basePath) return { kind: "ok" as const, internalPath: pathname };
-  if (pathname === basePath)
-    return trailingSlash
-      ? { kind: "redirect" as const, location: basePath + "/" + search }
-      : { kind: "ok" as const, internalPath: "/" };
-  if (pathname === basePath + "/")
-    return trailingSlash
-      ? { kind: "ok" as const, internalPath: "/" }
-      : { kind: "redirect" as const, location: basePath + search };
-  return pathname.startsWith(basePath + "/")
-    ? { kind: "ok" as const, internalPath: pathname.slice(basePath.length) }
-    : { kind: "miss" as const };
-}
-
-export type PreparedRequest =
-  | { kind: "response"; response: Response }
-  | { kind: "miss" }
-  | {
-      kind: "dispatch";
-      originalPath: string;
-      effectivePath: string;
-      effectiveReq: Request;
-      effectiveUrl: URL;
-      finish: (r: Response) => Response;
-    };
-
-export async function prepareRequest(
-  req: Request,
-  url: URL,
-  config: ResolvedConfig,
-  rules: CompiledRules,
-  clientHost?: string,
-): Promise<PreparedRequest> {
-  const base = resolveBasePath(url.pathname, url.search, config);
-  if (base.kind === "miss") return base;
-  if (base.kind === "redirect") {
-    const ok = isReadMethod(req.method) || req.method === "POST";
-    return { kind: "response", response: ok ? redirectTo(base.location) : methodError.clone() };
-  }
-
-  const originalPath = base.internalPath;
-  const redirected = evaluateRedirects(rules, req, url, originalPath, config.basePath, clientHost);
-  if (redirected) {
-    const response = applyHeaders(redirected, rules, req, url, originalPath, undefined, clientHost);
-    return { kind: "response", response };
-  }
-
-  let effectivePath = originalPath;
-  let effectiveReq = req;
-  let effectiveUrl = url;
-  const rewritten = evaluateRewrites(rules, req, url, originalPath, clientHost);
-  if (rewritten) {
-    if (rewritten.kind === "invalid") {
-      return { kind: "response", response: new Response("Invalid rewrite target", { status: 400, headers: NO_STORE }) };
-    }
-    if (rewritten.kind === "proxy") {
-      const proxied = await proxyRewrite(req, rewritten.url, rewritten.allowPrivate, {
-        stripCookies: rewritten.stripCookies,
-      });
-      const response = applyHeaders(proxied, rules, req, url, originalPath, undefined, clientHost);
-      return { kind: "response", response };
-    }
-    effectivePath = rewritten.pathname;
-    const nextUrl = new URL(url.href);
-    nextUrl.pathname = config.basePath + rewritten.pathname;
-    nextUrl.search = rewritten.search;
-    effectiveReq = setPeer(
-      new Request(nextUrl.href, {
-        method: req.method,
-        headers: req.headers,
-        body: isReadMethod(req.method) ? undefined : req.body,
-      }),
-      req,
-    );
-    effectiveUrl = new URL(effectiveReq.url);
-  }
-  const finish = (r: Response) =>
-    applyHeaders(r, rules, effectiveReq, effectiveUrl, originalPath, effectivePath, clientHost);
-  return { kind: "dispatch", originalPath, effectivePath, effectiveReq, effectiveUrl, finish };
-}
-
-async function runStaticMiddleware(
-  req: Request,
-  middleware: Middleware,
-  config: ResolvedConfig,
-  statusRes: StatusResponder,
-  next: () => Response | Promise<Response>,
-  client: ClientInfo,
-  obs?: ObservabilityRuntime,
-): Promise<Response> {
-  const mapped = canonicalMiddlewareRequest(req, config);
-  if (!mapped) return new Response("Invalid path", { status: 400, headers: NO_STORE });
-  if (mapped !== req) setPeer(mapped, req);
-  const allowPublic = middleware.public === true;
-  const hasCreds = hasRequestCredentials(req);
-  let cookiesTouched = false;
-  let cookies: Bun.CookieMap | undefined;
-  let publicSent = false;
-  const getCookies = () => {
-    if (publicSent) throw new Error("Cannot access cookies after response headers were sent on a public reply");
-    cookiesTouched = true;
-    return (cookies ??= new Bun.CookieMap(req.headers.get("cookie") ?? ""));
-  };
-  const locals: Record<string, unknown> = {};
-  const ctx = {
-    get cookies() {
-      return getCookies();
-    },
-    locals,
-    client,
-    get log() {
-      return obs?.getLogger() ?? noLog;
-    },
-  };
-  return runRequestScope(
-    {
-      request: mapped,
-      locals,
-      params: {},
-      client,
-      onCookieRead: () => {
-        cookiesTouched = true;
-      },
-    },
-    async (scope) => {
-      let reply: unknown;
-      let inNext = false;
-      try {
-        reply = await middleware(mapped, ctx, async () => {
-          inNext = true;
-          return await next();
-        });
-      } catch (e) {
-        const ctrl = statusRes(e) ?? (e instanceof Response ? e : null);
-        if (ctrl) reply = ctrl;
-        else {
-          if (obs && !inNext) obs.report(e, { source: "middleware", request: req });
-          throw e;
-        }
-      }
-      const res = statusRes(reply) ?? (reply as Response);
-      const setCookies = cookies ? cookies.toSetCookieHeaders() : [];
-      const out = finalizeMiddlewareResponse(res, req.method, setCookies, allowPublic, hasCreds, cookiesTouched);
-      if (out.isPublic) {
-        publicSent = true;
-        scope.publicSent = true;
-      }
-      return out.response;
-    },
-  );
-}
-
-import { isStaticProtected } from "../core/constants";
-export { isStaticProtected };
-
-export function createStaticGuard(
-  config: ResolvedConfig,
-  statusRes: StatusResponder,
-  middleware?: Middleware,
-  mwMatches?: MiddlewareMatcher | null,
-  resolveClient: (req: Request, peerIp?: string) => ClientInfo = directClientInfo,
-  obs?: ObservabilityRuntime,
-  softRedir?: (res: Response, req: Request) => Response,
-) {
-  const hit = (p: string) =>
-    !!middleware && !!mwMatches && isStaticProtected(p, config.localAssetPrefix) && mwMatches(p);
-  const done = (r: Response | Promise<Response>, req: Request) =>
-    !softRedir ? r : r instanceof Promise ? r.then((res) => softRedir(res, req)) : softRedir(r, req);
-  return {
-    hit,
-    run: (p: string, req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
-      done(
-        hit(p) ? runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req), obs) : next(),
-        req,
-      ),
-    wrap: (p: string, handler: (req: Request) => Response | Promise<Response>) =>
-      hit(p)
-        ? (req: Request, ci?: ClientInfo) =>
-            done(
-              runStaticMiddleware(
-                req,
-                middleware!,
-                config,
-                statusRes,
-                () => handler(req),
-                ci ?? resolveClient(req),
-                obs,
-              ),
-              req,
-            )
-        : softRedir
-          ? (req: Request) => done(handler(req), req)
-          : (req: Request) => handler(req),
-    native: (p: string, handler: (req: Request) => Response | Promise<Response>, fallbackOrigin?: string) =>
-      hit(p)
-        ? (rawReq: Bun.BunRequest, srv: Bun.Server<unknown>) => {
-            const checked = normalizeHostRequest(rawReq, fallbackOrigin);
-            if (checked instanceof Response) return checked;
-            const ci = resolveClient(setPeer(checked, srv), srv.requestIP(rawReq)?.address);
-            return done(
-              runStaticMiddleware(checked, middleware!, config, statusRes, () => handler(checked), ci, obs),
-              checked,
-            );
-          }
-        : (rawReq: Bun.BunRequest) => {
-            const checked = normalizeHostRequest(rawReq, fallbackOrigin);
-            return checked instanceof Response ? checked : done(handler(checked), checked);
-          },
-  };
-}
-
-export function buildStatusResponder(
-  read: (path: string) => Blob | undefined,
-  localAssetPrefix: string,
-): StatusResponder {
-  return (reply) => {
-    for (const [sym, p, st, txt] of STATUS_PAGES) {
-      if (reply !== sym) continue;
-      const f = read(p);
-      if (f) return new Response(f, { status: st, headers: fileHeaders(p, localAssetPrefix, "no-store") });
-      if (st === 404) return missing.clone();
-      return new Response(txt, {
-        status: st,
-        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain;charset=utf-8" },
-      });
-    }
-  };
-}
-
-export function slashRedirectPath(
-  path: string,
-  config: ResolvedConfig,
-  matches: (target: string) => boolean,
-  matchesExact?: (target: string) => boolean,
-): string | undefined {
-  if (path === "/") return undefined;
-  const end = path.endsWith("/"),
-    toggled = end ? path.slice(0, -1) : path + "/";
-  return matchesExact?.(toggled) || (config.trailingSlash !== end && matches(toggled)) ? toggled : undefined;
-}
-
-export function mdRedirectPath(path: string, exists: (target: string) => boolean): string | undefined {
-  const target = canonicalMarkdownRedirect(path);
-  return target && exists(target) ? target : undefined;
-}
+export {
+  buildStatusResponder,
+  createStaticGuard,
+  hasObs,
+  isReadMethod,
+  isStaticProtected,
+  mdRedirectPath,
+  methodError,
+  missing,
+  type PreparedRequest,
+  prepareRequest,
+  redirectTo,
+  slashRedirectPath,
+} from "./request-guard";
 
 export async function loadStartConfig(root: string): Promise<
   SiteRuntime & {
@@ -342,8 +67,9 @@ export async function loadStartConfig(root: string): Promise<
       onShutdown: site.onShutdown,
     };
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Could not find site.tsx"))
+    if (error instanceof Error && error.message.startsWith("Could not find site.tsx")) {
       return { ...resolveSiteRuntime({}, root), hasSiteEntry: false, srcDir: resolve(root) };
+    }
     throw error;
   }
 }
@@ -356,112 +82,33 @@ const healthRes = (method: string, srv?: Bun.Server<unknown>) => {
   });
 };
 
-export interface AppHandlerOptions {
-  root?: string;
-  site?: Site;
-  files?: Files;
-  endpoints?: PreloadedEndpoint[];
-  nativeRoutes?: boolean;
-  onError?: (error: unknown, path: string) => void;
-}
+type RouteFn = (req: Bun.BunRequest, s?: Bun.Server<unknown>) => Response | Promise<Response>;
+type FixedEntry = {
+  methods: Record<string, (req: Request, ci?: ClientInfo) => Response | Promise<Response>>;
+  allow?: string;
+  page?: boolean;
+};
+type DiskEntry = { name: string; path: string; page: boolean };
+type StaticGuard = ReturnType<typeof createStaticGuard>;
 
-export async function createAppHandler(options: AppHandlerOptions) {
-  const hooks = new Set<ShutdownHook>();
-  const root = options.root ? resolve(options.root) : undefined;
-  const rt = await runWithHookBucket(hooks, async () =>
-    options.site
-      ? {
-          ...resolveSiteRuntime(options.site, root),
-          hasSiteEntry: true,
-          srcDir: root ?? "",
-          routesDir: undefined,
-          onShutdown: options.site.onShutdown,
-        }
-      : root
-        ? await loadStartConfig(root)
-        : (() => {
-            throw new Error("createAppHandler requires root or site");
-          })(),
-  );
-  const {
-    config,
-    rules,
-    hasSiteEntry,
-    srcDir,
-    routesDir,
-    preview,
-    origin,
-    detector,
-    middleware,
-    mwMatches,
-    realtime,
-    images,
-    observability,
-    onShutdown: siteShutdown,
-    navigation,
-  } = rt;
-  const navMod = navigation ? await import("../render/navigation") : undefined;
-  const softRedir = navMod?.softNavRedirect,
-    slimStatic = navMod?.createSoftNavStatic(asset, uncached);
-  const rtPath = realtime ? config.basePath + realtime.path : "";
-  const files = options.files;
-  const dir = root ? resolve(root, config.distDir) : undefined;
-  const blob = (p: string): Blob | undefined => (files ? files.get(p) : dir ? Bun.file(dir + p) : undefined);
-  const has = async (b?: Blob) => (b ? (files ? true : await (b as Bun.BunFile).exists()) : false);
-  if (!(await has(blob("/index.html")))) throw new Error("Build the site first");
-  const resolveClient = await loadClientResolver(config.trustProxy);
-  const obs =
-    root && (observability || hasObs(root))
-      ? await (await import("../batteries/observability")).initObservability(
-          root,
-          observability,
-          "prod",
-          undefined,
-          resolveClient,
-        )
-      : undefined;
-  if (obs)
-    hooks.add(() => obs.shutdown(+Bun.env.SHUTDOWN_TIMEOUT_MS! >= 0 ? +Bun.env.SHUTDOWN_TIMEOUT_MS! : undefined));
-  const clientFor = (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) =>
-    resolveClient(srv ? setPeer(req, srv) : req, srv?.requestIP(rawReq)?.address);
-  const globalMw = Boolean(middleware && mwMatches?.("/"));
-  const guard = createStaticGuard(
-    config,
-    middleware ? await loadStatusResponder(blob, !!files) : () => undefined,
-    middleware,
-    mwMatches,
-    resolveClient,
-    obs,
-    softRedir,
-  );
-
-  // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
-  const mf = blob(manifestPath);
-  const hasLiveManifest = (await has(mf)) && (mf?.size ?? 0) > 0;
-  let needsServerRoutes =
-    Boolean(options.site) ||
-    (hasSiteEntry && Boolean(root) && (hasLiveManifest || scanEndpoints(root!, srcDir).length > 0));
-  if (!needsServerRoutes && hasSiteEntry && routesDir) {
-    for (const raw of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: routesDir })) {
-      if (
-        !raw
-          .replaceAll("\\", "/")
-          .split("/")
-          .some((seg) => seg[0] === "." || seg[0] === "_")
-      ) {
-        needsServerRoutes = true;
-        break;
-      }
+function hasFileRouteEndpoints(routesDir?: string): boolean {
+  if (!routesDir) return false;
+  for (const raw of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: routesDir })) {
+    if (
+      !raw
+        .replaceAll("\\", "/")
+        .split("/")
+        .some((seg) => seg[0] === "." || seg[0] === "_")
+    ) {
+      return true;
     }
   }
-  const allRoutes = options.site
-    ? await serverRoutes(root ?? "/", files, false, { site: options.site, endpoints: options.endpoints }, obs)
-    : needsServerRoutes && root
-      ? await serverRoutes(root, files, false, undefined, obs)
-      : [];
+  return false;
+}
 
-  const allDisk = new Set<string>(),
-    diskEntries: { name: string; path: string; page: boolean }[] = [];
+function scanDistEntries(files: Files | undefined, dir: string | undefined, trailingSlash: boolean) {
+  const allDisk = new Set<string>();
+  const diskEntries: DiskEntry[] = [];
   const rawNames = files
     ? [...files.keys()].filter((k) => k !== manifestPath).map((k) => k.slice(1))
     : [
@@ -475,49 +122,24 @@ export async function createAppHandler(options: AppHandlerOptions) {
     allDisk.add(key);
     if (errorOutputs.has(key)) continue;
     const page = nfcName === "index.html" || nfcName.endsWith("/index.html");
-    diskEntries.push({ name, path: page ? outputToPath(key, config.trailingSlash) : key, page });
+    diskEntries.push({ name, path: page ? outputToPath(key, trailingSlash) : key, page });
   }
-  const useNativeRoutes =
-    options.nativeRoutes !== false &&
-    !rules.hasAny &&
-    !config.basePath &&
-    config.trailingSlash &&
-    allRoutes.length + diskEntries.length <= 256;
-  type RouteFn = (req: Bun.BunRequest, s?: Bun.Server<unknown>) => Response | Promise<Response>;
-  const routes: Record<string, Record<string, RouteFn>> = {};
-  const allowedMethods: Record<string, string> = {};
-  const fixedMap = new Map<
-    string,
-    {
-      methods: Record<string, (req: Request, ci?: ClientInfo) => Response | Promise<Response>>;
-      allow?: string;
-      page?: boolean;
-    }
-  >();
-  if (images && !images.loader) {
-    const { createImageRoute } = await import("../images/route");
-    const handler = createImageRoute({ cacheDir: resolve(root ?? ".", ".bloodjet-cache/remote-images"), ...images });
-    if (useNativeRoutes) {
-      const guardedImg: RouteFn = (req, srv) => {
-        if (srv) setPeer(req, srv);
-        const checked = normalizeHostRequest(req, origin);
-        return checked instanceof Response ? checked : handler(checked);
-      };
-      routes["/_bloodjet/image"] = { GET: guardedImg, HEAD: guardedImg };
-    } else fixedMap.set("/_bloodjet/image", { methods: { GET: handler }, allow: "GET, HEAD" });
-  }
-  const setGet = (path: string, handler: (req: Request) => Response | Promise<Response>) => {
-    fixedMap.set(path, { methods: { GET: guard.wrap(path, handler) } });
-    if (useNativeRoutes) {
-      const nativeHandler = guard.native(path, handler, origin);
-      routes[/[^\x00-\x7f]/.test(path) ? encodeURI(path) : path] = {
-        GET: (req, srv) => nativeHandler(req, srv!),
-      };
-    }
-  };
+  return { allDisk, diskEntries };
+}
+
+function registerDynamicRoutes(
+  allRoutes: Route[],
+  useNativeRoutes: boolean,
+  origin: string | undefined,
+  guard: StaticGuard,
+  clientFor: (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) => ClientInfo,
+  getFallback: () => (req: Request) => Response,
+  routes: Record<string, Record<string, RouteFn>>,
+  allowedMethods: Record<string, string>,
+  fixedMap: Map<string, FixedEntry>,
+): Route[] {
   const hasComplex = allRoutes.some((r) => r.path.includes("*") || r.path.includes("?"));
   const dynamic: Route[] = [];
-
   for (const route of allRoutes) {
     const { path, methods, allow } = route;
     if (
@@ -528,74 +150,98 @@ export async function createAppHandler(options: AppHandlerOptions) {
       dynamic.push(route);
       continue;
     }
-    const wireKey = /[^\x00-\x7f]/.test(path) ? encodeURI(path) : path;
-    const wrapped: Record<string, (req: Request, ci?: ClientInfo) => Response | Promise<Response>> = {};
-    for (const [method, handle] of Object.entries(methods))
-      wrapped[method] = (req, ci) => handle(req, undefined, undefined, ci);
+    const wireKey = wirePath(path);
+    const wrapped: FixedEntry["methods"] = {};
+    for (const [m, handle] of Object.entries(methods)) wrapped[m] = (req, ci) => handle(req, undefined, undefined, ci);
     fixedMap.set(path, { methods: wrapped, allow, page: route.page });
-    if (useNativeRoutes) {
-      routes[wireKey] = {};
-      if (allow !== undefined) allowedMethods[wireKey] = allow;
-      const hasParam = path.includes(":");
-      for (const [method, handle] of Object.entries(methods)) {
-        routes[wireKey][method] = (rawReq, s) => {
-          if (s) setPeer(rawReq, s);
-          const checked = normalizeHostRequest(rawReq, origin);
-          if (checked instanceof Response) return checked;
-          if (checked !== rawReq) setPeer(checked, rawReq);
-          if (!hasParam) return handle(checked, undefined, undefined, undefined, s, rawReq);
-          for (const val of Object.values(rawReq.params)) if (hasDotTraversal(val)) return fallback(checked);
-          if (!checked.url.includes("%")) return handle(checked, rawReq.params, undefined, undefined, s, rawReq);
-          const pn = new URL(checked.url).pathname;
-          const dec = decodePathname(pn);
-          if (!dec) return fallback(checked);
-          if (!dec.hasSlash) {
-            const st = fixedMap.get(dec.normalized);
-            if (st) {
-              const h = st.methods[checked.method === "HEAD" ? "GET" : checked.method];
-              return h ? h(checked, clientFor(checked, rawReq, s)) : methodNotAllowed(st.methods, st.allow);
-            }
+    if (!useNativeRoutes) continue;
+
+    routes[wireKey] = {};
+    if (allow !== undefined) allowedMethods[wireKey] = allow;
+    const hasParam = path.includes(":");
+    for (const [method, handle] of Object.entries(methods)) {
+      routes[wireKey][method] = (rawReq, s) => {
+        const checked = acceptHostRequest(rawReq, origin, s);
+        if (checked instanceof Response) return checked;
+        if (!hasParam) return handle(checked, undefined, undefined, undefined, s, rawReq);
+        for (const val of Object.values(rawReq.params)) if (hasDotTraversal(val)) return getFallback()(checked);
+        if (!checked.url.includes("%")) return handle(checked, rawReq.params, undefined, undefined, s, rawReq);
+        const pn = new URL(checked.url).pathname;
+        const dec = decodePathname(pn);
+        if (!dec) return getFallback()(checked);
+        if (!dec.hasSlash) {
+          const st = fixedMap.get(dec.normalized);
+          if (st) {
+            const h = st.methods[checked.method === "HEAD" ? "GET" : checked.method];
+            return h ? h(checked, clientFor(checked, rawReq, s)) : methodNotAllowed(st.methods, st.allow);
           }
-          const found = match([route], pn);
-          return found
-            ? handle(checked, found.params, undefined, undefined, s, rawReq)
-            : guard.run(pn, checked, () => fallback(checked), clientFor(checked, rawReq, s));
+        }
+        const found = match([route], pn);
+        return found
+          ? handle(checked, found.params, undefined, undefined, s, rawReq)
+          : guard.run(pn, checked, () => getFallback()(checked), clientFor(checked, rawReq, s));
+      };
+    }
+
+    if (path !== "/" && route.page && !path.endsWith("/")) {
+      const g = guard.native(path, (r) => redirect(r, true), origin);
+      const fn: RouteFn = (r, s) => g(r, s!);
+      routes[wireKey + "/"] = methods.POST ? { GET: fn, POST: fn } : { GET: fn };
+    } else if (path !== "/" && path.endsWith("/")) {
+      const nativeRedir = guard.native(path, redirect, origin);
+      const guardedRedir: RouteFn = (req, srv) => nativeRedir(req, srv!);
+      const paramRedir =
+        (checkDyn: boolean): RouteFn =>
+        (rawReq, srv) => {
+          const req = acceptHostRequest(rawReq, origin, srv);
+          if (req instanceof Response) return req;
+          const ci = clientFor(req, rawReq, srv);
+          const pn = new URL(req.url).pathname;
+          if (pn.includes("%") && !decodePathname(pn)) return getFallback()(req);
+          if (checkDyn) {
+            const found = dynamic.length ? match(dynamic, pn) : undefined;
+            const handle = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
+            if (handle) return handle(req, found!.params, undefined, ci);
+          }
+          return guard.run(path, req, () => redirect(req), ci);
         };
-      }
-      if (path !== "/" && route.page && !path.endsWith("/")) {
-        const g = guard.native(path, (r) => redirect(r, true), origin),
-          fn: RouteFn = (r, s) => g(r, s!);
-        routes[wireKey + "/"] = methods.POST ? { GET: fn, POST: fn } : { GET: fn };
-      } else if (path !== "/" && path.endsWith("/")) {
-        const nativeRedirect = guard.native(path, redirect, origin);
-        const guardedRedirect: RouteFn = (req, srv) => nativeRedirect(req, srv!);
-        const paramRedir =
-          (checkDyn: boolean): RouteFn =>
-          (rawReq, srv) => {
-            if (srv) setPeer(rawReq, srv);
-            const req = normalizeHostRequest(rawReq, origin);
-            if (req instanceof Response) return req;
-            if (req !== rawReq) setPeer(req, rawReq);
-            const ci = clientFor(req, rawReq, srv);
-            const pn = new URL(req.url).pathname;
-            if (pn.includes("%") && !decodePathname(pn)) return fallback(req);
-            if (checkDyn) {
-              const found = dynamic.length ? match(dynamic, pn) : undefined;
-              const handle = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
-              if (handle) return handle(req, found!.params, undefined, ci);
-            }
-            return guard.run(path, req, () => redirect(req), ci);
-          };
-        routes[wireKey.slice(0, -1)] = path.includes(":")
-          ? { GET: paramRedir(true), POST: paramRedir(false) }
-          : methods.POST
-            ? { GET: guardedRedirect, POST: guardedRedirect }
-            : { GET: guardedRedirect };
-      }
+      routes[wireKey.slice(0, -1)] = hasParam
+        ? { GET: paramRedir(true), POST: paramRedir(false) }
+        : methods.POST
+          ? { GET: guardedRedir, POST: guardedRedir }
+          : { GET: guardedRedir };
     }
   }
+  return dynamic;
+}
 
-  const cache = files || !root ? uncached : httpCache(root);
+async function registerStaticFiles(
+  diskEntries: DiskEntry[],
+  allDisk: Set<string>,
+  fixedMap: Map<string, FixedEntry>,
+  routes: Record<string, Record<string, RouteFn>>,
+  useNativeRoutes: boolean,
+  blob: (p: string) => Blob | undefined,
+  cache: Parameters<typeof asset>[0],
+  config: ResolvedConfig,
+  preview: boolean,
+  origin: string | undefined,
+  detector: SiteRuntime["detector"],
+  guard: StaticGuard,
+  slimStatic?: (
+    path: string,
+    file: Blob,
+    headers: Record<string, string>,
+    full: (req: Request) => Response,
+  ) => (req: Request) => Response | Promise<Response>,
+) {
+  const setGet = (path: string, handler: (req: Request) => Response | Promise<Response>) => {
+    fixedMap.set(path, { methods: { GET: guard.wrap(path, handler) } });
+    if (useNativeRoutes) {
+      const nativeHandler = guard.native(path, handler, origin);
+      routes[wirePath(path)] = { GET: (req, srv) => nativeHandler(req, srv!) };
+    }
+  };
   const pending = diskEntries.filter(
     ({ path, page }) => !fixedMap.has(path) && !(page && path !== "/" && fixedMap.get(path.slice(0, -1))?.page),
   );
@@ -641,60 +287,58 @@ export async function createAppHandler(options: AppHandlerOptions) {
       setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : pageH(req)) : pageH);
       if (useNativeRoutes && page && path !== "/") {
         const nativeRedir = guard.native(path, redirect, origin);
-        routes[(/[^\x00-\x7f]/.test(path) ? encodeURI(path) : path).slice(0, -1)] = {
-          GET: (req, srv) => nativeRedir(req, srv!),
-        };
+        routes[wirePath(path).slice(0, -1)] = { GET: (req, srv) => nativeRedir(req, srv!) };
       }
     },
   );
+}
 
-  if (useNativeRoutes && !routes[assetPrefix + "health"]) {
-    routes[assetPrefix + "health"] = { GET: (req) => healthRes(req.method) };
-  }
-  const page404 = blob("/404.html");
-  const fallback = (await has(page404))
-    ? await asset(cache, page404!, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404)
-    : () => missing.clone();
-  const page500 = blob("/500.html");
-  const serverError = (await has(page500))
-    ? new Response(await page500!.arrayBuffer(), {
-        status: 500,
-        headers: fileHeaders("/500.html", config.localAssetPrefix, "no-store"),
-      })
-    : new Response(errorPage(500), {
-        status: 500,
-        headers: { "Content-Type": "text/html;charset=utf-8", ...NO_STORE },
-      });
-
-  const prevDir =
-    root && !files ? resolve(root, Bun.env.PREVIOUS_ASSETS_DIR || ".bloodjet-cache/prev-assets") : undefined;
+function createPrevAssetLookup(
+  prevDir: string | undefined,
+  localAssetPrefix: string,
+  cache: Parameters<typeof asset>[0],
+  preview: boolean,
+) {
   const prevCache = new Map<string, (req: Request) => Response>();
-  async function tryPrev(req: Request, path: string) {
-    if (!prevDir || !path.startsWith(config.localAssetPrefix)) return;
-    const rel = path.slice(config.localAssetPrefix.length);
+  return async (req: Request, path: string) => {
+    if (!prevDir || !path.startsWith(localAssetPrefix)) return;
+    const rel = path.slice(localAssetPrefix.length);
     const file = rel && !/[\\\0]|\.\./.test(rel) ? resolve(prevDir, rel) : "";
     let h = prevCache.get(path);
     if (!h) {
       if (
         !file.replaceAll("\\", "/").startsWith(prevDir.replaceAll("\\", "/") + "/") ||
         !(await Bun.file(file).exists())
-      )
+      ) {
         return;
-      h = await asset(cache, Bun.file(file), fileHeaders(path, config.localAssetPrefix, "no-cache", preview), 200);
+      }
+      h = await asset(cache, Bun.file(file), fileHeaders(path, localAssetPrefix, "no-cache", preview), 200);
       if (prevCache.size < 256) prevCache.set(path, h);
     }
     return h(req);
-  }
+  };
+}
 
-  function dispatchDynamic(req: Request, pathname: string, ci: ClientInfo) {
-    const found = match(dynamic, pathname);
-    if (!found) return undefined;
-    const handle = found.route.methods[req.method === "HEAD" ? "GET" : req.method];
-    return handle ? handle(req, found.params, undefined, ci) : methodNotAllowed(found.route.methods);
-  }
+function dispatchDynamic(dynamic: Route[], req: Request, pathname: string, ci: ClientInfo) {
+  const found = match(dynamic, pathname);
+  if (!found) return undefined;
+  const handle = found.route.methods[req.method === "HEAD" ? "GET" : req.method];
+  return handle ? handle(req, found.params, undefined, ci) : methodNotAllowed(found.route.methods);
+}
 
+function createUnifiedDispatcher(
+  config: ResolvedConfig,
+  rules: CompiledRules,
+  guard: StaticGuard,
+  fixedMap: Map<string, FixedEntry>,
+  dynamic: Route[],
+  fallback: (req: Request) => Response,
+  tryPrev: (req: Request, path: string) => Promise<Response | undefined>,
+  malformed: (path: string, req: Request, ci: ClientInfo) => Response | Promise<Response>,
+  softRedir?: (res: Response, req: Request) => Response,
+) {
   const healthUrl = config.basePath + assetPrefix + "health";
-  async function dispatchUnified(req: Request, ci: ClientInfo): Promise<Response> {
+  return async function dispatchUnified(req: Request, ci: ClientInfo): Promise<Response> {
     const url = new URL(req.url);
     const reads = isReadMethod(req.method);
     if (url.pathname === healthUrl && reads) return healthRes(req.method);
@@ -706,14 +350,8 @@ export async function createAppHandler(options: AppHandlerOptions) {
 
     const needsDec = effectivePath.includes("%") || /[^\x00-\x7f]/.test(effectivePath);
     const decUnified = needsDec ? decodePathname(effectivePath) : null;
-    if (effectivePath.includes("%") && !decUnified)
-      return finish(
-        reads
-          ? globalMw
-            ? await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq), ci)
-            : fallback(effectiveReq)
-          : methodError.clone(),
-      );
+    if (effectivePath.includes("%") && !decUnified) return finish(await malformed(effectivePath, effectiveReq, ci));
+
     const normUnified = decUnified && !decUnified.hasSlash ? decUnified.normalized : effectivePath;
     const fixed =
       fixedMap.get(effectivePath) ?? (normUnified !== effectivePath ? fixedMap.get(normUnified) : undefined);
@@ -721,18 +359,18 @@ export async function createAppHandler(options: AppHandlerOptions) {
       const handle = fixed.methods[req.method === "HEAD" ? "GET" : req.method];
       return finish(handle ? await handle(effectiveReq, ci) : methodNotAllowed(fixed.methods, fixed.allow));
     }
-    const dyn = dynamic.length ? dispatchDynamic(effectiveReq, effectivePath, ci) : undefined;
+    const dyn = dynamic.length ? dispatchDynamic(dynamic, effectiveReq, effectivePath, ci) : undefined;
     if (dyn) return finish(await dyn);
 
     const canonMd = mdRedirectPath(effectivePath, (t) => fixedMap.has(t) || !!match(dynamic, t));
     if (canonMd) {
-      const target = config.basePath + canonMd + effectiveUrl.search;
-      return finish(await guard.run(canonMd, effectiveReq, () => redirectTo(target), ci));
+      return finish(
+        await guard.run(canonMd, effectiveReq, () => redirectTo(config.basePath + canonMd + effectiveUrl.search), ci),
+      );
     }
-
     const canSlash = (t: string, liveOnly = false) => {
-      const post = req.method === "POST",
-        dt = /[%\x80-\uffff]/.test(t) ? decodePathname(t) : null;
+      const post = req.method === "POST";
+      const dt = /[%\x80-\uffff]/.test(t) ? decodePathname(t) : null;
       const tf = fixedMap.get(t) ?? (dt && !dt.hasSlash ? fixedMap.get(dt.normalized) : undefined);
       if (tf && (!liveOnly || tf.page) && (reads || (post && tf.methods.POST))) return true;
       const dh = reads || post ? match(dynamic, t) : null;
@@ -766,26 +404,57 @@ export async function createAppHandler(options: AppHandlerOptions) {
     }
     const prev = await tryPrev(effectiveReq, effectivePath);
     return finish(prev ?? (await guard.run(effectivePath, effectiveReq, () => fallback(effectiveReq), ci)));
-  }
+  };
+}
 
-  function fetchHttp(rawReq: Request, s?: Bun.Server<any>): Response | Promise<Response> {
+function createHttpDispatcher(
+  config: ResolvedConfig,
+  rules: CompiledRules,
+  origin: string | undefined,
+  guard: StaticGuard,
+  globalMw: boolean,
+  fixedMap: Map<string, FixedEntry>,
+  routes: Record<string, Record<string, RouteFn>>,
+  allowedMethods: Record<string, string>,
+  dynamic: Route[],
+  fallback: (req: Request) => Response,
+  tryPrev: (req: Request, path: string) => Promise<Response | undefined>,
+  prevDir: string | undefined,
+  clientFor: (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) => ClientInfo,
+  useNativeRoutes: boolean,
+  softRedir?: (res: Response, req: Request) => Response,
+) {
+  const malformed = (path: string, req: Request, ci: ClientInfo) =>
+    isReadMethod(req.method)
+      ? globalMw
+        ? guard.run(path, req, () => fallback(req), ci)
+        : fallback(req)
+      : methodError.clone();
+  const dispatchUnified = createUnifiedDispatcher(
+    config,
+    rules,
+    guard,
+    fixedMap,
+    dynamic,
+    fallback,
+    tryPrev,
+    malformed,
+    softRedir,
+  );
+  return function fetchHttp(rawReq: Request, s?: Bun.Server<unknown>): Response | Promise<Response> {
     if (s) setPeer(rawReq, s);
     const req = s || rawReq.headers.has("host") ? normalizeHostRequest(rawReq, origin) : rawReq;
     if (req instanceof Response) return req;
     if (req !== rawReq) setPeer(req, rawReq);
     const ci = clientFor(req, rawReq, s);
     if (!useNativeRoutes) return dispatchUnified(req, ci);
-    const u = new URL(req.url),
-      pathname = u.pathname,
-      verb = req.method === "HEAD" ? "GET" : req.method;
+
+    const u = new URL(req.url);
+    const pathname = u.pathname;
+    const verb = req.method === "HEAD" ? "GET" : req.method;
     if (pathname.includes("%")) {
       const dec = decodePathname(pathname);
-      if (!dec)
-        return isReadMethod(req.method)
-          ? globalMw
-            ? guard.run(pathname, req, () => fallback(req), ci)
-            : fallback(req)
-          : methodError.clone();
+      if (!dec) return malformed(pathname, req, ci);
       if (!dec.hasSlash) {
         const hit = fixedMap.get(dec.normalized);
         if (hit) {
@@ -806,7 +475,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
       return fallback(req);
     }
     if (dynamic.length) {
-      const dyn = dispatchDynamic(req, pathname, ci);
+      const dyn = dispatchDynamic(dynamic, req, pathname, ci);
       if (dyn) return dyn;
       if (isReadMethod(req.method) || req.method === "POST") {
         const alt = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname + "/";
@@ -825,7 +494,197 @@ export async function createAppHandler(options: AppHandlerOptions) {
       return guard.run(pathname, req, () => fallback(req), ci);
     }
     return methodError.clone();
+  };
+}
+
+export interface AppHandlerOptions {
+  root?: string;
+  site?: Site;
+  files?: Files;
+  endpoints?: PreloadedEndpoint[];
+  nativeRoutes?: boolean;
+  onError?: (error: unknown, path: string) => void;
+}
+
+export async function createAppHandler(options: AppHandlerOptions) {
+  const hooks = new Set<ShutdownHook>();
+  const root = options.root ? resolve(options.root) : undefined;
+  const rt = await runWithHookBucket(hooks, async () => {
+    if (options.site) {
+      return {
+        ...resolveSiteRuntime(options.site, root),
+        hasSiteEntry: true,
+        srcDir: root ?? "",
+        routesDir: undefined,
+        onShutdown: options.site.onShutdown,
+      };
+    }
+    if (!root) throw new Error("createAppHandler requires root or site");
+    return loadStartConfig(root);
+  });
+  const {
+    config,
+    rules,
+    hasSiteEntry,
+    srcDir,
+    routesDir,
+    preview,
+    origin,
+    detector,
+    middleware,
+    mwMatches,
+    realtime,
+    images,
+    observability,
+    onShutdown: siteShutdown,
+    navigation,
+  } = rt;
+
+  const navMod = navigation ? await import("../render/navigation") : undefined;
+  const softRedir = navMod?.softNavRedirect;
+  const slimStatic = navMod?.createSoftNavStatic(asset, uncached);
+  const rtPath = realtime ? config.basePath + realtime.path : "";
+  const files = options.files;
+  const dir = root ? resolve(root, config.distDir) : undefined;
+  const blob = (p: string): Blob | undefined => (files ? files.get(p) : dir ? Bun.file(dir + p) : undefined);
+  const has = async (b?: Blob) => (b ? (files ? true : await (b as Bun.BunFile).exists()) : false);
+  if (!(await has(blob("/index.html")))) throw new Error("Build the site first");
+
+  const resolveClient = await loadClientResolver(config.trustProxy);
+  const obs =
+    root && (observability || hasObs(root))
+      ? await (await import("../batteries/observability")).initObservability(
+          root,
+          observability,
+          "prod",
+          undefined,
+          resolveClient,
+        )
+      : undefined;
+  if (obs) {
+    hooks.add(() => obs.shutdown(+Bun.env.SHUTDOWN_TIMEOUT_MS! >= 0 ? +Bun.env.SHUTDOWN_TIMEOUT_MS! : undefined));
   }
+  const clientFor = (req: Request, rawReq: Request, srv?: Bun.Server<unknown>) =>
+    resolveClient(srv ? setPeer(req, srv) : req, srv?.requestIP(rawReq)?.address);
+  const globalMw = Boolean(middleware && mwMatches?.("/"));
+  const guard = createStaticGuard(
+    config,
+    middleware ? await loadStatusResponder(blob, !!files) : () => undefined,
+    middleware,
+    mwMatches,
+    resolveClient,
+    obs,
+    softRedir,
+  );
+
+  // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
+  const mf = blob(manifestPath);
+  const hasLiveManifest = (await has(mf)) && (mf?.size ?? 0) > 0;
+  const needsServerRoutes =
+    Boolean(options.site) ||
+    (hasSiteEntry &&
+      Boolean(root) &&
+      (hasLiveManifest || scanEndpoints(root!, srcDir).length > 0 || hasFileRouteEndpoints(routesDir)));
+  const allRoutes = options.site
+    ? await serverRoutes(root ?? "/", files, false, { site: options.site, endpoints: options.endpoints }, obs)
+    : needsServerRoutes && root
+      ? await serverRoutes(root, files, false, undefined, obs)
+      : [];
+
+  const { allDisk, diskEntries } = scanDistEntries(files, dir, config.trailingSlash);
+  const useNativeRoutes =
+    options.nativeRoutes !== false &&
+    !rules.hasAny &&
+    !config.basePath &&
+    config.trailingSlash &&
+    allRoutes.length + diskEntries.length <= 256;
+
+  const routes: Record<string, Record<string, RouteFn>> = {};
+  const allowedMethods: Record<string, string> = {};
+  const fixedMap = new Map<string, FixedEntry>();
+
+  if (images && !images.loader) {
+    const { createImageRoute } = await import("../images/route");
+    const handler = createImageRoute({ cacheDir: resolve(root ?? ".", ".bloodjet-cache/remote-images"), ...images });
+    if (useNativeRoutes) {
+      const guardedImg: RouteFn = (req, srv) => {
+        const checked = acceptHostRequest(req, origin, srv);
+        return checked instanceof Response ? checked : handler(checked);
+      };
+      routes["/_bloodjet/image"] = { GET: guardedImg, HEAD: guardedImg };
+    } else {
+      fixedMap.set("/_bloodjet/image", { methods: { GET: handler }, allow: "GET, HEAD" });
+    }
+  }
+
+  let fallback: (req: Request) => Response = () => missing.clone();
+  const dynamic = registerDynamicRoutes(
+    allRoutes,
+    useNativeRoutes,
+    origin,
+    guard,
+    clientFor,
+    () => fallback,
+    routes,
+    allowedMethods,
+    fixedMap,
+  );
+
+  const cache = files || !root ? uncached : httpCache(root);
+  await registerStaticFiles(
+    diskEntries,
+    allDisk,
+    fixedMap,
+    routes,
+    useNativeRoutes,
+    blob,
+    cache,
+    config,
+    preview,
+    origin,
+    detector,
+    guard,
+    slimStatic,
+  );
+  if (useNativeRoutes && !routes[assetPrefix + "health"]) {
+    routes[assetPrefix + "health"] = { GET: (req) => healthRes(req.method) };
+  }
+
+  const page404 = blob("/404.html");
+  if (await has(page404)) {
+    fallback = await asset(cache, page404!, fileHeaders("/404.html", config.localAssetPrefix, "no-store"), 404);
+  }
+  const page500 = blob("/500.html");
+  const serverError = (await has(page500))
+    ? new Response(await page500!.arrayBuffer(), {
+        status: 500,
+        headers: fileHeaders("/500.html", config.localAssetPrefix, "no-store"),
+      })
+    : new Response(errorPage(500), {
+        status: 500,
+        headers: { "Content-Type": "text/html;charset=utf-8", ...NO_STORE },
+      });
+
+  const prevDir =
+    root && !files ? resolve(root, Bun.env.PREVIOUS_ASSETS_DIR || ".bloodjet-cache/prev-assets") : undefined;
+  const tryPrev = createPrevAssetLookup(prevDir, config.localAssetPrefix, cache, preview);
+  const fetchHttp = createHttpDispatcher(
+    config,
+    rules,
+    origin,
+    guard,
+    globalMw,
+    fixedMap,
+    routes,
+    allowedMethods,
+    dynamic,
+    fallback,
+    tryPrev,
+    prevDir,
+    clientFor,
+    useNativeRoutes,
+    softRedir,
+  );
 
   const onErr = () => serverError.clone();
   if (obs) obs.mount(routes, fixedMap, allRoutes, useNativeRoutes, onErr, guard.hit);
@@ -864,7 +723,7 @@ export async function start(
   port: number,
   reusePort = false,
   preloaded?: Omit<AppHandlerOptions, "root">,
-): Promise<Bun.Server<any>> {
+): Promise<Bun.Server<unknown>> {
   const app = await createAppHandler(
     preloaded
       ? { ...preloaded, root: root || undefined, ...(preloaded.onError ? { nativeRoutes: false } : {}) }
@@ -886,7 +745,7 @@ export async function start(
   const { realtime, rtPath, origin } = app;
   const onError = preloaded?.onError;
   const callFetch = onError
-    ? async (req: Request, srv?: any) => {
+    ? async (req: Request, srv?: Bun.Server<unknown>) => {
         try {
           return await app.fetch(req, srv);
         } catch (e) {
@@ -895,20 +754,14 @@ export async function start(
         }
       }
     : app.fetch;
-  const server: Bun.Server<any> = realtime
+  const server: Bun.Server<unknown> = realtime
     ? Bun.serve({
         ...baseServe,
         websocket: realtime.websocket,
         fetch(rawReq, srv) {
-          setPeer(rawReq, srv);
-          const req = normalizeHostRequest(rawReq, origin);
+          const req = acceptHostRequest(rawReq, origin, srv);
           if (req instanceof Response) return req;
-          if (req !== rawReq) setPeer(req, rawReq);
-          const startIdx = req.url.indexOf("/", req.url.indexOf("://") + 3);
-          const endIdx = startIdx === -1 ? -1 : req.url.indexOf("?", startIdx);
-          const pathname =
-            startIdx === -1 ? "/" : endIdx === -1 ? req.url.slice(startIdx) : req.url.slice(startIdx, endIdx);
-          if (pathname === rtPath) return realtime.handle(req, srv);
+          if (pathnameOf(req.url) === rtPath) return realtime.handle(req, srv);
           return callFetch(req, srv);
         },
       })

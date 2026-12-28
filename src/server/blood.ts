@@ -69,7 +69,9 @@ async function prepareBloodSite(root: string): Promise<{ indexPath: string; hybr
           hasLivePages = true;
         }
       }
-    } catch {}
+    } catch {
+      // Missing or unreadable manifest simply falls through to endpoint scan.
+    }
     if (mw) throw new Error(MW_ERR);
   }
   let hasEndpoints = scanEndpoints(resolve(root), srcDir).length > 0;
@@ -158,7 +160,9 @@ function findCompiler(root: string) {
     try {
       const check = Bun.spawnSync([exe, "--version"], { stdout: "pipe", stderr: "pipe" });
       if (check.exitCode === 0 && check.stdout.toString().includes(`blood ${bloodVersion} `)) return exe;
-    } catch {}
+    } catch {
+      // Candidate binary not executable or absent; try next search path.
+    }
   }
 }
 
@@ -310,7 +314,9 @@ async function resolveBloodHost(raw: string) {
   try {
     const match = (await Bun.dns.lookup(host, { family: 4 })).find((r) => ipv4Pattern.test(r.address));
     if (match) return match.address;
-  } catch {}
+  } catch {
+    // DNS lookup failure handled by the explicit IPv4 error thrown below.
+  }
   throw new Error(
     `--engine blood could not resolve HOST "${host}" to an IPv4 address. Pass an IPv4 HOST or use the default Bun engine.`,
   );
@@ -376,7 +382,9 @@ export async function startBlood(root: string, port: number, workersSetting?: st
         ready = true;
         break;
       }
-    } catch {}
+    } catch {
+      // Server not accepting connections yet; retry after short sleep.
+    }
     await Bun.sleep(25);
   }
   const stop = async (force = false) => {
@@ -456,7 +464,9 @@ export async function execBlood(root: string, port: number): Promise<never | voi
     libc.symbols.execve(ptr(binBuf), ptr(argvPtrs), ptr(envPtrs));
     try {
       process.chdir(origCwd);
-    } catch {}
+    } catch {
+      // Best-effort restore after execve failure.
+    }
   } finally {
     _execPins = undefined;
     libc.close();
