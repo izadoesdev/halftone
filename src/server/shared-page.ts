@@ -1,4 +1,5 @@
-import { EMPTY_PARAMS, registerUnlistedQuery } from "../core/page-context";
+import { EMPTY_PARAMS } from "../core/page-context";
+import { attachUnlistedQueryWarning } from "../core/unlisted-query";
 import {
   buildCdnHeaders,
   type CacheEntry,
@@ -93,7 +94,6 @@ const NO_COOKIE_ERR = "A page with revalidate cannot set cookies";
 const robotsHdr = (preview: boolean): Record<string, string> => (preview ? { "X-Robots-Tag": NOINDEX } : {});
 const mdLinkHdr = (ok: boolean, vary: string, twin: string, base: string, llms?: string): Record<string, string> =>
   ok ? { Vary: vary, Link: htmlLinkHeader(twin, base, llms) } : {};
-const warnedUnlisted = new Set<string>();
 const EMPTY = new Uint8Array(0) as Uint8Array<ArrayBuffer>;
 const bypassPair = (html: Handler, bypass: string) => ({ value: { html, plainBytes: EMPTY }, bypass });
 
@@ -209,26 +209,6 @@ function attachPersonal(
     );
 }
 
-function warnUnlisted(req: Request, anonUrl: string, pathname: string, unlisted: string[]) {
-  registerUnlistedQuery(req, anonUrl, pathname, unlisted);
-  const k = `${pathname}|${unlisted.join(",")}`;
-  if (warnedUnlisted.has(k)) return;
-  const orig = req.url;
-  Object.defineProperty(req, "url", {
-    get() {
-      if (!warnedUnlisted.has(k)) {
-        warnedUnlisted.add(k);
-        console.warn(
-          `[bloodjet] ${pathname} ignored unlisted query param(s) [${unlisted.join(", ")}] because revalidate caches one copy across queries. Add cacheQuery: ${JSON.stringify(unlisted)} to vary by them.`,
-        );
-      }
-      Object.defineProperty(req, "url", { value: anonUrl });
-      return orig;
-    },
-    configurable: true,
-  });
-}
-
 async function buildStored(
   reply: View,
   rawHtml: string,
@@ -336,7 +316,7 @@ export function shared(
       [pathTag, ...baseTags],
       async (hasStale) => {
         const anonReq = new Request(anonUrl);
-        if (dev && unlisted.length > 0) warnUnlisted(anonReq, anonUrl, pathname, unlisted);
+        if (dev && unlisted.length > 0) attachUnlistedQueryWarning(anonReq, anonUrl, pathname, unlisted);
         const { value: reply, collector } = await runPageScope(() => render(anonReq, params));
         const status = reply instanceof Response ? reply.status : (reply.status ?? 200);
         if (hasStale && status >= 500) throw new Error(`Shared page refresh returned HTTP ${status}`);

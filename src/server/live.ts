@@ -1,4 +1,5 @@
-import { devCanonicalUrl, EMPTY_PARAMS, PageContext, renderView } from "../core/page-context";
+import { EMPTY_PARAMS, PageContext, renderView } from "../core/page-context";
+import { devCanonicalUrl } from "../core/unlisted-query";
 import { resolve } from "node:path";
 import { type ComponentType, Fragment, h, isValidElement } from "preact";
 import {

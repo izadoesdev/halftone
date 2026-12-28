@@ -1,34 +1,11 @@
 import { jsx } from "preact/jsx-runtime";
 import { noLog } from "./constants";
 import type { ClientInfo } from "./request-scope";
+import { resolveDevSearchParams } from "./unlisted-query";
 
 export const pageContexts = new WeakMap<object, PageContext>();
 export const EMPTY_PARAMS: Record<string, never> = Object.freeze(Object.create(null));
 const EMPTY_LOCALS: Record<string, unknown> = Object.freeze({});
-
-type UnlistedQueryInfo = {
-  anonUrl: string;
-  pathname: string;
-  unlisted: ReadonlySet<string>;
-};
-
-let hasDevUnlisted = false;
-const devUnlistedQueries = new WeakMap<Request, UnlistedQueryInfo>();
-const warnedSearchKeys = new Set<string>();
-
-/** Dev-only: attach stripped query metadata so reading a missing searchParams key warns once without reading request.url. */
-export const devCanonicalUrl = (request: Request): string | undefined =>
-  hasDevUnlisted ? devUnlistedQueries.get(request)?.anonUrl : undefined;
-
-export function registerUnlistedQuery(
-  request: Request,
-  anonUrl: string,
-  pathname: string,
-  unlisted: readonly string[],
-): void {
-  hasDevUnlisted = true;
-  devUnlistedQueries.set(request, { anonUrl, pathname, unlisted: new Set(unlisted) });
-}
 
 function appendParam(out: Record<string, string | string[]>, key: string, value: string): void {
   const prev = out[key];
@@ -60,26 +37,6 @@ function parseSearchParams(url: string): Record<string, string | string[]> {
   return out;
 }
 
-function wrapDevSearchParams(
-  parsed: Record<string, string | string[]>,
-  info: UnlistedQueryInfo,
-): Record<string, string | string[] | undefined> {
-  return new Proxy(parsed, {
-    get(target, prop, receiver) {
-      if (typeof prop === "string" && info.unlisted.has(prop) && !(prop in target)) {
-        const dedupeKey = `${info.pathname}|${prop}`;
-        if (!warnedSearchKeys.has(dedupeKey)) {
-          warnedSearchKeys.add(dedupeKey);
-          console.warn(
-            `[bloodjet] ${info.pathname} ignored unlisted query param(s) [${prop}] because revalidate caches one copy across queries. Add cacheQuery: ${JSON.stringify([prop])} to vary by them.`,
-          );
-        }
-      }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
-}
-
 /** Public context passed to visitor, shared (revalidate), and build-time page renders. */
 export class PageContext {
   declare request: Request;
@@ -103,12 +60,7 @@ export class PageContext {
   ) {
     this.request = request;
     this.params = params as Record<string, string>;
-    const devInfo = hasDevUnlisted ? devUnlistedQueries.get(request) : undefined;
-    if (devInfo) {
-      this.searchParams = wrapDevSearchParams(parseSearchParams(devInfo.anonUrl), devInfo);
-    } else {
-      this.searchParams = parseSearchParams(request.url);
-    }
+    this.searchParams = resolveDevSearchParams(request, parseSearchParams) ?? parseSearchParams(request.url);
     if (result !== undefined) this.result = result;
     this.#sharedPath = sharedPath;
     this.#buildPath = buildPath;
