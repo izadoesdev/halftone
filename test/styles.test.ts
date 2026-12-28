@@ -1206,7 +1206,7 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
         '@font-face { font-family: "Unused Font"; src: url("/unused-400.woff2") format("woff2"); font-weight: 400; }',
         ':root { --font-hero: "Hero Display", Georgia, serif; --font-body: "Body Sans", sans-serif; --label: "Hero Display"; }',
         "body { font-family: var(--font-body); }",
-        "h1 { font-family: var(--font-hero); }",
+        "h1 { font-family: var(--font-hero); font-weight: 400; }",
         "h1::after { content: var(--label); }",
         'code { font-family: "Third Font", monospace; }',
       ].join("\n"),
@@ -1792,4 +1792,116 @@ test("Tailwind v4 syntax & candidate parity: plugins, tw-animate-css, arbitrary 
   expect(css).toContain("container-name:card");
   expect(css).toContain("@supports");
   expect(css).toContain("@property --angle");
+});
+
+describe("Non-Latin script fallback metrics & visible-first-weight preloads", () => {
+  test("bilingual EN/AR Site.fonts preloads only fonts & visible-first weights used on each page and skips unused fonts", async () => {
+    const dir = makeSiteDir("bj-bilingual-fonts-");
+    const hanken = await Bun.file(HANKEN).bytes();
+    const sf = process.env.BLOODJET_SCRIPT_FONTS;
+    const ar400 =
+      sf && existsSync(join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-400-normal.woff2"))
+        ? join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-400-normal.woff2")
+        : undefined;
+    const ar500 =
+      sf && existsSync(join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-500-normal.woff2"))
+        ? join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-500-normal.woff2")
+        : undefined;
+    const ar700 =
+      sf && existsSync(join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-700-normal.woff2"))
+        ? join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-700-normal.woff2")
+        : undefined;
+
+    mkdirSync(join(dir, "fonts"), { recursive: true });
+    writeFileSync(join(dir, "fonts/latin-400.woff2"), hanken);
+    writeFileSync(join(dir, "fonts/latin-700.woff2"), hanken);
+    writeFileSync(join(dir, "fonts/mono-400.woff2"), hanken);
+    writeFileSync(join(dir, "fonts/ar-400.woff2"), ar400 ? await Bun.file(ar400).bytes() : hanken);
+    writeFileSync(join(dir, "fonts/ar-500.woff2"), ar500 ? await Bun.file(ar500).bytes() : hanken);
+    writeFileSync(join(dir, "fonts/ar-700.woff2"), ar700 ? await Bun.file(ar700).bytes() : hanken);
+
+    writeFileSync(
+      join(dir, "style.css"),
+      [
+        "body { font-family: var(--font-sans); font-weight: 400; }",
+        'html[lang="ar"] body { font-family: var(--font-ar); }',
+        "h1 { font-weight: 700; }",
+        "code { font-family: var(--font-mono); }",
+      ].join("\n"),
+    );
+
+    const arUnicodeRange = ar400 ? "" : ', unicodeRange: "U+0600-06FF"';
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        'import { localFont } from "bloodjet/fonts";',
+        'const sans = localFont({ family: "App Sans", src: [{ path: "./fonts/latin-400.woff2", weight: 400 }, { path: "./fonts/latin-700.woff2", weight: 700 }], variable: "--font-sans" });',
+        'const mono = localFont({ family: "App Mono", src: [{ path: "./fonts/mono-400.woff2", weight: 400 }], variable: "--font-mono" });',
+        `const ar = localFont({ family: "App Arabic", src: [{ path: "./fonts/ar-400.woff2", weight: 400${arUnicodeRange} }, { path: "./fonts/ar-500.woff2", weight: 500${arUnicodeRange} }, { path: "./fonts/ar-700.woff2", weight: 700${arUnicodeRange} }], variable: "--font-ar" });`,
+        "export default {",
+        "  fonts: [sans, mono, ar],",
+        '  style: "style.css",',
+        "  pages: [",
+        '    { path: "/", meta: { title: "EN", lang: "en" }, body: <main><h1>English Heading</h1><p>Body copy.</p></main> },',
+        '    { path: "/ar/", meta: { title: "AR", lang: "ar", dir: "rtl" }, body: <main><h1>عنوان عربي رئيسي</h1><p>نص تعريفي باللغة العربية.</p></main> },',
+        '    { path: "/docs/", meta: { title: "Docs", lang: "en" }, body: <main><h1>Docs</h1><pre><code>const x = 1;</code></pre></main> },',
+        "  ],",
+        "};",
+      ].join("\n"),
+    );
+
+    await publish(dir);
+    const enHtml = await Bun.file(join(dir, "dist/index.html")).text();
+    const arHtml = await Bun.file(join(dir, "dist/ar/index.html")).text();
+    const docsHtml = await Bun.file(join(dir, "dist/docs/index.html")).text();
+
+    const preloadsOf = (html: string) =>
+      [...html.matchAll(/<link rel="preload" as="font" href="([^"]+)"/g)].map((m) => m[1]!);
+
+    const enPreloads = preloadsOf(enHtml);
+    const arPreloads = preloadsOf(arHtml);
+    const docsPreloads = preloadsOf(docsHtml);
+
+    // English home: preloads App Sans, skips unused App Mono (no <code>) and skips App Arabic when real Arabic font
+    expect(enPreloads.some((u) => u.includes("app-sans-"))).toBe(true);
+    expect(enPreloads.some((u) => u.includes("app-mono-"))).toBe(false);
+    // Docs page HAS <code> above the fold -> DOES preload App Mono!
+    expect(docsPreloads.some((u) => u.includes("app-mono-"))).toBe(true);
+
+    if (ar400) {
+      // With real Arabic woff2: EN skips Arabic font; AR preloads Arabic 400 + 700, skips 500 and skips all Latin fonts!
+      expect(enPreloads.some((u) => u.includes("app-arabic-"))).toBe(false);
+      expect(arPreloads.every((u) => u.includes("app-arabic-"))).toBe(true);
+      expect(arPreloads).toHaveLength(2);
+      // Arabic fallback uses Geeza Pro / Noto Sans Arabic + DejaVu Sans Alt (never Nimbus Sans!)
+      expect(arHtml).toContain("local('Geeza Pro')");
+      expect(arHtml).toContain("local('DejaVu Sans')");
+      expect(arHtml).toContain("App Arabic Fallback Alt");
+    }
+  });
+
+  test("extractFontMetrics handles >64KB WOFF2 (Japanese) and script-calibrated fallbacks when script fonts exist", async () => {
+    const sf = process.env.BLOODJET_SCRIPT_FONTS;
+    if (!sf || !existsSync(join(sf, "@fontsource/noto-sans-jp"))) return;
+    const { extractFontMetrics } = await import("../src/fonts");
+
+    const jpBytes = await Bun.file(
+      join(sf, "@fontsource/noto-sans-jp/files/noto-sans-jp-japanese-400-normal.woff2"),
+    ).bytes();
+    const jp = extractFontMetrics(jpBytes);
+    expect(jp).not.toBeNull();
+    expect(jp!.script).toBe("japanese");
+    expect(jp!.locals).toContain("Hiragino Sans");
+    expect(jp!.locals).toContain("Noto Sans CJK JP");
+
+    const arBytes = await Bun.file(
+      join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-400-normal.woff2"),
+    ).bytes();
+    const ar = extractFontMetrics(arBytes);
+    expect(ar).not.toBeNull();
+    expect(ar!.script).toBe("arabic");
+    expect(ar!.locals).toContain("Geeza Pro");
+    expect(ar!.alt?.locals).toEqual(["DejaVu Sans"]);
+    expect(Number.parseFloat(ar!.alt!.metrics.sizeAdjust)).toBeLessThan(100);
+  });
 });

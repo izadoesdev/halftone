@@ -686,6 +686,64 @@ export async function discoverServerStyles(entry: string, assets: Record<string,
   return { siteCss, moduleCss, moduleClasses };
 }
 
+function detectPageScriptAndWeights(bodyHtml: string, cssText: string, lang?: string) {
+  const top = bodyHtml.slice(0, 4000);
+  let script: import("./fonts").FontScript = "latin";
+  const lc = (lang ?? "").trim().toLowerCase().slice(0, 2);
+  if (lc === "ar" || lc === "fa" || lc === "ur") script = "arabic";
+  else if (lc === "he" || lc === "iw") script = "hebrew";
+  else if (lc === "ru" || lc === "uk" || lc === "bg" || lc === "sr" || lc === "be") script = "cyrillic";
+  else if (lc === "el") script = "greek";
+  else if (lc === "hi" || lc === "mr" || lc === "ne" || lc === "sa") script = "devanagari";
+  else if (lc === "ja") script = "japanese";
+  else if (/[\u0600-\u06ff]/.test(top)) script = "arabic";
+  else if (/[\u0590-\u05ff]/.test(top)) script = "hebrew";
+  else if (/[\u0400-\u04ff]/.test(top)) script = "cyrillic";
+  else if (/[\u0370-\u03ff]/.test(top)) script = "greek";
+  else if (/[\u0900-\u097f]/.test(top)) script = "devanagari";
+  else if (/[\u3040-\u30ff\u4e00-\u9fff]/.test(top)) script = "japanese";
+
+  const weights = new Set<number>([400]);
+  const cssWeightFor = (tag: string): number | undefined => {
+    const m = new RegExp(
+      `(?:^|[},\\s])${tag}(?:\\s*,[^{]*)?\\s*\\{[^}]*font-weight\\s*:\\s*(bold|normal|\\d+)`,
+      "i",
+    ).exec(cssText);
+    if (!m) return undefined;
+    return m[1]!.toLowerCase() === "bold" ? 700 : m[1]!.toLowerCase() === "normal" ? 400 : Number(m[1]);
+  };
+  const bodyW = cssWeightFor("body");
+  if (bodyW && Number.isFinite(bodyW)) {
+    weights.clear();
+    weights.add(bodyW);
+  }
+  const twWeight = (attrs: string) =>
+    /\bfont-extrabold\b/.test(attrs)
+      ? 800
+      : /\bfont-bold\b/.test(attrs)
+        ? 700
+        : /\bfont-semibold\b/.test(attrs)
+          ? 600
+          : /\bfont-medium\b/.test(attrs)
+            ? 500
+            : /\bfont-normal\b/.test(attrs)
+              ? 400
+              : undefined;
+  for (const tag of ["h1", "h2", "header", "strong", "b"]) {
+    const m = new RegExp(`<${tag}\\b([^>]*)>`, "i").exec(top);
+    if (!m) continue;
+    const w = twWeight(m[1] ?? "") ?? cssWeightFor(tag) ?? (tag === "header" ? undefined : 700);
+    if (w && Number.isFinite(w)) weights.add(w);
+    if (weights.size >= 3) break;
+  }
+  const hasCode = /<(?:code|pre|kbd)\b/i.test(top);
+  const sampleText = top
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<[^>]+>/g, "")
+    .slice(0, 400);
+  return { script, weights: [...weights], hasCode, sampleText };
+}
+
 export async function resolvePageFonts(
   specs: readonly FontSpec[],
   options: {
@@ -694,10 +752,13 @@ export async function resolvePageFonts(
     publicAssetPrefix: string;
     localAssetPrefix: string;
     cache: StyleCache["fonts"];
+    bodyHtml?: string;
+    lang?: string;
+    cssText?: string;
   },
 ) {
   if (!specs.length) return { headHtml: "", files: new Map<string, Blob>() };
-  const { resolveFont } = await import("./fonts");
+  const { resolveFont, weightMatches } = await import("./fonts");
   const seenSpecs = new Set<string>();
   const uniqueSpecs = specs.filter((spec) => !seenSpecs.has(spec.className) && !!seenSpecs.add(spec.className));
   const resolvedFonts = await Promise.all(
@@ -717,18 +778,46 @@ export async function resolvePageFonts(
     }),
   );
 
+  const needs =
+    options.bodyHtml !== undefined
+      ? detectPageScriptAndWeights(options.bodyHtml, options.cssText ?? "", options.lang)
+      : null;
+  const anyMatchesScript =
+    needs !== null && resolvedFonts.some((f) => f.faces?.some((face) => face.script === needs.script));
+
   const preloadTags = new Set<string>();
   const cssParts: string[] = [];
   const files = new Map<string, Blob>();
   for (const font of resolvedFonts) {
-    for (const link of font.preloadLinks) {
-      preloadTags.add(
-        `<link rel="preload" as="font" href="${link.href}" type="${link.type}" crossorigin="anonymous"/>`,
-      );
-    }
     cssParts.push(font.css);
     for (const [filePath, bytes] of font.files) {
       files.set(filePath, new Blob([bytes as Uint8Array<ArrayBuffer>], { type: Bun.file(filePath).type }));
+    }
+    if (!needs || font.hasExplicitPreload || !font.faces?.length) {
+      for (const link of font.preloadLinks) {
+        preloadTags.add(
+          `<link rel="preload" as="font" href="${link.href}" type="${link.type}" crossorigin="anonymous"/>`,
+        );
+      }
+      continue;
+    }
+    const explicitClass = options.bodyHtml!.includes(font.className);
+    const isMono = /\b(?:mono|code)\b/i.test(font.name);
+    if (isMono && !needs.hasCode && !explicitClass) continue;
+    const coversScript = font.faces.some((f) => f.script === needs.script);
+    if (!coversScript && !explicitClass) {
+      // Skip non-Latin fonts on Latin pages, and Latin-only fonts when a script-matching font exists
+      if (needs.script === "latin" || anyMatchesScript) continue;
+    }
+    const scriptFaces = coversScript ? font.faces.filter((f) => f.script === needs.script) : font.faces;
+    const normalFaces = scriptFaces.filter((f) => f.style === "normal");
+    const pool = normalFaces.length ? normalFaces : scriptFaces;
+    for (const targetW of needs.weights) {
+      const hit =
+        pool.find((f) => weightMatches(f.weight, targetW)) ?? (targetW === needs.weights[0] ? pool[0] : undefined);
+      if (hit && preloadTags.size < 4) {
+        preloadTags.add(`<link rel="preload" as="font" href="${hit.url}" type="${hit.mime}" crossorigin="anonymous"/>`);
+      }
     }
   }
   const styleTag = cssParts.length ? `<style data-bloodjet-fonts>${escapeInlineCss(cssParts.join("\n"))}</style>` : "";
@@ -759,8 +848,8 @@ export async function attachCssMapUrls(
   }
 }
 
-type CssFace = [fam: string, url: string, ext: string, pen: number, range?: string];
-const cssFontCache = new WeakMap<Blob, [CssFace[][], [string, string][]]>();
+type CssFace = [fam: string, url: string, ext: string, wt: string, style: string, range?: string];
+const cssFontCache = new WeakMap<Blob, [CssFace[][], [string, string][], string]>();
 
 /** Add OpenType fallback metrics and selective preloads (<=2) for plain CSS `@font-face` and `@fontsource*`. */
 export async function enhancePageCssFonts(
@@ -771,22 +860,42 @@ export async function enhancePageCssFonts(
   basePath: string,
   existingFontHead: string | undefined,
   unmeasured: Map<string, string>,
+  bodyHtml = "",
 ): Promise<string | undefined> {
-  const pick = (list: CssFace[], code: number) => {
-    const sc = ([, , , pen, rng]: CssFace) =>
-      pen +
-      (!rng ||
-      rng.split(",").some((p) => {
-        const [a, b = a] = p.trim().slice(2).split("-");
-        return code >= parseInt(a!.replace(/\?/g, "0"), 16) && code <= parseInt(b!.replace(/\?/g, "f"), 16);
-      })
-        ? 0
-        : 1e4);
+  const rangeHas = (rng: string | undefined, code: number) =>
+    !rng ||
+    rng.split(",").some((p) => {
+      const [a, b = a] = p.trim().slice(2).split("-");
+      return code >= parseInt(a!.replace(/\?/g, "0"), 16) && code <= parseInt(b!.replace(/\?/g, "f"), 16);
+    });
+  const pick = (list: CssFace[], code: number, targetW = 400) => {
+    const sc = ([, , , rw, st, rng]: CssFace) => {
+      const [a = 400, c = a] = /bold/i.test(rw) ? [700] : (rw.match(/\d+/g)?.map(Number) ?? []);
+      const wd = a <= targetW && targetW <= c ? 0 : Math.abs(targetW - (targetW < a ? a : c));
+      return (rangeHas(rng, code) ? 0 : 1e4) + (/italic|oblique/i.test(st) ? 1e3 : 0) + wd;
+    };
     return list.reduce((a, b) => (sc(b) < sc(a) ? b : a));
+  };
+  const scriptCode: Record<import("./fonts").FontScript, number> = {
+    latin: 97,
+    arabic: 0x0627,
+    hebrew: 0x05d0,
+    cyrillic: 0x0430,
+    greek: 0x03b1,
+    devanagari: 0x0915,
+    japanese: 0x3042,
+  };
+  const scriptOfRange = (rng?: string): import("./fonts").FontScript => {
+    if (!rng) return "latin";
+    for (const sc of ["arabic", "hebrew", "cyrillic", "greek", "devanagari", "japanese"] as const) {
+      if (rangeHas(rng, scriptCode[sc]) && !rangeHas(rng, 97)) return sc;
+    }
+    return "latin";
   };
 
   let fm: typeof import("./fonts") | undefined;
   const groups: CssFace[][] = [];
+  let combinedCss = "";
   for (const url of urls) {
     const key = toLocalKey(url);
     const blob = files.get(key);
@@ -806,7 +915,7 @@ export async function enhancePageCssFonts(
           const f = get("font-family")?.replace(/^(['"])(.*)\1$/, "$2");
           if (!f) return "";
           if (/(?:size-adjust|ascent-override|descent-override)/i.test(b)) {
-            haveFb.add(f.toLowerCase().replace(/ fallback$/, ""));
+            haveFb.add(f.toLowerCase().replace(/ fallback(?: alt)?$/, ""));
             return "";
           }
           let best: [string, string, number] | undefined;
@@ -818,13 +927,15 @@ export async function enhancePageCssFonts(
             if (!best || pr > best[2]) best = [u!, e, pr];
           }
           if (best) {
-            const rw = get("font-weight") ?? "";
-            const [a = 400, c = a] = /bold/i.test(rw) ? [700] : (rw.match(/\d+/g)?.map(Number) ?? []);
-            const pen =
-              (/italic|oblique/i.test(get("font-style") ?? "") ? 1e3 : 0) +
-              (a <= 400 && 400 <= c ? 0 : Math.abs(400 - (400 < a ? a : c)));
             const k = f.toLowerCase();
-            (map.get(k) ?? map.set(k, []).get(k)!).push([f, best[0], best[1], pen, get("unicode-range")]);
+            (map.get(k) ?? map.set(k, []).get(k)!).push([
+              f,
+              best[0],
+              best[1],
+              get("font-weight") || "400",
+              get("font-style") || "normal",
+              get("unicode-range"),
+            ]);
           }
           return "";
         })
@@ -847,24 +958,46 @@ export async function enhancePageCssFonts(
       const bad: [string, string][] = [];
       for (const [k, list] of map) {
         const fam = list[0]![0];
-        // An unquoted name must be the whole entry (after a size in `font`), so "Roboto" skips "Roboto Mono".
         const ef = fam.replace(/\W/g, "\\$&");
         const name = `"${ef}"|'${ef}'|(?<=(?:^|,|\\)\\s|\\d(?:[a-z]+|%)\\s|\\/\\s*[\\d.]+\\s)\\s*)${ef}(?=\\s*(?:[,!]|$))`;
         const hits = vals.filter((v) => new RegExp(name, "i").test(v));
         if (hits.length) refGroups.push(list);
         const fb = fam + " Fallback";
         if (haveFb.has(k) || existingFontHead?.includes(fb)) continue;
-        const cu = pick(list, 97)[1].split(/[?#]/, 1)[0]!;
-        const fBlob = files.get(toLocalKey(cu)) ?? (basePath ? files.get(cu.slice(basePath.length)) : undefined);
-        if (!fBlob) continue;
-        const g = fm.guessSystemFallback(fam, { fallback: hits });
-        const ext = fm.extractFontMetrics(await fBlob.bytes(), g === "Arial" ? undefined : g);
-        if (!ext) {
-          bad.push([fam, cu]);
-          continue;
+
+        // Group faces by script so each script subset gets calibrated metrics & script-capable local fallbacks
+        const byScript = new Map<import("./fonts").FontScript, CssFace[]>();
+        for (const face of list) {
+          const sc = scriptOfRange(face[5]);
+          (byScript.get(sc) ?? byScript.set(sc, []).get(sc)!).push(face);
         }
-        blocks.push(fm.formatFallbackFontFace(fb, ext.metrics));
-        rules.push([new RegExp(name, "gi"), `'${fb.replace(/'/g, "\\'")}'`]);
+        const multiScript = byScript.size > 1;
+        let hasAlt = false;
+        let emitted = false;
+        for (const [sc, scList] of byScript) {
+          const sample = pick(scList, scriptCode[sc], 400);
+          const cu = sample[1].split(/[?#]/, 1)[0]!;
+          const fBlob = files.get(toLocalKey(cu)) ?? (basePath ? files.get(cu.slice(basePath.length)) : undefined);
+          if (!fBlob) continue;
+          const g = fm.guessSystemFallback(fam, { fallback: hits });
+          const ext = fm.extractFontMetrics(await fBlob.bytes(), g === "Arial" ? undefined : g, sc);
+          if (!ext) {
+            if (!multiScript || sc === "latin") bad.push([fam, cu]);
+            continue;
+          }
+          emitted = true;
+          const ur = multiScript ? sample[5] : undefined;
+          blocks.push(fm.formatFallbackFontFace(fb, ext.metrics, ext.locals, ur));
+          if (ext.alt) {
+            hasAlt = true;
+            blocks.push(fm.formatFallbackFontFace(fb + " Alt", ext.alt.metrics, ext.alt.locals, ur));
+          }
+        }
+        if (emitted) {
+          const qfb = `'${fb.replace(/'/g, "\\'")}'`;
+          const rep = hasAlt ? `${qfb},'${(fb + " Alt").replace(/'/g, "\\'")}'` : qfb;
+          rules.push([new RegExp(name, "gi"), rep]);
+        }
       }
 
       let stored = blob;
@@ -880,22 +1013,72 @@ export async function enhancePageCssFonts(
         );
         files.set(key, (stored = new Blob([blocks.join("") + rw], { type: blob.type })));
       }
-      cssFontCache.set(stored, (info = [refGroups, bad]));
+      cssFontCache.set(stored, (info = [refGroups, bad, clean]));
     }
     groups.push(...info[0]);
+    combinedCss += info[2];
     for (const [f, h] of info[1]) unmeasured.set(f, h);
   }
   if (!groups.length) return existingFontHead;
 
-  const lc = (lang ?? "").slice(0, 2).toLowerCase();
-  const code = /ru|uk|bg|sr/.test(lc) ? 1072 : ({ el: 945, vi: 7841, he: 1488, ar: 1575 }[lc] ?? 97);
-  const links = new Set<string>();
-  for (const list of groups) {
-    const [, u, ext] = pick(list, code);
-    if (!existingFontHead?.includes(u)) {
-      links.add(`<link rel="preload" as="font" href="${u}" type="font/${ext}" crossorigin="anonymous"/>`);
-      if (links.size >= 2) break;
+  const needs = detectPageScriptAndWeights(bodyHtml, combinedCss, lang);
+  const code = scriptCode[needs.script];
+  // Map CSS custom properties -> font families so we can attribute weights per family accurately
+  const varDefs = new Map<string, string>();
+  for (const m of combinedCss.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+)/g)) varDefs.set(m[1]!, m[2]!);
+  const famRules = new Map<string, { sels: string[]; weights: Set<number> }>();
+  for (const m of combinedCss.matchAll(/([^{};]+)\{([^}]*)\}/g)) {
+    const sel = m[1]!.trim();
+    const body = m[2]!;
+    const fmMatch = /(?:^|;)\s*font(?:-family)?\s*:\s*([^;]+)/.exec(body);
+    if (!fmMatch) continue;
+    let expanded = fmMatch[1]!;
+    for (const [, vn] of expanded.matchAll(/var\(\s*(--[\w-]+)/g)) expanded += "," + (varDefs.get(vn!) ?? "");
+    const wm = /(?:^|;)\s*font-weight\s*:\s*(bold|normal|\d+)/.exec(body)?.[1];
+    const rw = wm === "bold" ? 700 : wm === "normal" ? 400 : wm ? Number(wm) : undefined;
+    for (const list of groups) {
+      const k = list[0]![0].toLowerCase();
+      if (!expanded.includes(k)) continue;
+      const rec = famRules.get(k) ?? famRules.set(k, { sels: [], weights: new Set() }).get(k)!;
+      rec.sels.push(sel);
+      if (rw && Number.isFinite(rw)) rec.weights.add(rw);
     }
+  }
+
+  const links = new Set<string>();
+  const cap = Math.min(4, Math.max(2, needs.weights.length));
+  for (const list of groups) {
+    const fam = list[0]![0];
+    const k = fam.toLowerCase();
+    const rec = famRules.get(k);
+    const onlyCode =
+      (/\b(?:mono|code)\b/i.test(fam) && (!rec || rec.sels.every((sl) => /^(?:code|pre|kbd)\b/.test(sl)))) ||
+      (rec !== undefined &&
+        rec.sels.length > 0 &&
+        rec.sels.every((sl) => /^(?:code|pre|kbd)(?:\s*,\s*(?:code|pre|kbd))*$/.test(sl)));
+    if (onlyCode && bodyHtml && !needs.hasCode) continue;
+
+    // Pick weights this specific family actually renders above the fold
+    let famWeights: number[];
+    if (rec && rec.sels.length && bodyHtml) {
+      const wSet = new Set<number>(rec.weights);
+      const onBody = rec.sels.some((sl) => /(?:^|,|\s)(?:html|body|:root)(?:$|[\s,.[])/.test(sl));
+      const onHeading = rec.sels.some((sl) => /(?:^|,|\s)(?:h[1-3]|strong|b)(?:$|[\s,.[])/.test(sl));
+      if (onBody) for (const w of needs.weights) wSet.add(w);
+      else if (onHeading && !wSet.size) wSet.add(needs.weights.find((w) => w >= 600) ?? 700);
+      famWeights = wSet.size ? [...wSet] : [400];
+    } else {
+      famWeights = needs.weights;
+    }
+
+    for (const w of famWeights) {
+      const [, u, ext] = pick(list, code, w);
+      if (!existingFontHead?.includes(u)) {
+        links.add(`<link rel="preload" as="font" href="${u}" type="font/${ext}" crossorigin="anonymous"/>`);
+        if (links.size >= cap) break;
+      }
+    }
+    if (links.size >= cap) break;
   }
   return links.size ? (existingFontHead ?? "") + [...links].join("") : existingFontHead;
 }
@@ -985,12 +1168,21 @@ export async function createPageStyles(options: {
 
       let fontHead: string | undefined;
       if (pageFonts.length) {
+        const pageCssUrls = [...new Set([...siteUrls, ...layoutUrls, ...modUrls, ...pageUrls])].filter((u) =>
+          u.endsWith(".css"),
+        );
+        const cssText = (
+          await Promise.all(pageCssUrls.map((u) => options.files.get(options.toLocalKey(u))?.text() ?? ""))
+        ).join("\n");
         const resolved = await resolvePageFonts(pageFonts, {
           root: options.root,
           srcDir: options.srcDir,
           publicAssetPrefix: options.config.publicAssetPrefix,
           localAssetPrefix: options.config.localAssetPrefix,
           cache: options.getCache().fonts,
+          bodyHtml,
+          lang: page.meta?.lang ?? site.meta?.lang,
+          cssText,
         });
         fontHead = resolved.headHtml || undefined;
         for (const [key, blob] of resolved.files) options.files.set(key, blob);

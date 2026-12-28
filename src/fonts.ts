@@ -6,6 +6,7 @@ import { hash } from "./cache";
 export type FontDisplay = "auto" | "block" | "swap" | "fallback" | "optional";
 export type FontStyle = "normal" | "italic" | "oblique";
 export type SystemFallback = "Arial" | "Times New Roman" | "Courier New";
+export type FontScript = "latin" | "arabic" | "hebrew" | "cyrillic" | "greek" | "devanagari" | "japanese";
 
 export interface FontMetrics {
   fallbackFont?: string;
@@ -81,6 +82,15 @@ export interface ResolveFontOptions {
   offline?: boolean;
 }
 
+export interface ResolvedFontFace {
+  url: string;
+  mime: string;
+  weight: string;
+  style: string;
+  subset?: string;
+  script: FontScript;
+}
+
 export interface ResolvedFont {
   name: string;
   family: string;
@@ -89,6 +99,8 @@ export interface ResolvedFont {
   variable?: `--${string}`;
   css: string;
   preloadLinks: FontPreloadLink[];
+  faces?: ResolvedFontFace[];
+  hasExplicitPreload?: boolean;
   files: Map<string, Uint8Array>;
 }
 
@@ -147,6 +159,95 @@ const SYSTEM_FALLBACKS: Record<SystemFallback, SystemFallbackSpec> = {
   },
 };
 
+interface ScriptFallbackSpec {
+  chars: string;
+  range: string;
+  ratio: number;
+  serifRatio?: number;
+  locals: readonly string[];
+  serifLocals?: readonly string[];
+  alt?: { ratio: number; locals: readonly string[] };
+}
+
+const SCRIPT_FALLBACKS: Record<Exclude<FontScript, "latin">, ScriptFallbackSpec> = {
+  arabic: {
+    chars: " اليمونربتهعفقسدكحجشخزطصض",
+    range: "U+0600-06FF,U+0750-077F,U+08A0-08FF,U+FB50-FDFF,U+FE70-FEFF",
+    ratio: 0.5327,
+    locals: ["Noto Sans Arabic", "Geeza Pro", "Tahoma", "Arial"],
+    alt: { ratio: 0.6976, locals: ["DejaVu Sans"] },
+  },
+  hebrew: {
+    chars: " יהומלתארנבשעקדכפחסגצ",
+    range: "U+0590-05FF,U+FB1D-FB4F",
+    ratio: 0.4906,
+    locals: ["Noto Sans Hebrew", "Arial Hebrew", "Arial"],
+    alt: { ratio: 0.5443, locals: ["DejaVu Sans"] },
+  },
+  cyrillic: {
+    chars: " оеаинтсрвлкмдпуяыьгзбч",
+    range: "U+0400-04FF,U+0500-052F",
+    ratio: 0.5418,
+    serifRatio: 0.4915,
+    locals: ["Arial", "Liberation Sans", "Nimbus Sans", "DejaVu Sans"],
+    serifLocals: ["Times New Roman", "Liberation Serif", "Nimbus Roman", "DejaVu Serif"],
+  },
+  greek: {
+    chars: " αεοιτνσρκηπμυλδγωχθφ",
+    range: "U+0370-03FF,U+1F00-1FFF",
+    ratio: 0.5128,
+    serifRatio: 0.4691,
+    locals: ["Arial", "Liberation Sans", "Nimbus Sans", "DejaVu Sans"],
+    serifLocals: ["Times New Roman", "Liberation Serif", "Nimbus Roman", "DejaVu Serif"],
+  },
+  devanagari: {
+    chars: " करनसमतपयलवदहजबगचशअआइ",
+    range: "U+0900-097F",
+    ratio: 0.596,
+    locals: ["Noto Sans Devanagari", "Kohinoor Devanagari", "Devanagari Sangam MN", "Lohit Devanagari", "Nirmala UI"],
+  },
+  japanese: {
+    chars: " のにいとはがをてでたしるれなこもすかまらアイウエオ日本人生",
+    range: "U+3000-30FF,U+4E00-9FFF,U+FF00-FFEF",
+    ratio: 0.9973,
+    locals: ["Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Yu Gothic", "Meiryo"],
+  },
+};
+
+const SCRIPT_PROBE_CP: [FontScript, number][] = [
+  ["arabic", 0x0627],
+  ["hebrew", 0x05d0],
+  ["cyrillic", 0x0430],
+  ["greek", 0x03b1],
+  ["devanagari", 0x0915],
+  ["japanese", 0x3042],
+  ["japanese", 0x4e00],
+];
+
+export function scriptFromLang(lang?: string): FontScript {
+  const c = (lang ?? "").trim().toLowerCase().slice(0, 2);
+  if (c === "ar" || c === "fa" || c === "ur") return "arabic";
+  if (c === "he" || c === "iw") return "hebrew";
+  if (c === "ru" || c === "uk" || c === "bg" || c === "sr" || c === "be") return "cyrillic";
+  if (c === "el") return "greek";
+  if (c === "hi" || c === "mr" || c === "ne" || c === "sa") return "devanagari";
+  if (c === "ja") return "japanese";
+  return "latin";
+}
+
+export function scriptFromSubset(subset?: string): FontScript | undefined {
+  if (!subset) return undefined;
+  const s = subset.toLowerCase();
+  if (s.startsWith("arabic")) return "arabic";
+  if (s.startsWith("hebrew")) return "hebrew";
+  if (s.startsWith("cyrillic")) return "cyrillic";
+  if (s.startsWith("greek")) return "greek";
+  if (s.startsWith("devanagari")) return "devanagari";
+  if (s.startsWith("japanese") || s === "cjk") return "japanese";
+  if (s.startsWith("latin")) return "latin";
+  return undefined;
+}
+
 const WOFF2_KNOWN_TAGS = ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post"];
 const LATIN_FREQ_CHARS = " etaoinsrhldcumfpgwybvkxjqz";
 const LATIN_FREQ_WEIGHTS = [
@@ -183,7 +284,7 @@ function formatPercent(ratio: number): string {
   return `${(ratio * 100).toFixed(2)}%`;
 }
 
-function weightMatches(weightSpec: string, target: number | string): boolean {
+export function weightMatches(weightSpec: string, target: number | string): boolean {
   const targetStr = String(target).trim();
   if (weightSpec === targetStr) return true;
   const range = weightSpec.match(/^(\d+)\s+(\d+)$/);
@@ -320,7 +421,7 @@ function readOpenTypeTables(bytes: Uint8Array): Map<string, { data: Uint8Array; 
       const length = isTransformed ? readBase128() : origLength;
       entries.push({ tag, transform, length });
     }
-    const compressedSize = view.getUint32(24);
+    const compressedSize = view.getUint32(20);
     const decompressed = new Uint8Array(brotliDecompressSync(bytes.subarray(cursor, cursor + compressedSize)));
     let offset = 0;
     for (const entry of entries) {
@@ -349,70 +450,114 @@ function readOpenTypeTables(bytes: Uint8Array): Map<string, { data: Uint8Array; 
   return tables;
 }
 
-function measureLatinAverageWidth(
-  cmap: Uint8Array,
-  hmtx: { data: Uint8Array; transform: number },
-  numHMetrics: number,
-): number {
-  const cmapView = viewOf(cmap);
-  const numSubtables = cmapView.getUint16(2);
-  let format4Offset = -1;
+function openCmapFormat4(cmap: Uint8Array) {
+  const view = viewOf(cmap);
+  const numSubtables = view.getUint16(2);
+  let off = -1;
   for (let i = 0; i < numSubtables; i++) {
-    const subOffset = cmapView.getUint32(8 + i * 8);
-    if (subOffset + 14 <= cmap.byteLength && cmapView.getUint16(subOffset) === 4) {
-      format4Offset = subOffset;
+    const sub = view.getUint32(8 + i * 8);
+    if (sub + 14 <= cmap.byteLength && view.getUint16(sub) === 4) {
+      off = sub;
       break;
     }
   }
-  if (format4Offset < 0) return 0;
-
-  const segCount = cmapView.getUint16(format4Offset + 6) >> 1;
-  const endCodesOff = format4Offset + 14;
-  const startCodesOff = endCodesOff + segCount * 2 + 2;
-  const idDeltasOff = startCodesOff + segCount * 2;
-  const idRangeOff = idDeltasOff + segCount * 2;
-  const hmtxView = viewOf(hmtx.data);
-  const hmtxStart = hmtx.transform === 1 ? 1 : 0;
-  const hmtxStride = hmtx.transform === 1 ? 2 : 4;
-
-  let weightedSum = 0;
-  let totalWeight = 0;
-  for (let i = 0; i < LATIN_FREQ_CHARS.length; i++) {
-    const codePoint = LATIN_FREQ_CHARS.charCodeAt(i);
-    let glyphId = 0;
-    for (let seg = 0; seg < segCount; seg++) {
-      if (codePoint > cmapView.getUint16(endCodesOff + seg * 2)) continue;
-      const startCode = cmapView.getUint16(startCodesOff + seg * 2);
-      if (codePoint >= startCode) {
-        const rangeOffset = cmapView.getUint16(idRangeOff + seg * 2);
-        const rawGlyph = rangeOffset
-          ? cmapView.getUint16(idRangeOff + seg * 2 + rangeOffset + (codePoint - startCode) * 2)
-          : codePoint;
-        if (rawGlyph) {
-          glyphId = (rawGlyph + cmapView.getInt16(idDeltasOff + seg * 2)) & 0xffff;
-        }
+  if (off < 0) return null;
+  const segCount = view.getUint16(off + 6) >> 1;
+  const endOff = off + 14;
+  const startOff = endOff + segCount * 2 + 2;
+  const deltaOff = startOff + segCount * 2;
+  const rangeOff = deltaOff + segCount * 2;
+  const glyphOf = (cp: number): number => {
+    for (let s = 0; s < segCount; s++) {
+      if (cp > view.getUint16(endOff + s * 2)) continue;
+      const sc = view.getUint16(startOff + s * 2);
+      if (cp >= sc) {
+        const ro = view.getUint16(rangeOff + s * 2);
+        const raw = ro ? view.getUint16(rangeOff + s * 2 + ro + (cp - sc) * 2) : cp;
+        if (raw) return (raw + view.getInt16(deltaOff + s * 2)) & 0xffff;
       }
       break;
     }
-    const metricOff = hmtxStart + Math.min(glyphId, numHMetrics - 1) * hmtxStride;
-    if (glyphId && metricOff + 2 <= hmtx.data.byteLength) {
-      const weight = LATIN_FREQ_WEIGHTS[i]!;
-      weightedSum += hmtxView.getUint16(metricOff) * weight;
-      totalWeight += weight;
+    return 0;
+  };
+  return { glyphOf };
+}
+
+function measureScriptAverageWidth(
+  cmap: Uint8Array,
+  hmtx: { data: Uint8Array; transform: number },
+  numHMetrics: number,
+  script: FontScript,
+): { avgWidth: number; detectedScript: FontScript } {
+  const f4 = openCmapFormat4(cmap);
+  if (!f4) return { avgWidth: 0, detectedScript: script };
+  const hmtxView = viewOf(hmtx.data);
+  const hmtxStart = hmtx.transform === 1 ? 1 : 0;
+  const hmtxStride = hmtx.transform === 1 ? 2 : 4;
+  const advanceOf = (gid: number) => {
+    const off = hmtxStart + Math.min(gid, numHMetrics - 1) * hmtxStride;
+    return gid && off + 2 <= hmtx.data.byteLength ? hmtxView.getUint16(off) : 0;
+  };
+
+  let activeScript = script;
+  if (activeScript === "latin") {
+    const hasLatin = f4.glyphOf(0x61) && f4.glyphOf(0x65) && f4.glyphOf(0x74);
+    if (!hasLatin) {
+      for (const [sc, cp] of SCRIPT_PROBE_CP) {
+        if (f4.glyphOf(cp)) {
+          activeScript = sc;
+          break;
+        }
+      }
     }
   }
-  return totalWeight > 5000 ? weightedSum / totalWeight : 0;
+
+  if (activeScript === "latin") {
+    let weightedSum = 0;
+    let totalWeight = 0;
+    for (let i = 0; i < LATIN_FREQ_CHARS.length; i++) {
+      const adv = advanceOf(f4.glyphOf(LATIN_FREQ_CHARS.charCodeAt(i)));
+      if (adv > 0) {
+        const w = LATIN_FREQ_WEIGHTS[i]!;
+        weightedSum += adv * w;
+        totalWeight += w;
+      }
+    }
+    return { avgWidth: totalWeight > 5000 ? weightedSum / totalWeight : 0, detectedScript: "latin" };
+  }
+
+  const chars = SCRIPT_FALLBACKS[activeScript].chars;
+  let sum = 0;
+  let matched = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const cp = chars.charCodeAt(i);
+    const adv = advanceOf(f4.glyphOf(cp));
+    if (adv > 0) {
+      // Weight earlier (more frequent) characters higher, matching typical prose distribution
+      const w = i === 0 ? 1.5 : chars.length - i;
+      sum += adv * w;
+      matched += w;
+    }
+  }
+  return { avgWidth: matched > 0 ? sum / matched : 0, detectedScript: activeScript };
 }
 
 /** Format a metric-adjusted fallback `@font-face` rule from computed OpenType metrics. */
-export function formatFallbackFontFace(fallbackFamily: string, m: Required<FontMetrics>): string {
+export function formatFallbackFontFace(
+  fallbackFamily: string,
+  m: Required<FontMetrics>,
+  customLocals?: readonly string[],
+  unicodeRange?: string,
+): string {
   const locals =
-    m.fallbackFont in SYSTEM_FALLBACKS ? SYSTEM_FALLBACKS[m.fallbackFont as SystemFallback].locals : [m.fallbackFont];
+    customLocals ??
+    (m.fallbackFont in SYSTEM_FALLBACKS ? SYSTEM_FALLBACKS[m.fallbackFont as SystemFallback].locals : [m.fallbackFont]);
+  const ur = unicodeRange ? `;unicode-range:${unicodeRange}` : "";
   return (
     `@font-face{font-family:'${escapeCssString(fallbackFamily)}';` +
     `src:${locals.map((n) => `local('${escapeCssString(n)}')`).join(",")};` +
     `ascent-override:${m.ascentOverride};descent-override:${m.descentOverride};` +
-    `line-gap-override:${m.lineGapOverride};size-adjust:${m.sizeAdjust}}`
+    `line-gap-override:${m.lineGapOverride};size-adjust:${m.sizeAdjust}${ur}}`
   );
 }
 
@@ -420,7 +565,14 @@ export function formatFallbackFontFace(fallbackFamily: string, m: Required<FontM
 export function extractFontMetrics(
   bytes: Uint8Array,
   preferredFallback?: SystemFallback,
-): { metrics: Required<FontMetrics>; system: SystemFallback } | null {
+  script: FontScript = "latin",
+): {
+  metrics: Required<FontMetrics>;
+  system: SystemFallback;
+  script: FontScript;
+  locals?: readonly string[];
+  alt?: { metrics: Required<FontMetrics>; locals: readonly string[] };
+} | null {
   try {
     const tables = readOpenTypeTables(bytes);
     const headBytes = tables?.get("head")?.data;
@@ -437,11 +589,13 @@ export function extractFontMetrics(
     const os2View = os2Bytes && os2Bytes.byteLength >= 78 ? viewOf(os2Bytes) : null;
 
     let avgWidth = os2View ? os2View.getInt16(2) : 0;
+    let detectedScript: FontScript = script;
     const hmtx = tables.get("hmtx");
     const cmapBytes = tables.get("cmap")?.data;
     if (hmtx && cmapBytes && numHMetrics) {
-      const measured = measureLatinAverageWidth(cmapBytes, hmtx, numHMetrics);
-      if (measured > 0) avgWidth = measured;
+      const measured = measureScriptAverageWidth(cmapBytes, hmtx, numHMetrics, script);
+      detectedScript = measured.detectedScript;
+      if (measured.avgWidth > 0) avgWidth = measured.avgWidth;
     }
     if (avgWidth <= 0) return null;
 
@@ -466,17 +620,38 @@ export function extractFontMetrics(
       system = "Times New Roman";
     }
 
-    const sizeAdjust = avgWidth / unitsPerEm / SYSTEM_FALLBACKS[system].ratio;
-    const adjustedEm = unitsPerEm * sizeAdjust;
-    return {
-      system,
-      metrics: {
-        fallbackFont: system,
+    const buildMetrics = (fallbackFont: string, targetRatio: number): Required<FontMetrics> => {
+      const sizeAdjust = avgWidth / unitsPerEm / targetRatio;
+      const adjustedEm = unitsPerEm * sizeAdjust;
+      return {
+        fallbackFont,
         ascentOverride: formatPercent(ascent / adjustedEm),
         descentOverride: formatPercent(Math.abs(descent) / adjustedEm),
         lineGapOverride: formatPercent(Math.max(0, lineGap) / adjustedEm),
         sizeAdjust: formatPercent(sizeAdjust),
-      },
+      };
+    };
+
+    if (detectedScript !== "latin" && !isMonospace) {
+      const spec = SCRIPT_FALLBACKS[detectedScript];
+      const useSerif = system === "Times New Roman" && spec.serifRatio !== undefined && spec.serifLocals !== undefined;
+      const ratio = useSerif ? spec.serifRatio! : spec.ratio;
+      const locals = useSerif ? spec.serifLocals! : spec.locals;
+      return {
+        system,
+        script: detectedScript,
+        locals,
+        metrics: buildMetrics(locals[0]!, ratio),
+        ...(spec.alt
+          ? { alt: { metrics: buildMetrics(spec.alt.locals[0]!, spec.alt.ratio), locals: spec.alt.locals } }
+          : {}),
+      };
+    }
+
+    return {
+      system,
+      script: "latin",
+      metrics: buildMetrics(system, SYSTEM_FALLBACKS[system].ratio),
     };
   } catch {
     return null;
@@ -774,40 +949,79 @@ export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = 
     }
   }
 
-  const latinFaces = faces.filter((face) => !face.subset || face.subset === "latin");
-  const sampleFace =
-    latinFaces.find((face) => face.style === "normal" && weightMatches(face.weight, 400)) ??
-    latinFaces.find((face) => face.style === "normal") ??
-    faces[0];
-
+  // Group faces by script so each script subset gets fallback metrics calibrated to its own glyphs & local fonts
   const adjust = spec.options.adjustFontFallback;
   const g = guessSystemFallback(spec.name, spec.options);
   const preferredSystem = typeof adjust === "string" ? adjust : g === "Arial" ? undefined : g;
-  const extracted = sampleFace ? extractFontMetrics(sampleFace.bytes, preferredSystem) : null;
-  let system: SystemFallback = extracted?.system ?? g;
-  let metrics: Required<FontMetrics> | null = null;
-  if (adjust !== false) {
-    if (typeof adjust === "object") {
-      const defaults: Required<FontMetrics> = extracted?.metrics ?? {
-        fallbackFont: system,
-        ascentOverride: "90.52%",
-        descentOverride: "21.19%",
-        lineGapOverride: "0.00%",
-        sizeAdjust: "100.00%",
-      };
-      metrics = { ...defaults, ...adjust };
-      if (metrics.fallbackFont in SYSTEM_FALLBACKS) {
-        system = metrics.fallbackFont as SystemFallback;
+  const byScript = new Map<FontScript, FontFaceEntry[]>();
+  const faceMeta: ResolvedFontFace[] = [];
+  for (const face of faces) {
+    const hinted = scriptFromSubset(face.subset);
+    const sc = hinted ?? extractFontMetrics(face.bytes, preferredSystem)?.script ?? "latin";
+    (byScript.get(sc) ?? byScript.set(sc, []).get(sc)!).push(face);
+    faceMeta.push({
+      url: face.url,
+      mime: face.mime,
+      weight: face.weight,
+      style: face.style,
+      subset: face.subset,
+      script: sc,
+    });
+  }
+
+  const multiScript = byScript.size > 1;
+  const fallbackFamily = adjust === false ? undefined : `${spec.name} Fallback`;
+  let system: SystemFallback = g;
+  let hasAnyFallback = false;
+  let hasAltFallback = false;
+
+  if (adjust !== false && fallbackFamily) {
+    for (const [sc, list] of byScript) {
+      const sample =
+        list.find((f) => f.style === "normal" && weightMatches(f.weight, 400)) ??
+        list.find((f) => f.style === "normal") ??
+        list[0];
+      const extracted = sample ? extractFontMetrics(sample.bytes, preferredSystem, sc) : null;
+      if (extracted) system = extracted.system;
+      let metrics: Required<FontMetrics> | null = null;
+      if (typeof adjust === "object") {
+        const defaults: Required<FontMetrics> = extracted?.metrics ?? {
+          fallbackFont: system,
+          ascentOverride: "90.52%",
+          descentOverride: "21.19%",
+          lineGapOverride: "0.00%",
+          sizeAdjust: "100.00%",
+        };
+        metrics = { ...defaults, ...adjust };
+        if (metrics.fallbackFont in SYSTEM_FALLBACKS) system = metrics.fallbackFont as SystemFallback;
+      } else if (extracted) {
+        metrics = extracted.metrics;
       }
-    } else if (extracted) {
-      metrics = extracted.metrics;
+      if (!metrics) continue;
+      hasAnyFallback = true;
+      const ur = multiScript
+        ? sc === "latin"
+          ? "U+0000-00FF,U+0100-02BA,U+2000-206F"
+          : SCRIPT_FALLBACKS[sc].range
+        : undefined;
+      cssBlocks.push(
+        formatFallbackFontFace(fallbackFamily, metrics, typeof adjust === "object" ? undefined : extracted?.locals, ur),
+      );
+      if (typeof adjust !== "object" && extracted?.alt) {
+        hasAltFallback = true;
+        cssBlocks.push(
+          formatFallbackFontFace(`${fallbackFamily} Alt`, extracted.alt.metrics, extracted.alt.locals, ur),
+        );
+      }
     }
   }
 
-  const fallbackFamily = metrics ? `${spec.name} Fallback` : undefined;
-  if (metrics && fallbackFamily) cssBlocks.push(formatFallbackFontFace(fallbackFamily, metrics));
-
-  const family = buildFontStack(spec.name, fallbackFamily, spec.options, system);
+  const emittedFallback = hasAnyFallback ? fallbackFamily : undefined;
+  let family = buildFontStack(spec.name, emittedFallback, spec.options, system);
+  if (hasAltFallback && emittedFallback) {
+    const fbTok = `'${escapeCssString(emittedFallback)}'`;
+    family = family.replace(fbTok, `${fbTok}, '${escapeCssString(`${emittedFallback} Alt`)}'`);
+  }
   if (spec.variable) cssBlocks.push(`:root{${spec.variable}:${family}}`);
   const varDecl = spec.variable ? `;${spec.variable}:${family}` : "";
   cssBlocks.push(`.${spec.className}{font-family:${family}${varDecl}}`);
@@ -815,11 +1029,13 @@ export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = 
   return {
     name: spec.name,
     family,
-    fallbackFamily,
+    fallbackFamily: emittedFallback,
     className: spec.className,
     variable: spec.variable,
     css: cssBlocks.join("\n"),
     preloadLinks: selectPreloadLinks(faces, spec.options.preload, hasTextSubset),
+    faces: faceMeta,
+    hasExplicitPreload: spec.options.preload !== undefined || hasTextSubset,
     files,
   };
 }

@@ -999,6 +999,7 @@ export async function compile(
           config.basePath,
           fontHead,
           unmeasuredFonts,
+          bodyHtml,
         );
         break;
       }
