@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { lstat, mkdir, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
-import { probeImageFile } from "../images/images";
+import { probeImageFile } from "../images/optimize";
 import type { Site } from "../index";
 import { loadSite } from "../site/load";
 import { scanEndpoints } from "../routing/endpoints";

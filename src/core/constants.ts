@@ -1,4 +1,4 @@
-import type { Media } from "../images/images";
+import type { Media } from "../images/optimize";
 import type { Layout } from "../index";
 import type { SocialImage } from "../seo/seo";
 import type { Mode } from "./internal";

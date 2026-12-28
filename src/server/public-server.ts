@@ -55,14 +55,14 @@ export {
 } from "./csp";
 export { checkOrigin, isOriginChecked, markOriginChecked, type OriginCheckOptions } from "../routing/origin";
 export type { TrustProxyConfig } from "../routing/rules";
-export { blurPlaceholder } from "../images/images";
+export { blurPlaceholder } from "../images/optimize";
 export {
   createImageRoute,
   signImageUrl,
   verifyImageSignature,
   type ImageLoader,
   type ImageRouteOptions,
-} from "../images/image-route";
+} from "../images/route";
 export {
   fetchPublicUrl,
   isPrivateIp,

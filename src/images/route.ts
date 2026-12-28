@@ -9,7 +9,7 @@ import {
   type ImageFormat,
   type ImageLayout,
   type RasterFormat,
-} from "./images";
+} from "./optimize";
 import { timingSafeEqual } from "../core/crypto";
 import {
   fetchPublicUrl,

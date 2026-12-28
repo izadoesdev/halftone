@@ -177,7 +177,7 @@ test("deferred image hints stay in their template and select the same resource a
 });
 
 test("probeImageSize parses PNG, JPEG (+EXIF orientation), GIF, WebP (VP8/VP8L/VP8X), and AVIF headers", async () => {
-  const { probeImageSize } = await import("../src/images/images");
+  const { probeImageSize } = await import("../src/images/optimize");
   const { default: sharp } = await import("sharp");
 
   const png = await sharp({ create: { width: 123, height: 77, channels: 3, background: "red" } })

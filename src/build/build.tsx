@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { hash } from "../core/cache";
-import { createImageCache, media } from "../images/images";
+import { createImageCache, media } from "../images/optimize";
 import type { Layout, Page } from "../index";
 import { routeShape } from "../routing/route-match";
 import { toMarkdownPath } from "../routing/negotiate";

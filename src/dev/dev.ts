@@ -812,7 +812,7 @@ export function devSite(
         } = loadedOut.value ?? (await graph.run(loadSite, root));
         const imageHandler =
           images && !images.loader
-            ? (await import("../images/image-route")).createImageRoute({
+            ? (await import("../images/route")).createImageRoute({
                 cacheDir: resolve(root, ".bloodjet-cache/remote-images"),
                 ...images,
               })

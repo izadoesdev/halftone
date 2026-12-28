@@ -495,7 +495,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
     }
   >();
   if (images && !images.loader) {
-    const { createImageRoute } = await import("../images/image-route");
+    const { createImageRoute } = await import("../images/route");
     const handler = createImageRoute({ cacheDir: resolve(root ?? ".", ".bloodjet-cache/remote-images"), ...images });
     if (useNativeRoutes) {
       const guardedImg: RouteFn = (req, srv) => {

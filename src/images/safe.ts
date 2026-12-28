@@ -1,5 +1,5 @@
 import { fetchPublicUrl, safeLocalPath, SsrfError, type SafeFetchOptions } from "../core/ssrf";
-import { probeImageSize } from "./images";
+import { probeImageSize } from "./optimize";
 
 export async function loadSafeImage(
   src: string,

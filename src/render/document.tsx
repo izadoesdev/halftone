@@ -33,7 +33,7 @@ import {
 } from "../core/internal";
 import { runSharedRender } from "../core/request-scope";
 import type { Parts } from "../http/delivery";
-import { probeImageFile, type ImageLayout } from "../images/images";
+import { probeImageFile, type ImageLayout } from "../images/optimize";
 import type { Layout, Page, Site, View } from "../index";
 import { filename } from "../routing/route-match";
 import { resolveConfig, type MiddlewareMatcher, type ResolvedConfig } from "../routing/rules";
@@ -560,7 +560,7 @@ async function localizeHtml(
     rewriter.on('img[src^="/"]', { element: (el) => fillPublicImageDims(el, publicFile, config) });
   }
   if (snippet.includes("data-remote")) {
-    const { rewriteRemoteImage } = await import("../images/image-route");
+    const { rewriteRemoteImage } = await import("../images/route");
     rewriter.on("img[data-remote]", {
       element: (el) => rewriteRemoteImage(el, site.images, config.basePath, extraTags),
     });

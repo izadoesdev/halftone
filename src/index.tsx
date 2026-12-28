@@ -29,8 +29,8 @@ import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./seo/sitem
 import type { FontSpec } from "./styles/fonts";
 import type { DarkModeOption } from "./styles";
 import type { CacheStore } from "./core/cache-store";
-import type { ImageLayout } from "./images/images";
-import type { ImageLoader, ImageRouteOptions } from "./images/image-route";
+import type { ImageLayout } from "./images/optimize";
+import type { ImageLoader, ImageRouteOptions } from "./images/route";
 import type { RemotePattern } from "./core/ssrf";
 export type {
   ClientInfo,

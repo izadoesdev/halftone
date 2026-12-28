@@ -7,7 +7,7 @@ import type { Page, Site } from "../index";
 import type { ResolvedConfig } from "../routing/rules";
 import type { ResolvedMetadata } from "../seo/seo";
 import { randomId, signValue, validateSecrets, verifyValue } from "../core/crypto";
-import { loadSafeImage } from "../images/safe-image";
+import { loadSafeImage } from "../images/safe";
 import { safeLocalPath, SsrfError, type SafeFetchOptions } from "../core/ssrf";
 
 export { SsrfError };
