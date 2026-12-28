@@ -14,167 +14,229 @@ export type BrowserReportOptions = {
   vitals?: boolean;
   errors?: boolean;
   sampleRate?: number;
-  onReport?: (r: BrowserReport) => void;
+  onReport?: (report: BrowserReport) => void;
 };
-const T: Record<VitalName, [number, number]> = {
+
+type VitalEntry = PerformanceEntry & {
+  hadRecentInput?: boolean;
+  value?: number;
+  interactionId?: number;
+  activationStart?: number;
+  responseStart?: number;
+};
+
+const THRESHOLDS: Record<VitalName, [number, number]> = {
   LCP: [2500, 4000],
   CLS: [0.1, 0.25],
   INP: [200, 500],
   FCP: [1800, 3000],
   TTFB: [800, 1800],
 };
-export function reportBrowser(inp: string | BrowserReportOptions): () => void {
+export function reportBrowser(input: string | BrowserReportOptions): () => void {
   if (typeof window === "undefined") return () => {};
-  const o = typeof inp === "string" ? { url: inp } : inp,
-    u = o.url,
-    W = window,
-    P = performance;
-  if (!u || (o.sampleRate !== undefined && Math.random() >= o.sampleRate)) return () => {};
-  const off: (() => void)[] = [],
-    same = u[0] === "/";
-  const on = (t: EventTarget, e: string, f: any, c?: any) => {
-    t.addEventListener(e, f, c);
-    off.push(() => t.removeEventListener(e, f, typeof c === "boolean" ? c : c?.capture));
-  };
-  const post = (r: BrowserReport) => {
-    o.onReport?.(r);
-    try {
-      const b = JSON.stringify(r);
-      if (!navigator.sendBeacon?.(u, same ? new Blob([b], { type: "application/json" }) : b))
-        fetch(u, {
-          method: "POST",
-          body: b,
-          keepalive: true,
-          ...(same && { headers: { "content-type": "application/json" } }),
-        }).catch(() => {});
-    } catch {}
-  };
-  if (o.errors !== false) {
-    const seen = new Set<string>(),
-      fail = (m: unknown, st?: string, s?: string, l?: number, c?: number) => {
-        const msg = String(m || "Unknown error").slice(0, 500),
-          k = msg + "|" + (l ?? "");
-        if (seen.size < 10 && !seen.has(k) && !msg.startsWith("ResizeObserver loop")) {
-          seen.add(k);
-          post({
-            type: "error",
-            message: msg,
-            path: location.pathname,
-            ...(st && { stack: st.slice(0, 2048) }),
-            ...(s && { source: s.replace(/[?#].*$/, "").slice(0, 500) }),
-            ...(l && { line: l }),
-            ...(c && { col: c }),
-          });
-        }
-      };
-    on(W, "error", (e: any) => fail(e.message || e.error?.message, e.error?.stack, e.filename, e.lineno, e.colno));
-    on(W, "unhandledrejection", ({ reason: r }: any) =>
-      fail(r instanceof Error ? r.message : r, r instanceof Error ? r.stack : undefined),
+  const options = typeof input === "string" ? { url: input } : input;
+  const endpoint = options.url;
+  const win = window;
+  const perf = performance;
+  if (!endpoint || (options.sampleRate !== undefined && Math.random() >= options.sampleRate)) return () => {};
+
+  const cleanups: (() => void)[] = [];
+  const sameOrigin = endpoint[0] === "/";
+  const listen = <E extends Event = Event>(
+    target: EventTarget,
+    eventName: string,
+    handler: (event: E) => void,
+    listenerOpts?: boolean | AddEventListenerOptions,
+  ) => {
+    target.addEventListener(eventName, handler as EventListener, listenerOpts);
+    cleanups.push(() =>
+      target.removeEventListener(
+        eventName,
+        handler as EventListener,
+        typeof listenerOpts === "boolean" ? listenerOpts : listenerOpts?.capture,
+      ),
     );
+  };
+
+  const sendReport = (report: BrowserReport) => {
+    options.onReport?.(report);
+    try {
+      const body = JSON.stringify(report);
+      if (!navigator.sendBeacon?.(endpoint, sameOrigin ? new Blob([body], { type: "application/json" }) : body)) {
+        fetch(endpoint, {
+          method: "POST",
+          body,
+          keepalive: true,
+          ...(sameOrigin && { headers: { "content-type": "application/json" } }),
+        }).catch(() => {
+          // Telemetry delivery is best-effort and must never cause unhandled rejections in the page.
+        });
+      }
+    } catch {
+      // Telemetry serialization/beacon failure must never break page execution.
+    }
+  };
+
+  if (options.errors !== false) {
+    const seen = new Set<string>();
+    const reportError = (message: unknown, stack?: string, source?: string, line?: number, col?: number) => {
+      const text = String(message || "Unknown error").slice(0, 500);
+      const dedupeKey = text + "|" + (line ?? "");
+      if (seen.size < 10 && !seen.has(dedupeKey) && !text.startsWith("ResizeObserver loop")) {
+        seen.add(dedupeKey);
+        sendReport({
+          type: "error",
+          message: text,
+          path: location.pathname,
+          ...(stack && { stack: stack.slice(0, 2048) }),
+          ...(source && { source: source.replace(/[?#].*$/, "").slice(0, 500) }),
+          ...(line && { line }),
+          ...(col && { col }),
+        });
+      }
+    };
+    listen(win, "error", (event) => {
+      const errEvent = event as ErrorEvent;
+      const errObj = errEvent.error as Error | undefined;
+      reportError(
+        errEvent.message || errObj?.message,
+        errObj?.stack,
+        errEvent.filename,
+        errEvent.lineno,
+        errEvent.colno,
+      );
+    });
+    listen(win, "unhandledrejection", (event) => {
+      const reason = (event as PromiseRejectionEvent).reason;
+      reportError(
+        reason instanceof Error ? reason.message : reason,
+        reason instanceof Error ? reason.stack : undefined,
+      );
+    });
   }
-  if (o.vitals !== false && typeof PerformanceObserver !== "undefined") {
-    const D = document;
-    const sent = new Set<VitalName>(),
-      id0 = `v1-${Date.now()}-${(Math.random() * 1e9) | 0}`,
-      im = new Map<number, number>(),
-      ge = (t: string) => P.getEntriesByType?.(t) ?? [];
-    const act = (ge("navigation")[0] as any)?.activationStart ?? 0,
-      vis = ge("visibility-state").find((e) => e.name === "hidden" && e.startTime >= act);
-    let hid = vis ? vis.startTime : D.visibilityState === "hidden" ? 0 : Infinity,
-      lcp = -1,
-      cls = 0,
-      w = 0,
-      ws = 0,
-      pv = 0,
-      iv = -1;
-    const send = (n: VitalName, v: number) => {
-      if (sent.has(n) || !Number.isFinite(v) || v < 0) return;
-      sent.add(n);
-      const [g, p] = T[n],
-        m = n === "CLS" ? 1e4 : 10,
-        value = Math.round(v * m) / m;
-      post({
+
+  if (options.vitals !== false && typeof PerformanceObserver !== "undefined") {
+    const doc = document;
+    const sent = new Set<VitalName>();
+    const sessionId = `v1-${Date.now()}-${(Math.random() * 1e9) | 0}`;
+    const interactions = new Map<number, number>();
+    const getEntries = (type: string) => (perf.getEntriesByType?.(type) ?? []) as VitalEntry[];
+    const activationStart = getEntries("navigation")[0]?.activationStart ?? 0;
+    const hiddenEntry = getEntries("visibility-state").find(
+      (entry) => entry.name === "hidden" && entry.startTime >= activationStart,
+    );
+    let firstHiddenTime = hiddenEntry ? hiddenEntry.startTime : doc.visibilityState === "hidden" ? 0 : Infinity;
+    let lcp = -1;
+    let cls = 0;
+    let clsWindow = 0;
+    let clsWindowStart = 0;
+    let prevShiftTime = 0;
+    let inp = -1;
+
+    const emitVital = (name: VitalName, rawValue: number) => {
+      if (sent.has(name) || !Number.isFinite(rawValue) || rawValue < 0) return;
+      sent.add(name);
+      const [goodMax, poorMin] = THRESHOLDS[name];
+      const scale = name === "CLS" ? 1e4 : 10;
+      const value = Math.round(rawValue * scale) / scale;
+      sendReport({
         type: "vital",
-        name: n,
+        name,
         value,
-        rating: value <= g ? "good" : value <= p ? "needs-improvement" : "poor",
-        id: `${id0}-${n}`,
+        rating: value <= goodMax ? "good" : value <= poorMin ? "needs-improvement" : "poor",
+        id: `${sessionId}-${name}`,
         path: location.pathname,
       });
     };
-    const obs = (t: string, cb: (es: any[]) => void, ex?: any) => {
+
+    const observe = (
+      type: string,
+      callback: (entries: VitalEntry[]) => void,
+      extra?: Record<string, unknown>,
+    ): PerformanceObserver | undefined => {
       try {
-        const po = new PerformanceObserver((l) => cb(l.getEntries()));
-        po.observe({ type: t, buffered: true, ...ex });
-        off.push(() => po.disconnect());
-        return po;
-      } catch {}
+        const observer = new PerformanceObserver((list) => callback(list.getEntries() as VitalEntry[]));
+        observer.observe({ type, buffered: true, ...extra } as PerformanceObserverInit);
+        cleanups.push(() => observer.disconnect());
+        return observer;
+      } catch {
+        // Browsers throw TypeError for unsupported PerformanceObserver entry types.
+      }
     };
-    obs("largest-contentful-paint", (es) => {
-      const e = es.at(-1);
-      if (e && e.startTime < hid) lcp = Math.max(0, e.startTime - act);
+
+    observe("largest-contentful-paint", (entries) => {
+      const latest = entries.at(-1);
+      if (latest && latest.startTime < firstHiddenTime) lcp = Math.max(0, latest.startTime - activationStart);
     });
-    obs("layout-shift", (es) => {
-      for (const e of es)
-        if (!e.hadRecentInput && e.value) {
-          const t = e.startTime;
-          w = w && t - pv < 1e3 && t - ws < 5e3 ? w + e.value : ((ws = t), e.value);
-          pv = t;
-          if (w > cls) cls = w;
+    observe("layout-shift", (entries) => {
+      for (const entry of entries) {
+        if (!entry.hadRecentInput && entry.value) {
+          const t = entry.startTime;
+          clsWindow =
+            clsWindow && t - prevShiftTime < 1e3 && t - clsWindowStart < 5e3
+              ? clsWindow + entry.value
+              : ((clsWindowStart = t), entry.value);
+          prevShiftTime = t;
+          cls = Math.max(cls, clsWindow);
         }
+      }
     });
-    obs(
+    observe(
       "event",
-      (es) => {
-        for (const e of es)
-          if (e.interactionId && e.duration > (im.get(e.interactionId) ?? 0)) {
-            im.set(e.interactionId, e.duration);
-            if (e.duration > iv) iv = e.duration;
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.interactionId && entry.duration > (interactions.get(entry.interactionId) ?? 0)) {
+            interactions.set(entry.interactionId, entry.duration);
+            inp = Math.max(inp, entry.duration);
           }
+        }
       },
       { durationThreshold: 40 },
     );
-    const fcp = obs("paint", (es) => {
-      const f = es.find((e) => e.name === "first-contentful-paint");
-      if (f && f.startTime < hid) {
-        send("FCP", Math.max(0, f.startTime - act));
-        fcp?.disconnect();
+    const fcpObserver = observe("paint", (entries) => {
+      const firstPaint = entries.find((entry) => entry.name === "first-contentful-paint");
+      if (firstPaint && firstPaint.startTime < firstHiddenTime) {
+        emitVital("FCP", Math.max(0, firstPaint.startTime - activationStart));
+        fcpObserver?.disconnect();
       }
     });
-    const nav = obs("navigation", (es) => {
-      if (es[0]) {
-        send("TTFB", Math.max(0, es[0].responseStart - (es[0].activationStart ?? 0)));
-        nav?.disconnect();
+    const navObserver = observe("navigation", (entries) => {
+      if (entries[0]) {
+        emitVital("TTFB", Math.max(0, entries[0].responseStart! - (entries[0].activationStart ?? 0)));
+        navObserver?.disconnect();
       }
     });
+
     const flush = () => {
-      if (lcp >= 0) send("LCP", lcp);
-      send("CLS", cls);
-      if (iv >= 0) send("INP", iv);
+      if (lcp >= 0) emitVital("LCP", lcp);
+      emitVital("CLS", cls);
+      if (inp >= 0) emitVital("INP", inp);
     };
-    for (const ev of ["keydown", "click"])
-      on(
-        W,
-        ev,
-        (e: Event) => {
-          if (e.isTrusted && lcp >= 0) send("LCP", lcp);
+    for (const eventName of ["keydown", "click"]) {
+      listen(
+        win,
+        eventName,
+        (event) => {
+          if (event.isTrusted && lcp >= 0) emitVital("LCP", lcp);
         },
         { capture: true, once: true },
       );
-    on(
-      D,
+    }
+    listen(
+      doc,
       "visibilitychange",
       () => {
-        if (D.visibilityState === "hidden") {
-          hid = Math.min(hid, P.now());
+        if (doc.visibilityState === "hidden") {
+          firstHiddenTime = Math.min(firstHiddenTime, perf.now());
           flush();
         }
       },
       true,
     );
-    on(W, "pagehide", flush, true);
+    listen(win, "pagehide", flush, true);
   }
+
   return () => {
-    for (const f of off) f();
+    for (const stop of cleanups) stop();
   };
 }
