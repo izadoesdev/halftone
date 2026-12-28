@@ -44,6 +44,24 @@ export interface FileEndpoint {
   originCheck?: boolean | readonly string[];
 }
 
+export interface RouteTreeScan {
+  root: string;
+  routesDir: string;
+  trailingSlash: boolean;
+  basePath: string;
+  treeVersion: number;
+  rootNode: DirectoryNode;
+  allNodes: readonly DirectoryNode[];
+  nodeOrder: ReadonlyMap<DirectoryNode, number>;
+  nodeParent: ReadonlyMap<DirectoryNode, DirectoryNode>;
+  discoveredPaths: readonly string[];
+  discoveredEndpoints: readonly string[];
+  allFiles: readonly string[];
+  staticNodes: ReadonlyMap<string, readonly DirectoryNode[]>;
+  dynamicNodes: readonly DirectoryNode[];
+  pendingTemplate: readonly DirectoryNode[];
+}
+
 export interface LazyFileRoutes {
   remainingCount: () => number;
   discoveredPaths: readonly string[];
@@ -59,6 +77,7 @@ export interface CompiledFileRoutes {
   manifest: RouteManifest;
   modeReasons: Map<string, string>;
   lazy?: LazyFileRoutes;
+  scan?: RouteTreeScan;
 }
 
 type ErrorCode = "401" | "403" | "404" | "500";
@@ -220,6 +239,7 @@ function scanDirectory(
   ancestors: Set<string>,
   candidates: CandidateRouteFile[],
   specials: string[],
+  allFiles?: string[],
 ): DirectoryNode {
   if (ancestors.has(realPath)) {
     throw new Error(`Symlink cycle detected at "${absPath}"`);
@@ -246,6 +266,7 @@ function scanDirectory(
       if (!isDir) {
         if (/\.(?:test|spec)\.[^./]+$|\.d\.ts$/i.test(name)) continue;
         const ext = extname(name);
+        if (allFiles && /^\.[tj]sx?$/i.test(ext)) allFiles.push(fullPath);
         const stem = basename(name, ext);
         const lowStem = stem.toLowerCase();
         const lowExt = ext.toLowerCase();
@@ -585,7 +606,13 @@ function matchNodeSegments(segments: readonly RouteSegment[], pathParts: readonl
 
 export async function compileFileRoutes(
   root: string,
-  options?: { trailingSlash?: boolean; basePath?: string; priorityPaths?: ReadonlySet<string> },
+  options?: {
+    trailingSlash?: boolean;
+    basePath?: string;
+    priorityPaths?: ReadonlySet<string>;
+    routeScan?: RouteTreeScan;
+    treeVersion?: number;
+  },
 ): Promise<CompiledFileRoutes> {
   const trailingSlash = options?.trailingSlash ?? true;
   const basePath = options?.basePath ?? "";
@@ -609,31 +636,61 @@ export async function compileFileRoutes(
   const orderedEndpoints: { order: number; ep: FileEndpoint }[] = [];
   const orderedLayouts: { order: number; layout: { id: string; scope: string; file: string } }[] = [];
   const orderedClaims: { order: number; sub: number; path: string; file: string }[] = [];
-  const nodeOrder = new Map<DirectoryNode, number>();
-  const nodeParent = new Map<DirectoryNode, DirectoryNode>();
-  const allNodes: DirectoryNode[] = [];
-  let nextOrder = 1;
-  const assignOrder = (n: DirectoryNode, parent?: DirectoryNode) => {
-    nodeOrder.set(n, nextOrder++);
-    if (parent) nodeParent.set(n, parent);
-    allNodes.push(n);
-    for (const c of n.children) assignOrder(c, n);
-  };
+  const cachedScan =
+    options?.routeScan &&
+    options.treeVersion !== undefined &&
+    options.routeScan.treeVersion === options.treeVersion &&
+    options.routeScan.root === absRoot &&
+    options.routeScan.routesDir === found.dir &&
+    options.routeScan.trailingSlash === trailingSlash &&
+    options.routeScan.basePath === basePath
+      ? options.routeScan
+      : undefined;
 
-  const candidates: CandidateRouteFile[] = [];
-  const specials: string[] = [];
-  const rootNode = scanDirectory(
-    found.dir,
-    realpathSync(found.dir),
-    realpathSync(absRoot),
-    true,
-    [],
-    new Set(),
-    candidates,
-    specials,
-  );
-  validateUnusedRouteFiles(candidates, specials, absRoot);
-  assignOrder(rootNode);
+  let rootNode: DirectoryNode;
+  let nodeOrder: ReadonlyMap<DirectoryNode, number>;
+  let nodeParent: ReadonlyMap<DirectoryNode, DirectoryNode>;
+  let allNodes: readonly DirectoryNode[];
+  let allFiles: readonly string[];
+
+  if (cachedScan) {
+    rootNode = cachedScan.rootNode;
+    nodeOrder = cachedScan.nodeOrder;
+    nodeParent = cachedScan.nodeParent;
+    allNodes = cachedScan.allNodes;
+    allFiles = cachedScan.allFiles;
+  } else {
+    const orderMap = new Map<DirectoryNode, number>();
+    const parentMap = new Map<DirectoryNode, DirectoryNode>();
+    const nodesList: DirectoryNode[] = [];
+    const filesList: string[] = [];
+    let nextOrder = 1;
+    const assignOrder = (n: DirectoryNode, parent?: DirectoryNode) => {
+      orderMap.set(n, nextOrder++);
+      if (parent) parentMap.set(n, parent);
+      nodesList.push(n);
+      for (const c of n.children) assignOrder(c, n);
+    };
+    const candidates: CandidateRouteFile[] = [];
+    const specials: string[] = [];
+    rootNode = scanDirectory(
+      found.dir,
+      realpathSync(found.dir),
+      realpathSync(absRoot),
+      true,
+      [],
+      new Set(),
+      candidates,
+      specials,
+      filesList,
+    );
+    validateUnusedRouteFiles(candidates, specials, absRoot);
+    assignOrder(rootNode);
+    nodeOrder = orderMap;
+    nodeParent = parentMap;
+    allNodes = nodesList;
+    allFiles = filesList;
+  }
   const relPath = (abs: string) => relative(absRoot, abs).replaceAll("\\", "/");
   const claimedShapes = new Map<string, { path: string; file: string }>();
   const claimedCaseInsensitive = new Map<string, { path: string; file: string }>();
@@ -1008,73 +1065,97 @@ export async function compileFileRoutes(
   };
 
   if (options?.priorityPaths?.size) {
-    // Phase 1 (sync fs only): validate route shapes/clashes & build lookup tables
-    const fsClaimed = new Map<string, { path: string; file: string }>();
-    const fsClaimedCi = new Map<string, { path: string; file: string }>();
-    const fsClaim = (path: string, file: string) => {
-      const shape = routeShape(path);
-      const ex = fsClaimed.get(shape);
-      if (ex) throw new Error(`Clashing routes for "${path}": "${ex.file}" and "${file}"`);
-      const low = normalizeNfc(shape).toLowerCase();
-      const ci = fsClaimedCi.get(low);
-      if (ci) throw new Error(`Case-insensitive route clash: "${ci.path}" (${ci.file}) and "${path}" (${file})`);
-      fsClaimed.set(shape, { path, file });
-      fsClaimedCi.set(low, { path, file });
-    };
-    const discoveredPaths: string[] = [];
-    const discoveredEndpoints: string[] = [];
-    const staticNodes = new Map<string, DirectoryNode[]>();
-    const addStatic = (key: string, node: DirectoryNode) => {
-      const normKey = normalizeNfc(key).replace(/\/+$/, "") || "/";
-      let arr = staticNodes.get(normKey);
-      if (!arr) staticNodes.set(normKey, (arr = []));
-      if (!arr.includes(node)) arr.push(node);
-    };
-    const dynamicNodes: DirectoryNode[] = [];
-    const pendingNodes = new Set<DirectoryNode>();
+    let scan: RouteTreeScan;
+    if (cachedScan) {
+      scan = cachedScan;
+    } else {
+      const fsClaimed = new Map<string, { path: string; file: string }>();
+      const fsClaimedCi = new Map<string, { path: string; file: string }>();
+      const fsClaim = (path: string, file: string) => {
+        const shape = routeShape(path);
+        const ex = fsClaimed.get(shape);
+        if (ex) throw new Error(`Clashing routes for "${path}": "${ex.file}" and "${file}"`);
+        const low = normalizeNfc(shape).toLowerCase();
+        const ci = fsClaimedCi.get(low);
+        if (ci) throw new Error(`Case-insensitive route clash: "${ci.path}" (${ci.file}) and "${path}" (${file})`);
+        fsClaimed.set(shape, { path, file });
+        fsClaimedCi.set(low, { path, file });
+      };
+      const discoveredPaths: string[] = [];
+      const discoveredEndpoints: string[] = [];
+      const staticNodes = new Map<string, DirectoryNode[]>();
+      const addStatic = (key: string, node: DirectoryNode) => {
+        const normKey = normalizeNfc(key).replace(/\/+$/, "") || "/";
+        let arr = staticNodes.get(normKey);
+        if (!arr) staticNodes.set(normKey, (arr = []));
+        if (!arr.includes(node)) arr.push(node);
+      };
+      const dynamicNodes: DirectoryNode[] = [];
+      const pendingTemplate: DirectoryNode[] = [];
 
-    if (rootNode.files.error) fsClaim("/500", relPath(rootNode.files.error));
-    for (const [key, code] of statusFiles) {
-      const f = rootNode.files[key];
-      if (f) fsClaim(`/${code}`, relPath(f));
-    }
+      if (rootNode.files.error) fsClaim("/500", relPath(rootNode.files.error));
+      for (const [key, code] of statusFiles) {
+        const f = rootNode.files[key];
+        if (f) fsClaim(`/${code}`, relPath(f));
+      }
 
-    for (const node of allNodes) {
-      if (node.files.page || node.files.route) pendingNodes.add(node);
-      const hasDyn = node.segments.some((s) => s.kind !== "static");
-      if (node.files.page) {
-        const rel = relPath(node.files.page);
-        const urlPath = formatRoutePath(node.segments, trailingSlash);
-        if (urlPath.startsWith("/api/")) {
-          throw new Error(`Page "${rel}" cannot live under /api/ (use route.ts for API endpoints)`);
+      for (const node of allNodes) {
+        if (node.files.page || node.files.route) pendingTemplate.push(node);
+        const hasDyn = node.segments.some((s) => s.kind !== "static");
+        if (node.files.page) {
+          const rel = relPath(node.files.page);
+          const urlPath = formatRoutePath(node.segments, trailingSlash);
+          if (urlPath.startsWith("/api/")) {
+            throw new Error(`Page "${rel}" cannot live under /api/ (use route.ts for API endpoints)`);
+          }
+          if (
+            node.segments.length === 1 &&
+            node.segments[0]!.kind === "static" &&
+            RESERVED_ERROR_NAMES.has(node.segments[0]!.value)
+          ) {
+            throw new Error(`Page "${rel}" uses reserved error path "${urlPath}"`);
+          }
+          fsClaim(urlPath, rel);
+          discoveredPaths.push(urlPath);
+          if (hasDyn) {
+            if (!dynamicNodes.includes(node)) dynamicNodes.push(node);
+          } else {
+            addStatic(urlPath, node);
+          }
         }
-        if (
-          node.segments.length === 1 &&
-          node.segments[0]!.kind === "static" &&
-          RESERVED_ERROR_NAMES.has(node.segments[0]!.value)
-        ) {
-          throw new Error(`Page "${rel}" uses reserved error path "${urlPath}"`);
-        }
-        fsClaim(urlPath, rel);
-        discoveredPaths.push(urlPath);
-        if (hasDyn) {
-          if (!dynamicNodes.includes(node)) dynamicNodes.push(node);
-        } else {
-          addStatic(urlPath, node);
+        if (node.files.route) {
+          const rel = relPath(node.files.route);
+          const epPath = formatRoutePath(node.segments, false, true);
+          fsClaim(epPath, rel);
+          discoveredEndpoints.push(epPath);
+          if (hasDyn) {
+            if (!dynamicNodes.includes(node)) dynamicNodes.push(node);
+          } else {
+            addStatic(epPath, node);
+          }
         }
       }
-      if (node.files.route) {
-        const rel = relPath(node.files.route);
-        const epPath = formatRoutePath(node.segments, false, true);
-        fsClaim(epPath, rel);
-        discoveredEndpoints.push(epPath);
-        if (hasDyn) {
-          if (!dynamicNodes.includes(node)) dynamicNodes.push(node);
-        } else {
-          addStatic(epPath, node);
-        }
-      }
+      scan = {
+        root: absRoot,
+        routesDir: found.dir,
+        trailingSlash,
+        basePath,
+        treeVersion: options.treeVersion ?? -1,
+        rootNode,
+        allNodes,
+        nodeOrder,
+        nodeParent,
+        discoveredPaths,
+        discoveredEndpoints,
+        allFiles,
+        staticNodes,
+        dynamicNodes,
+        pendingTemplate,
+      };
     }
+    const { discoveredPaths, discoveredEndpoints, staticNodes, dynamicNodes, pendingTemplate } = scan;
+    const compiledNodes = new Set<DirectoryNode>();
+    let batchCursor = 0;
 
     const pages: Page[] = [];
     const endpoints: FileEndpoint[] = [];
@@ -1150,7 +1231,7 @@ export async function compileFileRoutes(
       const results = await Promise.all(
         nodes.map(async (n) => {
           const res = await compileSingleNode(n);
-          pendingNodes.delete(n);
+          compiledNodes.add(n);
           return res;
         }),
       );
@@ -1179,13 +1260,13 @@ export async function compileFileRoutes(
 
     const compileBatch = async (limit: number) => {
       const batch: DirectoryNode[] = [];
-      for (const n of pendingNodes) {
-        batch.push(n);
-        if (batch.length >= limit) break;
+      while (batchCursor < pendingTemplate.length && batch.length < limit) {
+        const n = pendingTemplate[batchCursor++]!;
+        if (!compiledNodes.has(n)) batch.push(n);
       }
       if (!batch.length) return { pages: [] as Page[], endpoints: [] as FileEndpoint[], done: true };
       const res = await runNodes(batch);
-      return { ...res, done: pendingNodes.size === 0 };
+      return { ...res, done: compiledNodes.size >= pendingTemplate.length };
     };
 
     const finalize = () => {
@@ -1215,8 +1296,9 @@ export async function compileFileRoutes(
       endpoints,
       modeReasons,
       manifest,
+      scan,
       lazy: {
-        remainingCount: () => pendingNodes.size,
+        remainingCount: () => pendingTemplate.length - compiledNodes.size,
         discoveredPaths,
         discoveredEndpoints,
         ensurePath,

@@ -363,7 +363,13 @@ export async function importSiteEntry(directory: string, validate = false) {
   }
 }
 
-export async function loadSite(directory: string, dev = false, priorityPaths?: ReadonlySet<string>) {
+export async function loadSite(
+  directory: string,
+  dev = false,
+  priorityPaths?: ReadonlySet<string>,
+  routeScan?: import("./routes").RouteTreeScan,
+  treeVersion?: number,
+) {
   const resolved = resolveSiteEntry(directory);
   clearLoadedCssForRoot(resolved.root);
   enableCssModuleTracking(resolved.root);
@@ -391,6 +397,8 @@ export async function loadSite(directory: string, dev = false, priorityPaths?: R
         trailingSlash: sl,
         basePath: runtime.config.basePath,
         priorityPaths,
+        routeScan,
+        treeVersion,
       });
       pages = [...fileRoutes.pages, ...pages];
     }
@@ -529,7 +537,7 @@ export async function mdHeaders(
 const transitions = "<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}</style>";
 const toSpecPattern = (basePath: string, path: string) => basePath + path.replace(/\[\[?\.\.\.\w+\]?\]|\[\w+\]/g, "*");
 
-const prefetchLinks = (
+export const prefetchLinks = (
   site: Site,
   config: ResolvedConfig,
   endpointPaths?: readonly string[],
@@ -767,6 +775,7 @@ export function headTags(
   nav?: { buildId: string; navUrl: string; params?: Record<string, string | string[]>; cacheable?: boolean },
   endpointPaths?: readonly string[],
   discoveredPaths?: readonly string[],
+  precomputedPrefetch?: string,
 ) {
   const firstJs = urls.find((url) => url.endsWith(".js"));
   const entries = new Set<string>(extraEntries);
@@ -795,7 +804,10 @@ export function headTags(
   else tags.push(...jsTags, ...styleTags);
   if (site.viewTransitions !== false) tags.push(transitions);
   if (site.prefetch !== false) {
-    const rules = prefetchLinks(site, config, endpointPaths, discoveredPaths);
+    const rules =
+      precomputedPrefetch !== undefined
+        ? precomputedPrefetch
+        : prefetchLinks(site, config, endpointPaths, discoveredPaths);
     if (rules)
       tags.push(
         `<script type="speculationrules">{"${site.prefetch === "prerender" ? "prerender" : "prefetch"}":${rules}}</script>`,
@@ -1134,6 +1146,7 @@ export async function document(
     mwMatches?: MiddlewareMatcher | null;
     endpointPaths?: readonly string[];
     discoveredPaths?: readonly string[];
+    prefetchRules?: string;
     checkDocTags?: (bodyHtml: string, pagePath: string) => void;
   },
   live?: Live,
@@ -1588,7 +1601,9 @@ export async function document(
             route.fontHead,
             route.inlineCss,
             site.prefetch,
-            site.prefetch !== false ? prefetchLinks(site, config, build?.endpointPaths, build?.discoveredPaths) : "",
+            site.prefetch !== false
+              ? (build?.prefetchRules ?? prefetchLinks(site, config, build?.endpointPaths, build?.discoveredPaths))
+              : "",
             site.viewTransitions,
             site.navigation,
             build?.nav?.navUrl,
@@ -1633,6 +1648,7 @@ export async function document(
     navHead,
     build?.endpointPaths,
     build?.discoveredPaths,
+    build?.prefetchRules,
   );
   const finish = (doc: string) => doc.replace("</head>", () => stampTags(tags.join(""), nonce) + "</head>");
   let inlineBytes = 0;

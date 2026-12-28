@@ -64,7 +64,9 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
   inputs.set(root, { children: new Set() });
 
   let changed = new Set<string>();
+  let treeVersion = 1;
   const remove = (path: string) => {
+    treeVersion++;
     inputs.get(path)?.children?.forEach(remove);
     inputs.delete(path);
     changed.add(path);
@@ -119,6 +121,7 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
         }
       }
       if ((!input.children && isDir) || (input.children && current && !isDir)) {
+        treeVersion++;
         const parent = dirname(path);
         if (parent !== path && inputs.has(parent)) changed.add(parent);
         changed.add(path);
@@ -144,6 +147,7 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
             if (isChildDir === !!inputs.get(child)?.children) continue;
             remove(child);
           }
+          treeVersion++;
           changed.add(path);
           changed.add(child);
           inputs.set(child, isChildDir ? { children: new Set() } : {});
@@ -184,6 +188,7 @@ export function inputChanges(root: string, getDistDir?: () => string, isImported
       }
     }
   };
+  poll.treeVersion = () => treeVersion;
   poll.hasHinted = () => hinted.size > 0;
   poll.fastHinted = (): Set<string> | null => {
     if (!hinted.size || inputs.size <= 1) return null;
@@ -745,6 +750,7 @@ export function devSite(
           loadedOut,
           priorityPaths: priorityPaths?.size ? priorityPaths : undefined,
           lazyOut,
+          treeVersion: poll.treeVersion(),
         });
         const {
           entry,

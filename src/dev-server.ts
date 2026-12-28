@@ -177,7 +177,7 @@ export function dev(root: string, port: number, options?: { logBuilds?: boolean;
         if (bg) runBg(bg.id, bg.complete);
         setTimeout(() => {
           if (watcher && site.sweep()) void check();
-        }, 0);
+        }, 25);
       } while (recheck);
     } finally {
       checking = false;

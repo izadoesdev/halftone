@@ -22,6 +22,7 @@ import {
   isExactLivePage,
   loadSite,
   manifestPath,
+  prefetchLinks,
   mapPool,
   NAV_BUILD_TOKEN,
   NAV_URL_TOKEN,
@@ -574,6 +575,10 @@ export const createBuildCache = () => ({
   publicFiles: new Map<string, Blob>(),
   styles: undefined as import("./styles").StyleCache | undefined,
   routeTypesKey: "",
+  routeTypesFastKey: "",
+  layoutTreeVersion: -1,
+  routeScan: undefined as import("./routes").RouteTreeScan | undefined,
+  prefetchCache: undefined as { key: string; rules: string } | undefined,
   assets: "",
   clientExports: new Map<string, { exportName: string; wantsProps?: boolean }>(),
   socialImage: undefined as Manifest["socialImage"],
@@ -607,6 +612,7 @@ export async function compile(
     loadedOut,
     priorityPaths,
     lazyOut,
+    treeVersion,
   }: {
     cache?: BuildCache;
     changed?: ReadonlySet<string>;
@@ -616,10 +622,17 @@ export async function compile(
     loadedOut?: { value?: Awaited<ReturnType<typeof loadSite>> };
     priorityPaths?: ReadonlySet<string>;
     lazyOut?: { value?: LazyBuild };
+    treeVersion?: number;
   } = {},
 ): Promise<Files> {
   const useLazy = Boolean(priorityPaths?.size && lazyOut && cache && !report);
-  const loadedSite = await loadSite(directory, !!cache, useLazy ? priorityPaths : undefined);
+  const loadedSite = await loadSite(
+    directory,
+    !!cache,
+    useLazy ? priorityPaths : undefined,
+    useLazy ? cache?.routeScan : undefined,
+    useLazy ? treeVersion : undefined,
+  );
   if (loadedOut) loadedOut.value = loadedSite;
   const {
     root,
@@ -641,20 +654,40 @@ export async function compile(
     valMod.assertEndpointMethodNames(names, file);
     if (names.length === 1 && names[0] === "default") defaultOnlyApi.push({ abs, name: file });
   });
-  const layoutEntries: string[] = [];
-  if (siteEntry) layoutEntries.push(siteEntry);
-  for (const ep of legacyEps) layoutEntries.push(resolve(ep.dir, ep.name));
-  if (routesDir) {
-    for (const f of new Bun.Glob("**/*.{tsx,ts,jsx,js}").scanSync({ cwd: routesDir }))
-      layoutEntries.push(resolve(routesDir, f));
+  const normSiteEntry = siteEntry?.replaceAll("\\", "/");
+  const changedNorm = changed ? [...changed].map((p) => p.replaceAll("\\", "/")) : [];
+  const siteEntryChanged = !changed || !normSiteEntry || changedNorm.includes(normSiteEntry);
+  const canSkipLayoutCheck =
+    Boolean(cache) &&
+    treeVersion !== undefined &&
+    treeVersion > 0 &&
+    cache!.layoutTreeVersion === treeVersion &&
+    !siteEntryChanged &&
+    defaultOnlyApi.length === 0;
+  if (!canSkipLayoutCheck) {
+    const layoutEntries: string[] = [];
+    if (siteEntry) layoutEntries.push(siteEntry);
+    for (const ep of legacyEps) layoutEntries.push(resolve(ep.dir, ep.name));
+    if (fileRoutes?.scan) {
+      for (const f of fileRoutes.scan.allFiles) layoutEntries.push(f);
+    } else if (routesDir) {
+      for (const f of new Bun.Glob("**/*.{tsx,ts,jsx,js}").scanSync({ cwd: routesDir }))
+        layoutEntries.push(resolve(routesDir, f));
+    }
+    valMod.validateProjectLayout(root, site, layoutEntries);
+    await valMod.validateDefaultOnlyApiFiles(defaultOnlyApi, layoutEntries, root);
+    if (treeVersion !== undefined && treeVersion > 0 && cache) cache.layoutTreeVersion = treeVersion;
   }
-  valMod.validateProjectLayout(root, site, layoutEntries);
-  await valMod.validateDefaultOnlyApiFiles(defaultOnlyApi, layoutEntries, root);
   const toLocalKey = (url: string) =>
     url.startsWith(config.publicAssetPrefix)
       ? config.localAssetPrefix + url.slice(config.publicAssetPrefix.length)
       : url;
   const next = cache && createBuildCache();
+  if (next && fileRoutes?.scan) {
+    next.routeScan = fileRoutes.scan;
+    cache.routeScan = fileRoutes.scan;
+  }
+  if (next && treeVersion !== undefined && treeVersion > 0) next.layoutTreeVersion = treeVersion;
   const updates = changed ? [...changed].map((p) => p.replaceAll("\\", "/")) : [];
   const allChanged =
     changed || ssrChanged
@@ -991,6 +1024,26 @@ export async function compile(
       ...legacyEps.map((e) => e.routePath),
     ],
     discoveredPaths: fileRoutes?.lazy?.discoveredPaths,
+    prefetchRules: (() => {
+      if (site.prefetch === false) return "";
+      const scan = fileRoutes?.scan;
+      if (scan && scan.treeVersion > 0 && !rawSitePages.length && !legacyEps.length) {
+        const key = `${scan.treeVersion}:${config.basePath}:${config.trailingSlash}:${String(site.prefetch ?? "")}`;
+        if (cache?.prefetchCache?.key === key) {
+          if (next) next.prefetchCache = cache.prefetchCache;
+          return cache.prefetchCache.rules;
+        }
+        const eps = fileRoutes?.lazy
+          ? fileRoutes.lazy.discoveredEndpoints
+          : (fileRoutes?.endpoints.map((e) => e.path) ?? []);
+        const rules = prefetchLinks(site, config, eps, scan.discoveredPaths);
+        const rec = { key, rules };
+        if (cache) cache.prefetchCache = rec;
+        if (next) next.prefetchCache = rec;
+        return rules;
+      }
+      return undefined;
+    })(),
     checkDocTags: valMod.checkNestedDocTags,
     scanCache,
     publicPaths: report ? new Set(files.keys()) : undefined,
@@ -1236,6 +1289,17 @@ export async function compile(
     if (routeTypesDone) return;
     routeTypesDone = true;
     if (routesDir || legacyEps.length > 0) {
+      const fastKey =
+        fileRoutes?.scan && fileRoutes.scan.treeVersion > 0 && !rawSitePages.length && !legacyEps.length
+          ? `${fileRoutes.scan.treeVersion}:${config.basePath}:${config.trailingSlash}`
+          : "";
+      if (fastKey && before?.routeTypesFastKey === fastKey) {
+        if (next) {
+          next.routeTypesKey = before.routeTypesKey;
+          next.routeTypesFastKey = fastKey;
+        }
+        return;
+      }
       const { writeRouteTypes } = await import("./typegen");
       const typePaths = [
         ...(fileRoutes?.lazy
@@ -1258,7 +1322,11 @@ export async function compile(
         await writeRouteTypes(root, typePaths, { basePath: config.basePath, trailingSlash: config.trailingSlash });
         if (cache) cache.routeTypesKey = typesKey;
       }
-      if (next) next.routeTypesKey = typesKey;
+      if (cache && fastKey) cache.routeTypesFastKey = fastKey;
+      if (next) {
+        next.routeTypesKey = typesKey;
+        next.routeTypesFastKey = fastKey;
+      }
     }
   };
   let partialNavId = "";
@@ -1959,6 +2027,10 @@ export async function compile(
         for (const [k, v] of next.markdown) cache.markdown.set(k, v);
         if (next.refresh) cache.refresh = next.refresh;
         if (next.styles) cache.styles = next.styles;
+        if (next.routeScan) cache.routeScan = next.routeScan;
+        if (next.prefetchCache) cache.prefetchCache = next.prefetchCache;
+        if (next.routeTypesFastKey) cache.routeTypesFastKey = next.routeTypesFastKey;
+        if (next.layoutTreeVersion > 0) cache.layoutTreeVersion = next.layoutTreeVersion;
       };
       if (navBuild) {
         partialNavId = Bun.randomUUIDv7().slice(-12);
