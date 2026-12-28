@@ -165,16 +165,16 @@ export async function document(
       <Islands.Provider value={rootScope.register}>
         <Deferred.Provider value={deferTo(-1)}>
           <PersonalCtx.Provider value={personalStart}>
-            {wrapLayouts(
+            {wrapLayouts({
               layouts,
               path,
-              layoutLocale,
-              view.body,
-              navRender && { ...navRender, search: live?.search, params: live?.params },
-              live?.visitor?.context ?? live?.context,
-              live?.params,
+              locale: layoutLocale,
+              body: view.body,
+              nav: navRender && { ...navRender, search: live?.search, params: live?.params },
+              context: live?.visitor?.context ?? live?.context,
+              fallbackParams: live?.params,
               page,
-            )}
+            })}
           </PersonalCtx.Provider>
         </Deferred.Provider>
       </Islands.Provider>,

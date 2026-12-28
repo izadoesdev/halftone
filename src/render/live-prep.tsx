@@ -176,15 +176,15 @@ export function renderLiveSync(
   const path = live.path;
   const vl = live.visitor?.context.locals.locale;
   const locale = typeof vl === "string" ? vl : (view.meta?.lang ?? prep.defaultLocale);
-  const content = wrapLayouts(
-    prep.layouts,
+  const content = wrapLayouts({
+    layouts: prep.layouts,
     path,
     locale,
-    view.body,
-    prep.nav && { ...prep.nav, search: live.search, params: live.params },
-    live.visitor?.context ?? live.context,
-    live.params,
-  );
+    body: view.body,
+    nav: prep.nav && { ...prep.nav, search: live.search, params: live.params },
+    context: live.visitor?.context ?? live.context,
+    fallbackParams: live.params,
+  });
   let bodyHtml: string;
   const counts = prep.counts;
   try {

@@ -217,16 +217,19 @@ export function siteLayoutIds(site: Site): Map<Layout, string> {
   return ids;
 }
 
-export function wrapLayouts(
-  layouts: Layout[],
-  path: string,
-  locale: string,
-  body: ComponentChildren,
-  nav?: NavBuild & { search?: string; params?: Record<string, string | string[]> },
-  context?: Context,
-  fallbackParams?: Record<string, string | string[]>,
-  page?: object,
-) {
+export interface WrapLayoutsOptions {
+  layouts: Layout[];
+  path: string;
+  locale: string;
+  body: ComponentChildren;
+  nav?: NavBuild & { search?: string; params?: Record<string, string | string[]> };
+  context?: Context;
+  fallbackParams?: Record<string, string | string[]>;
+  page?: object;
+}
+
+export function wrapLayouts(options: WrapLayoutsOptions) {
+  const { layouts, path, locale, body, nav, context, fallbackParams, page } = options;
   let content = body;
   for (let i = layouts.length - 1; i >= 0; i--) {
     const Wrap = layouts[i];
