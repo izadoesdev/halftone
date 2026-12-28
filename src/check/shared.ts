@@ -17,6 +17,13 @@ export interface BrowserCheckSummary {
 
 export type CheckSeverity = "error" | "warning";
 
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface CheckFinding {
   kind: string;
   severity: CheckSeverity;
@@ -30,7 +37,7 @@ export interface CheckFinding {
   state?: string;
   element?: string;
   pages?: string[];
-  moved?: { from: [number, number, number, number]; to: [number, number, number, number] };
+  moved?: { from: Rect; to: Rect };
   shot?: string;
 }
 
