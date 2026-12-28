@@ -38,7 +38,8 @@ function findChrome(): string {
 }
 
 async function getChromeBase(): Promise<string> {
-  if (chromeHttpBase) return chromeHttpBase;
+  if (chromeHttpBase && chromeProc && chromeProc.exitCode === null) return chromeHttpBase;
+  chromeHttpBase = "";
   const bin = findChrome();
   chromeProfile = mkdtempSync(join(tmpdir(), "bj-chrome-"));
   dirs.push(chromeProfile);
@@ -48,6 +49,13 @@ async function getChromeBase(): Promise<string> {
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-sync",
+      "--disable-dev-shm-usage",
       `--user-data-dir=${chromeProfile}`,
       "--remote-debugging-port=0",
       "about:blank",
