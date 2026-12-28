@@ -520,7 +520,7 @@ describe("og: burst queue (50 & 200 cards), stuck-render concurrency cap & missi
 
     // Release stuck renders -> slots are freed and subsequent requests succeed with 200
     releaseStuck();
-    await Bun.sleep(15);
+    for (let i = 0; i < 50 && running > 0; i++) await Bun.sleep(10);
     const recovered = await handler(new Request("https://example.com" + uAfter));
     expect(recovered.status).toBe(200);
     expect(peak).toBe(2);
