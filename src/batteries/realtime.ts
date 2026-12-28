@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { RedisClient } from "bun";
 import type { ComponentChildren } from "preact";
 import type { RealtimeServer } from "../index";
@@ -25,7 +26,7 @@ export type RealtimeOptions<Auth = unknown> = {
   maxMessagesPerSecond?: number;
   maxSubscriptions?: number;
   maxConnections?: number;
-  recheckMs?: number;
+  recheckMs?: number | false;
 };
 
 export type ChannelOptions<Auth, Params, Out, In> = {
@@ -114,11 +115,38 @@ type Connection = {
   strikes: number;
   inFlight: number;
   open: boolean;
+  hadAuth?: boolean;
+  bucketKey?: string;
+  authErrors?: Map<string, number>;
   request?: Request;
+};
+type SessionBucket = {
+  key: string;
+  conns: Set<Connection>;
+  req: Request;
+  timer?: Timer;
+  running: boolean;
+  errors: number;
 };
 type WsFrame = { t?: unknown; c?: unknown; s?: unknown; w?: unknown; d?: unknown };
 
+const DEFAULT_RECHECK_MS = 60_000;
+const UNAUTHORIZED_SYM = Symbol.for("bloodjet.unauthorized");
+const FORBIDDEN_SYM = Symbol.for("bloodjet.forbidden");
+const PASSIVE_READ_KEY = Symbol.for("bloodjet.passiveSessionRead");
+const passiveReadScope = ((globalThis as Record<symbol, AsyncLocalStorage<boolean> | undefined>)[PASSIVE_READ_KEY] ??=
+  new AsyncLocalStorage<boolean>());
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+function isAuthDenial(err: unknown): boolean {
+  if (err === UNAUTHORIZED_SYM || err === FORBIDDEN_SYM) return true;
+  if (err instanceof Response) return err.status === 401 || err.status === 403;
+  if (err && typeof err === "object" && "status" in err) {
+    const status = (err as { status?: unknown }).status;
+    return status === 401 || status === 403;
+  }
+  return false;
+}
 const EVENT_ID_RE = /^\d{1,20}-\d{1,20}$/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -276,6 +304,14 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
   const maxConnections = opts.maxConnections ?? 0;
   const redisPrefix = opts.redisPrefix ?? "bj:rt";
   const hasAuth = Boolean(opts.auth);
+  if (
+    opts.recheckMs !== undefined &&
+    opts.recheckMs !== false &&
+    (!Number.isFinite(opts.recheckMs) || opts.recheckMs < 0)
+  ) {
+    throw new RangeError("recheckMs must be a non-negative finite number or false");
+  }
+  const recheckMs = opts.recheckMs === false || opts.recheckMs === 0 ? 0 : (opts.recheckMs ?? DEFAULT_RECHECK_MS);
   const nodeId = Bun.randomUUIDv7();
   const epoch = String(Date.now());
   const socketTag = Symbol("bj.rt");
@@ -286,11 +322,11 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
   let serverRef: Bun.Server<unknown> | undefined;
   let redisBridge: RedisBridge | undefined;
   let redisPromise: Promise<RedisBridge> | undefined;
-  let recheckTimer: Timer | undefined;
 
   const defs: ChannelDef[] = [];
   const connections = new Set<Connection>();
   const byUser = new Map<string, Set<Connection>>();
+  const buckets = new Map<string, SessionBucket>();
   const topics = new Map<string, TopicState>();
   const sseLastId = new WeakMap<SSEStream, string>();
   const idempotency = new Map<string, { id: string; expiresAt: number }>();
@@ -513,11 +549,114 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     runHook("onLeave", entry.def.opts.onLeave, { auth: conn.auth, params: entry.params, connId: conn.id });
   }
 
+  function scheduleBucket(bucket: SessionBucket, delayMs: number) {
+    clearTimeout(bucket.timer);
+    bucket.timer = setTimeout(() => {
+      void runBucket(bucket);
+    }, delayMs);
+    bucket.timer.unref?.();
+  }
+
+  function attachBucket(conn: Connection) {
+    if (!conn.bucketKey || !conn.request) return;
+    let bucket = buckets.get(conn.bucketKey);
+    if (!bucket) {
+      bucket = { key: conn.bucketKey, conns: new Set(), req: conn.request, running: false, errors: 0 };
+      buckets.set(conn.bucketKey, bucket);
+      scheduleBucket(bucket, Math.max(1, Math.floor((0.5 + Math.random() * 0.5) * recheckMs)));
+    }
+    bucket.conns.add(conn);
+  }
+
+  function detachBucket(conn: Connection) {
+    if (!conn.bucketKey) return;
+    const bucket = buckets.get(conn.bucketKey);
+    if (!bucket) return;
+    bucket.conns.delete(conn);
+    if (!bucket.conns.size) {
+      clearTimeout(bucket.timer);
+      buckets.delete(conn.bucketKey);
+    } else if (bucket.req === conn.request) {
+      const next = bucket.conns.values().next().value;
+      if (next?.request) bucket.req = next.request;
+    }
+  }
+
+  async function runBucket(bucket: SessionBucket) {
+    if (bucket.running || !bucket.conns.size || buckets.get(bucket.key) !== bucket) return;
+    bucket.running = true;
+    try {
+      let authOutcome: { ok: true; auth: unknown } | { ok: false; close: boolean } = { ok: true, auth: undefined };
+      const needsConnAuth = (c: Connection) =>
+        c.hadAuth || [...c.channels.values()].some(({ def }) => !def.opts.public);
+      if (opts.auth && [...bucket.conns].some(needsConnAuth)) {
+        try {
+          const fresh = await passiveReadScope.run(true, () =>
+            opts.auth!(bucket.req, new Bun.CookieMap(bucket.req.headers.get("cookie") ?? "")),
+          );
+          bucket.errors = 0;
+          authOutcome = fresh == null || fresh === false ? { ok: false, close: true } : { ok: true, auth: fresh };
+        } catch (err) {
+          if (isAuthDenial(err)) {
+            authOutcome = { ok: false, close: true };
+          } else {
+            logRealtimeError("recheck", err);
+            authOutcome = { ok: false, close: ++bucket.errors >= 2 };
+          }
+        }
+      }
+      if (!authOutcome.ok) {
+        if (authOutcome.close) {
+          for (const conn of [...bucket.conns]) if (needsConnAuth(conn)) conn.close(4101, "Re-authenticate");
+        }
+        return;
+      }
+      for (const conn of [...bucket.conns]) {
+        if (!conn.open) continue;
+        if (opts.auth && authOutcome.auth !== undefined) {
+          conn.auth = authOutcome.auth;
+          const nextUid = extractUserId(authOutcome.auth);
+          if (nextUid !== conn.userId) {
+            if (conn.userId) removeFromSetMap(byUser, conn.userId, conn);
+            conn.userId = nextUid;
+            if (nextUid) addToSetMap(byUser, nextUid, conn);
+          }
+        }
+        for (const [topic, { def, params }] of [...conn.channels]) {
+          if (!def.opts.authorize) continue;
+          try {
+            const allowed = await def.opts.authorize({
+              auth: conn.auth,
+              params,
+              request: conn.request ?? fallbackRequest,
+            });
+            conn.authErrors?.delete(topic);
+            if (!allowed && conn.open) leaveChannel(conn, topic, true);
+          } catch (err) {
+            if (isAuthDenial(err)) {
+              if (conn.open) leaveChannel(conn, topic, true);
+            } else {
+              logRealtimeError("recheck", err);
+              const errs = (conn.authErrors ??= new Map());
+              const count = (errs.get(topic) ?? 0) + 1;
+              errs.set(topic, count);
+              if (count >= 2 && conn.open) leaveChannel(conn, topic, true);
+            }
+          }
+        }
+      }
+    } finally {
+      bucket.running = false;
+      if (bucket.conns.size && buckets.get(bucket.key) === bucket) scheduleBucket(bucket, recheckMs);
+    }
+  }
+
   function dropConnection(conn: Connection) {
     if (!conn.open) return;
     conn.open = false;
     conn.pendingJoins.clear();
     connections.delete(conn);
+    detachBucket(conn);
     if (conn.userId) removeFromSetMap(byUser, conn.userId, conn);
     for (const topic of [...conn.channels.keys()]) {
       leaveChannel(conn, topic);
@@ -652,6 +791,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         dropConnection(conn);
       };
       connections.add(conn);
+      attachBucket(conn);
       if (conn.userId) addToSetMap(byUser, conn.userId, conn);
       ws.send(helloFrame);
     },
@@ -705,27 +845,11 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
     attach(server) {
       serverRef = server;
       void getRedis()?.catch((error) => logRealtimeError("redis connect", error));
-      if (opts.recheckMs && opts.recheckMs > 0 && !recheckTimer) {
-        recheckTimer = setInterval(() => {
-          for (const conn of [...connections]) {
-            for (const [topic, { def, params }] of [...conn.channels]) {
-              if (!def.opts.authorize) continue;
-              const req = conn.request ?? fallbackRequest;
-              void Promise.resolve(def.opts.authorize({ auth: conn.auth, params, request: req }))
-                .then((allowed) => {
-                  if (!allowed && conn.open) leaveChannel(conn, topic, true);
-                })
-                .catch((err) => logRealtimeError("recheck", err));
-            }
-          }
-        }, opts.recheckMs);
-        recheckTimer.unref?.();
-      }
     },
 
     detach() {
-      clearInterval(recheckTimer);
-      recheckTimer = undefined;
+      for (const bucket of buckets.values()) clearTimeout(bucket.timer);
+      buckets.clear();
       for (const conn of [...connections]) {
         conn.close(1012, "Service restart");
       }
@@ -752,9 +876,14 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
       const setCookies = cookies.toSetCookieHeaders();
       const cookieHeaders = setCookies.length ? setCookies.map((v): [string, string] => ["Set-Cookie", v]) : undefined;
       const userId = extractUserId(auth);
+      const connId = Bun.randomUUIDv7();
+      const doRecheck = recheckMs > 0 && (hasAuth || defs.some((def) => Boolean(def.opts.authorize)));
+      const cookieHdr = req.headers.get("cookie") ?? "";
+      const authzHdr = req.headers.get("authorization") ?? "";
       const conn: Connection = {
-        id: Bun.randomUUIDv7(),
+        id: connId,
         auth,
+        hadAuth: auth != null,
         userId,
         channels: new Map(),
         pendingJoins: new Map(),
@@ -765,7 +894,9 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
         strikes: 0,
         inFlight: 0,
         open: true,
-        ...(opts.recheckMs ? { request: req } : {}),
+        ...(doRecheck
+          ? { request: req, bucketKey: cookieHdr || authzHdr ? `${cookieHdr}\0${authzHdr}` : `conn:${connId}` }
+          : {}),
       };
 
       if (/^websocket$/i.test(req.headers.get("upgrade") ?? "")) {
@@ -802,6 +933,7 @@ export function createRealtime<Auth = unknown>(opts: RealtimeOptions<Auth> = {})
             dropConnection(conn);
           };
           connections.add(conn);
+          attachBucket(conn);
           if (userId) addToSetMap(byUser, userId, conn);
 
           await joinChannel(

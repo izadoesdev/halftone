@@ -97,6 +97,9 @@ const STORE_FIX =
   'pass a SQLite path (e.g. "./sessions.sqlite"), a SessionStore, or ' +
   '"cookie-only-unrevocable" (sign-out cannot revoke cookies)';
 const WAIT_LOCK = new Int32Array(new SharedArrayBuffer(4));
+const PASSIVE_READ_KEY = Symbol.for("bloodjet.passiveSessionRead");
+const isPassiveRead = () =>
+  Boolean((globalThis as Record<symbol, { getStore?: () => boolean } | undefined>)[PASSIVE_READ_KEY]?.getStore?.());
 
 // Precomputed Argon2id dummy hash matching Bun.password default (m=65536, t=2, p=1) for login timing parity.
 const DUMMY_HASH =
@@ -577,7 +580,8 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
 
       const { d, exp, abs, ephemeral, keyIndex, sid } = current;
       const nextExp = Math.min(nowMs + defaultAgeMs, abs ?? Infinity);
-      let shouldRoll = defaultAgeMs - (exp - nowMs) >= updateAgeMs && nextExp > exp;
+      const passive = isPassiveRead();
+      let shouldRoll = !passive && defaultAgeMs - (exp - nowMs) >= updateAgeMs && nextExp > exp;
 
       if (shouldRoll && store && sid) {
         if (!store.touch) {
@@ -589,7 +593,7 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
 
       if (sid) markSeen(target, { key: sid.key, userId: current.userId }, cookies);
 
-      if ((shouldRoll || keyIndex > 0) && !(effective instanceof Request)) {
+      if (!passive && (shouldRoll || keyIndex > 0) && !(effective instanceof Request)) {
         const effExp = shouldRoll ? nextExp : exp;
         const cookieVal = sid
           ? signSid(sid.token)

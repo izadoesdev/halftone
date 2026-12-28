@@ -1,6 +1,6 @@
 import { skipIfNoTcpPause } from "./_platform";
 import net from "node:net";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1040,5 +1040,321 @@ export default {
 
     // @ts-expect-error parameterized channel still requires `params`
     void h(Live, { channel: room });
+  });
+});
+
+describe("bloodjet/realtime periodic auth recheck (default-on, WS+SSE, rotation recovery, outage grace, session sharing, passive idle expiry)", () => {
+  test("recheck reruns opts.auth for WS and SSE even on channels without authorize, closes revoked sessions, and shares 1 lookup per session", async () => {
+    const store = (await import("../src/batteries/session")).sqliteSessionStore(":memory:");
+    const sessions = createSession<{ userId: string }>({
+      secrets: "realtime-recheck-secret-32-bytes-minimum!!",
+      store,
+      cookie: { secure: false },
+    });
+    const c1 = new Bun.CookieMap();
+    await sessions.regenerate(c1, { userId: "alice" });
+    const ck = c1.toSetCookieHeaders()[0]!.split(";")[0]!;
+
+    let authCalls = 0;
+    const rt = createRealtime({
+      auth: (req, cookies) => {
+        authCalls++;
+        return sessions.get(req, cookies);
+      },
+      recheckMs: 50,
+    });
+    const priv = rt.channel<{ id: string }, { secret: string }>("priv:[id]", { history: 10 });
+    const s = serveRt(rt);
+    try {
+      const ws1 = openWs(s.ws, { Cookie: ck });
+      const ws2 = openWs(s.ws, { Cookie: ck });
+      await Promise.all([ws1.ready, ws2.ready]);
+      await Promise.all([ws1.nextJson(), ws2.nextJson()]);
+      ws1.ws.send(JSON.stringify({ t: "j", c: "priv:1" }));
+      ws2.ws.send(JSON.stringify({ t: "j", c: "priv:1" }));
+      expect((await ws1.nextJson()).t).toBe("ok");
+      expect((await ws2.nextJson()).t).toBe("ok");
+
+      const sseRes = await fetch(`${s.http}?channel=priv:1`, { headers: { Cookie: ck } });
+      expect(sseRes.status).toBe(200);
+      const sseReader = sseRes.body!.getReader();
+      await sseReader.read();
+
+      const callsAfterConnect = authCalls;
+      while (authCalls === callsAfterConnect) await Bun.sleep(10);
+      expect(authCalls - callsAfterConnect).toBe(1);
+
+      await sessions.revokeAll("alice");
+
+      const [cl1, cl2] = await Promise.all([ws1.onClose, ws2.onClose]);
+      expect(cl1.code).toBe(4101);
+      expect(cl2.code).toBe(4101);
+      let sseClosed = false;
+      while (true) {
+        const chunk = await sseReader.read();
+        if (chunk.done) {
+          sseClosed = true;
+          break;
+        }
+      }
+      expect(sseClosed).toBe(true);
+      await priv.publish({ id: "1" }, { secret: "MUST_NOT_LEAK" });
+    } finally {
+      s.close();
+      store.close?.();
+    }
+  });
+
+  test("rotated session auto-reconnects via client connect() with current cookie and replays missed messages with 0 loss and 0 duplicates", async () => {
+    const store = (await import("../src/batteries/session")).sqliteSessionStore(":memory:");
+    const sessions = createSession<{ userId: string }>({
+      secrets: "realtime-rotate-secret-32-bytes-minimum!!",
+      store,
+      cookie: { secure: false },
+    });
+    const c1 = new Bun.CookieMap();
+    await sessions.regenerate(c1, { userId: "bob" });
+    let activeCookie = c1.toSetCookieHeaders()[0]!.split(";")[0]!;
+
+    const rt = createRealtime({ auth: sessions.get, recheckMs: 50 });
+    const feed = rt.channel<{ id: string }, { seq: number }>("feed:[id]", { history: 20 });
+    const s = serveRt(rt);
+
+    const OrigWS = globalThis.WebSocket;
+    (globalThis as any).WebSocket = class CookieJarWS extends OrigWS {
+      constructor(url: string | URL) {
+        super(url, { headers: { Cookie: activeCookie, Origin: `http://127.0.0.1:${s.server.port}` } } as any);
+      }
+    };
+
+    try {
+      const received: number[] = [];
+      const statuses: string[] = [];
+      let revokes = 0;
+      const client = connect(s.ws, { maxDelayMs: 50, onStatus: (st) => statuses.push(st) });
+      client.join<{ seq: number }>("feed:1", {
+        rewind: 10,
+        onMessage: (d) => received.push(d.seq),
+        onRevoked: () => revokes++,
+      });
+
+      while (!statuses.includes("open")) await Bun.sleep(10);
+      await feed.publish({ id: "1" }, { seq: 1 });
+      while (!received.includes(1)) await Bun.sleep(10);
+
+      const c2 = new Bun.CookieMap(activeCookie);
+      await sessions.regenerate(c2, { userId: "bob" });
+      activeCookie = c2.toSetCookieHeaders()[0]!.split(";")[0]!;
+
+      while (!statuses.includes("reconnecting")) await Bun.sleep(10);
+      await feed.publish({ id: "1" }, { seq: 2 });
+      await feed.publish({ id: "1" }, { seq: 3 });
+
+      while (!received.includes(3)) await Bun.sleep(10);
+      await feed.publish({ id: "1" }, { seq: 4 });
+      while (!received.includes(4)) await Bun.sleep(10);
+
+      expect(revokes).toBe(0);
+      expect(received).toEqual([1, 2, 3, 4]);
+      client.close();
+    } finally {
+      globalThis.WebSocket = OrigWS;
+      s.close();
+      store.close?.();
+    }
+  });
+
+  test("transient store outage keeps connection alive on 1st error, fails closed on 2nd consecutive error, and denies immediately on 401/403 throw", async () => {
+    let mode: "ok" | "outage" | "deny401" = "ok";
+    let checks = 0;
+    const rt = createRealtime<{ id: string }>({
+      auth: (_req, cookies) => {
+        if (!cookies.get("u")) return null;
+        checks++;
+        if (mode === "outage") throw new Error("ECONNREFUSED redis");
+        if (mode === "deny401") throw Object.assign(new Error("Revoked"), { status: 401 });
+        return { id: cookies.get("u")! };
+      },
+      recheckMs: 40,
+    });
+    const ch = rt.channel<{ id: string }, { v: number }>("outage:[id]");
+    const s = serveRt(rt);
+    try {
+      const c = openWs(s.ws, { Cookie: "u=u1" });
+      await c.ready;
+      await c.nextJson();
+      c.ws.send(JSON.stringify({ t: "j", c: "outage:1" }));
+      expect((await c.nextJson()).t).toBe("ok");
+
+      const beforeOutage = checks;
+      mode = "outage";
+      while (checks === beforeOutage) await Bun.sleep(10);
+      mode = "ok";
+      await ch.publish({ id: "1" }, { v: 1 });
+      expect((await c.nextJson()).d.v).toBe(1);
+      expect(c.closed).toBeNull();
+
+      mode = "outage";
+      expect((await c.onClose).code).toBe(4101);
+
+      mode = "ok";
+      const c2 = openWs(s.ws, { Cookie: "u=u2" });
+      await c2.ready;
+      await c2.nextJson();
+      c2.ws.send(JSON.stringify({ t: "j", c: "outage:1" }));
+      expect((await c2.nextJson()).t).toBe("ok");
+      const checksBeforeDeny = checks;
+      mode = "deny401";
+      expect((await c2.onClose).code).toBe(4101);
+      expect(checks - checksBeforeDeny).toBe(1);
+    } finally {
+      s.close();
+    }
+  });
+
+  test("recheck is on by default (60s staggered), does NOT renew rolling idle sessions, and SSE recovers across rotation", async () => {
+    // 1. Default-on 60s staggered scheduling without passing recheckMs
+    const delays: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const rtDefault = createRealtime({
+      auth: (_req, cookies) => (cookies.get("u") ? { id: cookies.get("u")! } : null),
+    });
+    rtDefault.channel("priv:[id]");
+    const sDef = serveRt(rtDefault);
+    const sockets: ReturnType<typeof openWs>[] = [];
+    try {
+      (globalThis as any).setTimeout = (fn: any, ms?: number, ...args: any[]) => {
+        if (typeof ms === "number" && ms >= 30_000 && ms <= 60_000) delays.push(ms);
+        return origSetTimeout(fn, ms, ...args);
+      };
+      for (let i = 0; i < 10; i++) {
+        const c = openWs(sDef.ws, { Cookie: `u=user_${i}` });
+        await c.ready;
+        await c.nextJson();
+        sockets.push(c);
+      }
+      expect(delays.length).toBe(10);
+      expect(new Set(delays).size).toBeGreaterThan(1);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      for (const c of sockets) c.ws.close();
+      sDef.close();
+    }
+
+    // 2. Background recheck MUST NOT extend rolling session idle expiry (forgotten tab expires at maxAge!)
+    const base = new Date("2026-09-01T00:00:00Z").getTime();
+    setSystemTime(base);
+    const idleStore = (await import("../src/batteries/session")).sqliteSessionStore(":memory:");
+    const idleSessions = createSession<{ userId: string }>({
+      secrets: "realtime-idle-rolling-secret-32-bytes-min!",
+      store: idleStore,
+      maxAge: 100,
+      absoluteMaxAge: 1000,
+      rolling: true,
+      cookie: { secure: false },
+    });
+    const cIdle = new Bun.CookieMap();
+    await idleSessions.regenerate(cIdle, { userId: "idle_u" });
+    const ckIdle = cIdle.toSetCookieHeaders()[0]!.split(";")[0]!;
+    const cActive = new Bun.CookieMap();
+    await idleSessions.regenerate(cActive, { userId: "active_u" });
+    const ckActive = cActive.toSetCookieHeaders()[0]!.split(";")[0]!;
+
+    let rechecks = 0;
+    const rtIdle = createRealtime({
+      auth: (req, cookies) => {
+        rechecks++;
+        return idleSessions.get(req, cookies);
+      },
+      recheckMs: 30,
+    });
+    rtIdle.channel("idle:[id]");
+    const sIdle = serveRt(rtIdle);
+    try {
+      const wsIdle = openWs(sIdle.ws, { Cookie: ckIdle });
+      const wsActive = openWs(sIdle.ws, { Cookie: ckActive });
+      await Promise.all([wsIdle.ready, wsActive.ready]);
+      await Promise.all([wsIdle.nextJson(), wsActive.nextJson()]);
+
+      // Advance past rolling half-life (+60s): background recheck runs for both, while ONLY active_u does an HTTP request
+      setSystemTime(base + 60_000);
+      const before = rechecks;
+      while (rechecks < before + 2) await Bun.sleep(10);
+      // Real HTTP activity for active_u renews its rolling session
+      expect(
+        await idleSessions.get({ cookies: new Bun.CookieMap(ckActive), request: new Request("http://localhost/") }),
+      ).toEqual({ userId: "active_u" });
+
+      // Advance past original 100s maxAge (+110s): idle_u MUST expire and disconnect (4101); active_u MUST stay alive!
+      setSystemTime(base + 110_000);
+      expect((await wsIdle.onClose).code).toBe(4101);
+      expect(await idleSessions.get(new Request("http://localhost/", { headers: { Cookie: ckIdle } }))).toBeNull();
+      expect(wsActive.closed).toBeNull();
+      expect(await idleSessions.get(new Request("http://localhost/", { headers: { Cookie: ckActive } }))).toEqual({
+        userId: "active_u",
+      });
+      wsActive.ws.close();
+    } finally {
+      setSystemTime();
+      sIdle.close();
+      idleStore.close?.();
+    }
+
+    // 3. SSE rotated session closes cleanly (no revoked event) so EventSource reconnects with Last-Event-ID + new cookie
+    const store = (await import("../src/batteries/session")).sqliteSessionStore(":memory:");
+    const sessions = createSession<{ userId: string }>({
+      secrets: "realtime-sse-rotate-secret-32-bytes-min!!",
+      store,
+      cookie: { secure: false },
+    });
+    const c1 = new Bun.CookieMap();
+    await sessions.regenerate(c1, { userId: "carol" });
+    const ck1 = c1.toSetCookieHeaders()[0]!.split(";")[0]!;
+
+    const rtSse = createRealtime({ auth: sessions.get, recheckMs: 50 });
+    const ch = rtSse.channel<{ id: string }, { seq: number }>("sse:[id]", { history: 20 });
+    const sSse = serveRt(rtSse);
+    try {
+      const res1 = await fetch(`${sSse.http}?channel=sse:1&rewind=5`, { headers: { Cookie: ck1 } });
+      expect(res1.status).toBe(200);
+      const rd1 = res1.body!.getReader();
+      const dec = new TextDecoder();
+      await ch.publish({ id: "1" }, { seq: 1 });
+      let buf1 = "";
+      while (!buf1.includes('"seq":1')) buf1 += dec.decode((await rd1.read()).value);
+      const lastId = [...buf1.matchAll(/id: ([^\n]+)/g)].at(-1)![1]!;
+
+      const c2 = new Bun.CookieMap(ck1);
+      await sessions.regenerate(c2, { userId: "carol" });
+      const ck2 = c2.toSetCookieHeaders()[0]!.split(";")[0]!;
+
+      while (true) {
+        const chunk = await rd1.read();
+        if (chunk.done) break;
+        buf1 += dec.decode(chunk.value);
+      }
+      expect(buf1).not.toContain("event: revoked");
+
+      await ch.publish({ id: "1" }, { seq: 2 });
+      await ch.publish({ id: "1" }, { seq: 3 });
+
+      const ac = new AbortController();
+      const res2 = await fetch(`${sSse.http}?channel=sse:1`, {
+        headers: { Cookie: ck2, "Last-Event-ID": lastId },
+        signal: ac.signal,
+      });
+      expect(res2.status).toBe(200);
+      const rd2 = res2.body!.getReader();
+      let buf2 = "";
+      while (!buf2.includes('"seq":3')) buf2 += dec.decode((await rd2.read()).value);
+      expect(buf2).not.toContain('"seq":1');
+      expect(buf2).toContain('"seq":2');
+      expect(buf2).toContain('"seq":3');
+      await rd2.cancel();
+      ac.abort();
+    } finally {
+      sSse.close();
+      store.close?.();
+    }
   });
 });
