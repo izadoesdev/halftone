@@ -1,4 +1,31 @@
 import { PageContext } from "../core/page-context";
+
+class PersonalPageContext extends PageContext {
+  #visitor: Context;
+  #cookies?: Bun.CookieMap;
+
+  constructor(request: Request, visitor: Context) {
+    super(request, visitor.params, undefined, undefined, visitor.result);
+    if (visitor.draft !== undefined) this.draft = visitor.draft;
+    this.#visitor = visitor;
+  }
+
+  override get cookies(): Bun.CookieMap {
+    return (this.#cookies ??= createReadOnlyCookies(this.#visitor.cookies));
+  }
+
+  override get locals(): Record<string, unknown> {
+    return this.#visitor.locals;
+  }
+
+  override get log() {
+    return this.#visitor.log;
+  }
+
+  override get client() {
+    return this.#visitor.client!;
+  }
+}
 /** @jsxImportSource preact */
 import type { ComponentChildren, VNode } from "preact";
 import type { Parts } from "../http/delivery";
@@ -130,18 +157,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
     const isSoftNav = request.headers.get("x-bloodjet-nav") === "1";
     const visitorSeen = new Set<string>(shellUrls);
 
-    const personalBase = Object.create(PageContext.prototype) as Record<string, unknown>;
-    personalBase.request = request;
-    personalBase.params = visitorCtx.params;
-    personalBase.searchParams = visitorCtx.searchParams;
-    if (visitorCtx.result !== undefined) personalBase.result = visitorCtx.result;
-    if (visitorCtx.draft !== undefined) personalBase.draft = visitorCtx.draft;
-    const safeContext = Object.defineProperties(personalBase, {
-      cookies: { get: () => createReadOnlyCookies(visitorCtx.cookies) },
-      locals: { get: () => visitorCtx.locals },
-      log: { get: () => visitorCtx.log },
-      client: { get: () => visitorCtx.client },
-    }) as unknown as Context;
+    const safeContext: Context = new PersonalPageContext(request, visitorCtx);
 
     const runSlot = (slot: PersonalSlot): LatePart | Promise<LatePart> => {
       const bagId = `P${slot.id}`;

@@ -184,7 +184,7 @@ export class ReqScope implements RequestContext, RequestScope {
     this._server = server;
     this._rawRequest = rawRequest;
     this._observability = observability;
-    this.value = new LivePageContext(request, params, this) as unknown as Context;
+    this.value = new LivePageContext(request, params, this);
   }
 
   get params(): Params {

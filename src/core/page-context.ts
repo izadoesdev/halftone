@@ -1,5 +1,6 @@
 import { jsx } from "preact/jsx-runtime";
-import { noLog } from "./constants";
+import type { Context } from "../index";
+import { noLog, type RequestLogger } from "./constants";
 import type { ClientInfo } from "./request-scope";
 import { resolveDevSearchParams } from "./unlisted-query";
 
@@ -38,7 +39,7 @@ function parseSearchParams(url: string): Record<string, string | string[]> {
 }
 
 /** Public context passed to visitor, shared (revalidate), and build-time page renders. */
-export class PageContext {
+export class PageContext implements Context {
   declare request: Request;
   declare params: Record<string, string>;
   declare searchParams: Record<string, string | string[] | undefined>;
@@ -46,7 +47,7 @@ export class PageContext {
   declare draft?: boolean;
   #sharedPath?: string;
   #buildPath?: string;
-  #logFn?: () => unknown;
+  #logFn?: () => RequestLogger;
   #cookies?: Bun.CookieMap;
   #locals?: Record<string, unknown>;
 
@@ -54,7 +55,7 @@ export class PageContext {
     request: Request,
     params: Record<string, string | string[]> = EMPTY_PARAMS,
     sharedPath?: string,
-    logFn?: () => unknown,
+    logFn?: () => RequestLogger,
     result?: unknown,
     buildPath?: string,
   ) {
@@ -78,7 +79,7 @@ export class PageContext {
     return this.#sharedPath ? EMPTY_LOCALS : (this.#locals ??= {});
   }
 
-  get log(): unknown {
+  get log(): RequestLogger {
     return this.#logFn?.() ?? noLog;
   }
 
@@ -100,7 +101,7 @@ for (const key of ["headers", "url", "method", "formData", "json", "text"]) {
 
 export interface ViewOptions {
   component: unknown;
-  context?: object;
+  context?: Context;
   page?: object;
   path?: string;
   locale?: string;
@@ -120,9 +121,9 @@ class ViewProps {
   declare error?: unknown;
   declare result?: unknown;
   declare draft?: boolean;
-  #context?: PageContext;
+  #context?: Context;
 
-  constructor(context: PageContext | undefined, options: ViewOptions) {
+  constructor(context: Context | undefined, options: ViewOptions) {
     this.#context = context;
     if (context) {
       this.request = context.request;
@@ -158,8 +159,6 @@ class ViewProps {
 }
 
 export function renderView(options: ViewOptions) {
-  const context = (options.context ?? (options.page ? pageContexts.get(options.page) : undefined)) as
-    | PageContext
-    | undefined;
+  const context = options.context ?? (options.page ? pageContexts.get(options.page) : undefined);
   return jsx(options.component as never, new ViewProps(context, options) as never);
 }

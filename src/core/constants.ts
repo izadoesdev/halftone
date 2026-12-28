@@ -11,8 +11,17 @@ export const assetPrefix = "/_bloodjet/";
 export const manifestPath = "/.bloodjet";
 export const devScript = assetPrefix + "dev.js";
 export const errorPages = new Set(["/401", "/403", "/404", "/500"]);
+export type RequestLogger = {
+  set(context: Record<string, unknown>): void;
+  error(err: Error | string, context?: Record<string, unknown>): void;
+  audit?(info: Record<string, unknown>): void;
+  fork?(label: string, fn: () => unknown): Promise<void>;
+  getContext(): Record<string, unknown>;
+  emit(overrides?: Record<string, unknown>): unknown;
+  [key: string]: unknown;
+};
 const noop = () => {};
-export const noLog = Object.freeze({
+export const noLog: RequestLogger = Object.freeze({
   set: noop,
   error: noop,
   audit: noop,

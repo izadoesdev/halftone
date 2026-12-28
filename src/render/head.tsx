@@ -223,7 +223,7 @@ export function wrapLayouts(
   locale: string,
   body: ComponentChildren,
   nav?: NavBuild & { search?: string; params?: Record<string, string | string[]> },
-  context?: object,
+  context?: Context,
   fallbackParams?: Record<string, string | string[]>,
   page?: object,
 ) {

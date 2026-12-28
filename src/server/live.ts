@@ -526,7 +526,7 @@ const anonymousCtx = (env: PageEnv, request: Request, params: Params, result?: u
     env.page.path,
     env.obs ? () => env.obs!.getLogger() : undefined,
     result,
-  ) as unknown as Context;
+  );
 
 const jsonRes = (body: unknown, status = 200) => Response.json(body, { status, headers: NO_STORE });
 

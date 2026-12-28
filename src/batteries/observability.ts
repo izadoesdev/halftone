@@ -116,15 +116,8 @@ type RequestScopeState = {
 export type ErrorSource = "page" | "stream" | "action" | "api" | "middleware" | "job" | "revalidate" | "process";
 export type RenderKind = "static" | "live" | "shared" | "api" | "redirect" | "error";
 export type CacheState = "hit" | "miss" | "stale";
-export type RequestLogger = {
-  set(context: JsonRecord): void;
-  error(err: Error | string, context?: JsonRecord): void;
-  audit?(info: JsonRecord): void;
-  fork?(label: string, fn: () => unknown): Promise<void>;
-  getContext(): JsonRecord;
-  emit(overrides?: JsonRecord): unknown;
-  [key: string]: unknown;
-};
+import type { RequestLogger } from "../core/constants";
+export type { RequestLogger };
 export type ErrorContext = {
   source: ErrorSource;
   requestId?: string;

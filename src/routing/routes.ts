@@ -370,7 +370,7 @@ function rankSegments(segments: readonly RouteSegment[]): string {
     .join("\0");
 }
 
-const buildContextFor = (path: string, params?: Record<string, string | string[]>) =>
+const buildContextFor = (path: string, params?: Record<string, string | string[]>): PageContext =>
   new PageContext(
     new Request("http://bloodjet.local" + encodeURI(path)),
     params,
@@ -378,7 +378,7 @@ const buildContextFor = (path: string, params?: Record<string, string | string[]
     undefined,
     undefined,
     path,
-  ) as unknown as Context;
+  );
 
 function makeStatusView(component: BoundaryComponent, status: number, context: Context): View {
   return {
@@ -498,7 +498,7 @@ function createStaticPage(
   path: string,
   mod: PageModule,
   reply: unknown,
-  meta: { context: Context; layout: Page["layout"]; sourceFiles?: readonly string[] },
+  meta: { context: PageContext; layout: Page["layout"]; sourceFiles?: readonly string[] },
 ): Page {
   const { context, layout, sourceFiles } = meta;
   const view = isViewObject(reply) ? reply : undefined;
@@ -516,7 +516,7 @@ function createStaticPage(
     body: view ? view.body : (reply as ComponentChildren),
   };
   if (sourceFiles) pageSources.set(page, sourceFiles);
-  pageContexts.set(page, context as unknown as PageContext);
+  pageContexts.set(page, context);
   return page;
 }
 
