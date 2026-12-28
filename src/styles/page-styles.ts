@@ -65,7 +65,7 @@ export function darkModeHead(option?: DarkModeOption, withToggle = false): strin
     `g=()=>{try{return localStorage.getItem(k)||u}catch{return u}},${tgl}` +
     `a=v=>{x=v==="dark"||(v!=="light"&&m.matches);${apply};` +
     `d.style.colorScheme=x?"dark":"light"${withToggle ? ";p()" : ""}},` +
-    `s=v=>{try{v==="system"?localStorage.removeItem(k):localStorage.setItem(k,v)}catch{}a(v)};` +
+    `s=v=>{try{v===u?localStorage.removeItem(k):localStorage.setItem(k,v)}catch{}a(v)};` +
     `a(g());m.addEventListener("change",()=>{g()==="system"&&a("system")});` +
     `addEventListener("storage",e=>{(!e.key||e.key===k)&&a(g())});${ev}` +
     `window.__bloodjetTheme={attr:${attr},get:g,set:s${withToggle ? ",toggle:t" : ""}}})()`;

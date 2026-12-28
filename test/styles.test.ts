@@ -1904,4 +1904,42 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
     expect(ar!.alt?.locals).toEqual(["DejaVu Sans"]);
     expect(Number.parseFloat(ar!.alt!.metrics.sizeAdjust)).toBeLessThan(100);
   });
+
+  test("darkModeHead persists 'system' when defaultTheme is 'dark' and clears storage on default", async () => {
+    const { darkModeHead } = await import("../src/styles/page-styles");
+    const html = darkModeHead({ mode: "class", defaultTheme: "dark", storageKey: "ui-theme" });
+    const m = /<script>([\s\S]+)<\/script>/.exec(html);
+    expect(m).not.toBeNull();
+    const store = new Map<string, string>();
+    const classes = new Set<string>();
+    const doc = {
+      documentElement: {
+        classList: { toggle: (c: string, on: boolean) => (on ? classes.add(c) : classes.delete(c)) },
+        style: { colorScheme: "" },
+      },
+    };
+    const win: Record<string, unknown> = {};
+    const run = new Function("document", "window", "localStorage", "matchMedia", "addEventListener", m![1]!);
+    run(
+      doc,
+      win,
+      {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+      () => ({ matches: false, addEventListener: () => {} }),
+      () => {},
+    );
+    const api = win.__bloodjetTheme as { get: () => string; set: (v: string) => void };
+    expect(api.get()).toBe("dark");
+    expect(classes.has("dark")).toBe(true);
+    api.set("system");
+    expect(store.get("ui-theme")).toBe("system");
+    expect(api.get()).toBe("system");
+    expect(classes.has("dark")).toBe(false);
+    api.set("dark");
+    expect(store.has("ui-theme")).toBe(false);
+    expect(api.get()).toBe("dark");
+  });
 });
