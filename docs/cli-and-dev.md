@@ -1,36 +1,26 @@
 # CLI & Dev MCP
 
-Use the Bloodjet command line to run, build and check your site. Check a fresh build before publishing to catch broken links and missing page metadata.
-
-## Run an example
-
-In a starter project, build the site and check the generated files.
+Run, build, serve, and check a Bloodjet site from the CLI or the dev MCP endpoint.
 
 ```sh
+bun run check
 bun run build
-bun run bloodjet check
 ```
-
-The first command writes `dist/`. The second reports problems in that directory.
 
 ## Commands
 
-All commands are non-interactive, require Bun 1.5.0+, and support `--json` with deterministic exit codes (`0` success, `1` failure, `2` usage/IO error) and stable `reason` codes on failure.
+Requires Bun 1.5.0+. Every command is non-interactive, supports `--json`, and exits `0` (ok), `1` (failed), or `2` (usage/IO error).
 
-- `bloodjet init [dir] [--agents] [--json]` — scaffold a new site (or `--agents` to add `AGENTS.md` + `CLAUDE.md` without overwriting existing files).
-- `bloodjet dev [dir] [--port N]` — live-reloading dev server on `127.0.0.1:4381` (override with `PORT` or `--port`; includes dev-only `/_bloodjet/mcp` and browser error forwarding).
-- `bloodjet build [dir] [--fast] [--json]` — build static HTML, Markdown twins, sitemaps, `llms.txt`, and precompressed assets to `dist/`.
-- `bloodjet start [dir] [--port N] [--engine bun|blood]` — serve `dist/` in production (`/_bloodjet/mcp` is never mounted; `WORKERS=N|max` on Linux).
-- `bloodjet check [dir] [--json] [--fail-on error|warning|none]` — audit `dist/` for SEO, broken links/anchors, canonicals, redirect chains, orphans, headings, lang, JSON-LD, social images, and hreflang.
-- `bloodjet indexnow [dir] --key <key> [--dry-run] [--json]` — opt-in IndexNow URL submission.
+| Command | Purpose |
+| --- | --- |
+| `bloodjet init [dir]` | Scaffold starter (`--agents` adds `AGENTS.md` and `CLAUDE.md` without overwriting). |
+| `bloodjet dev [dir]` | Live-reload server on `127.0.0.1:4381` (`PORT` / `--port`), dev MCP at `/_bloodjet/mcp`, browser error forwarding. |
+| `bloodjet check [dir]` | Build, type-check, and audit links, anchors, SEO, headings, canonicals, JSON-LD, and hreflang (`--fail-on error\|warning\|none`). |
+| `bloodjet build [dir]` | Write `dist/` (`--target static\|server\|docker\|binary\|vercel`, `--fast`). |
+| `bloodjet start [dir]` | Serve `dist/` (`PORT`, `HOST`, `WORKERS=N\|max` on Linux, `--engine bun\|blood`). Never mounts `/_bloodjet/mcp`. |
+| `bloodjet typegen [dir]` | Write `.bloodjet/routes.d.ts` without building. |
+| `bloodjet indexnow [dir]` | Submit URLs to IndexNow (`--key <key>`, `--dry-run`). |
 
-## Dev-Only MCP (`/_bloodjet/mcp`)
+## Dev MCP (`/_bloodjet/mcp`)
 
-While `bloodjet dev` is running, POST JSON-RPC 2.0 requests (MCP `2026-07-28` / `2025-11-25` / `2025-06-18`, loopback `Host` and `Origin` enforced) to `http://127.0.0.1:4381/_bloodjet/mcp`:
-
-- `list_routes` — static/live/shared pages, API endpoints, redirects/rewrites.
-- `get_errors` — current build and recent runtime errors (including forwarded browser errors) with file/line/column positions.
-- `get_page_weights` — HTML, Markdown, and initial JS bytes per page.
-- `get_recent_requests` — last 50 dev requests (redacting auth/cookies).
-- `lookup_docs` — search/read this installed package's `docs/*.md`.
-- `run_seo_check` — run `bloodjet check` on the live dev build.
+While `bloodjet dev` runs, `POST http://127.0.0.1:4381/_bloodjet/mcp` accepts loopback JSON-RPC 2.0 calls: `list_routes`, `get_errors`, `get_page_weights`, `get_recent_requests`, `lookup_docs`, `run_seo_check`.

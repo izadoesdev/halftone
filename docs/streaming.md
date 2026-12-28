@@ -1,30 +1,24 @@
 # Streaming
 
-Send the first part of a page while the server prepares a slower section. Use streaming when a reader can start reading before a query finishes.
-
-## Run an example
-
-Replace `site.tsx` in a fresh starter and run `bun run dev`.
+Stream slow async sections while sending the page shell immediately using `<Defer>`.
 
 ```tsx
-import { Defer } from "bloodjet";
+import { Defer, type Site } from "bloodjet";
 
-async function loadShows() {
-  await Bun.sleep(300);
-  return <article>Amman</article>;
-}
 export default {
   pages: [{
     path: "/",
-    render: () => <Defer fallback={<p>Loading…</p>}>
-      {loadShows}
-    </Defer>,
+    render: () => (
+      <Defer fallback={<p>Loading…</p>} error={<p>Unavailable</p>}>
+        {async (signal) => { await Bun.sleep(200); return signal.aborted ? null : <article>Amman</article>; }}
+      </Defer>
+    ),
   }],
-};
+} satisfies Site;
 ```
 
-Open `/` to see the loading message while the server waits. The article arrives later in the same response.
-
-## When the request ends
-
-`Defer` takes a function that receives an abort signal. Pass it to `fetch` to stop work if the reader leaves. Use `Defer` inside a page, outside islands.
+| Option | Behavior |
+| --- | --- |
+| `children` | Async function `(signal: AbortSignal) => ComponentChildren` (not a JSX element). Pass `signal` to `fetch()` to cancel on disconnect. |
+| `fallback` / `error` | Shown while pending or if the loader throws. |
+| Scope | Use on live pages outside `island()`. Set `Page.loading` to stream a fallback while `Page.render` awaits. |
