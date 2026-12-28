@@ -409,7 +409,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
     ...readdirSync(join(repoRoot, "docs"))
       .filter((f) => f.endsWith(".md"))
       .sort()
-      .map((f) => join("docs", f)),
+      .map((f) => `docs/${f}`),
   ];
 
   const invalidSpecErrors: string[] = [];
