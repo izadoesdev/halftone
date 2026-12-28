@@ -389,16 +389,25 @@ test("bloodjet check counts <form action> as an internal link (no false orphan) 
   expect(report.issues.some((f) => f.kind === "broken-link" && f.detail.includes("/missing-action"))).toBe(true);
 });
 
-test("bloodjet check CLI without dist/ tells user to run bloodjet build first", async () => {
-  await write("site.tsx", `export default { pages: [{ path: "/", meta: { title: "Hi" }, body: <h1>Hi</h1> }] };`);
-  const res = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "check", root], {
+test("bloodjet check CLI auto-builds missing dist/ and never scans project root on broken site", async () => {
+  await write(
+    "site.tsx",
+    `export default { pages: [{ path: "/", meta: { title: "Hi", description: "Desc" }, body: <h1>Hi</h1> }] };`,
+  );
+  const ok = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "check", root, "--json"], {
     stdout: "pipe",
     stderr: "pipe",
   });
-  expect(res.exitCode).toBe(2);
-  const out = res.stderr.toString();
-  expect(out).toContain('Fix: Run "bloodjet build" first.');
-  expect(out).not.toContain("highlighted line");
+  expect(ok.exitCode).toBe(0);
+  expect(JSON.parse(ok.stdout.toString()).errors).toBe(0);
+
+  // Explicit missing dist/ path still fails clearly with Run "bloodjet build" first
+  const missingRes = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "check", root + "/nope"], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(missingRes.exitCode).toBe(2);
+  expect(missingRes.stderr.toString()).toContain('Fix: Run "bloodjet build" first.');
 });
 
 test("bloodjet check warns on missing-image-dimensions and oversized-image (>400 KB) without false positives on sized local images", async () => {

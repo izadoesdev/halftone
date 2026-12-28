@@ -1,7 +1,9 @@
 /** Built-output SEO and static-site integrity auditor (`bloodjet check`). */
 import { existsSync } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
-import { join, posix, relative, resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { lstat, mkdir, readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, posix, relative, resolve } from "node:path";
 import { probeImageFile } from "./images";
 import type { Site } from "./index";
 import { loadSite } from "./render";
@@ -27,6 +29,7 @@ export interface CheckOptions {
   maxAssetBytes?: number;
   maxTransferBytes?: number;
   failOn?: "error" | "warning" | "none";
+  distDir?: string;
 }
 
 export interface CheckReport {
@@ -527,14 +530,17 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     sourceFile = loaded.entry ? relative(root, loaded.entry) || "site.tsx" : "routes";
     site = loaded.site;
     trailingSlash = loaded.config.trailingSlash;
-    distDir = resolve(root, loaded.config.distDir);
+    distDir = options.distDir ? resolve(options.distDir) : resolve(root, loaded.config.distDir);
     endpointPatterns = [
       ...(loaded.fileRoutes?.endpoints.map((ep) => ep.path) ?? []),
       ...scanEndpoints(loaded.root, loaded.srcDir).map((ep) => ep.routePath),
     ];
   } catch {
     const sub = join(root, "dist");
-    if ((await lstat(sub).catch(() => null))?.isDirectory()) distDir = sub;
+    const isProj = ["site.tsx", "src/site.tsx", "routes", "src/routes", "package.json"].some((f) =>
+      existsSync(join(root, f)),
+    );
+    if (isProj || (await lstat(sub).catch(() => null))?.isDirectory()) distDir = sub;
   }
 
   if (!(await lstat(distDir).catch(() => null))?.isDirectory()) {
@@ -670,6 +676,15 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
 
   const incoming = new Map<string, number>();
   const isRelativeNoOrigin = (url: string) => !origin && url.startsWith("/") && !url.startsWith("//");
+  const liveExactPaths = new Set((site?.pages ?? []).filter((p) => p.render && p.path !== "/").map((p) => p.path));
+  const siteLangs = new Set(pages.flatMap((p) => p.hreflangs.map((h) => h.code.toLowerCase())));
+  const isLocaleSwitch = (p: string) => {
+    if (!site?.middleware || !siteLangs.size) return false;
+    const m = /^\/([a-z]{2,3}(?:-[a-z0-9]{2,8})*)(\/.*)?$/i.exec(p);
+    if (!m || !siteLangs.has(m[1].toLowerCase())) return false;
+    const rest = m[2] || "/";
+    return Boolean(findPage(rest) || files.has(rest.endsWith("/") ? rest + "index.html" : rest + "/index.html"));
+  };
 
   for (const page of pages) {
     issues.push(...page.issues);
@@ -699,7 +714,11 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
         !!target ||
         isFile(targetPath) ||
         (ref.kind === "link" &&
-          (redirectFroms.has(targetPath) || hasLiveMd(targetPath) || dynamicRoutes.some((re) => re.test(targetPath))));
+          (redirectFroms.has(targetPath) ||
+            hasLiveMd(targetPath) ||
+            isLocaleSwitch(targetPath) ||
+            liveExactPaths.has(targetPath) ||
+            dynamicRoutes.some((re) => re.test(targetPath))));
 
       if (!exists) {
         const kind = ref.kind === "link" ? "broken-link" : "missing-asset";
@@ -781,7 +800,11 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
               `Canonical "${canonical.href}" missing`,
               "Point meta.canonical to an existing route.",
             );
-          } else if (parsed.pathname !== "/" && trailingSlash !== parsed.pathname.endsWith("/")) {
+          } else if (
+            parsed.pathname !== "/" &&
+            !liveExactPaths.has(stripBase(parsed.pathname)) &&
+            trailingSlash !== parsed.pathname.endsWith("/")
+          ) {
             push(
               "bad-canonical",
               "warning",
@@ -1213,12 +1236,72 @@ export async function runCheckCli(rawArgs: string[]) {
     }
   }
 
-  const report = await auditSite(target, {
-    maxHtmlBytes: maxHtml,
-    maxAssetBytes: maxAsset,
-    maxTransferBytes: maxTransfer,
-    failOn,
-  });
+  const absTarget = resolve(target);
+  const isProject = ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((f) => existsSync(join(absTarget, f)));
+  const typeIssues: CheckFinding[] = [];
+  let tmpDist: string | undefined;
+  try {
+    if (isProject) {
+      const files = await (await import("./build")).compile(absTarget);
+      tmpDist = mkdtempSync(join(tmpdir(), "bj-check-"));
+      await Promise.all(
+        [...files.entries()].map(async ([rel, blob]) => {
+          const out = join(tmpDist!, rel);
+          await mkdir(dirname(out), { recursive: true });
+          await Bun.write(out, blob);
+        }),
+      );
+      if (existsSync(join(absTarget, "tsconfig.json"))) {
+        const tc = Bun.spawnSync([process.execPath, "check", "--no-script", "--no-pretty"], {
+          cwd: absTarget,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        if (tc.exitCode !== 0) {
+          const text = (tc.stdout.toString() + "\n" + tc.stderr.toString()).trim();
+          for (const row of text.split("\n")) {
+            const m = /^([^\s(]+)\((\d+),\d+\):\s*error\s+(TS\d+:\s*.+)$/.exec(row.trim());
+            if (m)
+              typeIssues.push({
+                kind: "type-error",
+                severity: "error",
+                page: "/",
+                file: m[1],
+                sourceFile: m[1],
+                line: Number(m[2]),
+                detail: m[3],
+                fix: "Fix the TypeScript error.",
+              });
+          }
+          if (!typeIssues.length)
+            typeIssues.push({
+              kind: "type-error",
+              severity: "error",
+              page: "/",
+              file: "tsconfig.json",
+              sourceFile: "tsconfig.json",
+              line: 1,
+              detail: text.split("\n")[0] || "bun check failed",
+              fix: "Fix the TypeScript error.",
+            });
+        }
+      }
+    }
+    var report = await auditSite(target, {
+      maxHtmlBytes: maxHtml,
+      maxAssetBytes: maxAsset,
+      maxTransferBytes: maxTransfer,
+      failOn,
+      distDir: tmpDist,
+    });
+  } finally {
+    if (tmpDist) rmSync(tmpDist, { recursive: true, force: true });
+  }
+  if (typeIssues.length) {
+    report.issues.unshift(...typeIssues);
+    report.errors += typeIssues.length;
+    report.issues_count += typeIssues.length;
+  }
 
   if (json) {
     console.log(JSON.stringify(report));
