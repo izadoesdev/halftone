@@ -2,7 +2,7 @@ import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { hash } from "../core/cache";
 import { timingSafeEqual } from "../core/crypto";
-import { decodeEntities } from "../core/markdown";
+import { decodeEntities } from "../seo/markdown";
 import {
   fetchPublicUrl,
   isPrivateIp,
