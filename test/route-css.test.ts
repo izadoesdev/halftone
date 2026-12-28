@@ -7,7 +7,7 @@ import { dev } from "../src/dev-server";
 import { start } from "../src/serve";
 import { createPageStyles, createStyleCache } from "../src/styles";
 import { launchChrome } from "./_chrome";
-import { CHROMIUM_BIN, linkDirSync, skipIfNoChromium } from "./_platform";
+import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium } from "./_platform";
 
 const REPO = resolve(import.meta.dir, "..");
 const tempDirs: string[] = [];
@@ -79,9 +79,9 @@ async function waitFor<T>(fn: () => Promise<T | false>, timeoutMs = 6000): Promi
   throw new Error(`Timed out after ${timeoutMs}ms`);
 }
 
-afterEach(() => {
+afterEach(async () => {
   while (tempDirs.length) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    await rmSafe(tempDirs.pop()!);
   }
 });
 
