@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { compile, publish } from "../src/build";
 import { auditSite } from "../src/check";
@@ -8,6 +8,7 @@ import { organization, person, profilePage, ref, webSite } from "../src/jsonld";
 import { createMcpHandler, defineTool } from "../src/mcp";
 import { resolveMetadata } from "../src/seo";
 import { start } from "../src/serve";
+import { linkDirSync, rmSafe } from "./_platform";
 
 const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
 const dirs: string[] = [];
@@ -16,7 +17,7 @@ function makeProject(name: string, siteTsx: string) {
   const dir = resolve(import.meta.dir, `.prof-${name}-${Bun.randomUUIDv7()}`);
   dirs.push(dir);
   mkdirSync(dir, { recursive: true });
-  symlinkSync(repoRoot + "/node_modules", dir + "/node_modules");
+  linkDirSync(repoRoot + "/node_modules", dir + "/node_modules");
   writeFileSync(dir + "/package.json", JSON.stringify({ name: "t", private: true, type: "module" }));
   writeFileSync(
     dir + "/tsconfig.json",
@@ -43,8 +44,8 @@ function makeProject(name: string, siteTsx: string) {
   return dir;
 }
 
-afterAll(() => {
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+afterAll(async () => {
+  for (const d of dirs) await rmSafe(d);
 });
 
 function metaContent(html: string, attr: string, key: string): string | null {
@@ -64,7 +65,7 @@ test("docs/seo-and-agents.md code samples compile, run, and pass bloodjet check 
   expect(doc).toContain("https://www.izadoesdev.com/about");
   expect(doc).toContain("token: Bun.env.MCP_TOKEN");
   expect(doc).not.toContain("Bearer ${Bun.env.MCP_TOKEN}");
-  const blocks = [...doc.matchAll(/```(tsx|ts)\n([\s\S]*?)```/g)];
+  const blocks = [...doc.matchAll(/```(tsx|ts)\r?\n([\s\S]*?)```/g)];
   expect(blocks.length).toBe(2);
 
   // 1. Build & audit the main personal-site example directly from the doc
