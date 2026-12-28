@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { devSite } from "../src/dev";
-import { dev } from "../src/dev-server";
+import { devSite } from "../src/dev/dev";
+import { dev } from "../src/dev/dev-server";
 import { linkDirSync, rmSafe } from "./_platform";
 
 test("lazy routes/: only imports open route on priority pass, surfaces unopened route errors (bad export, throw, clash, unused) and clears on fix", async () => {

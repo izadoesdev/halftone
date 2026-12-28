@@ -1,13 +1,13 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { compile, publish } from "../src/build";
-import { auditSite } from "../src/check";
-import { dev } from "../src/dev-server";
-import { organization, person, profilePage, ref, webSite } from "../src/jsonld";
-import { createMcpHandler, defineTool } from "../src/mcp";
-import { resolveMetadata } from "../src/seo";
-import { start } from "../src/serve";
+import { compile, publish } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import { dev } from "../src/dev/dev-server";
+import { organization, person, profilePage, ref, webSite } from "../src/seo/jsonld";
+import { createMcpHandler, defineTool } from "../src/batteries/mcp";
+import { resolveMetadata } from "../src/seo/seo";
+import { start } from "../src/server/serve";
 import { linkDirSync, rmSafe, CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
 
 const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
@@ -30,15 +30,15 @@ function makeProject(name: string, siteTsx: string) {
         moduleResolution: "bundler",
         paths: {
           bloodjet: [repoRoot + "/src/index.tsx"],
-          "bloodjet/seo": [repoRoot + "/src/seo-entry.ts"],
-          "bloodjet/mcp": [repoRoot + "/src/mcp.ts"],
+          "bloodjet/seo": [repoRoot + "/src/seo/seo-entry.ts"],
+          "bloodjet/mcp": [repoRoot + "/src/batteries/mcp.ts"],
         },
       },
     }),
   );
   const rewritten = siteTsx
-    .replaceAll('"bloodjet/seo"', JSON.stringify(repoRoot + "/src/seo-entry.ts"))
-    .replaceAll('"bloodjet/mcp"', JSON.stringify(repoRoot + "/src/mcp.ts"))
+    .replaceAll('"bloodjet/seo"', JSON.stringify(repoRoot + "/src/seo/seo-entry.ts"))
+    .replaceAll('"bloodjet/mcp"', JSON.stringify(repoRoot + "/src/batteries/mcp.ts"))
     .replaceAll('"bloodjet"', JSON.stringify(repoRoot + "/src/index.tsx"));
   writeFileSync(dir + "/site.tsx", rewritten);
   return dir;
@@ -125,7 +125,7 @@ test("docs/seo-and-agents.md code samples compile, run, and pass bloodjet check 
 
   // 2. Run the api/mcp.ts doc sample (using `token: Bun.env.MCP_TOKEN`) against dist/
   mkdirSync(resolve(dir, "api"), { recursive: true });
-  const mcpCode = blocks[1][2].replaceAll('"bloodjet/mcp"', JSON.stringify(repoRoot + "/src/mcp.ts"));
+  const mcpCode = blocks[1][2].replaceAll('"bloodjet/mcp"', JSON.stringify(repoRoot + "/src/batteries/mcp.ts"));
   writeFileSync(resolve(dir, "api/mcp.ts"), mcpCode);
   const prevToken = Bun.env.MCP_TOKEN;
   Bun.env.MCP_TOKEN = "doc-test-token";

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { devSite } from "../src/dev";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { devSite } from "../src/dev/dev";
 
 let root: string;
 const write = (name: string, body: string) => Bun.write(root + "/" + name, body);
@@ -177,7 +177,7 @@ test("deferred image hints stay in their template and select the same resource a
 });
 
 test("probeImageSize parses PNG, JPEG (+EXIF orientation), GIF, WebP (VP8/VP8L/VP8X), and AVIF headers", async () => {
-  const { probeImageSize } = await import("../src/images");
+  const { probeImageSize } = await import("../src/images/images");
   const { default: sharp } = await import("sharp");
 
   const png = await sharp({ create: { width: 123, height: 77, channels: 3, background: "red" } })

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 import {
   article,
   blogPosting,
@@ -21,7 +21,7 @@ import {
   softwareApplication,
   videoObject,
   webSite,
-} from "../src/seo-entry";
+} from "../src/seo/seo-entry";
 
 let root: string;
 const write = (path: string, body: string | Uint8Array) => Bun.write(root + "/" + path, body);
@@ -362,9 +362,9 @@ test("sites that do not import bloodjet/seo never load src/jsonld.ts", async () 
     [
       process.execPath,
       "-e",
-      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/jsonld.ts"))));`,
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/seo/jsonld.ts"))));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

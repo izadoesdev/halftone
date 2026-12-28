@@ -1,6 +1,6 @@
 import { link, lstat, mkdir, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
-import { randomId, timingSafeEqual } from "../shared/crypto";
+import { randomId, timingSafeEqual } from "../core/crypto";
 import { fail, UploadError } from "./uploads-inspect";
 
 export type Acl = Bun.S3Options["acl"];

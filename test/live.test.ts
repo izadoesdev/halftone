@@ -2,9 +2,9 @@ import { resolve } from "node:path";
 import { rmSafe } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -629,7 +629,7 @@ test("custom /500 page serves production errors without appearing in sitemap or 
 });
 
 test("bloodjet init scaffolds a buildable site and refuses non-empty directories", async () => {
-  const { init } = await import("../src/init");
+  const { init } = await import("../src/build/init");
   const { mkdir } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -663,7 +663,7 @@ test("bloodjet init scaffolds a buildable site and refuses non-empty directories
 }, 25_000);
 
 test("starter passes bloodjet check after adding routes/blog/page.tsx, a form, and a computed redirect", async () => {
-  const { init } = await import("../src/init");
+  const { init } = await import("../src/build/init");
   const { mkdir } = await import("node:fs/promises");
   const { linkDir } = await import("./_platform");
   const target = root + "/starter-ext";

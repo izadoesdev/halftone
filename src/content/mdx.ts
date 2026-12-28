@@ -1,6 +1,6 @@
 import { h, type ComponentType, type VNode } from "preact";
-import { renderServer } from "../ssr";
-import { tpl } from "../jsx-precompile";
+import { renderServer } from "../render/ssr";
+import { tpl } from "../core/jsx-precompile";
 import {
   computeReadingTime,
   ContentSyntaxError,

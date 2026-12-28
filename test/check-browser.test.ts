@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { publish } from "../src/build";
-import { auditSite } from "../src/check";
-import { auditSiteBrowser } from "../src/check-browser";
-import { dev } from "../src/dev-server";
+import { publish } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import { auditSiteBrowser } from "../src/check/check-browser";
+import { dev } from "../src/dev/dev-server";
 import { findChrome } from "./_chrome";
 import { IS_LINUX_CI, rmSafe } from "./_platform";
 

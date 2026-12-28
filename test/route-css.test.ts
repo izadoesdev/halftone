@@ -2,10 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { createPageStyles, createStyleCache } from "../src/styles";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { createPageStyles, createStyleCache } from "../src/styles/styles";
 import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium } from "./_platform";
 

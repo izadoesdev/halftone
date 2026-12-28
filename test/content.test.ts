@@ -3,8 +3,8 @@ import { mkdir, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { h, type ComponentChildren } from "preact";
 import { renderToString } from "preact-render-to-string";
-import { compile, publish } from "../src/build";
-import { auditSite } from "../src/check";
+import { compile, publish } from "../src/build/build";
+import { auditSite } from "../src/check/check";
 import {
   checkLinks,
   ContentSyntaxError,
@@ -17,8 +17,8 @@ import {
 } from "../src/content/index";
 import { renderMdx } from "../src/content/mdx";
 import { searchContent } from "../src/content/search";
-import { devSite } from "../src/dev";
-import { start } from "../src/serve";
+import { devSite } from "../src/dev/dev";
+import { start } from "../src/server/serve";
 
 let root: string;
 const PNG_1X1 = Buffer.from(
@@ -638,7 +638,7 @@ export default {
       [
         process.execPath,
         "-e",
-        `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build.tsx"))};
+        `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build/build.tsx"))};
 await compile(${JSON.stringify(root)});
 const loaded = Object.keys(require.cache).map((k) => k.replaceAll("\\\\", "/")).filter((k) => k.includes("/src/content/")).map((k) => k.slice(k.lastIndexOf("/") + 1)).sort();
 console.log(JSON.stringify(loaded));`,
@@ -658,7 +658,7 @@ export default { pages: [{ path: "/", meta: { title: "Plain" }, body: <h1>Plain<
       [
         process.execPath,
         "-e",
-        `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build.tsx"))};
+        `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build/build.tsx"))};
 await compile(${JSON.stringify(root)});
 console.log(Object.keys(require.cache).some((k) => k.includes("/src/content/")));`,
       ],

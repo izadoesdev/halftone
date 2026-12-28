@@ -2,9 +2,9 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 import { type ChromeInstance, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 
@@ -254,7 +254,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
       [
         process.execPath,
         "-e",
-        `import { start } from ${JSON.stringify(SRC + "/serve.ts")};
+        `import { start } from ${JSON.stringify(SRC + "/server/serve.ts")};
          const s = await start(${JSON.stringify(dir)}, 0);
          console.log("PORT:" + s.port);
          await new Promise(() => {});`,
@@ -297,7 +297,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
         [
           process.execPath,
           "-e",
-          `import { start } from ${JSON.stringify(SRC + "/serve.ts")};
+          `import { start } from ${JSON.stringify(SRC + "/server/serve.ts")};
            await start(${JSON.stringify(dir)}, ${port});
            console.log("READY");
            await new Promise(() => {});`,
@@ -335,7 +335,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
       [
         process.execPath,
         "-e",
-        `import { start } from ${JSON.stringify(SRC + "/serve.ts")};
+        `import { start } from ${JSON.stringify(SRC + "/server/serve.ts")};
          const s = await start(${JSON.stringify(dir)}, 0);
          console.log("PORT:" + s.port);
          await new Promise(() => {});`,
@@ -377,7 +377,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
         [
           process.execPath,
           "-e",
-          `import { start } from ${JSON.stringify(SRC + "/serve.ts")};
+          `import { start } from ${JSON.stringify(SRC + "/server/serve.ts")};
            await start(${JSON.stringify(dir)}, ${port});
            console.log("READY");
            await new Promise(() => {});`,

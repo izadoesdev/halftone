@@ -1,9 +1,4 @@
-import {
-  memoryCacheStore,
-  type CacheEntry,
-  type CacheStore,
-  type MemoryCacheStoreOptions,
-} from "../shared/cache-store";
+import { memoryCacheStore, type CacheEntry, type CacheStore, type MemoryCacheStoreOptions } from "../core/cache-store";
 import {
   after,
   dedupe as dedupeInScope,
@@ -14,8 +9,8 @@ import {
   runInScope,
   type PageCacheCollector,
   type RequestScope,
-} from "../shared/request-scope";
-import { tellWorkers } from "../workers";
+} from "../core/request-scope";
+import { tellWorkers } from "../build/workers";
 
 export {
   after,

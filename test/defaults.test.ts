@@ -6,13 +6,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { findChrome, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
-import { compile, publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { formatDevError } from "../src/dev-errors";
-import { resolveConfig } from "../src/rules";
-import { auditSite } from "../src/check";
-import { buildCanonicalUrl } from "../src/seo";
+import { compile, publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { formatDevError } from "../src/dev/dev-errors";
+import { resolveConfig } from "../src/routing/rules";
+import { auditSite } from "../src/check/check";
+import { buildCanonicalUrl } from "../src/seo/seo";
 import { enhance, Image, island } from "../src/index";
 
 const dirs: string[] = [];
@@ -711,7 +711,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
     const clear = () => {
       for (const k of keys) delete Bun.env[k];
     };
-    const { inferOrigin } = await import("../src/render");
+    const { inferOrigin } = await import("../src/render/render");
     try {
       clear();
       Bun.env.VERCEL_URL = "my-app-abc123.vercel.app";
@@ -1011,7 +1011,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
       [
         process.execPath,
         "-e",
-        `import { start } from ${JSON.stringify(join(import.meta.dir, "../src/serve.ts"))};
+        `import { start } from ${JSON.stringify(join(import.meta.dir, "../src/server/serve.ts"))};
         const srv = await start(${JSON.stringify(root)}, 0);
         await (await fetch(srv.url.origin + "/")).text();
         await (await fetch(srv.url.origin + "/live")).text();

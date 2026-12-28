@@ -3,11 +3,11 @@ import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
-import { publish } from "../src/build";
-import { blurPlaceholder, encodeImage, probeImage } from "../src/images";
-import { createImageRoute, signImageUrl, verifyImageSignature } from "../src/image-route";
-import { start } from "../src/serve";
-import { fetchPublicUrl, isPrivateIp, matchesRemotePattern, validateRemoteUrl } from "../src/shared/ssrf";
+import { publish } from "../src/build/build";
+import { blurPlaceholder, encodeImage, probeImage } from "../src/images/images";
+import { createImageRoute, signImageUrl, verifyImageSignature } from "../src/images/image-route";
+import { start } from "../src/server/serve";
+import { fetchPublicUrl, isPrivateIp, matchesRemotePattern, validateRemoteUrl } from "../src/core/ssrf";
 
 const SECRET = "super-secret-image-signing-key-32bytes!";
 const OTHER_SECRET = "completely-different-signing-key-32bytes!";
@@ -670,7 +670,7 @@ describe("End-to-end <Image>: multi-query URLs, quote-safe CDN loader, live SSR,
       [
         process.execPath,
         "-e",
-        `import { start } from ${JSON.stringify(join(import.meta.dir, "../src/serve.ts"))};
+        `import { start } from ${JSON.stringify(join(import.meta.dir, "../src/server/serve.ts"))};
          using s = await start(${JSON.stringify(root)}, 0);
          await fetch(s.url);
          console.log(Object.keys(require.cache).filter(k => k.includes("image-route") || k.includes("ssrf")).length);`,
@@ -699,12 +699,12 @@ describe("Plain <img> defaults, public/ dimensions, and probeImageFile size look
     await Bun.write(join(root, "mark.svg"), '<svg viewBox="0 0 60 20"><rect width="60" height="20"/></svg>');
 
     // probeImageFile on Blob & file path (for SEO owner reuse)
-    expect(await (await import("../src/images")).probeImageFile(join(root, "public/hero.png"))).toEqual({
+    expect(await (await import("../src/images/images")).probeImageFile(join(root, "public/hero.png"))).toEqual({
       width: 1200,
       height: 630,
       format: "png",
     });
-    expect(await (await import("../src/images")).probeImageFile(join(root, "public/portrait.jpg"))).toEqual({
+    expect(await (await import("../src/images/images")).probeImageFile(join(root, "public/portrait.jpg"))).toEqual({
       width: 400,
       height: 800,
       format: "jpeg",
@@ -713,17 +713,17 @@ describe("Plain <img> defaults, public/ dimensions, and probeImageFile size look
     const app = new Uint8Array(65_535 + 2);
     app.set([0xff, 0xe2, 0xff, 0xff]);
     const heavy = new Blob([rotated.slice(0, 2), app, app, rotated.slice(2)]);
-    expect(await (await import("../src/images")).probeImageFile(heavy, "jpg")).toEqual({
+    expect(await (await import("../src/images/images")).probeImageFile(heavy, "jpg")).toEqual({
       width: 400,
       height: 800,
       format: "jpeg",
     });
-    expect(await (await import("../src/images")).probeImageFile(new Blob([wide]), "png")).toEqual({
+    expect(await (await import("../src/images/images")).probeImageFile(new Blob([wide]), "png")).toEqual({
       width: 1200,
       height: 630,
       format: "png",
     });
-    expect(await (await import("../src/images")).probeImageFile(join(root, "mark.svg"))).toEqual({
+    expect(await (await import("../src/images/images")).probeImageFile(join(root, "mark.svg"))).toEqual({
       width: 60,
       height: 20,
       format: "svg",

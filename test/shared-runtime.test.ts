@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
-import { publish } from "../src/build";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { start } from "../src/server/serve";
 import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 import { resolve } from "node:path";
 import { version } from "../package.json";
-import { checkBunVersion, cliFixFor, formatDevError } from "./dev-errors";
-import { serverLine } from "./terminal";
+import { checkBunVersion, cliFixFor, formatDevError } from "./dev/dev-errors";
+import { serverLine } from "./core/terminal";
 
 const COMMANDS = ["init", "dev", "build", "start", "check", "indexnow", "typegen"] as const;
 const redactCli = (msg: string) =>
@@ -58,9 +58,12 @@ async function main() {
   const sub = argv[0];
   if ((sub === "check" || sub === "indexnow") && !argv.includes("--help") && !argv.includes("-h")) {
     try {
-      if (sub === "check") await (await import("./check")).runCheckCli(argv.slice(1));
+      if (sub === "check") await (await import("./check/check")).runCheckCli(argv.slice(1));
       else {
-        const [{ runIndexNowCli }, { loadStartConfig }] = await Promise.all([import("./indexnow"), import("./serve")]);
+        const [{ runIndexNowCli }, { loadStartConfig }] = await Promise.all([
+          import("./seo/indexnow"),
+          import("./server/serve"),
+        ]);
         await runIndexNowCli(argv.slice(1), loadStartConfig);
       }
     } catch (err) {
@@ -212,9 +215,9 @@ async function main() {
   try {
     if (command === "typegen") {
       const [{ isExactLivePage, loadSite }, { writeRouteTypes }, { scanEndpoints }] = await Promise.all([
-        import("./render"),
-        import("./typegen"),
-        import("./live"),
+        import("./render/render"),
+        import("./routing/typegen"),
+        import("./server/live"),
       ]);
       const { site, config, fileRoutes, srcDir } = await loadSite(root);
       const paths = [
@@ -235,7 +238,7 @@ async function main() {
       if (wantJson) console.log(JSON.stringify({ ok: true, outPath, routes: paths.length }));
       else console.log(`Bloodjet wrote ${outPath} (${paths.length} routes)`);
     } else if (command === "init") {
-      await (await import("./init")).init(directory, { agentsOnly: agents, json: wantJson });
+      await (await import("./build/init")).init(directory, { agentsOnly: agents, json: wantJson });
     } else if (command === "build" && target !== undefined && !DEPLOY_TARGETS.includes(target as never)) {
       fail(
         `Unknown deploy target "${target}". Expected: ${DEPLOY_TARGETS.join(", ")}.`,
@@ -246,7 +249,7 @@ async function main() {
         fail(`Unknown engine: ${engine} (expected "bun" or "blood")`, "Pass --engine bun or --engine blood.");
         return;
       }
-      await (await import("./build")).publish(root, {
+      await (await import("./build/build")).publish(root, {
         fast,
         json: wantJson,
         target,
@@ -255,16 +258,16 @@ async function main() {
         allowStaticFallback,
       });
       if (engine === "blood") {
-        await (await import("./blood")).resolveBloodBinary(root);
+        await (await import("./server/blood")).resolveBloodBinary(root);
       }
     } else if (command === "dev") {
-      const server = (await import("./dev-server")).dev(root, port, { logBuilds: true });
+      const server = (await import("./dev/dev-server")).dev(root, port, { logBuilds: true });
       console.log(serverLine("dev", server.url));
     } else if (command === "start") {
       if (engine !== "bun" && engine !== "blood") {
         fail(`Unknown engine: ${engine} (expected "bun" or "blood")`, "Pass --engine bun or --engine blood.");
       } else if (engine === "blood") {
-        const { execBlood, startBlood } = await import("./blood");
+        const { execBlood, startBlood } = await import("./server/blood");
         if (!Bun.env.WORKERS || Bun.env.WORKERS === "1") await execBlood(root, port);
         const server = await startBlood(root, port, Bun.env.WORKERS);
         console.log(serverLine("start (blood)", server.url, server.workers));
@@ -272,16 +275,16 @@ async function main() {
         process.once("SIGTERM", stop);
         process.once("SIGINT", stop);
       } else if (!isWorker && Bun.env.WORKERS) {
-        await (await import("./workers")).runWorkers(Bun.env.WORKERS, port);
+        await (await import("./build/workers")).runWorkers(Bun.env.WORKERS, port);
       } else {
-        const { start } = await import("./serve");
+        const { start } = await import("./server/serve");
         const server = await start(root, port, isWorker || Bun.env.REUSE_PORT === "1");
         if (isWorker) process.send!({ ready: true });
         else console.log(serverLine("start", server.url));
-        (await import("./shutdown")).installSignalHandlers(server);
+        (await import("./server/shutdown")).installSignalHandlers(server);
       }
     } else {
-      const hint = (await import("./validate")).nearestName(command, COMMANDS);
+      const hint = (await import("./site/validate")).nearestName(command, COMMANDS);
       const fix = hint
         ? `Did you mean "${hint}"? Run "bloodjet --help" for usage.`
         : 'Run "bloodjet --help" for available commands.';

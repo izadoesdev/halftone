@@ -3,10 +3,10 @@ import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { detectEnhanceWantsProps, publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { clientPropsDecoder, decodeProps, encodeProps } from "../src/props";
+import { detectEnhanceWantsProps, publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { clientPropsDecoder, decodeProps, encodeProps } from "../src/core/props";
 
 const CHROMIUM = !skipIfNoChromium("rendering Chromium E2E") ? CHROMIUM_BIN : undefined;
 
@@ -926,7 +926,7 @@ test("rendering guards: class props, Defer inside island, request abort & stream
   expect(() => encodeProps({ box: new CustomBox() }, "box.tsx")).toThrow("JSON data");
 
   // 2. $defer swap script is null-safe when target template/div is absent (kills render-swap-null-guard)
-  const { swap } = await import("../src/render");
+  const { swap } = await import("../src/render/render");
   const swapCode = swap.replace(/^<script>|<\/script>$/g, "");
   const fakeDoc = { querySelector: () => null, currentScript: null };
   const runSwap = new Function("document", "window", `${swapCode}; $defer(999);`);
@@ -996,7 +996,7 @@ test("rendering guards: class props, Defer inside island, request abort & stream
         ],
       } satisfies Site;`,
     );
-    const { createTestApp } = await import("../src/test-helpers");
+    const { createTestApp } = await import("../src/server/test-helpers");
     using app = await createTestApp(root);
 
     // 4a. Aborting req.signal forwards to Defer AbortSignal (kills render-defer-abort-link)
@@ -1301,7 +1301,7 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
 });
 
 test("no silent drops: Promises & iterables work as children while unknown objects, functions, and symbols throw clear errors", async () => {
-  const { renderServer } = await import("../src/ssr");
+  const { renderServer } = await import("../src/render/ssr");
   const { h } = await import("preact");
 
   // Non-async function returning a Promise + Promise children in parallel + Set & generator iterables
@@ -1465,7 +1465,7 @@ test("useId is deterministic across concurrent async renders and preserves sync-
   const { createContext, h } = await import("preact");
   const { useContext, useId, useState } = await import("preact/hooks");
   const { renderToString } = await import("preact-render-to-string");
-  const { renderServer } = await import("../src/ssr");
+  const { renderServer } = await import("../src/render/ssr");
 
   const UserCtx = createContext("NONE");
   const Leaf = ({ n }: { n: string | number }) => {
@@ -1804,8 +1804,8 @@ test.skipIf(!CHROMIUM)(
 test.skipIf(!CHROMIUM)(
   "single-quoted data-props round-trips hostile strings in Chromium, Defer, Personal, dev, and check",
   async () => {
-    const { escapeSingleAttr } = await import("../src/internal");
-    const { auditSite } = await import("../src/check");
+    const { escapeSingleAttr } = await import("../src/core/internal");
+    const { auditSite } = await import("../src/check/check");
 
     // Unit check: only &, ' and < are escaped; ", >, U+2028, U+2029 stay unescaped
     expect(escapeSingleAttr(`a & b 'c' "d" <e> \u2028\u2029`)).toBe(`a &amp; b &#39;c&#39; "d" &lt;e> \u2028\u2029`);
@@ -2032,7 +2032,7 @@ test.skipIf(!CHROMIUM)(
     await write(
       "site.tsx",
       `import { enhance, type Site } from "bloodjet";
-      import { csp } from "../../src/csp";
+      import { csp } from "../../src/server/csp";
       const Cell = enhance(
         import.meta,
         ({ tag }: { tag: string }) => <div id="enh-cell" class="cell">{tag}</div>,

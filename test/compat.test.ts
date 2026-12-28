@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { compile, publish } from "../src/build";
-import { checkIncompatiblePackage } from "../src/compat";
-import { renderToReadableStream, renderToString } from "../src/compat-server";
-import { precompileJsx } from "../src/jsx-precompile";
+import { compile, publish } from "../src/build/build";
+import { checkIncompatiblePackage } from "../src/site/compat";
+import { renderToReadableStream, renderToString } from "../src/render/compat-server";
+import { precompileJsx } from "../src/core/jsx-precompile";
 
 let tmpDir: string;
 beforeEach(() => {
@@ -93,9 +93,9 @@ export default {
 
   // Run in an isolated subprocess to verify cold-start compat without mutating parent Preact global options.
   const script = `
-    import { compile, publish } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
-    import { dev } from ${JSON.stringify(import.meta.dir + "/../src/dev-server.ts")};
-    import { start } from ${JSON.stringify(import.meta.dir + "/../src/serve.ts")};
+    import { compile, publish } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
+    import { dev } from ${JSON.stringify(import.meta.dir + "/../src/dev/dev-server.ts")};
+    import { start } from ${JSON.stringify(import.meta.dir + "/../src/server/serve.ts")};
     const dir = ${JSON.stringify(tmpDir)};
     await publish(dir);
     const files = await compile(dir);

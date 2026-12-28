@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 import {
   AI_SEARCH_BOTS,
   AI_TRAINING_BOTS,
@@ -13,8 +13,8 @@ import {
   renderAtomFeed,
   renderRssFeed,
   submitIndexNow,
-} from "../src/seo-entry";
-import { resolveConfig } from "../src/rules";
+} from "../src/seo/seo-entry";
+import { resolveConfig } from "../src/routing/rules";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -281,9 +281,9 @@ test("sites without feeds or indexnow never load src/feeds.ts or src/indexnow.ts
     [
       process.execPath,
       "-e",
-      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/feeds.ts") || k.endsWith("src/indexnow.ts"))));`,
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/seo/feeds.ts") || k.endsWith("src/seo/indexnow.ts"))));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

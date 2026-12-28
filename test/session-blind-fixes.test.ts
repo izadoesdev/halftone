@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSession, hashPassword, sqliteSessionStore, type SessionStore } from "../src/batteries/session";
-import { publish } from "../src/build";
+import { publish } from "../src/build/build";
 import { type ChromeInstance, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 
@@ -100,7 +100,7 @@ async function openIsolatedPage() {
 async function spawnProdServer(siteDir: string, envExtra: Record<string, string> = {}) {
   const runner = join(siteDir, "_run_start.ts");
   if (!existsSync(runner)) {
-    const serveMod = join(import.meta.dir, "../src/serve.ts");
+    const serveMod = join(import.meta.dir, "../src/server/serve.ts");
     writeFileSync(
       runner,
       `import { start } from ${JSON.stringify(serveMod)};

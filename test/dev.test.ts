@@ -4,10 +4,10 @@ import { linkDirSync, rmSafe } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { inputChanges, liveReload } from "../src/dev";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { inputChanges, liveReload } from "../src/dev/dev";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);

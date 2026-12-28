@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdir, readdir, rename, symlink } from "node:fs/promises";
-import { prepareBloodIndex } from "../src/blood";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { createRouteMatcher, href } from "../src/route-match";
-import { compileFileRoutes } from "../src/routes";
-import { start } from "../src/serve";
+import { prepareBloodIndex } from "../src/server/blood";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { createRouteMatcher, href } from "../src/routing/route-match";
+import { compileFileRoutes } from "../src/routing/routes";
+import { start } from "../src/server/serve";
 import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoSymlinks } from "./_platform";
 
@@ -81,7 +81,7 @@ test("static-only routes/ site never loads src/routes.ts or src/typegen.ts durin
     [
       process.execPath,
       "-e",
-      `import { start } from ${JSON.stringify(import.meta.dir + "/../src/serve.ts")};
+      `import { start } from ${JSON.stringify(import.meta.dir + "/../src/server/serve.ts")};
        using s = await start(${JSON.stringify(root)}, 0);
        const res = await fetch(new URL("/about/", s.url));
        const loaded = Object.keys(require.cache).filter((k) => /\\/src\\/(?:routes|typegen)\\.ts$/.test(k));

@@ -1,4 +1,4 @@
-import type { CacheEntry, CacheStore } from "../shared/cache-store";
+import type { CacheEntry, CacheStore } from "../core/cache-store";
 
 export interface RedisStoreOptions {
   prefix?: string;

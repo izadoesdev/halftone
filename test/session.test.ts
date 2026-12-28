@@ -17,8 +17,8 @@ import {
   type SessionStore,
 } from "../src/batteries/session";
 import { DRAFT_COOKIE_NAME, draftMode } from "../src/batteries/draft";
-import { publish } from "../src/build";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { start } from "../src/server/serve";
 
 const S1 = "primary-secret-key-with-at-least-32-bytes-0001";
 const S2 = "rotated-secret-key-with-at-least-32-bytes-0002";
@@ -882,8 +882,8 @@ export default { pages: [{ path: "/", body: <main>Plain</main> }] };
     const probe = join(dir, "probe.ts");
     await writeFile(
       probe,
-      `import { publish } from ${JSON.stringify(join(import.meta.dir, "../src/build.tsx"))};
-import { start } from ${JSON.stringify(join(import.meta.dir, "../src/serve.ts"))};
+      `import { publish } from ${JSON.stringify(join(import.meta.dir, "../src/build/build.tsx"))};
+import { start } from ${JSON.stringify(join(import.meta.dir, "../src/server/serve.ts"))};
 await publish(${JSON.stringify(dir)}, { json: true });
 const s = await start(${JSON.stringify(dir)}, 0);
 await fetch(s.url.origin + "/");

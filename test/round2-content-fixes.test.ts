@@ -2,11 +2,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
-import { compile, publish } from "../src/build";
-import { auditSite } from "../src/check";
-import { createI18n } from "../src/i18n";
-import { resolveMetadata } from "../src/seo";
-import { start } from "../src/serve";
+import { compile, publish } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import { createI18n } from "../src/batteries/i18n";
+import { resolveMetadata } from "../src/seo/seo";
+import { start } from "../src/server/serve";
 import { findChrome, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 
@@ -86,7 +86,7 @@ describe("Round 2 fix 1: public middleware preserves /llms.txt and /llms-full.tx
       writeFileSync(
         join(dir, "site.tsx"),
         `import type { Site } from "${srcPath("src/index.tsx")}";
-import { createI18n } from "${srcPath("src/i18n.ts")}";
+import { createI18n } from "${srcPath("src/batteries/i18n.ts")}";
 
 const i18n = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en" });
 
@@ -161,7 +161,7 @@ describe("Round 2 fix 2: CDN-safe, prefetch-safe, no-JS language choice persiste
     writeFileSync(
       join(dir, "site.tsx"),
       `import type { Site } from "${srcPath("src/index.tsx")}";
-import { createI18n } from "${srcPath("src/i18n.ts")}";
+import { createI18n } from "${srcPath("src/batteries/i18n.ts")}";
 
 const i18n = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en" });
 
@@ -360,7 +360,7 @@ export default {
         writeFileSync(
           join(dir, "site.tsx"),
           `import type { Site } from "${srcPath("src/index.tsx")}";
-import { createI18n } from "${srcPath("src/i18n.ts")}";
+import { createI18n } from "${srcPath("src/batteries/i18n.ts")}";
 
 const i18n = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en", cookie: ${JSON.stringify(variant.cookie)} });
 

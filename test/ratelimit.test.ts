@@ -11,8 +11,8 @@ import {
   redisAtomicStore,
   sqliteAtomicStore,
 } from "../src/batteries/ratelimit";
-import { publish } from "../src/build";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { start } from "../src/server/serve";
 import { rmSafe, skipIfNoRedis } from "./_platform";
 
 async function withRedis<T>(fn: (port: number) => Promise<T>): Promise<T> {
@@ -367,7 +367,7 @@ describe("Memory flood, clocks, multi-process SQLite/Redis & Bloodjet E2E", () =
 
   test("SQLite 8x15 cold start (120 processes) + 2-process 100 parallel HTTP", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bj-rl-cold-"));
-    const atomMod = join(import.meta.dir, "../src/shared/atomic-store.ts");
+    const atomMod = join(import.meta.dir, "../src/core/atomic-store.ts");
     let crashed = 0,
       wrong = 0;
     try {
@@ -546,7 +546,7 @@ describe("Memory flood, clocks, multi-process SQLite/Redis & Bloodjet E2E", () =
       [
         process.execPath,
         "-e",
-        'await import("./src/serve.ts"); await import("./src/index.tsx"); console.log(Object.keys(require.cache ?? {}).some((k) => k.includes("ratelimit")));',
+        'await import("./src/server/serve.ts"); await import("./src/index.tsx"); console.log(Object.keys(require.cache ?? {}).some((k) => k.includes("ratelimit")));',
       ],
       { cwd: join(import.meta.dir, "..") },
     );

@@ -18,9 +18,9 @@ import {
 } from "../src/batteries/cache";
 import { sqliteCacheStore } from "../src/batteries/cache-sqlite";
 import { redisCacheStore } from "../src/batteries/cache-redis";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 import { REDIS_BIN, rmSafe, skipIfNoRedis } from "./_platform";
 
 const HAS_REDIS = !!REDIS_BIN;
@@ -123,7 +123,7 @@ describe("cached() core, presets, isolation, validation", () => {
       return out.trim();
     };
     const sqLoaded = await check(
-      `import { sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+      `import { sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
        const s = sqliteCacheStore(":memory:"); s.close?.();
        console.log(Object.keys(require.cache).filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
     );
@@ -131,7 +131,7 @@ describe("cached() core, presets, isolation, validation", () => {
     expect(sqLoaded).not.toContain("cache-redis.ts");
 
     const rdLoaded = await check(
-      `import { redisCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+      `import { redisCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
        const s = redisCacheStore("redis://127.0.0.1:16399"); s.close?.();
        console.log(Object.keys(require.cache).filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
     );
@@ -472,7 +472,7 @@ describe("SQLite crash mid-write (SIGKILL) & multi-process agreement", () => {
     const dbPath = join(tmpDir, "shared.sqlite");
     await Bun.write(
       join(siteDir, "site.tsx"),
-      `import { cached, sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+      `import { cached, sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
       let renders = 0;
       export default {
         cache: sqliteCacheStore(${JSON.stringify(dbPath)}),
@@ -497,7 +497,7 @@ describe("SQLite crash mid-write (SIGKILL) & multi-process agreement", () => {
     );
     await Bun.write(
       join(siteDir, "api/purge.ts"),
-      `import { revalidate, revalidateTag } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+      `import { revalidate, revalidateTag } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
       export async function POST(req: Request) {
         const u = new URL(req.url);
         if (u.searchParams.has("tag")) await revalidateTag(u.searchParams.get("tag")!);
@@ -632,7 +632,7 @@ describe("Redis store: real redis-server, multi-process, race guard, Personal sh
       await Bun.write(verFile, "r1");
       await Bun.write(
         join(siteDir, "site.tsx"),
-        `        import { cached, redisCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+        `        import { cached, redisCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
         export default {
           cache: redisCacheStore(${JSON.stringify(redis.url)}, { prefix: "mp:test:" }),
           pages: [
@@ -656,7 +656,7 @@ describe("Redis store: real redis-server, multi-process, race guard, Personal sh
       );
       await Bun.write(
         join(siteDir, "api/clear.ts"),
-        `import { revalidateTag } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+        `import { revalidateTag } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
         export async function POST(req: Request) {
           const tag = new URL(req.url).searchParams.get("tag") ?? "feed";
           await revalidateTag(tag);
@@ -801,7 +801,7 @@ describe("query-string flood defense, cacheQuery allowlist, private guards, dedu
     try {
       await Bun.write(
         join(siteDir, "site.tsx"),
-        `import { after, cached, dedupe } from ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+        `import { after, cached, dedupe } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
         const log = globalThis[import.meta.dir];
         let prodLoads = 0, privRenders = 0;
         export default {

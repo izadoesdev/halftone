@@ -2,8 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { inputChanges, isIgnoredDevPath } from "../src/dev";
-import { dev } from "../src/dev-server";
+import { inputChanges, isIgnoredDevPath } from "../src/dev/dev";
+import { dev } from "../src/dev/dev-server";
 import { type ChromeInstance, launchChrome } from "./_chrome";
 import { rmSafe } from "./_platform";
 

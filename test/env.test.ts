@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { defineEnv, e, EnvValidationError, getSecrets, taint, type StandardSchemaV1 } from "../src/env";
-import { assertServerOnly, serverOnlyPlugin } from "../src/server-only";
+import { defineEnv, e, EnvValidationError, getSecrets, taint, type StandardSchemaV1 } from "../src/site/env";
+import { assertServerOnly, serverOnlyPlugin } from "../src/site/server-only";
 
 describe("bloodjet/env", () => {
   test("validates built-in e.* fields and Standard Schema v1 validators with strict types", () => {
@@ -338,8 +338,8 @@ describe("bloodjet/server-only", () => {
     const ws = join(outer, "packages", "shared");
     mkdirSync(join(root, "server"), { recursive: true });
     mkdirSync(ws, { recursive: true });
-    const serverOnlyAbs = resolve(import.meta.dir, "../src/server-only.ts");
-    const envAbs = resolve(import.meta.dir, "../src/env.ts");
+    const serverOnlyAbs = resolve(import.meta.dir, "../src/site/server-only.ts");
+    const envAbs = resolve(import.meta.dir, "../src/site/env.ts");
     try {
       writeFileSync(
         join(root, "db.server.ts"),
@@ -427,7 +427,7 @@ describe("bloodjet/server-only", () => {
     );
     expect(() => runLoad("C:\\app\\site\\server\\db.ts")).toThrow(/Server-only/);
     expect(() => runLoad("C:\\app\\site\\my_node_modules\\secret.server.ts")).toThrow(/Server-only/);
-    expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\env.ts")).toThrow(/Server-only/);
+    expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\site\\env.ts")).toThrow(/Server-only/);
     expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\server-only.ts")).toThrow(/Server-only/);
 
     expect(() =>
@@ -437,9 +437,9 @@ describe("bloodjet/server-only", () => {
   });
 });
 
-import { compile, publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { compile, publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 import { readdirSync, readFileSync } from "node:fs";
 
 const ROOT_SRC = resolve(import.meta.dir, "../src");
@@ -476,7 +476,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       "site.tsx": `
         /** @jsxImportSource preact */
         import type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
-        import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "env.ts"))};
+        import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};
         const env = defineEnv({
           server: { APP_URL: e.url(), EMAIL_FROM: e.string(), AWS_REGION: e.string(), DB_NAME: e.string(), SITE_NAME: e.string() },
           source: { APP_URL: "https://acme-shop.com", EMAIL_FROM: "hello@acme-shop.com", AWS_REGION: "us-east-1", DB_NAME: "postgres", SITE_NAME: "Acme Shop" },
@@ -512,7 +512,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
           "site.tsx": `
             /** @jsxImportSource preact */
             import type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
-            import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "env.ts"))};
+            import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};
             const env = defineEnv({ server: { API_KEY: e.string() }, source: { API_KEY: ${JSON.stringify(secretVal)} } });
             export default { env, pages: [{ path: "/", body: <main>${jsx}</main> }] } satisfies Site;
           `,
@@ -544,8 +544,8 @@ describe("end-to-end secret boundary & leak prevention", () => {
     process.env.PUBLIC_API_URL = "https://public.bloodjet.test";
 
     const dir = makeTmpSite({
-      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "env.ts"))}; export const env = defineEnv({ server: { STRIPE_SECRET: e.string(), DATABASE_URL: e.url() }, public: { PUBLIC_APP_NAME: e.string(), PUBLIC_API_URL: e.url() } });`,
-      "db.server.ts": `import ${JSON.stringify(join(ROOT_SRC, "server-only.ts"))}; export const dbSecret = "FAKE_SERVER_FILE_SECRET_111"; export function status() { return "ok"; }`,
+      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { STRIPE_SECRET: e.string(), DATABASE_URL: e.url() }, public: { PUBLIC_APP_NAME: e.string(), PUBLIC_API_URL: e.url() } });`,
+      "db.server.ts": `import ${JSON.stringify(join(ROOT_SRC, "site/server-only.ts"))}; export const dbSecret = "FAKE_SERVER_FILE_SECRET_111"; export function status() { return "ok"; }`,
       "server/vault.json": JSON.stringify({ key: "FAKE_SERVER_JSON_SECRET_222" }),
       "widget.tsx": `
         /** @jsxImportSource preact */
@@ -631,7 +631,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       [
         "multi-hop",
         {
-          "hop3.ts": `import ${JSON.stringify(join(ROOT_SRC, "server-only.ts"))}; export const k = "FAKE_HOP_SECRET_333";`,
+          "hop3.ts": `import ${JSON.stringify(join(ROOT_SRC, "site/server-only.ts"))}; export const k = "FAKE_HOP_SECRET_333";`,
           "hop2.ts": `export { k } from "./hop3";`,
           "hop1.ts": `export * from "./hop2";`,
           "island.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { k } from "./hop1";\nexport default island(import.meta, () => <span>{k}</span>);`,
@@ -662,7 +662,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       [
         "import-env",
         {
-          "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "env.ts"))}; export const env = defineEnv({ server: { S: e.secret() }, source: { S: "FAKE_ENV_IMPORT_777" } });`,
+          "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { S: e.secret() }, source: { S: "FAKE_ENV_IMPORT_777" } });`,
           "island.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { env } from "./env";\nexport default island(import.meta, () => <span>{String(Boolean(env))}</span>);`,
         },
       ],
@@ -703,7 +703,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         "site.tsx": `
           /** @jsxImportSource preact */
           import type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
-          import { defineEnv, e, taint } from ${JSON.stringify(join(ROOT_SRC, "env.ts"))};
+          import { defineEnv, e, taint } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};
           import Widget from "./widget";
           const env = defineEnv({ server: { API_SECRET: e.string(), DATABASE_URL: e.url() }, source: { API_SECRET: ${JSON.stringify(SECRET)}, DATABASE_URL: "postgres://u:${DB_PW}@db.internal/app" } });
           const taintedToken = ${JSON.stringify(TAINTED)};
@@ -730,7 +730,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
 
     const staticDir = makeTmpSite({
       "public/leak.json": JSON.stringify({ oops: SECRET }),
-      "site.tsx": `/** @jsxImportSource preact */\nimport type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "env.ts"))};\nconst env = defineEnv({ server: { API_SECRET: e.string() }, source: { API_SECRET: ${JSON.stringify(SECRET)} } });\nexport default { env, pages: [{ path: "/", body: <p>ok</p> }] } satisfies Site;`,
+      "site.tsx": `/** @jsxImportSource preact */\nimport type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};\nconst env = defineEnv({ server: { API_SECRET: e.string() }, source: { API_SECRET: ${JSON.stringify(SECRET)} } });\nexport default { env, pages: [{ path: "/", body: <p>ok</p> }] } satisfies Site;`,
     });
     try {
       await expect(compile(staticDir)).rejects.toThrow(/Build blocked.*leak\.json/);
@@ -743,7 +743,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
     const SECRET = "FAKE_THROW_SECRET_AABBCCDD",
       DB_PW = "FAKE_THROW_DBPW_EEFF0011";
     const dir = makeTmpSite({
-      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "env.ts"))}; export const env = defineEnv({ server: { API_SECRET: e.string(), DATABASE_URL: e.url() }, source: { API_SECRET: ${JSON.stringify(SECRET)}, DATABASE_URL: "postgres://u:${DB_PW}@db.internal/app" } });`,
+      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { API_SECRET: e.string(), DATABASE_URL: e.url() }, source: { API_SECRET: ${JSON.stringify(SECRET)}, DATABASE_URL: "postgres://u:${DB_PW}@db.internal/app" } });`,
       "api/boom.ts": `import { env } from "../env"; export function GET() { throw new Error("API crashed " + env.API_SECRET); }`,
       "site.tsx": `
         /** @jsxImportSource preact */
@@ -829,7 +829,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       [
         process.execPath,
         "-e",
-        `import "./src/index.tsx"; import "./src/serve.ts"; console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("/src/env.ts"))));`,
+        `import "./src/index.tsx"; import "./src/server/serve.ts"; console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("/src/site/env.ts"))));`,
       ],
       { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe" },
     );

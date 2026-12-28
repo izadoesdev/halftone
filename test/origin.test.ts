@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { checkOrigin, isPreflightFreeContentType } from "../src/origin";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { checkOrigin, isPreflightFreeContentType } from "../src/routing/origin";
+import { start } from "../src/server/serve";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);

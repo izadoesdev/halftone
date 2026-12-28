@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
-import { getRequestScope } from "../shared/request-scope";
+import { getRequestScope } from "../core/request-scope";
 import { expireCookie, resolveSecrets, signedCookie, type CookieOptions, type SessionContext } from "./session";
 
 export const DRAFT_COOKIE_NAME = "__bloodjet_draft";

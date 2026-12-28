@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { createRealtime } from "../src/batteries/realtime";
 import { createRedisBridge } from "../src/batteries/realtime-redis";
 import { connect } from "../src/batteries/realtime.client";
-import { publish } from "../src/build";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { start } from "../src/server/serve";
 import { launchChrome, type ChromeInstance } from "./_chrome";
 import { rmSafe } from "./_platform";
 

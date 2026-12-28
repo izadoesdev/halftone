@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { getRequestScope, type ClientInfo } from "../shared/request-scope";
-import { isDraining } from "../shutdown";
+import { getRequestScope, type ClientInfo } from "../core/request-scope";
+import { isDraining } from "../server/shutdown";
 
 const R = "[REDACTED]";
 const RID = /^[A-Za-z0-9._-]{1,128}$/;

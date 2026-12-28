@@ -10,9 +10,9 @@ import {
   symlinkSync,
 } from "node:fs";
 import { resolve } from "node:path";
-import { compile } from "../src/build";
-import { devSite, liveReload } from "../src/dev";
-import { dev } from "../src/dev-server";
+import { compile } from "../src/build/build";
+import { devSite, liveReload } from "../src/dev/dev";
+import { dev } from "../src/dev/dev-server";
 import { launchChrome } from "./_chrome";
 import { createDashboardFixture } from "./fixtures/dashboard-200";
 
@@ -86,9 +86,9 @@ async function openCdp(url: string) {
 async function freshCompileFiles(root: string) {
   const graph = new Bun.ModuleGraph();
   try {
-    const { compile: runCompile, createBuildCache: freshCache } = await graph.import<typeof import("../src/build")>(
-      resolve(import.meta.dir, "../src/build.tsx"),
-    );
+    const { compile: runCompile, createBuildCache: freshCache } = await graph.import<
+      typeof import("../src/build/build")
+    >(resolve(import.meta.dir, "../src/build/build.tsx"));
     return await graph.run(runCompile, root, { cache: freshCache() });
   } finally {
     graph.dispose();

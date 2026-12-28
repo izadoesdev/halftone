@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
 import { launchChrome } from "./_chrome";
 import { linkDirSync, rmSafe } from "./_platform";
 

@@ -1,6 +1,6 @@
 import type { RedisClient } from "bun";
 import type { ComponentChildren } from "preact";
-import { renderServer } from "../ssr";
+import { renderServer } from "../render/ssr";
 import type { RealtimeServer } from "../index";
 import type { RedisBridge } from "./realtime-redis";
 import { isAllowedOrigin, sse, type AllowedOrigins, type SSEOptions, type SSEStream } from "./realtime-sse";

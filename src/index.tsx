@@ -3,7 +3,7 @@
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
 import type { ObservabilityConfig, RequestLogger } from "./batteries/observability";
-import type { DefinedEnv } from "./env";
+import type { DefinedEnv } from "./site/env";
 import {
   Deferred,
   IdScope,
@@ -15,23 +15,23 @@ import {
   type DeferError,
   type Mode,
   type PersonalLoad,
-} from "./internal";
-import { encodeProps } from "./props";
-import type { ClientInfo } from "./shared/request-scope";
-import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, TrustProxyConfig } from "./rules";
+} from "./core/internal";
+import { encodeProps } from "./core/props";
+import type { ClientInfo } from "./core/request-scope";
+import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, TrustProxyConfig } from "./routing/rules";
 
-import type { FeedItem, SiteFeedsConfig } from "./feeds";
-import type { LlmsConfig } from "./llms";
-import type { UserAgentDetectionConfig } from "./negotiate";
-import type { OgConfig, OgPageConfig, OgRenderer } from "./og";
-import type { Metadata, WebManifest } from "./seo";
-import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./sitemaps";
-import type { FontSpec } from "./fonts";
-import type { DarkModeOption } from "./styles";
-import type { CacheStore } from "./shared/cache-store";
-import type { ImageLayout } from "./images";
-import type { ImageLoader, ImageRouteOptions } from "./image-route";
-import type { RemotePattern } from "./shared/ssrf";
+import type { FeedItem, SiteFeedsConfig } from "./seo/feeds";
+import type { LlmsConfig } from "./seo/llms";
+import type { UserAgentDetectionConfig } from "./routing/negotiate";
+import type { OgConfig, OgPageConfig, OgRenderer } from "./render/og";
+import type { Metadata, WebManifest } from "./seo/seo";
+import type { PageSitemapConfig, RobotsConfig, SitemapConfig } from "./seo/sitemaps";
+import type { FontSpec } from "./styles/fonts";
+import type { DarkModeOption } from "./styles/styles";
+import type { CacheStore } from "./core/cache-store";
+import type { ImageLayout } from "./images/images";
+import type { ImageLoader, ImageRouteOptions } from "./images/image-route";
+import type { RemotePattern } from "./core/ssrf";
 export type {
   ClientInfo,
   HeaderRule,
@@ -52,19 +52,19 @@ export type {
   UserAgentDetectionConfig,
   WebManifest,
 };
-export { withMeta } from "./seo";
+export { withMeta } from "./seo/seo";
 export type StyleInput = string | readonly string[];
 export function withStyle<L extends Function>(layout: L, style: StyleInput): L & { style: StyleInput } {
   return Object.assign(layout, { style });
 }
-import { href as buildHref } from "./route-match";
+import { href as buildHref } from "./routing/route-match";
 export type {
   RouteManifest,
   RouteManifestEntry,
   RouteParamValue,
   RouteSegment,
   SegmentKind,
-} from "./route-match";
+} from "./routing/route-match";
 
 declare global {
   /** Augmented automatically by `.bloodjet/routes.d.ts` when routes are generated. */

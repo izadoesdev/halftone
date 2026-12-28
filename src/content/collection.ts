@@ -1,9 +1,9 @@
 import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { h, type ComponentChildren, type ComponentType } from "preact";
-import type { FeedItem } from "../feeds";
+import type { FeedItem } from "../seo/feeds";
 import type { Page } from "../index";
-import { inferTextDir, type Metadata } from "../seo";
+import { inferTextDir, type Metadata } from "../seo/seo";
 import type { ComponentsMap, MdxHook } from "./mdx";
 import {
   assertSafeObject,

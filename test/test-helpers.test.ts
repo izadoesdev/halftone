@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { start } from "../src/serve";
-import { createTestApp, renderIsland } from "../src/test-helpers";
+import { publish } from "../src/build/build";
+import { start } from "../src/server/serve";
+import { createTestApp, renderIsland } from "../src/server/test-helpers";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -516,9 +516,9 @@ test("createTestApp supports basePath, trailingSlash: false, automatic gzip nego
     [
       process.execPath,
       "-e",
-      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/test-helpers.ts"))));`,
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/server/test-helpers.ts"))));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

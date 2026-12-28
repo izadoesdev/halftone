@@ -4,15 +4,15 @@ import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { applyNonceToHtml, csp, DEFAULT_CSP_DIRECTIVES, generateNonce, isValidNonce } from "../src/csp";
-import { asset, mergeVary } from "../src/delivery";
-import { dev } from "../src/dev-server";
+import { publish } from "../src/build/build";
+import { applyNonceToHtml, csp, DEFAULT_CSP_DIRECTIVES, generateNonce, isValidNonce } from "../src/server/csp";
+import { asset, mergeVary } from "../src/core/delivery";
+import { dev } from "../src/dev/dev-server";
 import { redirect } from "../src/index";
-import { negotiateAccept } from "../src/negotiate";
-import { checkOrigin } from "../src/origin";
-import { compileTrustProxy, resolveClient } from "../src/proxy";
-import { isPrivateIp } from "../src/shared/ssrf";
+import { negotiateAccept } from "../src/routing/negotiate";
+import { checkOrigin } from "../src/routing/origin";
+import { compileTrustProxy, resolveClient } from "../src/routing/proxy";
+import { isPrivateIp } from "../src/core/ssrf";
 import {
   compileRules,
   directClientInfo,
@@ -20,9 +20,9 @@ import {
   evaluateRewrites,
   isValidHost,
   resetProxyWarning,
-} from "../src/rules";
-import { start } from "../src/serve";
-import { after, drainPendingAfter } from "../src/shared/request-scope";
+} from "../src/routing/rules";
+import { start } from "../src/server/serve";
+import { after, drainPendingAfter } from "../src/core/request-scope";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -887,11 +887,11 @@ test("composeMiddleware(csp(), auth) preserves StatusSymbol (unauthorized/forbid
 });
 
 test("0005 shared SSRF proxy: single guard, lazy ssrf load, DNS rebinding proof, duplex streaming, WebSocket 501, allowPrivate", async () => {
-  const proxy = await import("../src/proxy");
+  const proxy = await import("../src/routing/proxy");
   expect("isPrivateIp" in proxy).toBe(false);
-  const proxySrc = await Bun.file("src/proxy.ts").text();
+  const proxySrc = await Bun.file("src/routing/proxy.ts").text();
   expect(proxySrc).not.toContain("PRIVATE_IPS");
-  expect(proxySrc).toContain(`await import("./shared/ssrf")`);
+  expect(proxySrc).toContain(`await import("../core/ssrf")`);
   expect(proxySrc).not.toMatch(/^import\s+\{[^}]*\}\s+from\s+["']\.\/shared\/ssrf["']/m);
 
   // 1. Secret internal server on 127.0.0.1 must NEVER be reached on DNS rebinding (public -> private)
@@ -1123,7 +1123,7 @@ test("0005 shared SSRF proxy: single guard, lazy ssrf load, DNS rebinding proof,
 });
 
 test("0006 middleware.public: zero-Proxy escape proof, late public-vs-private streams, outermost-only, Vary, and shared cache", async () => {
-  const { auditSite } = await import("../src/check");
+  const { auditSite } = await import("../src/check/check");
 
   function startSharedCache(originUrl: string) {
     type Entry = {
@@ -1427,7 +1427,7 @@ test("request scope works when an npm package lazily imports bloodjet/server und
   );
   await write(
     "node_modules/lazy-scope-pkg/index.js",
-    `const target = ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+    `const target = ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
 export const readScopedId = () =>
   import(target).then(async (mod) => {
     await Bun.sleep(5);

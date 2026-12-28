@@ -2,10 +2,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { Fragment, h } from "preact";
 import { renderToString } from "preact-render-to-string";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { attr, attrEnum, attrStyle, escapeHtml, expr, precompileJsx, tpl } from "../src/jsx-precompile";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { attr, attrEnum, attrStyle, escapeHtml, expr, precompileJsx, tpl } from "../src/core/jsx-precompile";
 
 const referenceTSX = new Bun.Transpiler({
   loader: "tsx",
@@ -549,7 +549,7 @@ test("differential parity: component children & props work with cloneElement, fi
 
 test("lazy TplVNode materializes identically across every JS shape, preserves key/ref/events/mutations, and rejects spoofed objects", async () => {
   const { cloneElement, Fragment, h, isValidElement, toChildArray } = await import("preact");
-  const { renderServer } = await import("../src/ssr");
+  const { renderServer } = await import("../src/render/ssr");
 
   // Compile a module containing all shapes: helper fn, rows.map(row), early return, object prop, array literal,
   // .push(), spread props, wrapper component, Fragment, key, ref, and onClick handler.

@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { prepareBloodIndex } from "../src/blood";
-import { createMiddlewareMatcher } from "../src/rules";
-import { auditSite } from "../src/check";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { prepareBloodIndex } from "../src/server/blood";
+import { createMiddlewareMatcher } from "../src/routing/rules";
+import { auditSite } from "../src/check/check";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);

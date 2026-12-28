@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { filename } from "../src/render";
-import { asset, mergeVary, setHeaders } from "../src/delivery";
-import { match } from "../src/live";
-import { canonicalMarkdownRedirect, negotiateAccept, toMarkdownPath } from "../src/negotiate";
+import { filename } from "../src/render/render";
+import { asset, mergeVary, setHeaders } from "../src/core/delivery";
+import { match } from "../src/server/live";
+import { canonicalMarkdownRedirect, negotiateAccept, toMarkdownPath } from "../src/routing/negotiate";
 import {
   applyHeaders,
   compileRules,
@@ -12,8 +12,8 @@ import {
   evaluateRewrites,
   isAllowedDevOrigin,
   stripHopByHop,
-} from "../src/rules";
-import { createTestApp } from "../src/test-helpers";
+} from "../src/routing/rules";
+import { createTestApp } from "../src/server/test-helpers";
 
 // Fixed time budget so fuzzing runs cleanly in CI (override with BLOODJET_FUZZ_MS=4000 for deeper runs).
 const TOTAL_MS = Math.max(80, Number(Bun.env.BLOODJET_FUZZ_MS ?? 400));

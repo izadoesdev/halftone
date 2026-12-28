@@ -1,8 +1,8 @@
 import { linkDir } from "./_platform";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { auditSite } from "../src/check";
-import { publish } from "../src/build";
+import { auditSite } from "../src/check/check";
+import { publish } from "../src/build/build";
 
 let root: string;
 const write = (path: string, body: string | Uint8Array) => Bun.write(root + "/" + path, body);
@@ -166,9 +166,9 @@ test("bloodjet check passes cleanly on a well-formed site and stays unloaded dur
     [
       process.execPath,
       "-e",
-      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/check.ts"))));`,
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/check/check.ts"))));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
@@ -178,7 +178,7 @@ test("bloodjet check passes cleanly on a well-formed site and stays unloaded dur
 });
 
 test("brand-new bloodjet init starter passes bloodjet check with 0 errors and 0 warnings", async () => {
-  const { init } = await import("../src/init");
+  const { init } = await import("../src/build/init");
   const { mkdir, symlink } = await import("node:fs/promises");
   const starter = root + "/starter";
   await init(starter);

@@ -18,8 +18,8 @@ import {
   validateKey,
 } from "../src/batteries/uploads";
 import { uploadDirect, uploadFile } from "../src/batteries/uploads.client";
-import { publish } from "../src/build";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { start } from "../src/server/serve";
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
 const PNG_V2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
@@ -1020,7 +1020,7 @@ describe("Direct File/Blob upload and <Form> + formAction integration", () => {
     const storeDir = join(siteDir, "uploads-data");
     try {
       const indexMod = JSON.stringify(`${import.meta.dir}/../src/index`);
-      const formsMod = JSON.stringify(`${import.meta.dir}/../src/forms`);
+      const formsMod = JSON.stringify(`${import.meta.dir}/../src/batteries/forms`);
       const uploadsMod = JSON.stringify(`${import.meta.dir}/../src/batteries/uploads`);
 
       await Bun.write(

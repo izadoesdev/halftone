@@ -2,11 +2,11 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { redactError } from "../src/internal";
-import { getShutdown } from "../src/shutdown";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { redactError } from "../src/core/internal";
+import { getShutdown } from "../src/server/shutdown";
 import {
   after,
   assertEvlogAvailable,
@@ -59,7 +59,7 @@ test("unused observability loads zero observability code and ships 0 B client JS
       process.execPath,
       "-e",
       `
-    import { start } from ${JSON.stringify(join(repoRoot, "src/serve.ts"))};
+    import { start } from ${JSON.stringify(join(repoRoot, "src/server/serve.ts"))};
     const s = await start(${JSON.stringify(dir)}, 0);
     const res = await fetch(s.url);
     const hasReqId = res.headers.has("x-request-id");

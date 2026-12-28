@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { compileRules, resolveConfig } from "../src/rules";
-import { match } from "../src/live";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { compileRules, resolveConfig } from "../src/routing/rules";
+import { match } from "../src/server/live";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -644,7 +644,7 @@ test("basePath + trailingSlash: false, optional catch-all API, and Blood guard",
   });
 
   // Blood engine rejects sites using basePath / non-default delivery options
-  const { prepareBloodIndex } = await import("../src/blood");
+  const { prepareBloodIndex } = await import("../src/server/blood");
   await expect(prepareBloodIndex(root)).rejects.toThrow("default static sites only");
 });
 

@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compile } from "../src/build";
-import { auditSite } from "../src/check";
-import { match, serverRoutes } from "../src/live";
-import { createOgHandler, renderOg, signOgUrl, SsrfError, verifyOgUrl } from "../src/og";
+import { compile } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import { match, serverRoutes } from "../src/server/live";
+import { createOgHandler, renderOg, signOgUrl, SsrfError, verifyOgUrl } from "../src/render/og";
 
 const SECRET_A = "a".repeat(32) + "-og-signing-key-primary";
 const SECRET_B = "b".repeat(32) + "-og-signing-key-rotated";
@@ -87,7 +87,7 @@ describe("og: renderOg, formats, debug, strictCss, glyphs, SSRF & peer checks", 
 
   test("renders hostile text, nested components, and inline styles identically via src/ssr.ts", async () => {
     const { renderToString } = await import("preact-render-to-string");
-    const { renderServer } = await import("../src/ssr");
+    const { renderServer } = await import("../src/render/ssr");
     const Badge = ({ label }: { label: string }) => (
       <span style={{ padding: "4px 8px", background: "#1e293b", color: "#38bdf8" }}>{label}</span>
     );
@@ -633,7 +633,7 @@ export default site;
 test("og: Site.og works with zero font config and automatically inherits Site.fonts", async () => {
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { join } = await import("node:path");
-  const { compile } = await import("../src/build");
+  const { compile } = await import("../src/build/build");
   const root1 = mkdtempSync(join(import.meta.dir, ".og-nofont-"));
   const root2 = mkdtempSync(join(import.meta.dir, ".og-sitefont-"));
   try {

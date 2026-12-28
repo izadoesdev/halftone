@@ -11,7 +11,7 @@ import {
   matchesRemotePattern,
   safeLocalPath,
   SsrfError,
-} from "../src/shared/ssrf";
+} from "../src/core/ssrf";
 
 /** Minimal real RFC 1035 UDP DNS server that answers A records dynamically per query. */
 async function startLocalDns(answerForQuery: (queryNum: number, name: string) => string) {

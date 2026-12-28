@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { auditSite } from "../src/check";
-import { dev } from "../src/dev-server";
-import { createI18n, createTranslator, extractLocale, localeDir, negotiateLocale } from "../src/i18n";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import { dev } from "../src/dev/dev-server";
+import { createI18n, createTranslator, extractLocale, localeDir, negotiateLocale } from "../src/batteries/i18n";
+import { start } from "../src/server/serve";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -689,7 +689,7 @@ test("unused feature guarantee: site without bloodjet/i18n never loads src/i18n.
     [
       process.execPath,
       "-e",
-      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
      const files = await compile(${JSON.stringify(root)});
      const html = await files.get("/index.html")!.text();
      if (html.includes("dir=")) throw new Error("unexpected dir attr");

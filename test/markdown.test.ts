@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
-import { revalidate } from "../src/live";
-import { createAgentDetector, htmlToMarkdown, negotiateAccept, stripAgentOnlyHtml } from "../src/seo-entry";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
+import { revalidate } from "../src/server/live";
+import { createAgentDetector, htmlToMarkdown, negotiateAccept, stripAgentOnlyHtml } from "../src/seo/seo-entry";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -494,7 +494,7 @@ test("sites with markdown: false never load src/markdown.ts or src/llms.ts durin
     [
       process.execPath,
       "-e",
-      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build.tsx")};
+      `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
        console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.includes("markdown") || k.includes("llms"))));`,
     ],

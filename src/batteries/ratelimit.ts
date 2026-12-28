@@ -1,4 +1,4 @@
-import { enablePeers, requestIp } from "../live";
+import { enablePeers, requestIp } from "../server/live";
 import {
   memoryAtomicStore,
   sqliteAtomicStore,
@@ -7,7 +7,7 @@ import {
   type GcraHit,
   type GcraItem,
   type RecordMode,
-} from "../shared/atomic-store";
+} from "../core/atomic-store";
 import type { Middleware } from "../index";
 
 enablePeers();

@@ -1,11 +1,6 @@
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
-import {
-  AtomicStoreFullError,
-  memoryAtomicStore,
-  redisAtomicStore,
-  sqliteAtomicStore,
-} from "../src/shared/atomic-store";
+import { AtomicStoreFullError, memoryAtomicStore, redisAtomicStore, sqliteAtomicStore } from "../src/core/atomic-store";
 import {
   clearSecureCookie,
   fromBase64Url,
@@ -18,8 +13,8 @@ import {
   toBase64Url,
   validateSecrets,
   verifyValue,
-} from "../src/shared/crypto";
-import { memoryCacheStore } from "../src/shared/cache-store";
+} from "../src/core/crypto";
+import { memoryCacheStore } from "../src/core/cache-store";
 import {
   after,
   composeMiddleware,
@@ -28,7 +23,7 @@ import {
   getRequestScope,
   runWithRequestScope,
   withRequestScope,
-} from "../src/shared/request-scope";
+} from "../src/core/request-scope";
 
 const S1 = "a".repeat(32);
 const S2 = "b".repeat(32);
@@ -173,7 +168,7 @@ test("AtomicStore GCRA: 100 parallel checks allow exactly N, reject-when-full st
   const coldPath = import.meta.dir + "/.atomic-cold-" + Bun.randomUUIDv7() + ".sqlite";
   try {
     const coldScript = `
-      import { sqliteAtomicStore } from ${JSON.stringify(import.meta.dir + "/../src/shared/atomic-store.ts")};
+      import { sqliteAtomicStore } from ${JSON.stringify(import.meta.dir + "/../src/core/atomic-store.ts")};
       const store = sqliteAtomicStore(${JSON.stringify(coldPath)});
       let allowed = 0;
       for (let i = 0; i < 25; i++) if (store.gcra([{ key: "cold:k", limit: ${N}, windowMs: 60_000 }])[0].allowed) allowed++;

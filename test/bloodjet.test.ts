@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 import { rmSafe, skipIfNoSymlinks } from "./_platform";
 
 let root: string;
@@ -309,11 +309,13 @@ test("the CLI reports its version, suggests command typos, and rejects unknown f
 });
 
 test("responsive preloads match escaped sizes and reuse unchanged variants across edits", async () => {
-  const { createBuildCache } = await import("../src/build");
+  const { createBuildCache } = await import("../src/build/build");
   const cache = createBuildCache();
   const build = async () => {
     using graph = new Bun.ModuleGraph();
-    const { compile } = await graph.import<typeof import("../src/build")>(import.meta.dir + "/../src/build.tsx");
+    const { compile } = await graph.import<typeof import("../src/build/build")>(
+      import.meta.dir + "/../src/build/build.tsx",
+    );
     return await graph.run(compile, root, { cache });
   };
   const photo = Bun.file(import.meta.dir + "/fixture.png");
@@ -511,7 +513,7 @@ test("build data survives a new graph, expires and recovers without caching a fa
 });
 
 test("install source stays centralized in src/source.ts and aligned with README.md", async () => {
-  const { installSpec, ref } = await import("../src/source");
+  const { installSpec, ref } = await import("../src/core/source");
   const readme = await Bun.file(import.meta.dir + "/../README.md").text();
   expect(readme).toContain(`bunx ${installSpec} init my-site`);
   expect(readme).toContain(`bun add preact@11 ${installSpec}`);
@@ -520,7 +522,7 @@ test("install source stays centralized in src/source.ts and aligned with README.
 
 test("resolveInstallSpec pins the exact GitHub commit and falls back to ^version on npm", async () => {
   const { rm } = await import("node:fs/promises");
-  const { resolveInstallSpec } = await import("../src/source");
+  const { resolveInstallSpec } = await import("../src/core/source");
   const base = import.meta.dir + "/.spec-" + Bun.randomUUIDv7();
   try {
     // 1. Enclosing bun.lock from bunx github:owner/repo#ref

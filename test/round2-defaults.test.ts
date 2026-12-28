@@ -3,13 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { linkDirSync, rmSafe } from "./_platform";
-import { compile } from "../src/build";
-import { auditSite } from "../src/check";
-import { dev } from "../src/dev-server";
-import { actions, formAction } from "../src/forms";
-import { init } from "../src/init";
-import { onServerRenderIssue } from "../src/render";
-import { start } from "../src/serve";
+import { compile } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import { dev } from "../src/dev/dev-server";
+import { actions, formAction } from "../src/batteries/forms";
+import { init } from "../src/build/init";
+import { onServerRenderIssue } from "../src/render/render";
+import { start } from "../src/server/serve";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const REPO_POSIX = REPO_ROOT.replaceAll("\\", "/");
@@ -416,7 +416,7 @@ describe("Round 2 Item 7: <form> without method on an action page (warn once, ne
       "widget.tsx": `import { island } from "${REPO_POSIX}/src/index.tsx"; export default island(import.meta, () => <button>Hi</button>);`,
       "site.tsx": `
         import { Defer } from "${REPO_POSIX}/src/index.tsx";
-        import { Form } from "${REPO_POSIX}/src/forms.ts";
+        import { Form } from "${REPO_POSIX}/src/batteries/forms.ts";
         import Widget from "./widget";
         export default {
           pages: [

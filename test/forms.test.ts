@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
 import {
   actions,
   defineAction,
@@ -10,11 +10,11 @@ import {
   isSecretField,
   parseForm,
   type StandardSchemaV1,
-} from "../src/forms";
-import { callAction } from "../src/forms-client";
+} from "../src/batteries/forms";
+import { callAction } from "../src/client/forms-client";
 import { redirect, unauthorized } from "../src/index";
-import { checkOrigin } from "../src/origin";
-import { start } from "../src/serve";
+import { checkOrigin } from "../src/routing/origin";
+import { start } from "../src/server/serve";
 import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, skipIfNoRedis } from "./_platform";
 
@@ -590,7 +590,7 @@ describe("Full-stack integration & lazy-loading", () => {
       [
         process.execPath,
         "-e",
-        'await import("./src/forms.ts"); const k = Object.keys(require.cache).filter(x => x.includes("forms-client") || x.includes("sqlite")); if (k.length) throw new Error("Eagerly loaded: " + k.join(","));',
+        'await import("./src/batteries/forms.ts"); const k = Object.keys(require.cache).filter(x => x.includes("forms-client") || x.includes("sqlite")); if (k.length) throw new Error("Eagerly loaded: " + k.join(","));',
       ],
       { cwd: `${import.meta.dir}/..` },
     );
@@ -600,7 +600,7 @@ describe("Full-stack integration & lazy-loading", () => {
   test("multi-action page, 422 status, PRG stripping _action, Bun.CSRF, middleware, revalidate, and typed island RPC", async () => {
     await write(
       "api/todos.ts",
-      `import { defineAction, fail } from ${JSON.stringify(import.meta.dir + "/../src/forms")};
+      `import { defineAction, fail } from ${JSON.stringify(import.meta.dir + "/../src/batteries/forms")};
       export const POST = defineAction(
         (d) => {
           const title = String(d.title ?? "").trim();
@@ -614,7 +614,7 @@ describe("Full-stack integration & lazy-loading", () => {
     await write(
       "site.tsx",
       `import { redirect, unauthorized } from ${JSON.stringify(import.meta.dir + "/../src/index")};
-      import { actions, fail, formAction } from ${JSON.stringify(import.meta.dir + "/../src/forms")};
+      import { actions, fail, formAction } from ${JSON.stringify(import.meta.dir + "/../src/batteries/forms")};
 
       const SECRET = "site-csrf-secret";
       const notes: string[] = [];
@@ -916,7 +916,7 @@ describe("Shortest-path <Form>, PRG flash, content-hashed _token, single-flight 
   });
 
   test("HTMLRewriter restores nested <Field /> components, .map(), select/optgroup, textarea, checkbox groups, [] names, quotes/<, never echoes password/file, and flash { ok: true, action } shows once", async () => {
-    const formsMod = JSON.stringify(`${import.meta.dir}/../src/forms`);
+    const formsMod = JSON.stringify(`${import.meta.dir}/../src/batteries/forms`);
     await write(
       "site.tsx",
       `import type { Context } from ${JSON.stringify(`${import.meta.dir}/../src/index`)};
@@ -1184,7 +1184,7 @@ describe("Real Chromium browser E2E (JavaScript OFF and JavaScript ON)", () => {
     await write(
       "site.tsx",
       `import { Defer } from ${JSON.stringify(`${src}/index`)};
-      import { Form, fail, formAction } from ${JSON.stringify(`${src}/forms`)};
+      import { Form, fail, formAction } from ${JSON.stringify(`${src}/batteries/forms`)};
       const Late = async () => {
         await Bun.sleep(5);
         return <Form><input name="item" /><input name="note" /></Form>;
@@ -1223,13 +1223,13 @@ describe("Real Chromium browser E2E (JavaScript OFF and JavaScript ON)", () => {
     const src = `${import.meta.dir}/../src`;
     await write(
       "add.ts",
-      `import { enhanceForm } from ${JSON.stringify(`${src}/forms-client.ts`)};
+      `import { enhanceForm } from ${JSON.stringify(`${src}/client/forms-client.ts`)};
       export default (el: HTMLElement) => enhanceForm(el, { onRedirect() {}, onResult: (r) => { document.title = "ok:" + r.ok; } });`,
     );
     await write(
       "site.tsx",
       `import { enhance } from ${JSON.stringify(`${src}/index`)};
-      import { Form, formAction } from ${JSON.stringify(`${src}/forms`)};
+      import { Form, formAction } from ${JSON.stringify(`${src}/batteries/forms`)};
       let saved = 0;
       const Add = enhance(import.meta, () => <Form><input name="item" value="tea" /><button>Add</button></Form>, "./add.ts");
       export default { pages: [{
@@ -1273,8 +1273,8 @@ describe("Real Chromium browser E2E (JavaScript OFF and JavaScript ON)", () => {
     if (skipIfNoChromium("forms Chromium E2E")) return;
 
     const indexMod = JSON.stringify(`${import.meta.dir}/../src/index`);
-    const formsMod = JSON.stringify(`${import.meta.dir}/../src/forms`);
-    const clientMod = JSON.stringify(`${import.meta.dir}/../src/forms-client.ts`);
+    const formsMod = JSON.stringify(`${import.meta.dir}/../src/batteries/forms`);
+    const clientMod = JSON.stringify(`${import.meta.dir}/../src/client/forms-client.ts`);
 
     await write(
       "site.tsx",

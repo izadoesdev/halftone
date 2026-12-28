@@ -5,9 +5,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync
 import { resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
 import { renderToString } from "preact-render-to-string";
-import { compile, publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { compile, publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 import {
   BUILD_HEADER,
   Form,
@@ -28,7 +28,7 @@ import {
   useSearchParams,
   useSelectedLayoutSegment,
   useSelectedLayoutSegments,
-} from "../src/navigation";
+} from "../src/render/navigation";
 
 const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
 const tmpDir = (name: string) => {
@@ -143,10 +143,10 @@ describe("bloodjet/navigation protocol & SSR primitives", () => {
 
 describe("0 B opt-in guarantee & client bundle budget", () => {
   test("src/navigation.tsx never imports navigation.client.ts and built boot stub <= 900 B & lazy runtime <= 6 KiB brotli", async () => {
-    const src = await Bun.file(resolve(repoRoot, "src/navigation.tsx")).text();
+    const src = await Bun.file(resolve(repoRoot, "src/render/navigation.tsx")).text();
     expect(src).not.toMatch(/navigation\.client/);
 
-    const bootEntry = resolve(repoRoot, "src/navigation.boot.ts");
+    const bootEntry = resolve(repoRoot, "src/client/navigation.boot.ts");
     const built = await Bun.build({
       entrypoints: [repoRoot + "/.nav-budget-check.js"],
       files: {
@@ -210,7 +210,7 @@ describe("Site.navigation end-to-end build, live, middleware, Defer, and deploy 
           dir + "/site.tsx",
           `/** @jsxImportSource preact */
 import { Defer, redirect, type Layout, type Site } from "${repoRoot}/src/index";
-import { usePathname, useParams } from "${repoRoot}/src/navigation";
+import { usePathname, useParams } from "${repoRoot}/src/render/navigation";
 
 const Root: Layout = ({ children }) => <div id="root">{children}</div>;
 const Docs: Layout = ({ children }) => <section id="docs">{children}</section>;
@@ -455,7 +455,7 @@ export default {
   });
 
   test("IslandProvider renders wrap(children) cleanly on SSR without global state", async () => {
-    const { IslandProvider } = await import("../src/navigation");
+    const { IslandProvider } = await import("../src/render/navigation");
     const { createContext } = await import("preact");
     const { useContext } = await import("preact/hooks");
     const Ctx = createContext("default");
@@ -621,7 +621,7 @@ export default { navigation: true, prefetch: "prefetch" } satisfies Site;
   });
 
   test("client runtime never snapshots outerHTML, caps viewStates, handles executable scripts, and preserves POST errors", async () => {
-    const src = await Bun.file(repoRoot + "/src/navigation.client.ts").text();
+    const src = await Bun.file(repoRoot + "/src/client/navigation.client.ts").text();
     expect(src).not.toContain("outerHTML");
     expect(src).not.toContain("$bjT0");
     expect(src).toContain("MAX_VIEW_STATES");
@@ -681,9 +681,9 @@ export default { navigation: true } satisfies Site;
 });
 
 test("NavigationContext never collides with Islands __cC0 inside Bun.ModuleGraph in dev", async () => {
-  const outer = await import("../src/navigation");
+  const outer = await import("../src/render/navigation");
   using g = new Bun.ModuleGraph();
-  const inner = await g.import<typeof import("../src/internal")>(import.meta.dir + "/../src/internal.tsx");
+  const inner = await g.import<typeof import("../src/core/internal")>(import.meta.dir + "/../src/core/internal.tsx");
   const navId =
     (outer.NavigationContext as unknown as Record<string, unknown>).__c ??
     (outer.NavigationContext as unknown as Record<string, unknown>)._id;

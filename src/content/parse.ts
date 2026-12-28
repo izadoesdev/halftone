@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import type { VNode } from "preact";
-import { tpl } from "../jsx-precompile";
+import { tpl } from "../core/jsx-precompile";
 
 export type TocEntry = { depth: number; id: string; text: string };
 export type ReadingTime = { words: number; minutes: number };

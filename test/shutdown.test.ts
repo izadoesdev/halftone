@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { publish } from "../src/build";
-import { isDraining, onShutdown } from "../src/public-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { isDraining, onShutdown } from "../src/server/public-server";
+import { start } from "../src/server/serve";
 import { rmSafe, skipIfNoUnixSignals } from "./_platform";
 
 let root: string;

@@ -8,9 +8,9 @@ import { brotliCompressSync, constants } from "node:zlib";
 import { createRealtime, isAllowedOrigin, sse } from "../src/batteries/realtime";
 import { createSession } from "../src/batteries/session";
 import { connect } from "../src/batteries/realtime.client";
-import { publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { start } from "../src/server/serve";
 
 const dirs: string[] = [];
 const makeDir = () => {
@@ -903,8 +903,8 @@ export default {
       process.execPath,
       "-e",
       `
-      import { publish } from ${JSON.stringify(process.cwd() + "/src/build.tsx")};
-      import { start } from ${JSON.stringify(process.cwd() + "/src/serve.ts")};
+      import { publish } from ${JSON.stringify(process.cwd() + "/src/build/build.tsx")};
+      import { start } from ${JSON.stringify(process.cwd() + "/src/server/serve.ts")};
       await publish(${JSON.stringify(dir)}, { json: true });
       const s = await start(${JSON.stringify(dir)}, 0);
       await fetch("http://127.0.0.1:" + s.port + "/");

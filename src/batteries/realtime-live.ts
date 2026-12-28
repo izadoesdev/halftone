@@ -1,6 +1,6 @@
 import { Fragment, h, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
-import { ISLAND_OUTSIDE_PAGE_ERROR, Islands, registeredClients } from "../internal";
+import { ISLAND_OUTSIDE_PAGE_ERROR, Islands, registeredClients } from "../core/internal";
 import type { Channel, LiveAction } from "./realtime";
 
 const WS_CLIENT = import.meta.dir + "/realtime.client.ts";

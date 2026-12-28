@@ -13,12 +13,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { compile, publish } from "../src/build";
-import { dev } from "../src/dev-server";
-import { extractFontMetrics, googleFont, localFont, resolveFont } from "../src/fonts";
-import { auditSite } from "../src/check";
-import { start } from "../src/serve";
-import { darkModeHead, escapeInlineCss, extractCandidates, validateCssSyntax } from "../src/styles";
+import { compile, publish } from "../src/build/build";
+import { dev } from "../src/dev/dev-server";
+import { extractFontMetrics, googleFont, localFont, resolveFont } from "../src/styles/fonts";
+import { auditSite } from "../src/check/check";
+import { start } from "../src/server/serve";
+import { darkModeHead, escapeInlineCss, extractCandidates, validateCssSyntax } from "../src/styles/styles";
 
 const REPO = resolve(import.meta.dir, "..");
 const HANKEN = resolve(REPO, "example/public/hanken.woff2");
@@ -546,7 +546,7 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
       [
         process.execPath,
         "-e",
-        `import { compile } from ${JSON.stringify(resolve(REPO, "src/build.tsx"))};
+        `import { compile } from ${JSON.stringify(resolve(REPO, "src/build/build.tsx"))};
          await compile(${JSON.stringify(dir)});
          const loaded = Object.keys(require.cache).filter((k) => /src\\/(?:fonts|styles)\\.ts$/.test(k));
          console.log(JSON.stringify(loaded));`,
@@ -1129,7 +1129,7 @@ test("first-paint defaults: inline <=8KB gz CSS, fetchpriority=low, CSP & soft-n
 }, 30000);
 
 test("Tailwind stylesheets import package CSS through the style condition, style field, subpaths and linked packages", async () => {
-  const { resolveCssImport } = await import("../src/styles");
+  const { resolveCssImport } = await import("../src/styles/styles");
   const root = join(import.meta.dir, ".css-pkg-" + Bun.randomUUIDv7());
   const pkg = async (dir: string, manifest: object, ...files: string[]) => {
     await Bun.write(join(root, dir, "package.json"), JSON.stringify(manifest));
@@ -1883,7 +1883,7 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
   test("extractFontMetrics handles >64KB WOFF2 (Japanese) and script-calibrated fallbacks when script fonts exist", async () => {
     const sf = process.env.BLOODJET_SCRIPT_FONTS;
     if (!sf || !existsSync(join(sf, "@fontsource/noto-sans-jp"))) return;
-    const { extractFontMetrics } = await import("../src/fonts");
+    const { extractFontMetrics } = await import("../src/styles/fonts");
 
     const jpBytes = await Bun.file(
       join(sf, "@fontsource/noto-sans-jp/files/noto-sans-jp-japanese-400-normal.woff2"),

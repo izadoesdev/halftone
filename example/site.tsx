@@ -1,5 +1,5 @@
 import { redirect, type Site } from "bloodjet";
-import { installSpec, ref, repo } from "../src/source";
+import { installSpec, ref, repo } from "../src/core/source";
 import Install from "./copy";
 
 const [jet, copy] = await Promise.all([

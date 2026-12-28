@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { CacheEntry, CacheStore, MemoryCacheStoreOptions } from "../shared/cache-store";
+import type { CacheEntry, CacheStore, MemoryCacheStoreOptions } from "../core/cache-store";
 
 interface EntryRow {
   value: string;

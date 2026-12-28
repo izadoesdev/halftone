@@ -2,10 +2,10 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import sharp from "sharp";
-import { publish } from "../src/build";
-import { auditSite } from "../src/check";
-import * as seoEntry from "../src/seo-entry";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import * as seoEntry from "../src/seo/seo-entry";
+import { start } from "../src/server/serve";
 
 const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
 const dirs: string[] = [];
@@ -27,13 +27,13 @@ function makeProject(name: string, siteTsx: string) {
         moduleResolution: "bundler",
         paths: {
           bloodjet: [repoRoot + "/src/index.tsx"],
-          "bloodjet/seo": [repoRoot + "/src/seo-entry.ts"],
+          "bloodjet/seo": [repoRoot + "/src/seo/seo-entry.ts"],
         },
       },
     }),
   );
   const rewritten = siteTsx
-    .replaceAll('"bloodjet/seo"', JSON.stringify(repoRoot + "/src/seo-entry.ts"))
+    .replaceAll('"bloodjet/seo"', JSON.stringify(repoRoot + "/src/seo/seo-entry.ts"))
     .replaceAll('"bloodjet"', JSON.stringify(repoRoot + "/src/index.tsx"));
   writeFileSync(dir + "/site.tsx", rewritten);
   return dir;

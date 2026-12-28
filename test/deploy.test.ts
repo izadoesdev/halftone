@@ -2,10 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
 import { chmod, cp, mkdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
-import { publish } from "../src/build";
-import { runDeployTarget } from "../src/deploy";
-import { loadSite } from "../src/render";
-import { start } from "../src/serve";
+import { publish } from "../src/build/build";
+import { runDeployTarget } from "../src/build/deploy";
+import { loadSite } from "../src/render/render";
+import { start } from "../src/server/serve";
 import { rmSafe, skipIfNoUnixSignals } from "./_platform";
 
 const temps: string[] = [];
@@ -541,9 +541,9 @@ test("zero-downtime builds retain previous hashed assets, health flips to 503 on
     [
       process.execPath,
       "-e",
-      `import { publish } from "./src/build.tsx";
+      `import { publish } from "./src/build/build.tsx";
        await publish(${JSON.stringify(dir)}, { json: true });
-       if (Object.keys(require.cache).some((k) => k.endsWith("/src/deploy.ts"))) process.exit(42);`,
+       if (Object.keys(require.cache).some((k) => k.endsWith("/src/build/deploy.ts"))) process.exit(42);`,
     ],
     { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe" },
   );

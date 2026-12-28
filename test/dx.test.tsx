@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
 import { linkDir } from "./_platform";
-import { publish } from "../src/build";
-import { auditSite } from "../src/check";
-import { dev } from "../src/dev-server";
-import { errorPage } from "../src/error-page";
+import { publish } from "../src/build/build";
+import { auditSite } from "../src/check/check";
+import { dev } from "../src/dev/dev-server";
+import { errorPage } from "../src/core/error-page";
 import type { Context, Handler, RouteParams, Site } from "../src/index";
-import { start } from "../src/serve";
-import { buildLine, buildSummary, serverLine } from "../src/terminal";
+import { start } from "../src/server/serve";
+import { buildLine, buildSummary, serverLine } from "../src/core/terminal";
 
 const REPO = import.meta.dir + "/..";
 const CLI = REPO + "/src/cli.ts";
@@ -246,7 +246,7 @@ export default {
     [
       BUN,
       "-e",
-      `import { start } from ${JSON.stringify(REPO + "/src/serve.ts")};
+      `import { start } from ${JSON.stringify(REPO + "/src/server/serve.ts")};
        const s = await start(${JSON.stringify(root)}, 0);
        await fetch(new URL("/boom/", s.url));
        await s.stop(true);
@@ -726,7 +726,7 @@ test("200 consecutive edits in dev always match a fresh compile() build and keep
 
     if (i === 1 || i % 20 === 0) {
       using fresh = new Bun.ModuleGraph();
-      const { compile } = await fresh.import<typeof import("../src/build")>(REPO + "/src/build.tsx");
+      const { compile } = await fresh.import<typeof import("../src/build/build")>(REPO + "/src/build/build.tsx");
       const files = await fresh.run(compile, root);
       expect(norm(homeHtml)).toBe(norm(await files.get("/index.html")!.text()));
       expect(norm(aboutHtml)).toBe(norm(await files.get("/about/index.html")!.text()));

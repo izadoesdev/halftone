@@ -9,9 +9,9 @@ import {
   prepareBloodIndex,
   resolveBloodBinary,
   startBlood,
-} from "../src/blood";
-import { publish } from "../src/build";
-import { start } from "../src/serve";
+} from "../src/server/blood";
+import { publish } from "../src/build/build";
+import { start } from "../src/server/serve";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);
@@ -893,7 +893,7 @@ test.skipIf(!hasPinnedBlood())(
   "Blood proxy hardens Upgrade/101, h2c, CONNECT, upgrade-with-body, overlong response head, Bloodjet realtime WS, and missing-clang build error",
   async () => {
     const rtImport = JSON.stringify(import.meta.dir + "/../src/batteries/realtime.ts");
-    const srvImport = JSON.stringify(import.meta.dir + "/../src/public-server.ts");
+    const srvImport = JSON.stringify(import.meta.dir + "/../src/server/public-server.ts");
     await write(
       "site.tsx",
       `import { getClient } from ${srvImport};

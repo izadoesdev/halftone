@@ -1,9 +1,9 @@
 import { linkDir } from "./_platform";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, rm, stat, symlink } from "node:fs/promises";
-import { publish } from "../src/build";
-import { href } from "../src/route-match";
-import { generateRouteTypes, writeRouteTypes } from "../src/typegen";
+import { publish } from "../src/build/build";
+import { href } from "../src/routing/route-match";
+import { generateRouteTypes, writeRouteTypes } from "../src/routing/typegen";
 
 let root: string;
 const write = (rel: string, body: string) => Bun.write(`${root}/${rel}`, body);
