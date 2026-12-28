@@ -4,7 +4,7 @@ import { islandKey } from "../render/head";
 import { reactCompatPlugin } from "../site/compat";
 import { serverOnlyPlugin } from "../site/server-only";
 import type { Site } from "../index";
-import type { CssAssetTracker, StyleCache } from "../styles/index";
+import type { CssAssetTracker, StyleCache } from "../styles";
 import { bootstrap, resolveClientExports } from "./bootstrap";
 
 export type { Bundle };
@@ -75,7 +75,7 @@ export type CssPluginEnv = {
   distDir: string;
   assets: Record<string, string>;
   darkMode: Site["darkMode"];
-  loadStyles: () => Promise<typeof import("../styles/index")>;
+  loadStyles: () => Promise<typeof import("../styles")>;
   getStyleCache: () => Promise<StyleCache>;
 };
 
@@ -188,7 +188,7 @@ async function runBunBuild(
       naming: { entry: name, asset: name, chunk: name },
     }));
   } catch (error) {
-    if (!isCode && root) throw (await import("../styles/index")).formatCssBuildError(error, root);
+    if (!isCode && root) throw (await import("../styles")).formatCssBuildError(error, root);
     throw formatBuildError(error, root);
   }
   if (!metafile) throw new Error("Missing bundle metadata for " + entrypoints[0]);
@@ -230,7 +230,7 @@ export async function bundle(
   }
   const files: Files = new Map();
   if (outputs.some((item) => item.path.endsWith(".css.map"))) {
-    await (await import("../styles/index")).attachCssMapUrls(outputs, files, css, (path) => loc + path.slice(2));
+    await (await import("../styles")).attachCssMapUrls(outputs, files, css, (path) => loc + path.slice(2));
   } else {
     for (const o of outputs) {
       if (css && o.path.endsWith(".css") && o.path !== css) continue;
