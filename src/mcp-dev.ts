@@ -377,6 +377,31 @@ export function createDevMcpHandler(state: DevMcpState): (req: Request) => Promi
         inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
         handler: ({ path }: { path: string }) => inspectDevPage(state, path),
       }),
+      defineTool({
+        name: "run_browser_check",
+        description: "Run real-browser state, CLS, and unexpected-movement audit against the running dev server.",
+        inputSchema: {
+          type: "object",
+          properties: { page: { type: "string" } },
+          additionalProperties: false,
+        },
+        async handler({ page }: { page?: string }) {
+          const snap = await state.getSnapshot();
+          if (!snap) return { error: "No successful build yet", buildError: state.getBuildError() };
+          const browserMod = "./check-browser";
+          const { auditSiteBrowser } = (await import(browserMod)) as typeof import("./check-browser");
+          const pages = page
+            ? [page.startsWith("/") ? page : `/${page}`]
+            : [...snap.files.keys()]
+                .filter((k) => k.endsWith(".html") && !/^\/(?:401|403|404|500)\.html$/.test(k))
+                .map((k) => (k === "/index.html" ? "/" : k.replace(/index\.html$/, "")))
+                .sort();
+          return await auditSiteBrowser(state.root, {
+            baseUrl: `http://127.0.0.1:${state.port}`,
+            pages,
+          });
+        },
+      }),
     ],
   });
 

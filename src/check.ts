@@ -22,6 +22,13 @@ export interface CheckFinding {
   line: number;
   detail: string;
   fix: string;
+  width?: number;
+  state?: string;
+  element?: string;
+  moved?: { from: [number, number, number, number]; to: [number, number, number, number] };
+  shot?: string;
+  repro?: string[];
+  pages?: string[];
 }
 
 export interface CheckOptions {
@@ -30,6 +37,10 @@ export interface CheckOptions {
   maxTransferBytes?: number;
   failOn?: "error" | "warning" | "none";
   distDir?: string;
+  files?: Map<string, Blob>;
+  browser?: boolean;
+  pages?: string[];
+  shotsDir?: string;
 }
 
 export interface CheckReport {
@@ -44,6 +55,7 @@ export interface CheckReport {
   elapsed_ms: number;
   issues: CheckFinding[];
   hints?: string[];
+  browser?: import("./check-browser").BrowserCheckSummary;
 }
 
 const ERROR_FILES = new Set(["401.html", "403.html", "404.html", "500.html"]);
@@ -113,7 +125,7 @@ function decodeHtmlAttr(value: string): string {
     .replaceAll("&gt;", ">");
 }
 
-function pagePathOf(rel: string, trailingSlash = true): string {
+export function pagePathOf(rel: string, trailingSlash = true): string {
   if (ERROR_FILES.has(rel)) return "/" + rel.slice(0, -5);
   if (rel === "index.html") return "/";
   if (rel.endsWith("/index.html"))
@@ -531,17 +543,38 @@ function compileDynamicRoute(pattern: string): RegExp {
   return new RegExp(`^${escaped}/?$`);
 }
 
+const dynImport = <T>(p: string): Promise<T> => import(p);
+const isProjectDir = (dir: string) =>
+  ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((f) => existsSync(join(dir, f)));
+
+export async function compileToTempDist(
+  root: string,
+): Promise<{ distDir: string; files: Map<string, Blob>; cleanup: () => void }> {
+  const files = await (await dynImport<typeof import("./build")>("./build")).compile(root);
+  const tmp = mkdtempSync(join(tmpdir(), "bj-check-"));
+  await Promise.all(
+    [...files.entries()].map(async ([rel, blob]) => {
+      const out = join(tmp, rel);
+      await mkdir(dirname(out), { recursive: true });
+      await Bun.write(out, blob);
+    }),
+  );
+  return { distDir: tmp, files, cleanup: () => rmSync(tmp, { recursive: true, force: true }) };
+}
+
 export async function auditSite(targetDir: string, options: CheckOptions = {}): Promise<CheckReport> {
   const started = performance.now();
   const root = resolve(targetDir);
   let distDir = root;
   let sourceFile = "site.tsx";
   let site: Site | undefined;
+  let loadedSite: Awaited<ReturnType<typeof loadSite>> | undefined;
   let endpointPatterns: string[] = [];
   let trailingSlash = true;
 
   try {
     const loaded = await loadSite(root);
+    loadedSite = loaded;
     sourceFile = loaded.entry ? relative(root, loaded.entry) || "site.tsx" : "routes";
     site = loaded.site;
     trailingSlash = loaded.config.trailingSlash;
@@ -552,16 +585,51 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     ];
   } catch {
     const sub = join(root, "dist");
-    const isProj = ["site.tsx", "src/site.tsx", "routes", "src/routes", "package.json"].some((f) =>
-      existsSync(join(root, f)),
-    );
+    const isProj = isProjectDir(root) || existsSync(join(root, "package.json"));
     if (isProj || (await lstat(sub).catch(() => null))?.isDirectory()) distDir = sub;
   }
 
+  let built: { distDir: string; files: Map<string, Blob>; cleanup: () => void } | undefined;
   if (!(await lstat(distDir).catch(() => null))?.isDirectory()) {
-    throw new Error(`Build directory "${distDir}" does not exist. Run "bloodjet build" first.`);
+    if (options.browser && isProjectDir(root)) {
+      built = await compileToTempDist(root);
+      distDir = built.distDir;
+    } else {
+      throw new Error(`Build directory "${distDir}" does not exist. Run "bloodjet build" first.`);
+    }
   }
+  try {
+    return await auditSiteWithDist(
+      targetDir,
+      root,
+      distDir,
+      sourceFile,
+      site,
+      loadedSite,
+      endpointPatterns,
+      trailingSlash,
+      options.files ?? built?.files,
+      started,
+      options,
+    );
+  } finally {
+    built?.cleanup();
+  }
+}
 
+async function auditSiteWithDist(
+  targetDir: string,
+  root: string,
+  distDir: string,
+  sourceFile: string,
+  site: Site | undefined,
+  loadedSite: Awaited<ReturnType<typeof loadSite>> | undefined,
+  endpointPatterns: string[],
+  trailingSlash: boolean,
+  compiledFiles: Map<string, Blob> | undefined,
+  started: number,
+  options: CheckOptions,
+): Promise<CheckReport> {
   const files = new Map<string, number>();
   const htmls: string[] = [];
   const issues: CheckFinding[] = [];
@@ -1194,7 +1262,7 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
   const hints = needsOriginHint
     ? [`Set Site.origin in ${sourceFile} for absolute canonical, social, hreflang, and sitemap URLs.`]
     : undefined;
-  return {
+  const staticReport: CheckReport = {
     schema: 1,
     tool: "bloodjet-check",
     root: distDir,
@@ -1207,6 +1275,47 @@ export async function auditSite(targetDir: string, options: CheckOptions = {}): 
     issues,
     ...(hints ? { hints } : {}),
   };
+  if (!options.browser) return staticReport;
+
+  const { auditSiteBrowser } = await dynImport<typeof import("./check-browser")>("./check-browser");
+  const browserReport = await auditSiteBrowser(targetDir, {
+    pages: options.pages,
+    shotsDir: options.shotsDir,
+    distDir,
+    files: compiledFiles,
+    loaded: loadedSite,
+    failOn: options.failOn,
+  });
+  const brkUrls = new Set<string>();
+  for (const bi of browserReport.issues) {
+    if (bi.kind !== "broken-image" && bi.kind !== "failed-request") continue;
+    const u = bi.kind === "broken-image" ? bi.detail.match(/"([^"]+)"/)?.[1] : bi.element;
+    if (u) for (const pg of bi.pages ?? [bi.page]) brkUrls.add(`${pg}|${u}`);
+  }
+  const dedupStatic = staticReport.issues.filter((si) => {
+    if (si.kind !== "missing-asset") return true;
+    const u = si.detail.match(/"([^"]+)"/)?.[1];
+    return !u || !brkUrls.has(`${si.page}|${u}`);
+  });
+  const combined = [...dedupStatic, ...browserReport.issues].sort(
+    (a, b) =>
+      a.sourceFile.localeCompare(b.sourceFile) ||
+      a.line - b.line ||
+      a.kind.localeCompare(b.kind) ||
+      (a.width ?? 0) - (b.width ?? 0) ||
+      a.detail.localeCompare(b.detail),
+  );
+  const totalErrors = combined.filter((i) => i.severity === "error").length;
+  return {
+    ...staticReport,
+    pages: Math.max(staticReport.pages, browserReport.pages),
+    errors: totalErrors,
+    warnings: combined.length - totalErrors,
+    issues_count: combined.length,
+    elapsed_ms: Number((performance.now() - started).toFixed(2)),
+    issues: combined,
+    browser: browserReport.browser,
+  };
 }
 
 export async function runCheckCli(rawArgs: string[]) {
@@ -1214,6 +1323,9 @@ export async function runCheckCli(rawArgs: string[]) {
   let hasTarget = false;
   let json = false;
   let noColor = false;
+  let browser = false;
+  let shotsDir: string | undefined;
+  const pages: string[] = [];
   let maxHtml = 0;
   let maxAsset = 0;
   let maxTransfer = 0;
@@ -1223,6 +1335,9 @@ export async function runCheckCli(rawArgs: string[]) {
     const arg = rawArgs[i];
     if (arg === "--json") json = true;
     else if (arg === "--no-color") noColor = true;
+    else if (arg === "--browser") browser = true;
+    else if (arg === "--page") pages.push(rawArgs[++i]);
+    else if (arg === "--shots-dir") shotsDir = rawArgs[++i];
     else if (arg === "--max-html-bytes") maxHtml = Number(rawArgs[++i]);
     else if (arg === "--max-asset-bytes") maxAsset = Number(rawArgs[++i]);
     else if (arg === "--max-transfer-bytes") maxTransfer = Number(rawArgs[++i]);
@@ -1241,20 +1356,11 @@ export async function runCheckCli(rawArgs: string[]) {
   }
 
   const absTarget = resolve(target);
-  const isProject = ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((f) => existsSync(join(absTarget, f)));
   const typeIssues: CheckFinding[] = [];
-  let tmpDist: string | undefined;
+  let built: { distDir: string; files: Map<string, Blob>; cleanup: () => void } | undefined;
   try {
-    if (isProject) {
-      const files = await (await import("./build")).compile(absTarget);
-      tmpDist = mkdtempSync(join(tmpdir(), "bj-check-"));
-      await Promise.all(
-        [...files.entries()].map(async ([rel, blob]) => {
-          const out = join(tmpDist!, rel);
-          await mkdir(dirname(out), { recursive: true });
-          await Bun.write(out, blob);
-        }),
-      );
+    if (isProjectDir(absTarget)) {
+      built = await compileToTempDist(absTarget);
       if (existsSync(join(absTarget, "tsconfig.json"))) {
         const tc = Bun.spawnSync([process.execPath, "check", "--no-script", "--no-pretty"], {
           cwd: absTarget,
@@ -1298,10 +1404,14 @@ export async function runCheckCli(rawArgs: string[]) {
       maxAssetBytes: maxAsset,
       maxTransferBytes: maxTransfer,
       failOn,
-      distDir: tmpDist,
+      distDir: built?.distDir,
+      files: built?.files,
+      browser,
+      ...(pages.length ? { pages } : {}),
+      ...(shotsDir ? { shotsDir } : {}),
     });
   } finally {
-    if (tmpDist) rmSync(tmpDist, { recursive: true, force: true });
+    built?.cleanup();
   }
   if (typeIssues.length) {
     report.issues.unshift(...typeIssues);
@@ -1316,12 +1426,53 @@ export async function runCheckCli(rawArgs: string[]) {
     const [red, yellow, green, dim, reset] = useColor
       ? ["\x1b[31m", "\x1b[33m", "\x1b[32m", "\x1b[2m", "\x1b[0m"]
       : ["", "", "", "", ""];
+    const groups = new Map<string, { first: CheckFinding; pages: Set<string>; count: number }>();
     for (const item of report.issues) {
+      const key = item.state
+        ? `${item.severity}|${item.kind}|${item.sourceFile}:${item.line}|${item.detail}`
+        : `${item.severity}|${item.kind}|${item.sourceFile}|${item.detail}`;
+      const g = groups.get(key);
+      if (g) {
+        g.count++;
+        for (const p of item.pages ?? [item.page]) g.pages.add(p);
+      } else {
+        groups.set(key, { first: item, pages: new Set(item.pages ?? [item.page]), count: 1 });
+      }
+    }
+    for (const { first: item, pages: gPages, count } of groups.values()) {
       const tone = item.severity === "error" ? red : yellow;
-      console.log(
-        `${tone}${item.severity}${reset} ${item.kind}  ${item.page} (${item.file}:${item.line}, ` +
-          `source: ${item.sourceFile})\n  ${item.detail}\n  ${dim}Fix: ${item.fix}${reset}`,
-      );
+      const suffix =
+        count > 1
+          ? gPages.size > 1
+            ? ` (${gPages.size} pages, e.g. ${item.page})`
+            : ` (${count}x on ${item.page})`
+          : "";
+      if (item.state) {
+        const loc = item.sourceFile ? `${item.sourceFile}:${item.line}` : item.file;
+        console.log(
+          `${tone}${item.severity}${reset} ${item.kind}  ${item.detail}${suffix}\n` +
+            `  ${dim}${item.page} · ${item.width ?? 1280}px · ${loc}${reset}\n` +
+            `  ${dim}Fix: ${item.fix}${reset}`,
+        );
+      } else {
+        const loc =
+          count > 1
+            ? `${item.page} · ${item.sourceFile}`
+            : `${item.page} (${item.file}:${item.line}, source: ${item.sourceFile})`;
+        console.log(
+          `${tone}${item.severity}${reset} ${item.kind}  ${item.detail}${suffix}\n` +
+            `  ${dim}${loc}${reset}\n` +
+            `  ${dim}Fix: ${item.fix}${reset}`,
+        );
+      }
+    }
+    if (report.browser) {
+      const covs = Object.values(report.browser.pages);
+      const maxCls = Math.max(0, ...covs.map((c) => c.cls));
+      const clsStr = maxCls < 0.005 ? "0" : maxCls.toFixed(2);
+      const dup = report.browser.mergedDuplicates ? ` · ${report.browser.mergedDuplicates} duplicates merged` : "";
+      const shots = report.browser.shotsDir ? ` · shots in ${report.browser.shotsDir}` : "";
+      console.log(`${dim}browser: ${covs.length} pages · max CLS ${clsStr}${dup}${shots}${reset}`);
     }
     for (const hint of report.hints ?? []) console.log(`${dim}hint  ${hint}${reset}`);
     const status =

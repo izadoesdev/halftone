@@ -381,6 +381,7 @@ export interface AppHandlerOptions {
   files?: Files;
   endpoints?: PreloadedEndpoint[];
   nativeRoutes?: boolean;
+  onError?: (error: unknown, path: string) => void;
 }
 
 export async function createAppHandler(options: AppHandlerOptions) {
@@ -883,7 +884,11 @@ export async function start(
   reusePort = false,
   preloaded?: Omit<AppHandlerOptions, "root">,
 ): Promise<Bun.Server<any>> {
-  const app = await createAppHandler(preloaded ? { ...preloaded, root: root || undefined } : { root });
+  const app = await createAppHandler(
+    preloaded
+      ? { ...preloaded, root: root || undefined, ...(preloaded.onError ? { nativeRoutes: false } : {}) }
+      : { root },
+  );
   const baseServe = {
     hostname: Bun.env.HOST ?? "127.0.0.1",
     port,
@@ -898,6 +903,17 @@ export async function start(
     },
   };
   const { realtime, rtPath, origin } = app;
+  const onError = preloaded?.onError;
+  const callFetch = onError
+    ? async (req: Request, srv?: any) => {
+        try {
+          return await app.fetch(req, srv);
+        } catch (e) {
+          onError(e, new URL(req.url).pathname);
+          return app.serverError.clone();
+        }
+      }
+    : app.fetch;
   const server: Bun.Server<any> = realtime
     ? Bun.serve({
         ...baseServe,
@@ -912,10 +928,10 @@ export async function start(
           const pathname =
             startIdx === -1 ? "/" : endIdx === -1 ? req.url.slice(startIdx) : req.url.slice(startIdx, endIdx);
           if (pathname === rtPath) return realtime.handle(req, srv);
-          return app.fetch(req, srv);
+          return callFetch(req, srv);
         },
       })
-    : Bun.serve({ ...baseServe, fetch: app.fetch });
+    : Bun.serve({ ...baseServe, fetch: callFetch });
   if (realtime) realtime.attach(server);
   attachShutdown(server, {
     hooks: app.hooks,

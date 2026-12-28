@@ -19,7 +19,7 @@ Usage: bloodjet <command> [dir] [options]
   dev       Live-reload dev server (default 127.0.0.1:4381)
   build     Write dist/ (--target static|server|docker|binary|vercel, --fast)
   start     Serve dist/ (WORKERS=N|max on Linux, --engine bun|blood)
-  check     Type-check and audit links, SEO, and headings (does not update dist/)
+  check     Type-check and audit links, SEO, and headings (--browser for live UI)
   typegen   Generate .bloodjet/routes.d.ts without building
   indexnow  Submit URLs to IndexNow (--key <key>)
 
