@@ -634,6 +634,8 @@ export async function createAppHandler(options: AppHandlerOptions) {
     fixedMap,
   );
 
+  // Static assets never call app code unless middleware is installed.
+  const userRoutes = middleware ? undefined : Object.values(routes);
   await registerStaticFiles(
     diskEntries,
     allDisk,
@@ -683,6 +685,7 @@ export async function createAppHandler(options: AppHandlerOptions) {
   if (obs) obs.mount(routes, fixedMap, allRoutes, useNativeRoutes, onErr, guard.hit);
   return {
     fetch: obs ? obs.wrap(fetchHttp, undefined, onErr) : fetchHttp,
+    userRoutes: userRoutes ?? Object.values(routes),
     routes,
     useNativeRoutes,
     serverError,
@@ -753,7 +756,7 @@ export async function start(
     };
   }
   if (app.useNativeRoutes) {
-    for (const methods of Object.values(app.routes)) {
+    for (const methods of app.userRoutes) {
       for (const method in methods) methods[method] = guarded(methods[method]);
     }
   }
