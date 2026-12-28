@@ -102,6 +102,7 @@ function posInt(v: unknown, name: string): void {
 
 /** Validate HTTP Host header (allows underscores and WHATWG empty port; rejects /, ?, #, @, \, spaces, bad ports). */
 
+let cachedHost = "";
 let cachedOriginPrefix = "";
 
 /**
@@ -110,8 +111,8 @@ let cachedOriginPrefix = "";
  */
 export function normalizeHostRequest(req: Request, fallbackOrigin?: string): Request | Response {
   const url = req.url;
-  if (cachedOriginPrefix && url.startsWith(cachedOriginPrefix)) return req;
   const host = req.headers.get("host");
+  if (host !== null && host === cachedHost && cachedOriginPrefix && url.startsWith(cachedOriginPrefix)) return req;
   if (host === null) {
     if (!url.startsWith("/") || url.startsWith("//") || CTRL.test(url)) return badReq("Invalid Host header");
     const parsedOrigin = fallbackOrigin ? URL.parse(fallbackOrigin) : null;
@@ -125,7 +126,10 @@ export function normalizeHostRequest(req: Request, fallbackOrigin?: string): Req
   }
   if (url.charCodeAt(0) === 47 || !isValidHost(host)) return badReq("Invalid Host header");
   const prefix = (url.startsWith("https://") ? "https://" : "http://") + host + "/";
-  if (url.startsWith(prefix)) cachedOriginPrefix = prefix;
+  if (url.startsWith(prefix)) {
+    cachedHost = host;
+    cachedOriginPrefix = prefix;
+  }
   return req;
 }
 
