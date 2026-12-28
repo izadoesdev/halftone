@@ -8,6 +8,7 @@ import {
   styleObjToCss,
   SVG_CAMEL,
   unwrapSignal,
+  VNODE_SYMBOL,
   VOID_TAGS,
   XML_NS,
 } from "./jsx-precompile";
@@ -808,7 +809,82 @@ function retrySuspended(
  * Returns a plain `string` synchronously when no async components or Promise children are encountered,
  * or a `Promise<string>` resolving parallel async subtrees in exact document order.
  */
+type TplProps = { tpl?: readonly string[]; exprs?: unknown[] };
+const getTpl = (v: unknown): TplProps | null => {
+  if (!v || typeof v !== "object") return null;
+  const vn = v as { constructor?: unknown; type?: unknown; props?: TplProps };
+  return vn.constructor === VNODE_SYMBOL && vn.type === Fragment && vn.props?.tpl !== undefined ? vn.props : null;
+};
+
+function renderTplFast(strings: readonly string[], exprs?: unknown[]): string | null {
+  if (!exprs) return strings[0] ?? "";
+  const elen = exprs.length;
+  if (elen <= 6 && strings.length === elen + 1) {
+    let allStr = true;
+    for (let i = 0; i < elen; i++) {
+      const v = exprs[i];
+      if (v != null && typeof v !== "string") {
+        allStr = false;
+        break;
+      }
+    }
+    if (allStr) {
+      const [a = "", b = "", c = "", d = "", e = "", f = ""] = exprs as string[];
+      if (elen === 1) return strings[0] + a + strings[1];
+      if (elen === 2) return strings[0] + a + strings[1] + b + strings[2];
+      if (elen === 3) return strings[0] + a + strings[1] + b + strings[2] + c + strings[3];
+      if (elen === 4) return strings[0] + a + strings[1] + b + strings[2] + c + strings[3] + d + strings[4];
+      if (elen === 5)
+        return strings[0] + a + strings[1] + b + strings[2] + c + strings[3] + d + strings[4] + e + strings[5];
+      return (
+        strings[0] + a + strings[1] + b + strings[2] + c + strings[3] + d + strings[4] + e + strings[5] + f + strings[6]
+      );
+    }
+  }
+  let out = strings[0] ?? "";
+  for (let i = 0; i < elen; i++) {
+    const val = exprs[i];
+    const tail = strings[i + 1] ?? "";
+    if (val == null) {
+      out += tail;
+    } else if (typeof val === "string") {
+      out += val + tail;
+    } else if (Array.isArray(val)) {
+      for (let j = 0; j < val.length; j++) {
+        const item = val[j];
+        if (item == null || typeof item === "boolean") continue;
+        const kind = typeof item;
+        if (kind === "string") out += escapeHtml(item as string);
+        else if (kind === "number" || kind === "bigint") out += item;
+        else {
+          const tp = getTpl(item);
+          if (!tp) return null;
+          const sub = renderTplFast(tp.tpl!, tp.exprs);
+          if (sub === null) return null;
+          out += sub;
+        }
+      }
+      out += tail;
+    } else {
+      const tp = getTpl(val);
+      if (!tp) return null;
+      const sub = renderTplFast(tp.tpl!, tp.exprs);
+      if (sub === null) return null;
+      out += sub + tail;
+    }
+  }
+  return out;
+}
+
 export function renderServer(vnode: unknown, context?: object, bailOnAsync = false): string | Promise<string> {
+  if (bailOnAsync) {
+    const opts = options as Record<string, unknown>;
+    const tp = !opts[OPT_DIFF] && !opts[OPT_ROOT] ? getTpl(vnode) : null;
+    if (tp) {
+      const fast = renderTplFast(tp.tpl!, tp.exprs);
+      if (fast !== null) return fast;
+    }
+  }
   const hooks = captureHooks(bailOnAsync);
   if (hooks.unmountHook) hooks.unmounts = [];
 

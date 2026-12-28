@@ -619,7 +619,12 @@ export type Live = {
 /** Synchronous fast path for live pages with no Suspense, Defer jobs, or ./ asset rewrites. */
 const DYNAMIC_ISLAND = Symbol("dynamicIsland");
 
-export function renderLiveSync(root: string, site: Site, page: Page, live: Live): { html: string } | null {
+export function renderLiveSync(
+  root: string,
+  site: Site,
+  page: Page,
+  live: Live,
+): { html: string; hasAiOnly?: boolean } | null {
   const prep = live.prepared;
   if (!prep || prep.hasDefer || (page.og !== false && (page.og || site.og))) return null;
   const view = live.view;
@@ -628,7 +633,6 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   const content = wrapLayouts(prep.layouts, path, view.body);
   let bodyHtml: string;
   const counts = prep.counts;
-  const propsBag: string[] = [];
   try {
     if (live.dev) ensureHookGuard();
     if (!counts) {
@@ -648,6 +652,7 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
       }
       bodyHtml = rendered;
     } else {
+      const propsBag: string[] = [];
       const ids = (live.ids ??= new Map());
       counts.fill(0);
       const guardBox = live.dev ? { violation: null as Error | null } : undefined;
@@ -699,13 +704,18 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
     }
     throw error;
   }
-  if (bodyHtml.includes("./") || bodyHtml.includes("data-remote")) return null;
+  if (bodyHtml.includes("./")) return null;
+  const hasDataAttr = bodyHtml.includes("data-");
+  if (hasDataAttr && bodyHtml.includes("data-remote")) return null;
+  const hasAiOnly = hasDataAttr && bodyHtml.includes("data-ai-only");
   if (view.meta === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null) {
-    const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
     const prefix = live.nonce
-      ? prep.defaultHeadBase! + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag
+      ? prep.defaultHeadBase! +
+        stampTags(prep.tagsHtml, live.nonce) +
+        "</head>" +
+        bodyOpenTag(site.bodyAttrs, page.bodyAttrs)
       : prep.defaultPrefix;
-    return { html: prefix + bodyHtml + "</body></html>" };
+    return { html: prefix + bodyHtml + "</body></html>", hasAiOnly };
   }
   const resolved = resolvePageMeta(
     site,
@@ -723,7 +733,10 @@ export function renderLiveSync(root: string, site: Site, page: Page, live: Live)
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, view.bodyAttrs);
   return head.includes("./")
     ? null
-    : { html: head + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>" };
+    : {
+        html: head + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>",
+        hasAiOnly: hasAiOnly || head.includes("data-ai-only"),
+      };
 }
 
 export async function document(

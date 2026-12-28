@@ -120,6 +120,9 @@ function describeObjectForError(value: object): string {
 
 /** Child expression helper: handles primitives, VNodes, arrays, Promises, iterables, and rejects invalid children. */
 export function expr(raw: unknown): unknown {
+  if (typeof raw === "string") return escapeHtml(raw);
+  if (typeof raw === "number") return "" + raw;
+  if (raw == null || typeof raw === "boolean") return null;
   const value = unwrapSignal(raw);
   if (value == null || typeof value === "boolean") return null;
   const kind = typeof value;
@@ -143,7 +146,7 @@ export function expr(raw: unknown): unknown {
   );
 }
 
-const VNODE_SYMBOL = Symbol.for("pv");
+export const VNODE_SYMBOL = Symbol.for("pv");
 let vnodeCounter = 0;
 
 export function tpl(strings: readonly string[], exprs?: unknown[]): VNode {

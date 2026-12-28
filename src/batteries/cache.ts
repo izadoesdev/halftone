@@ -10,6 +10,7 @@ import {
   drainPendingAfter,
   drainScope,
   getRequestScope,
+  isPublicResponseSent,
   runInScope,
   type PageCacheCollector,
   type RequestScope,
@@ -149,7 +150,7 @@ export function assertNotCaching(what: string): void {
   if (scope?.caching) {
     throw new Error(`Cannot access ${what} inside cached() — pass only public values in the cache key`);
   }
-  if (scope?.publicSent) {
+  if (isPublicResponseSent(scope)) {
     throw new Error(`Cannot access ${what} after response headers were sent on a public reply`);
   }
 }
@@ -163,8 +164,6 @@ export function runSyncRequestScope<T>(
   const scope: RequestScope = {
     request,
     locals: {},
-    dedupe: new Map(),
-    after: [],
     ...(trace ? { cacheEvents: [] } : {}),
   };
   const out = runInScope(scope, fn);
@@ -566,7 +565,7 @@ export function dedupe<T>(key: CacheKey, load: () => MaybePromise<T>): Promise<T
   if (!scope) return Promise.resolve().then(load);
   const encodedKey = encodeCacheKey("r", key);
   const displayKey = typeof key === "string" ? key : JSON.stringify(key);
-  const isHit = scope.dedupe.has(encodedKey);
+  const isHit = Boolean(scope.dedupe?.has(encodedKey));
   recordCacheEvent("dedupe", displayKey, isHit ? "hit" : "miss", isHit ? "request-dedupe" : "first-in-request");
   return dedupeInScope(encodedKey, load);
 }

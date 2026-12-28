@@ -1455,3 +1455,39 @@ test("0006 middleware.public: zero-Proxy escape proof, late public-vs-private st
     cache2.stop();
   }
 });
+
+test("request scope works when an npm package lazily imports bloodjet/server under concurrent load", async () => {
+  await write(
+    "node_modules/lazy-scope-pkg/package.json",
+    JSON.stringify({ name: "lazy-scope-pkg", type: "module", main: "index.js" }),
+  );
+  await write(
+    "node_modules/lazy-scope-pkg/index.js",
+    `const target = ${JSON.stringify(import.meta.dir + "/../src/public-server.ts")};
+export const readScopedId = () =>
+  import(target).then(async (mod) => {
+    await Bun.sleep(5);
+    return new URL(mod.getRequest().url).searchParams.get("i");
+  });
+`,
+  );
+  await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Home" }, body: "ok" }] }');
+  await write(
+    "api/pkg-lazy.ts",
+    `import { readScopedId } from "lazy-scope-pkg";
+export const GET = () => readScopedId().then((id) => new Response("id=" + id + "."));
+`,
+  );
+  await publish(root);
+  using server = await start(root, 0);
+  const replies = await Promise.all(
+    Array.from({ length: 60 }, async (_, i) => {
+      const r = await fetch(new URL(`/api/pkg-lazy?i=${i}`, server.url));
+      return { i, status: r.status, text: await r.text() };
+    }),
+  );
+  for (const r of replies) {
+    expect(r.status).toBe(200);
+    expect(r.text).toBe(`id=${r.i}.`);
+  }
+});

@@ -461,8 +461,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
   const setGet = (path: string, handler: (req: Request) => Response | Promise<Response>) => {
     fixedMap.set(path, { methods: { GET: guard.wrap(path, handler) } });
     if (useNativeRoutes) {
+      const nativeHandler = guard.native(path, handler, origin);
       routes[/[^\x00-\x7f]/.test(path) ? encodeURI(path) : path] = {
-        GET: (req, srv) => guard.native(path, handler, origin)(req, srv!),
+        GET: (req, srv) => nativeHandler(req, srv!),
       };
     }
   };
@@ -487,17 +488,16 @@ export async function createAppHandler(options: AppHandlerOptions) {
     if (useNativeRoutes) {
       routes[wireKey] = {};
       if (allow !== undefined) allowedMethods[wireKey] = allow;
+      const hasParam = path.includes(":");
       for (const [method, handle] of Object.entries(methods)) {
         routes[wireKey][method] = (rawReq, s) => {
           if (s) setPeer(rawReq, s);
           const checked = normalizeHostRequest(rawReq, origin);
           if (checked instanceof Response) return checked;
           if (checked !== rawReq) setPeer(checked, rawReq);
-          const ci = clientFor(checked, rawReq, s);
-          if (path.includes(":")) {
-            for (const val of Object.values(rawReq.params)) if (hasDotTraversal(val)) return fallback(checked);
-          }
-          if (!path.includes(":") || !checked.url.includes("%")) return handle(checked, rawReq.params, undefined, ci);
+          if (!hasParam) return handle(checked, undefined, undefined, undefined, s, rawReq);
+          for (const val of Object.values(rawReq.params)) if (hasDotTraversal(val)) return fallback(checked);
+          if (!checked.url.includes("%")) return handle(checked, rawReq.params, undefined, undefined, s, rawReq);
           const pn = new URL(checked.url).pathname;
           const dec = decodePathname(pn);
           if (!dec) return fallback(checked);
@@ -505,17 +505,18 @@ export async function createAppHandler(options: AppHandlerOptions) {
             const st = fixedMap.get(dec.normalized);
             if (st) {
               const h = st.methods[checked.method === "HEAD" ? "GET" : checked.method];
-              return h ? h(checked, ci) : methodNotAllowed(st.methods, st.allow);
+              return h ? h(checked, clientFor(checked, rawReq, s)) : methodNotAllowed(st.methods, st.allow);
             }
           }
           const found = match([route], pn);
           return found
-            ? handle(checked, found.params, undefined, ci)
-            : guard.run(pn, checked, () => fallback(checked), ci);
+            ? handle(checked, found.params, undefined, undefined, s, rawReq)
+            : guard.run(pn, checked, () => fallback(checked), clientFor(checked, rawReq, s));
         };
       }
       if (path !== "/" && path.endsWith("/")) {
-        const guardedRedirect: RouteFn = (req, srv) => guard.native(path, redirect, origin)(req, srv!);
+        const nativeRedirect = guard.native(path, redirect, origin);
+        const guardedRedirect: RouteFn = (req, srv) => nativeRedirect(req, srv!);
         routes[wireKey.slice(0, -1)] = path.includes(":")
           ? {
               GET: (rawReq, srv) => {
@@ -594,8 +595,9 @@ export async function createAppHandler(options: AppHandlerOptions) {
       const htmlH = await asset(cache, htmlFile, hdrs, 200);
       setGet(path, paired ? (req) => (wantsMarkdown(req, detector) ? paired(req) : htmlH(req)) : htmlH);
       if (useNativeRoutes && page && path !== "/") {
+        const nativeRedir = guard.native(path, redirect, origin);
         routes[(/[^\x00-\x7f]/.test(path) ? encodeURI(path) : path).slice(0, -1)] = {
-          GET: (req, srv) => guard.native(path, redirect, origin)(req, srv!),
+          GET: (req, srv) => nativeRedir(req, srv!),
         };
       }
     },

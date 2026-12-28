@@ -23,12 +23,13 @@ export interface RequestScope {
   client?: ClientInfo;
   nonce?: string;
   nonceStamped?: boolean;
-  dedupe: Map<string, Promise<unknown>>;
-  after: Array<() => unknown | Promise<unknown>>;
+  dedupe?: Map<string, Promise<unknown>>;
+  after?: Array<() => unknown | Promise<unknown>>;
   draft?: boolean;
   locked?: boolean;
   caching?: boolean;
   publicSent?: boolean;
+  sentResponse?: Response;
   onCookieRead?: () => void;
   collect?: PageCacheCollector;
   cacheEvents?: unknown[];
@@ -38,6 +39,7 @@ type ScopeInit = Pick<RequestScope, "request" | "locals" | "cookies" | "params" 
 
 const storage = new AsyncLocalStorage<RequestScope>();
 const sharedRenderStorage = new AsyncLocalStorage<boolean>();
+
 const bakedIdemKeys = new Set<string>();
 const IDEM_INPUT_RE = /<input\b[^>]*\bname=(?:"_idempotency"|'_idempotency')[^>]*>/gi;
 const VALUE_ATTR_RE = /\bvalue=(?:"([^"]*)"|'([^']*)')/i;
@@ -68,8 +70,22 @@ function need(name: string): RequestScope {
 
 const mkScope = (init: ScopeInit): RequestScope => {
   const parent = storage.getStore();
-  return { ...init, dedupe: new Map(), after: [], ...(parent?.cacheEvents ? { cacheEvents: parent.cacheEvents } : {}) };
+  return { ...init, ...(parent?.cacheEvents ? { cacheEvents: parent.cacheEvents } : {}) };
 };
+
+export function isPublicResponseSent(scope?: RequestScope): boolean {
+  if (!scope) return false;
+  if (scope.publicSent) return true;
+  const res = scope.sentResponse;
+  if (!res) return false;
+  scope.sentResponse = undefined;
+  const cc = res.headers.get("Cache-Control");
+  if (cc && /\bpublic\b/i.test(cc) && !/\b(?:private|no-store)\b/i.test(cc) && res.body) {
+    scope.publicSent = true;
+    return true;
+  }
+  return false;
+}
 
 export const getRequestScope = () => storage.getStore();
 export const getNonce = () => storage.getStore()?.nonce;
@@ -81,7 +97,7 @@ export function getClient(): ClientInfo {
   const parsed = URL.parse(scope.request.url);
   const proto: "http" | "https" = parsed?.protocol === "https:" ? "https" : "http";
   const host = scope.request.headers.get("host") ?? parsed?.host ?? "localhost";
-  return { ip: "127.0.0.1", proto, host, origin: `${proto}://${host}` };
+  return (scope.client = { ip: "127.0.0.1", proto, host, origin: `${proto}://${host}` });
 }
 
 export function getContext() {
@@ -90,12 +106,14 @@ export function getContext() {
     request: scope.request,
     locals: scope.locals,
     params: scope.params ?? {},
-    client: getClient(),
+    get client() {
+      return getClient();
+    },
     get cookies() {
       if (scope.caching) {
         throw new Error("Cannot access cookies inside cached() — pass only public values in the cache key");
       }
-      if (scope.publicSent) {
+      if (isPublicResponseSent(scope)) {
         throw new Error("Cannot access cookies after response headers were sent on a public reply");
       }
       scope.onCookieRead?.();
@@ -111,14 +129,15 @@ function trackAfterPromise(promise: Promise<void>): Promise<void> {
 }
 
 export function drainScope(scope: RequestScope, defer = false): Promise<void> {
-  if (!scope.after.length) {
+  if (!scope.after?.length) {
     scope.locked = true;
     return Promise.resolve();
   }
+  void scope.client;
   const runWaves = () =>
     storage.run(scope, async () => {
       scope.locked = true;
-      while (scope.after.length) {
+      while (scope.after?.length) {
         const tasks = scope.after.splice(0);
         await Promise.all(
           tasks.map(async (fn) => {
@@ -134,18 +153,22 @@ export function drainScope(scope: RequestScope, defer = false): Promise<void> {
   return trackAfterPromise(defer ? Promise.resolve().then(runWaves) : runWaves());
 }
 
+export function runScope<T, Args extends unknown[]>(scope: RequestScope, fn: (...args: Args) => T, ...args: Args): T {
+  const out = storage.run(scope, fn, ...args);
+  if (out && typeof (out as { then?: unknown }).then === "function") {
+    return (out as unknown as Promise<unknown>).finally(() => {
+      if (scope.after?.length) void drainScope(scope);
+      else scope.locked = true;
+    }) as T;
+  }
+  if (scope.after?.length) void drainScope(scope);
+  else scope.locked = true;
+  return out;
+}
+
 export function runRequestScope<T>(init: ScopeInit, fn: (scope: RequestScope) => T): T {
   const scope = mkScope(init);
-  const flush = () => {
-    if (scope.after.length) void drainScope(scope);
-    else scope.locked = true;
-  };
-  const out = storage.run(scope, () => fn(scope));
-  if (out && typeof (out as { then?: unknown }).then === "function") {
-    return (out as unknown as Promise<unknown>).finally(flush) as T;
-  }
-  flush();
-  return out;
+  return runScope(scope, fn, scope);
 }
 
 export async function runWithRequestScope<T>(
@@ -184,18 +207,19 @@ export function after(task: () => unknown | Promise<unknown>): void {
     );
     return;
   }
-  scope.after.push(task);
+  (scope.after ??= []).push(task);
 }
 
 export function dedupe<T>(key: string, load: () => T | Promise<T>): Promise<T> {
   const scope = storage.getStore();
   if (!scope) return Promise.resolve().then(load);
-  const hit = scope.dedupe.get(key);
+  const map = (scope.dedupe ??= new Map());
+  const hit = map.get(key);
   if (hit) return hit as Promise<T>;
   const promise = Promise.resolve().then(load);
-  scope.dedupe.set(key, promise);
+  map.set(key, promise);
   promise.then(undefined, () => {
-    if (scope.dedupe.get(key) === promise) scope.dedupe.delete(key);
+    if (map.get(key) === promise) map.delete(key);
   });
   return promise;
 }
