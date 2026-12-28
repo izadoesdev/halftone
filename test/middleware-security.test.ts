@@ -1486,3 +1486,285 @@ export const GET = () => readScopedId().then((id) => new Response("id=" + id + "
     expect(r.text).toBe(`id=${r.i}.`);
   }
 });
+
+test("F-16 CSP: nonces stamp ONLY framework tags (never injected scripts in static, live, revalidate, Defer, Personal, loading, or API HTML) while streaming Personal and loading redirects work", async () => {
+  let releasePersonal!: () => void;
+  const personalGate = new Promise<void>((r) => (releasePersonal = r));
+  (globalThis as Record<string, unknown>).__bjF16Gate = personalGate;
+  await write("style.css", "body{color:rgb(15, 23, 42)}");
+  await write(
+    "badge.tsx",
+    `import { useState } from "preact/hooks";
+     import { island } from "bloodjet";
+     export default island(import.meta, function Badge({ tag }: { tag: string }) {
+       const [n, setN] = useState(0);
+       return <button id="badge-btn" onClick={() => setN(n + 1)}>{tag}:{n}</button>;
+     }, "load");`,
+  );
+  await write(
+    "api/raw-html.ts",
+    `import { getNonce } from "bloodjet/server";
+     export function GET() {
+       const n = getNonce();
+       return new Response(\`<!doctype html><html><body><script nonce="\${n}">TRUSTED_API()</script><script>EVIL_api()</script></body></html>\`, {
+         headers: { "Content-Type": "text/html; charset=utf-8" },
+       });
+     }`,
+  );
+  await write(
+    "site.tsx",
+    `import { Defer, Personal, redirect, type Site } from "bloodjet";
+     import { csp } from "bloodjet/server";
+     import Badge from "./badge";
+     const Bad = ({ n }: { n: string }) => <div dangerouslySetInnerHTML={{ __html: \`<script>EVIL_\${n}()</script><style>.evil-\${n}{color:red}</style>\` }} />;
+     export default {
+       origin: "https://f16.example",
+       style: "./style.css",
+       navigation: true,
+       middleware: csp(),
+       pages: [
+         {
+           path: "/",
+           meta: { title: "Static" },
+           head: <script dangerouslySetInnerHTML={{ __html: "EVIL_head()" }} />,
+           body: <main><h1>Static</h1><Badge tag="st" /><Bad n="static" /></main>,
+         },
+         { path: "/dest/", meta: { title: "Dest" }, body: <main><h1 id="dest-h1">Dest</h1></main> },
+         {
+           path: "/live/",
+           meta: { title: "Live" },
+           render: () => (
+             <main>
+               <Bad n="shell" />
+               <Defer fallback={<i>w</i>}>
+                 {async () => { await Bun.sleep(20); return <Bad n="defer" />; }}
+               </Defer>
+             </main>
+           ),
+         },
+         {
+           path: "/reval/",
+           meta: { title: "Reval" },
+           revalidate: 60,
+           render: () => <main><Badge tag="rv" /><Bad n="reval" /></main>,
+         },
+         {
+           path: "/per/",
+           meta: { title: "Personal" },
+           head: <script dangerouslySetInnerHTML={{ __html: "EVIL_perhead()" }} />,
+           body: (
+             <main>
+               <h1 id="per-shell">PerShell</h1>
+               <Bad n="pershell" />
+               <Personal>{() => <Bad n="personal" />}</Personal>
+               <Personal fallback={<i id="per-fb">wait</i>}>
+                 {async () => {
+                   await (globalThis as Record<string, Promise<void>>).__bjF16Gate;
+                   return <Bad n="personalslow" />;
+                 }}
+               </Personal>
+             </main>
+           ),
+         },
+         {
+           path: "/loading-bad/",
+           meta: { title: "Fallback Title" },
+           loading: <div><Bad n="loadfb" /><i>loading</i></div>,
+           render: async () => ({
+             meta: { title: "Loaded Title" },
+             body: <main><h1 id="loaded-h1">Loaded</h1><Bad n="loadbody" /></main>,
+           }),
+         },
+         {
+           path: "/loading-redir/",
+           meta: { title: "Auth Check" },
+           loading: <p>Checking…</p>,
+           render: async () => redirect("/dest/", 302),
+         },
+       ],
+     } satisfies Site;`,
+  );
+
+  await publish(root, { json: true });
+  using server = await start(root, 0);
+  const base = server.url.origin;
+  const nonceOf = (res: Response) => res.headers.get("content-security-policy")!.match(/'nonce-([^']+)'/)![1]!;
+  const expectNoEvilNonce = (html: string, names: string[]) => {
+    for (const name of names) {
+      expect(html).toContain(`<script>EVIL_${name}()</script>`);
+      expect(html).not.toMatch(new RegExp(`<script[^>]*nonce=[^>]*>EVIL_${name}`));
+      expect(html).not.toMatch(new RegExp(`<style[^>]*nonce=[^>]*>\.evil-${name}`));
+    }
+  };
+
+  try {
+    // 1. Static prebuilt page: framework style/script get per-request nonce, attacker head/body scripts get NO nonce
+    const stRes1 = await fetch(base + "/");
+    const stN1 = nonceOf(stRes1);
+    const stHtml1 = await stRes1.text();
+    const stRes2 = await fetch(base + "/");
+    const stN2 = nonceOf(stRes2);
+    expect(stN1).not.toBe(stN2);
+    expect(stHtml1).toContain(`<style nonce="${stN1}" data-bloodjet-css=`);
+    expect(stHtml1).toContain(`<script nonce="${stN1}" type="module"`);
+    expectNoEvilNonce(stHtml1, ["head", "static"]);
+
+    // 2. Live + Defer: framework $defer script gets nonce, attacker shell & defer scripts get NO nonce
+    const lvRes = await fetch(base + "/live/");
+    const lvN = nonceOf(lvRes);
+    const lvHtml = await lvRes.text();
+    expect(lvHtml).toContain(`<script nonce="${lvN}">$defer(0)</script>`);
+    expectNoEvilNonce(lvHtml, ["shell", "defer"]);
+
+    // 3. Cached revalidate page: fresh per-request nonces on framework tags, attacker script gets NO nonce
+    const rv1 = await fetch(base + "/reval/");
+    const rvN1 = nonceOf(rv1);
+    const rvHtml1 = await rv1.text();
+    const rv2 = await fetch(base + "/reval/");
+    const rvN2 = nonceOf(rv2);
+    const rvHtml2 = await rv2.text();
+    expect(rvN1).not.toBe(rvN2);
+    expect(rvHtml1).toContain(`<style nonce="${rvN1}" data-bloodjet-css=`);
+    expect(rvHtml2).toContain(`<style nonce="${rvN2}" data-bloodjet-css=`);
+    expectNoEvilNonce(rvHtml1, ["reval"]);
+    expectNoEvilNonce(rvHtml2, ["reval"]);
+
+    // 4. Personal + Personal fallback: streams unbuffered BEFORE gate resolves, NO nonce on any attacker script
+    const perRes = await fetch(base + "/per/");
+    const perN = nonceOf(perRes);
+    const reader = perRes.body!.getReader();
+    const dec = new TextDecoder();
+    const first = await Promise.race([reader.read(), Bun.sleep(3000).then(() => ({ timeout: true as const }))]);
+    expect("timeout" in first).toBe(false);
+    const firstChunk = dec.decode((first as ReadableStreamReadResult<Uint8Array>).value);
+    expect(firstChunk).toContain('id="per-shell"');
+    expect(firstChunk).toContain(`<style nonce="${perN}" data-bloodjet-css=`);
+    expect(firstChunk).not.toContain("EVIL_personalslow");
+    releasePersonal();
+    let perHtml = firstChunk;
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      perHtml += dec.decode(next.value);
+    }
+    expect(perHtml).toContain(`<script nonce="${perN}">$defer("p1")</script>`);
+    expectNoEvilNonce(perHtml, ["perhead", "pershell", "personal", "personalslow"]);
+
+    // 5. Page.loading: attacker scripts get NO nonce; soft-nav preserves View.meta.title and returns 204 X-Bloodjet-Redirect
+    const ldRes = await fetch(base + "/loading-bad/");
+    const ldHtml = await ldRes.text();
+    expectNoEvilNonce(ldHtml, ["loadfb", "loadbody"]);
+    const ldSoft = await (await fetch(base + "/loading-bad/", { headers: { "X-Bloodjet-Nav": "1" } })).text();
+    expect(ldSoft).toContain("<title>Loaded Title</title>");
+    expectNoEvilNonce(ldSoft, ["loadbody"]);
+    const ldRedirSoft = await fetch(base + "/loading-redir/", {
+      headers: { "X-Bloodjet-Nav": "1" },
+      redirect: "manual",
+    });
+    expect(ldRedirSoft.status).toBe(204);
+    expect(ldRedirSoft.headers.get("x-bloodjet-redirect")).toBe("/dest/");
+
+    // 5b. Non-CSP middleware route never leaks the internal static nonce placeholder
+    const nonCspDir = `${root}-noncsp`;
+    await Bun.write(
+      `${nonCspDir}/site.tsx`,
+      `import type { Site } from "bloodjet";
+       export default {
+         middleware: (_req, _ctx, next) => next(),
+         pages: [{ path: "/", meta: { title: "Plain" }, body: <main>Plain</main> }],
+       } satisfies Site;`,
+    );
+    await publish(nonCspDir, { json: true });
+    using plainSrv = await start(nonCspDir, 0);
+    const plainHtml = await (await fetch(plainSrv.url.origin + "/")).text();
+    expect(plainHtml).not.toContain("__bj_n_");
+    await rmSafe(nonCspDir);
+
+    // 6. Buffered custom API HTML response: explicit getNonce() works, attacker script gets NO nonce
+    const apiRes = await fetch(base + "/api/raw-html");
+    const apiN = nonceOf(apiRes);
+    const apiHtml = await apiRes.text();
+    expect(apiHtml).toContain(`<script nonce="${apiN}">TRUSTED_API()</script>`);
+    expect(apiHtml).toContain("<script>EVIL_api()</script>");
+    expect(apiHtml).not.toMatch(/<script[^>]*nonce=[^>]*>EVIL_api/);
+
+    // 7. Real Chromium: Page.loading redirect under strict csp() executes with 0 CSP violations, and static island hydrates while attacker script is blocked
+    if (!skipIfNoChromium("F-16 CSP Chromium")) {
+      const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
+      try {
+        const tab = await chrome.newTab();
+        const ws = new WebSocket(tab.webSocketDebuggerUrl);
+        await new Promise<void>((r, j) => {
+          ws.onopen = () => r();
+          ws.onerror = j;
+        });
+        let seq = 1;
+        const cdp = (method: string, params: Record<string, unknown> = {}) =>
+          new Promise<Record<string, unknown>>((resolve, reject) => {
+            const id = seq++;
+            const onMsg = (ev: MessageEvent) => {
+              const msg = JSON.parse(String(ev.data)) as {
+                id?: number;
+                result?: Record<string, unknown>;
+                error?: unknown;
+              };
+              if (msg.id !== id) return;
+              ws.removeEventListener("message", onMsg);
+              if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+              else resolve(msg.result ?? {});
+            };
+            ws.addEventListener("message", onMsg);
+            ws.send(JSON.stringify({ id, method, params }));
+          });
+        const evalJs = async <T>(expression: string): Promise<T> =>
+          (
+            (await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
+              result?: { value: T };
+            }
+          ).result!.value;
+        await cdp("Page.enable");
+        await cdp("Page.addScriptToEvaluateOnNewDocument", {
+          source:
+            'window.__cspv = []; document.addEventListener("securitypolicyviolation", (e) => window.__cspv.push(e.effectiveDirective));',
+        });
+        await cdp("Page.navigate", { url: base + "/loading-redir/" });
+        for (let i = 0; i < 60; i++) {
+          if (await evalJs<boolean>('location.pathname === "/dest/" && Boolean(document.getElementById("dest-h1"))'))
+            break;
+          await Bun.sleep(40);
+        }
+        expect(
+          await evalJs<{ path: string; cspv: string[] }>("({ path: location.pathname, cspv: window.__cspv })"),
+        ).toEqual({
+          path: "/dest/",
+          cspv: [],
+        });
+
+        await cdp("Page.navigate", { url: base + "/" });
+        for (let i = 0; i < 60; i++) {
+          if (
+            await evalJs<boolean>('document.readyState === "complete" && Boolean(document.getElementById("badge-btn"))')
+          )
+            break;
+          await Bun.sleep(40);
+        }
+        for (let i = 0; i < 40; i++) {
+          await evalJs('document.getElementById("badge-btn").click()');
+          if (await evalJs<boolean>('!document.getElementById("badge-btn").textContent.endsWith(":0")')) break;
+          await Bun.sleep(30);
+        }
+        const stState = await evalJs<{ btn: string; cspv: string[] }>(
+          '({ btn: document.getElementById("badge-btn").textContent, cspv: window.__cspv })',
+        );
+        ws.close();
+        expect(stState.btn).toMatch(/^st:[1-9]\d*$/);
+        expect(stState.cspv).toContain("script-src-elem");
+      } finally {
+        await chrome.close();
+      }
+    }
+  } finally {
+    releasePersonal();
+    delete (globalThis as Record<string, unknown>).__bjF16Gate;
+  }
+}, 30_000);

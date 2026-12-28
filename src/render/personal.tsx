@@ -53,14 +53,16 @@ export interface PersonalScope {
 }
 
 export interface PersonalShellOptions {
-  shellHtml: string;
+  headBefore: string;
+  headTagsHtml: string;
+  shellAfterTags: string;
   personalSlots: PersonalSlot[];
-  deferredTailHtml: string;
+  deferredTail: (nonce?: string) => string;
   createScope: (scope: string, seenUrls: Set<string>) => PersonalScope;
   shellUrls: readonly string[];
   renderNode: (vnode: VNode, context?: object) => string | Promise<string>;
   localize: (snippet: string, extraTags: string[]) => Promise<string>;
-  stampHtml: (html: string, nonce?: string) => string;
+  stampFrameworkTags: (tagsHtml: string, nonce?: string) => string;
   extraParts?: Parts;
 }
 
@@ -131,18 +133,27 @@ function splicePlaceholder(html: string, deferId: string, content: string): stri
 
 /** Build a per-visitor renderer around a cached public shell for in-order/out-of-order Personal and Defer slots. */
 export function makePersonalRenderer(options: PersonalShellOptions): PersonalRenderer {
-  const { shellHtml, personalSlots, deferredTailHtml, createScope, shellUrls, renderNode, localize, stampHtml } =
-    options;
+  const {
+    headBefore,
+    headTagsHtml,
+    shellAfterTags,
+    personalSlots,
+    deferredTail,
+    createScope,
+    shellUrls,
+    renderNode,
+    localize,
+    stampFrameworkTags,
+  } = options;
   const extraParts = options.extraParts;
   const inOrderRaw = personalSlots.filter((slot) => !slot.hasFallback);
   const outOfOrderSlots = personalSlots.filter((slot) => slot.hasFallback);
   const hasTail = outOfOrderSlots.length > 0 || Boolean(extraParts);
 
-  const bodyEnd = shellHtml.lastIndexOf("</body>");
-  const preTail = hasTail ? shellHtml.slice(0, bodyEnd) : shellHtml;
-  const endTag = hasTail ? shellHtml.slice(bodyEnd) : "";
+  const bodyEnd = shellAfterTags.lastIndexOf("</body>");
+  const preTail = hasTail ? shellAfterTags.slice(0, bodyEnd) : shellAfterTags;
+  const endTag = hasTail ? shellAfterTags.slice(bodyEnd) : "";
   const { orderedSlots, segments } = splitShellByPosition(preTail, inOrderRaw);
-  const tailTemplate = hasTail ? deferredTailHtml : "";
 
   return (request: Request, visitorCtx: Context) => {
     const abortController = new AbortController();
@@ -207,6 +218,9 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
     const inOrderRuns = orderedSlots.map(runSlot);
     const outOfOrderRuns = outOfOrderSlots.map((slot) => ({ id: slot.id, result: runSlot(slot) }));
 
+    const headPrefix = headBefore + stampFrameworkTags(headTagsHtml, visitorNonce);
+    const tailScript = hasTail ? deferredTail(visitorNonce) : "";
+
     // Soft-navigation path: resolve all Personal slots inline so navigation.client.ts never sees $defer scripts.
     if (isSoftNav && !extraParts) {
       return (async () => {
@@ -214,7 +228,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
         const resolvedOut = await Promise.all(
           outOfOrderRuns.map(async ({ id, result }) => ({ id, res: await result })),
         );
-        let html = stampHtml(segments[0], visitorNonce);
+        let html = headPrefix + segments[0];
         let lateAssets = "";
         for (let i = 0; i < resolvedIn.length; i++) {
           lateAssets += resolvedIn[i].assets();
@@ -224,8 +238,8 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
           lateAssets += res.assets();
           html = splicePlaceholder(html, `p${id}`, res.html);
         }
-        const shellEntries = tailTemplate.replace(/<script\b[^>]*>function \$defer[\s\S]*?<\/script>/, "");
-        html += stampHtml(shellEntries, visitorNonce) + lateAssets + endTag;
+        const shellEntries = tailScript.replace(/<script\b[^>]*>function \$defer[\s\S]*?<\/script>/, "");
+        html += shellEntries + lateAssets + endTag;
         if (html.includes("./")) html = await localize(html, []);
         return { html };
       })();
@@ -233,7 +247,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
 
     // Fast path: all slots are in-order, synchronous, and no Defer parts -> no ReadableStream, 0 B extra JS.
     if (!hasTail && inOrderRuns.every((run) => !("then" in run))) {
-      let html = stampHtml(segments[0], visitorNonce);
+      let html = headPrefix + segments[0];
       for (let i = 0; i < inOrderRuns.length; i++) {
         const res = inOrderRuns[i] as LatePart;
         html += res.assets() + res.html + segments[i + 1];
@@ -242,8 +256,7 @@ export function makePersonalRenderer(options: PersonalShellOptions): PersonalRen
       return localize(html, []).then((localized) => ({ html: localized }));
     }
 
-    const tailScript = tailTemplate ? stampHtml(tailTemplate, visitorNonce) : "";
-    const headSegment = stampHtml(segments[0], visitorNonce);
+    const headSegment = headPrefix + segments[0];
     const aborted = new Promise<null>((resolve) => {
       if (abortController.signal.aborted) {
         resolve(null);

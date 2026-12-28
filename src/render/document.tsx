@@ -89,6 +89,7 @@ export type DocumentBuild = {
 
 export type DocumentResult = {
   html?: string;
+  fwTagsLen?: number;
   parts?: Parts;
   personal?: PersonalRenderer;
   blob?: Blob;
@@ -224,41 +225,45 @@ export async function document(
     return out;
   };
   const finishPersonal = async (
-    shellHtml: string,
+    headBefore: string,
+    headTagsHtml: string,
+    shellAfterTags: string,
     fallbackHtml: string,
     entryUrls: string | Iterable<string> | undefined,
   ) => {
     const { makePersonalRenderer } = await import("./personal");
     const personal = makePersonalRenderer({
-      shellHtml,
+      headBefore,
+      headTagsHtml,
+      shellAfterTags,
       personalSlots,
-      deferredTailHtml: deferredTail(entryUrls),
+      deferredTail: (n) => deferredTail(entryUrls, n),
       createScope: (scope, seenUrls) => createScope(scope, undefined, [], seenUrls, new Set<string>()),
       shellUrls: [...emittedUrls],
       renderNode: renderVNode,
       localize,
-      stampHtml: stampTags,
+      stampFrameworkTags: stampTags,
       extraParts: hasStreamDefer ? makeParts("") : undefined,
     });
     return live?.visitor
       ? personal(live.visitor.request, live.visitor.context)
       : { html: stripMarkers(fallbackHtml), personal };
   };
-  const finishLiveShell = async (normalPrefix: string, stampedPrefix: (useDef: boolean) => string) => {
+  const finishLiveShell = async (headBefore: string, bodyOpen: string) => {
+    const useDef = hasOutOfOrderPersonal || hasStreamDefer;
+    const rawTags = useDef ? prep!.deferredTagsHtml : prep!.tagsHtml;
+    const afterTags = "</head>" + bodyOpen + bodyHtml + "</body></html>";
     if (hasPersonal) {
-      return finishPersonal(
-        stampedPrefix(hasOutOfOrderPersonal || hasStreamDefer) + bodyHtml + "</body></html>",
-        normalPrefix + bodyHtml + "</body></html>",
-        prep!.entry,
-      );
+      return finishPersonal(headBefore, rawTags, afterTags, headBefore + prep!.tagsHtml + afterTags, prep!.entry);
     }
+    const stampedTags = stampTags(deferred ? prep!.deferredTagsHtml : prep!.tagsHtml, nonce);
     if (deferred) {
       return {
-        html: stampedPrefix(true) + bodyHtml + deferredTail(prep!.entry, nonce),
+        html: headBefore + stampedTags + "</head>" + bodyOpen + bodyHtml + deferredTail(prep!.entry, nonce),
         parts: makeParts("</body></html>"),
       };
     }
-    return { html: stampedPrefix(false) + bodyHtml + "</body></html>" };
+    return { html: headBefore + stampedTags + afterTags, fwTagsLen: stampedTags.length };
   };
 
   // Live fast path: precomputed static shell with no local ./ references to rewrite.
@@ -272,28 +277,14 @@ export async function document(
     prep.defaultPrefix !== null &&
     !paramsMeta
   ) {
-    const defaultBodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs);
-    return finishLiveShell(prep.defaultPrefix, (useDef) =>
-      nonce
-        ? prep.defaultHeadBase! +
-          stampTags(useDef ? prep.deferredTagsHtml : prep.tagsHtml, nonce) +
-          "</head>" +
-          defaultBodyTag
-        : useDef
-          ? prep.defaultDeferredPrefix!
-          : prep.defaultPrefix!,
-    );
+    return finishLiveShell(prep.defaultHeadBase!, bodyOpenTag(site.bodyAttrs, page.bodyAttrs));
   }
 
   const { headBase, bodyTag } = await buildHeadAndMeta(ctx, layouts, bodyHtml);
 
   // Live fast path for dynamic routes or custom metadata with no local ./ references.
   if (prep && !extraUrls.length && !headBase.includes("./") && !hasLocalRefs(bodyHtml)) {
-    return finishLiveShell(
-      headBase + paramsMeta + prep.tagsHtml + "</head>" + bodyTag,
-      (useDef) =>
-        headBase + paramsMeta + stampTags(useDef ? prep.deferredTagsHtml : prep.tagsHtml, nonce) + "</head>" + bodyTag,
-    );
+    return finishLiveShell(headBase + paramsMeta, bodyTag);
   }
 
   if (build && page.render && projectState().islandRegistry.size > 0) {
@@ -332,6 +323,9 @@ export async function document(
       if (ref.key) build.next.images.set(ref.key, ref);
     }
     build.next.pages.set(output, previous);
+    if (previous.fwTagsLen !== undefined && build.mwMatches?.(page.path)) {
+      (manifest.fwLen ??= {})[output] = previous.fwTagsLen;
+    }
     return { blob: previous.blob, inlineBytes: previous.inlineBytes, urls };
   }
 
@@ -356,12 +350,36 @@ export async function document(
     build?.endpointPaths,
     build?.discoveredPaths,
     build?.prefetchRules,
+    nonce,
   );
   const result = await localize(html, tags);
-  const headHtml = stampTags(tags.join(""), nonce) + "</head>";
-  const finished = result.replace("</head>", () => headHtml);
+  const fwTagsHtml = tags.join("");
+  const headCloseIdx = result.indexOf("</head>");
+  const finished =
+    headCloseIdx === -1 ? result : result.slice(0, headCloseIdx) + fwTagsHtml + result.slice(headCloseIdx);
 
-  if (hasPersonal && live) return finishPersonal(finished, finished, entries);
+  if (hasPersonal && live) {
+    const rawTags = nonce
+      ? headTags(
+          site,
+          allUrls,
+          deferred,
+          !!live.dev,
+          config,
+          extraEntries,
+          route,
+          manifest.telemetry,
+          navHead,
+        ).tags.join("")
+      : fwTagsHtml;
+    return finishPersonal(
+      headCloseIdx === -1 ? "" : result.slice(0, headCloseIdx),
+      rawTags,
+      headCloseIdx === -1 ? result : result.slice(headCloseIdx),
+      finished,
+      entries,
+    );
+  }
   if (deferred) {
     const end = finished.lastIndexOf("</body>");
     const tail =
@@ -373,8 +391,11 @@ export async function document(
     return { html: finished.slice(0, end) + tail, parts: makeParts(finished.slice(end)) };
   }
   const htmlText = hasPersonal ? stripMarkers(finished) : finished;
-  if (live) return { html: htmlText };
+  if (live) return { html: htmlText, fwTagsLen: fwTagsHtml.length };
+  if (build && !page.render && !hasPersonal && build.mwMatches?.(page.path)) {
+    (manifest.fwLen ??= {})[output] = fwTagsHtml.length;
+  }
   const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
-  build?.next?.pages.set(output, { signature, contentSig, blob, inlineBytes, refs });
+  build?.next?.pages.set(output, { signature, contentSig, blob, inlineBytes, refs, fwTagsLen: fwTagsHtml.length });
   return { blob, urls, inlineBytes };
 }

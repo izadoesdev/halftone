@@ -191,6 +191,7 @@ async function runStaticMiddleware(
   next: () => Response | Promise<Response>,
   client: ClientInfo,
   obs?: ObservabilityRuntime,
+  fwTagsLen?: number,
 ): Promise<Response> {
   const mapped = canonicalMiddlewareRequest(req, config);
   if (!mapped) return statusResponse(400, req);
@@ -224,6 +225,7 @@ async function runStaticMiddleware(
       },
     },
     async (scope) => {
+      if (fwTagsLen !== undefined) scope.fwTagsLen = fwTagsLen;
       let reply: unknown;
       let inNext = false;
       try {
@@ -265,20 +267,30 @@ export function createStaticGuard(
   resolveClient: (req: Request, peerIp?: string) => ClientInfo = directClientInfo,
   obs?: ObservabilityRuntime,
   softRedir?: (res: Response, req: Request) => Response,
+  fwLen?: Record<string, number>,
 ) {
   const hit = (p: string) =>
     !!middleware && !!mwMatches && isStaticProtected(p, config.localAssetPrefix) && mwMatches(p);
   const done = (r: Response | Promise<Response>, req: Request) =>
     !softRedir ? r : r instanceof Promise ? r.then((res) => softRedir(res, req)) : softRedir(r, req);
-  const runMw = (req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
-    done(runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req), obs), req);
+  const fwLenFor = (p: string) =>
+    fwLen
+      ? fwLen[
+          p === "/" ? "/index.html" : p.endsWith(".html") ? p : p.endsWith("/") ? p + "index.html" : p + "/index.html"
+        ]
+      : undefined;
+  const runMw = (p: string, req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
+    done(
+      runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req), obs, fwLenFor(p)),
+      req,
+    );
   return {
     hit,
     run: (p: string, req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
-      hit(p) ? runMw(req, next, ci) : done(next(), req),
+      hit(p) ? runMw(p, req, next, ci) : done(next(), req),
     wrap: (p: string, handler: (req: Request) => Response | Promise<Response>) =>
       hit(p)
-        ? (req: Request, ci?: ClientInfo) => runMw(req, () => handler(req), ci)
+        ? (req: Request, ci?: ClientInfo) => runMw(p, req, () => handler(req), ci)
         : softRedir
           ? (req: Request) => done(handler(req), req)
           : (req: Request) => handler(req),
@@ -288,7 +300,7 @@ export function createStaticGuard(
             const checked = normalizeHostRequest(rawReq, fallbackOrigin);
             if (checked instanceof Response) return checked;
             const ci = resolveClient(setPeer(checked, srv), srv.requestIP(rawReq)?.address);
-            return runMw(checked, () => handler(checked), ci);
+            return runMw(p, checked, () => handler(checked), ci);
           }
         : (rawReq: Bun.BunRequest) => {
             const checked = normalizeHostRequest(rawReq, fallbackOrigin);

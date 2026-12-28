@@ -814,11 +814,17 @@ export async function createAppHandler(options: AppHandlerOptions) {
   };
   const globalMw = Boolean(middleware && mwMatches?.("/"));
   const status = await loadStatusResponder(blob, !!files);
-  const guard = createStaticGuard(config, status, middleware, mwMatches, resolveClient, obs, softRedir);
-
-  // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
   const mf = blob(manifestPath);
   const hasLiveManifest = (await has(mf)) && (mf?.size ?? 0) > 0;
+  let staticFwLen: Record<string, number> | undefined;
+  if (middleware && hasLiveManifest && mf) {
+    try {
+      staticFwLen = (JSON.parse(await mf.text()) as { fwLen?: Record<string, number> }).fwLen;
+    } catch {}
+  }
+  const guard = createStaticGuard(config, status, middleware, mwMatches, resolveClient, obs, softRedir, staticFwLen);
+
+  // Only load route scanner/modules at startup when live pages (non-empty manifest) or endpoints exist.
   const needsServerRoutes =
     Boolean(options.site) ||
     (hasSiteEntry &&

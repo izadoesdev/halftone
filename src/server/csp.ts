@@ -1,6 +1,8 @@
 import { brotliDecompressSync } from "node:zlib";
 import type { Middleware } from "../index";
+import { projectState } from "../core/project-state";
 import { getRequestScope } from "../core/request-scope";
+import { stampTags } from "../render/head";
 
 const NONCE_RE = /^[A-Za-z0-9+/=_-]{16,128}$/;
 const DIR_RE = /^[a-z0-9-]+$/i;
@@ -104,22 +106,49 @@ export function csp(options?: CspOptions): Middleware {
     const hasBody =
       res.body !== null && res.status !== 204 && res.status !== 304 && (res.status < 300 || res.status >= 400);
 
+    // Never scan arbitrary rendered HTML (which would stamp attacker-injected <script>/<style> tags).
+    // Live, Defer, Personal, and revalidate pages stamp framework tags at creation time (scope.nonceStamped = true).
+    // Prebuilt static HTML stamps ONLY the exact framework headTags() slice recorded in manifest.fwLen.
     if (isHtml && hasBody && !scope?.nonceStamped) {
-      const enc = headers.get("Content-Encoding")?.trim().toLowerCase();
-      let html: string;
-      if (enc === "br" || enc === "gzip") {
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        html = new TextDecoder().decode(enc === "br" ? brotliDecompressSync(bytes) : Bun.gunzipSync(bytes));
-        headers.delete("Content-Encoding");
-      } else {
-        html = await res.text();
+      const devFw = projectState().fwLen;
+      const p = devFw && scope?.request ? new URL(scope.request.url).pathname : "";
+      const fwLen =
+        scope?.fwTagsLen ??
+        (devFw && p
+          ? devFw[
+              p === "/"
+                ? "/index.html"
+                : p.endsWith(".html")
+                  ? p
+                  : p.endsWith("/")
+                    ? p + "index.html"
+                    : p + "/index.html"
+            ]
+          : undefined);
+      if (fwLen && fwLen > 0) {
+        const enc = headers.get("Content-Encoding")?.trim().toLowerCase();
+        let html: string;
+        if (enc === "br" || enc === "gzip") {
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          html = new TextDecoder().decode(enc === "br" ? brotliDecompressSync(bytes) : Bun.gunzipSync(bytes));
+          headers.delete("Content-Encoding");
+        } else {
+          html = await res.text();
+        }
+        const headEnd = html.indexOf("</head>");
+        const stamped =
+          headEnd >= fwLen
+            ? html.slice(0, headEnd - fwLen) +
+              stampTags(html.slice(headEnd - fwLen, headEnd), nonce) +
+              html.slice(headEnd)
+            : html;
+        headers.delete("Content-Length");
+        return new Response(stamped, {
+          status: res.status,
+          statusText: res.statusText,
+          headers,
+        });
       }
-      headers.delete("Content-Length");
-      return new Response(applyNonceToHtml(html, nonce), {
-        status: res.status,
-        statusText: res.statusText,
-        headers,
-      });
     }
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   };

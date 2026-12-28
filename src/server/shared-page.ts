@@ -19,7 +19,9 @@ import {
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { asset, type AssetResponder, choose, privatePage, setHeaders, uncached } from "../http/delivery";
 import type { View } from "../index";
+import { getRequestScope } from "../core/request-scope";
 import type { PersonalRenderer } from "../render/document";
+import { stampTags } from "../render/head";
 import {
   type AgentDetector,
   htmlLinkHeader,
@@ -44,6 +46,9 @@ import {
 
 type SharedPair = {
   html: Handler | AssetResponder;
+  rawHtml?: string;
+  fwLen?: number;
+  rawHeaders?: Record<string, string>;
   personal?: (request: Request, params: Params, current?: RequestContext) => Response | Promise<Response>;
   plainBytes: Uint8Array<ArrayBuffer>;
   markdown?: AssetResponder;
@@ -53,6 +58,7 @@ type SharedPair = {
 
 type StoredPage = {
   html: string;
+  fwLen?: number;
   headers: Record<string, string>;
   md?: string;
   mdHeaders?: Record<string, string>;
@@ -118,7 +124,16 @@ function buildPair(store: CacheStore, key: string, raw: string): SharedPair | Pr
         asset(uncached, new Blob([s.md], { type: MD_TYPE }), s.mdExpHeaders, 200),
       ]);
     }
-    return { html, plainBytes, markdown, mdBytes, markdownExplicit };
+    return {
+      html,
+      rawHtml: s.html,
+      fwLen: s.fwLen,
+      rawHeaders: s.headers,
+      plainBytes,
+      markdown,
+      mdBytes,
+      markdownExplicit,
+    };
   });
 }
 
@@ -195,6 +210,8 @@ function attachPersonal(
       passed,
       undefined,
       async (cur) => {
+        const scope = getRequestScope();
+        if (scope && typeof cur.value.locals.nonce === "string") scope.nonceStamped = true;
         const rawRes = await personal(req, cur.value);
         const res = rawRes.html.includes("data-ai-only")
           ? { html: await stripAgentOnly(rawRes.html), parts: rawRes.parts }
@@ -219,6 +236,7 @@ async function buildStored(
   reply: View,
   rawHtml: string,
   cleanHtml: string,
+  fwLen: number | undefined,
   pathname: string,
   params: Params,
   config: ResolvedConfig,
@@ -249,7 +267,11 @@ async function buildStored(
   if (reply.headers) setHeaders(h, reply.headers);
   if (h.has("Set-Cookie")) throw new Error(NO_COOKIE_ERR);
 
-  const stored: StoredPage = { html: cleanHtml, headers: Object.fromEntries(h) };
+  const stored: StoredPage = {
+    html: cleanHtml,
+    ...(fwLen !== undefined ? { fwLen } : {}),
+    headers: Object.fromEntries(h),
+  };
   if (mdText !== null) {
     const { estimateTokens } = await import("../seo/markdown");
     const baseMd: Record<string, string> = {
@@ -277,7 +299,11 @@ function recordSlot(map: Map<string, FastPageSlot>, k: string, slot: FastPageSlo
 export function shared(
   seconds: number,
   render: (request: Request, params: Params) => Promise<Response | View>,
-  page: (view: View, request: Request, params?: Params) => Promise<{ html: string; personal?: PersonalRenderer }>,
+  page: (
+    view: View,
+    request: Request,
+    params?: Params,
+  ) => Promise<{ html: string; fwTagsLen?: number; personal?: PersonalRenderer }>,
   config: ResolvedConfig,
   opts: SharedPageOptions,
 ): Handler {
@@ -292,7 +318,8 @@ export function shared(
     const store = getCacheStore();
     const explicitMd = explicitMdRequests.has(req);
     const url = req.url;
-    const canFast = !isCacheTraceOn() && !store.shared && !!store.version && !explicitMd;
+    const reqScope = getRequestScope();
+    const canFast = !isCacheTraceOn() && !store.shared && !!store.version && !explicitMd && !reqScope?.nonce;
     if (canFast) {
       const hit = tryFast(urlFast.get(url), store, req, detector);
       if (hit) return hit;
@@ -341,7 +368,7 @@ export function shared(
 
           const rh = reply.headers ? new Headers(reply.headers) : undefined;
           if (rh?.has("Set-Cookie")) throw new Error(NO_COOKIE_ERR);
-          let doc: { html: string; personal?: PersonalRenderer };
+          let doc: { html: string; fwTagsLen?: number; personal?: PersonalRenderer };
           try {
             doc = await page(reply, anonReq, params);
           } catch (cause) {
@@ -362,6 +389,7 @@ export function shared(
             reply,
             doc.html,
             cleanHtml,
+            doc.fwTagsLen,
             pathname,
             params,
             config,
@@ -414,13 +442,25 @@ export function shared(
         const ageSec = outcome === "bypass" ? undefined : Math.floor(ageMs / 1000);
         const wantMd = !explicitMd && !!(pair.markdown && wantsMarkdown(req, detector));
         if (!explicitMd && !wantMd && pair.personal) return pair.personal(req, params, current);
-        const res = explicitMd
-          ? pair.markdownExplicit
-            ? pair.markdownExplicit(req)
-            : notFoundRes()
-          : wantMd
-            ? pair.markdown!(req)
-            : pair.html(req);
+        let res: Response | Promise<Response>;
+        if (explicitMd) {
+          res = pair.markdownExplicit ? pair.markdownExplicit(req) : notFoundRes();
+        } else if (wantMd) {
+          res = pair.markdown!(req);
+        } else if (reqScope?.nonce && pair.rawHtml !== undefined) {
+          reqScope.nonceStamped = true;
+          const headEnd = pair.rawHtml.indexOf("</head>");
+          const fwLen = pair.fwLen ?? 0;
+          const stampedHtml =
+            headEnd >= fwLen && fwLen > 0
+              ? pair.rawHtml.slice(0, headEnd - fwLen) +
+                stampTags(pair.rawHtml.slice(headEnd - fwLen, headEnd), reqScope.nonce) +
+                pair.rawHtml.slice(headEnd)
+              : pair.rawHtml;
+          res = privatePage(req, { html: stampedHtml }, 200, pair.rawHeaders);
+        } else {
+          res = pair.html(req);
+        }
         const attach = (r: Response) =>
           patchHeaders(r, (h) => {
             h.set("Cache-Status", statusHdr);

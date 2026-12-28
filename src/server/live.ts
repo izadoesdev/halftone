@@ -95,7 +95,14 @@ type NavHooks = {
   softRedirect: (response: Response, request: Request) => Response;
 };
 
-type PageDoc = { html: string; parts?: Parts; personal?: PersonalRenderer; status?: number; hasAiOnly?: boolean };
+type PageDoc = {
+  html: string;
+  fwTagsLen?: number;
+  parts?: Parts;
+  personal?: PersonalRenderer;
+  status?: number;
+  hasAiOnly?: boolean;
+};
 
 type PageEnv = {
   root: string;
@@ -172,6 +179,7 @@ function createStreamingLoadingView(
   ErrorComp: Page["error"],
   replyPromise: Promise<unknown>,
   normalize: (reply: unknown) => Response | View,
+  nonce?: string,
 ): View {
   const fallback = typeof Loading === "function" ? h(Loading as ComponentType, null) : Loading;
   return {
@@ -187,6 +195,7 @@ function createStreamingLoadingView(
               Fragment,
               null,
               h("script", {
+                ...(nonce ? { nonce } : {}),
                 dangerouslySetInnerHTML: {
                   __html: `location.replace(${escapeJsonForScript(JSON.stringify(loc))})`,
                 },
@@ -266,8 +275,8 @@ function renderHtml(
   const run = (): PageDoc | Promise<PageDoc> => {
     const fast = renderLiveSync(root, site, page, live);
     if (fast) return check(fast);
-    return document(root, site, page, manifest, undefined, live).then(({ html, parts, personal }) =>
-      check({ html: html!, parts, personal }),
+    return document(root, site, page, manifest, undefined, live).then(({ html, fwTagsLen, parts, personal }) =>
+      check({ html: html!, fwTagsLen, parts, personal }),
     );
   };
   if (!page.error) return run();
@@ -323,8 +332,10 @@ function runRender(
     return onErr(err);
   }
   if (isPromise(reply)) {
-    if (page.loading && canStream)
-      return createStreamingLoadingView(page.loading, page.error, reply as Promise<unknown>, norm);
+    if (page.loading && canStream) {
+      const n = typeof value.locals.nonce === "string" ? value.locals.nonce : undefined;
+      return createStreamingLoadingView(page.loading, page.error, reply as Promise<unknown>, norm, n);
+    }
     return (reply as Promise<unknown>).then(norm, onErr);
   }
   return norm(reply);
@@ -533,7 +544,13 @@ function renderFresh(
 ): Response | Promise<Response> {
   const explicitMd = explicitMdRequests.has(visitor);
   const negotiatedMd = !explicitMd && env.mdEnabled && wantsMarkdown(visitor, env.detector);
-  const canStream = req.method !== "HEAD" && !statusOverride && !env.page.revalidate && !explicitMd && !negotiatedMd;
+  const canStream =
+    req.method !== "HEAD" &&
+    !statusOverride &&
+    !env.page.revalidate &&
+    !explicitMd &&
+    !negotiatedMd &&
+    !env.nav?.isSoftNav(visitor);
   if (cur.value.result === undefined && hasFormFlash(req)) {
     const flash = cur.value.cookies.get("_bj_form");
     if (flash) {

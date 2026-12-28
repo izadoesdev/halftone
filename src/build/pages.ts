@@ -292,7 +292,8 @@ export async function patchPendingJs(
     const blob = store.get(output);
     if (blob) {
       const ph = info.placeholder;
-      const html = (await blob.text())
+      const beforeHtml = await blob.text();
+      const html = beforeHtml
         .replace(`<link rel="stylesheet" href="${info.cssPlaceholder}">`, () => cssTags)
         .replace(
           `<script type="module" fetchpriority="low" src="${ph}"></script>`,
@@ -303,6 +304,7 @@ export async function patchPendingJs(
           () => `<link rel="modulepreload" fetchpriority="low" href="${entryJs}">${preloadTags}`,
         )
         .replaceAll(ph, entryJs);
+      if (manifest.fwLen?.[output] !== undefined) manifest.fwLen[output] += html.length - beforeHtml.length;
       store.set(output, new Blob([html], { type: "text/html;charset=utf-8" }));
     }
     const route = manifest.routes[output];
@@ -332,6 +334,7 @@ export async function stampNavHtml(
   prevId = "",
   prevUrl = "",
   onlyOutputs?: ReadonlySet<string>,
+  fwLen?: Record<string, number>,
 ): Promise<void> {
   for (const map of maps) {
     for (const [k, f] of map) {
@@ -346,6 +349,7 @@ export async function stampNavHtml(
         let nextTxt = txt.replaceAll(NAV_BUILD_TOKEN, buildId).replaceAll(NAV_URL_TOKEN, navUrl);
         if (prevId && prevId !== buildId) nextTxt = nextTxt.replaceAll(prevId, buildId);
         if (prevUrl && prevUrl !== navUrl) nextTxt = nextTxt.replaceAll(prevUrl, navUrl);
+        if (fwLen?.[k] !== undefined) fwLen[k] += nextTxt.length - txt.length;
         map.set(k, new Blob([nextTxt], { type: "text/html;charset=utf-8" }));
       }
     }

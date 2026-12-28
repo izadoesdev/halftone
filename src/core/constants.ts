@@ -67,6 +67,7 @@ export type Manifest = {
   assets: Record<string, Media>;
   islands?: Record<string, string[]>;
   middleware?: boolean;
+  fwLen?: Record<string, number>;
   telemetry?: string;
   buildId?: string;
   navUrl?: string;
@@ -85,6 +86,7 @@ export type CachedPage = {
   blob: Blob;
   inlineBytes: number;
   refs: Map<string, OptimizedAsset>;
+  fwTagsLen?: number;
 };
 export type RenderCache = {
   images: Map<string, { asset: Media; files: Files }>;

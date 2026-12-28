@@ -1,3 +1,4 @@
+import { getNonce } from "./request-scope";
 const english = {
   400: ["Invalid request", "Check the address and try again."],
   401: ["Sign in required", "You need to sign in to view this page."],
@@ -63,5 +64,7 @@ ${dir === "rtl" ? "#status-page svg{transform:scaleX(-1)}" : ""}
 export function errorPage(status: ErrorStatus, appearance: Appearance = {}, retry = false) {
   const { lang = "en", dir, name } = appearance;
   const { title, content, css, language } = errorContent(status, appearance, retry);
-  return `<!doctype html><html lang="${escape(lang)}"${dir ? ` dir="${escape(dir)}"` : ""}><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><link rel="icon" href="data:,"><title>${title}${name ? " · " + escape(name) : ""}</title><style>${css}</style><body><main><div id="status-page" data-default-status="" lang="${language}">${content}</div></main></body></html>`;
+  const nonce = getNonce();
+  const na = nonce ? ` nonce="${nonce}"` : "";
+  return `<!doctype html><html lang="${escape(lang)}"${dir ? ` dir="${escape(dir)}"` : ""}><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><link rel="icon" href="data:,"><title>${title}${name ? " · " + escape(name) : ""}</title><style${na}>${css}</style><body><main><div id="status-page" data-default-status="" lang="${language}">${content}</div></main></body></html>`;
 }

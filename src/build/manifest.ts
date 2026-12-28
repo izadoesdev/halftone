@@ -168,7 +168,7 @@ export async function finalizeNavigation(
   const buildId = partialNavId && partialNavUrl === navUrl ? partialNavId : hash(parts.join("|"));
   manifest.buildId = buildId;
   manifest.navUrl = navUrl;
-  await stampNavHtml([files, patterns], buildId, navUrl, partialNavId, partialNavUrl);
+  await stampNavHtml([files, patterns], buildId, navUrl, partialNavId, partialNavUrl, undefined, manifest.fwLen);
 }
 
 export function computeUpToSeeds(

@@ -168,7 +168,7 @@ export function renderLiveSync(
   site: Site,
   page: Page,
   live: Live,
-): { html: string; hasAiOnly?: boolean } | null {
+): { html: string; fwTagsLen: number; hasAiOnly?: boolean } | null {
   const prep = live.prepared;
   if (!prep || prep.hasDefer || (page.og !== false && (page.og || site.og))) return null;
   const view = live.view;
@@ -264,13 +264,11 @@ export function renderLiveSync(
       ? `<meta name="bloodjet-params" content="${Bun.escapeHTML(JSON.stringify(live.params))}">`
       : "";
   if (view.meta === undefined && view.bodyAttrs === undefined && prep.defaultPrefix !== null && !paramsMeta) {
+    const stamped = live.nonce ? stampTags(prep.tagsHtml, live.nonce) : prep.tagsHtml;
     const prefix = live.nonce
-      ? prep.defaultHeadBase! +
-        stampTags(prep.tagsHtml, live.nonce) +
-        "</head>" +
-        bodyOpenTag(site.bodyAttrs, page.bodyAttrs)
+      ? prep.defaultHeadBase! + stamped + "</head>" + bodyOpenTag(site.bodyAttrs, page.bodyAttrs)
       : prep.defaultPrefix;
-    return { html: prefix + bodyHtml + "</body></html>", hasAiOnly };
+    return { html: prefix + bodyHtml + "</body></html>", fwTagsLen: stamped.length, hasAiOnly };
   }
   const resolved = resolvePageMeta(
     site,
@@ -288,9 +286,12 @@ export function renderLiveSync(
   const bodyTag = bodyOpenTag(site.bodyAttrs, page.bodyAttrs, view.bodyAttrs);
   return head.includes("./")
     ? null
-    : {
-        html:
-          head + paramsMeta + stampTags(prep.tagsHtml, live.nonce) + "</head>" + bodyTag + bodyHtml + "</body></html>",
-        hasAiOnly: hasAiOnly || head.includes("data-ai-only"),
-      };
+    : (() => {
+        const stamped = stampTags(prep.tagsHtml, live.nonce);
+        return {
+          html: head + paramsMeta + stamped + "</head>" + bodyTag + bodyHtml + "</body></html>",
+          fwTagsLen: stamped.length,
+          hasAiOnly: hasAiOnly || head.includes("data-ai-only"),
+        };
+      })();
 }

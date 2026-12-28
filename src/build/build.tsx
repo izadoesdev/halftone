@@ -13,7 +13,7 @@ import {
   type Files,
   type NavBuild,
 } from "../core/constants";
-import { listRegisteredClients } from "../core/project-state";
+import { listRegisteredClients, projectState } from "../core/project-state";
 import { createImageCache, media } from "../images/optimize";
 import type { Page } from "../index";
 import { prefetchLinks, siteLayoutIds, siteRelPath } from "../render/head";
@@ -668,6 +668,7 @@ export async function compile(
     }
     await emitTailFiles(site, config, validatedPages, files, preview, mwProtects, before, next, processPageMarkdown);
     if (cache && needsAuto) await bundler.bundleDevAutoIslands(autoClients, out.manifest);
+    if (out.manifest.fwLen) projectState().fwLen = out.manifest.fwLen;
     writeManifest(files, out.manifest, Boolean(site.middleware), unmeasuredFonts, await collectLoadedCssModules(root));
     const upToSeeds = computeUpToSeeds(out.manifest, validatedPages, toLocalKey);
     if (next)

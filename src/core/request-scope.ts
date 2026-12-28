@@ -23,6 +23,7 @@ export interface RequestScope {
   client?: ClientInfo;
   nonce?: string;
   nonceStamped?: boolean;
+  fwTagsLen?: number;
   dedupe?: Map<string, Promise<unknown>>;
   after?: Array<() => unknown | Promise<unknown>>;
   draft?: boolean;

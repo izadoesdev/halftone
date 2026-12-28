@@ -29,6 +29,7 @@ export interface ProjectState {
   cacheTrace: boolean;
   readonly cssGraphId: symbol;
   usesCompat: boolean;
+  fwLen?: Record<string, number>;
 }
 
 export interface ProjectRuntime {

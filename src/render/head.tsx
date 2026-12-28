@@ -319,13 +319,15 @@ export function headTags(
   endpointPaths?: readonly string[],
   discoveredPaths?: readonly string[],
   precomputedPrefetch?: string,
+  nonce?: string,
 ) {
+  const na = nonce ? ` nonce="${nonce}"` : "";
   const firstJs = urls.find((url) => url.endsWith(".js"));
   const entries = new Set<string>(extraEntries);
   if (firstJs) entries.add(firstJs);
   const tags: string[] = [];
-  if (extras?.darkHead) tags.push(extras.darkHead);
-  if (extras?.fontHead) tags.push(extras.fontHead);
+  if (extras?.darkHead) tags.push(na ? extras.darkHead.replace("<script>", `<script${na}>`) : extras.darkHead);
+  if (extras?.fontHead) tags.push(na ? extras.fontHead.replace("<style ", `<style${na} `) : extras.fontHead);
   const hasExternalCss = urls.some((u) => u.endsWith(".css") && extras?.inlineCss?.[u] === undefined);
   const styleTags: string[] = [];
   const jsTags: string[] = [];
@@ -334,18 +336,18 @@ export function headTags(
       const inlined = extras?.inlineCss?.[url];
       styleTags.push(
         inlined !== undefined
-          ? `<style data-bloodjet-css="${url}">${inlined}</style>`
+          ? `<style${na} data-bloodjet-css="${url}">${inlined}</style>`
           : `<link rel="stylesheet" href="${url}">`,
       );
     } else if (entries.has(url) && !deferred) {
-      jsTags.push(`<script type="module" fetchpriority="low" src="${url}"></script>`);
+      jsTags.push(`<script${na} type="module" fetchpriority="low" src="${url}"></script>`);
     } else {
       jsTags.push(`<link rel="modulepreload" fetchpriority="low" href="${url}">`);
     }
   }
   if (hasExternalCss) tags.push(...styleTags, ...jsTags);
   else tags.push(...jsTags, ...styleTags);
-  if (site.viewTransitions !== false) tags.push(transitions);
+  if (site.viewTransitions !== false) tags.push(na ? transitions.replace("<style>", `<style${na}>`) : transitions);
   if (site.prefetch !== false) {
     const rules =
       precomputedPrefetch !== undefined
@@ -353,7 +355,7 @@ export function headTags(
         : prefetchLinks(site, config, endpointPaths, discoveredPaths);
     if (rules)
       tags.push(
-        `<script type="speculationrules">{"${site.prefetch === "prerender" ? "prerender" : "prefetch"}":${rules}}</script>`,
+        `<script${na} type="speculationrules">{"${site.prefetch === "prerender" ? "prerender" : "prefetch"}":${rules}}</script>`,
       );
   }
   if (nav) {
@@ -362,12 +364,12 @@ export function headTags(
     if (nav.params && Object.keys(nav.params).length) {
       tags.push(`<meta name="bloodjet-params" content="${Bun.escapeHTML(JSON.stringify(nav.params))}">`);
     }
-    tags.push(`<script type="module" fetchpriority="low" src="${nav.navUrl}" data-bj-nav=""></script>`);
+    tags.push(`<script${na} type="module" fetchpriority="low" src="${nav.navUrl}" data-bj-nav=""></script>`);
   }
   // Dev compares pages as they arrived, so it runs before anything else.
-  if (dev) tags.unshift(`<script type="module" src="${config.basePath + devScript}"></script>`);
+  if (dev) tags.unshift(`<script${na} type="module" src="${config.basePath + devScript}"></script>`);
   if (telemetry)
-    tags.push(`<script type="module" async fetchpriority="low" src="${Bun.escapeHTML(telemetry)}"></script>`);
+    tags.push(`<script${na} type="module" async fetchpriority="low" src="${Bun.escapeHTML(telemetry)}"></script>`);
   return { entry: firstJs, entries, tags };
 }
 
