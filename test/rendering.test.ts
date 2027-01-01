@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { launchChrome } from "./_chrome";
+import { answered, launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { readLateParts } from "./security/helpers";
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
@@ -58,11 +58,14 @@ async function launchBrowser(): Promise<BrowserHandle> {
       }
     };
     const send = (method: string, params?: Record<string, unknown>) =>
-      new Promise<any>((res, rej) => {
-        const id = nextId++;
-        pending.set(id, { res, rej });
-        ws.send(JSON.stringify({ id, method, params }));
-      });
+      answered(
+        new Promise<any>((res, rej) => {
+          const id = nextId++;
+          pending.set(id, { res, rej });
+          ws.send(JSON.stringify({ id, method, params }));
+        }),
+        `${method} ${params?.expression ?? params?.url ?? ""}`.slice(0, 200),
+      );
     await send("Page.enable");
     await send("Runtime.enable");
     if (opts?.width && opts?.height) {

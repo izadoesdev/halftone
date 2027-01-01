@@ -159,7 +159,7 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
         // Chrome ends a context with the connection that made it, so this one stays.
         if (method !== "Target.createBrowserContext") socket.close();
       };
-      return answer.promise;
+      return answered(answer.promise, method);
     };
 
     /** Chrome goes on with a tab that is stuck once something connects to it. */
@@ -256,6 +256,16 @@ export async function launchChrome(opts?: { bin?: string; startupTimeoutMs?: num
   }
 }
 
+/** Chrome sometimes never answers. Then the test says what it asked, instead of waiting until its own time is up. */
+export const answered = <T>(reply: Promise<T>, what: string, seconds = 20): Promise<T> => {
+  const late = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => late.reject(new Error(`Chrome gave no answer in ${seconds} s: ${what}`)),
+    seconds * 1000,
+  );
+  return Promise.race([reply, late.promise]).finally(() => clearTimeout(timer));
+};
+
 /** A new tab with the three things most tests need: open an address, run code in the page, wait for a condition. */
 export async function openPage(chrome: ChromeInstance, context?: string) {
   const { id: target, webSocketDebuggerUrl } = await chrome.newTab(context);
@@ -299,7 +309,7 @@ export async function openPage(chrome: ChromeInstance, context?: string) {
     const what = `${method} ${params.expression ?? params.url ?? ""}`.trim().slice(0, 200);
     waiting.set(++lastId, { ...reply, what, since: Date.now() });
     socket.send(JSON.stringify({ id: lastId, method, params }));
-    return reply.promise;
+    return answered(reply.promise, what);
   };
   socket.onclose = ({ code }) => note(`the connection closed (${code})`);
   await send("Page.enable");
