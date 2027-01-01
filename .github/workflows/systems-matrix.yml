@@ -65,6 +65,10 @@ jobs:
       - name: Give the tests enough ports on macOS
         if: runner.os == 'macOS'
         run: sudo sysctl -w net.inet.ip.portrange.first=10000 net.inet.ip.portrange.hifirst=10000 net.inet.tcp.msl=1000
+      # Windows keeps one for 2 minutes, and has as few.
+      - name: Give the tests enough ports on Windows
+        if: runner.os == 'Windows'
+        run: netsh int ipv4 set dynamicport tcp start=32768 num=32767
       # A browser test needs more than one core, and some tests are about seconds. The older Mac is slow.
       - name: Run full test suite
         run: bun run test --parallel=${{ matrix.processes }}
