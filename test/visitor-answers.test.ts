@@ -104,8 +104,9 @@ async function until(tab: Tab, condition: string, seconds = 15): Promise<void> {
 const STORAGES = {
   fine: "",
   blocked: `Object.defineProperty(globalThis, "sessionStorage", { get() { throw new DOMException("no", "SecurityError"); } });`,
-  full: `if (!sessionStorage.f) for (let size = 6_000_000; size >= 1; size = Math.floor(size / 2))
-    for (;;) try { sessionStorage.f = (sessionStorage.f ?? "") + "x".repeat(size); } catch { break; }`,
+  // Each piece has a name of its own: one that grows is written anew with every piece, which takes most of a small machine.
+  full: `if (!sessionStorage.f0) for (let size = 6_000_000, piece = 0; size >= 1; size = Math.floor(size / 2))
+    for (;;) try { sessionStorage["f" + piece] = "x".repeat(size); piece++; } catch { break; }`,
 };
 /** `bare` is a request that knows nothing of this rule, so the table has to find its answer in somebody else's page. */
 const KINDS = ["call", "form", "form fails", "result", "upload", "move", "move fails", "bare", "live text"] as const;
