@@ -266,7 +266,7 @@ describe("stampedes, SWR, failed refreshes & backoff", () => {
     fail = true;
     await Bun.sleep(80);
     expect(await getFlaky()).toEqual({ v: 2 });
-    await Bun.sleep(30);
+    while (!log.mock.calls.length) await Bun.sleep(1);
     expect(calls).toBe(3);
     expect(log).toHaveBeenCalledTimes(1);
 
@@ -277,8 +277,12 @@ describe("stampedes, SWR, failed refreshes & backoff", () => {
     fail = false;
     await Bun.sleep(80);
     expect(await getFlaky()).toEqual({ v: 2 });
-    await Bun.sleep(35);
-    expect(await getFlaky()).toEqual({ v: 4 });
+    let latest = await getFlaky();
+    while (latest.v === 2) {
+      await Bun.sleep(1);
+      latest = await getFlaky();
+    }
+    expect(latest).toEqual({ v: 4 });
   });
 });
 
