@@ -381,8 +381,8 @@ export async function openPage(chrome: ChromeInstance, context?: string) {
     },
     async waitFor(condition: string, seconds = 10) {
       for (let attempt = 0; attempt < seconds * 25; attempt++) {
-        // The page may be between two documents.
-        if (await run<boolean>(`Boolean(${condition})`).catch(() => false)) return;
+        // The page may be between two documents. Of a question to the one that goes, Chrome sometimes says nothing at all.
+        if (await answered(run<boolean>(`Boolean(${condition})`), condition, 3).catch(() => false)) return;
         if (isCrashed) throw new Error(`The tab crashed before this became true: ${condition}`);
         await Bun.sleep(40);
       }

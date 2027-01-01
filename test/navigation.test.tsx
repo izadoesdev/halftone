@@ -1,6 +1,6 @@
 /** @jsxImportSource preact */
 import { describe, expect, test } from "bun:test";
-import { launchChrome, openPage } from "./_chrome";
+import { answered, launchChrome, openPage } from "./_chrome";
 import { rmSafe, rmSafeSync, scanFiles, skipIfNoChromium } from "./_platform";
 import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
@@ -1145,7 +1145,7 @@ async function openChromeSession(sharedChrome?: Awaited<ReturnType<typeof launch
     ws.onerror = rej;
   });
   let seq = 1;
-  const cdp = (method: string, params: Record<string, unknown> = {}) =>
+  const ask = (method: string, params: Record<string, unknown>) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
       const id = seq++;
       const onMsg = (ev: MessageEvent) => {
@@ -1158,6 +1158,8 @@ async function openChromeSession(sharedChrome?: Awaited<ReturnType<typeof launch
       ws.addEventListener("message", onMsg);
       ws.send(JSON.stringify({ id, method, params }));
     });
+  const cdp = (method: string, params: Record<string, unknown> = {}) =>
+    answered(ask(method, params), `${method} ${params.expression ?? params.url ?? ""}`.slice(0, 200));
   const evalJs = async <T,>(expression: string): Promise<T> => {
     const r = (await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
       result?: { value: T };
@@ -1174,8 +1176,8 @@ async function openChromeSession(sharedChrome?: Awaited<ReturnType<typeof launch
   const waitFor = async (expr: string, tries = 100) => {
     // A page load in between throws away the page the question was put to, so ask the next one, once its body is there.
     const isTrue = () =>
-      evalJs<boolean>(`Boolean(document.body && (${expr}))`).catch((error: Error) => {
-        if (/navigated|context/i.test(error.message)) return false;
+      answered(evalJs<boolean>(`Boolean(document.body && (${expr}))`), expr, 3).catch((error: Error) => {
+        if (/navigated|context|gave no answer/i.test(error.message)) return false;
         throw error;
       });
     for (let i = 0; i < tries; i++) {

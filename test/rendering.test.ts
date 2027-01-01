@@ -111,7 +111,7 @@ async function until(page: { evalJs<T>(expression: string): Promise<T> }, condit
   const script = `((TEXT) => Boolean(${condition}))((id) => document.getElementById(id)?.textContent)`;
   for (let attempt = 0; attempt < 250; attempt++) {
     // Preact draws an update after the event that caused it.
-    if (await page.evalJs<boolean>(script).catch(() => false)) return;
+    if (await answered(page.evalJs<boolean>(script), condition, 3).catch(() => false)) return;
     await Bun.sleep(40);
   }
   throw new Error(`Never became true: ${condition}`);

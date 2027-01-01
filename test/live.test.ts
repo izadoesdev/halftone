@@ -1035,7 +1035,9 @@ test.skipIf(process.platform !== "linux")(
       while (!(await Bun.file(`${root}/left`).exists())) await Bun.sleep(10);
       await write("release", "");
       expect((await form).status).toBe(303);
-      expect(await (await send("GET")).text()).toContain("Price 1");
+      // Linux may have given a new connection to the one that leaves, which then cuts it off. A browser asks again too.
+      const page = await send("GET").catch(() => send("GET"));
+      expect(await page.text()).toContain("Price 1");
     } finally {
       cli.kill("SIGTERM");
     }
