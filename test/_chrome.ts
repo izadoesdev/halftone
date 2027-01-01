@@ -162,36 +162,28 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
       return answer.promise;
     };
 
-    /** What a tab that stays open is doing: still loading pages, busy, or gone for everybody but Chrome. */
-    const stateOf = async (id: string) => {
-      const look = async () => {
-        const socket = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/${id}`);
-        const answer = Promise.withResolvers<string>();
-        const expression = "[location.href, document.readyState, performance.timeOrigin].join()";
-        socket.onopen = () =>
-          socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression } }));
-        socket.onmessage = ({ data }) => answer.resolve(String(data));
-        socket.onerror = () => answer.resolve("no connection");
-        const state = await Promise.race([answer.promise, Bun.sleep(3000).then(() => "no answer")]);
-        socket.close();
-        return state;
-      };
-      const list = (await (await fetch(`${httpBase}/json/list`)).json()) as { id: string; url: string }[];
-      const url = list.find((tab) => tab.id === id)?.url;
-      const first = await look();
-      await Bun.sleep(500);
-      return `${url}\n${first}\n${await look()}`;
+    /** Chrome goes on with a tab that is stuck once something connects to it. */
+    const wake = async (id: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/${id}`);
+      const { promise, resolve } = Promise.withResolvers<unknown>();
+      socket.onopen = () =>
+        socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: "1" } }));
+      socket.onmessage = socket.onerror = resolve;
+      await Promise.race([promise, Bun.sleep(1000)]);
+      socket.close();
     };
 
     const closeTab = async (id: string) => {
       // Chrome says that it closes a tab, and then doesn't when the page begins a load of its own in that moment.
-      for (let tries = 0; tries < 100; tries++) {
+      // Such a tab stays for ever, with and without a page that listens for the end of itself.
+      for (let tries = 1; tries <= 200; tries++) {
         const answer = await fetch(`${httpBase}/json/close/${id}`).catch(() => undefined);
         await answer?.text();
         if (!answer || answer.status === 404) return;
+        if (tries % 40 === 0) await wake(id);
         await Bun.sleep(50);
       }
-      throw new Error(`Chrome didn't close the tab: ${await stateOf(id)}\n${said}`);
+      throw new Error(`Chrome didn't close the tab\n${said}`);
     };
 
     return {
