@@ -1266,6 +1266,8 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
       await runCdp(prod.url.href, async ({ reqs }) => {
         const svgs = reqs.filter((r) => r.url.endsWith(".svg"));
         expect(svgs).toHaveLength(3);
+        // Chrome can report an answer after the page has loaded.
+        for (let tries = 0; tries < 100 && svgs.some((svg) => !svg.status); tries++) await Bun.sleep(50);
         for (const svg of svgs) {
           expect(svg.status).toBe(200);
           expect(svg.cc).toContain("immutable");
