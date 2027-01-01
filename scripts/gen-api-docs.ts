@@ -112,8 +112,8 @@ function collect(
 }
 
 export function findTsc(): string | undefined {
-  const local = join(ROOT, "node_modules/.bin/tsc");
-  return existsSync(local) ? local : undefined;
+  // On Windows the file is tsc.exe, which Bun.which also finds.
+  return Bun.which("tsc", { PATH: join(ROOT, "node_modules/.bin") }) ?? undefined;
 }
 
 export function generateApiDocs(dtsDir?: string): string {
