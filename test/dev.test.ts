@@ -1,6 +1,6 @@
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { linkDirSync, rmSafe } from "./_platform";
+import { join, resolve, toNative } from "../src/core/paths";
+import { linkDirSync, rmSafe, rmSafeSync } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
@@ -112,7 +112,8 @@ test("dev retries edits during compilation and lets an in-flight render finish o
     finish: Promise.withResolvers<void>(),
     graphs: [] as Bun.ModuleGraph[],
   };
-  Reflect.set(globalThis, root, gates);
+  const key = toNative(root); // import.meta.dir of its site
+  Reflect.set(globalThis, key, gates);
   try {
     await write("data.txt", "Draft");
     await write(
@@ -155,7 +156,7 @@ test("dev retries edits during compilation and lets an in-flight render finish o
     }
     expect(() => gates.graphs[2].run(() => {})).toThrow();
   } finally {
-    Reflect.deleteProperty(globalThis, root);
+    Reflect.deleteProperty(globalThis, key);
   }
 });
 
@@ -696,7 +697,7 @@ test("dev watcher follows linked folders and ignores links that loop", () => {
       "/shared/lib.ts",
     ]);
   } finally {
-    rmSync(base, { recursive: true, force: true });
+    rmSafeSync(base);
   }
 });
 
@@ -711,7 +712,7 @@ test.skipIf(process.platform !== "linux")("dev knows which files the system won'
     watch.watch(["/proc/version"]);
     expect(watch.hasSilentFiles).toBe(true);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 

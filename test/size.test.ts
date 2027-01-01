@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { brotliCompressSync } from "node:zlib";
-import { rmSafe } from "./_platform";
+import { rmSafe, scanFiles } from "./_platform";
 
 const REPO = resolve(import.meta.dir, "..");
 
@@ -112,7 +112,7 @@ function gains(sizes: Map<string, number>): string {
 
 test("no folder of src/ grows without somebody deciding it", async () => {
   const folders: Record<string, Map<string, number>> = {};
-  for (const file of new Bun.Glob("src/**/*.{ts,tsx}").scanSync(REPO)) {
+  for (const file of scanFiles("src/**/*.{ts,tsx}", REPO)) {
     if (file.endsWith(".d.ts")) continue;
     const parts = file.replaceAll("\\", "/").split("/");
     const sizes = (folders[parts.length > 2 ? `src/${parts[1]}` : "src"] ??= new Map());
@@ -130,7 +130,7 @@ test("a small page sends little HTML and JavaScript", async () => {
   const dir = mkdtempSync(join(import.meta.dir, ".size-"));
   const compressed = async (site: string, files: string) => {
     let bytes = 0;
-    for (const name of new Bun.Glob(files).scanSync(site))
+    for (const name of scanFiles(files, site))
       bytes += brotliCompressSync(await Bun.file(join(site, name)).bytes()).byteLength;
     return bytes;
   };

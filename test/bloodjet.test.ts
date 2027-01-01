@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
-import { rmSafe, skipIfNoSymlinks } from "./_platform";
+import { rmSafe, skipIfNoSymlinks, scanFiles, spellingsOf } from "./_platform";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);
@@ -52,7 +52,7 @@ test("builds an escaped static page and hydrates only the pages with islands", a
   for (const [, url] of demo.matchAll(/(?:src|href)="(\/_bloodjet\/[^"]+)"/g)) {
     const bundle = await Bun.file(root + "/dist" + url).text();
     expect(bundle.length).toBeGreaterThan(0);
-    expect(bundle).not.toContain(root);
+    for (const path of spellingsOf(root)) expect(bundle).not.toContain(path);
   }
   await site("<p>Changed</p>");
   await publish(root);
@@ -99,7 +99,7 @@ test("an address that can't be published stays as it is and stops no build, sinc
   } finally {
     warn.mockRestore();
   }
-  const published = [...new Bun.Glob("dist/**/*.{png,ts,pdf}").scanSync({ cwd: root })];
+  const published = scanFiles("dist/**/*.{png,ts,pdf}", { cwd: root });
   expect(published).toEqual([]);
 });
 
@@ -420,7 +420,8 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
     expect(set.split(",")).toHaveLength(2);
     for (const pair of set.split(",")) {
       const [url, w] = pair.split(" ");
-      const meta = await sharp(root + "/dist" + url).metadata();
+      // From memory: sharp keeps files open, and Windows lets nobody remove those.
+      const meta = await sharp(await Bun.file(root + "/dist" + url).bytes()).metadata();
       expect(meta.width).toBe(parseInt(w));
       expect(meta.height).toBe(meta.width / 2);
       expect(meta.mediaType).toBe(set === avif ? "image/avif" : "image/webp");
@@ -428,7 +429,7 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
   }
   using server = await start(root, 0);
   expect(await (await fetch(server.url)).text()).toContain(`srcset="${avif}"`);
-  const cached = () => [...new Bun.Glob(".bloodjet-cache/images/*").scanSync({ cwd: root })].sort();
+  const cached = () => scanFiles(".bloodjet-cache/images/*", { cwd: root }).sort();
   const entries = cached();
   // Four that the page names, and two of its own size, for a page per request that names no other.
   expect(entries).toHaveLength(6);
@@ -557,7 +558,7 @@ test("build data survives a new graph, expires and recovers without caching a fa
   await write("source.json", '{"day":2,"value":"recovered"}');
   await publish(root);
   expect(await home()).toContain("recovered");
-  const files = [...new Bun.Glob(".bloodjet-cache/data/*.json").scanSync({ cwd: root })];
+  const files = scanFiles(".bloodjet-cache/data/*.json", { cwd: root });
   expect(files).toHaveLength(1);
   await write(files[0], "broken");
   await write("source.json", '{"day":2,"value":"repaired"}');

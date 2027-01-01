@@ -2,7 +2,10 @@ import { launchChrome, openPage } from "./_chrome";
 import {
   BOLD_FONT,
   CHROMIUM_BIN,
+  LOADED_MODULES,
   linkDirSync,
+  rmSafeSync,
+  scanFiles,
   skipIfNoBoldFont,
   skipIfNoChromium,
   skipIfNoSymlinks,
@@ -74,7 +77,7 @@ afterEach(() => {
     try {
       chmodSync(join(dir, "ro-cache"), 0o755);
     } catch {}
-    rmSync(dir, { recursive: true, force: true });
+    rmSafeSync(dir);
   }
 });
 
@@ -329,7 +332,7 @@ el.classList.add("foo","{}")
       "{flex:a,'p-4':b}",
       "fn(var(--color-red-500))",
     );
-    for (const file of new Bun.Glob("{example,examples,templates,docs}/**/*.{ts,tsx,md}").scanSync(REPO)) {
+    for (const file of scanFiles("{example,examples,templates,docs}/**/*.{ts,tsx,md}", REPO)) {
       if (file.includes("node_modules")) continue;
       texts.push(readFileSync(join(REPO, file), "utf8"));
     }
@@ -458,7 +461,7 @@ export default { pages: [{ path: "/", meta: { title: "TW" }, body: <main class={
       writeFileSync(join(dir, "style.css"), css);
       await publish(dir);
       let text = "";
-      for (const name of new Bun.Glob("**/*.{css,html}").scanSync(join(dir, "dist"))) {
+      for (const name of scanFiles("**/*.{css,html}", join(dir, "dist"))) {
         text += readFileSync(join(dir, "dist", name), "utf8");
       }
       return [...new Set([...text.matchAll(/[{;]\s*width:\s*([12]0\d)px/g)].map((match) => Number(match[1])))].sort();
@@ -696,7 +699,7 @@ describe("Lead #4: Self-hosted fonts prune unused weights, self-host offline, & 
     expect(second.css).toBe(first.css);
 
     // Corrupted cached blob fails offline cleanly with actionable hint
-    const blobs = [...new Bun.Glob("*.woff2").scanSync({ cwd: cacheDir })];
+    const blobs = scanFiles("*.woff2", { cwd: cacheDir });
     writeFileSync(join(cacheDir, blobs[0]!), new Uint8Array([0, 1, 2, 3]));
     await expect(resolveFont(spec, { cacheDir, offline: true })).rejects.toThrow(/Offline build.*localFont\(\)/);
 
@@ -784,7 +787,7 @@ describe("Lead #4: Self-hosted fonts prune unused weights, self-host offline, & 
     expect(css).toContain("font-stretch:75% 125%;unicode-range:U+0000-00FF, U+0131}");
 
     // A cache from elsewhere passes the same check.
-    const [manifest] = [...new Bun.Glob("m-*.json").scanSync({ cwd: cacheDir, absolute: true })];
+    const [manifest] = scanFiles("m-*.json", { cwd: cacheDir, absolute: true });
     const stored = await Bun.file(manifest!).json();
     writeFileSync(manifest!, JSON.stringify({ ...stored, rawCss: face("url(//tracker.example/a.woff2)") }));
     expect((await from(icons)).css).toBe(css);
@@ -844,7 +847,7 @@ describe("Lead #5: Files in src/: styles and local fonts by path, and pictures b
     expect((await fetch(new URL(fontHref, server.url))).status).toBe(200);
     const imgs = [...html.matchAll(/<img[^>]+src="(\/_bloodjet\/[^"]+)"/g)].map((m) => m[1]!);
     expect(imgs).toHaveLength(2);
-    expect([...new Bun.Glob("**/*.png").scanSync({ cwd: join(dir, "dist") })]).not.toBeEmpty();
+    expect(scanFiles("**/*.png", { cwd: join(dir, "dist") })).not.toBeEmpty();
     for (const imgUrl of imgs) {
       expect((await fetch(new URL(imgUrl, server.url))).status).toBe(200);
     }
@@ -882,7 +885,7 @@ describe("Lead #5: Files in src/: styles and local fonts by path, and pictures b
         "-e",
         `import { compile } from ${JSON.stringify(resolve(REPO, "src/build/build.tsx"))};
          await compile(${JSON.stringify(dir)});
-         const loaded = Object.keys(require.cache).filter((k) => /src\\/styles\\/(?:fonts|index|discover|process|page-fonts|page-styles)\\.ts$/.test(k));
+         const loaded = ${LOADED_MODULES}.filter((k) => /src\\/styles\\/(?:fonts|index|discover|process|page-fonts|page-styles)\\.ts$/.test(k));
          console.log(JSON.stringify(loaded));`,
       ],
       { stdout: "pipe", stderr: "pipe" },
@@ -1520,7 +1523,7 @@ test("Tailwind stylesheets import package CSS through the style condition, style
     await expect(find("scripts")).rejects.toThrow('Could not find CSS for "scripts"');
     await expect(find("missing")).rejects.toThrow('Could not find CSS for "missing"');
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 
@@ -2098,7 +2101,7 @@ test("default inlineStyles budget uses compressed gzip size (<= 8 KiB gz), inlin
     expect(html).toContain("<style data-bloodjet-css=");
     expect(html).not.toContain('<link rel="stylesheet"');
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSafeSync(dir);
   }
 });
 

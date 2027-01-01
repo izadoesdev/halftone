@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
 import { startDevelopment } from "../src/core/development";
 import { dev } from "../src/dev/server";
 import { createI18n, createTranslator, extractLocale, localeDir, negotiateLocale } from "../src/batteries/i18n";
 import { start } from "../src/server/serve";
+import { LOADED_MODULES, rmSafe, rmSafeSync } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -13,7 +13,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.site-i18n-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 describe("CLDR plural rules (Arabic, Russian, Polish, English, Japanese)", () => {
   test("Arabic 6 plural categories (zero, one, two, few, many, other) + # formatting", () => {
@@ -696,7 +696,7 @@ test("unused feature guarantee: site without bloodjet/i18n never loads src/i18n.
      const files = await compile(${JSON.stringify(root)});
      const html = await files.get("/index.html")!.text();
      if (html.includes("dir=")) throw new Error("unexpected dir attr");
-     console.log(Object.keys(require.cache).filter((k) => k.endsWith("/i18n.ts")).length);`,
+     console.log(${LOADED_MODULES}.filter((k) => k.endsWith("/i18n.ts")).length);`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
@@ -901,6 +901,6 @@ export default {
     expect(rSwitch.status).toBe(307);
     expect(rSwitch.headers.get("location")).toBe("/de");
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSafeSync(dir);
   }
 });

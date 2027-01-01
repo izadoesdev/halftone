@@ -4,6 +4,7 @@ import path from "node:path";
 import { API } from "typescript/async";
 import { SyntaxKind, type Node, type SourceFile } from "typescript/ast";
 import { isCacheHeaderName } from "../src/core/http-utils";
+import { scanFiles } from "./_platform";
 
 const REPO = path.resolve(import.meta.dir, "..");
 const SRC = path.join(REPO, "src");
@@ -171,7 +172,7 @@ function assertOwnersOnly(hits: Map<string, string[]>, allowed: readonly string[
 
 beforeAll(async () => {
   api = new API();
-  const rels = [...new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: SRC })]
+  const rels = scanFiles("**/*.{ts,tsx}", { cwd: SRC })
     .map((f) => `src/${f.replaceAll("\\", "/")}`)
     .sort();
   parsedFiles = await Promise.all(

@@ -21,7 +21,7 @@ import { generateSitemaps } from "../src/seo/sitemaps";
 import { redirectTo } from "../src/server/request-guard";
 import { createAppHandler, start } from "../src/server/serve";
 import { launchChrome, openPage } from "./_chrome";
-import { skipIfNoChromium } from "./_platform";
+import { skipIfNoChromium, scanFiles } from "./_platform";
 import { createTempTracker, mulberry32, pick, shorterLists, smallestCase, testSeeds } from "./security/helpers";
 
 const SRC = resolve(import.meta.dir, "../src");
@@ -958,7 +958,7 @@ test("an address in a page never publishes a file of the project that is not an 
         expect(refusal, place).toMatch(/not an image|starts with "\/"/);
         continue;
       }
-      for (const output of new Bun.Glob("**/*").scanSync({ cwd: join(root, "dist") })) {
+      for (const output of scanFiles("**/*", { cwd: join(root, "dist") })) {
         const text = await Bun.file(join(root, "dist", output)).text();
         expect(text.includes(secret), `${place} published ${file} as ${output}`).toBeFalse();
       }
@@ -1115,7 +1115,7 @@ test("every address in the source is checked where it is used, or was reviewed",
   const api = new API();
   const unchecked: string[] = [];
   try {
-    for (const file of [...new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: SRC })].sort()) {
+    for (const file of scanFiles("**/*.{ts,tsx}", { cwd: SRC }).sort()) {
       const text = (await Bun.file(join(SRC, file)).text()).replace(/^#!.*/, "");
       const { sourceFile } = await api.createSourceFile(file, text, {});
       const visit = (node: Node, functions: readonly Node[]) => {

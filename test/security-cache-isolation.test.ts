@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { rmSafeSync } from "./_platform";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publish } from "../src/build/build";
@@ -254,7 +255,7 @@ export default {
       expect(postText).toContain("is the same for everybody (revalidate)");
       expect(postText).not.toContain("ALICE_");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 });

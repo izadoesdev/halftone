@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import { publish } from "../src/build/build";
@@ -8,7 +8,7 @@ import { bloodSupportsHost, bloodVersion } from "../src/blood/compiler";
 import { packBloodSite } from "../src/blood/pack";
 import { startBlood } from "../src/blood/start";
 import { start } from "../src/server/serve";
-import { hasPinnedBlood } from "./_platform";
+import { hasPinnedBlood, rmSafe } from "./_platform";
 import { waitForProcess, waitUntilReady } from "./security/helpers";
 
 let root: string;
@@ -19,7 +19,7 @@ beforeEach(async () => {
   root = `${import.meta.dir}/.blood-parity-${Bun.randomUUIDv7()}`;
   await mkdir(root, { recursive: true });
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 function normalizedHeaders(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
@@ -134,7 +134,7 @@ test.skipIf(!hasPinnedBlood())(
     using bloodSrv = await startBlood(root, 0, "1");
 
     // Delete dist/ before launching packed executable to prove zero disk dependency.
-    await rm(`${root}/dist`, { recursive: true, force: true });
+    await rmSafe(`${root}/dist`);
     const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const packPort = probe.port!;
     probe.stop(true);
@@ -703,7 +703,7 @@ test.skipIf(!hasPinnedBlood())(
     const port = taken.port!;
     try {
       for (const mode of ["static", "hybrid"] as const) {
-        await rm(root, { recursive: true, force: true });
+        await rmSafe(root);
         await mkdir(root, { recursive: true });
         if (mode === "static") {
           await write(
@@ -790,7 +790,7 @@ test.skipIf(!hasPinnedBlood() || process.platform === "win32")(
         : [{ mode: "static" }, { mode: "hybrid" }];
 
     for (const { mode, workers } of cases) {
-      await rm(root, { recursive: true, force: true });
+      await rmSafe(root);
       await mkdir(root, { recursive: true });
       const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
       const port = probe.port!;

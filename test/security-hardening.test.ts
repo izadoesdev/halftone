@@ -14,6 +14,7 @@ import { sanitizeTerminalLine } from "../src/core/terminal";
 import { devSite } from "../src/dev/site";
 import { expandRoutePattern } from "../src/seo/sitemaps";
 import { start } from "../src/server/serve";
+import { rmSafeSync } from "./_platform";
 
 const repo = join(import.meta.dir, "..");
 const makeTemp = (prefix: string) => mkdtempSync(join(tmpdir(), prefix));
@@ -117,7 +118,7 @@ export default {
       expect(await (await fetch(`${base}/items/?sort=asc`)).text()).toContain("asc:3");
       expect(await (await fetch(`${base}/items/?sort=desc`)).text()).toContain("desc:2");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -160,7 +161,7 @@ export default { visitor: null,
       expect(okRes.status).toBe(204);
       expect(okRes.headers.get("x-bloodjet-redirect")).toBe("/dest/");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -195,7 +196,7 @@ export default {
       const cfg = JSON.parse(readFileSync(join(dir, ".vercel/output/config.json"), "utf8"));
       expect(cfg.routes).toEqual([{ src: "/(.*)", dest: "/index" }]);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -251,7 +252,7 @@ export default {
       expect(await snap2.files.get("/llms-full.txt")?.text()).not.toContain("TOP SECRET ADMIN PAGE");
     } finally {
       site.close();
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -311,7 +312,7 @@ export default {
       writeFileSync(join(siteNm, "style.css"), 'body { background-image: url("./node_modules/ws-pkg/escape.svg"); }\n');
       await expect(compile(siteNm)).rejects.toThrow(/Disallowed CSS asset/);
     } finally {
-      rmSync(base, { recursive: true, force: true });
+      rmSafeSync(base);
     }
   });
 
@@ -347,7 +348,7 @@ export default {
       writeFileSync(join(site, "style.css"), '/* theme */\n@import "../../outside.css";\n');
       await expect(compile(site)).rejects.toThrow(/style\.css:2: Disallowed CSS asset/);
     } finally {
-      rmSync(base, { recursive: true, force: true });
+      rmSafeSync(base);
     }
   });
 
@@ -362,7 +363,7 @@ export default {
       expect(existsSync(join(root, "CLAUDE.md"))).toBe(true);
       expect(existsSync(outside)).toBe(false);
     } finally {
-      rmSync(base, { recursive: true, force: true });
+      rmSafeSync(base);
     }
   });
 
@@ -399,7 +400,7 @@ export default {
         expect(output).not.toMatch(/[\x07\x1b]/);
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 

@@ -1,12 +1,13 @@
 import { scanHtml } from "../src/check/html";
-import { linkDir } from "./_platform";
+import { LOADED_MODULES, linkDir, rmSafe } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { auditSite } from "../src/check/check";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { onServerRenderIssue } from "../src/render/hook-guard";
 import { useDataFolder } from "./_data-folder";
+import { slash } from "../src/core/paths";
 
 const dataFolder = useDataFolder();
 
@@ -16,7 +17,7 @@ const write = (path: string, body: string | Uint8Array) => Bun.write(root + "/" 
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 const tinyPng = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
@@ -126,7 +127,7 @@ test("bloodjet check detects all SEO & integrity defects with page, sourceFile, 
   expect(await failProc.exited).toBe(1);
   const parsed = JSON.parse(jsonOut);
   expect(parsed.schema).toBe(1);
-  expect(parsed.root).toBe(root);
+  expect(parsed.root).toBe(slash(root));
   expect(parsed.errors).toBeGreaterThan(0);
 
   const passProc = Bun.spawn(
@@ -174,7 +175,7 @@ test("bloodjet check passes cleanly on a well-formed site and stays unloaded dur
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/check/check.ts")).map((k) => k.split("src/").pop())));`,
+       console.log(JSON.stringify(${LOADED_MODULES}.filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/check/check.ts")).map((k) => k.split("src/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

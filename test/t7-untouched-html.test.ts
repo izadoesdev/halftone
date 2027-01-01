@@ -6,7 +6,7 @@ import { ForeignHtml, latePart } from "../src/render/foreign-html";
 import { swap } from "../src/render/head";
 import { start } from "../src/server/serve";
 import { launchChrome, openPage } from "./_chrome";
-import { skipIfNoChromium } from "./_platform";
+import { allInGroups, skipIfNoChromium } from "./_platform";
 import { createTempTracker, mulberry32, pick, readLateParts, testSeeds } from "./security/helpers";
 
 // Browsers and parsers don't always agree on what in HTML is text. A change to HTML that somebody else wrote can then end
@@ -191,17 +191,15 @@ test.each(["", "/app"])(
     for (const seed of testSeeds()) {
       contents.splice(1, contents.length, ...makePieces(mulberry32(seed)));
       for (const [name, visit] of Object.entries(VISITS)) {
-        await Promise.all(
-          contents.map(async (piece, index) => {
-            const { path, times, init } = visit(index);
-            const html = await read(path, init);
-            const shown = asShown(piece);
-            const isHeadWhole = html.includes(`<noscript>${asShown(HARMLESS)}</noscript>`);
-            const isWorkedOn = isHeadWhole && !html.includes("for agents") && html.includes(`<img src="${photo}"`);
-            if (countPieces(html, shown) !== times || !isWorkedOn) failures.push(`seed ${seed}, ${name}: ${piece}`);
-            if (index % 20 === 0) pages.push([html.replaceAll(shown, () => piece), html]);
-          }),
-        );
+        await allInGroups(contents, async (piece, index) => {
+          const { path, times, init } = visit(index);
+          const html = await read(path, init);
+          const shown = asShown(piece);
+          const isHeadWhole = html.includes(`<noscript>${asShown(HARMLESS)}</noscript>`);
+          const isWorkedOn = isHeadWhole && !html.includes("for agents") && html.includes(`<img src="${photo}"`);
+          if (countPieces(html, shown) !== times || !isWorkedOn) failures.push(`seed ${seed}, ${name}: ${piece}`);
+          if (index % 20 === 0) pages.push([html.replaceAll(shown, () => piece), html]);
+        });
       }
       const refused = await read("/form/?_action=save&piece=0", {
         method: "POST",

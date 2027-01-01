@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
 import { createTestApp, renderIsland } from "../src/server/test-helpers";
+import { LOADED_MODULES, rmSafe } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -10,7 +10,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.test-helpers-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, and isolates sessions with no server or dist/", async () => {
   await write(
@@ -521,7 +521,7 @@ test("createTestApp supports basePath, trailingSlash: false, automatic gzip nego
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/server/test-helpers.ts")).map((k) => k.split("src/").pop())));`,
+       console.log(JSON.stringify(${LOADED_MODULES}.filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/server/test-helpers.ts")).map((k) => k.split("src/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

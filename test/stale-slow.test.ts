@@ -66,7 +66,7 @@ test("win32: an edit found by its content is never dropped, with or without an e
     }
   } finally {
     Object.defineProperty(process, "platform", origDesc);
-    rmSafe(dir);
+    await rmSafe(dir);
   }
 });
 
@@ -101,7 +101,7 @@ test("load() drains a queued check() before running its own fresh poll", async (
       site.close();
     }
   } finally {
-    rmSafe(dir);
+    await rmSafe(dir);
   }
 });
 
@@ -126,11 +126,11 @@ test("snapshot.ensure() returns false when superseded by a concurrent build", as
       site.close();
     }
   } finally {
-    rmSafe(dir);
+    await rmSafe(dir);
   }
 });
 
-test("createFileWatch detects same-size same-second overwrites and keeps sweep changes pending", () => {
+test("createFileWatch detects same-size same-second overwrites and keeps sweep changes pending", async () => {
   const dir = mkdtempSync(resolve(tmpdir(), "bloodjet-input-changes-"));
   try {
     const file = resolve(dir, "data.ts");
@@ -155,6 +155,6 @@ test("createFileWatch detects same-size same-second overwrites and keeps sweep c
     watch.hint(file);
     expect(watch.changes().size).toBeGreaterThan(0);
   } finally {
-    rmSafe(dir);
+    await rmSafe(dir);
   }
 });

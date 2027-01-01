@@ -1,14 +1,14 @@
 import { connect as connectRealtime } from "../src/batteries/realtime.client";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { chmod, cp, mkdir, rm, symlink } from "node:fs/promises";
+import { chmod, cp, mkdir, symlink } from "node:fs/promises";
 import net from "node:net";
 import { bloodCacheDir, bloodVersion, resolveBloodBinary } from "../src/blood/compiler";
 import { execBlood, startBlood } from "../src/blood/start";
 import { buildBloodTable } from "../src/blood/table";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
-import { hasPinnedBlood } from "./_platform";
+import { hasPinnedBlood, rmSafe, scanFiles } from "./_platform";
 import { waitUntilReady } from "./security/helpers";
 
 let root: string;
@@ -17,7 +17,7 @@ const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name
 beforeEach(() => {
   root = import.meta.dir + "/.blood-site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 const compiler = Bun.env.BLOODJET_BLOOD ?? Bun.which("blood");
 test.skipIf(!compiler || !hasPinnedBlood())(
@@ -50,7 +50,7 @@ test("CLI rejects unknown engines and --engine blood rejects live sites and miss
   await publish(root);
   expect((await buildBloodTable(root)).tablePath).toContain("table.bjtb");
 
-  await rm(root + "/api", { recursive: true, force: true });
+  await rmSafe(root + "/api");
   const prevBin = Bun.env.BLOODJET_BLOOD_BIN;
   const prevBlood = Bun.env.BLOODJET_BLOOD;
   const prevPath = Bun.env.PATH;
@@ -105,7 +105,7 @@ test.skipIf(!hasPinnedBlood())(
     await publish(root);
 
     // Corrupt a cached Brotli file to prove Blood preparation repairs it just like Bun.
-    const brFile = [...new Bun.Glob(".bloodjet-cache/http/*.br").scanSync({ cwd: root })][0];
+    const brFile = scanFiles(".bloodjet-cache/http/*.br", { cwd: root })[0];
     expect(brFile).toBeTruthy();
     await write(brFile, "corrupted-brotli-bytes");
 

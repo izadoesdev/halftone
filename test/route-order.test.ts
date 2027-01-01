@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { launchChrome } from "./_chrome";
-import { linkDirSync, rmSafe } from "./_platform";
+import { linkDirSync, rmSafe, rmSafeSync } from "./_platform";
 
 function hashDir(root: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -59,7 +59,7 @@ export default function Post(ctx: any) { return <h1>Post {ctx.params.slug}</h1>;
 
     let baseline: Record<string, string> | undefined;
     for (let i = 0; i < 10; i++) {
-      rmSync(join(dir, "dist"), { recursive: true, force: true });
+      rmSafeSync(join(dir, "dist"));
       await publish(dir);
       const hashes = hashDir(join(dir, "dist"));
       expect(hashes["sitemap.xml"]).toBeDefined();
@@ -219,7 +219,7 @@ export default function A${i}() {
     );
     await checkState();
 
-    rmSync(join(dir, "routes/added"), { recursive: true, force: true });
+    rmSafeSync(join(dir, "routes/added"));
     await waitJs(
       `!(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/articles{")`,
     );

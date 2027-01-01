@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { linkDirSync, rmSafe } from "./_platform";
+import { linkDirSync, rmSafe, rmSafeSync } from "./_platform";
 import { compile } from "../src/build/build";
 import { auditSite } from "../src/check/check";
 import { dev } from "../src/dev/server";
@@ -47,7 +47,7 @@ async function buildDisk(root: string): Promise<string[]> {
   try {
     const files = await compile(root, { report: true });
     const dist = join(root, "dist");
-    rmSync(dist, { recursive: true, force: true });
+    rmSafeSync(dist);
     for (const [rel, blob] of files) {
       const out = join(dist, rel);
       mkdirSync(dirname(out), { recursive: true });

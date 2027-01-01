@@ -1,14 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
-import { cp, mkdir, rm } from "node:fs/promises";
+import { cp, mkdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { publish } from "../src/build/build";
 import { precompileJsx } from "../src/core/jsx-precompile";
 import { freePort, waitUntilReady } from "./security/helpers";
+import { rmSafe, rmSafeSync } from "./_platform";
 
 const dirs: string[] = [];
 afterEach(async () => {
-  while (dirs.length) await rm(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) await rmSafe(dirs.pop()!);
 });
 
 const CLI = resolve(import.meta.dir, "../src/cli.ts");

@@ -29,7 +29,7 @@ import { manifestPath } from "../src/core/constants";
 import { surviveErrors } from "../src/core/process-errors";
 import { start } from "../src/server/serve";
 import { useDataFolder } from "./_data-folder";
-import { REDIS_BIN, rmSafe, skipIfNoRedis } from "./_platform";
+import { REDIS_BIN, rmSafe, skipIfNoRedis, LOADED_MODULES, skipIfNoUnixSignals } from "./_platform";
 import { openCable, startOwnRedis } from "./_redis";
 import {
   createTempTracker,
@@ -48,7 +48,7 @@ const SKIP_REDIS = skipIfNoRedis("Redis cache store");
 const dataFolder = useDataFolder();
 let tmpDir: string;
 beforeEach(() => {
-  tmpDir = realpathSync(mkdtempSync(join(tmpdir(), "bj-cache-test-")));
+  tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), "bj-cache-test-")));
   setCacheStore(memoryCacheStore());
   setCacheTrace(false);
   clearCacheEvents();
@@ -143,7 +143,7 @@ describe("cached() core, presets, isolation, validation", () => {
     const sqLoaded = await check(
       `import { sqliteCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
        const s = sqliteCacheStore(":memory:"); s.close?.();
-       console.log(Object.keys(require.cache).filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
+       console.log(${LOADED_MODULES}.filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
     );
     expect(sqLoaded).toContain("cache-sqlite.ts");
     expect(sqLoaded).not.toContain("cache-redis.ts");
@@ -151,7 +151,7 @@ describe("cached() core, presets, isolation, validation", () => {
     const rdLoaded = await check(
       `import { redisCacheStore } from ${JSON.stringify(import.meta.dir + "/../src/server/public-server.ts")};
        const s = redisCacheStore("redis://127.0.0.1:16399"); s.close?.();
-       console.log(Object.keys(require.cache).filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
+       console.log(${LOADED_MODULES}.filter(k => k.includes("cache-")).map(k => k.split("/").pop()).join(","));`,
     );
     expect(rdLoaded).toContain("cache-redis.ts");
     expect(rdLoaded).not.toContain("cache-sqlite.ts");
@@ -1274,19 +1274,24 @@ describe("SQLite crash mid-write (SIGKILL) & multi-process agreement", () => {
     expect(await visit(servers[3]!)).not.toBe(old);
   }, 40_000);
 
-  test("a server that stops first finishes the page it refreshes for all of them", async () => {
-    await using sites = sitesOnOneStore();
-    const root = await sites.build("stopping");
-    const [stopping, other] = [await sites.serve(root), await sites.serve(root)];
-    const visit = async (url: string) => /render-[\d.]+/.exec(await (await fetch(`${url}/slow/`)).text())![0];
-    const old = await visit(stopping);
-    await fetch(`${other}/api/changed?mode=stale`, { method: "POST" });
-    expect(await visit(stopping)).toBe(old);
-    while ((await sites.countRenders()) < 2) await Bun.sleep(5);
-    await sites.stop(stopping);
-    expect(await visit(other)).not.toBe(old);
-    expect(await sites.countRenders()).toBe(2);
-  }, 40_000);
+  // Windows ends another process at once, so a server there can't be asked to finish first.
+  test.skipIf(skipIfNoUnixSignals("a server that stops first"))(
+    "a server that stops first finishes the page it refreshes for all of them",
+    async () => {
+      await using sites = sitesOnOneStore();
+      const root = await sites.build("stopping");
+      const [stopping, other] = [await sites.serve(root), await sites.serve(root)];
+      const visit = async (url: string) => /render-[\d.]+/.exec(await (await fetch(`${url}/slow/`)).text())![0];
+      const old = await visit(stopping);
+      await fetch(`${other}/api/changed?mode=stale`, { method: "POST" });
+      expect(await visit(stopping)).toBe(old);
+      while ((await sites.countRenders()) < 2) await Bun.sleep(5);
+      await sites.stop(stopping);
+      expect(await visit(other)).not.toBe(old);
+      expect(await sites.countRenders()).toBe(2);
+    },
+    40_000,
+  );
 
   test("a page that another process replaces between reading and claiming it is not refreshed again", async () => {
     const [mine, others] = [sqliteCacheStore("late-claim"), sqliteCacheStore("late-claim")];

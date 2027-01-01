@@ -85,7 +85,7 @@ export default {
       expect(post).not.toContain("./hero.png");
       expect(await files.get("/robots-extra.txt")?.text()).toBe("ok");
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -132,7 +132,7 @@ export default {
       expect(allCss).toContain("#123456");
       expect(allCss).toContain("text-brand");
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 45_000);
 
@@ -175,7 +175,7 @@ export default {
       expect(dup).toBeDefined();
       expect(dup?.fix).toContain("Page 2");
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 });

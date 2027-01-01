@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { devSite } from "../src/dev/site";
 import { dev } from "../src/dev/server";
-import { linkDirSync, rmSafe } from "./_platform";
+import { linkDirSync, rmSafe, rmSafeSync } from "./_platform";
 
 test("lazy routes/: only imports open route on priority pass, surfaces unopened route errors (bad export, throw, clash, unused) and clears on fix", async () => {
   const dir = join(import.meta.dir, `.lazy-routes-err-${Bun.randomUUIDv7()}`);
@@ -120,7 +120,7 @@ export default () => <h1>Page ${i}</h1>;\n`,
     const clash = await waitWs((m) => m.error?.text.includes("Clashing routes"));
     expect(clash.error.text).toContain("/p5/");
     wsMsgs.length = 0;
-    rmSync(join(dir, "routes/(grp)"), { recursive: true, force: true });
+    rmSafeSync(join(dir, "routes/(grp)"));
     await waitWs((m) => m.id && !m.error);
 
     // 2d. Unused route file (fail immediately in Phase 1!)
@@ -364,7 +364,7 @@ test("lazy scan.allFiles includes nested route files so imported default-only ap
     const files = await compile(dir, { priorityPaths: new Set(["/"]) });
     expect(files.has("/index.html")).toBe(true);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSafeSync(dir);
   }
 });
 

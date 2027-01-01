@@ -436,16 +436,17 @@ test("a list in an item that starts at another number stays a list", () => {
 
 test("the time for the Markdown of a long paragraph grows with its length and not with its square", () => {
   // Processor time, and the best of several runs, so that other tests beside this one don't count.
-  const timeOf = (pieces: number) => {
+  const timeOf = (pieces: number, times: number) => {
     const html = `<main><p>${"word <code>x</code> ".repeat(pieces)}</p></main>`;
     const runs = [1, 2, 3].map(() => {
       const before = process.cpuUsage();
-      expect(htmlToMarkdown(html).length).toBeGreaterThan(pieces * 8);
+      for (let i = 0; i < times; i++) expect(htmlToMarkdown(html).length).toBeGreaterThan(pieces * 8);
       const { user, system } = process.cpuUsage(before);
       return user + system;
     });
     return Math.min(...runs);
   };
-  // About 7 times the time for 8 times the text. When the whole line is searched for each piece, it is about 60.
-  expect(timeOf(64_000) / timeOf(8_000)).toBeLessThan(24);
+  // The same amount of text takes about the same time. When the whole line is searched for each piece, it is about 8 times.
+  // Each side takes long enough for the clock of Windows, which counts in steps of 16 ms.
+  expect(timeOf(64_000, 4) / timeOf(8_000, 32)).toBeLessThan(3);
 }, 60_000);

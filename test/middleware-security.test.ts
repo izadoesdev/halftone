@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { launchChrome, openPage } from "./_chrome";
-import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
+import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, scanFiles } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { cp, rm } from "node:fs/promises";
@@ -2646,7 +2646,7 @@ test.each(testSeeds())(
       for (const [path, seen] of pictures) expect(about(path, seen.size)).toEndWith("1]");
 
       // Everybody can read the files of the build, so they name a page only if nobody at all is refused at its address.
-      const names = [...new Bun.Glob("**/*").scanSync({ cwd: `${dir}/dist` })];
+      const names = scanFiles("**/*", { cwd: `${dir}/dist` });
       const lists = names.filter((name) => /\.(?:xml|txt|json|js)$/.test(name) && !name.includes("manifest"));
       const text = (await Promise.all(lists.map((name) => textOf(`${dir}/dist/${name}`)))).join("\n");
       for (const { path, kind } of pages) {

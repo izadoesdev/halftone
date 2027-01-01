@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve } from "../src/core/paths";
 import { publish } from "../src/build/build";
 import { createFileWatch } from "../src/dev/file-watch";
 import { dev } from "../src/dev/server";
@@ -9,7 +9,7 @@ import { devSite } from "../src/dev/site";
 import { start } from "../src/server/serve";
 import { extractCandidates } from "../src/styles/process";
 import { launchChrome } from "./_chrome";
-import { linkDirSync, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
+import { linkDirSync, rmSafeSync, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
 
 const REPO = resolve(import.meta.dir, "..");
 const tempDirs: string[] = [];
@@ -35,7 +35,7 @@ function makeProject(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSafeSync(tempDirs.pop()!);
   }
 });
 

@@ -11,7 +11,7 @@ import { start } from "../src/server/serve";
 import { isValidElement } from "preact";
 import { decodeProps, encodeProps, reviveProps } from "../src/core/props";
 import { launchChrome } from "./_chrome";
-import { rmSafe, skipIfNoChromium, typeCheck } from "./_platform";
+import { rmSafe, scanFiles, skipIfNoChromium, typeCheck } from "./_platform";
 
 const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
 
@@ -157,6 +157,31 @@ export default { visitor: null, pages: [
       }
       expect(await preloadedCode(origin, "/below", "BELOW_CODE")).not.toContain("BELOW_CODE");
     }
+  } finally {
+    await rmSafe(dir);
+  }
+});
+
+test("a file that Bloodjet loads by itself and the site imports too is one module, on the server and in the browser", async () => {
+  const dir = mkSite({
+    "api/hits.ts": `export const hits: string[] = [];\nexport const POST = () => new Response(String(hits.push("hit")));\n`,
+    "First.tsx": `"use client";\nexport const shared = { text: "ONE_COPY" };\nexport default () => <b>{shared.text}</b>;\n`,
+    "Second.tsx": `"use client";\nimport First, { shared } from "./First";\nexport default () => <i title={shared.text}><First /></i>;\n`,
+    "site.tsx": `import First from "./First";
+import Second from "./Second";
+import { hits } from "./api/hits";
+const render = () => <main><h1>Hits: {hits.length}</h1><First /><Second /></main>;
+export default { visitor: null, pages: [{ path: "/", meta: { title: "t" }, render }] };
+`,
+  });
+  try {
+    await publish(dir);
+    using server = await start(dir, 0);
+    const headers = { "Sec-Fetch-Site": "same-origin" };
+    expect(await (await fetch(new URL("/api/hits", server.url), { method: "POST", headers })).text()).toBe("1");
+    expect(await (await fetch(server.url)).text()).toContain("<h1>Hits: 1</h1>");
+    const scripts = scanFiles("dist/**/*.js", dir).map((name) => readFileSync(join(dir, name), "utf8"));
+    expect(scripts.join("\n").split("ONE_COPY")).toHaveLength(2);
   } finally {
     await rmSafe(dir);
   }
@@ -1025,7 +1050,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
       } finally {
         delete (globalThis as Record<string, unknown>).__bjSsrCount;
         srv?.stop(true);
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     45_000,
@@ -1112,8 +1137,8 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         try {
           p.kill();
         } catch {}
-      rmSafe(runDir);
-      rmSafe(dir);
+      await rmSafe(runDir);
+      await rmSafe(dir);
     }
   }, 60_000);
 
@@ -1152,7 +1177,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
       }
       expect(hasMedia).toBe(true);
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
 
     // Invalid hydrate value -> bloodjet check error naming the file AND TypeScript error when typed as Hydration
@@ -1201,7 +1226,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
       const tcOut = tc.stdout.toString() + tc.stderr.toString();
       expect(tcOut).toContain("bad-typed.tsx");
     } finally {
-      rmSafe(bad);
+      await rmSafe(bad);
     }
   });
 
@@ -1411,7 +1436,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         expect(devState.loadReal).toBe("ok-load");
       });
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 45_000);
 
@@ -1511,7 +1536,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
       });
     } finally {
       delete (globalThis as unknown as Record<string, unknown>)[uidRunsKey];
-      rmSafe(dir);
+      await rmSafe(dir);
     }
 
     // 2. Async server component inside client children -> clear error naming component & fix
@@ -1529,7 +1554,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
     try {
       await expect(compile(asyncDir)).rejects.toThrow(/Async server component <AsyncUserCard>.*Await its data/);
     } finally {
-      rmSafe(asyncDir);
+      await rmSafe(asyncDir);
     }
 
     // 3. Uncaught throwing server component inside client children -> surfaces the real error
@@ -1547,7 +1572,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
     try {
       await expect(compile(throwDir)).rejects.toThrow(/broken-child-failure/);
     } finally {
-      rmSafe(throwDir);
+      await rmSafe(throwDir);
     }
   }, 45_000);
 
@@ -1679,7 +1704,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         await page.waitFor("document.querySelector('#btn-b')?.textContent === 'NAV-B:1'");
       });
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 45_000);
 
@@ -1725,7 +1750,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         expect(await page.eval("document.querySelector('#panel').textContent")).toContain("ms");
       });
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 45_000);
 
@@ -1787,7 +1812,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
       const html = await (await fetch(srv.url)).text();
       for (const text of ["end", "Both", "Starred", "Part", "Lazy", "InLayout"]) expect(html).toContain(text);
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 45_000);
 
@@ -1836,7 +1861,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         }
       });
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 60_000);
 
@@ -1865,7 +1890,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         expect(formatDevError(await devServer.load().catch((error) => error), dir)).toContain(message);
       } finally {
         devServer.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     }
   });
@@ -1934,7 +1959,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
             }
         } finally {
           devServer.close();
-          rmSafe(dir);
+          await rmSafe(dir);
         }
       }
   }, 60_000);
@@ -1963,8 +1988,8 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         printed.mockRestore();
       }
     } finally {
-      rmSafe(missing);
-      rmSafe(throwing);
+      await rmSafe(missing);
+      await rmSafe(throwing);
     }
   });
 
@@ -1997,7 +2022,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
         await page.waitFor("document.querySelector('#legacy-js')?.textContent === 'js:1'");
       });
     } finally {
-      rmSafe(jsDir);
+      await rmSafe(jsDir);
     }
 
     // 2. export * from a CommonJS file: its names can't be read, so it fails naming the file and the fix.
@@ -2012,7 +2037,7 @@ describe('"use client" islands, build-time npm package detection, compound JSX c
     try {
       await expect(compile(starDir)).rejects.toThrow(/barrel\.ts.*DeadButton.*export \{ DeadButton \}/);
     } finally {
-      rmSafe(starDir);
+      await rmSafe(starDir);
     }
 
     // 3. Windows backslash paths normalize properly in isBloodjetInternalPath

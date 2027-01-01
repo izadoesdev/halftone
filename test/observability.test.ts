@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { rmSafe } from "./_platform";
+import { mkdir, mkdtemp, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { cached, revalidate, revalidateTag } from "../src/batteries/cache";
@@ -40,7 +41,7 @@ async function makeSite(files: Record<string, string>) {
 }
 
 afterAll(async () => {
-  await Promise.all(temps.map((d) => rm(d, { recursive: true, force: true })));
+  await Promise.all(temps.map((d) => rmSafe(d)));
 });
 
 test("unused observability loads zero observability code and ships 0 B client JS", async () => {

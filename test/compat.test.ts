@@ -1,19 +1,19 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { cp, realpath, rm, symlink } from "node:fs/promises";
+import { cp, realpath, symlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { compile, publish } from "../src/build/build";
 import { checkIncompatiblePackage } from "../src/site/compat";
 import { renderToReadableStream, renderToString } from "../src/render/compat-server";
 import { precompileJsx } from "../src/core/jsx-precompile";
 import { launchChrome, openPage } from "./_chrome";
-import { skipIfNoChromium } from "./_platform";
+import { rmSafe, rmSafeSync, skipIfNoChromium } from "./_platform";
 import { waitUntilReady } from "./security/helpers";
 
 let tmpDir: string;
 beforeEach(() => {
   tmpDir = import.meta.dir + "/.compat-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(tmpDir, { force: true, recursive: true }));
+afterEach(() => rmSafe(tmpDir));
 
 test("React islands (default, named, and inside a personal part) work with zero setup across build, start, and dev", async () => {
   await Bun.write(
@@ -307,7 +307,7 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
     const bundled = await Bun.file(join(root, ".bloodjet/docker/server.js")).text();
     expect(bundled).toContain('<section class="ok"><span>from-site</span></section>');
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 }, 25_000);
 

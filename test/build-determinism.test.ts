@@ -16,12 +16,13 @@ import { compile, createBuildCache } from "../src/build/build";
 import { runDeployTarget } from "../src/build/deploy";
 import { loadSite } from "../src/site/load";
 import { start } from "../src/server/serve";
+import { rmSafeSync, scanFiles, spellingsOf } from "./_platform";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const tmpDirs: string[] = [];
 
 afterAll(() => {
-  for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
+  for (const d of tmpDirs) rmSafeSync(d);
 });
 
 function scaffoldIn(parent: string, relRoot: string): string {
@@ -62,7 +63,7 @@ import { useState } from "preact/hooks";\n\nimport s from "./card.module.css";\n
 
 /** A temporary folder, opened by its real path or through a link. */
 function outerFolder(prefix: string, isLinked: boolean): string {
-  const real = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const real = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   tmpDirs.push(real);
   if (!isLinked) return real;
   symlinkSync(real, `${real}-link`);
@@ -133,7 +134,7 @@ describe.each([
       for (const [k, blob] of maps) {
         if (!k.endsWith(".css.map")) continue;
         const txt = await blob.text();
-        for (const path of [badDir, realpathSync(badDir)]) {
+        for (const path of spellingsOf(badDir)) {
           expect(txt, `build path leaked in ${k}`).not.toContain(path);
         }
         const parsed = JSON.parse(txt) as { sources: string[] };
@@ -160,7 +161,7 @@ describe.each([
     });
     for (const f of res.files ?? []) {
       const txt = await Bun.file(f).text();
-      for (const path of [dirA, realpathSync(dirA)]) expect(txt, `${path} leaked in ${f}`).not.toContain(path);
+      for (const path of spellingsOf(dirA)) expect(txt, `${path} leaked in ${f}`).not.toContain(path);
     }
   });
 });
@@ -197,7 +198,7 @@ describe("One site built in two folders", () => {
       expect(run.exitCode, run.stderr.toString()).toBe(0);
       const output: Record<string, string> = {};
       for (const folder of ["dist", ".bloodjet/docker"])
-        for (const file of new Bun.Glob("**/*").scanSync({ cwd: join(root, folder), dot: true })) {
+        for (const file of scanFiles("**/*", { cwd: join(root, folder), dot: true })) {
           const built = Bun.file(join(root, folder, file));
           // The key of the build is random and stays with the folder it was made in.
           const content = file.endsWith(".bloodjet")

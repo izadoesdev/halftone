@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { dev } from "../src/dev/server";
-import { linkDirSync, rmSafe } from "./_platform";
+import { linkDirSync, rmSafe, rmSafeSync } from "./_platform";
 
 test("route-reuse: content edits stay O(1) across 51 & 500 routes while add/rename/delete, middleware.ts, and content-driven staticParams() always update HTML, sitemap, llms.txt, .md, and types", async () => {
   const dir = join(import.meta.dir, `.route-reuse-${Bun.randomUUIDv7()}`);
@@ -102,7 +102,7 @@ export default function Post(ctx: any) { return <h1>Post:{ctx.params.slug}</h1>;
     await waitHtml("/fresh/", "", 404);
     expect(readFileSync(join(dir, ".bloodjet/routes.d.ts"), "utf8")).toContain('"/renamed/"');
 
-    rmSync(join(dir, "routes/renamed"), { recursive: true, force: true });
+    rmSafeSync(join(dir, "routes/renamed"));
     await waitHtml("/renamed/", "", 404);
 
     // 4. Adding unused middleware.ts bumps treeVersion and triggers validateProjectLayout error, then clears on delete

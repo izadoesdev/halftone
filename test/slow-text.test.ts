@@ -17,6 +17,7 @@ import { renderServer } from "../src/render/ssr";
 import { negotiateAccept } from "../src/routing/negotiate";
 import { htmlToMarkdown } from "../src/seo/markdown";
 import { useDataFolder } from "./_data-folder";
+import { scanFiles } from "./_platform";
 
 useDataFolder();
 
@@ -34,8 +35,7 @@ const NEVER_SLOW: Record<string, string> = {
   "^[._-]+|[._-]+$": "a file name, cut to 255 letters",
   "<[^>]+>": "the HTML of a heading, in which each tag has its end",
   "^-+|-+$": "a heading in which each row of dashes was made into one",
-  "(?:^|[\\s\"'(])((?:\\/|src\\/|routes\\/|api\\/)?[^\\s\"':]+\\.(?:[cm]?[jt]sx?|css))(?::(\\d+))?":
-    "an error of the build",
+  "(?:^|[\\s\"'(])((?:[A-Za-z]:)?[^\\s\"':]+\\.(?:[cm]?[jt]sx?|css))(?::(\\d+))?": "an error of the build",
 };
 
 /** The least of three times, so that a busy computer doesn't count. Stops as soon as one is short enough. */
@@ -71,7 +71,7 @@ function growthOf(run: (length: number) => unknown, length: number): number {
 async function patternsInSource(): Promise<{ place: string; body: string; flags: string }[]> {
   const api = new API();
   const patterns: { place: string; body: string; flags: string }[] = [];
-  const files = [...new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: SRC })].map((file) => file.replaceAll("\\", "/"));
+  const files = scanFiles("**/*.{ts,tsx}", { cwd: SRC }).map((file) => file.replaceAll("\\", "/"));
   await Promise.all(
     files
       .filter((file) => !READS_THE_AUTHORS_FILES.some((folder) => file.startsWith(folder)) && file !== "commands.ts")

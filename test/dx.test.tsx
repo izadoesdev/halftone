@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
-import { linkDir } from "./_platform";
+import { linkDir, rmSafe, spellingsOf } from "./_platform";
 import { readLateParts } from "./security/helpers";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
@@ -55,7 +55,7 @@ beforeEach(async () => {
   root = import.meta.dir + "/.dx-" + Bun.randomUUIDv7();
   await setupDir(root);
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 async function runCli(args: string[], cwd = root, env?: Record<string, string>) {
   const proc = Bun.spawn([BUN, CLI, ...args], {
@@ -802,14 +802,14 @@ import { nope } from "./no-such";\n\nfunction Btn() { return <button>{nope}</but
         expect(message).toContain("card.tsx:2:");
         expect(message).toContain("1 | export function Card()");
         expect(message).toContain("3 | }");
-        expect(message).not.toContain(dir);
+        for (const path of spellingsOf(dir)) expect(message).not.toContain(path);
         expect(message).not.toContain("Fix:");
       }
     }
     await Bun.write(dir + "/site.tsx", GOOD);
     await rm(dir + "/style.css", { force: true });
-    await rm(dir + "/src", { recursive: true, force: true });
-    await rm(dir + "/api", { recursive: true, force: true });
+    await rmSafe(dir + "/src");
+    await rmSafe(dir + "/api");
     expect((await fetch(srv.url)).status, `recover ${item.name}`).toBe(200);
   }
 

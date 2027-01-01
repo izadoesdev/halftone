@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { replaceFile } from "../src/core/local-file";
 import { skipIfNoRedis } from "./_platform";
 import { startOwnRedis } from "./_redis";
 import {
@@ -269,7 +269,7 @@ async function deploy({ servers: count, env, engine, readsAllHeaders, builds = 1
   const dataFile = join(folder, "data.json");
   const writeData = async (data: Data) => {
     await Bun.write(`${dataFile}.new`, JSON.stringify(data));
-    await rename(`${dataFile}.new`, dataFile);
+    await replaceFile(`${dataFile}.new`, dataFile);
   };
   const ports = Array.from({ length: count }, freePort);
   const processes: Bun.Subprocess[] = [];

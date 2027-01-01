@@ -216,7 +216,7 @@ export default {
       expect(html).toContain('<section class="shell">');
       expect(html).toContain("<!--$i:");
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -236,7 +236,7 @@ export default {
       const tc = typeCheck(dir, "--no-script");
       expect(tc.exitCode, tc.stdout.toString() + tc.stderr.toString()).toBe(0);
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -302,11 +302,11 @@ export default {
       const ck = Bun.spawnSync([process.execPath, cli, "check", dir], { cwd: dir, stdout: "pipe", stderr: "pipe" });
       expect(ck.exitCode, ck.stderr.toString() + ck.stdout.toString()).toBe(0);
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
-  test("Radix/shadcn ComponentPropsWithoutRef and ComponentPropsWithRef preserve className, children, and ref (even under skipLibCheck: false)", () => {
+  test("Radix/shadcn ComponentPropsWithoutRef and ComponentPropsWithRef preserve className, children, and ref (even under skipLibCheck: false)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bj-radix-props-"));
     try {
       mkdirSync(join(dir, "node_modules"), { recursive: true });
@@ -411,7 +411,7 @@ export function CheckWithRef(props: DivWithRef) {
       const strictOut = strict.stdout.toString() + strict.stderr.toString();
       expect(strictOut).not.toMatch(/react-compat\.d\.ts|jsx-runtime\.d\.ts/);
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 });

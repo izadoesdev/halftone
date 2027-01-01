@@ -14,7 +14,7 @@ import { dev } from "../src/dev/server";
 import { createFunction, start } from "../src/server/serve";
 import { launchChrome, openPage } from "./_chrome";
 import { rawHttpRequest } from "./security/helpers";
-import { hasPinnedBlood, rmSafe, skipIfNoChromium } from "./_platform";
+import { allInGroups, hasPinnedBlood, rmSafe, skipIfNoChromium } from "./_platform";
 
 const root = mkdtempSync(join(tmpdir(), "bj-visitor-"));
 afterAll(() => rmSafe(root));
@@ -1902,22 +1902,23 @@ export default {
   ];
   for (const who of [ann, guest])
     for (const script of scripts)
-      await Promise.all(
+      await allInGroups(
         requests.flatMap((request) =>
-          ([{}, { "x-bloodjet-visitor": who.mark }] as Record<string, string>[]).map(async (ofPage) => {
-            const answer = await send(request, { cookie: who.cookie, ...script, ...ofPage });
-            const about = [request.method, request.path, script, ofPage, who.mark, answer.status];
-            const says = answer.headers.get("x-bloodjet-visitor");
-            const isPublic = !/private/.test(answer.headers.get("cache-control") ?? "");
-            const changes = request.how === "in" || (request.how === "out" && who === ann);
-            // Only what everybody gets says nothing.
-            const isRight = changes
-              ? /^>./.test(says ?? "") && says !== `>${who.mark}`
-              : says === (isPublic ? null : who.mark);
-            const isFailure = answer.status === 500 && !/broken|wrong/.test(request.path);
-            if (!isRight || isFailure || (isPublic && kinds.includes(request.how))) wrong.push([...about, says]);
-          }),
+          ([{}, { "x-bloodjet-visitor": who.mark }] as Record<string, string>[]).map((ofPage) => ({ request, ofPage })),
         ),
+        async ({ request, ofPage }) => {
+          const answer = await send(request, { cookie: who.cookie, ...script, ...ofPage });
+          const about = [request.method, request.path, script, ofPage, who.mark, answer.status];
+          const says = answer.headers.get("x-bloodjet-visitor");
+          const isPublic = !/private/.test(answer.headers.get("cache-control") ?? "");
+          const changes = request.how === "in" || (request.how === "out" && who === ann);
+          // Only what everybody gets says nothing.
+          const isRight = changes
+            ? /^>./.test(says ?? "") && says !== `>${who.mark}`
+            : says === (isPublic ? null : who.mark);
+          const isFailure = answer.status === 500 && !/broken|wrong/.test(request.path);
+          if (!isRight || isFailure || (isPublic && kinds.includes(request.how))) wrong.push([...about, says]);
+        },
       );
   expect(wrong).toEqual([]);
 

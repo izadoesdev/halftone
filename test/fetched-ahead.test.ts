@@ -74,7 +74,7 @@ export default {
 }, 60_000);
 afterAll(async () => {
   await Promise.all([sites.prefetch.stop(true), sites.prerender.stop(true), other.stop(true)]);
-  rmSafe(root);
+  await rmSafe(root);
 });
 
 test("a browser that fetches ahead gets only what is for everybody, and nothing made for one visitor starts to run", async () => {

@@ -94,7 +94,7 @@ export default {
       expect(html).toContain('alt="One"');
       expect(html).toContain('alt="Two"');
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -211,7 +211,7 @@ export default {
         });
         expect(dk.exitCode, dk.stderr.toString() + dk.stdout.toString()).toBe(0);
       } finally {
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     45_000,
@@ -268,7 +268,7 @@ export default {
         warned.mockRestore();
       }
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -300,7 +300,7 @@ export default {
       } catch (error) {
         return `refused: ${(error as Error).message}`;
       } finally {
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     };
     for (const place of ["page", "island", "style"] as const)

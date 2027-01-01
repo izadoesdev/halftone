@@ -1,4 +1,4 @@
-import { POSTGRES_URL, rmSafe, skipIfNoPostgres } from "./_platform";
+import { POSTGRES_URL, rmSafe, skipIfNoPostgres, LOADED_MODULES } from "./_platform";
 import { afterEach, describe, expect, setSystemTime, test, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
@@ -894,7 +894,7 @@ await publish(${JSON.stringify(dir)}, { json: true });
 const s = await start(${JSON.stringify(dir)}, 0);
 await fetch(s.url.origin + "/");
 await s.stop(true);
-const loaded = Object.keys(require.cache).filter((k) => k.includes("batteries/session") || k.includes("batteries/draft"));
+const loaded = ${LOADED_MODULES}.filter((k) => k.includes("batteries/session") || k.includes("batteries/draft"));
 if (loaded.length) { console.error("LOADED:", loaded); process.exit(1); }
 `,
     );

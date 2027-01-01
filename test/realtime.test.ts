@@ -1,9 +1,9 @@
 import { RedisClient } from "bun";
-import { skipIfNoRedis, skipIfNoTcpPause } from "./_platform";
+import { rmSafeSync, skipIfNoRedis, skipIfNoTcpPause } from "./_platform";
 import { openCable, startOwnRedis } from "./_redis";
 import net from "node:net";
 import { afterAll, describe, expect, setSystemTime, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
@@ -27,7 +27,7 @@ const makeDir = () => {
   return d;
 };
 afterAll(() => {
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs) rmSafeSync(d);
 });
 
 function serveRt(rt: ReturnType<typeof createRealtime<any>>) {
@@ -1677,9 +1677,9 @@ describe("bloodjet/realtime floods, size limits, backpressure, sleeping laptop &
       onRevoked: () => revoked++,
     });
 
-    await Bun.sleep(80);
+    while (!ch.subscribers({ r: "1" })) await Bun.sleep(5);
     await ch.publish({ r: "1" }, { n: 1 });
-    await Bun.sleep(50);
+    while (!received.length) await Bun.sleep(5);
     expect(received).toEqual([1]);
     expect(statuses).toContain("open");
 
@@ -1696,12 +1696,12 @@ describe("bloodjet/realtime floods, size limits, backpressure, sleeping laptop &
     while (resyncs === 0 && Date.now() < deadline) await Bun.sleep(30);
     expect(resyncs).toBe(1);
     await ch.publish({ r: "1" }, { n: 2 });
-    await Bun.sleep(80);
+    while (received.length < 2) await Bun.sleep(5);
     expect(received).toEqual([1, 2]);
 
     // Revoke channel -> client gets onRevoked
     await ch.revoke({ r: "1" });
-    await Bun.sleep(60);
+    while (!revoked) await Bun.sleep(5);
     expect(revoked).toBe(1);
 
     handle.leave();
@@ -3266,7 +3266,7 @@ export default { visitor: sessions, realtime: rt, pages: [{ path: "/", meta: { t
     ac.abort();
     await sseReader;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSafeSync(dir);
   }
 });
 

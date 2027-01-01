@@ -3,7 +3,6 @@ import { answered, launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
 import { readLateParts } from "./security/helpers";
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { detectEnhanceWantsProps, publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
@@ -754,7 +753,7 @@ import { useState } from "preact/hooks";
     );
     await expect(publish(r2)).rejects.toThrow(/missing-mod.*broken\.tsx/);
   } finally {
-    await rm(r2, { recursive: true, force: true });
+    await rmSafe(r2);
   }
 });
 
@@ -1369,7 +1368,7 @@ import { useState } from "preact/hooks";
     );
     await expect(publish(rBad)).rejects.toThrow(/Async component "AsyncBtn".*cannot be an island/);
   } finally {
-    await rm(rBad, { recursive: true, force: true });
+    await rmSafe(rBad);
   }
 });
 
@@ -2248,7 +2247,7 @@ import { useState } from "preact/hooks";
     expect(allJs).toContain("data-picker");
     expect(allJs).toContain("data-badge");
   } finally {
-    await rm(dir, { force: true, recursive: true });
+    await rmSafe(dir);
   }
 });
 
@@ -2542,7 +2541,7 @@ test("a late part that fails or is slow never holds back the island script anoth
       expect(script, path).toBeLessThan(html.indexOf('id="b"'));
     }
   } finally {
-    await rm(dir, { force: true, recursive: true });
+    await rmSafe(dir);
   }
 });
 

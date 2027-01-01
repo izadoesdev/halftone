@@ -1,13 +1,13 @@
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve } from "../../src/core/paths";
 import { writeManifest } from "../../src/build/manifest";
 import type { Files, Manifest } from "../../src/core/constants";
 import type { Site } from "../../src/index";
 import { decodeEntities } from "../../src/core/entities";
 import { dev as startDev } from "../../src/dev/server";
-import { linkDirSync } from "../_platform";
+import { linkDirSync, rmSafeSync } from "../_platform";
 
 const REPO = resolve(import.meta.dir, "../..");
 
@@ -74,7 +74,7 @@ export function createTempTracker() {
   };
   const cleanup = () => {
     for (const d of dirs) {
-      rmSync(d, { recursive: true, force: true });
+      rmSafeSync(d);
     }
     dirs.length = 0;
   };

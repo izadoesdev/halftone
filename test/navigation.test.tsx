@@ -1,8 +1,8 @@
 /** @jsxImportSource preact */
 import { describe, expect, test } from "bun:test";
 import { launchChrome, openPage } from "./_chrome";
-import { rmSafe, skipIfNoChromium } from "./_platform";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { rmSafe, rmSafeSync, scanFiles, skipIfNoChromium } from "./_platform";
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
 import type { JSX } from "preact";
@@ -225,7 +225,7 @@ export default {
       expect(html).toContain("@view-transition{navigation:auto}");
       expect([...files.keys()].some((k) => k.endsWith(".js"))).toBe(false);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 });
@@ -413,7 +413,7 @@ export default {
         await devSrv.stop(true);
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 });
@@ -480,8 +480,8 @@ export default {
       const totalJsBytes = [...files.entries()].filter(([k]) => k.endsWith(".js")).reduce((s, [, b]) => s + b.size, 0);
       expect(totalJsBytes).toBeLessThan(19_000);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(dir2, { recursive: true, force: true });
+      rmSafeSync(dir);
+      rmSafeSync(dir2);
     }
   });
 
@@ -569,7 +569,7 @@ export default { visitor: null, pages: [{ path: "/", meta: { title: "F" }, rende
         await Bun.sleep(20);
       }
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 30_000);
 
@@ -636,7 +636,7 @@ export default { visitor: null, pages: [
       await waitFor('document.querySelector("p")?.textContent === "one,two"');
     } finally {
       await session?.close();
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   }, 60_000);
 
@@ -736,7 +736,7 @@ export default { visitor: null, navigation: true, prefetch: "prefetch" } satisfi
     } finally {
       srv?.stop(true);
       devSrv?.stop(true);
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -763,7 +763,7 @@ export default { visitor: null, navigation: true, prefetch: "prefetch" } satisfi
       expect(spec.prerender[0].where.and[1].or).toEqual([{ href_matches: "{/}?" }]);
       expect(html).not.toContain("/signout");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -822,7 +822,7 @@ export default { navigation: true } satisfies Site;
       expect(direct.headers.get("set-cookie")).toContain("u=;");
     } finally {
       srv?.stop(true);
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 });
@@ -947,7 +947,7 @@ export default {
       }
     } finally {
       srv?.stop(true);
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -1020,7 +1020,7 @@ export default {
     } finally {
       await session?.close();
       srv?.stop(true);
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -1129,7 +1129,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     45_000,
@@ -1284,7 +1284,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -1336,7 +1336,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -1405,7 +1405,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -1553,7 +1553,7 @@ export default {
         delete (globalThis as Record<string, unknown>).__navPosts;
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -1681,7 +1681,7 @@ export default {
         delete (globalThis as Record<string, unknown>).$formRuns;
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     60_000,
@@ -1766,7 +1766,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -1838,7 +1838,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -1905,7 +1905,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -2002,7 +2002,7 @@ export default {
         await tab.close();
         proxy.stop(true);
         srv.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       },
     };
   }
@@ -2291,7 +2291,7 @@ export default { visitor: null, navigation: { prefetch: false }, pages: [page("/
         expect(await addressOfEntry()).toBe(srv.url.origin + "/third/");
       } finally {
         await session?.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     30_000,
@@ -2348,7 +2348,7 @@ export default { visitor: null, navigation: { prefetch: false }, pages: [page("/
         }
       } finally {
         await chrome.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     30_000,
@@ -2470,7 +2470,7 @@ export default {
         }
       } finally {
         await chrome.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     30_000,
@@ -2672,7 +2672,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -2806,7 +2806,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -2995,7 +2995,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -3147,7 +3147,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -3202,7 +3202,7 @@ export default {
         } finally {
           await session?.close();
           srv?.stop(true);
-          rmSync(dir, { recursive: true, force: true });
+          rmSafeSync(dir);
         }
       }
     },
@@ -3263,7 +3263,7 @@ export default {
         }
       } finally {
         await session?.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     40_000,
@@ -3341,7 +3341,7 @@ export default { pages: [
         }
       } finally {
         await session?.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     20_000,
@@ -3425,7 +3425,7 @@ export default { navigation: { prefetch: false }, visitor: null, pages: [
         ]);
       } finally {
         await session?.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     20_000,
@@ -3478,7 +3478,7 @@ export default { navigation: { prefetch: false }, pages: [
         await waitFor('(document.querySelector("button")?.click(), document.getElementById("there"))');
       } finally {
         await session?.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     20_000,
@@ -3540,7 +3540,7 @@ export default {
         }
       } finally {
         await session?.close();
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     40_000,
@@ -3680,7 +3680,7 @@ export default {
         } finally {
           await session?.close();
           srv?.stop(true);
-          rmSync(dir, { recursive: true, force: true });
+          rmSafeSync(dir);
         }
       },
       40_000,
@@ -3808,7 +3808,7 @@ export default {
           await session?.close();
           slowScripts?.stop(true);
           srv?.stop(true);
-          rmSync(dir, { recursive: true, force: true });
+          rmSafeSync(dir);
         }
       },
       40_000,
@@ -3870,7 +3870,7 @@ export default { navigation: ${navigation}, pages: [
       } finally {
         await session?.close();
         for (const server of servers) server.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     40_000,
@@ -3943,7 +3943,7 @@ export const GET = async (request, context) => {
       }
     } finally {
       srv?.stop(true);
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -4017,7 +4017,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     45_000,
@@ -4126,7 +4126,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     45_000,
@@ -4184,7 +4184,7 @@ export const GET = async (_request, context) => Response.json(await session.cons
       expect(await read.json()).toEqual({ key: "shown once" });
     } finally {
       for (const server of servers) server.stop();
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -4247,7 +4247,7 @@ export default {
         await session?.close();
         proxy?.stop(true);
         for (const server of servers) server.stop();
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     45_000,
@@ -4471,7 +4471,7 @@ export default {
         delete shared.__backend;
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     40_000,
@@ -4512,7 +4512,7 @@ export default { navigation: { prefetch: false }, visitor: null, pages: [
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     20_000,
@@ -4566,7 +4566,7 @@ export default { navigation: ${navigation}, pages: [
             expect(new Set(moves.trim().split(" "))).toEqual(new Set([new URL("/there/", srv.url).href]));
           } finally {
             srv?.stop(true);
-            rmSync(dir, { recursive: true, force: true });
+            rmSafeSync(dir);
           }
         }
       } finally {
@@ -4666,7 +4666,7 @@ export default {
           await session?.close();
           slowScripts?.stop(true);
           srv?.stop(true);
-          rmSync(dir, { recursive: true, force: true });
+          rmSafeSync(dir);
         }
       },
       20_000,
@@ -4738,7 +4738,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     20_000,
@@ -4843,7 +4843,7 @@ export default { visitor: null,
         } finally {
           await session?.close();
           srv?.stop(true);
-          rmSync(dir, { recursive: true, force: true });
+          rmSafeSync(dir);
         }
       },
       20_000,
@@ -5058,7 +5058,7 @@ export default {
           await session?.close();
           line?.stop(true);
           srv?.stop(true);
-          rmSync(dir, { recursive: true, force: true });
+          rmSafeSync(dir);
         }
       },
       20_000,
@@ -5173,7 +5173,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     20_000,
@@ -5236,7 +5236,7 @@ export default { navigation: true, visitor: null, pages: [{ path: "/", meta: { t
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     20_000,
@@ -5343,7 +5343,7 @@ export default {
         await session?.close();
         proxy?.stop(true);
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -5421,7 +5421,7 @@ export default { visitor: null, pages: [{ path: "/", meta: { title: "Part" }, re
         await session?.close();
         proxy?.stop(true);
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -5548,7 +5548,7 @@ export default {
         await session?.close();
         proxy?.stop(true);
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -5633,7 +5633,7 @@ export default {
         await session?.close();
         proxy?.stop(true);
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -5715,7 +5715,7 @@ export default {
         await session?.close();
         srv?.stop(true);
         foreign.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -5778,7 +5778,7 @@ export default {
       const home = await fetch(server.url);
       builds.push({
         server,
-        files: new Set([...new Bun.Glob("**/*.js").scanSync(dir + "/dist")].map((file) => "/" + file)),
+        files: new Set(scanFiles("**/*.js", dir + "/dist").map((file) => "/" + file)),
         id: await metaContent(home, "bloodjet-build"),
       });
     }
@@ -5813,7 +5813,7 @@ export default {
         delete (globalThis as { __deploySteps?: string[] }).__deploySteps;
         await proxy.stop(true);
         for (const { server } of builds) server.stop(true);
-        rmSync(root, { recursive: true, force: true });
+        rmSafeSync(root);
       },
     };
   };
@@ -5844,7 +5844,7 @@ export default {
         expect(statuses, path).toEqual([204, expected]);
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -6072,7 +6072,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     20_000,
@@ -6094,7 +6094,7 @@ export default { navigation: { prefetch: false }, pages: [page("/", "/one/"), pa
         srv = await start(dir, 0);
         session = await openChromeSession();
         const urls: string[] = [];
-        for (const name of new Bun.Glob("**/*.js").scanSync(dir + "/dist"))
+        for (const name of scanFiles("**/*.js", dir + "/dist"))
           if ((await Bun.file(`${dir}/dist/${name}`).text()).includes("bloodjet:nav-start"))
             urls.push("*" + basename(name));
         expect(urls).toHaveLength(1);
@@ -6110,7 +6110,7 @@ export default { navigation: { prefetch: false }, pages: [page("/", "/one/"), pa
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     20_000,
@@ -6201,7 +6201,7 @@ export default {
       } finally {
         await session?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     30_000,
@@ -6292,7 +6292,7 @@ export default {
         }
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -6332,7 +6332,7 @@ export default {
       } finally {
         await tab?.close();
         srv?.stop(true);
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     },
     40_000,
@@ -6726,7 +6726,7 @@ export default {
       await tab.waitFor(`${has("start")} && ${isDone}`);
       await travel("back");
       await tab.waitFor("location.pathname === '/once/'");
-      await Bun.sleep(100);
+      while (!holds.has("once")) await Bun.sleep(20);
       expect(await text("part-once")).toBe(null);
       release("once");
       await tab.waitFor(has("part-once"));

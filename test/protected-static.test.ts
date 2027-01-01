@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rmSafe } from "./_platform";
 import { buildBloodTable } from "../src/blood/table";
 import { createMiddlewareMatcher } from "../src/routing/rules";
 import { auditSite } from "../src/check/check";
@@ -13,7 +13,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 test("Site.middleware protects static pages, .md twins, Accept: text/markdown, HEAD, encoded/doubled-slash paths, and leaves hashed assets public", async () => {
   await write("style.css", "body{color:#111}");

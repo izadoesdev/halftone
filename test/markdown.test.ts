@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { revalidate } from "../src/server/live";
 import { createAgentDetector, htmlToMarkdown, negotiateAccept } from "../src/seo/seo-entry";
-import { withoutRandomNames } from "./_platform";
+import { LOADED_MODULES, rmSafe, withoutRandomNames } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -13,7 +12,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 test("RFC 9110 Accept negotiation handles q-values, specificity, q=0 exclusion, and wildcards", () => {
   expect(negotiateAccept(null)).toBe("html");
@@ -552,7 +551,7 @@ test("sites with markdown: false never load src/markdown.ts or src/llms.ts durin
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/build/build.tsx") || k.includes("markdown") || k.includes("llms")).map((k) => k.split("src/").pop())));`,
+       console.log(JSON.stringify(${LOADED_MODULES}.filter((k) => k.endsWith("src/build/build.tsx") || k.includes("markdown") || k.includes("llms")).map((k) => k.split("src/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

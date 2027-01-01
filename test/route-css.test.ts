@@ -7,7 +7,7 @@ import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { createPageStyles, createStyleCache } from "../src/styles";
 import { launchChrome } from "./_chrome";
-import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium } from "./_platform";
+import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium, scanFiles } from "./_platform";
 
 const REPO = resolve(import.meta.dir, "..");
 const tempDirs: string[] = [];
@@ -1158,7 +1158,7 @@ test("pages wait for few stylesheets: ones the same pages link in a row are one 
   const joined = readFileSync(join(dir, "dist", home.links[1]!), "utf8");
   expect(joined.trimStart()).toStartWith("@import");
   // The files they were made from are gone.
-  const built = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: join(dir, "dist") })].map((name) => `/${name}`);
+  const built = scanFiles("_bloodjet/*.css", { cwd: join(dir, "dist") }).map((name) => `/${name}`);
   expect(built.sort()).toEqual([...linked].sort());
 });
 

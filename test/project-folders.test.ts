@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join } from "../src/core/paths";
 import { createUploader } from "../src/batteries/uploads";
 import { localStorage } from "../src/batteries/uploads-storage";
 import { publish } from "../src/build/build";
@@ -13,7 +13,7 @@ import { auditSiteBrowser } from "../src/check/check-browser";
 import { sqliteAtomicStore } from "../src/core/atomic-store";
 import { start } from "../src/server/serve";
 import { loadSite } from "../src/site/load";
-import { rmSafe } from "./_platform";
+import { rmSafe, scanFiles, IS_WIN } from "./_platform";
 import { mulberry32, pick, testSeeds } from "./security/helpers";
 
 let root: string;
@@ -22,7 +22,7 @@ const site = (more: string) =>
   write("site.tsx", `export default { ${more} pages: [{ path: "/", meta: { title: "Home" }, body: "Secret" }] };`);
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "bj-folders-")));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "bj-folders-")));
 });
 afterEach(() => rmSafe(root));
 
@@ -210,7 +210,7 @@ describe("the folder of the stores", () => {
   test("no build reads it, packs it or needs it, and `check` says when it would go along with the code", async () => {
     await write(".data/uploads/files/a.txt", "the file of a visitor");
     await publish(root, { target: "docker", json: true });
-    const built = await Array.fromAsync(new Bun.Glob("{dist,.bloodjet}/**/*").scan({ cwd: root, dot: true }));
+    const built = scanFiles("{dist,.bloodjet}/**/*", { cwd: root, dot: true });
     expect(built).toContain(".bloodjet/docker/server.js");
     for (const file of built)
       expect(await Bun.file(join(root, file)).text(), file).not.toContain("the file of a visitor");
@@ -290,7 +290,9 @@ describe("the folder of the stores", () => {
   });
 
   test("a folder that an ignore file can't name is refused before anything is kept there", async () => {
-    const names = ["#hash", "!bang", "[abc]", "{a,b}", "back\\slash", " first", "last ", "two\nlines", "star*", "a/#b"];
+    const names = ["#hash", "!bang", "[abc]", "{a,b}", " first", "last ", "two\nlines", "star*", "a/#b"];
+    // On Windows this is a folder in another one, which an ignore file can name.
+    if (!IS_WIN) names.push("back\\slash");
     await publish(root, { json: true });
     for (const name of names) {
       moveTo(join(root, name));

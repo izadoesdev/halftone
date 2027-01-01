@@ -16,7 +16,7 @@ import { launchChrome, openPage } from "./_chrome";
 import { freePort } from "./security/helpers";
 import { startOwnRedis } from "./_redis";
 import { useDataFolder } from "./_data-folder";
-import { IS_LINUX, REDIS_BIN, rmSafe, skipIfNoChromium } from "./_platform";
+import { IS_LINUX, REDIS_BIN, rmSafe, skipIfNoChromium, scanFiles } from "./_platform";
 
 /*
  * A form runs once, and only the browser that sent it gets its answer. A form of a private page runs only for the visitor
@@ -1818,7 +1818,7 @@ test("a page that is the answer to a form and loads itself again doesn't send th
     );
     await publish(folder);
     const late: string[] = [];
-    for (const name of new Bun.Glob("**/*.js").scanSync(`${folder}/dist`)) {
+    for (const name of scanFiles("**/*.js", `${folder}/dist`)) {
       const text = await Bun.file(`${folder}/dist/${name}`).text();
       if (text.includes("the words of Late") && !text.includes("the words of Now")) late.push(`*${name}`);
     }

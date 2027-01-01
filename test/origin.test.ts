@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rmSafe } from "./_platform";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { checkOrigin } from "../src/routing/origin";
@@ -11,7 +11,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.origin-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 test("checkOrigin implements Go CrossOriginProtection (safe methods, Sec-Fetch-Site, exact Origin, WebSocket cookies, never trusts Referer)", () => {
   // Safe methods always pass unless websocket: true

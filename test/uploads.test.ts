@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
 import { CHROME_FLAGS, launchChrome, openPage } from "./_chrome";
 import { useDataFolder } from "./_data-folder";
-import { CHROMIUM_BIN, S3_ENDPOINT, skipIfNoChromium, skipIfNoS3, skipIfNoSymlinks } from "./_platform";
+import { CHROMIUM_BIN, S3_ENDPOINT, rmSafe, skipIfNoChromium, skipIfNoS3, skipIfNoSymlinks } from "./_platform";
 import { beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, toNative } from "../src/core/paths";
 import {
   contentDisposition,
   createUploader,
@@ -329,7 +329,7 @@ describe("fixed-key safety, overwrite semantics, keyGenerator size, and producti
     const storage = localStorage("by-name", {
       url: "/api/files",
       secret: SECRET,
-      publicUrl: "https://shop.example/files",
+      publicUrl: "https://files.example/files",
     });
     const options = {
       storage,
@@ -373,7 +373,7 @@ describe("fixed-key safety, overwrite semantics, keyGenerator size, and producti
           const stored = [await up.upload(new File([body], name, { type: mime })), await direct(up, body, mime, name)];
           for (const { key, url } of stored) {
             expect(await Bun.file(join(folder, key)).exists()).toBe(true);
-            expect(url).toBe(`https://shop.example/files/${key}`);
+            expect(url).toBe(`https://files.example/files/${key}`);
           }
         }
     // One that is never completed stays in here, and its visitor knows the name.
@@ -1803,7 +1803,7 @@ describe("Direct File/Blob upload and <Form> + formAction integration", () => {
       expect(new Uint8Array(await (await up.download("avatars/u1.png")).arrayBuffer())).toEqual(PNG_V2);
       expect(await readdir(direct)).toEqual(["avatars"]);
     } finally {
-      await rm(direct, { recursive: true, force: true });
+      await rmSafe(direct);
     }
   });
 
@@ -1939,7 +1939,7 @@ describe("Direct File/Blob upload and <Form> + formAction integration", () => {
       const afterGet = await fetch(url("/"), { headers: { Cookie: `session=ok; ${flashCookie}` } });
       expect(await afterGet.text()).toContain("Uploaded.");
     } finally {
-      await rm(siteDir, { recursive: true, force: true });
+      await rmSafe(siteDir);
     }
   });
 });
@@ -1977,13 +1977,14 @@ test("interrupted local presigned PUT does not burn the signed URL nonce so retr
 test("an upload that the server gives up for lack of memory halfway is answered with 503, so it is sent again", async () => {
   const root = await mkdtemp(join(tmpdir(), "bj-up-503-"));
   try {
-    const src = join(import.meta.dir, "../src");
+    // The same module as the one the server has, also on Windows.
+    const own = (name: string) => JSON.stringify(toNative(join(import.meta.dir, "../src", name)));
     await symlink(join(import.meta.dir, "../node_modules"), join(root, "node_modules"));
     await writeFile(join(root, "package.json"), '{ "type": "module" }');
     await Bun.write(
       join(root, "api/upload.ts"),
-      `import { createUploader, localStorage } from "${src}/batteries/uploads";
-      import { bodyLimitOf } from "${src}/core/http-body";
+      `import { createUploader, localStorage } from ${own("batteries/uploads")};
+      import { bodyLimitOf } from ${own("core/http-body")};
       const files = localStorage("given-up");
       export const POST = (req: Request) =>
         createUploader({
@@ -2016,6 +2017,6 @@ test("an upload that the server gives up for lack of memory halfway is answered 
     expect((await readdir(join(dir, "given-up"))).filter((name) => name.startsWith(".tmp-"))).toEqual([]);
     expect(await readdir(join(dir, "given-up/_pending"))).toEqual([]);
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rmSafe(root);
   }
 }, 30_000);

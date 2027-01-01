@@ -1,8 +1,8 @@
-import { existsSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { rm, symlink } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
-import { join, resolve } from "node:path";
 import { bloodVersion } from "../src/blood/compiler";
+import { join, resolve, slash, toNative } from "../src/core/paths";
 
 export const IS_WIN = process.platform === "win32";
 export const IS_MAC = process.platform === "darwin";
@@ -116,30 +116,74 @@ const lastChangeIn = (folder: string) => {
   );
 };
 
+/** For a test of what is in dist/. It never builds that itself, because other tests read it at the same time. */
+export function needFreshDist() {
+  if (lastChangeIn("src") > lastChangeIn("dist")) {
+    throw new Error("dist/ is older than src/, and this test needs what is in it. Run: bun run build:pkg");
+  }
+}
+
 /** Checks the types of a site in a test. It links this repo as its "bloodjet", whose types are the ones in dist/. */
 export function typeCheck(cwd: string, ...args: string[]) {
-  if (lastChangeIn("src") > lastChangeIn("dist")) {
-    throw new Error("dist/ is older than src/, and this test checks types against dist/. Run: bun run build:pkg");
-  }
+  needFreshDist();
   return Bun.spawnSync([process.execPath, "check", "--no-pretty", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
 }
 
-/** Remove a temp directory with brief retry on Windows EBUSY (e.g. SQLite WAL close lag). */
+/** How often Windows is asked again to remove a folder in which a process that just ended had files open. */
+const REMOVE_TRIES = IS_WIN ? 6 : 1;
+function keepIfInUse(error: unknown, attempt: number) {
+  const code = (error as { code?: string }).code ?? "";
+  if (!IS_WIN || !/^(?:EBUSY|EPERM|ENOTEMPTY)$/.test(code)) throw error;
+  return 40 * (attempt + 1);
+}
+
+/** Removes a temp folder. One that Windows still has open after a few tries stays. */
 export async function rmSafe(dir: string): Promise<void> {
-  for (let i = 0; i < 6; i++) {
+  for (let attempt = 0; attempt < REMOVE_TRIES; attempt++) {
     try {
-      await rm(dir, { recursive: true, force: true });
-      return;
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code;
-      if (!IS_WIN || (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY") || i === 5) {
-        if (IS_WIN && (code === "EBUSY" || code === "EPERM")) return;
-        throw err;
-      }
-      await Bun.sleep(40 * (i + 1));
+      return await rm(dir, { recursive: true, force: true });
+    } catch (error) {
+      await Bun.sleep(keepIfInUse(error, attempt));
     }
   }
 }
+
+/** The same where nothing can wait for a promise. */
+export function rmSafeSync(dir: string): void {
+  for (let attempt = 0; attempt < REMOVE_TRIES; attempt++) {
+    try {
+      return rmSync(dir, { recursive: true, force: true });
+    } catch (error) {
+      Bun.sleepSync(keepIfInUse(error, attempt));
+    }
+  }
+}
+
+/** `Promise.all` for hundreds of connections. Windows refuses some when so many arrive at the same moment. */
+export async function allInGroups<T, R>(
+  items: readonly T[],
+  act: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let from = 0; from < items.length; from += 100) {
+    const group = items.slice(from, from + 100);
+    results.push(...(await Promise.all(group.map((item, index) => act(item, from + index)))));
+  }
+  return results;
+}
+
+/** The files that fit the pattern, with "/" in their names on every system. */
+export const scanFiles = (pattern: string, options: string | Bun.GlobScanOptions): string[] =>
+  [...new Bun.Glob(pattern).scanSync(options)].map(slash);
+
+/** A folder in each way that a file can have it in its text. Nothing that is published names the one of the project. */
+export const spellingsOf = (folder: string): string[] => {
+  const native = toNative(folder);
+  return [...new Set([slash(folder), native, native.replaceAll("\\", "\\\\")])];
+};
+
+/** For code that a test runs in a process of its own: the modules it has loaded, with "/" in their paths on every system. */
+export const LOADED_MODULES = 'Object.keys(require.cache).map((path) => path.replaceAll("\\\\", "/"))';
 
 /** The Bun that a built Vercel function asks for, from npm: what only a newer Bun has must fail in our tests. */
 export async function bunOnVercel(output: string): Promise<string> {

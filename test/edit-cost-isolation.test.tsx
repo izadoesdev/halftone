@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { rmSafeSync } from "./_platform";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import * as hostPreact from "preact";
@@ -25,7 +26,7 @@ function write(root: string, rel: string, content: string) {
 afterEach(() => {
   while (dirs.length) {
     try {
-      rmSync(dirs.pop()!, { recursive: true, force: true });
+      rmSafeSync(dirs.pop()!);
     } catch {
       // Best-effort temp directory cleanup after each test.
     }

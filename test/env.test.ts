@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { defineEnv, e, EnvValidationError, getSecrets, taint, type StandardSchemaV1 } from "../src/site/env";
 import { serverOnlyPlugin } from "../src/site/client-files";
+import { LOADED_MODULES, rmSafeSync } from "./_platform";
 
 describe("bloodjet/env", () => {
   test("validates built-in e.* fields and Standard Schema v1 validators with strict types", () => {
@@ -226,7 +227,7 @@ describe("bloodjet/env", () => {
         defineEnv({ server: { API_KEY: e.string() }, source: { API_KEY_FILE: join(dir, "missing") } }),
       ).toThrow(/unreadable API_KEY_FILE/);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
 
     expect(() =>
@@ -347,7 +348,7 @@ describe("bloodjet/server-only", () => {
         expect(res.outputs.length).toBe(0);
       }
     } finally {
-      rmSync(outer, { recursive: true, force: true });
+      rmSafeSync(outer);
     }
   });
 
@@ -411,7 +412,7 @@ describe("bloodjet/server-only", () => {
       writeFileSync(entry, "const broken = ;");
       await expect(built(false)).rejects.toThrow(/Bundle failed|Unexpected/);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 
@@ -510,7 +511,7 @@ describe("bloodjet/server-only", () => {
         expect(res.success, `${name} must succeed: ${res.logs.map((l) => l.message).join("; ")}`).toBe(true);
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 });
@@ -587,7 +588,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       const files = await compile(okDir);
       expect(files.has("/index.html")).toBe(true);
     } finally {
-      rmSync(okDir, { recursive: true, force: true });
+      rmSafeSync(okDir);
     }
 
     const leakCases: [string, string, string][] = [
@@ -614,7 +615,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         try {
           await expect(compile(d), `leak case "${label}" must fail build`).rejects.toThrow(/Build blocked.*API_KEY/);
         } finally {
-          rmSync(d, { recursive: true, force: true });
+          rmSafeSync(d);
         }
       }
     } finally {
@@ -716,7 +717,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       delete process.env.DATABASE_URL;
       delete process.env.PUBLIC_APP_NAME;
       delete process.env.PUBLIC_API_URL;
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -769,7 +770,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       try {
         await expect(compile(dir), label).rejects.toThrow(/Server-only ".+" cannot be imported in a browser bundle/);
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     }
   });
@@ -822,7 +823,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         expect(msg).not.toContain(DB_PW);
         expect(msg).not.toContain(TAINTED);
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        rmSafeSync(dir);
       }
     }
 
@@ -838,7 +839,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       try {
         await expect(compile(staticDir)).rejects.toThrow(new RegExp(`Build blocked.*"/${RegExp.escape(file)}"`));
       } finally {
-        rmSync(staticDir, { recursive: true, force: true });
+        rmSafeSync(staticDir);
       }
     }
   });
@@ -980,7 +981,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         await devSrv.stop(true);
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
     // It asks for 150 pages, five of them with an error of a million parts.
   }, 20_000);
@@ -1018,7 +1019,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
 
     test.each(Object.entries(sites))("stops the build, %s", async (_, files) => {
       const dir = makeTmpSite({ "lib/env.ts": declares, ...files });
-      using _dir = { [Symbol.dispose]: () => rmSync(dir, { recursive: true, force: true }) };
+      using _dir = { [Symbol.dispose]: () => rmSafeSync(dir) };
       // LATE_NEEDED is missing, as on a computer that only builds.
       await expect(publish(dir, { json: true })).rejects.toThrow('contains server secret "LATE_SECRET"');
       expect(globalThis).not.toHaveProperty("lateEndpointRan");
@@ -1026,7 +1027,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("bloodjet.secrets")];
       using warned = spyOn(console, "warn").mockImplementation(() => {});
       const other = makeTmpSite({ "lib/env.ts": declares, ...files });
-      using _other = { [Symbol.dispose]: () => rmSync(other, { recursive: true, force: true }) };
+      using _other = { [Symbol.dispose]: () => rmSafeSync(other) };
       await publish(other, { json: true });
       expect(warned.mock.calls.join("\n")).not.toContain("LATE_");
     });
@@ -1040,7 +1041,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
           page("/buy/", `render: async () => <p>{typeof (await import("./lib/env")).env}</p>`),
         ),
       });
-      using _dir = { [Symbol.dispose]: () => rmSync(dir, { recursive: true, force: true }) };
+      using _dir = { [Symbol.dispose]: () => rmSafeSync(dir) };
       using _printed = spyOn(console, "error").mockImplementation(() => {});
       await using server = dev(dir, 0);
       const answer = await fetch(new URL("/live/", server.url));
@@ -1055,7 +1056,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         "api/pay.ts": `import "../lib/db";\n${declares}\nexport const GET = () => new Response("ok");`,
         "site.tsx": site(page("/", `body: "Home"`)),
       });
-      using _dir = { [Symbol.dispose]: () => rmSync(dir, { recursive: true, force: true }) };
+      using _dir = { [Symbol.dispose]: () => rmSafeSync(dir) };
       using warned = spyOn(console, "warn").mockImplementation(() => {});
       await publish(dir, { json: true });
       const text = warned.mock.calls.join("\n");
@@ -1083,7 +1084,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       for (const [path, text] of seen) expect(text.includes(dir), path).toBe(false);
     } finally {
       await server.stop(true);
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 
@@ -1092,7 +1093,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
       [
         process.execPath,
         "-e",
-        `import "./src/index.tsx"; import "./src/server/serve.ts"; console.log(JSON.stringify(Object.keys(require.cache).filter((k) => /\\/src\\/(site\\/env|server\\/serve)\\.ts$/.test(k)).map((k) => k.split("/").pop())));`,
+        `import "./src/index.tsx"; import "./src/server/serve.ts"; console.log(JSON.stringify(${LOADED_MODULES}.filter((k) => /\\/src\\/(site\\/env|server\\/serve)\\.ts$/.test(k)).map((k) => k.split("/").pop())));`,
       ],
       { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe" },
     );

@@ -4,10 +4,11 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { compile, publish } from "../src/build/build";
 import { decodeEntities } from "../src/core/entities";
+import { slash } from "../src/core/paths";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { launchChrome } from "./_chrome";
-import { rmSafe, skipIfNoChromium } from "./_platform";
+import { rmSafe, skipIfNoChromium, scanFiles, spellingsOf } from "./_platform";
 
 const repoRoot = resolve(import.meta.dir, "..").replaceAll("\\", "/");
 
@@ -157,7 +158,7 @@ Zero JavaScript here.
           await chrome.close();
         }
       } finally {
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     45_000,
@@ -201,7 +202,7 @@ export default {
       expect(html).not.toContain("comment stripped");
       expect(html).not.toContain('type="module"');
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -279,9 +280,9 @@ export default {
       expect(pictures).toHaveLength(3);
       for (const src of pictures) expect((await fetch(new URL(src, server.url))).status, src).toBe(200);
       expect(await ask("/docs/b/")).not.toContain("Part");
-      expect([...new Bun.Glob("dist/**/hidden*").scanSync(dir)]).toEqual([]);
+      expect(scanFiles("dist/**/hidden*", dir)).toEqual([]);
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -329,7 +330,7 @@ export default { visitor: null, pages: [{ path: "/", body: <main>{JSON.stringify
         expect(answer.status, shown).toBe(500);
         const page = await answer.text();
         expect(page, shown).toContain("has no public address");
-        expect(page, shown).not.toContain(dir);
+        for (const path of spellingsOf(dir)) expect(page, shown).not.toContain(path);
       } finally {
         await rmSafe(dir);
       }
@@ -344,7 +345,7 @@ export default { visitor: null, pages: [{ path: "/", body: <main>{JSON.stringify
         picture,
       ]);
       expect(address).toMatch(/^\/_bloodjet\/two-/);
-      expect(own).toEndWith("runner/own.svg");
+      expect(slash(own)).toEndWith("runner/own.svg");
     } finally {
       await rmSafe(dir);
     }

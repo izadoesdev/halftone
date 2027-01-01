@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rmSafe } from "./_platform";
 import { Fragment, h } from "preact";
 import { renderToString } from "preact-render-to-string";
 import { compile, publish } from "../src/build/build";
@@ -18,7 +18,7 @@ let tmpDir: string;
 beforeEach(() => {
   tmpDir = import.meta.dir + "/.jsx-precompile-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(tmpDir, { force: true, recursive: true }));
+afterEach(() => rmSafe(tmpDir));
 
 /** Imports a TSX snippet both precompiled and standard-transpiled. */
 async function loadBoth(snippet: string) {

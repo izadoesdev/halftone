@@ -12,10 +12,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "../src/core/paths";
 import { publish } from "../src/build/build";
 import { frameworkStamp, removeUnusedFiles } from "../src/build/disk-cache";
-import { linkDirSync, rmSafe } from "./_platform";
+import { linkDirSync, rmSafe, rmSafeSync, scanFiles } from "./_platform";
 
 let root: string;
 const nm = resolve(import.meta.dir, "../node_modules");
@@ -251,7 +251,7 @@ test("a build has what its packages and paths lead to now, also when the old fil
   };
   const link = (target: string, path: string) => {
     mkdirSync(dirname(join(workspace, path)), { recursive: true });
-    rmSync(join(workspace, path), { force: true, recursive: true });
+    rmSafeSync(join(workspace, path));
     linkDirSync(join(workspace, target), join(workspace, path));
   };
   for (const version of ["1", "2"]) {
@@ -294,7 +294,7 @@ export default { navigation: true, style: "./style.css", pages: [{ path: "/", bo
       cwd: site,
     });
     expect(built.exitCode, built.stderr.toString()).toBe(0);
-    const names = [...new Bun.Glob("dist/**/*.{js,css,html}").scanSync({ cwd: site })];
+    const names = scanFiles("dist/**/*.{js,css,html}", { cwd: site });
     const text = names.map((name) => readFileSync(join(site, name), "utf8")).join("\n");
     return [...new Set(text.match(/\b(?:direct|inner|look|words)-[12]/g))].sort();
   };
@@ -415,7 +415,7 @@ export default { style: "./style.css", pages: [{ path: "/", meta: { title: "Reus
       .filter((name) => /^(?:js|css)-/.test(name))
       .map((name) => [name, readFileSync(join(cacheDir, name), "utf8")]);
   const distFiles = () =>
-    [...new Bun.Glob("**/*").scanSync({ cwd: join(root, "dist"), dot: true })]
+    scanFiles("**/*", { cwd: join(root, "dist"), dot: true })
       .sort()
       .map((name) => [name, readFileSync(join(root, "dist", name), "base64")]);
 
@@ -459,7 +459,7 @@ test("an unchanged Tailwind project is not scanned for words again, and each sty
   );
   const build = async () => {
     await publish(root, { json: true });
-    const sheets = [...new Bun.Glob("**/*.css").scanSync({ cwd: join(root, "dist") })].sort();
+    const sheets = scanFiles("**/*.css", { cwd: join(root, "dist") }).sort();
     const css = (await Promise.all(sheets.map((name) => Bun.file(join(root, "dist", name)).text()))).join("\n");
     return ["11px", "22px", "33px", "44px"].filter((size) => css.includes(size)).join();
   };
@@ -497,7 +497,7 @@ test("@source with a plain folder finds the classes in it", async () => {
   );
   await publish(root, { json: true });
   const html = await Bun.file(join(root, "dist/index.html")).text();
-  const sheets = [...new Bun.Glob("**/*.css").scanSync({ cwd: join(root, "dist") })];
+  const sheets = scanFiles("**/*.css", { cwd: join(root, "dist") });
   const css = html + (await Promise.all(sheets.map((name) => Bun.file(join(root, "dist", name)).text()))).join("");
   expect(["11px", "22px"].filter((size) => css.includes(size))).toEqual(["11px"]);
 });
@@ -603,7 +603,7 @@ export default {
     writeFileSync(join(root, "style.css"), `@import ${JSON.stringify(join(outsideDir, "leak.css"))};\n`);
     await expect(publish(root, { json: true })).rejects.toThrow(/Disallowed CSS asset/);
   } finally {
-    rmSafe(outsideDir);
+    await rmSafe(outsideDir);
   }
 });
 
@@ -756,7 +756,7 @@ test("frameworkStamp hashes all framework source files when running from checkou
   const stamp = frameworkStamp();
   expect(stamp.length).toBeGreaterThan(4);
   const srcRoot = resolve(import.meta.dir, "../src");
-  const allSrc = [...new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: srcRoot, onlyFiles: true })];
+  const allSrc = scanFiles("**/*.{ts,tsx}", { cwd: srcRoot, onlyFiles: true });
   expect(allSrc.length).toBeGreaterThan(80);
 });
 
@@ -843,7 +843,7 @@ export const Counter = () => {
 };
 `;
 const cacheFolder = () => join(root, ".bloodjet-cache/build");
-const cachedFiles = () => [...new Bun.Glob("**/*").scanSync({ cwd: cacheFolder() })].sort();
+const cachedFiles = () => scanFiles("**/*", { cwd: cacheFolder() }).sort();
 const setUnusedDays = (path: string, days: number) => {
   const date = new Date(Date.now() - days * 24 * 3600_000);
   utimesSync(path, date, date);
@@ -911,7 +911,7 @@ const page = (path) => ({ path, meta: { title: "Home" }, markdown, body: <main><
 export default { navigation: true, style: "./style.css", pages: [page("/"), page("/about/")] };\n`,
   );
   const readDist = () => {
-    const names = [...new Bun.Glob("**/*").scanSync({ cwd: join(root, "dist"), dot: true })].sort();
+    const names = scanFiles("**/*", { cwd: join(root, "dist"), dot: true }).sort();
     return names.map((name) => [name, readFileSync(join(root, "dist", name), "utf8")]);
   };
   await publish(root, { json: true });
@@ -945,7 +945,7 @@ test("a site that hasn't changed builds to the same files again, also when a pag
   const build = async (title: string) => {
     writeFileSync(join(root, "site.tsx"), site(title));
     await publish(root);
-    const names = [...new Bun.Glob("**/*").scanSync({ cwd: join(root, "dist"), dot: true })].sort();
+    const names = scanFiles("**/*", { cwd: join(root, "dist"), dot: true }).sort();
     return Object.fromEntries(names.map((name) => [name, readFileSync(join(root, "dist", name), "utf8")]));
   };
   const buildKey = (files: Record<string, string>) => JSON.parse(files[".bloodjet"]!).buildKey as string;
@@ -965,7 +965,7 @@ test("a site that hasn't changed builds to the same files again, also when a pag
 test("a fresh checkout of a large site uses what an earlier build cached", async () => {
   const names = Array.from({ length: 300 }, (_, i) => `words/${i}.css`);
   const checkOut = () => {
-    rmSync(join(root, "words"), { recursive: true, force: true });
+    rmSafeSync(join(root, "words"));
     mkdirSync(join(root, "words"));
     names.forEach((name, i) => writeFileSync(join(root, name), `.word-${i}{color:rgb(0 0 ${i % 255})}`));
     for (const name of names) setUnusedDays(join(root, name), Math.random());

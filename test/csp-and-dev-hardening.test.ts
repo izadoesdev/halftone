@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compile, publish } from "../src/build/build";
@@ -19,7 +19,7 @@ import {
 import { createDevSnapshotHandler } from "../src/server/dev-snapshot";
 import { isLoopbackPeer, RETRY_SIGNAL } from "../src/server/pipeline";
 import { createAppHandler, createFetch, start } from "../src/server/serve";
-import { NETWORK_ADDRESS, skipIfNoNetwork } from "./_platform";
+import { NETWORK_ADDRESS, rmSafeSync, skipIfNoNetwork } from "./_platform";
 import { builtFiles } from "./security/helpers";
 
 const temps: string[] = [];
@@ -30,7 +30,7 @@ function mkTmp(prefix: string): string {
 }
 
 afterEach(() => {
-  while (temps.length) rmSync(temps.pop()!, { recursive: true, force: true });
+  while (temps.length) rmSafeSync(temps.pop()!);
 });
 
 /** Reads the page as a browser would: inline code runs only when the policy names its hash or its nonce. */

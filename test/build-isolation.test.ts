@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve } from "../src/core/paths";
 import { compile, createBuildCache, publish } from "../src/build/build";
 import { runDeployTarget } from "../src/build/deploy";
 import { emitRouteTypes } from "../src/build/manifest";
@@ -311,7 +311,7 @@ export default {
   });
 
   test("custom unhashed og.path outside assetPrefix is NOT in hashedAssets; CSS fast-path updates hashedAssets without prefix scanning", async () => {
-    const dir = realpathSync(makeTemp("bj-iso-registry-"));
+    const dir = realpathSync.native(makeTemp("bj-iso-registry-"));
     symlinkSync(join(REPO, "node_modules"), join(dir, "node_modules"));
     writeFileSync(join(dir, "style.css"), "body { color: #111; }");
     writeFileSync(

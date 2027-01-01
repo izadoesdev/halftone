@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rmSafe } from "./_platform";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
@@ -13,7 +13,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.rules-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 type Get = (path: string, init?: RequestInit) => Promise<Response>;
 async function onBothServers(check: (get: Get, isDev: boolean) => Promise<void>) {
@@ -839,7 +839,7 @@ test("unauthorized (401) and forbidden (403) symbols work in render, action, and
       expect((await fetch(new URL("/403.html", server.url))).status).toBe(404);
     }
   } finally {
-    await rm(customRoot, { force: true, recursive: true });
+    await rmSafe(customRoot);
   }
 });
 
@@ -1065,7 +1065,7 @@ test("assetPrefix, allowedDevOrigins, maxRequestBodySize, and zero production so
     expect(cssMatch).toBeTruthy();
     expect(await Bun.file(cdnRoot + "/dist" + cssMatch![1]).exists()).toBe(true);
   } finally {
-    await rm(cdnRoot, { force: true, recursive: true });
+    await rmSafe(cdnRoot);
   }
 });
 

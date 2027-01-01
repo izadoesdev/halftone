@@ -13,6 +13,7 @@ import {
   writeProject,
   type ProjectFiles,
 } from "./security/helpers";
+import { scanFiles } from "./_platform";
 
 const CLI = resolve(import.meta.dir, "../src/cli.ts");
 const EDITS_PER_SEED = Number(Bun.env.BLOODJET_EDITS ?? 10);
@@ -211,7 +212,7 @@ function readOutput(root: string, target: string | null): Map<string, string> {
   const targetFiles = { docker: [".bloodjet/docker/**"], vercel: [".vercel/output/**"] }[target ?? ""] ?? [];
   // One pattern at a time: a scan finds nothing for alternatives that contain a slash.
   const paths = ["dist/**", ".bloodjet/*.d.ts", ...targetFiles].flatMap((pattern) => [
-    ...new Bun.Glob(pattern).scanSync({ cwd: root, dot: true }),
+    ...scanFiles(pattern, { cwd: root, dot: true }),
   ]);
   // The key of the build is random, so a clean build has another one.
   const withoutKey = (text: string) => text.replace(/"buildKey":"[^"]+"/, "");

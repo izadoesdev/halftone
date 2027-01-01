@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { rmSafeSync } from "./_platform";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { h, type ComponentChildren } from "preact";
@@ -26,7 +27,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
-  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  while (tempDirs.length) rmSafeSync(tempDirs.pop()!);
 });
 
 describe("Battery, content, and SEO edge cases", () => {

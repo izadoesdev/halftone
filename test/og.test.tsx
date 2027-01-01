@@ -1,9 +1,9 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
-import { linkDir } from "./_platform";
+import { linkDir, rmSafeSync, scanFiles } from "./_platform";
 import { mulberry32, pick, testSeeds } from "./security/helpers";
 import { compile, publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
@@ -191,7 +191,7 @@ describe("og: renderOg, formats, debug, strictCss, glyphs, SSRF & peer checks", 
         } as never),
       ).rejects.toThrow(/remoteOrigins/);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 });
@@ -599,7 +599,7 @@ export default site;
       expect(pngBytes[0]).toBe(0x89);
       expect(pngDims(pngBytes)).toEqual({ width: 600, height: 315 });
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 
@@ -707,7 +707,7 @@ export default site;
       const verified = await verifyOgUrl<{ params: Record<string, string> }>(cachedOg![1]!, SECRET_A);
       expect(verified?.params).toEqual({ id: "42" });
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 
@@ -760,7 +760,7 @@ export default {
         }
         expect(Math.min(seen.pictures, seen.guarded)).toBeGreaterThan(0);
       } finally {
-        rmSync(root, { recursive: true, force: true });
+        rmSafeSync(root);
       }
     },
     30_000,
@@ -839,7 +839,7 @@ export default {
       expect(await open(await token("/admin/deals/1/", "/admin/deals/[id]/"))).toBe(404);
     } finally {
       server?.stop(true);
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 
@@ -878,7 +878,7 @@ export default {
       };
       expect(await build(true)).not.toEqual(await build(false));
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 
@@ -899,7 +899,7 @@ export default {
       const routes = await serverRoutes(root);
       expect(routes.map((r) => r.path)).toEqual(["/", "/index.md"]);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 });
@@ -1104,7 +1104,7 @@ export default site;
       expect(routeWarns[0]).toContain("site.og.fonts");
     } finally {
       console.warn = origWarn;
-      rmSync(root, { recursive: true, force: true });
+      rmSafeSync(root);
     }
   });
 });
@@ -1169,8 +1169,8 @@ test("og: Site.og works with zero font config and automatically inherits Site.fo
       expect(files2.get(ogKey2!)!.size).toBeGreaterThan(2000);
     }
   } finally {
-    rmSync(root1, { recursive: true, force: true });
-    rmSync(root2, { recursive: true, force: true });
+    rmSafeSync(root1);
+    rmSafeSync(root2);
   }
 });
 
@@ -1201,7 +1201,7 @@ test("the image of a page is drawn with the fonts of that page", async () => {
     expect(ofPage).toBe(await imageOf("fonts: [card],", ""));
     expect(ofPage).not.toBe(await imageOf("", ""));
   } finally {
-    for (const root of roots) rmSync(root, { recursive: true, force: true });
+    for (const root of roots) rmSafeSync(root);
   }
 });
 
@@ -1228,7 +1228,7 @@ test("an image follows the content of its font file, not only the path", async (
     await expect(imageWith("no font")).rejects.toThrow();
     expect(await imageWith(hanken)).toBe(image);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 
@@ -1250,7 +1250,7 @@ test("a font that can't be read once doesn't stop the images of that page until 
     await Bun.write(join(root, "late.woff2"), Bun.file(resolve(import.meta.dir, "../example/public/hanken.woff2")));
     expect((await GET(new Request(url))).status).toBe(200);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 
@@ -1330,7 +1330,7 @@ test("a card shows only pictures that the site publishes, wherever its server ru
     const { issues } = await auditSite(root);
     expect(issues.map(({ detail }) => detail).join("\n")).toContain('The card of /lost/: "./lost.png" isn\'t shown.');
 
-    const dist = [...new Bun.Glob("**/*").scanSync({ cwd: join(root, "dist"), dot: true })];
+    const dist = scanFiles("**/*", { cwd: join(root, "dist"), dot: true });
     const files = new Map(dist.map((name) => [`/${name}`, Bun.file(join(root, "dist", name)) as Blob]));
     const { rawSite: site } = await loadSite(root);
     using onDisk = await start(root, 0);
@@ -1370,7 +1370,7 @@ test("a card shows only pictures that the site publishes, wherever its server ru
     const told = warn.mock.calls.flat().join("\n");
     expect(told).toMatch(/The card of \/\[id\]\/: "\.\/private\/a\.png" isn't shown\..*write "\/a\.png"/);
   } finally {
-    rmSync(folder, { recursive: true, force: true });
+    rmSafeSync(folder);
   }
 }, 30_000);
 
@@ -1426,7 +1426,7 @@ test("a renderer that cannot load skips automatic cards and fails requested ones
     expect(requested.code).not.toBe(0);
     expect(requested.err).toContain("could not load on unknown-");
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 
@@ -1463,7 +1463,7 @@ test("createSiteOgBuilder emits disk-backed BunFiles from cache and coalesces id
     const [, warmFile] = [...files2.entries()].find(([k]) => k.includes("/og-"))!;
     expect("name" in warmFile && typeof (warmFile as { name?: string }).name === "string").toBe(true);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 
@@ -1498,7 +1498,7 @@ test("OG build survives read-only .bloodjet-cache/og, serves dist/ after cache d
     // 2. Normal writable publish() populates .bloodjet-cache/og, then deleting .bloodjet-cache leaves dist/ intact & servable.
     await publish(root, { json: true });
     expect(readdirSync(ogCacheDir).length).toBeGreaterThanOrEqual(1);
-    rmSync(join(root, ".bloodjet-cache"), { recursive: true, force: true });
+    rmSafeSync(join(root, ".bloodjet-cache"));
     using srv = await start(root, 0);
     const res = await fetch(new URL(ogUrl!, srv.url));
     expect(res.status).toBe(200);
@@ -1509,13 +1509,13 @@ test("OG build survives read-only .bloodjet-cache/og, serves dist/ after cache d
     const compiled = await compile(root);
     const ogFile = compiled.get(ogUrl!)!;
     expect(ogFile).toBeDefined();
-    rmSync(join(root, ".bloodjet-cache"), { recursive: true, force: true });
+    rmSafeSync(join(root, ".bloodjet-cache"));
     await expect(ogFile.bytes()).rejects.toThrow();
   } finally {
     try {
       chmodSync(ogCacheDir, 0o755);
     } catch {}
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 
@@ -1557,7 +1557,7 @@ test("a page with a personal part is served with the picture that the build gave
     }
     expect(new Set([...pictures, pictureIn(await (await fetch(server.url)).text())]).size).toBe(3);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });
 
@@ -1601,6 +1601,6 @@ test("a card can't read who asks for it first, in its function and in a componen
       expect(told).toContain(`An og image is drawn once for everybody, so it can't use ${what}`);
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSafeSync(root);
   }
 });

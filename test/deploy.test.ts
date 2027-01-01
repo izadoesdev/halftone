@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, statSync, readFileSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve } from "../src/core/paths";
 import { publish } from "../src/build/build";
 import { runDeployTarget } from "../src/build/deploy";
 import { auditSite } from "../src/check/check";
@@ -11,7 +11,7 @@ import { dev } from "../src/dev/server";
 import { mapPool } from "../src/core/constants";
 import { loadSite } from "../src/site/load";
 import { createFunction, start } from "../src/server/serve";
-import { rmSafe, skipIfNoUnixSignals } from "./_platform";
+import { LOADED_MODULES, rmSafe, scanFiles, skipIfNoUnixSignals } from "./_platform";
 import { createVercelSimulator, rawHttpRequest } from "./security/helpers";
 
 const temps: string[] = [];
@@ -227,7 +227,7 @@ const REFUSED: [target: string, reason: RegExp, files: Record<string, string>][]
 
 test.each(REFUSED)("a site that --target %s can't run leaves dist/ as it was", async (target, reason, files) => {
   const readDist = async (dir: string) => {
-    const names = [...new Bun.Glob("**/*").scanSync({ cwd: resolve(dir, "dist"), dot: true })].sort();
+    const names = scanFiles("**/*", { cwd: resolve(dir, "dist"), dot: true }).sort();
     return Promise.all(names.map(async (name) => [name, await Bun.file(resolve(dir, "dist", name)).text()]));
   };
   const dir = await makeSite({ "site.tsx": `export default { pages: [{ path: "/", body: <main>Old</main> }] };` });
@@ -327,7 +327,7 @@ test.each([
     const output = resolve(dir, ".vercel/output");
     const vercel = await createVercelSimulator(output);
     await using server = await start(dir, 0);
-    const files = [...new Bun.Glob("**/*").scanSync({ cwd: resolve(output, "static"), dot: true })];
+    const files = scanFiles("**/*", { cwd: resolve(output, "static"), dot: true });
     expect(files.length).toBeGreaterThan(10);
     let compared = 0;
     for (const file of files) {
@@ -447,7 +447,7 @@ test("a static host that reads _headers protects files like the Bun server, and 
   await using server = await start(dir, 0);
   const addresses = ["/", "/about/", "/plain.html", "/icon.svg", "/about.md", "/llms.txt"];
   const escaped = ["/icon.svg", "/about.md"].flatMap(escapedEndings);
-  const script = [...new Bun.Glob("_bloodjet/*.js").scanSync({ cwd: resolve(dir, "dist") })][0]!;
+  const script = scanFiles("_bloodjet/*.js", { cwd: resolve(dir, "dist") })[0]!;
   for (const address of [...addresses, ...escaped, `/${script}`]) {
     const own = await fetch(server.url.origin + address);
     expect(own.status, address).toBe(200);
@@ -1175,7 +1175,7 @@ test.each(["static", "server", "docker", "binary", "vercel"] as const)(
       const bodies = await Promise.all(addresses.map(async (address) => (await site.get(address)).text()));
       expect(bodies.sort()).toEqual(["font", "island", "sound", "video"]);
     }
-    for (const file of new Bun.Glob("**/*").scanSync({ cwd: resolve(dir, "dist"), absolute: true }))
+    for (const file of scanFiles("**/*", { cwd: resolve(dir, "dist"), absolute: true }))
       expect(readFileSync(file, "utf8"), file).not.toContain(secret);
   },
   45_000,
@@ -1277,7 +1277,7 @@ test("a browser bundle publishes no file of the site that an import may not publ
   for (const name of ["static", "late", "exported"]) {
     const dir = await site(plain[name]!("./data/s.mp4"), "s.mp4", pick(Object.keys(uses)));
     await publish(dir, { json: true });
-    expect([...new Bun.Glob("**/*.mp4").scanSync(resolve(dir, "dist"))], name).toHaveLength(1);
+    expect(scanFiles("**/*.mp4", resolve(dir, "dist")), name).toHaveLength(1);
   }
   // A package may bring files of its own.
   const dir = await site(`export { default as file } from "shapes";`, "s.pem", pick(Object.keys(uses)));
@@ -1345,7 +1345,7 @@ test("browser code never puts a file of the site online as it is, whatever Bun m
     )
       return;
     built++;
-    const files = [...new Bun.Glob("**/*").scanSync(join(dir, "dist"))];
+    const files = scanFiles("**/*", join(dir, "dist"));
     expect(
       files.filter((path) => !onlyCode(path)),
       `${kind} ${way}`,
@@ -1377,7 +1377,7 @@ test("what browser code imports as text, bytes or a data: address is in its scri
     for (const uses of ["LIMIT", "all"]) {
       const dir = await makeSite(box(uses, extension));
       await publish(dir, { json: true });
-      const files = [...new Bun.Glob("**/*").scanSync(join(dir, "dist"))];
+      const files = scanFiles("**/*", join(dir, "dist"));
       expect(files.filter((path) => /\.(?:csv|bin|svg|pem)$/.test(path))).toEqual([]);
       const scripts = await Promise.all(
         files.filter((path) => path.endsWith(".js")).map((path) => Bun.file(join(dir, "dist", path)).text()),
@@ -1449,9 +1449,7 @@ test("only an import that Bun reads as one without a type publishes its file", a
   for (const [name] of Object.entries(plain))
     await cp(resolve(import.meta.dir, "../templates/mark.png"), resolve(dir, `lib/${name}.png`));
   await publish(dir, { json: true, target: "docker" });
-  const published = [...new Bun.Glob("**/*").scanSync(resolve(dir, "dist"))].filter((name) =>
-    /-[0-9a-f]{20}\.png$/.test(name),
-  );
+  const published = scanFiles("**/*", resolve(dir, "dist")).filter((name) => /-[0-9a-f]{20}\.png$/.test(name));
   expect(published.map((name) => name.replace(/.*\/(\w+)-.*/, "$1")).sort()).toEqual(Object.keys(plain).sort());
   await using project = await runDeployed("server", dir);
   await using bundle = await runDeployed("docker", dir);
@@ -1666,15 +1664,15 @@ test("zero-downtime builds retain previous hashed assets, health flips to 503 on
     } satisfies Site;`,
   });
   await publish(dir, { json: true });
-  const css1 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0]!.replaceAll("\\", "/");
+  const css1 = scanFiles("_bloodjet/*.css", { cwd: resolve(dir, "dist") })[0]!.replaceAll("\\", "/");
 
   await Bun.write(resolve(dir, "style.css"), "body{color:green}");
   await publish(dir, { json: true });
-  const css2 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0]!.replaceAll("\\", "/");
+  const css2 = scanFiles("_bloodjet/*.css", { cwd: resolve(dir, "dist") })[0]!.replaceAll("\\", "/");
 
   await Bun.write(resolve(dir, "style.css"), "body{color:blue}");
   await publish(dir, { json: true });
-  const css3 = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: resolve(dir, "dist") })][0]!.replaceAll("\\", "/");
+  const css3 = scanFiles("_bloodjet/*.css", { cwd: resolve(dir, "dist") })[0]!.replaceAll("\\", "/");
 
   using server = await start(dir, 0);
   for (const oldCss of [css1, css2]) {
@@ -1691,7 +1689,7 @@ test("zero-downtime builds retain previous hashed assets, health flips to 503 on
       "-e",
       `import { publish } from "./src/build/build.tsx";
        await publish(${JSON.stringify(dir)}, { json: true });
-       if (Object.keys(require.cache).some((k) => k.endsWith("/src/build/deploy.ts"))) process.exit(42);`,
+       if (${LOADED_MODULES}.some((k) => k.endsWith("/src/build/deploy.ts"))) process.exit(42);`,
     ],
     { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe" },
   );
@@ -1749,14 +1747,14 @@ test("what middleware guarded stays guarded when its address becomes one for ass
     });
     await publish(dir, { json: true });
     expect(await Bun.file(join(dir, "dist", address!)).text(), what).toContain(secret);
-    const [style] = new Bun.Glob("_bloodjet/*.css").scanSync(join(dir, "dist"));
-    await rm(join(dir, "public"), { recursive: true, force: true });
+    const [style] = scanFiles("_bloodjet/*.css", join(dir, "dist"));
+    await rmSafe(join(dir, "public"));
     // As a version of Bloodjet left it that kept everything under the prefix.
     await Bun.write(join(dir, ".data/assets/old.txt"), secret);
     await Bun.write(join(dir, "style.css"), "body{color:green}");
     await Bun.write(join(dir, "site.tsx"), site("", `assetPrefix: "${prefix}",`));
     await publish(dir, { json: true });
-    const kept = [...new Bun.Glob("**/*").scanSync(join(dir, ".data/replaced-assets"))];
+    const kept = scanFiles("**/*", join(dir, ".data/replaced-assets"));
     expect(kept, what).toEqual([style!]);
     using server = await start(dir, 0);
     for (const path of [address!, `${prefix}old.txt`, "/old.txt"]) {
@@ -2016,7 +2014,7 @@ test("a blog in Markdown works on every target with a server, which gets what th
   });
   // Pictures and downloads are in the public files, under their addresses, so a server needs only the text.
   const shipped = ["gehéim.md", "next.md", "trip/index.md"];
-  const filesIn = (folder: string) => [...new Bun.Glob("**/*").scanSync({ cwd: resolve(dir, folder), dot: true })];
+  const filesIn = (folder: string) => scanFiles("**/*", { cwd: resolve(dir, folder), dot: true });
   const outputs = {
     server: ["dist", ""],
     docker: ["dist", ".bloodjet/docker/_content"],

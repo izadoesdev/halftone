@@ -747,9 +747,9 @@ export default {
       const wsGot: number[] = [];
       const client = connect(`ws://127.0.0.1:${srv.port}/_bloodjet/rt`, { maxDelayMs: 60 });
       client.join<{ n: number }>("memrace:1", { onMessage: (d) => wsGot.push(d.n) });
-      await Bun.sleep(80);
+      while (!ch.subscribers({ id: "1" })) await Bun.sleep(5);
       await ch.publish({ id: "1" }, { n: 1 });
-      await Bun.sleep(80);
+      while (!wsGot.length) await Bun.sleep(5);
       expect(wsGot).toEqual([1]);
 
       // Drop socket, publish missed 2,3, then reconnect while 4..8 fire concurrently across join/replay ticks
@@ -855,9 +855,9 @@ export default {
       const stormGot: number[] = [];
       const client = connect(`ws://127.0.0.1:${srv.port}/_bloodjet/rt`, { maxDelayMs: 80 });
       client.join<{ n: number }>("race:2", { onMessage: (d) => stormGot.push(d.n) });
-      await Bun.sleep(100);
+      while (!ch.subscribers({ id: "2" })) await Bun.sleep(5);
       await ch.publish({ id: "2" }, { n: 1 });
-      await Bun.sleep(80);
+      while (!stormGot.length) await Bun.sleep(5);
       expect(stormGot).toEqual([1]);
 
       // Drop client, publish 2..5 while offline, then reconnect while 6..12 publish concurrently!
@@ -950,9 +950,9 @@ export default {
         onMessage: (d) => gotA.push(d.n),
         onResync: () => resyncA++,
       });
-      await Bun.sleep(80);
+      while (!A.ch.subscribers({ k: "1" })) await Bun.sleep(5);
       await A.ch.publish({ k: "1" }, { n: 1 });
-      await Bun.sleep(80);
+      while (!gotA.length) await Bun.sleep(5);
       expect(gotA).toEqual([1]);
 
       // Drop Node A's client -> Node A unsubscribes from Redis Pub/Sub while keeping ring=[1]!
@@ -1082,7 +1082,7 @@ describe("Review regressions: maxSubscriptions burst, delayed-Redis join/leave/r
       for (let i = 0; i < 15; i++) {
         c.ws.send(JSON.stringify({ t: "j", c: `lim:${i}` }));
       }
-      await Bun.sleep(150);
+      while (c.oks.length + c.errs.length < 15) await Bun.sleep(5);
       expect(c.oks.length).toBe(5);
       expect(c.errs.filter((e) => e.code === "too_many_channels").length).toBe(10);
       c.ws.close();
@@ -1190,7 +1190,7 @@ describe("Review regressions: maxSubscriptions burst, delayed-Redis join/leave/r
       {
         const w = await openRawWs(A.srv.port!);
         for (let i = 0; i < 15; i++) w.ws.send(JSON.stringify({ t: "j", c: `g:lim${i}` }));
-        await Bun.sleep(250);
+        while (w.oks.length + w.errs.length < 15) await Bun.sleep(5);
         expect(w.oks.length).toBe(5);
         expect(w.errs.filter((e) => e.code === "too_many_channels").length).toBe(10);
         w.ws.close();

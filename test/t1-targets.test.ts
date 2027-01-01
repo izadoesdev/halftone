@@ -16,7 +16,7 @@ import {
   type WireRequest,
   withoutFormSignature,
 } from "./security/helpers";
-import { bunOnVercel, hasPinnedBlood, linkDirSync, withoutRandomNames } from "./_platform";
+import { bunOnVercel, IS_WIN, hasPinnedBlood, linkDirSync, withoutRandomNames, scanFiles } from "./_platform";
 
 /**
  * Every site is built once and served by each target in its own process, so all answer real HTTP. The last is `start`
@@ -611,16 +611,14 @@ describe.each(Object.keys(SITES))("every target answers alike and keeps its prom
     const { buildKey } = await Bun.file(join(root, "dist/.bloodjet")).json();
     expect(buildKey.length).toBeGreaterThan(20);
 
-    const files = [...new Bun.Glob("**/*").scanSync({ cwd: root, dot: true })].filter(
-      (file) => !file.startsWith("node_modules/"),
-    );
+    const files = scanFiles("**/*", { cwd: root, dot: true }).filter((file) => !file.startsWith("node_modules/"));
     const holders: string[] = [];
     for (const file of files) if ((await Bun.file(join(root, file)).text()).includes(buildKey)) holders.push(file);
     expect(holders.sort()).toEqual([
       ".bloodjet-cache/build/build-key.json",
       ".bloodjet/docker/dist/.bloodjet",
       ".vercel/output/functions/index.func/_dist/.bloodjet",
-      "app",
+      IS_WIN ? "app.exe" : "app",
       "dist/.bloodjet",
     ]);
 
@@ -1611,9 +1609,7 @@ describe("a page is guarded however its address is spelled", () => {
     const root = await mkProject("t1-spelling", FILES_IN_EVERY_SPELLING);
     const servers = await serveEverywhere(root, { targets: [...TARGETS, "dev"], binaryIn: "routes" });
     try {
-      const built = [...new Bun.Glob("**/*").scanSync({ cwd: join(root, "dist"), dot: true })].map(
-        (file) => `/${file}`,
-      );
+      const built = scanFiles("**/*", { cwd: join(root, "dist"), dot: true }).map((file) => `/${file}`);
       const spellings = GUARDED.flatMap((path) => [path, path.normalize("NFD"), path.replace(/\/$/, ".md")]);
       const asked = [...new Set([...built, ...spellings, "/"].map((path) => encodeURI(path)))];
       const ask = (server: Server, path: string, headers: Record<string, string> = {}) =>

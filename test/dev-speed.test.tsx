@@ -1,21 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-  symlinkSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, symlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { compile } from "../src/build/build";
 import { devSite } from "../src/dev/site";
 import { liveReload } from "../src/client/live-reload";
 import { dev } from "../src/dev/server";
 import { launchChrome } from "./_chrome";
-import { CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
+import { CHROMIUM_BIN, rmSafeSync, skipIfNoChromium } from "./_platform";
 import { createDashboardFixture } from "./fixtures/dashboard-200";
 
 const tmpDirs: string[] = [];
@@ -27,7 +18,7 @@ function makeTmp(prefix: string) {
 }
 
 afterEach(() => {
-  while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) rmSafeSync(tmpDirs.pop()!);
 });
 
 const hasNoChromium = () => skipIfNoChromium("the dev server in a browser");

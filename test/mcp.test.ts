@@ -1,6 +1,6 @@
 import { z } from "zod";
+import { rmSafe } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { createMcpHandler, defineTool, MCP_PROTOCOL_VERSION, pageResources } from "../src/batteries/mcp";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
@@ -11,7 +11,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 function mcpPost(
   url: string,

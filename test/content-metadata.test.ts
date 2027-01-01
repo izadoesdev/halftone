@@ -8,7 +8,7 @@ import { createI18n } from "../src/batteries/i18n";
 import { resolveMetadata } from "../src/seo/head";
 import { start } from "../src/server/serve";
 import { launchChrome } from "./_chrome";
-import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
+import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, scanFiles } from "./_platform";
 
 const root = resolve("test", `.content-meta-${Bun.randomUUIDv7()}`);
 const srcPath = (p: string) => resolve(p).replaceAll("\\", "/");
@@ -604,7 +604,7 @@ test("HTML from somebody else can't make a file of the project the social image,
   expect(await imageOf("/hidden/")).toBeUndefined();
   expect(await imageOf("/own/")).toMatch(/^https:\/\/launch\.example\/_bloodjet\/own-\w+\.png$/);
   expect(await imageOf("/shared/")).toBe("https://launch.example/shared.png");
-  expect([...new Bun.Glob("**/*.png").scanSync(join(dir, "dist"))]).toHaveLength(2);
+  expect(scanFiles("**/*.png", join(dir, "dist"))).toHaveLength(2);
 });
 
 describe("live home social image uses only its own static body without running render() and stays deterministic", () => {

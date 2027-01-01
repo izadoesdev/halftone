@@ -140,7 +140,7 @@ export default {
           await chrome.close();
         }
       } finally {
-        rmSafe(dir);
+        await rmSafe(dir);
       }
     },
     45_000,
@@ -179,7 +179,7 @@ export default {
       expect(html).toContain('data-props="{&quot;initial&quot;:2}"');
       expect(html).not.toContain("Tab One\x22");
     } finally {
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 
@@ -197,7 +197,7 @@ export default { pages: [{ path: "/", meta: { title: "S" }, body: <main><h1>S</h
     try {
       await expect(compile(badTs)).rejects.toThrow(/actions\.ts:1.*use server.*page\.actions.*api\//);
     } finally {
-      rmSafe(badTs);
+      await rmSafe(badTs);
     }
 
     const badTsx = mkSite({
@@ -212,7 +212,7 @@ export default { pages: [{ path: "/", meta: { title: "S" }, body: <main><Save />
     try {
       await expect(compile(badTsx)).rejects.toThrow(/form-act.tsx:1.*use server.*page.actions/);
     } finally {
-      rmSafe(badTsx);
+      await rmSafe(badTsx);
     }
 
     // Comment or string mentioning "use server" must NOT fail!
@@ -230,7 +230,7 @@ export default { pages: [{ path: "/", meta: { title: "Ok" }, body: <main><Note /
       const files = await compile(ok);
       expect(await files.get("/index.html")!.text()).toContain("use server");
     } finally {
-      rmSafe(ok);
+      await rmSafe(ok);
     }
   });
 
@@ -265,7 +265,7 @@ export default {
       expect(allCss).toContain("badge-mark");
     } finally {
       delete (globalThis as unknown as Record<string, unknown>)[sideKey];
-      rmSafe(dir);
+      await rmSafe(dir);
     }
   });
 });

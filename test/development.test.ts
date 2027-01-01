@@ -1,19 +1,20 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rmSafe } from "./_platform";
 import { compile } from "../src/build/build";
 import { publish } from "../src/build/publish";
 import { dev } from "../src/dev/server";
+import { resolve } from "../src/core/paths";
 import { createAppHandler, start } from "../src/server/serve";
 import { useDataFolder } from "./_data-folder";
 
 useDataFolder();
 
+const src = resolve(import.meta.dir, "../src");
 const root = `${import.meta.dir}/.development-${Bun.randomUUIDv7()}`;
 const { NODE_ENV, UPLOAD_SECRET } = Bun.env;
 
 beforeAll(async () => {
   delete Bun.env.UPLOAD_SECRET;
-  const src = `${import.meta.dir}/../src`;
   await Bun.write(
     `${root}/site.tsx`,
     `import { actions, formAction } from "${src}/batteries/forms";
@@ -47,7 +48,7 @@ afterAll(async () => {
     if (value === undefined) delete Bun.env[name];
     else Bun.env[name] = value;
   }
-  await rm(root, { recursive: true, force: true });
+  await rmSafe(root);
 });
 
 /** What a visitor gets to see where an author would be told about a mistake. */
@@ -122,13 +123,13 @@ test("a missing word stops the build, whatever NODE_ENV says", async () => {
   const site = `${root}-build`;
   await Bun.write(
     `${site}/site.tsx`,
-    `import { createTranslator } from "${import.meta.dir}/../src/batteries/i18n";
+    `import { createTranslator } from "${src}/batteries/i18n";
 const Title = () => <h1>{createTranslator("en", {} as Record<string, string>)("missing.word")}</h1>;
 export default { pages: [{ path: "/", meta: { title: "Home" }, body: <Title /> }] };`,
   );
   try {
     await expect(publish(site, { json: true })).rejects.toThrow('Missing "missing.word" in "en"');
   } finally {
-    await rm(site, { recursive: true, force: true });
+    await rmSafe(site);
   }
 });

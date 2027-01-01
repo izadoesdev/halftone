@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { rmSafeSync } from "./_platform";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { compile, publish } from "../src/build/build";
@@ -11,7 +12,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
 const tmpDirs: string[] = [];
 
 afterAll(() => {
-  for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
+  for (const d of tmpDirs) rmSafeSync(d);
 });
 
 function makeSite(files: Record<string, string>): string {
@@ -48,7 +49,7 @@ function makeSite(files: Record<string, string>): string {
 async function buildDisk(root: string) {
   const files = await compile(root);
   const dist = join(root, "dist");
-  rmSync(dist, { recursive: true, force: true });
+  rmSafeSync(dist);
   for (const [rel, blob] of files) {
     const out = join(dist, rel);
     mkdirSync(dirname(out), { recursive: true });

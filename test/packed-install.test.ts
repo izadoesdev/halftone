@@ -6,13 +6,13 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { needFreshDist, rmSafeSync, scanFiles } from "./_platform";
 
 const MAX_INSTALLED_BYTES = 3_730_000;
 
@@ -32,7 +32,7 @@ function makeDir(prefix: string) {
 }
 
 afterAll(() => {
-  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  for (const dir of tempDirs) rmSafeSync(dir);
 });
 
 function walkSource(dir: string): string[] {
@@ -46,12 +46,16 @@ function walkSource(dir: string): string[] {
 }
 
 function packTarball(): string {
+  needFreshDist();
   const packDir = makeDir("bj-pack-");
-  const pack = Bun.spawnSync([process.execPath, "pm", "pack", "--destination", packDir, "--quiet"], {
-    cwd: repoRoot,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const pack = Bun.spawnSync(
+    [process.execPath, "pm", "pack", "--ignore-scripts", "--destination", packDir, "--quiet"],
+    {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
   if (pack.exitCode !== 0) {
     throw new Error(`bun pm pack failed: ${pack.stderr.toString()}\n${pack.stdout.toString()}`);
   }
@@ -167,7 +171,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   );
   const production = runCmd([process.execPath, "install", "--production"], productionDir);
   expect(production.exitCode, production.stderr.toString()).toBe(0);
-  const installed = [...new Bun.Glob("**/*").scanSync({ cwd: join(productionDir, "node_modules"), dot: true })];
+  const installed = scanFiles("**/*", { cwd: join(productionDir, "node_modules"), dot: true });
   const installedBytes = installed.reduce(
     (sum, name) => sum + statSync(join(productionDir, "node_modules", name)).size,
     0,
@@ -186,7 +190,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   );
   expect(stackProbe.exitCode, stackProbe.stderr.toString()).toBe(0);
   expect(stackProbe.stderr.toString()).not.toContain("InvalidSourceMap");
-  expect(stackProbe.stdout.toString()).toMatch(/src\/index\.tsx:\d+:\d+/);
+  expect(stackProbe.stdout.toString()).toMatch(/src[\\/]index\.tsx:\d+:\d+/);
 
   // 2. Scaffold starter via packed `bloodjet init`, install from tarball, and run check/build/dev/start.
   const starterDir = join(base, "starter");
@@ -271,7 +275,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   }
   const apart = runCmd([...starterCli, "build"], mixedDir);
   expect(apart.exitCode, apart.stderr.toString()).toBe(0);
-  for (const name of new Bun.Glob("dist/_bloodjet/**/*").scanSync({ cwd: mixedDir }))
+  for (const name of scanFiles("dist/_bloodjet/**/*", { cwd: mixedDir }))
     expect(readFileSync(join(mixedDir, name), "utf8"), name).not.toContain("PACKED_KEY");
 
   // Project opened through a symlink (POSIX) must build cleanly without loading two copies of Preact

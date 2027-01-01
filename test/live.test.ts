@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { rmSafe } from "./_platform";
+import { rmSafe, scanFiles } from "./_platform";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
@@ -71,7 +71,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     }
     expect(await (await get("/sitemap.xml")).text()).not.toContain("city");
   });
-  const files = [...new Bun.Glob("dist/**").scanSync({ cwd: root })];
+  const files = scanFiles("dist/**", { cwd: root });
   expect(files).toContain("dist/shows/new/index.html");
   expect(files.filter((file) => file.includes("city"))).toEqual([]);
 });
@@ -722,7 +722,7 @@ test("bloodjet init scaffolds a buildable site and refuses non-empty directories
     });
     expect(cliBuild.exitCode).toBe(0);
   } finally {
-    await rm(plain, { force: true, recursive: true });
+    await rmSafe(plain);
   }
   using server = await start(target, 0);
   const home = await (await fetch(server.url)).text();

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publish } from "../src/build/build";
@@ -19,6 +19,7 @@ import {
   submitIndexNow,
 } from "../src/seo/seo-entry";
 import { resolveConfig } from "../src/routing/rules";
+import { LOADED_MODULES, rmSafe } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -26,7 +27,7 @@ const write = (path: string, body: string) => Bun.write(root + "/" + path, body)
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 test("sitemaps emit true lastmod, dynamic params, images, hreflang, omit noindex/errors, and split cleanly", async () => {
   await write(
@@ -214,7 +215,7 @@ test("a sitemap with no entry, one or several is read, and an index of one file 
       ),
     ).toEqual(["https://a.test/only"]);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await rmSafe(dir);
   }
 });
 
@@ -319,7 +320,7 @@ test("sites without feeds or indexnow never load src/feeds.ts or src/indexnow.ts
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/seo/feeds.ts") || k.endsWith("src/seo/indexnow.ts")).map((k) => k.split("src/").pop())));`,
+       console.log(JSON.stringify(${LOADED_MODULES}.filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/seo/feeds.ts") || k.endsWith("src/seo/indexnow.ts")).map((k) => k.split("src/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

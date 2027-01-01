@@ -8,7 +8,7 @@ import { createRouteMatcher, href } from "../src/routing/route-match";
 import { compileFileRoutes } from "../src/routing/routes";
 import { start } from "../src/server/serve";
 import { launchChrome } from "./_chrome";
-import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
+import { CHROMIUM_BIN, rmSafe, skipIfNoChromium, skipIfNoSymlinks, LOADED_MODULES } from "./_platform";
 
 const CHROMIUM = !skipIfNoChromium("islands of file routes") ? CHROMIUM_BIN : undefined;
 
@@ -88,7 +88,7 @@ test("static-only routes/ site never loads src/routes.ts or src/typegen.ts durin
       `import { start } from ${JSON.stringify(import.meta.dir + "/../src/server/serve.ts")};
        using s = await start(${JSON.stringify(root)}, 0);
        const res = await fetch(new URL("/about/", s.url));
-       const loaded = Object.keys(require.cache).filter((k) => /\\/src\\/(?:routes|typegen)\\.ts$/.test(k));
+       const loaded = ${LOADED_MODULES}.filter((k) => /\\/src\\/(?:routes|typegen)\\.ts$/.test(k));
        console.log(JSON.stringify({ status: res.status, loaded }));`,
     ],
     { stdout: "pipe", stderr: "pipe" },

@@ -6,7 +6,7 @@ import { auditSite } from "../src/check/check";
 import { auditSiteBrowser } from "../src/check/check-browser";
 import { dev } from "../src/dev/server";
 import { findChrome } from "./_chrome";
-import { rmSafe, skipIfNoChromium } from "./_platform";
+import { rmSafe, skipIfNoChromium, scanFiles } from "./_platform";
 
 // The check itself also finds Chrome where macOS and Windows keep it.
 const HAS_CHROME = Boolean(findChrome()) || !skipIfNoChromium("bloodjet check in a browser");
@@ -549,7 +549,7 @@ test.skipIf(!HAS_CHROME)(
         return JSON.parse(out.result.content[0].text);
       };
       const project = () =>
-        [...new Bun.Glob("**/*").scanSync({ cwd: root, dot: true })]
+        scanFiles("**/*", { cwd: root, dot: true })
           .filter((file) => !/^(?:node_modules|\.bloodjet-cache)\//.test(file))
           .map((file) => `${file} ${statSync(join(root, file)).mtimeMs}`)
           .sort();

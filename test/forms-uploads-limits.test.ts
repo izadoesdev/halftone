@@ -1,6 +1,7 @@
 import { z } from "zod";
+import { rmSafeSync } from "./_platform";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { h } from "preact";
@@ -33,7 +34,7 @@ const mkTemp = (prefix: string) => {
 };
 
 afterEach(() => {
-  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  while (tempDirs.length) rmSafeSync(tempDirs.pop()!);
 });
 
 const mkCtx = (): Context =>
@@ -726,7 +727,7 @@ export default {
       expect(bob1.status).toBe(200);
       expect(await bob1.text()).toBe("SAVED:198.51.100.20");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   });
 });

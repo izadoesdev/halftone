@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { rmSafeSync } from "./_platform";
+import { mkdtempSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
@@ -14,7 +15,7 @@ const tmpDir = (prefix: string) => {
 };
 
 afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSafeSync(dirs.pop()!);
 });
 
 describe("Outbound HTTP: exact-origin allowlist, 3xx refusal, timeout, and strict byte cap", () => {

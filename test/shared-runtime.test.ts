@@ -6,7 +6,7 @@ import sharp from "sharp";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
 import { launchChrome } from "./_chrome";
-import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
+import { CHROMIUM_BIN, linkDirSync, rmSafe, skipIfNoChromium, skipIfNoSymlinks, scanFiles } from "./_platform";
 
 async function makePng(r: number, g: number, b: number) {
   return new Uint8Array(
@@ -17,7 +17,7 @@ async function makePng(r: number, g: number, b: number) {
 }
 
 async function readDist(distDir: string) {
-  const entries = [...new Bun.Glob("**/*").scanSync({ cwd: distDir, dot: true, onlyFiles: true })]
+  const entries = scanFiles("**/*", { cwd: distDir, dot: true, onlyFiles: true })
     .map((p) => p.replaceAll("\\", "/"))
     .sort();
   const out = new Map<string, Uint8Array>();
@@ -77,7 +77,7 @@ export default {
 }
 
 test.skipIf(skipIfNoSymlinks("symlinked site root"))("a symlinked site root keeps its late islands", async () => {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "bj-link-")));
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "bj-link-")));
   const dir = join(base, "site");
   const repo = resolve(import.meta.dir, "..");
   try {

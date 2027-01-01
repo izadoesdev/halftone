@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
@@ -11,7 +11,7 @@ import { start } from "../src/server/serve";
 import { compileAllowedOrigins } from "../src/core/outbound";
 import { addressOf } from "../src/core/site-files";
 import { launchChrome, openPage } from "./_chrome";
-import { skipIfNoChromium } from "./_platform";
+import { LOADED_MODULES, rmSafe, skipIfNoChromium } from "./_platform";
 
 const SECRET = "super-secret-image-signing-key-32bytes!";
 const OTHER_SECRET = "completely-different-signing-key-32bytes!";
@@ -25,7 +25,7 @@ async function tmpDir(prefix = "bj-img-"): Promise<string> {
 }
 
 afterEach(async () => {
-  while (dirs.length) await rm(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) await rmSafe(dirs.pop()!);
 });
 
 async function makePhoto(w = 640, h = 480, r = 210, g = 60, b = 90): Promise<Uint8Array<ArrayBuffer>> {
@@ -867,7 +867,7 @@ describe("End-to-end <Image>: multi-query URLs, quote-safe CDN loader, live SSR,
         `import { start } from ${JSON.stringify(join(import.meta.dir, "../src/server/serve.ts"))};
          using s = await start(${JSON.stringify(root)}, 0);
          await fetch(s.url);
-         console.log(Object.keys(require.cache).filter(k => k.includes("image-route") || k.includes("ssrf")).length);`,
+         console.log(${LOADED_MODULES}.filter(k => k.includes("image-route") || k.includes("ssrf")).length);`,
       ],
       { stdout: "pipe", stderr: "pipe" },
     );

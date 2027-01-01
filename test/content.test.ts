@@ -30,6 +30,7 @@ import { dev } from "../src/dev/server";
 import { devSite } from "../src/dev/site";
 import { start } from "../src/server/serve";
 import { mulberry32 } from "./security/helpers";
+import { IS_WIN, LOADED_MODULES, rmSafe, rmSafeSync, scanFiles } from "./_platform";
 
 let root: string;
 const addressHash = (bytes: Uint8Array) => Bun.CryptoHasher.hash("sha256", bytes, "hex").slice(0, 20);
@@ -44,7 +45,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(root, { force: true, recursive: true });
+  await rmSafe(root);
 });
 
 function makePostSchema(): StandardSchemaV1<
@@ -249,7 +250,7 @@ describe("parseFrontmatter", () => {
       const [entry] = await defineCollection({ dir: join(root, "fine") }).all();
       expect([entry!.data.title, entry!.body]).toEqual(["Plan", "Words é"]);
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await rmSafe(root);
     }
   });
 
@@ -1247,7 +1248,7 @@ export default {
         "-e",
         `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build/build.tsx"))};
 await compile(${JSON.stringify(root)});
-const loaded = Object.keys(require.cache).map((k) => k.replaceAll("\\\\", "/")).filter((k) => k.includes("/src/content/")).map((k) => k.slice(k.lastIndexOf("/") + 1)).sort();
+const loaded = ${LOADED_MODULES}.filter((k) => k.includes("/src/content/")).map((k) => k.slice(k.lastIndexOf("/") + 1)).sort();
 console.log(JSON.stringify(loaded));`,
       ],
       { stdout: "pipe", stderr: "pipe" },
@@ -1272,7 +1273,7 @@ export default { pages: [{ path: "/", meta: { title: "Plain" }, body: <h1>Plain<
         "-e",
         `import { compile } from ${JSON.stringify(join(import.meta.dir, "../src/build/build.tsx"))};
 await compile(${JSON.stringify(root)});
-console.log(Object.keys(require.cache).some((k) => k.includes("/src/content/")));`,
+console.log(${LOADED_MODULES}.some((k) => k.includes("/src/content/")));`,
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
@@ -1415,7 +1416,7 @@ test("defineCollection rejects duplicate URLs (foo.md vs foo/index.md) and decod
     const col = defineCollection({ dir, basePath: "/docs" });
     await expect(col.all()).rejects.toThrow(/Duplicate content/);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSafeSync(dir);
   }
 
   const langs: string[] = [];
@@ -1456,7 +1457,7 @@ describe("an entry in a folder of its own", () => {
     new RegExp(`<a href="([^"]*)"[^>]*>${text}</a>`).exec(html)?.[1] ?? "no link";
   const publishedText = async () => {
     const texts: string[] = [];
-    for await (const file of new Bun.Glob("**/*").scan({ cwd: join(root, "dist"), dot: true })) {
+    for (const file of scanFiles("**/*", { cwd: join(root, "dist"), dot: true })) {
       texts.push(await Bun.file(join(root, "dist", file)).text());
     }
     return texts.join("\n");
@@ -1564,7 +1565,7 @@ describe("an entry in a folder of its own", () => {
     const html = await (await fetch(new URL("/hello/", server.url))).text();
     const cover = html.match(/og:image" content="https:\/\/acme\.example([^"]+)/)![1]!;
     expect((await fetch(new URL(cover, server.url))).status).toBe(200);
-    const published = [...new Bun.Glob("**/cover-*").scanSync(join(root, "dist"))];
+    const published = scanFiles("**/cover-*", join(root, "dist"));
     expect(published.map((name) => `/${name}`)).toEqual([cover]);
   });
 
@@ -1801,7 +1802,7 @@ describe("an entry in a folder of its own", () => {
       for (let build = 0; build < 2; build++) {
         await publish(root);
         const crimson = addressHash(await Bun.file(join(root, "content/posts/launch/hero.png")).bytes());
-        const published = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: join(root, "dist"), dot: true }));
+        const published = scanFiles("**/*", { cwd: join(root, "dist"), dot: true });
         expect(published.filter((file) => file.includes(crimson) || file.includes("plan"))).toEqual([]);
         expect((await publishedText()).split("SECRETPLAN").length).toBe(1);
         for (const open of [start, dev]) {
@@ -1827,7 +1828,7 @@ describe("an entry in a folder of its own", () => {
       const publishImages = async (comment: string) => {
         await setUp(comment);
         await publish(root);
-        return (await Array.fromAsync(new Bun.Glob("**/*.{png,webp,avif}").scan(join(root, "dist")))).sort();
+        return scanFiles("**/*.{png,webp,avif}", join(root, "dist")).sort();
       };
       const images = await publishImages("");
       const comment = `${paths.map((path) => `<img src="./${path}" srcset="x 2x" alt="">`).join("")}
@@ -1929,8 +1930,7 @@ describe("an entry in a folder of its own", () => {
       await setUp("");
       await setUp(`<img src="${await addressFor("logo.png")}" data-avif alt="">`);
       await publish(root);
-      const listFiles = async () =>
-        (await Array.fromAsync(new Bun.Glob("**/*").scan(join(root, "dist/_bloodjet")))).sort();
+      const listFiles = async () => scanFiles("**/*", join(root, "dist/_bloodjet")).sort();
       const files = await listFiles();
       const logo = await addressFor("logo.png");
       const spec = await addressFor("content/posts/hello/spec.pdf");
@@ -2228,7 +2228,7 @@ describe("get() of a collection with `load`", () => {
         .toBuffer();
       return green! > 200 && red! < 50;
     };
-    const pictures = [...new Bun.Glob("**/*.{png,webp,avif,jpg}").scanSync({ cwd: join(root, "dist") })];
+    const pictures = scanFiles("**/*.{png,webp,avif,jpg}", { cwd: join(root, "dist") });
     expect(pictures.length).toBeGreaterThan(3);
     for (const name of pictures) expect(await isGreen(name), name).toBe(true);
     expect(await read("blog/cover/index.html")).not.toContain("og:image");
@@ -2395,7 +2395,7 @@ describe("get() of a collection with `load`", () => {
       expect(await read("/good/")).toContain("From a row");
       expect(await read("/about/")).toContain("Written by the site");
       expect(await read("/file/")).toContain("From public");
-      const pages = [...new Bun.Glob("**/index.html").scanSync({ cwd: join(root, "dist") })].sort();
+      const pages = scanFiles("**/index.html", { cwd: join(root, "dist") }).sort();
       expect(pages).toEqual([
         "about/index.html",
         "ask/index.html",
@@ -2496,7 +2496,7 @@ describe("get() of a collection with `load`", () => {
       for (const slug of honest) expect(await read(`notes/${slug}`), `${slug}, ${text}`).toContain("Honest");
       for (const path of ["", "notes"]) expect(await read(path), text).toContain("By the site");
       expect(await read("files/shown"), text).toMatch(/src="\/_bloodjet\//);
-      for (const name of new Bun.Glob("**/*").scanSync({ cwd: dist, dot: true })) {
+      for (const name of scanFiles("**/*", { cwd: dist, dot: true })) {
         expect(Buffer.from(await Bun.file(join(dist, name)).bytes()).includes(SECRET), `${name}, ${text}`).toBe(false);
       }
     }
@@ -2516,7 +2516,9 @@ describe("get() of a collection with `load`", () => {
     for (const [first, second] of names as [string, string][]) {
       claims.add(`/${first}/index.html`);
       await mkdir(join(root, "names", first), { recursive: true });
-      const isTaken = existsSync(join(root, "names", second));
+      // Windows has a shorter list of capitals than macOS. For these the build is stricter there than the disk.
+      const isStricter = IS_WIN && ["ask", "strasse", "\u212a"].includes(second);
+      const isTaken = isStricter || existsSync(join(root, "names", second));
       expect(claims.has(`/${second}/index.html`), second).toBe(isTaken);
     }
     expect(existsSync(join(root, ".bloodjet-cache"))).toBe(false);
@@ -2550,7 +2552,7 @@ describe("get() of a collection with `load`", () => {
 
     const dist = join(root, "dist");
     let all = "";
-    for (const name of new Bun.Glob("**/*").scanSync({ cwd: dist, dot: true })) {
+    for (const name of scanFiles("**/*", { cwd: dist, dot: true })) {
       all += `${name}\n${await Bun.file(join(dist, name)).text()}\n`;
     }
     expect(all).toContain("shown-file");
@@ -2797,7 +2799,7 @@ describe("get() of a collection with `load`", () => {
       expect(state.stored).toHaveLength(1);
     } finally {
       Reflect.deleteProperty(globalThis, root);
-      await rm(root, { recursive: true, force: true });
+      await rmSafe(root);
     }
   });
 });

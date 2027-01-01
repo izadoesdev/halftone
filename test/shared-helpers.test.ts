@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -195,7 +195,7 @@ test.each(["server", "observability", "server in <Defer>"])(
       expect(readFileSync(said, "utf8")).toBe("the answer came first");
     } finally {
       site.kill();
-      rmSync(dir, { recursive: true, force: true });
+      rmSafeSync(dir);
     }
   },
   20_000,
@@ -284,7 +284,7 @@ test("after() starts once the page has gone out, with all its parts, or once wha
     }
   } finally {
     delete shared.afterSteps;
-    rmSync(dir, { recursive: true, force: true });
+    rmSafeSync(dir);
   }
 });
 
@@ -364,7 +364,7 @@ test("AtomicStore GCRA: 100 parallel checks allow exactly N, a full store still 
   }
 }, 25_000);
 
-import { REDIS_BIN, skipIfNoRedis } from "./_platform";
+import { REDIS_BIN, rmSafeSync, skipIfNoRedis } from "./_platform";
 
 test.skipIf(skipIfNoRedis("shared redisAtomicStore"))(
   "redisAtomicStore executes atomic GCRA Lua against a real Redis server",

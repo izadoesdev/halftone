@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
-import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
@@ -23,6 +22,7 @@ import {
   videoObject,
   webSite,
 } from "../src/seo/seo-entry";
+import { LOADED_MODULES, rmSafe } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string | Uint8Array) => Bun.write(root + "/" + path, body);
@@ -30,7 +30,7 @@ const write = (path: string, body: string | Uint8Array) => Bun.write(root + "/" 
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 // 1x1 PNG bytes for local icon / social image tests
 const png1x1 = Buffer.from(
@@ -435,7 +435,7 @@ test("sites that do not import bloodjet/seo never load src/jsonld.ts", async () 
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => /src\\/(seo\\/jsonld|build\\/build)\\.tsx?$/.test(k)).map((k) => k.split("/").pop())));`,
+       console.log(JSON.stringify(${LOADED_MODULES}.filter((k) => /src\\/(seo\\/jsonld|build\\/build)\\.tsx?$/.test(k)).map((k) => k.split("/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

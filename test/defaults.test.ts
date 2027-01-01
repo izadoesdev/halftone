@@ -1335,7 +1335,7 @@ test("every package export type-checks in a project with strict: false", async (
     const tc = typeCheck(dir, "--no-script");
     expect(tc.exitCode, tc.stdout.toString() + tc.stderr.toString()).toBe(0);
   } finally {
-    rmSafe(dir);
+    await rmSafe(dir);
   }
 });
 

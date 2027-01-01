@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { devSite } from "../src/dev/site";
+import { rmSafe, scanFiles } from "./_platform";
 
 let root: string;
 const write = (name: string, body: string) => Bun.write(root + "/" + name, body);
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
-afterEach(() => rm(root, { recursive: true, force: true }));
+afterEach(() => rmSafe(root));
 
 test("dev retains unrelated HTML, nested styles and client outputs, and updates generated file imports", async () => {
   await write("base.css", "body{color:black}");
@@ -256,7 +256,7 @@ test("bloodjet build --fast uses Brotli Q9 and produces valid compressed output"
   expect(cli.exitCode).toBe(0);
   const html = await Bun.file(root + "/dist/index.html").text();
   expect(html).toContain("Bloodjet fast build content.");
-  const brFiles = [...new Bun.Glob(".bloodjet-cache/http/*.br").scanSync({ cwd: root })];
+  const brFiles = scanFiles(".bloodjet-cache/http/*.br", { cwd: root });
   expect(brFiles.length).toBeGreaterThanOrEqual(2);
   for (const rel of brFiles) {
     const decoded = await new Response(

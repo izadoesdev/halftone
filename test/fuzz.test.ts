@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { rmSafe } from "./_platform";
 import { admitPathname } from "../src/routing/admit";
 import { filename } from "../src/routing/route-match";
 import { asset, mergeVary, setHeaders } from "../src/http/delivery";
@@ -360,7 +360,7 @@ test("fuzz: form bodies and CSRF Origin / Sec-Fetch-Site enforcement", () =>
         }
       }
     } finally {
-      await rm(root, { force: true, recursive: true });
+      await rmSafe(root);
     }
   }));
 

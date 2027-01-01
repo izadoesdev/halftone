@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readdirSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import net from "node:net";
 import { startBlood } from "../src/blood/start";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
-import { hasPinnedBlood } from "./_platform";
+import { hasPinnedBlood, rmSafe } from "./_platform";
 
 let root: string;
 const write = (name: string, body: string) => Bun.write(`${root}/${name}`, body);
@@ -14,7 +14,7 @@ beforeEach(async () => {
   root = `${import.meta.dir}/.blood-fuzz-${Bun.randomUUIDv7()}`;
   await mkdir(root, { recursive: true });
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 interface RawResp {
   status: number;

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createRealtime } from "../src/batteries/realtime";
@@ -12,14 +12,14 @@ import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { launchChrome, openPage } from "./_chrome";
 import { useDataFolder } from "./_data-folder";
-import { skipIfNoChromium, skipIfNoRedis } from "./_platform";
+import { allInGroups, rmSafeSync, skipIfNoChromium, skipIfNoRedis } from "./_platform";
 import { openCable, startOwnRedis } from "./_redis";
 import { mulberry32 } from "./security/helpers";
 
 useDataFolder();
 
 const root = mkdtempSync(join(tmpdir(), "bj-live-session-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => rmSafeSync(root));
 
 /** A site whose connections belong to a stored session. */
 async function makeSite(): Promise<string> {
@@ -1679,7 +1679,7 @@ describe("many clients that come back together", () => {
     // Who asks often makes nobody wait: 20 streams and 2 sockets are open.
     expect(waitOf(await socket("", { s: "1-1" }))).toBeLessThanOrEqual(220);
 
-    const many = await Promise.all(Array.from({ length: 1000 }, () => socket("")));
+    const many = await allInGroups(Array.from({ length: 1000 }), () => socket(""));
     for (const { ws } of many) ws.send(JSON.stringify({ t: "j", c: "admins", s: "1-1" }));
     while (many.some(({ frames }) => frames.length < 2)) await Bun.sleep(5);
     const seconds = Map.groupBy(many.map(waitOf), (wait) => Math.floor(wait / 1000));

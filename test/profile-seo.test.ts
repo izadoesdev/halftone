@@ -567,7 +567,7 @@ test("Site.navigation syncs title, description, canonical, social tags, and JSON
   } finally {
     proc?.kill(9);
     srv.stop(true);
-    rmSafe(userDataDir);
+    await rmSafe(userDataDir);
   }
 });
 

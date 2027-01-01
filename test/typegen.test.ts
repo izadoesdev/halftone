@@ -1,6 +1,6 @@
-import { linkDir, typeCheck } from "./_platform";
+import { linkDir, rmSafe, typeCheck } from "./_platform";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, rm, stat, symlink } from "node:fs/promises";
+import { mkdir, stat, symlink } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { href } from "../src/routing/route-match";
 import { generateRouteTypes, writeRouteTypes } from "../src/routing/typegen";
@@ -12,7 +12,7 @@ beforeEach(async () => {
   root = `${import.meta.dir}/.typegen-${Bun.randomUUIDv7()}`;
   await mkdir(root, { recursive: true });
 });
-afterEach(() => rm(root, { force: true, recursive: true }));
+afterEach(() => rmSafe(root));
 
 /** Lets `bun check` find the packages and check this folder as a site made by `bloodjet init` is checked. */
 async function setUpTypeCheck() {

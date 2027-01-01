@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { rmSafeSync } from "./_platform";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import sharp from "sharp";
 import { publish } from "../src/build/build";
@@ -61,7 +62,7 @@ function parseJsonLd(html: string): { raw: string; parsed: Record<string, unknow
 }
 
 afterAll(() => {
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  for (const d of dirs) rmSafeSync(d);
 });
 
 test("JSON-LD: nested @graph flattened, nested @context stripped, auto-breadcrumbs skip missing routes (incl. basePath, i18n, live), and check validates BreadcrumbList URLs", async () => {
