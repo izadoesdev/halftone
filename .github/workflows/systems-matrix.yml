@@ -58,5 +58,10 @@ jobs:
         run: bun src/cli.ts build example
       - name: End-to-end smoke (init, dev + edit, build, start static/live/api, clean stop)
         run: bun scripts/smoke-e2e.ts
+      # A closed connection keeps its port for 30 seconds on macOS, and the tests open more than the 16,000 it has.
+      - name: Give the tests enough ports on macOS
+        if: runner.os == 'macOS'
+        run: sudo sysctl -w net.inet.ip.portrange.first=10000 net.inet.ip.portrange.hifirst=10000 net.inet.tcp.msl=1000
+      # Its machines have three cores, and a browser test needs more than one.
       - name: Run full test suite
-        run: bun run test
+        run: bun run test ${{ runner.os == 'macOS' && '--parallel=2' || '' }}
