@@ -1943,7 +1943,7 @@ export const POST = async (request) => Response.json(Object.fromEntries(await re
 import { Form } from "bloodjet/navigation";
 import { fail, formAction } from "bloodjet/forms";
 import Open from "./open";
-const Cart = personal("cart", async (_props, { cookies }) => (await 0, <b>Cart of {cookies.get("sid") ?? "nobody"}</b>));
+const Cart = personal("cart-of-visitor", async (_props, { cookies }) => (await 0, <b>Cart of {cookies.get("sid") ?? "nobody"}</b>));
 const Name = () => <Form action=""><input name="name" /><button>Send</button></Form>;
 const action = formAction(({ name }) => name ? { saved: name } : fail({ name: "Name needed" }));
 const page = (path, render, more) => ({ path, meta: { title: path }, render, ...more });
