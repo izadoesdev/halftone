@@ -2,9 +2,12 @@ import { resolve } from "node:path";
 import { h, type ComponentType } from "preact";
 import { renderServer } from "../render/ssr";
 import { compile } from "../build/build";
+import { createCookieJar } from "../core/cookies";
 import { Islands, type Mode } from "../core/internal";
 import { encodeProps } from "../core/props";
 import { createFetch } from "./serve";
+
+export { findVisitorLeaks, type VisitorCheck, type VisitorLeak } from "./visitor-leaks";
 
 export type TestInit = RequestInit & { follow?: boolean };
 export type FormInput = FormData | URLSearchParams | Record<string, string | Blob | readonly (string | Blob)[]>;
@@ -41,7 +44,7 @@ export class TestClient implements Disposable, AsyncDisposable {
   ) {
     this.#run = run;
     this.#h = new Headers(auth?.headers);
-    this.cookies = new Bun.CookieMap(auth?.cookies);
+    this.cookies = createCookieJar(auth?.cookies);
     for (const [name, value] of this.cookies) this.#jar.set(name + "\0/", { name, value, path: "/", secure: false });
   }
 
@@ -59,11 +62,13 @@ export class TestClient implements Disposable, AsyncDisposable {
     let body = follow && init.body instanceof ReadableStream ? await new Response(init.body).bytes() : init.body;
     const h = new Headers(this.#h);
     new Headers(init.headers).forEach((v, k) => h.set(k, v));
-    const explicit = new Bun.CookieMap(h.get("cookie") ?? ""),
+    const explicit = createCookieJar(h),
       updated = new Set<string>();
     h.delete("cookie");
 
     for (let hops = 0; ; hops++) {
+      // As browsers do. They keep this part for themselves.
+      url.hash = "";
       for (const [name, value] of this.cookies) {
         if (![...this.#jar.values()].some((e) => e.name === name && e.value === value))
           this.#jar.set(name + "\0/", { name, value, path: "/", secure: false });
@@ -175,7 +180,7 @@ export class TestClient implements Disposable, AsyncDisposable {
     return this.fetch(path, { ...init, method: "POST", headers: h, body: toForm(data) });
   }
 
-  async signIn(path: string, creds: FormInput, init?: TestInit) {
+  async signIn(path: string, creds: FormInput, init?: TestInit): Promise<TestClient> {
     const s = this.session(),
       opts: TestInit = { follow: true, ...init };
     const res = new Headers(init?.headers).get("content-type")?.includes("json")
@@ -201,6 +206,6 @@ export async function renderIsland<P extends object>(Island: ComponentType<P>, p
   const html = await renderServer(
     h(Islands.Provider, { value: (p, m) => ((path = p), (mode = m), [0, ["I0-0", 0], 0, ""]) }, h(Island, props)),
   );
-  if (!path) throw new Error("Pass a component wrapped with island() or enhance()");
+  if (!path) throw new Error('Pass a "use client" or enhance() component');
   return { html, props: encodeProps(props, path).value as P, mode: mode as Mode, path };
 }

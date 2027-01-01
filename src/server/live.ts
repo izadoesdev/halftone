@@ -1,35 +1,56 @@
-import { EMPTY_PARAMS, PageContext, renderView } from "../core/page-context";
-import { devCanonicalUrl } from "../core/unlisted-query";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { logError } from "../core/log-error";
+import { EMPTY_PARAMS, renderView, SharedContext } from "../core/page-context";
 import { resolve } from "node:path";
-import { type ComponentType, Fragment, h, isValidElement } from "preact";
+import { type ComponentType, h, isValidElement } from "preact";
 import {
+  filterQueryString,
   isCacheTraceOn,
   memoryCacheStore,
-  patchHeaders,
+  clearPage,
   revalidate,
   runSyncRequestScope,
   setCacheStore,
   setCacheTrace,
 } from "../batteries/cache";
+import { setFormStore } from "../batteries/form-press";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import {
+  type CspHashes,
   errorPages,
   formatServerTiming,
   type Files,
   type Manifest,
   manifestPath,
-  mdPagePath,
   type NavProvider,
-  noLog,
 } from "../core/constants";
-import { createPrivateHeaderSet, type Parts, privateMarkdown, privatePage } from "../http/delivery";
-import { escapeJsonForScript, redactError, secretGuard } from "../core/internal";
-import { getRequestScope, runScope } from "../core/request-scope";
-import { type Context, Defer, forbidden, type Middleware, type Page, redirect, type Site, type View } from "../index";
+import { setBuildKey } from "../core/crypto";
+import { clearFormFlash, readFormFlash } from "../core/form-flash";
+import {
+  createPrivateHeaderSet,
+  mergeVary,
+  type Parts,
+  privateMarkdown,
+  privatePage,
+  setHeaders,
+} from "../http/delivery";
+import { actionNamesOf, bodyLimitOf, BodyRefusedError, runsOnce } from "../core/http-body";
+import { patchHeaders } from "../core/http-utils";
+import { hasOwnPolicies, isRenderedPage, sendsForm, takesParts, waitsForPage } from "../core/page-mark";
+import { headersInPlaceOf } from "../core/redirect";
+import { errorForView, secretGuard } from "../core/internal";
+import { getRequestScope, keepPrivate, pageOwner, runScope, SharedWork } from "../core/request-scope";
+import { SizedCache, textBytes } from "../core/sized-cache";
+import { knowVisitor, settleVisitorOfPage } from "../core/visitor";
+import { demandVisitor } from "../site/visitor-line";
+import { type Context, Defer, forbidden, type Page, redirect, type Site, type View } from "../index";
 import { mdHeaders, pageMetaLayers } from "../render/head";
-import type { HtmlToMarkdownOptions } from "../seo/markdown";
+import { joinSections } from "../render/foreign-html";
+import type { HtmlSection, HtmlToMarkdownOptions } from "../seo/markdown";
 import { type Live, prepareLive, renderLiveSync } from "../render/live-prep";
-import { document, type PersonalRenderer } from "../render/document";
+import { document, type DocumentResult } from "../render/document";
+import { type CutPage, fillPage, type FillOptions } from "../render/personal";
+import { redirectTarget } from "../render/document-defer";
 import {
   type AgentDetector,
   createAgentDetector,
@@ -37,56 +58,47 @@ import {
   toMarkdownPath,
   wantsMarkdown,
 } from "../routing/negotiate";
-import { checkOrigin, markOriginChecked } from "../routing/origin";
+import { canonicalWirePath } from "../routing/admit";
+import { checkOrigin, markOriginChecked, originMismatchHint, warnOriginMismatchOnce } from "../routing/origin";
 import { createRouteMatcher, filename, outputToPath, type RouteMatcher } from "../routing/route-match";
-import {
-  canonicalMiddlewareRequest,
-  finalizeMiddlewareResponse,
-  hasRequestCredentials,
-  loadClientResolver,
-  type ResolvedConfig,
-} from "../routing/rules";
-import { buildCanonicalUrl, isNoindex, resolveMetadata } from "../seo/head";
-import { isExactLivePage, loadSite, resolveSiteRuntime } from "../site/load";
+import { loadClientResolver, type ResolvedConfig } from "../routing/rules";
+import { buildCanonicalUrl, isNoindex, type Metadata, resolveMetadata } from "../seo/head";
+import { isExactLivePage, type LoadedSite, loadSite } from "../site/load";
 import {
   type ClientResolver,
   ctrlFlow,
-  DRAFT_COOKIE,
   explicitMdRequests,
+  markdownPagePath,
   hasDraft,
+  hasDraftCookie,
   isPromise,
   loadDraft,
   type Handler,
   makeCtx,
-  NO_STORE,
   notFoundRes,
   type Params,
   pathnameOf,
   type RequestContext,
-  resolveClientNow,
   type Route,
   runInDraftScope,
-  setPeer,
   verifyDraft,
-  stripAgentOnly,
   stripBasePath,
   withScope,
 } from "./request-context";
-import {
-  buildEndpointRoutes,
-  compileFileEndpoints,
-  type EndpointRuntime,
-  loadApiEndpoints,
-  type PreloadedEndpoint,
-} from "./endpoints";
+import { compileApiEndpoints, compileFileEndpoints, type EndpointRuntime } from "./endpoints";
+import type { FormFailure } from "../batteries/forms";
+import { mainOfStatusPage, type FinishedPage, type Refused } from "../render/finish-page";
+import { refuseOldPage } from "./request-guard";
+import { refuseEarly } from "./fetched-ahead";
 import { shared } from "./shared-page";
-import { loadStatusResponder, statusResponse, type StatusResponder } from "./status";
+import { distReader } from "./static-store";
+import { loadStatusResponder, type StatusResponder } from "./status";
+import { trimEndSlashes } from "../core/slashes";
 
 export { revalidate };
-export { type Endpoint, type PreloadedEndpoint } from "./endpoints";
-export { enablePeers, type Route, requestIp, setPeer } from "./request-context";
+export { type Endpoint } from "./endpoints";
+export { type Route } from "./request-context";
 
-const NS = "X-Content-Type-Options";
 const NOINDEX = "noindex, nofollow";
 const emptyParams: Params = EMPTY_PARAMS;
 type NavHooks = {
@@ -95,14 +107,8 @@ type NavHooks = {
   softRedirect: (response: Response, request: Request) => Response;
 };
 
-type PageDoc = {
-  html: string;
-  fwTagsLen?: number;
-  parts?: Parts;
-  personal?: PersonalRenderer;
-  status?: number;
-  hasAiOnly?: boolean;
-};
+type PageDoc = FinishedPage &
+  Pick<DocumentResult, "cspHashes" | "parts" | "cut" | "placed" | "foreign"> & { status?: number };
 
 type PageEnv = {
   root: string;
@@ -120,14 +126,17 @@ type PageEnv = {
   ids: Map<string, number>;
   prepared: ReturnType<typeof prepareLive>;
   mdEnabled: boolean;
+  indexable: boolean;
   detector: AgentDetector | null;
   varyHeader: string;
   llmsPath?: string;
   defaultHtmlExtras?: Record<string, string>;
   prebakedHtml?: ReturnType<typeof createPrivateHeaderSet>;
+  /** Shown when the page fails. */
+  errorPage?: Page["error"];
+  /** Then an error that is thrown belongs to whoever waits, or to the refresh, and is reported there. */
+  isForEverybody?: boolean;
 };
-
-const hasFormFlash = (r: Request) => r.method === "GET" && !!r.headers.get("cookie")?.includes("_bj_form=");
 
 function wantsFormJson(req: Request) {
   return (
@@ -145,13 +154,7 @@ function actionFailureStatus(result: unknown): number | undefined {
 const isView = (v: unknown): v is View =>
   !!v && typeof v === "object" && !Array.isArray(v) && !isValidElement(v) && "body" in v;
 
-function redactErrorForView(err: unknown): Error {
-  const e = err instanceof Error ? err : new Error(String(err));
-  const g = secretGuard();
-  return g && g.find(e.message) ? new Error(g.redact(e.message)) : e;
-}
-
-function checkDevSecretLeak(doc: PageDoc, path: string): PageDoc {
+function checkDevSecretLeak<T extends { html: string }>(doc: T, path: string): T {
   const g = secretGuard();
   const hit = g?.find(doc.html);
   if (hit) {
@@ -162,24 +165,13 @@ function checkDevSecretLeak(doc: PageDoc, path: string): PageDoc {
   return doc;
 }
 
-function safeRedirectTarget(raw: string | null): string | null {
-  if (!raw || /[\x00-\x1f\x7f]/.test(raw) || raw !== raw.trim()) return null;
-  if (raw.startsWith("/")) return raw.startsWith("//") || raw.startsWith("/\\") ? null : raw;
-  try {
-    const p = new URL(raw);
-    if (p.protocol === "http:" || p.protocol === "https:") return raw;
-  } catch {
-    // Non-URL redirect target rejected below.
-  }
-  return null;
-}
-
 function createStreamingLoadingView(
   Loading: NonNullable<Page["loading"]>,
   ErrorComp: Page["error"],
   replyPromise: Promise<unknown>,
   normalize: (reply: unknown) => Response | View,
-  nonce?: string,
+  toStatus: StatusResponder,
+  inParts: boolean,
 ): View {
   const fallback = typeof Loading === "function" ? h(Loading as ComponentType, null) : Loading;
   return {
@@ -187,23 +179,28 @@ function createStreamingLoadingView(
       fallback,
       error: ErrorComp ? (err: Error) => h(ErrorComp, { error: err }) : undefined,
       children: async () => {
-        const norm = normalize(await replyPromise);
+        let norm: Response | View;
+        try {
+          norm = normalize(await replyPromise);
+        } catch (err) {
+          const ctrl = ctrlFlow(err, toStatus);
+          if (!ctrl) throw err;
+          norm = ctrl;
+        }
         if (norm instanceof Response) {
-          const loc = safeRedirectTarget(norm.headers.get("location"));
-          if (loc && norm.status >= 300 && norm.status < 400) {
-            return h(
-              Fragment,
-              null,
-              h("script", {
-                ...(nonce ? { nonce } : {}),
-                dangerouslySetInnerHTML: {
-                  __html: `location.replace(${escapeJsonForScript(JSON.stringify(loc))})`,
-                },
-              }),
-              h("noscript", null, h("meta", { httpEquiv: "refresh", content: `0;url=${loc}` })),
-            );
+          if (redirectTarget(norm) !== null || (inParts && norm.status === 401)) throw norm;
+          const text = await norm.text();
+          if ((norm.headers.get("content-type") ?? "").toLowerCase().includes("text/html")) {
+            if (!isRenderedPage(norm) && hasOwnPolicies(norm.headers)) {
+              throw new Error(
+                "A page with `loading` can't show an HTML Response that has its own security headers, because the page was already sent without them. Remove `loading` from this page.",
+              );
+            }
+            return h("div", {
+              dangerouslySetInnerHTML: { __html: isRenderedPage(norm) ? mainOfStatusPage(text) : text },
+            });
           }
-          return h("div", null, await norm.text());
+          return h("div", null, text);
         }
         return norm.body;
       },
@@ -216,11 +213,21 @@ const resolvePagePath = (page: Page, config: ResolvedConfig, url: string) =>
 
 const errorViewOf = (env: PageEnv, err: unknown, context?: Context): View => ({
   status: 500,
-  body: renderView({ component: env.page.error!, context, path: env.page.path, error: redactErrorForView(err) }),
+  body: renderView({ component: env.errorPage!, context, path: env.page.path, error: errorForView(err) }),
 });
 
-const reportErr = (env: PageEnv, src: "page" | "action" | "revalidate", err: unknown, req?: Request) =>
-  env.obs?.report(err, { source: src, route: env.routePattern, request: req });
+const reportErr = (env: PageEnv, src: "page" | "action", err: unknown) =>
+  env.obs?.report(err, { source: src, route: env.routePattern });
+
+/** For an error that ends here, because the page has an answer to it. What is reported is printed there. */
+const reportOrLog = (env: PageEnv, err: unknown) => (env.obs ? reportErr(env, "page", err) : logError(err));
+
+/** For the visitor who waits for what is made for everybody. */
+const reportFailed = (env: PageEnv, answer: Promise<Response>): Promise<Response> =>
+  answer.catch((err) => {
+    reportErr(env, "page", err);
+    throw err;
+  });
 
 function htmlExtras(
   env: PageEnv,
@@ -229,15 +236,15 @@ function htmlExtras(
   includeLink: boolean,
   isDraft = false,
 ): HeadersInit | undefined {
-  const { prepared, defaultHtmlExtras, varyHeader, config, llmsPath } = env;
-  if (!prepared.preview && !isDraft && !includeLink) return extra;
+  const { prepared, defaultHtmlExtras, mdEnabled, varyHeader, config, llmsPath } = env;
+  if (!prepared.preview && !isDraft && !mdEnabled) return extra;
   if (!extra && !isDraft && includeLink && defaultHtmlExtras) return defaultHtmlExtras;
   const hdrs = new Headers(extra);
   if ((prepared.preview || isDraft) && !hdrs.has("X-Robots-Tag")) hdrs.set("X-Robots-Tag", NOINDEX);
-  if (includeLink) {
-    hdrs.set("Vary", hdrs.get("Vary") ? `${hdrs.get("Vary")}, ${varyHeader}` : varyHeader);
-    if (!hdrs.has("Link")) hdrs.set("Link", htmlLinkHeader(toMarkdownPath(pagePath), config.basePath, llmsPath));
-  }
+  // Another Accept can get Markdown at this address, whatever this answer is.
+  if (mdEnabled) hdrs.set("Vary", mergeVary(hdrs.get("Vary"), varyHeader)!);
+  if (includeLink && !hdrs.has("Link"))
+    hdrs.set("Link", htmlLinkHeader(toMarkdownPath(pagePath), config.basePath, llmsPath));
   return hdrs;
 }
 
@@ -250,10 +257,10 @@ function renderHtml(
   nonce?: string,
   params?: Params,
   layoutContext?: Context,
+  refused?: Refused,
 ): PageDoc | Promise<PageDoc> {
-  const reqUrl = devCanonicalUrl(req) ?? req.url;
+  const reqUrl = req.url;
   const path = resolvePagePath(env.page, env.config, reqUrl);
-  const qIdx = env.nav ? reqUrl.indexOf("?") : -1;
   const baseLive: Live = {
     view,
     path,
@@ -261,13 +268,16 @@ function renderHtml(
     ids: env.ids,
     params: params ?? visitor?.context.params,
     dev: env.dev,
+    check: env.dev ? (part) => void checkDevSecretLeak(part, path) : undefined,
     stream,
-    signal: req.signal,
+    needsAnswer: visitor && (sendsForm(visitor.request) || Boolean(env.nav?.isSoftNav(visitor.request))),
+    request: req,
     visitor,
     context: layoutContext,
     prepared: env.prepared,
     nonce,
-    ...(env.nav ? { search: qIdx === -1 ? "" : reqUrl.slice(qIdx) } : undefined),
+    refused,
+    ...(env.nav ? { search: reqUrl.includes("?") ? new URL(reqUrl).search : "" } : undefined),
   };
   const live: Live = env.obs && stream ? { ...baseLive, ...env.obs.createDeferHooks(req, env.routePattern) } : baseLive;
   const check = (d: PageDoc) => (env.dev ? checkDevSecretLeak(d, path) : d);
@@ -275,15 +285,12 @@ function renderHtml(
   const run = (): PageDoc | Promise<PageDoc> => {
     const fast = renderLiveSync(root, site, page, live);
     if (fast) return check(fast);
-    return document(root, site, page, manifest, undefined, live).then(({ html, fwTagsLen, parts, personal }) =>
-      check({ html: html!, fwTagsLen, parts, personal }),
-    );
+    return document(root, site, page, manifest, undefined, live).then((doc) => check(doc as PageDoc));
   };
-  if (!page.error) return run();
+  if (!env.errorPage) return run();
   const onErr = (err: unknown) => {
     if (ctrlFlow(err, toStatus)) throw err;
-    reportErr(env, "page", err, req);
-    console.error(redactError(err));
+    reportOrLog(env, err);
     const fb: Live = {
       view: errorViewOf(env, err, visitor?.context ?? layoutContext),
       path,
@@ -291,9 +298,13 @@ function renderHtml(
       ids,
       dev,
       stream: false,
+      request: req,
       prepared,
+      nonce,
     };
-    return document(root, site, page, manifest, undefined, fb).then(({ html }) => check({ html: html!, status: 500 }));
+    return document(root, site, page, manifest, undefined, fb).then((doc) =>
+      check({ ...(doc as PageDoc), status: 500 }),
+    );
   };
   try {
     const out = run();
@@ -303,93 +314,161 @@ function renderHtml(
   }
 }
 
+/** Puts the personal parts into a page of this route. */
+function fill(env: PageEnv, cut: CutPage, options: FillOptions) {
+  const { root, site, page, manifest, config, keys, prepared } = env;
+  const { output, route } = prepared;
+  const check = env.dev ? (part: { html: string }) => checkDevSecretLeak(part, page.path) : undefined;
+  return fillPage({ root, site, page, manifest, config, keys, output, route }, cut, { ...options, check });
+}
+
 const normalizeReply = (env: PageEnv, reply: unknown): Response | View =>
   ctrlFlow(reply, env.toStatus) ?? (isView(reply) ? reply : { body: reply as View["body"] });
+
+function mergeDynamicMeta(dynMeta: Metadata | undefined, view: View): View {
+  if (!dynMeta) return view;
+  if (!view.meta) return { ...view, meta: dynMeta };
+  const mergedOg =
+    view.meta.openGraph === false
+      ? false
+      : dynMeta.openGraph && view.meta.openGraph
+        ? { ...dynMeta.openGraph, ...view.meta.openGraph }
+        : (view.meta.openGraph ?? dynMeta.openGraph);
+  return { ...view, meta: { ...dynMeta, ...view.meta, ...(mergedOg !== undefined ? { openGraph: mergedOg } : {}) } };
+}
 
 function runRender(
   env: PageEnv,
   req: Request,
   value: Context,
   canStream = false,
-  errorSource: "page" | "revalidate" = "page",
 ): Response | View | Promise<Response | View> {
-  const { page, toStatus } = env;
+  const { page } = env;
   const norm = (r: unknown) => normalizeReply(env, r);
+  const inParts = takesParts(req);
   const onErr = (err: unknown) => {
     const ctrl = ctrlFlow(err, env.toStatus);
     if (ctrl) return ctrl;
-    reportErr(env, errorSource, err, req);
-    if (page.error) {
-      console.error(redactError(err));
+    if (env.errorPage) {
+      reportOrLog(env, err);
       return errorViewOf(env, err, value);
     }
+    if (!env.isForEverybody) reportErr(env, "page", err);
     throw err;
   };
   let reply: unknown;
   try {
-    reply = page.render!(value);
+    // A page without `render` is made for one visitor too, when it shows a draft.
+    reply = page.render ? page.render(value) : { body: page.body };
   } catch (err) {
     return onErr(err);
   }
-  if (isPromise(reply)) {
-    if (page.loading && canStream) {
-      const n = typeof value.locals.nonce === "string" ? value.locals.nonce : undefined;
-      return createStreamingLoadingView(page.loading, page.error, reply as Promise<unknown>, norm, n);
+  const metaFn = typeof page.meta === "function" ? page.meta : undefined;
+  if (!metaFn) {
+    if (isPromise(reply)) {
+      if (page.loading && canStream)
+        return createStreamingLoadingView(
+          page.loading,
+          page.error,
+          reply as Promise<unknown>,
+          norm,
+          env.toStatus,
+          inParts,
+        );
+      return (reply as Promise<unknown>).then(norm, onErr);
     }
-    return (reply as Promise<unknown>).then(norm, onErr);
+    return norm(reply);
   }
-  return norm(reply);
+  const applyMeta = (res: Response | View, m: Metadata | undefined): Response | View =>
+    res instanceof Response ? res : mergeDynamicMeta(m, res);
+  if (isPromise(reply)) {
+    const replyP = reply as Promise<unknown>;
+    let metaRes: Metadata | Promise<Metadata>;
+    try {
+      metaRes = metaFn(value);
+    } catch (err) {
+      replyP.catch(() => {});
+      return onErr(err);
+    }
+    if (page.loading && canStream) {
+      const loadingView = createStreamingLoadingView(page.loading, page.error, replyP, norm, env.toStatus, inParts);
+      if (isPromise(metaRes)) {
+        return (metaRes as Promise<Metadata>).then(
+          (m) => mergeDynamicMeta(m, loadingView),
+          (err) => {
+            replyP.catch(() => {});
+            return onErr(err);
+          },
+        );
+      }
+      return mergeDynamicMeta(metaRes, loadingView);
+    }
+    return Promise.allSettled([replyP, Promise.resolve(metaRes)]).then(([rSettled, mSettled]) => {
+      if (rSettled.status === "rejected") return onErr(rSettled.reason);
+      const normalized = norm(rSettled.value);
+      if (normalized instanceof Response) return normalized;
+      if (mSettled.status === "rejected") return onErr(mSettled.reason);
+      return mergeDynamicMeta(mSettled.value, normalized);
+    });
+  }
+  const normalized = norm(reply);
+  if (normalized instanceof Response) return normalized;
+  let metaRes: Metadata | Promise<Metadata>;
+  try {
+    metaRes = metaFn(value);
+  } catch (err) {
+    return onErr(err);
+  }
+  return isPromise(metaRes)
+    ? (metaRes as Promise<Metadata>).then((m) => applyMeta(normalized, m), onErr)
+    : applyMeta(normalized, metaRes);
 }
 
-/** Recent conversions keyed by the exact HTML, so an unchanged page is never converted twice and never goes stale. */
-const converted = new Map<string, string>();
-const MAX_CONVERTED_CHARS = 8 << 20;
-let convertedChars = 0;
+const converted = new SizedCache<string>(16 * 1024 * 1024);
 
-async function convertHtml(html: string, options: HtmlToMarkdownOptions): Promise<string> {
-  const key = JSON.stringify(options) + html;
+async function convertHtml(html: HtmlSection[], options: HtmlToMarkdownOptions): Promise<string> {
+  const key = JSON.stringify([options, html]);
   const hit = converted.get(key);
-  if (hit !== undefined) {
-    converted.delete(key);
-    converted.set(key, hit);
-    return hit;
-  }
-  const { htmlToMarkdown } = await import("../seo/markdown");
-  const md = htmlToMarkdown(html, options);
-  const size = key.length + md.length;
-  if (converted.has(key) || size > MAX_CONVERTED_CHARS / 8) return md;
-  converted.set(key, md);
-  convertedChars += size;
-  for (const [oldKey, oldMd] of converted) {
-    if (convertedChars <= MAX_CONVERTED_CHARS) break;
-    converted.delete(oldKey);
-    convertedChars -= oldKey.length + oldMd.length;
-  }
+  if (hit !== undefined) return hit;
+  const { htmlToMarkdownAsync } = await import("../seo/markdown");
+  const md = await htmlToMarkdownAsync(html, options);
+  converted.set(key, md, textBytes(md));
   return md;
 }
 
+const isIndexable = (site: Site, page: Page, prepared: PageEnv["prepared"], viewMeta?: Metadata) =>
+  !isNoindex(
+    resolveMetadata({ layers: pageMetaLayers(site, prepared.layouts, page, viewMeta) }),
+    prepared.errorPage,
+    false,
+  );
+
+/** Only a page that search engines may index has Markdown. */
+const hasMarkdown = (env: PageEnv, { meta }: View) =>
+  env.mdEnabled && (meta?.robots === undefined ? env.indexable : isIndexable(env.site, env.page, env.prepared, meta));
+
 async function convertToMarkdown(
   env: PageEnv,
-  rawHtml: string,
+  html: HtmlSection[],
   pagePath: string,
   params: Params,
   view: View,
 ): Promise<string | null> {
+  if (!hasMarkdown(env, view)) return null;
   const { site, page, prepared, config } = env;
   const resolved = resolveMetadata({
     layers: pageMetaLayers(site, prepared.layouts, page, view.meta),
     siteManifestPath: prepared.siteManifestPath,
     feedAlternates: prepared.feedAlternates,
   });
-  if (isNoindex(resolved, prepared.errorPage, false)) return null;
   const { markdown } = page;
   if (typeof markdown === "string") return markdown.endsWith("\n") ? markdown : markdown + "\n";
   if (typeof markdown === "function") {
-    const out = await markdown({ path: pagePath, html: rawHtml, params: params as Record<string, string> });
+    const out = await markdown({ path: pagePath, html: joinSections(html), params: params as Record<string, string> });
     return out.endsWith("\n") ? out : out + "\n";
   }
   const fullPath = config.basePath + pagePath;
-  return convertHtml(rawHtml, {
+  return convertHtml(html, {
     origin: site.origin,
     pagePath: fullPath,
     title: resolved.title,
@@ -399,6 +478,7 @@ async function convertToMarkdown(
   });
 }
 
+/** Gives nothing when the visitor can have HTML and there is no Markdown: this renders without the visitor's own parts. */
 async function sendMarkdownReply(
   env: PageEnv,
   reply: View,
@@ -407,49 +487,36 @@ async function sendMarkdownReply(
   visitor: Request,
   pagePath: string,
   explicitMd: boolean,
-  out: (res: Response, knownPrivate?: boolean) => Response,
-): Promise<Response> {
+  out: (res: Response) => Response,
+): Promise<Response | undefined> {
   const { config, site, varyHeader, llmsPath, prepared, toStatus } = env;
+  if (!hasMarkdown(env, reply)) return explicitMd ? out(notFoundRes(toStatus)) : undefined;
   const doc = await renderHtml(env, reply, req, false);
   try {
-    const md = await convertToMarkdown(env, doc.html, pagePath, cur.value.params, reply);
-    if (md === null) {
-      if (explicitMd) return out(notFoundRes(toStatus));
-    } else {
-      const hdrs = new Headers(reply.headers);
-      for (const [k, v] of Object.entries(
-        await mdHeaders(pagePath, md, {
-          config,
-          origin: site.origin,
-          vary: varyHeader,
-          llmsPath,
-          preview: prepared.preview || !!cur.value.draft,
-          explicit: explicitMd,
-        }),
-      )) {
-        hdrs.set(k, v);
-      }
-      return out(privateMarkdown(visitor, md, reply.status, hdrs));
-    }
+    const md = (await convertToMarkdown(env, doc.forAgents(), pagePath, cur.value.params, reply))!;
+    const hdrs = new Headers(reply.headers);
+    setHeaders(
+      hdrs,
+      await mdHeaders(pagePath, md, {
+        config,
+        origin: site.origin,
+        vary: varyHeader,
+        llmsPath,
+        preview: prepared.preview || !!cur.value.draft,
+        explicit: explicitMd,
+      }),
+    );
+    return out(privateMarkdown(visitor, md, doc.status ?? reply.status, hdrs));
   } catch (err) {
-    console.error(redactError(err));
-    if (explicitMd) {
-      return out(
-        new Response("Markdown conversion failed", {
-          status: 503,
-          headers: { ...NO_STORE, "Retry-After": "30" },
-        }),
-      );
-    }
+    logError(err);
+    if (!explicitMd) return undefined;
+    return out(
+      new Response("Markdown conversion failed", {
+        status: 503,
+        headers: { "Retry-After": "30" },
+      }),
+    );
   }
-  return out(
-    privatePage(
-      visitor,
-      { html: await stripAgentOnly(doc.html) },
-      reply.status,
-      htmlExtras(env, reply.headers, pagePath, false),
-    ),
-  );
 }
 
 function sendReply(
@@ -463,75 +530,90 @@ function sendReply(
   explicitMd: boolean,
   negotiatedMd: boolean,
 ): Response | Promise<Response> {
-  const { page, config, nav, mdEnabled, toStatus, prebakedHtml } = env;
-  const out = (res: Response, knownPrivate = false) => (flush ? cur.send(res, knownPrivate) : res);
-  if (reply instanceof Response) {
-    const r = out(reply);
+  const { page, config, nav } = env;
+  const out = (res: Response) => (flush ? cur.send(res) : res);
+  const outCtrl = (res: Response) => {
+    const r = out(res);
     return nav ? nav.softRedirect(r, visitor) : r;
-  }
+  };
+  if (reply instanceof Response) return outCtrl(reply);
   const pagePath = resolvePagePath(page, config, req.url);
-  if (explicitMd || negotiatedMd) {
-    if (!mdEnabled) {
-      if (explicitMd) return out(notFoundRes(toStatus));
-    } else {
-      return sendMarkdownReply(env, reply, req, cur, visitor, pagePath, explicitMd, out);
-    }
-  }
+  const sendHtml = () => sendHtmlReply(env, reply, req, cur, visitor, pagePath, statusOverride, out, outCtrl);
+  if (!explicitMd && !negotiatedMd) return sendHtml();
+  return sendMarkdownReply(env, reply, req, cur, visitor, pagePath, explicitMd, out).then((res) => res ?? sendHtml());
+}
 
-  const rawNonce = cur.peekNonce ? cur.peekNonce() : cur.value.locals.nonce;
-  const nonce = typeof rawNonce === "string" ? rawNonce : undefined;
-  if (nonce) {
-    const scope = getRequestScope();
-    if (scope) scope.nonceStamped = true;
-  }
-  const shouldStream = req.method !== "HEAD" && !statusOverride && !page.revalidate && !nav?.isSoftNav(visitor);
+function sendHtmlReply(
+  env: PageEnv,
+  reply: View,
+  req: Request,
+  cur: RequestContext,
+  visitor: Request,
+  pagePath: string,
+  statusOverride: number | undefined,
+  out: (res: Response) => Response,
+  outCtrl: (res: Response) => Response,
+): Response | Promise<Response> {
+  const { page, nav, toStatus, prebakedHtml } = env;
+  const nonce = getRequestScope()?.nonce;
+  const nonceNeedle = nonce ? `nonce="${nonce}"` : "";
+  const markIfUsed = (doc: PageDoc) => {
+    if (nonce) {
+      if (doc.parts || doc.html.includes(nonceNeedle)) cur.useNonce?.();
+    } else if (doc.cspHashes) cur.useCspHashes?.(doc.cspHashes);
+  };
+  const shouldStream = req.method !== "HEAD" && !page.revalidate;
+  const result = cur.value.result as Partial<Refused["result"]> | undefined;
+  const refused =
+    statusOverride && result?.errors
+      ? { sentTo: visitor.url, result: result as Refused["result"], notice: cur.formNotice }
+      : undefined;
   let rendered: ReturnType<typeof renderHtml>;
   try {
-    rendered = renderHtml(env, reply, req, shouldStream, { request: visitor, context: cur.value }, nonce);
+    rendered = renderHtml(
+      env,
+      reply,
+      req,
+      shouldStream,
+      cur.forVisitor ? undefined : { request: visitor, context: cur.value },
+      nonce,
+      cur.value.params,
+      cur.value,
+      refused,
+    );
   } catch (err) {
     const ctrl = ctrlFlow(err, toStatus);
-    if (ctrl) return out(ctrl);
+    if (ctrl) return outCtrl(ctrl);
     throw err;
   }
 
-  const includeLink = mdEnabled && (reply.status ?? statusOverride ?? 200) === 200;
+  const includeLink = hasMarkdown(env, reply) && (reply.status ?? statusOverride ?? 200) === 200;
   const isDraft = !!cur.value.draft;
   const usePrebaked = includeLink && !reply.headers && !isDraft && !!prebakedHtml;
   const extraHeaders = usePrebaked ? undefined : htmlExtras(env, reply.headers, pagePath, includeLink, isDraft);
   const baked = usePrebaked ? prebakedHtml : undefined;
-  const failForm =
-    statusOverride && cur.value.result && typeof cur.value.result === "object" && "errors" in cur.value.result
-      ? cur.value.result
-      : null;
 
-  const sendHtml = async (doc: PageDoc) => {
-    let body = await stripAgentOnly(doc.html);
-    if (failForm)
-      body = (await import("../batteries/forms")).fillFailedForms(body, failForm as never, config.basePath + pagePath);
-    return out(
-      privatePage(
-        visitor,
-        { html: body, parts: doc.parts },
-        doc.status ?? reply.status ?? statusOverride,
-        extraHeaders,
-        baked,
-      ),
-    );
+  const send = (doc: PageDoc) => {
+    markIfUsed(doc);
+    const status = doc.status ?? reply.status ?? statusOverride;
+    const sendPage = (whole: Pick<PageDoc, "html" | "parts">) =>
+      out(privatePage(visitor, whole, status, extraHeaders, baked));
+    const { cut, placed, foreign, parts: deferred } = doc;
+    if (!cut) return sendPage(doc);
+    const run = (context: Context, formTokens: ReadonlySet<string> | undefined = pageOwner()?.formTokens) => {
+      const whole = fill(env, cut, { request: visitor, context, foreign, deferred, placed, refused, formTokens });
+      return isPromise(whole) ? whole.then(sendPage) : sendPage(whole);
+    };
+    return cur.forVisitor ? cur.forVisitor(run) : run(cur.value);
   };
   if ("then" in rendered) {
-    return rendered.then(sendHtml, (err) => {
+    return rendered.then(send, (err) => {
       const ctrl = ctrlFlow(err, toStatus);
-      if (ctrl) return out(ctrl);
+      if (ctrl) return outCtrl(ctrl);
       throw err;
     });
   }
-  if (failForm || (rendered.hasAiOnly ?? rendered.html.includes("data-ai-only"))) {
-    return sendHtml(rendered);
-  }
-  return out(
-    privatePage(visitor, rendered, rendered.status ?? reply.status ?? statusOverride, extraHeaders, baked),
-    true,
-  );
+  return send(rendered);
 }
 
 function renderFresh(
@@ -550,13 +632,12 @@ function renderFresh(
     !env.page.revalidate &&
     !explicitMd &&
     !negotiatedMd &&
-    !env.nav?.isSoftNav(visitor);
-  if (cur.value.result === undefined && hasFormFlash(req)) {
-    const flash = cur.value.cookies.get("_bj_form");
-    if (flash) {
-      cur.value.cookies.delete("_bj_form", { path: new URL(req.url).pathname });
-      cur.value.result = flash === "1" ? { ok: true } : { ok: true, action: flash };
-    }
+    !waitsForPage(visitor);
+  const formResult =
+    cur.value.result === undefined ? readFormFlash(req, getRequestScope()?.originalRequest.url) : undefined;
+  if (formResult) {
+    clearFormFlash(cur.value.cookies);
+    cur.value.result = formResult;
   }
   const reply = runRender(env, req, cur.value, canStream);
   return "then" in reply
@@ -564,84 +645,168 @@ function renderFresh(
     : sendReply(env, reply, req, cur, flush, visitor, statusOverride, explicitMd, negotiatedMd);
 }
 
-const anonymousCtx = (env: PageEnv, request: Request, params: Params, result?: unknown): Context =>
-  new PageContext({
-    request,
-    params: params as Record<string, string | string[]>,
-    sharedPath: env.page.path,
-    logFn: env.obs ? () => env.obs!.getLogger() : undefined,
-    result,
-  });
+/** The code that renders is the same for both kinds of page. What a shared one doesn't have is an error there. */
+const asContext = (context: SharedContext): Context => context as unknown as Context;
 
-const jsonRes = (body: unknown, status = 200) => Response.json(body, { status, headers: NO_STORE });
+/**
+ * After a form, a page with `revalidate` shows what it shows everybody, and the result. Its code learns no more of the
+ * visitor than in the copy that is kept. Only a personal part does, as always.
+ */
+function renderSharedAfterForm(
+  env: PageEnv,
+  req: Request,
+  cur: RequestContext,
+  params: Params,
+  flush: boolean,
+  result: unknown,
+  status?: number,
+): Promise<Response> {
+  const { page, site } = env;
+  const path = canonicalWirePath(pathnameOf(req.url)) + filterQueryString(req.url, page.cacheQuery).canonicalSearch;
+  const request = new Request(trimEndSlashes(site.origin ?? "http://localhost") + path);
+  const { cacheEvents, visitor, visitorSource, sentFormKey } = getRequestScope() ?? {};
+  const shared = new SharedWork(env.routePattern);
+  const formTokens = new Set<string>();
+  shared.page = {
+    context: new SharedContext({
+      route: env.routePattern,
+      address: path,
+      params,
+      logFn: env.obs ? () => env.obs!.getLogger() : undefined,
+      result,
+    }),
+    cacheEvents,
+    // For the forms on it. The code of the page can't read this.
+    owner: { visitor, visitorSource, sentFormKey, formTokens },
+  };
+  keepPrivate();
+  cur.value.result = result;
+  const asVisitor = AsyncLocalStorage.snapshot();
+  const context: RequestContext = {
+    value: asContext(shared.page.context),
+    send: (response) => cur.send(response),
+    useCspHashes: (hashes) => cur.useCspHashes?.(hashes),
+    formNotice: cur.formNotice,
+    forVisitor: (run) => asVisitor(() => run(cur.value, formTokens)),
+  };
+  // The page for a 404 isn't part of what everybody gets. Its language, look and style hashes belong to this answer.
+  const pageEnv: PageEnv = {
+    ...env,
+    isForEverybody: true,
+    toStatus: (reply, asked) => asVisitor(() => env.toStatus(reply, asked)),
+  };
+  const answer = shared
+    .run(async () => renderFresh(pageEnv, request, context, flush, req, status))
+    .finally(() => shared.end());
+  return reportFailed(env, answer);
+}
+
+/** A page or an action for one visitor starts only once it is known who that is. */
+const forOneVisitor =
+  (run: Handler): Handler =>
+  (...args) => {
+    keepPrivate();
+    const refused = refuseEarly();
+    if (refused) return refused;
+    const known = knowVisitor();
+    return isPromise(known) ? known.then(() => run(...args)) : run(...args);
+  };
+
+const jsonRes = (body: unknown, status = 200) => Response.json(body, { status });
 
 function createFormAction(env: PageEnv, action: NonNullable<Page["action"]>): Handler {
-  const { site, page, dev, obs, nav, routePattern, toStatus, clientResolver } = env;
+  const { site, page, dev, config, obs, nav, routePattern, toStatus, clientResolver } = env;
   return (req, params = emptyParams, passed, client, srv, rawReq) => {
     const formMode = req.headers.get("x-bloodjet-form");
     const json = formMode !== "html" && wantsFormJson(req);
     const jsonRedir = json || formMode === "html";
-    const ci = resolveClientNow(req, passed, client, clientResolver, srv, rawReq);
-    if (!checkOrigin(req, { origin: site.origin, allowedOrigins: site.allowedOrigins, client: ci })) {
-      const msg = "Cross-site form post";
+    if (!checkOrigin(req, { origin: site.origin, allowedOrigins: site.allowedOrigins, dev })) {
+      const hint = originMismatchHint(req, { origin: site.origin });
+      if (hint) warnOriginMismatchOnce(hint);
+      const msg = dev && hint ? `Cross-site form post. ${hint}` : "Cross-site form post";
       return json
         ? jsonRes({ ok: false, status: 403, formErrors: [msg], fieldErrors: {} }, 403)
-        : toStatus(forbidden, req)!;
+        : dev && hint
+          ? new Response(msg, { status: 403, headers: { "Content-Type": "text/plain;charset=utf-8" } })
+          : toStatus(forbidden, req)!;
     }
     markOriginChecked(req);
-    return withScope(req, params, passed, ci, async (cur) => {
-      const finish = (r: Response) => (passed ? r : cur.send(r));
-      const replyNav = (r: Response) => (nav ? nav.softRedirect(r, req) : r);
-      const url = new URL(req.url);
-      const mod = req.headers.get("cookie")?.includes(DRAFT_COOKIE) ? await verifyDraft(req, site, dev) : null;
-      if (mod) cur.value.draft = true;
-      const runPost = async () => {
-        if (obs) obs.setMeta({ route: routePattern, render: "live" });
-        let result: unknown;
-        try {
-          result = await action.call(page, req, cur.value);
-        } catch (e) {
-          const ctrl = ctrlFlow(e, toStatus);
-          if (ctrl) result = ctrl;
-          else {
-            reportErr(env, "action", e, req);
-            throw e;
+    // enhanceForm() can't show the page that has the new form, so the browser sends the form again and loads that page.
+    const name = new URL(req.url).searchParams.get("_action");
+    if (formMode === "html" && name && actionNamesOf(action)?.includes(name) === false) return refuseOldPage();
+    return withScope(
+      req,
+      params,
+      passed,
+      client,
+      async (cur) => {
+        const finish = (r: Response) => (passed ? r : cur.send(r));
+        const replyNav = (r: Response) => (nav ? nav.softRedirect(r, req) : r);
+        const url = new URL(req.url);
+        const mod = hasDraftCookie(req) ? await verifyDraft(req, site, dev) : null;
+        if (mod) cur.value.draft = true;
+        /** The browser's way back keeps every field, and a page only gets those that the action lists in `keep`. */
+        const refusedForm = () => {
+          const refusal = bodyLimitOf(req)?.refusal;
+          return refusal?.by === "site" || (refusal?.by === "form" && !json) ? refusal : undefined;
+        };
+        const runPost = async () => {
+          if (obs) obs.setMeta({ route: routePattern, render: "live" });
+          let result: unknown;
+          try {
+            result = await action.call(page, req, cur.value);
+          } catch (e) {
+            const ctrl = ctrlFlow(e, toStatus);
+            if (ctrl) result = ctrl;
+            else if (!refusedForm()) {
+              reportErr(env, "action", e);
+              throw e;
+            }
           }
-        }
-        const failStatus = actionFailureStatus(result);
-        if (!cur.value.draft && !failStatus && !(result instanceof Response && result.status >= 400)) {
-          await revalidate(url.pathname);
-        }
-        const statusRes = toStatus(result);
-        if (statusRes) return finish(statusRes);
-        const redirectReply = (target: string) => jsonRes({ ok: true, redirect: target });
-        if (result instanceof Response) {
-          const loc = jsonRedir && result.status >= 300 && result.status < 400 ? result.headers.get("location") : null;
-          return loc ? finish(redirectReply(loc)) : replyNav(finish(result));
-        }
-        if (result === undefined) {
-          url.searchParams.delete("_action");
-          const target = url.pathname + (url.searchParams.size ? "?" + url.searchParams.toString() : "");
-          return replyNav(finish(jsonRedir ? redirectReply(target) : redirect(target as never)));
-        }
-        if (json) return finish(jsonRes(result, failStatus ?? 200));
-        if (page.revalidate && !cur.value.draft) {
-          const anonymousRequest = new Request(req.url);
-          return renderFresh(
-            env,
-            anonymousRequest,
-            { value: anonymousCtx(env, anonymousRequest, params, result), send: (r) => cur.send(r) },
-            !passed,
-            req,
-            failStatus,
-          );
-        }
-        cur.value.result = result;
-        const renderResult = () => renderFresh(env, req, cur, !passed, req, failStatus);
-        return !mod && cur.value.draft ? (await loadDraft()).runWithDraft(true, renderResult) : renderResult();
-      };
-      return mod ? mod.runWithDraft(true, runPost) : runPost();
-    });
+          const refusal = refusedForm();
+          if (refusal) throw new BodyRefusedError(refusal.status);
+          const failStatus = actionFailureStatus(result);
+          const statusRes = toStatus(result);
+          const answer = statusRes ?? result;
+          const isRefused = Boolean(failStatus) || (answer instanceof Response && answer.status >= 400);
+          // Not after a refusal, or anybody could keep the page out of the cache with forms that save nothing.
+          if (!cur.value.draft && !isRefused) await clearPage(stripBasePath(url.pathname, config.basePath));
+          if (statusRes) return finish(statusRes);
+          const redirectReply = (target: string, source?: Response) =>
+            Response.json({ ok: true, redirect: target }, source && { headers: headersInPlaceOf(source) });
+          if (result instanceof Response) {
+            const loc =
+              jsonRedir && result.status >= 300 && result.status < 400 ? result.headers.get("location") : null;
+            return loc ? finish(redirectReply(loc, result)) : replyNav(finish(result));
+          }
+          if (result === undefined) {
+            url.searchParams.delete("_action");
+            const target = url.pathname + (url.searchParams.size ? "?" + url.searchParams.toString() : "");
+            return replyNav(finish(jsonRedir ? redirectReply(target) : redirect(target as never)));
+          }
+          if (json) return finish(jsonRes(result, failStatus ?? 200));
+          await settleVisitorOfPage();
+          // The form says it itself, so the page doesn't show it a second time.
+          const { code, address, formErrors } = (failStatus ? result : {}) as FormFailure;
+          if (code) {
+            cur.formNotice = { code, text: formErrors[0]!, address };
+            result = { ...(result as FormFailure), formErrors: [] };
+          }
+          if (page.revalidate && !cur.value.draft)
+            return renderSharedAfterForm(env, req, cur, params, !passed, result, failStatus);
+          cur.value.result = result;
+          const renderResult = () => renderFresh(env, req, cur, !passed, req, failStatus);
+          return !mod && cur.value.draft ? (await loadDraft()).runWithDraft(true, renderResult) : renderResult();
+        };
+        return mod ? mod.runWithDraft(true, runPost) : runPost();
+      },
+      clientResolver,
+      srv,
+      rawReq,
+      obs,
+      site.origin ?? null,
+      dev,
+    );
   };
 }
 
@@ -692,103 +857,156 @@ function pageRoute(
     ids: new Map(),
     prepared,
     mdEnabled,
+    indexable: isIndexable(site, page, prepared),
     detector,
     varyHeader,
     llmsPath,
     defaultHtmlExtras,
     prebakedHtml: defaultHtmlExtras ? createPrivateHeaderSet(defaultHtmlExtras) : undefined,
+    errorPage: page.error,
   };
+  const sharedEnv: PageEnv = { ...env, isForEverybody: true };
+  const refreshEnv: PageEnv = { ...sharedEnv, errorPage: undefined };
+  const sharedEnvFor = (isRefresh: boolean) => (isRefresh ? refreshEnv : sharedEnv);
 
   const staticPersonal = !page.render && !!prepared.route.personal;
   const sharedGet =
     page.revalidate || staticPersonal
       ? shared(
           page.revalidate ?? 86400 * 365,
-          (req, params) =>
+          (req, context, isRefresh) =>
             Promise.resolve(
-              staticPersonal
-                ? { body: page.body }
-                : runRender(env, req, anonymousCtx(env, req, params ?? emptyParams), false, "revalidate"),
+              staticPersonal ? { body: page.body } : runRender(sharedEnvFor(isRefresh), req, asContext(context)),
             ),
-          (view, req, params) =>
+          (view, req, context, isRefresh) =>
             Promise.resolve(
               renderHtml(
-                env,
+                sharedEnvFor(isRefresh),
                 view,
                 req,
                 false,
                 undefined,
                 undefined,
-                params,
-                anonymousCtx(env, req, params ?? emptyParams),
+                context.params as Params,
+                asContext(context),
               ),
             ),
           config,
           {
             ...env,
+            version: manifest.version,
             preview: prepared.preview,
             origin: site.origin,
             swr: page.swr,
             tags: page.tags,
             cacheQuery: page.cacheQuery,
-            toMarkdown: (rawHtml, pagePath, params, view) => convertToMarkdown(env, rawHtml, pagePath, params, view),
+            toMarkdown: (html, pagePath, params, view) => convertToMarkdown(env, html, pagePath, params, view),
             toControlFlow: (cause) => ctrlFlow(cause, toStatusRes),
+            fill: (cut, options) => fill(env, cut, options),
           },
         )
       : undefined;
 
   const draftOn = hasDraft(site, dev);
   const baseGet: Handler = sharedGet
-    ? (req, params = emptyParams, passed, client, srv, rawReq) =>
-        hasFormFlash(req)
-          ? withScope(
-              req,
-              params,
-              passed,
-              client,
-              (cur) => renderFresh(env, req, cur, !passed),
-              clientResolver,
-              srv,
-              rawReq,
-            )
-          : sharedGet(req, params, passed, client, srv, rawReq)
-    : (req, params = emptyParams, passed, client, srv, rawReq) => {
+    ? (req, params = emptyParams, passed, client, srv, rawReq) => {
+        // A static page has nothing that could show the result of a form.
+        const formResult = staticPersonal ? undefined : readFormFlash(req, rawReq?.url);
+        if (!formResult) {
+          const res = sharedGet(req, params, passed, client, srv, rawReq);
+          const toNav = (r: Response) => (nav ? nav.softRedirect(r, req) : r);
+          return isPromise(res) ? reportFailed(env, res).then(toNav) : toNav(res);
+        }
+        const showResult = async (cur: RequestContext) => {
+          const refused = refuseEarly();
+          if (refused) return refused;
+          await knowVisitor();
+          clearFormFlash(cur.value.cookies);
+          return renderSharedAfterForm(env, req, cur, params, !passed, formResult);
+        };
+        return withScope(
+          req,
+          params,
+          passed,
+          client,
+          showResult,
+          clientResolver,
+          srv,
+          rawReq,
+          obs,
+          site.origin ?? null,
+          dev,
+        );
+      }
+    : forOneVisitor((req, params = emptyParams, passed, client, _srv, rawReq) => {
         if (obs) obs.setMeta({ route: routePattern, render: "live" });
-        if (passed) return renderFresh(env, req, passed, false);
-        const cur = makeCtx(req, params, client, clientResolver, srv, rawReq, obs);
+        if (passed) {
+          if (params && Object.keys(params).length) passed.value.params = params as Record<string, string>;
+          return renderFresh(env, req, passed, false);
+        }
+        const cur = makeCtx({
+          request: req,
+          originalRequest: rawReq,
+          siteOrigin: site.origin ?? null,
+          dev,
+          params,
+          client,
+          resolveClient: clientResolver,
+          observability: obs,
+        });
         return runScope(cur, renderFresh, env, req, cur, true);
-      };
+      });
 
   const GET: Handler = !draftOn
     ? baseGet
     : (req, params = emptyParams, passed, client, srv, rawReq) => {
-        if (!req.headers.get("cookie")?.includes(DRAFT_COOKIE))
-          return baseGet(req, params, passed, client, srv, rawReq);
-        return verifyDraft(req, site, dev).then((mod) => {
-          if (!mod) return baseGet(req, params, passed, client, srv, rawReq);
-          return withScope(
-            req,
-            params,
-            passed,
-            client,
-            (cur) => {
-              cur.value.draft = true;
-              return mod.runWithDraft(true, () => renderFresh(env, req, cur, !passed));
-            },
-            clientResolver,
-            srv,
-            rawReq,
-          );
-        });
+        if (!hasDraftCookie(req)) return baseGet(req, params, passed, client, srv, rawReq);
+        return runInDraftScope(
+          req,
+          site,
+          dev,
+          params,
+          passed,
+          client,
+          clientResolver,
+          srv,
+          rawReq,
+          () => baseGet(req, params, passed, client, srv, rawReq),
+          async (cur) => {
+            const refused = refuseEarly();
+            if (refused) return refused;
+            await knowVisitor();
+            return renderFresh(env, req, cur, !passed);
+          },
+        );
       };
 
   const methods: Route["methods"] = { GET };
-  if (page.action) methods.POST = createFormAction(env, page.action);
-  return { path: routePattern, methods, page: true };
+  if (page.action) methods.POST = forOneVisitor(createFormAction(env, page.action));
+  const runsForms = runsOnce(page.action) || actionNamesOf(page.action) !== undefined;
+  const fastHit = sharedGet
+    ? (req: Request) => (nav && req.headers.get("x-bloodjet-nav") === "1" ? null : sharedGet.fastHit(req))
+    : undefined;
+  return { path: routePattern, methods, page: true, runsForms, ...(fastHit ? { fastHit } : {}) };
+}
+
+/** Answers the Markdown address of a page with that page, which gets the request with its own address. */
+function markdownRoute(pagePath: string, getPage: Handler, basePath: string): Route {
+  const GET: Handler = (request, ...rest) => {
+    // Where middleware runs, the request already has the address of the page.
+    if (explicitMdRequests.has(request)) return getPage(request, ...rest);
+    const url = new URL(request.url);
+    url.pathname = basePath + markdownPagePath(stripBasePath(url.pathname, basePath), pagePath);
+    const forPage = new Request(url.href, { method: request.method, headers: request.headers });
+    explicitMdRequests.add(forPage);
+    return getPage(forPage, ...rest);
+  };
+  return { path: toMarkdownPath(pagePath), methods: { GET }, markdownOf: pagePath };
 }
 
 function normalizeRouteShapes(routes: Route[]) {
   for (const r of routes) {
+    r.pattern ??= r.path;
     r.path = r.path
       .replace(/\[\[\.\.\.(\w+)\]\]/g, "*$1?")
       .replace(/\[\.\.\.(\w+)\]/g, "*$1")
@@ -817,112 +1035,31 @@ const rankRoutePath = (path: string) =>
     .replace(/:\w+\.md$/g, "}")
     .replace(/:\w+/g, "|");
 
-function wrapMiddlewareRoutes(
-  routes: Route[],
-  mdAliases: Set<Route>,
-  toCanonicalMdReq: (req: Request) => Request,
-  middleware: Middleware,
-  mwMatches: (relPath: string) => boolean,
-  config: ResolvedConfig,
-  toStatusRes: StatusResponder,
-  clientResolver: ClientResolver,
-  obs?: ObservabilityRuntime,
-  nav?: NavHooks,
-) {
-  const allowPublic = middleware.public === true;
-  for (const route of routes) {
-    if (route.path.startsWith("/_bloodjet/og")) continue;
-    const isAlias = mdAliases.has(route);
-    for (const [method, handle] of Object.entries(route.methods)) {
-      route.methods[method] = async (request, params = emptyParams, _cur, client, srv, rawReq) => {
-        const req = isAlias ? toCanonicalMdReq(request) : request;
-        const mwReq = canonicalMiddlewareRequest(req, config);
-        if (!mwReq) return statusResponse(400, req);
-        if (mwReq !== req) setPeer(mwReq, req);
-        const relPath = stripBasePath(pathnameOf(req.url), config.basePath);
-        if (!mwMatches(relPath)) return handle(req, params, undefined, client, srv, rawReq);
-        const hasCreds = hasRequestCredentials(req);
-        return withScope(
-          mwReq,
-          params,
-          undefined,
-          client,
-          async (cur) => {
-            let reply: unknown;
-            let inNext = false;
-            try {
-              reply = await middleware(mwReq, cur.value, async () => {
-                inNext = true;
-                return handle(req, params, cur, undefined, srv, rawReq);
-              });
-            } catch (e) {
-              const ctrl = ctrlFlow(e, toStatusRes);
-              if (ctrl) reply = ctrl;
-              else {
-                if (obs && !inNext) obs.report(e, { source: "middleware", request: req, route: route.path });
-                throw e;
-              }
-            }
-            const res = toStatusRes(reply) ?? (reply as Response);
-            const out = finalizeMiddlewareResponse(
-              res,
-              req.method,
-              cur.cookieHeaders?.() ?? [],
-              allowPublic,
-              hasCreds,
-              Boolean(cur.cookiesTouched),
-            );
-            if (out.isPublic) {
-              const scope = getRequestScope();
-              if (scope) scope.publicSent = true;
-            }
-            return nav ? nav.softRedirect(out.response, req) : out.response;
-          },
-          clientResolver,
-          srv,
-          rawReq ?? request,
-          obs,
-        );
-      };
-    }
-  }
-}
-
-/** Everything that runs per request, most specific first. */
 export async function serverRoutes(
   root: string,
-  files?: Files,
-  dev = !!files,
-  preloaded?: { site: Site; endpoints?: PreloadedEndpoint[] },
-  obs?: ObservabilityRuntime,
-  loadedSite?: Awaited<ReturnType<typeof loadSite>>,
+  options: { files?: Files; dev?: boolean; obs?: ObservabilityRuntime; loaded?: LoadedSite } = {},
 ) {
-  const {
-    root: projectRoot,
-    srcDir,
-    site,
-    config,
-    middleware,
-    mwMatches,
-    fileRoutes,
-  } = preloaded
-    ? { root, srcDir: root, site: preloaded.site, fileRoutes: undefined, ...resolveSiteRuntime(preloaded.site) }
-    : (loadedSite ?? (await loadSite(root)));
-  const isDev = dev && !preloaded;
+  const { files, dev: isDev = false, obs } = options;
+  const loaded = options.loaded ?? (await loadSite(root));
+  const { root: projectRoot, site, config, fileRoutes } = loaded;
   setCacheStore(site.cache ?? memoryCacheStore());
+  setFormStore(site.forms?.store);
   if (isDev) setCacheTrace(true);
   const distDir = resolve(projectRoot, config.distDir);
-  const read = (path: string) => (files ? files.get(path) : Bun.file(distDir + path));
+  const read = distReader(files, distDir);
   if (site.draftSecret !== undefined) (await loadDraft()).validateDraftSecret(site.draftSecret);
-  const clientResolver = await loadClientResolver(config.trustProxy);
-  const toStatusRes = await loadStatusResponder(read, !!files);
+  const clientResolver = await loadClientResolver(config.trustProxy, site.origin);
+  const manifestFile = await read(manifestPath);
+  const manifest: Manifest | undefined = manifestFile ? JSON.parse(await manifestFile.text()) : undefined;
+  setBuildKey(manifest?.buildKey);
+  demandVisitor(site, manifest?.routes, isDev);
+  const toStatusRes = await loadStatusResponder(read, (key) => manifest?.cspHashes?.[key]);
 
   const epRt: EndpointRuntime = { site, dev: isDev, clientResolver, obs, toStatus: toStatusRes };
-  const legacyEndpoints = preloaded
-    ? buildEndpointRoutes(epRt, preloaded.endpoints ?? [])
-    : await loadApiEndpoints(epRt, projectRoot, srcDir);
-  const routes = [...(fileRoutes ? compileFileEndpoints(epRt, fileRoutes.endpoints) : []), ...legacyEndpoints];
-  const file = read(manifestPath);
+  const routes = [
+    ...(fileRoutes ? compileFileEndpoints(epRt, fileRoutes.endpoints) : []),
+    ...(await compileApiEndpoints(epRt, loaded.endpoints())),
+  ];
   const nav: NavHooks | undefined = site.navigation
     ? await import("../render/navigation").then((m) => ({
         Provider: m.NavigationProvider,
@@ -930,55 +1067,23 @@ export async function serverRoutes(
         softRedirect: m.softNavRedirect,
       }))
     : undefined;
-  const manifestExists = !!file && file.size > 0 && (!!files || (await (file as Bun.BunFile).exists()));
-  const mdAliases = new Set<Route>();
-  if (manifestExists && file) {
-    const manifest: Manifest = JSON.parse(await file.text());
+  if (manifest) {
     for (const page of site.pages ?? []) {
       const hasPersonal = !!manifest.routes[filename(page.path)]?.personal;
       if ((page.render || hasPersonal) && !errorPages.has(page.path)) {
         const pr = pageRoute(projectRoot, site, page, manifest, toStatusRes, isDev, config, clientResolver, obs, nav);
         routes.push(pr);
-        if (site.markdown !== false && page.markdown !== false && !page.path.includes("[[")) {
-          const alias: Route = { path: toMarkdownPath(page.path), methods: { GET: pr.methods.GET } };
-          mdAliases.add(alias);
-          routes.push(alias);
-        }
+        if (site.markdown !== false && page.markdown !== false && !page.path.includes("[["))
+          routes.push(markdownRoute(page.path, pr.methods.GET!, config.basePath));
       }
     }
   }
-  if (manifestExists && (site.pages ?? []).some((p) => p.render && p.og !== false && (p.og || site.og))) {
-    routes.push((await import("../render/og")).createSiteOgRoute(projectRoot, site, !!files));
+  if (manifest && (site.pages ?? []).some((p) => p.render && p.og !== false && (p.og || site.og))) {
+    routes.push((await import("../render/og")).createSiteOgRoute(loaded, manifest, read, isDev));
   }
 
   normalizeRouteShapes(routes);
 
-  const toCanonicalMdReq = (request: Request): Request => {
-    if (explicitMdRequests.has(request)) return request;
-    const u = new URL(request.url);
-    u.pathname = config.basePath + mdPagePath(stripBasePath(u.pathname, config.basePath), config.trailingSlash);
-    const mapped = new Request(u.href, { method: request.method, headers: request.headers });
-    explicitMdRequests.add(mapped);
-    return setPeer(mapped, request);
-  };
-  for (const alias of mdAliases) {
-    const orig = alias.methods.GET;
-    alias.methods.GET = (req, ...rest) => orig(toCanonicalMdReq(req), ...rest);
-  }
-  if (middleware && mwMatches) {
-    wrapMiddlewareRoutes(
-      routes,
-      mdAliases,
-      toCanonicalMdReq,
-      middleware,
-      mwMatches,
-      config,
-      toStatusRes,
-      clientResolver,
-      obs,
-      nav,
-    );
-  }
   if (isDev) {
     const attachTiming = (res: Response, events: unknown[]) =>
       patchHeaders(res, (h) =>
@@ -989,7 +1094,17 @@ export async function serverRoutes(
       );
     for (const r of routes) {
       for (const [m, handle] of Object.entries(r.methods)) {
-        r.methods[m] = (...args) => runSyncRequestScope(args[0], () => handle(...args), attachTiming, isCacheTraceOn());
+        r.methods[m] = (...args) => {
+          const existing = getRequestScope();
+          if (existing) {
+            if (isCacheTraceOn() && !existing.cacheEvents) existing.cacheEvents = [];
+            const out = handle(...args);
+            const fin = (res: Response) =>
+              existing.cacheEvents?.length ? attachTiming(res, existing.cacheEvents) : res;
+            return isPromise<Response>(out) ? out.then(fin) : fin(out);
+          }
+          return runSyncRequestScope(args[0], () => handle(...args), attachTiming, isCacheTraceOn());
+        };
       }
     }
   }
@@ -1000,7 +1115,6 @@ export async function serverRoutes(
 
 const matcherCache = new WeakMap<Route[], RouteMatcher<Route>>();
 
-/** Match routes via cached O(1) static + O(depth) radix trie (supports :param, :opt?, *rest, *rest?, .md, NFC Unicode). */
 export function match(routes: Route[], pathname: string) {
   let matcher = matcherCache.get(routes);
   if (!matcher) {

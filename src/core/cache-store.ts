@@ -1,31 +1,41 @@
-/**
- * Shared CacheStore interface and bounded LRU memory implementation for DATA & PAGE CACHING ONLY.
- * NEVER use CacheStore for rate limits, single-use auth challenges, or nonces — use `AtomicStore`
- * in `src/core/atomic-store.ts` instead (CacheStore get+set is non-atomic and LRU evicts live keys).
- */
+import { textBytes } from "./sized-cache";
+
+/** Data/page cache store (non-atomic LRU; use AtomicStore for rate limits, challenges, or nonces). */
 export interface CacheEntry {
   value: string;
   tags: string[];
   createdAt: number;
   staleAt: number;
   expireAt: number;
+  /** After how many seconds a page made with this value must not be shown any more. Unset when nobody stated a limit. */
+  maxAge?: number;
   monoAt?: number;
 }
 
+/** What a tag has until it is invalidated, and never again after that. */
+export type TagVersion = string | number;
+
 export interface CacheStore {
   readonly shared?: boolean;
-  /** Monotonic mutation counter for local stores so L1 caches can skip store.get() when unchanged. */
   version?(): number;
   get(key: string): CacheEntry | undefined | Promise<CacheEntry | undefined>;
   set(
     key: string,
     entry: CacheEntry,
-    expectedGens?: ReadonlyMap<string, number>,
+    expectedGens?: ReadonlyMap<string, TagVersion>,
   ): boolean | void | Promise<boolean | void>;
   delete(key: string): void | Promise<void>;
-  deleteByPrefix?(prefix: string): void | Promise<void>;
   deleteByTag(tag: string, mode: "stale" | "expire"): void | Promise<void>;
-  getTagGens?(tags: readonly string[]): ReadonlyMap<string, number> | Promise<ReadonlyMap<string, number>>;
+  getTagGens?(tags: readonly string[]): ReadonlyMap<string, TagVersion> | Promise<ReadonlyMap<string, TagVersion>>;
+  /**
+   * True for one caller at a time, which then refreshes the stale entry while the others keep serving it. Never when
+   * the entry no longer has the `staleAt` that the caller read, because then another process has replaced it. The claim
+   * ends when the entry is replaced, deleted or goes stale by a tag, or after `forMs`, so one that crashed holds nobody up.
+   * `claim` is a name that no other caller has.
+   */
+  claimRefresh?(key: string, staleAt: number, forMs: number, claim: string): boolean | Promise<boolean>;
+  /** Called after every refresh, because one that was not kept leaves its claim. Ends only this one, never a later one. */
+  releaseRefresh?(key: string, claim: string): void | Promise<void>;
   clear?(): void | Promise<void>;
   close?(): void | Promise<void>;
 }
@@ -37,12 +47,11 @@ export interface MemoryCacheStoreOptions {
 }
 
 function entryBytes(key: string, entry: CacheEntry): number {
-  let bytes = Buffer.byteLength(key) + Buffer.byteLength(entry.value) + 64;
-  for (const tag of entry.tags) bytes += Buffer.byteLength(tag);
+  let bytes = textBytes(key) + textBytes(entry.value) + 64;
+  for (const tag of entry.tags) bytes += textBytes(tag);
   return bytes;
 }
 
-/** Bounded LRU in-memory CacheStore with monotonic expiry, reverse tag index, and bounded tag generations. */
 export function memoryCacheStore(options: MemoryCacheStoreOptions = {}): CacheStore {
   const maxEntries = options.maxEntries ?? 1000;
   const maxBytes = options.maxBytes ?? 50 * 1024 * 1024;
@@ -59,6 +68,8 @@ export function memoryCacheStore(options: MemoryCacheStoreOptions = {}): CacheSt
   }
 
   const entries = new Map<string, { entry: CacheEntry; bytes: number }>();
+  /** All it has passed are gone, see `SizedCache`. */
+  const oldestFirst = entries.keys();
   const tagIndex = new Map<string, Set<string>>();
   const tagGens = new Map<string, number>();
   let tagGenFloor = 0;
@@ -119,7 +130,7 @@ export function memoryCacheStore(options: MemoryCacheStoreOptions = {}): CacheSt
     set(key, entry, expectedGens) {
       if (expectedGens) {
         for (const [tag, expected] of expectedGens) {
-          if ((tagGens.get(tag) ?? tagGenFloor) > expected) return false;
+          if ((tagGens.get(tag) ?? tagGenFloor) !== expected) return false;
         }
       }
       const normalized: CacheEntry = {
@@ -131,9 +142,7 @@ export function memoryCacheStore(options: MemoryCacheStoreOptions = {}): CacheSt
       if (maxEntries === 0 || bytes > maxBytes) return false;
       removeKey(key);
       while (entries.size > 0 && (entries.size >= maxEntries || totalBytes + bytes > maxBytes)) {
-        const oldestKey = entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        removeKey(oldestKey);
+        removeKey(oldestFirst.next().value!);
       }
       entries.set(key, { entry: normalized, bytes });
       totalBytes += bytes;
@@ -150,12 +159,6 @@ export function memoryCacheStore(options: MemoryCacheStoreOptions = {}): CacheSt
     },
     delete(key) {
       removeKey(key);
-      mutationVersion++;
-    },
-    deleteByPrefix(prefix) {
-      for (const key of [...entries.keys()]) {
-        if (key.startsWith(prefix)) removeKey(key);
-      }
       mutationVersion++;
     },
     deleteByTag(tag, mode) {

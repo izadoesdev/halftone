@@ -1,16 +1,25 @@
-import { importUserModule } from "../core/project-state";
-import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
-import { errorPages } from "../core/constants";
+import { importUserModule, listServerContent, projectState } from "../core/project-state";
+import { isDevelopment } from "../core/development";
+import { keepSiteOffFiles } from "../core/project-folders";
+import { watchEnvValues } from "../core/secrets";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { errorPages, type Manifest } from "../core/constants";
+import { hash } from "../core/cache";
+import { projectRoot } from "../core/fw-path";
 import { pageSources } from "../core/internal";
 import { enableJsxPrecompile } from "../core/jsx-precompile";
+import type { ObservabilityModules } from "../batteries/observability";
 import type { Middleware, Page, RealtimeServer, Site } from "../index";
 import { createAgentDetector, type AgentDetector } from "../routing/negotiate";
-import { isValidRoutePath, type RouteManifest } from "../routing/route-match";
+import { parseEndpointPath, scanEndpoints, type ProjectEndpoint } from "../routing/endpoints";
+import { isValidRoutePath, normalizeNfc, outputToPath, type RouteManifest } from "../routing/route-match";
+import type { RouteSource, RouteTreeScan } from "../routing/route-scan";
 import type { CompiledFileRoutes } from "../routing/routes";
 import { scanForeignRouteFiles } from "./foreign-routes";
 import {
   compileRules,
+  publicPageTest,
   resolveConfig,
   resolveMiddleware,
   type CompiledRules,
@@ -20,6 +29,89 @@ import {
 import { clearLoadedCssForRoot, enableCssModuleTracking, getCssLog, normDir } from "../styles/loaded-css";
 import { isPreviewDeployment } from "../seo/head";
 import { enableReactCompat } from "./compat";
+import { trimEndSlashes } from "../core/slashes";
+import type { VisitorSource } from "../core/visitor";
+
+const CSP_DIR_RE = /^[a-z-]+$/;
+const CSP_BAD_SRC = /[\x00-\x1f\x7f;]/;
+const CSP_MUST_QUOTE = new Set([
+  "self",
+  "none",
+  "unsafe-inline",
+  "unsafe-eval",
+  "strict-dynamic",
+  "nonce",
+  "wasm-unsafe-eval",
+  "report-sample",
+]);
+
+export interface CspOptions {
+  directives?: Record<string, readonly string[] | null>;
+  reportOnly?: boolean;
+}
+
+export interface CompiledCsp {
+  entries: readonly (readonly [string, readonly string[]])[];
+  reportOnly: boolean;
+  dropXfo: boolean;
+  /** Scripts that a trusted one adds are trusted too. */
+  hasStrictDynamic: boolean;
+}
+
+export const DEFAULT_CSP_DIRECTIVES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  "default-src": ["'self'"],
+  "script-src": ["'self'", "'nonce'"],
+  "script-src-attr": ["'none'"],
+  "style-src": ["'self'", "'nonce'"],
+  "style-src-attr": ["'unsafe-inline'"],
+  "img-src": ["'self'", "data:", "blob:"],
+  "font-src": ["'self'"],
+  "object-src": ["'none'"],
+  "base-uri": ["'self'"],
+  "frame-ancestors": ["'none'"],
+});
+
+export function compileCsp(input?: boolean | CspOptions): CompiledCsp | undefined {
+  if (input === undefined || input === false) return undefined;
+  if (input !== true && (typeof input !== "object" || input === null || Array.isArray(input))) {
+    throw new Error("Site.csp must be a boolean or CspOptions object");
+  }
+  const { directives, reportOnly: isReportOnly, ...others }: CspOptions = input === true ? {} : input;
+  const [unknown] = Object.keys(others);
+  if (unknown !== undefined) {
+    const example = CSP_DIR_RE.test(unknown) ? unknown : "script-src";
+    throw new Error(
+      `Site.csp has no option "${unknown}". A directive goes into directives: csp: { directives: { "${example}": ["'self'"] } }.`,
+    );
+  }
+  const merged: Record<string, readonly string[]> = { ...DEFAULT_CSP_DIRECTIVES };
+  for (const [name, value] of Object.entries(directives ?? {})) {
+    if (!CSP_DIR_RE.test(name)) throw new Error(`Invalid CSP directive: "${name}". Write its name as in "script-src".`);
+    if (value === null) {
+      delete merged[name];
+      continue;
+    }
+    if (!Array.isArray(value)) throw new Error(`Invalid CSP source list in "${name}"`);
+    for (const src of value) {
+      if (typeof src !== "string" || CSP_BAD_SRC.test(src)) throw new Error(`Invalid CSP source in "${name}"`);
+      if (CSP_MUST_QUOTE.has(src.toLowerCase())) {
+        throw new Error(`CSP source "${src}" in "${name}" must be single-quoted ("'${src}'")`);
+      }
+    }
+    merged[name] = value;
+  }
+  const reportOnly = Boolean(isReportOnly);
+  const ancestors = merged["frame-ancestors"];
+  const dropXfo = !reportOnly && !!ancestors && ancestors.some((s) => s !== "'none'" && s !== "'self'");
+  const scripts = merged["script-src-elem"] ?? merged["script-src"] ?? merged["default-src"];
+  const hasStrictDynamic = !reportOnly && !!scripts?.some((source) => source.toLowerCase() === "'strict-dynamic'");
+  if (hasStrictDynamic && !scripts!.some((source) => source.toLowerCase() === "'nonce'")) {
+    throw new Error(
+      `Site.csp has 'strict-dynamic' for scripts but no 'nonce', so browsers would load none of the site's scripts. Add "'nonce'" next to it: Bloodjet replaces it with the nonce or the hashes of each page.`,
+    );
+  }
+  return { entries: Object.entries(merged), reportOnly, dropXfo, hasStrictDynamic };
+}
 
 export type SiteRuntime = {
   config: ResolvedConfig;
@@ -29,7 +121,11 @@ export type SiteRuntime = {
   detector: AgentDetector | null;
   middleware?: Middleware;
   mwMatches: MiddlewareMatcher | null;
+  /** The same as `guarded` of the manifest, for the middleware of now. */
+  guardedOf(manifest: Manifest): string | undefined;
+  csp?: CompiledCsp;
   realtime?: RealtimeServer;
+  visitor?: VisitorSource;
   images?: Site["images"];
   observability?: Site["observability"];
   navigation: boolean;
@@ -49,17 +145,34 @@ export const inferOrigin = (x?: string): string | undefined => {
   return u && /^https?:$/.test(u.protocol) && (!x || u.origin + "/" === u.href) ? u.origin : x;
 };
 
+/** Changes with the pages of a build that its middleware may refuse. Undefined if it refuses none. */
+export function guardedPages(
+  { routes, publicFiles = [] }: Manifest,
+  site: Pick<Site, "middleware" | "rewrites" | "origin" | "trailingSlash">,
+): string | undefined {
+  const isPublic = publicPageTest(site);
+  const pages = new Set([...Object.keys(routes), ...publicFiles.filter((file) => file.endsWith("/index.html"))]);
+  const guarded = [...pages].filter((output) => !isPublic(outputToPath(output, site.trailingSlash ?? true)));
+  return guarded.length ? hash(guarded.sort().join("\n")) : undefined;
+}
+
 export function resolveSiteRuntime(site: Partial<Site>, root?: string): SiteRuntime {
   const mw = resolveMiddleware(site.middleware);
+  if (isDevelopment()) watchEnvValues();
+  const origin = inferOrigin(site.origin);
+  keepSiteOffFiles(origin);
   return {
     config: resolveConfig(site, root),
     rules: compileRules(site),
     preview: isPreviewDeployment(site),
-    origin: inferOrigin(site.origin),
+    origin,
     detector: typeof site.markdown === "object" ? createAgentDetector(site.markdown.userAgentDetection) : null,
     middleware: mw?.handle,
     mwMatches: mw?.matches ?? null,
+    guardedOf: (manifest) => guardedPages(manifest, { ...site, origin }),
+    csp: compileCsp(site.csp),
     realtime: site.realtime,
+    visitor: site.visitor,
     images: site.images,
     observability: site.observability,
     navigation: !!site.navigation,
@@ -78,30 +191,16 @@ function detectRoutesCandidate(root: string): { dir: string; srcDir: string } | 
   return undefined;
 }
 
-function canonicalRoot(directory: string): string {
-  const abs = resolve(directory);
-  try {
-    const real = realpathSync.native(abs);
-    const realDir = realpathSync.native(import.meta.dir);
-    if (realDir.startsWith(real + sep)) {
-      const suffix = realDir.slice(real.length);
-      if (import.meta.dir.endsWith(suffix)) return import.meta.dir.slice(0, -suffix.length);
-      return real;
-    }
-  } catch {
-    // Directory may not exist yet or realpath may fail; fall back to resolved path.
-  }
-  return abs;
-}
+/** The folder holds no site code at all. `bloodjet start` may still serve a plain static dist/ from it. */
+export class MissingSiteError extends Error {}
 
-/** Auto-detect site.tsx / src/site.tsx and/or routes/ / src/routes/ inside directory. */
 export function resolveSiteEntry(directory: string): {
   root: string;
   entry: string;
   srcDir: string;
   routesDir?: string;
 } {
-  const root = canonicalRoot(directory);
+  const root = projectRoot(directory);
   const rootEntry = join(root, "site.tsx");
   const srcEntry = join(root, "src", "site.tsx");
   const hasRoot = statSync(rootEntry, { throwIfNoEntry: false })?.isFile() ?? false;
@@ -115,7 +214,7 @@ export function resolveSiteEntry(directory: string): {
         `Found route file "${foreign.dir}/${foreign.f}" with no routes/ directory — Bloodjet reads file routes from routes/. Move it to "${foreign.target}".`,
       );
     }
-    throw new Error(`Could not find site.tsx or src/site.tsx (or routes/ / src/routes/) in ${root}`);
+    throw new MissingSiteError(`Could not find site.tsx or src/site.tsx (or routes/ / src/routes/) in ${root}`);
   }
   const entry = hasSrc ? srcEntry : hasRoot ? rootEntry : "";
   const srcDir = hasSrc ? join(root, "src") : routes ? routes.srcDir : root;
@@ -125,10 +224,9 @@ export function resolveSiteEntry(directory: string): {
 export const isExactLivePage = (s: Partial<Site>, p: Page) =>
   !!(p.render && !pageSources.has(p) && s.trailingSlash !== false && p.path !== "/" && !errorPages.has(p.path));
 
-const SQLITE_FILE_RE = /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i;
+export const SQLITE_FILE_RE = /\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$/i;
 const SQLITE_SKIP_DIRS = new Set(["node_modules", "dist", ".git"]);
 
-/** Snapshot SQLite files in project root and immediate subfolders (used by both build and check). */
 export function listSqliteFiles(root: string): Set<string> {
   const out = new Set<string>();
   try {
@@ -147,7 +245,6 @@ export function listSqliteFiles(root: string): Set<string> {
   return out;
 }
 
-/** Return primary SQLite files created since `before` (ignoring -wal/-shm/-journal sidecars). */
 export function diffCreatedSqliteFiles(root: string, before: ReadonlySet<string>): string[] {
   return [...listSqliteFiles(root)].filter((f) => !before.has(f) && !/-(?:wal|shm|journal)$/i.test(f)).sort();
 }
@@ -177,59 +274,118 @@ function pushBuildContext(ctx: { root: string; dev: boolean }) {
   };
 }
 
-/** Resolve and import user site code with JSX precompilation and React compat enabled in one shared place. */
-export async function importSiteEntry(directory: string, validate = false) {
+/** Modules a bundled server (docker, binary, Vercel) imported at the top of its generated entry. */
+export interface BundledModules {
+  site?: Site;
+  endpoints?: readonly { name: string; routePath?: string; module: object }[];
+  routes?: Readonly<Record<string, unknown>>;
+  observability?: ObservabilityModules;
+}
+
+/** The project's code. Every server gets this same shape, whether it was read from disk or bundled. */
+export interface Project {
+  root: string;
+  entry: string;
+  srcDir: string;
+  routesDir?: string;
+  rawSite: Site;
+  runtime: SiteRuntime;
+  /** "style.css" when the project has one and the site does not name a stylesheet. */
+  defaultStyle?: string;
+  routeSource?: RouteSource;
+  endpoints: () => ProjectEndpoint[];
+}
+
+export async function openProject(directory: string, dev = false): Promise<Project> {
   const resolved = resolveSiteEntry(directory);
-  const g = globalThis as Record<symbol, unknown>;
-  const prev = g[BUILD_CTX_KEY] as { root?: string; dev?: boolean } | undefined;
-  const isDev = Boolean(prev?.dev);
-  if (!isDev) enableJsxPrecompile();
-  enableReactCompat(resolved.root);
-  enableCssModuleTracking(resolved.root);
-  const popBuildContext = pushBuildContext({ root: resolved.root, dev: isDev });
+  const { root, entry, srcDir, routesDir } = resolved;
+  clearLoadedCssForRoot(root);
+  projectState().valueWarnings.clear();
+  projectState().lostRows.clear();
+  enableJsxPrecompile(root);
+  enableReactCompat(root);
+  enableCssModuleTracking(root);
+  if (dev) getCssLog().devRoots.add(normDir(root));
+  const popBuildContext = pushBuildContext({ root, dev });
   try {
-    let site: Site = {};
-    if (resolved.entry) {
-      const raw: unknown = (await importUserModule<{ default?: unknown }>(resolved.entry)).default;
-      if (validate) assertValidSite(raw, resolved.entry, Boolean(resolved.routesDir));
-      site = (raw ?? {}) as Site;
+    let rawSite: Site = {};
+    if (entry) {
+      const site: unknown = (await importUserModule<{ default?: unknown }>(entry)).default;
+      assertValidSite(site, entry, Boolean(routesDir));
+      rawSite = site;
     }
-    return { ...resolved, site };
+    const hasStyleFile = [srcDir, root].some((dir) =>
+      statSync(join(dir, "style.css"), { throwIfNoEntry: false })?.isFile(),
+    );
+    return {
+      ...resolved,
+      rawSite,
+      runtime: resolveSiteRuntime(rawSite, root),
+      defaultStyle: rawSite.style === undefined && hasStyleFile ? "style.css" : undefined,
+      routeSource: routesDir ? (await import("../routing/route-scan")).diskRouteSource(root, routesDir) : undefined,
+      endpoints: () =>
+        scanEndpoints(root, srcDir).map(({ dir, name, routePath }) => ({
+          name,
+          routePath,
+          load: () => importUserModule(`${dir}/${name}`),
+        })),
+    };
   } finally {
     popBuildContext();
   }
 }
 
+export async function bundledProject(root: string | undefined, modules: BundledModules): Promise<Project> {
+  const rawSite = modules.site ?? {};
+  const absRoot = root ?? "/";
+  const routeSource =
+    modules.routes && Object.keys(modules.routes).length
+      ? (await import("../routing/route-scan")).moduleRouteSource(absRoot, modules.routes)
+      : undefined;
+  const endpoints = (modules.endpoints ?? []).map(({ name, routePath, module }) => ({
+    name,
+    routePath: routePath ?? parseEndpointPath(name),
+    load: async () => module as Record<string, unknown>,
+  }));
+  return {
+    root: absRoot,
+    entry: "",
+    srcDir: absRoot,
+    routesDir: routeSource?.dir,
+    rawSite,
+    runtime: resolveSiteRuntime(rawSite, root),
+    routeSource,
+    endpoints: () => endpoints,
+  };
+}
+
 export async function loadSite(
-  directory: string,
+  source: string | Project,
   dev = false,
   priorityPaths?: ReadonlySet<string>,
-  routeScan?: import("../routing/route-scan").RouteTreeScan,
+  routeScan?: RouteTreeScan,
   treeVersion?: number,
 ) {
-  const resolved = resolveSiteEntry(directory);
-  clearLoadedCssForRoot(resolved.root);
-  enableCssModuleTracking(resolved.root);
-  if (dev) getCssLog().devRoots.add(normDir(resolved.root));
-  const popBuildContext = pushBuildContext({ root: resolved.root, dev });
+  const project = typeof source === "string" ? await openProject(source, dev) : source;
+  const { root, rawSite, runtime, routeSource } = project;
+  const popBuildContext = pushBuildContext({ root, dev });
   try {
-    const { site: rawSite } = await importSiteEntry(directory, true);
-    const runtime = resolveSiteRuntime(rawSite, resolved.root);
     let fileRoutes: CompiledFileRoutes | undefined;
     const sl = runtime.config.trailingSlash;
     let pages = (rawSite.pages ?? []).map((p) => {
-      const s = p.path;
+      const s = normalizeNfc(p.path);
       const np =
         s === "/" || errorPages.has(s) || !isValidRoutePath(s) || (p.render && rawSite.trailingSlash !== false)
           ? s
           : sl
             ? s.replace(/\/?$/, "/")
-            : s.replace(/\/+$/, "");
-      return np === s ? p : { ...p, path: np };
+            : trimEndSlashes(s);
+      return np === p.path ? p : { ...p, path: np };
     });
-    if (resolved.routesDir) {
+    if (routeSource) {
       const { compileFileRoutes } = await import("../routing/routes");
-      fileRoutes = await compileFileRoutes(resolved.root, {
+      fileRoutes = await compileFileRoutes(root, {
+        source: routeSource,
         trailingSlash: sl,
         basePath: runtime.config.basePath,
         priorityPaths,
@@ -238,23 +394,26 @@ export async function loadSite(
       });
       pages = [...fileRoutes.pages, ...pages];
     }
-    const defaultStyle =
-      rawSite.style === undefined &&
-      (statSync(join(resolved.srcDir, "style.css"), { throwIfNoEntry: false })?.isFile() ||
-        (resolved.srcDir !== resolved.root &&
-          statSync(join(resolved.root, "style.css"), { throwIfNoEntry: false })?.isFile()))
-        ? "style.css"
-        : undefined;
     const site: Site & { pages: Page[] } = {
       ...rawSite,
-      ...(defaultStyle ? { style: defaultStyle } : {}),
+      style: rawSite.style ?? project.defaultStyle,
       origin: runtime.origin,
       pages,
     };
     const routeManifest: RouteManifest | undefined = fileRoutes?.manifest;
     const rawSitePages = pages.slice(fileRoutes ? fileRoutes.pages.length : 0);
-    return { ...resolved, rawSite, site, rawSitePages, ...runtime, fileRoutes, routeManifest };
+    // Only this copy of the function knows the collections of a site that was loaded apart from the caller.
+    return { ...project, site, rawSitePages, ...runtime, fileRoutes, routeManifest, listServerContent };
   } finally {
     popBuildContext();
   }
 }
+
+export type LoadedSite = Awaited<ReturnType<typeof loadSite>>;
+
+/** What the server loads beside the pages and endpoints. */
+export const listObsFiles = (root: string) =>
+  ["instrumentation", "src/instrumentation", "evlog.config", "src/evlog.config"]
+    .map((name) => resolve(root, `${name}.ts`))
+    .filter((file) => existsSync(file));
+export const hasObs = (root: string) => listObsFiles(root).length > 0;

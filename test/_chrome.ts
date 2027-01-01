@@ -39,8 +39,16 @@ export interface ChromeInstance {
   readonly port: string;
   readonly httpBase: string;
   readonly wsUrl: string;
+  /** The end of what it wrote, which says why a tab crashed. */
+  said(): string;
   isAlive(): boolean;
-  newTab(): Promise<{ id: string; webSocketDebuggerUrl: string }>;
+  newTab(context?: string): Promise<{ id: string; webSocketDebuggerUrl: string }>;
+  /** Cookies and storage of its own, as another person's browser has them. */
+  newContext(): Promise<string>;
+  /** With all its tabs. Chrome keeps some processes for each one that is open. */
+  closeContext(id: string): Promise<void>;
+  /** Comes back once the tab is gone. */
+  closeTab(id: string): Promise<void>;
   firstPageWsUrl(): Promise<string>;
   close(): Promise<void>;
 }
@@ -53,7 +61,9 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
     [bin, ...CHROME_FLAGS, `--user-data-dir=${userDataDir}`, "--remote-debugging-port=0", "about:blank"],
     { stdout: "ignore", stderr: "pipe", env },
   );
+  let isExpectedToExit = false;
   const cleanup = async () => {
+    isExpectedToExit = true;
     try {
       proc.kill();
     } catch {}
@@ -65,6 +75,7 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
   const dec = new TextDecoder();
   let stderrBuf = "";
   let wsUrl = "";
+  let said = "";
   const deadline = Date.now() + startupTimeoutMs;
   const activePortFile = join(userDataDir, "DevToolsActivePort");
 
@@ -76,8 +87,10 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) break;
+        const text = dec.decode(chunk.value);
+        said = (said + text).slice(-6000);
         if (!wsUrl) {
-          stderrBuf += dec.decode(chunk.value);
+          stderrBuf += text;
           const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
           if (match) wsUrl = match[1]!;
         }
@@ -127,18 +140,67 @@ async function startOnce(bin: string, startupTimeoutMs: number): Promise<ChromeI
       );
     }
 
+    // Nothing answers a test whose Chrome crashed. An error nobody catches ends the test that runs now.
+    void proc.exited.then(() => {
+      if (!isExpectedToExit) throw new Error(`Chrome died during the test (${proc.signalCode ?? proc.exitCode})`);
+    });
+
+    /** One question to the browser itself, on a connection of its own. */
+    const ask = async (method: string, params = {}): Promise<Record<string, string>> => {
+      const socket = new WebSocket(wsUrl);
+      const answer = Promise.withResolvers<Record<string, string>>();
+      socket.onopen = () => socket.send(JSON.stringify({ id: 1, method, params }));
+      socket.onerror = answer.reject;
+      socket.onmessage = ({ data }) => {
+        const { id, result, error } = JSON.parse(String(data));
+        if (id !== 1) return;
+        if (error) answer.reject(new Error(error.message));
+        else answer.resolve(result);
+        // Chrome ends a context with the connection that made it, so this one stays.
+        if (method !== "Target.createBrowserContext") socket.close();
+      };
+      return answer.promise;
+    };
+
+    const closeTab = async (id: string) => {
+      // Chrome says that it closes a tab, and then doesn't when the page begins a load of its own in that moment.
+      for (let tries = 0; tries < 100; tries++) {
+        const answer = await fetch(`${httpBase}/json/close/${id}`).catch(() => undefined);
+        await answer?.text();
+        if (!answer || answer.status === 404) return;
+        await Bun.sleep(50);
+      }
+      throw new Error("Chrome didn't close the tab");
+    };
+
     return {
       proc,
       port,
       httpBase,
       wsUrl,
+      said: () => said,
       isAlive: () => proc.exitCode === null,
-      async newTab() {
+      newContext: async () => (await ask("Target.createBrowserContext")).browserContextId!,
+      async closeContext(browserContextId) {
+        // First the tabs, because Chrome never answers when one of them begins a load in that moment.
+        const { targetInfos } = (await ask("Target.getTargets")) as unknown as {
+          targetInfos: { targetId: string; type: string; browserContextId?: string }[];
+        };
+        const tabs = targetInfos.filter((it) => it.type === "page" && it.browserContextId === browserContextId);
+        await Promise.all(tabs.map(({ targetId }) => closeTab(targetId)));
+        await ask("Target.disposeBrowserContext", { browserContextId });
+      },
+      async newTab(context) {
+        if (context) {
+          const { targetId } = await ask("Target.createTarget", { url: "about:blank", browserContextId: context });
+          return { id: targetId!, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${targetId}` };
+        }
         return (await (await fetch(`${httpBase}/json/new?about:blank`, { method: "PUT" })).json()) as {
           id: string;
           webSocketDebuggerUrl: string;
         };
       },
+      closeTab,
       async firstPageWsUrl() {
         for (let i = 0; i < 60; i++) {
           try {
@@ -179,4 +241,130 @@ export async function launchChrome(opts?: { bin?: string; startupTimeoutMs?: num
     console.error(`[test/_chrome] First Chrome launch failed, retrying launch once:\n${(firstErr as Error).message}`);
     return await startOnce(bin, startupTimeoutMs);
   }
+}
+
+/** A new tab with the three things most tests need: open an address, run code in the page, wait for a condition. */
+export async function openPage(chrome: ChromeInstance, context?: string) {
+  const { id: target, webSocketDebuggerUrl } = await chrome.newTab(context);
+  const socket = new WebSocket(webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve;
+    socket.onerror = reject;
+  });
+  let lastId = 0;
+  const waiting = new Map<number, PromiseWithResolvers<Record<string, unknown>> & { what: string; since: number }>();
+  /** The last things that happened to the tab. */
+  const events: string[] = [];
+  const note = (what: string, more: { reason?: string; url?: string; frame?: { url: string } } = {}) => {
+    const { reason = "", url = more.frame?.url ?? "" } = more;
+    events.push(`${new Date().toISOString()} ${what} ${reason} ${url}`.trim());
+    if (events.length > 15) events.shift();
+  };
+  const dialogs: { type: string; message: string; url: string }[] = [];
+  let isCrashed = false;
+  socket.onmessage = (event) => {
+    const { id, method, params, result, error } = JSON.parse(String(event.data));
+    if (method === "Page.javascriptDialogOpening") {
+      dialogs.push({ type: params.type, message: params.message, url: params.url });
+      // An open dialog stops the page, so the test would wait for ever. The page may have closed it by itself already.
+      void send("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    }
+    if (/^(Inspector|Page)/.test(method) && !/lifecycle|Frame(Resized|Attached|Detached)/i.test(method))
+      note(method, params);
+    if (method === "Inspector.targetCrashed") {
+      isCrashed = true;
+      for (const reply of waiting.values()) reply.reject(new Error("The tab crashed"));
+      waiting.clear();
+    }
+    if (error) waiting.get(id)?.reject(new Error(error.message));
+    else waiting.get(id)?.resolve(result);
+    waiting.delete(id);
+  };
+  const send = (method: string, params: Record<string, unknown> = {}) => {
+    if (isCrashed) return Promise.reject(new Error("The tab crashed"));
+    const reply = Promise.withResolvers<Record<string, unknown>>();
+    const what = `${method} ${params.expression ?? params.url ?? ""}`.trim().slice(0, 200);
+    waiting.set(++lastId, { ...reply, what, since: Date.now() });
+    socket.send(JSON.stringify({ id: lastId, method, params }));
+    return reply.promise;
+  };
+  socket.onclose = ({ code }) => note(`the connection closed (${code})`);
+  await send("Page.enable");
+  // Chrome slows the timers of a tab nobody looks at.
+  await send("Page.bringToFront");
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  const run = async <T>(expression: string): Promise<T> => {
+    const reply = (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
+      result: { value: T };
+      exceptionDetails?: { exception?: { description?: string }; text: string };
+    };
+    const failure = reply.exceptionDetails;
+    if (failure) throw new Error(failure.exception?.description ?? failure.text);
+    return reply.result.value;
+  };
+  const mouse = async (selector: string, ...types: string[]) => {
+    const [x, y] = await run<number[]>(`(({ x, y, width, height }) => [x + width / 2, y + height / 2])(
+      document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect())`);
+    for (const type of types) await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+  };
+  return {
+    run,
+    /** Real input, unlike `element.click()`. What a browser does by itself, such as fetching ahead, takes nothing else. */
+    pointAt: (selector: string) => mouse(selector, "mouseMoved"),
+    click: (selector: string) => mouse(selector, "mouseMoved", "mousePressed", "mouseReleased"),
+    /** For code that leaves the page: Chrome answers with an error when the page goes away before the code has ended. */
+    runSoon: (code: string) => run(`void setTimeout(() => { ${code} })`),
+    /** Runs the code in every document from now on, before anything of the page. */
+    runFirst: (source: string) => send("Page.addScriptToEvaluateOnNewDocument", { source }),
+    /** Every dialog the page opened, with the address of the frame it came from. */
+    dialogs,
+    open: (url: string) => send("Page.navigate", { url }),
+    /** A cookie of an address, also one that no script can read. */
+    async cookie(url: string, name: string) {
+      const { cookies } = (await send("Network.getCookies", { urls: [url] })) as {
+        cookies: { name: string; value: string }[];
+      };
+      return cookies.find((cookie) => cookie.name === name)?.value;
+    },
+    /**
+     * Where the tab is, for a test that gets no further. It asks on a connection of its own, and says so when the page
+     * answers nothing there either.
+     */
+    async report(look: string): Promise<string> {
+      const unanswered = [...waiting.values()].map(({ what, since }) => `${new Date(since).toISOString()} ${what}`);
+      const ask = async (method: string, params = {}) => {
+        const own = new WebSocket(webSocketDebuggerUrl);
+        const reply = Promise.withResolvers<string>();
+        own.onopen = () => own.send(JSON.stringify({ id: 1, method, params }));
+        own.onmessage = ({ data }) => {
+          const { id, result, error } = JSON.parse(String(data));
+          if (id === 1) reply.resolve(JSON.stringify(result ?? error));
+        };
+        own.onerror = own.onclose = () => reply.resolve("no connection");
+        const answer = await Promise.race([reply.promise, Bun.sleep(3000).then(() => "no answer")]);
+        own.close();
+        return answer;
+      };
+      const [history, page] = await Promise.all([
+        ask("Page.getNavigationHistory"),
+        ask("Runtime.evaluate", { expression: look, returnByValue: true }),
+      ]);
+      return JSON.stringify({ target, unanswered, events, history, page }, null, 2);
+    },
+    turnOffScripts: () => send("Emulation.setScriptExecutionDisabled", { value: true }),
+    async blockRequests(blocked: boolean | string[]) {
+      await send("Network.enable");
+      await send("Network.setBlockedURLs", { urls: blocked === true ? ["*"] : blocked || [] });
+    },
+    async waitFor(condition: string, seconds = 10) {
+      for (let attempt = 0; attempt < seconds * 25; attempt++) {
+        // The page may be between two documents.
+        if (await run<boolean>(`Boolean(${condition})`).catch(() => false)) return;
+        if (isCrashed) throw new Error(`The tab crashed before this became true: ${condition}`);
+        await Bun.sleep(40);
+      }
+      throw new Error(`Never became true: ${condition}`);
+    },
+    [Symbol.dispose]: () => socket.close(),
+  };
 }

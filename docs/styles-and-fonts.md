@@ -20,6 +20,8 @@ export default {
 
 For Tailwind CSS v4, run `bun add tailwindcss` and add `@import "tailwindcss";` to `style.css` (supports `@theme`, `@apply`, `@utility`, `@custom-variant`, `@plugin`, `@source`, and hot-swapping in `dev`).
 
+Tailwind looks for classes in your code (`.ts`, `.tsx`, `.js`, `.jsx`, `.css` and `routes/**/page.mdx`), not in Markdown, JSON or HTML. The folder of a collection is never read, so nobody who writes there can add CSS to your site. For a class that only a post uses, write `@source inline("mt-6 underline");`. `bloodjet check` names such classes and shows the line. For other folders, such as `./data`, an `@source "./data";` reads every file.
+
 ## Reference
 
 | Feature | Behavior |

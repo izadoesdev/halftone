@@ -31,7 +31,7 @@ test("Site.middleware protects static pages, .md twins, Accept: text/markdown, H
         }
         return next();
       },
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home", description: "Public home desc" }, body: <main><h1>Home</h1><a href="/members/">Members</a></main> },
         { path: "/members/", meta: { title: "Members", description: "Secret member text" }, body: <main><h1>Members Only</h1><p>Secret static content.</p></main> },
         { path: "/account/", meta: { title: "Account", robots: { index: false } }, body: null, render: () => <main><h1>Account Live</h1><p>Secret live content.</p></main> },
@@ -96,6 +96,8 @@ test("Site.middleware protects static pages, .md twins, Accept: text/markdown, H
     expect(mHead.headers.get("cache-control")).toBe("private, no-store");
     expect(await mHead.text()).toBe("");
 
+    expect(await (await get("/account/", { headers: auth })).text()).toContain("Secret live content");
+
     // Hashed CSS asset stays OUTSIDE middleware (200 without auth, immutable in prod)
     const homeHtml = await (await get("/")).text();
     const cssHref = homeHtml.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1];
@@ -106,9 +108,13 @@ test("Site.middleware protects static pages, .md twins, Accept: text/markdown, H
     expect((await get("/llms-full.txt", { headers: auth })).status).toBe(404);
   }
 
-  // bloodjet check warns about /members/ in sitemap.xml!
+  // unscoped non-public middleware omits all pages from sitemap.xml (no leak, no false missing-from-sitemap warning)
+  const sitemapXml = await Bun.file(root + "/dist/sitemap.xml").text();
+  expect(sitemapXml).not.toContain("/members/");
   const report = await auditSite(root);
-  expect(report.issues.some((i) => i.kind === "private-sitemap-candidate" && i.page === "/members/")).toBe(true);
+  expect(
+    report.issues.filter((i) => i.kind === "private-sitemap-candidate" || i.kind === "missing-from-sitemap"),
+  ).toEqual([]);
 });
 
 test("Site.middleware { match, handle } keeps unmatched public static pages fast & public, omits page text from llms.txt, and honors explicit llms.full: true", async () => {
@@ -118,7 +124,7 @@ test("Site.middleware { match, handle } keeps unmatched public static pages fast
     export default {
       origin: "https://acme.example",
       middleware: {
-        match: ["/members/*"],
+        match: ["/members"],
         handle(req, _ctx, next) {
           if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
           return next();
@@ -159,10 +165,15 @@ test("Site.middleware { match, handle } keeps unmatched public static pages fast
   expect(llmsFull).toContain("# About");
   expect(llmsFull).not.toContain("Private club text");
 
-  // bloodjet check warns on /members/ (covered by middlewareMatch) and NOT on public / or /about/!
+  // /members/ is excluded from sitemap.xml while public / and /about/ stay listed, with zero sitemap check warnings!
+  const sitemapXml = await (await get("/sitemap.xml")).text();
+  expect(sitemapXml).toContain("https://acme.example/");
+  expect(sitemapXml).toContain("https://acme.example/about/");
+  expect(sitemapXml).not.toContain("/members/");
   const report = await auditSite(root);
-  const privPages = report.issues.filter((i) => i.kind === "private-sitemap-candidate").map((i) => i.page);
-  expect(privPages).toEqual(["/members/"]);
+  expect(
+    report.issues.filter((i) => i.kind === "private-sitemap-candidate" || i.kind === "missing-from-sitemap"),
+  ).toEqual([]);
 });
 
 test("middleware protects static pages with basePath and trailingSlash: false, and --engine blood refuses middleware sites", async () => {
@@ -174,7 +185,7 @@ test("middleware protects static pages with basePath and trailingSlash: false, a
       basePath: "/app",
       trailingSlash: false,
       middleware: {
-        match: ["/members/*"],
+        match: ["/members"],
         handle(req, _ctx, next) {
           if (new URL(req.url).pathname.startsWith("/app/members") && req.headers.get("authorization") !== "Bearer ok") {
             return unauthorized;
@@ -199,7 +210,7 @@ test("middleware protects static pages with basePath and trailingSlash: false, a
     expect((await get("/app/members.md")).status).toBe(401);
     expect((await get("/app/members", { headers: { Accept: "text/markdown" } })).status).toBe(401);
     expect((await get("/app/%6dembers")).status).toBe(401);
-    expect((await get("/app//members")).status).toBe(401);
+    expect((await get("/app//members")).status).toBe(400);
 
     const ok = await get("/app/members.md", { headers: { Authorization: "Bearer ok" } });
     expect(ok.status).toBe(200);
@@ -229,7 +240,7 @@ test("static-host builds (VERCEL=1) fail with one clear line when Site.middlewar
     `import { unauthorized, type Site } from "bloodjet";
     export default {
       middleware: {
-        match: ["/members/*"],
+        match: ["/members"],
         handle: (req, _ctx, next) => (req.headers.get("cookie") === "s=1" ? next() : unauthorized),
       },
       pages: [
@@ -273,8 +284,8 @@ test("static-host builds (VERCEL=1) fail with one clear line when Site.middlewar
     "site.tsx",
     `import { unauthorized, type Site } from "bloodjet";
     export default {
-      middleware: { match: ["/live/*"], handle: () => unauthorized },
-      pages: [
+      middleware: { match: ["/live"], handle: () => unauthorized },
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         { path: "/live/", meta: { title: "Live" }, body: null, render: () => <p>ok</p> },
       ],
@@ -288,9 +299,58 @@ test("static-host builds (VERCEL=1) fail with one clear line when Site.middlewar
   expect(liveOnlyBuild.exitCode).toBe(0);
 });
 
-test("middlewareMatch fails closed on malformed percent-encoding and omits llms-full.txt by default when public pages exist", async () => {
-  const matcher = createMiddlewareMatcher(["/members/*"]);
-  expect(matcher("/%E0%A4%A")).toBe(true);
+test("a static host gets no page that a rule guards, and a file no public address, when an accent is written in two ways", async () => {
+  // "é" as macOS writes it in file names: an "e" with an accent after it.
+  const split = "e\u0301";
+  await write(
+    "site.tsx",
+    `import { unauthorized, type Site } from "bloodjet";
+    import { defineCollection } from "bloodjet/content";
+    const notes = defineCollection({ dir: "content/notes", basePath: "/notes" });
+    const found = [await notes.get("caf\\u00e9/plan"), await notes.get("cafe\\u0301/plan")];
+    export default {
+      origin: "https://acme.example",
+      llms: { full: true },
+      middleware: { match: ["/notes/caf\\u00e9"], handle: () => unauthorized },
+      pages: [
+        { path: "/", llms: false, meta: { title: "Found " + found.map((entry) => entry?.url).join(" ") }, body: <main><h1>Home</h1></main> },
+        ...(await notes.pages(({ Content }) => ({ body: <main><Content /></main> }))),
+      ],
+    } satisfies Site;`,
+  );
+  await write(`content/notes/caf${split}/plan.md`, "---\ntitle: Hushed plan\n---\n\nHushed words.\n");
+  await write(`content/notes/r${split}sum${split}.md`, "---\ntitle: Open note\n---\n\nOpen words.\n");
+
+  await publish(root);
+  const read = (file: string) => Bun.file(`${root}/dist/${file}`).text();
+  for (const file of ["sitemap.xml", "llms.txt", "llms-full.txt"]) {
+    const text = decodeURI(await read(file));
+    expect(text).toContain("/notes/résumé");
+    expect(text).not.toMatch(/hushed|plan/i);
+  }
+  expect(await read("index.html")).toContain("<title>Found /notes/café/plan/ /notes/café/plan/</title>");
+
+  for (const host of ["VERCEL", "NETLIFY", "CF_PAGES"]) {
+    const env = { ...process.env, VERCEL: "", NETLIFY: "", CF_PAGES: "", [host]: host === "NETLIFY" ? "true" : "1" };
+    const build = Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, "build", root], { env });
+    expect(build.stderr.toString()).toContain("Site.middleware covers static page(s) (/notes/café/plan/)");
+    expect(build.exitCode).toBe(1);
+  }
+}, 30_000);
+
+test("middlewareMatch uses plain prefixes only, rejects wildcards/params/extensions, and omits llms-full.txt by default when public pages exist", async () => {
+  expect(() => createMiddlewareMatcher(["/members/*"])).toThrow(/plain path prefixes only/);
+  expect(() => createMiddlewareMatcher(["/members/:id"])).toThrow(/plain path prefixes only/);
+  expect(() => createMiddlewareMatcher(["/members/[id]"])).toThrow(/plain path prefixes only/);
+  expect(() => createMiddlewareMatcher(["/members.md"])).toThrow(/plain path prefixes only/);
+  // It would guard nothing, because the path of a request is decoded.
+  expect(() => createMiddlewareMatcher(["/caf%C3%A9"])).toThrow(/plain path prefixes only/);
+  const matcher = createMiddlewareMatcher(["/members"]);
+  expect(matcher("/members")).toBe(true);
+  expect(matcher("/members/")).toBe(true);
+  expect(matcher("/members/profile")).toBe(true);
+  expect(matcher("/members.md")).toBe(true);
+  expect(matcher("/membership/")).toBe(false);
   expect(matcher("/about/")).toBe(false);
 
   await write(
@@ -298,7 +358,7 @@ test("middlewareMatch fails closed on malformed percent-encoding and omits llms-
     `import { unauthorized, type Site } from "bloodjet";
     export default {
       origin: "https://acme.example",
-      middleware: { match: ["/members/*"], handle: () => unauthorized },
+      middleware: { match: ["/members"], handle: () => unauthorized },
       pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         { path: "/about/", meta: { title: "About" }, body: <main><h1>About</h1></main> },
@@ -319,13 +379,13 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
     export default {
       origin: "https://example.com",
       middleware: {
-        match: ["/members/*", "/account/*", "/shared/*"],
+        match: ["/members", "/account", "/shared"],
         handle(req, _ctx, next) {
           if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
           return next();
         },
       },
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: "PUBLIC" },
         { path: "/live/", meta: { title: "Live" }, body: null, render: () => "PUBLIC_LIVE" },
         { path: "/members/", meta: { title: "Members" }, body: <main>STATIC_HOST_SECRET</main> },
@@ -370,6 +430,11 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
     using server = await open(root, 0);
     const port = server.port!;
 
+    for (const path of ["/members/", "/account/", "/shared/"]) {
+      const res = await fetch(server.url.origin + path, { headers: { Authorization: "Bearer ok" } });
+      expect(await res.text()).toContain("HOST_SECRET");
+    }
+
     // 1. Forged Host headers after priming the prefix cache -> all 400, 0 leaks
     for (const good of ["x", "example.com", `127.0.0.1:${port}`, "[::1]:80"]) {
       await rawGet(port, "/", good);
@@ -406,7 +471,10 @@ test("Host validation blocks forged headers (0 leaks), allows real hosts (unders
       "a-.com",
       "-a.com",
     ]) {
-      const allowed = h.startsWith("localhost:") || h.startsWith("[::1]:") || h.toLowerCase() === "example.com";
+      const allowed =
+        h.startsWith("localhost:") ||
+        h.startsWith("[::1]:") ||
+        ["example.com", "EXAMPLE.com", "example.com."].includes(h);
       if (isDevServer && !allowed) {
         expect((await rawGet(port, "/", h)).status).toBe(403);
         expect((await rawGet(port, "/live/", h)).status).toBe(403);
@@ -476,7 +544,7 @@ test("full leak matrix (global & scoped { match, handle } across start/dev): 32 
       const auth = (req: Request, _ctx: any, next: any) =>
         /^\\/(members|account|u)\\b/i.test(new URL(req.url).pathname) && req.headers.get("cookie") !== "s=1"
           ? new Response("login", { status: 401 }) : next();
-      export default { origin: "https://example.com", meta: { title: "T", description: "d" }, middleware: auth, pages: [
+      export default { origin: "https://example.com", meta: { title: "T", description: "d" }, middleware: auth, visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         { path: "/members/", meta: { title: "MSECRETTITLE" }, body: <main><h1>STATICSECRET</h1></main> },
         { path: "/account/", meta: { title: "Acc" }, body: null, render: () => <main>LIVESECRET</main> },
@@ -487,8 +555,8 @@ test("full leak matrix (global & scoped { match, handle } across start/dev): 32 
         req.headers.get("cookie") !== "s=1" ? new Response("login", { status: 401 }) : next();
       export default {
         origin: "https://example.com", meta: { title: "T", description: "d" },
-        middleware: { match: ["/members/*", "/account/*", "/u/*"], handle: auth },
-        pages: [
+        middleware: { match: ["/members", "/account", "/u"], handle: auth },
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
           { path: "/members/", meta: { title: "MSECRETTITLE" }, body: <main><h1>STATICSECRET</h1></main> },
           { path: "/account/", meta: { title: "Acc" }, body: null, render: () => <main>LIVESECRET</main> },
@@ -522,11 +590,13 @@ test("full leak matrix (global & scoped { match, handle } across start/dev): 32 
     const idx = buf.indexOf("\r\n\r\n");
     return { body: idx === -1 ? "" : buf.slice(idx + 4) };
   }
-  for (const code of configs) {
-    await write("site.tsx", code);
-    await publish(root, { json: true });
+  for (const [i, code] of configs.entries()) {
+    // This process would start the first site again from the same folder.
+    const folder = `${root}/leaks-${i}`;
+    await Bun.write(`${folder}/site.tsx`, code);
+    await publish(folder, { json: true });
     for (const open of [start, dev]) {
-      using server = await open(root, 0);
+      using server = await open(folder, 0);
       for (const p of paths) {
         for (const mod of mods) {
           const hdrs = mod.headers
@@ -550,4 +620,49 @@ test("full leak matrix (global & scoped { match, handle } across start/dev): 32 
       expect((await fetch(server.url.origin + "/members/", { headers: { "If-None-Match": '"x"' } })).status).toBe(401);
     }
   }
+});
+
+test("sitemap.xml lists the addresses of a page with parameters that middleware lets everybody see, and no others", async () => {
+  // The server refuses the decomposed form of a letter.
+  const ids = [
+    "open",
+    "private",
+    "Private",
+    "private-looking",
+    "a b",
+    "caf\u00e9",
+    "cafe\u0301",
+    "CAF\u00c9",
+    "caf\u00e8",
+  ];
+  await write(
+    "site.tsx",
+    `export default {
+      origin: "https://acme.example",
+      middleware: { match: ["/items/private", "/items/caf\u00e9"], handle: () => new Response("Sign in", { status: 401 }) },
+      visitor: null, pages: [
+        { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
+        {
+          path: "/items/[id]/",
+          meta: { title: "Item" },
+          sitemap: { params: () => ${JSON.stringify(ids)}.map((id) => ({ id })) },
+          render: () => <h1>Item</h1>,
+        },
+      ],
+    };`,
+  );
+  await publish(root);
+  using server = await start(root, 0);
+  const listed = await (await fetch(new URL("/sitemap.xml", server.url))).text();
+  const statuses = new Set<number>();
+  for (const id of ids) {
+    const path = `/items/${encodeURIComponent(id)}/`;
+    const { status } = await fetch(new URL(path, server.url), { redirect: "manual" });
+    statuses.add(status);
+    expect({ id, isListed: listed.includes(`<loc>https://acme.example${path}</loc>`) }).toEqual({
+      id,
+      isListed: status === 200,
+    });
+  }
+  expect([...statuses].sort()).toEqual([200, 400, 401]);
 });

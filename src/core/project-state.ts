@@ -1,4 +1,5 @@
-import type { Mode } from "./internal";
+import type { ContentFileTable } from "../content/content-files";
+import type { Mode, PersonalPart } from "./internal";
 
 export type RegisteredClient = {
   path: string;
@@ -21,15 +22,40 @@ export type DiscoveredIsland = {
   suffix?: string;
 };
 
+export type RegisteredCollection = {
+  dir: string;
+  listFiles(): string[];
+  /** The addresses of the images and other files that its entries use. */
+  listUsedFiles(): Promise<{ images: string[]; files: string[] }>;
+  /** What a server needs to show each entry: the entries themselves, drafts too, and the files that they name. */
+  listServerFiles(): Promise<{ entries: string[]; table: ContentFileTable }>;
+};
+
 export interface ProjectState {
   readonly registeredClients: Map<string, RegisteredClient>;
   readonly islandRegistry: Map<string, DiscoveredIsland[]>;
+  /** Every "use client" file, with the island files whose components it passes on to its importers. */
+  readonly clientModules: Map<string, Set<string>>;
+  /** Modules Bloodjet imported itself for server-rendered content, such as the components an MDX file uses. */
+  readonly serverImports: Set<string>;
+  /** Each content collection, by its folder and patterns. */
+  readonly collections: Map<string, RegisteredCollection>;
+  /** Each `personal()` by its name. A page that is kept names its parts, so any process can make them. */
+  readonly personalParts: Map<string, PersonalPart>;
+  /** Addresses where a bucket or a web server gives out what visitors sent. */
+  readonly fileAddresses: Set<string>;
+  siteOrigin: string | undefined;
+  /** The names of the stores that the site keeps in `.data/`. */
+  readonly diskStores: Set<string>;
   readonly ordinals: Map<string, number>;
   readonly loggedIssues: Set<string>;
+  /** What was said about values from data that don't work, by what it is about, see value-warning.ts. */
+  readonly valueWarnings: Map<string, string>;
+  /** What was said about rows of data that have no page. */
+  readonly lostRows: Set<string>;
   cacheTrace: boolean;
   readonly cssGraphId: symbol;
   usesCompat: boolean;
-  fwLen?: Record<string, number>;
 }
 
 export interface ProjectRuntime {
@@ -42,18 +68,25 @@ export interface ProjectRuntime {
 
 const builtinClients = new Map<string, RegisteredClient>();
 
-/** Register a framework-owned built-in client (e.g. realtime <Live>) once for every project state. */
 export function registerBuiltinClient(key: string, client: RegisteredClient): void {
   builtinClients.set(key, client);
 }
 
-/** Create an isolated mutable state object for one project build/graph. */
 export function createProjectState(): ProjectState {
   return {
     registeredClients: new Map(),
     islandRegistry: new Map(),
+    clientModules: new Map(),
+    serverImports: new Set(),
+    collections: new Map(),
+    personalParts: new Map(),
+    fileAddresses: new Set(),
+    siteOrigin: undefined,
+    diskStores: new Set(),
     ordinals: new Map(),
     loggedIssues: new Set(),
+    valueWarnings: new Map(),
+    lostRows: new Set(),
     cacheTrace: false,
     cssGraphId: Symbol("bloodjet.cssGraph"),
     usesCompat: false,
@@ -73,30 +106,37 @@ export function configureProjectRuntime(runtime: ProjectRuntime): void {
   (globalThis as Record<symbol, ProjectRuntime | undefined>)[PROJECT_RUNTIME_KEY] = runtime;
 }
 
-/** Return the active project's mutable state (one host instance in production, one per graph in dev). */
 export function projectState(): ProjectState {
   return getProjectRuntime()?.currentState() ?? hostState;
 }
 
-/** Return all registered clients for the active project, including lazily-loaded framework built-ins. */
+/** The folder of each content collection, its entries, and the files that they name. */
+export async function listServerContent() {
+  const collections = [...projectState().collections.values()];
+  const lists = await Promise.all(collections.map((one) => one.listServerFiles()));
+  const table: ContentFileTable = Object.assign({}, ...lists.map((list) => list.table));
+  return {
+    dirs: collections.map(({ dir }) => dir),
+    entries: [...new Set(lists.flatMap((list) => list.entries))],
+    table,
+  };
+}
+
 export function listRegisteredClients(state = projectState()): RegisteredClient[] {
   if (!builtinClients.size) return [...state.registeredClients.values()];
   return [...builtinClients.values(), ...state.registeredClients.values()];
 }
 
-/** Import a user project module into the active project graph (or host runtime in production). */
 export function importUserModule<T = Record<string, unknown>>(specifier: string): Promise<T> {
   const runtime = getProjectRuntime();
   return runtime ? runtime.importUserModule<T>(specifier) : (import(specifier) as Promise<T>);
 }
 
-/** Hand an already-resolved framework or Preact module path to the shared framework loader when active. */
 export function resolveSharedFramework(absPath: string, bareSpec?: string): { path: string; namespace?: string } {
   const runtime = getProjectRuntime();
   return runtime ? runtime.resolveShared(absPath, bareSpec) : { path: absPath };
 }
 
-/** Read a module's exported keys in a disposable graph when dev graph sharing is active. */
 export function probeModuleExports(resolvedPath: string): Promise<string[]> {
   const runtime = getProjectRuntime();
   return runtime

@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { cp, mkdir, rm } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { publish } from "../src/build/build";
 import { precompileJsx } from "../src/core/jsx-precompile";
+import { freePort, waitUntilReady } from "./security/helpers";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -53,7 +54,7 @@ function extractFrame(text: string, filePath: string): { line: number; col: numb
 }
 
 async function fetchFromRealDev(dir: string, pathname = "/"): Promise<{ status: number; text: string }> {
-  const port = 17000 + Math.floor(Math.random() * 15000);
+  const port = freePort();
   const proc = Bun.spawn([process.execPath, CLI, "dev", dir, "--port", String(port)], {
     stdout: "pipe",
     stderr: "pipe",
@@ -155,12 +156,12 @@ test("dev 3: throw inside an island server render reports exact source line and 
     "",
   ].join("\n");
   const islandSrc = [
-    `import { island } from ${BJ_IMPORT};`,
+    `"use client";`,
     `import { IslandView } from "./island-view";`,
     "function Widget({ user }: { user?: { name: string } }) {",
     "  return <IslandView user={user} />;",
     "}",
-    "export default island(import.meta, Widget);",
+    "export default Widget;",
     "",
   ].join("\n");
   const siteSrc = [
@@ -261,6 +262,127 @@ test("dev 6: throw in a file with long lines reports exact source line and colum
   expect(extractFrame(res.text, sitePath)).toEqual(expected);
 });
 
+test("the production server names the line of the source, wherever an element breaks", async () => {
+  const source = `// The first line is a comment.
+import type { Site } from ${BJ_IMPORT};
+
+/* Comments, types and empty lines
+   don't take part in the compiled code. */
+type Item = { id: number; name?: string };
+
+const items: Item[] = [{ id: 1 }, { id: 2 }];
+const fail = (name: string): string => {
+  throw new Error(name);
+};
+const identity = <T,>(value: T) => value;
+
+const Card = ({ title, children }: { title: string; children?: unknown }) => (
+  <section title={title!}>
+    {/* It's a comment with an apostrophe */}
+    <h2>It's {title}</h2>
+
+    {children}
+  </section>
+);
+
+const breaks: Record<string, () => unknown> = {
+  attribute: () => (
+    <main class="a">
+      <p
+        id="b"
+        title={fail("attribute")}
+      >
+        text
+      </p>
+    </main>
+  ),
+  child: () => (
+    <main>
+      <h1>Don't</h1>
+
+      {
+        // Why it is here
+        fail("child")
+      }
+    </main>
+  ),
+  list: () => (
+    <ul>
+      {items.map((item) => (
+        <li key={item.id} class={identity<string>("x")}>
+          <b>{item.id}</b>
+          {item.id > 1 && fail("list")}
+        </li>
+      ))}
+    </ul>
+  ),
+  prop: () => (
+    <Card
+      title="one"
+    >
+      <Card title={fail("prop")} />
+    </Card>
+  ),
+  svg: () => (
+    <svg viewBox="0 0 1 1">
+      <path
+        d={fail("svg")}
+      />
+    </svg>
+  ),
+  after: () => {
+    const element = (
+      <p>
+        a
+      </p>
+    );
+    return [element, fail("after")];
+  },
+};
+
+export default {
+  visitor: null, pages: [
+    { path: "/", body: <h1>Home</h1> },
+    ...Object.entries(breaks).map(([name, render]) => ({
+      path: \`/\${name}/\`,
+      render: ({ request }: { request: Request }) => (request.url ? render() : null) as never,
+    })),
+  ],
+} satisfies Site;
+`;
+  const names = ["attribute", "child", "list", "prop", "svg", "after"];
+  const dir = await makeProject({ "site.tsx": source });
+  await publish(dir, { json: true });
+  const port = freePort();
+  const server = Bun.spawn([process.execPath, CLI, "start", dir], {
+    env: { ...process.env, NODE_ENV: "production", PORT: String(port) },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let log = "";
+  try {
+    for await (const chunk of server.stdout.pipeThrough(new TextDecoderStream())) {
+      log += chunk;
+      if (log.includes(String(port))) break;
+    }
+    for (const name of names) expect((await fetch(`http://127.0.0.1:${port}/${name}/`)).status).toBe(500);
+  } finally {
+    server.kill();
+    await server.exited;
+  }
+  log = await new Response(server.stderr).text();
+  const lineOf = (text: string) => source.slice(0, source.indexOf(text)).split("\n").length;
+  const found = names.map((name) => {
+    const frames = log
+      .slice(log.indexOf(`Error: ${name}`))
+      .split("\n")
+      .slice(1, 3)
+      .join("\n");
+    return [name, [...frames.matchAll(/site\.tsx:(\d+):/g)].map((match) => Number(match[1]))];
+  });
+  expect(found).toEqual(names.map((name) => [name, [lineOf("throw new Error"), lineOf(`fail("${name}")`)]]));
+});
+
 test("precompileJsx never corrupts string literals containing HTML tags after apostrophes or regexes", async () => {
   const dir = await makeProject({});
   const cases = [
@@ -278,7 +400,7 @@ test("precompileJsx never corrupts string literals containing HTML tags after ap
   for (const c of cases) {
     const out = precompileJsx(c.code, true);
     expect(out).not.toBeNull();
-    const modPath = join(dir, `${c.name}.mjs`);
+    const modPath = join(dir, `${c.name}.tsx`);
     await Bun.write(modPath, out!);
     const mod = (await import(modPath)) as { s: string };
     expect(mod.s).toBe(c.expected);
@@ -288,21 +410,19 @@ test("precompileJsx never corrupts string literals containing HTML tags after ap
 test("dev HTML matches production HTML byte-for-byte after removing the dev-only script", async () => {
   const stripDev = (html: string) =>
     html
-      .replace(/<script type="module" src="\/_bloodjet\/dev\.js"><\/script>/g, "")
+      .replace(/<script type="module" src="\/_bloodjet\/dev\.js"[^>]*><\/script>/g, "")
       .replace(/data-bloodjet-css="\/_bloodjet\/[a-z0-9]+\.css"/g, 'data-bloodjet-css="/_bloodjet/HASH.css"');
 
   // 1. Example static page (/static/ has 0 islands, so prod & dev share identical HTML except dev.js)
-  const exDir = resolve(import.meta.dir, "../example");
+  const exDir = await makeProject({});
+  const example = resolve(import.meta.dir, "../example");
+  for (const name of ["public", "copy.client.ts", "copy.tsx", "jet.svg", "site.tsx", "style.css"])
+    await cp(join(example, name), join(exDir, name), { recursive: true });
   await publish(exDir, { json: true });
-  try {
-    const prodStatic = await Bun.file(join(exDir, "dist/static/index.html")).text();
-    const devStatic = await fetchFromRealDev(exDir, "/static/");
-    expect(devStatic.status).toBe(200);
-    expect(stripDev(devStatic.text)).toBe(stripDev(prodStatic));
-  } finally {
-    await rm(join(exDir, "dist"), { recursive: true, force: true });
-    await rm(join(exDir, ".bloodjet-cache"), { recursive: true, force: true });
-  }
+  const prodStatic = await Bun.file(join(exDir, "dist/static/index.html")).text();
+  const devStatic = await fetchFromRealDev(exDir, "/static/");
+  expect(devStatic.status).toBe(200);
+  expect(stripDev(devStatic.text)).toBe(stripDev(prodStatic));
 
   // 2. 301-route folder site: compare /, /p1/, /p150/, /p300/
   const files: Record<string, string> = {
@@ -315,23 +435,12 @@ test("dev HTML matches production HTML byte-for-byte after removing the dev-only
   }
   const bigDir = await makeProject(files);
   await publish(bigDir, { json: true });
-  const port = 17000 + Math.floor(Math.random() * 15000);
+  const port = freePort();
   const proc = Bun.spawn([process.execPath, CLI, "dev", bigDir, "--port", String(port)], {
     stdout: "pipe",
     stderr: "pipe",
   });
   try {
-    const waitReady = async (p: string) => {
-      const deadline = performance.now() + 15_000;
-      while (performance.now() < deadline) {
-        try {
-          const r = await fetch(`http://127.0.0.1:${port}${p}`, { headers: { accept: "text/html" } });
-          if (r.status === 200) return await r.text();
-        } catch {}
-        await Bun.sleep(15);
-      }
-      throw new Error(`timeout fetching ${p}`);
-    };
     for (const [route, distRel] of [
       ["/", "dist/index.html"],
       ["/p1/", "dist/p1/index.html"],
@@ -339,7 +448,7 @@ test("dev HTML matches production HTML byte-for-byte after removing the dev-only
       ["/p300/", "dist/p300/index.html"],
     ]) {
       const prodHtml = await Bun.file(join(bigDir, distRel)).text();
-      const devHtml = await waitReady(route);
+      const devHtml = await (await waitUntilReady(proc, port, route)).text();
       expect(stripDev(devHtml)).toBe(prodHtml);
     }
   } finally {

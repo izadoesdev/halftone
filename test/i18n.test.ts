@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
+import { startDevelopment } from "../src/core/development";
 import { dev } from "../src/dev/server";
 import { createI18n, createTranslator, extractLocale, localeDir, negotiateLocale } from "../src/batteries/i18n";
 import { start } from "../src/server/serve";
@@ -145,18 +146,13 @@ describe("CLDR plural rules (Arabic, Russian, Polish, English, Japanese)", () =>
     for (const l of ["ar", "ar-EG", "he", "fa", "ur", "dv", "ckb", "ps", "yi", "ku-Arab", "syr", "nqo"]) {
       expect(localeDir(l)).toBe("rtl");
     }
-    for (const l of ["en", "en-US", "ja", "ru", "pl", "zh-Hans", "fr-CA", "sr-Latn"]) {
+    for (const l of ["en", "en-US", "ja", "ru", "pl", "zh-Hans", "fr-CA", "sr-Latn", "ku"]) {
       expect(localeDir(l)).toBe("ltr");
     }
   });
 });
 
 describe("Missing translations in dev vs production & prototype safety", () => {
-  const prevEnv = process.env.NODE_ENV;
-  afterEach(() => {
-    process.env.NODE_ENV = prevEnv;
-  });
-
   test("throws in dev when missing everywhere, warns & falls back when present in defaultLocale; never throws in prod", () => {
     const en = { hello: "Hello", onlyEn: "Only English" } as const;
     const ar = { hello: "مرحباً" } as unknown as typeof en;
@@ -164,15 +160,15 @@ describe("Missing translations in dev vs production & prototype safety", () => {
     const warns: string[] = [];
     const origWarn = console.warn;
     console.warn = (...a: unknown[]) => warns.push(a.join(" "));
+    const stopDevelopment = startDevelopment();
     try {
-      process.env.NODE_ENV = "development";
       const tDev = createTranslator("ar", ar, { fallback: en, fallbackLocale: "en" });
       expect(tDev("onlyEn")).toBe("Only English");
       expect(warns.some((w) => w.includes("onlyEn"))).toBe(true);
       expect(() => (tDev as unknown as (k: string) => string)("nonexistent.key")).toThrow(/Missing/);
       expect(() => (tDev as unknown as (k: string) => string)("__proto__.x")).toThrow(/Missing/);
 
-      process.env.NODE_ENV = "production";
+      stopDevelopment();
       const tProd = createTranslator("ar", ar, { fallback: en, fallbackLocale: "en" });
       expect(tProd("onlyEn")).toBe("Only English");
       expect((tProd as unknown as (k: string) => string)("nonexistent.key")).toBe("nonexistent.key");
@@ -180,6 +176,7 @@ describe("Missing translations in dev vs production & prototype safety", () => {
       expect((tProd as unknown as (k: string) => string)("__proto__.polluted")).toBe("__proto__.polluted");
       expect((tProd as unknown as (k: string) => string)("toString")).toBe("toString");
     } finally {
+      stopDevelopment();
       console.warn = origWarn;
     }
   });
@@ -195,13 +192,17 @@ describe("CLDR negotiation, href handling, basePath, and open-redirect hardening
     expect(negotiateLocale("sr-Latn", ["en", "sr-Cyrl", "sr-Latn"], "en")).toBe("sr-Latn");
     expect(negotiateLocale("sr-ME", ["en", "sr-Cyrl", "sr-Latn"], "en")).toBe("sr-Latn");
     expect(negotiateLocale("sr-Latn", ["en", "sr-Cyrl"], "en")).toBe("sr-Cyrl");
+    expect(negotiateLocale("sr", ["fr", "sr-Latn"], "fr")).toBe("sr-Latn");
     expect(negotiateLocale("pt", ["en", "pt-PT", "pt-BR"], "en")).toBe("pt-BR");
     expect(negotiateLocale("pt-AO", ["en", "pt-BR", "pt-PT"], "en")).toBe("pt-PT");
     expect(negotiateLocale("en-AU", ["fr", "en-US", "en-GB"], "fr")).toBe("en-GB");
+    expect(negotiateLocale("en-IN", ["fr", "en-US", "en-GB"], "fr")).toBe("en-GB");
     expect(negotiateLocale("en-CA", ["fr", "en-GB", "en-US"], "fr")).toBe("en-US");
     expect(negotiateLocale("es-MX", ["en", "es-ES", "es-419"], "en")).toBe("es-419");
+    expect(negotiateLocale("es-AR", ["en", "es-ES", "es-419"], "en")).toBe("es-419");
     expect(negotiateLocale("nb-NO,no;q=0.9", ["en", "no"], "en")).toBe("no");
     expect(negotiateLocale("no", ["en", "nb"], "en")).toBe("nb");
+    expect(negotiateLocale("nn", ["fr", "nb"], "fr")).toBe("nb");
     expect(negotiateLocale("de-AT", ["en", "de-CH", "de-DE"], "en")).toBe("de-DE");
     expect(negotiateLocale("fr;q=0.5,ar-EG", ["en", "ar", "fr"], "en")).toBe("ar");
     expect(negotiateLocale("en;q=0, *;q=0.5", ["en", "ar", "ja"], "en")).toBe("ar");
@@ -213,14 +214,16 @@ describe("CLDR negotiation, href handling, basePath, and open-redirect hardening
     expect(performance.now() - t0).toBeLessThan(20);
   });
 
-  test("href preserves query/hash, never slashes files, and leaves external/mailto/hash-only URLs unchanged", () => {
+  test("href preserves query/hash, never slashes files, keeps hash-only anchors, and rejects non-path URL schemes", () => {
     const slashOn = createI18n({ locales: ["en", "ja", "ar"] as const, defaultLocale: "en", trailingSlash: true });
     expect(slashOn.href("ja", "/search?q=1")).toBe("/ja/search/?q=1");
     expect(slashOn.href("ja", "/a#top")).toBe("/ja/a/#top");
     expect(slashOn.href("ja", "/search/?q=a/b")).toBe("/ja/search/?q=a/b");
     expect(slashOn.href("ja", "/file.pdf")).toBe("/ja/file.pdf");
-    expect(slashOn.href("ja", "https://x.com/a")).toBe("https://x.com/a");
-    expect(slashOn.href("ja", "mailto:a@b.c")).toBe("mailto:a@b.c");
+    expect(() => slashOn.href("ja", "https://x.com/a")).toThrow();
+    expect(() => slashOn.href("ja", "http://x.com/a")).toThrow();
+    expect(() => slashOn.href("ja", "mailto:a@b.c")).toThrow();
+    expect(() => slashOn.href("ja", "javascript:alert(1)")).toThrow();
     expect(slashOn.href("ja", "#section")).toBe("#section");
     expect(slashOn.href("ja", "/ja")).toBe("/ja/");
     expect(slashOn.href("ja", "/japan/")).toBe("/ja/japan/");
@@ -230,8 +233,8 @@ describe("CLDR negotiation, href handling, basePath, and open-redirect hardening
     expect(slashOff.href("ja", "/a#top")).toBe("/ja/a#top");
     expect(slashOff.href("ja", "/search/?q=a/b")).toBe("/ja/search?q=a/b");
     expect(slashOff.href("ja", "/file.pdf")).toBe("/ja/file.pdf");
-    expect(slashOff.href("ja", "https://x.com/a")).toBe("https://x.com/a");
-    expect(slashOff.href("ja", "mailto:a@b.c")).toBe("mailto:a@b.c");
+    expect(() => slashOff.href("ja", "https://x.com/a")).toThrow();
+    expect(() => slashOff.href("ja", "mailto:a@b.c")).toThrow();
     expect(slashOff.href("ja", "/ja")).toBe("/ja");
     expect(slashOff.href("ja", "/japan/")).toBe("/ja/japan");
   });
@@ -282,10 +285,13 @@ describe("CLDR negotiation, href handling, basePath, and open-redirect hardening
     expect(extractLocale("/arabic/docs/", ["ar", "en"])).toEqual({ pathname: "/arabic/docs/" });
   });
 
-  test("middleware marks itself public, omits Cookie from Vary when cookie:false, skips POST, and never loops", async () => {
+  test("middleware runs only where it can redirect, skips POST, and never loops", async () => {
     const noCk = createI18n({ locales: ["en", "ar"] as const, defaultLocale: "en", cookie: false });
-    const mw = noCk.middleware();
-    expect(mw.public).toBe(true);
+    const { match, handle: mw } = noCk.middleware();
+    const ask = (path: string, query = "") =>
+      match({ path, searchParams: Object.fromEntries(new URLSearchParams(query)) });
+    expect([ask("/"), ask("/en/about/"), ask("/AR/about/")]).toEqual([true, true, true]);
+    expect([ask("/about/"), ask("/ar/about/"), ask("/about/", "bj_locale=ar")]).toEqual([false, false, false]);
 
     const redir = (await mw(
       new Request("https://example.test/", { headers: { "Accept-Language": "ar" } }),
@@ -293,7 +299,6 @@ describe("CLDR negotiation, href handling, basePath, and open-redirect hardening
       async () => new Response("ok"),
     )) as Response;
     expect(redir.status).toBe(307);
-    expect(redir.headers.get("vary")).toBe("Accept-Language");
     expect(redir.headers.get("set-cookie")).toBeNull();
 
     const postRes = (await mw(
@@ -306,7 +311,7 @@ describe("CLDR negotiation, href handling, basePath, and open-redirect hardening
     // Loop fuzzer across prefix modes, cookie-jar vs cookieless, Accept-Language, and case variants
     for (const prefix of ["as-needed", "always"] as const) {
       const i18n = createI18n({ locales: ["en", "ar", "ja"] as const, defaultLocale: "en", prefix });
-      const handle = i18n.middleware();
+      const { handle } = i18n.middleware();
       const starts = ["/", "/en/", "/ar/", "/ja/", "/AR/about/", "/en/about/", "/about/"];
       const als = ["", "en-US", "ar-EG", "ja", "fr-FR"];
       for (const withCookies of [true, false]) {
@@ -344,8 +349,9 @@ describe("End-to-end static pages, islands, SEO/sitemaps, crawlers, CDNs, and do
     await write("style.css", "body{font-family:system-ui;margin-inline:auto;max-width:48rem;padding:1rem}");
     await write(
       "CartIsland.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       import { createTranslator, type Catalog } from "bloodjet/i18n";
       function Cart({ locale, messages }: { locale: string; messages: Catalog }) {
         const [count, setCount] = useState(0);
@@ -357,7 +363,7 @@ describe("End-to-end static pages, islands, SEO/sitemaps, crawlers, CDNs, and do
           </div>
         );
       }
-      export default island(import.meta, Cart);`,
+      export default Cart;`,
     );
     await write(
       "site.tsx",
@@ -414,7 +420,7 @@ describe("End-to-end static pages, islands, SEO/sitemaps, crawlers, CDNs, and do
       export default {
         origin: "https://acme.example",
         style: "style.css",
-        middleware: { match: ["/", "/en", "/en/*"], handle: i18n.middleware() },
+        middleware: i18n.middleware(),
         pages: [
           ...i18n.pages([
             {
@@ -501,8 +507,6 @@ describe("End-to-end static pages, islands, SEO/sitemaps, crawlers, CDNs, and do
       expect(r1.status).toBe(307);
       expect(r1.headers.get("location")).toBe("/ar/");
       expect(r1.headers.get("cache-control")).toBe("private, no-store");
-      expect(r1.headers.get("vary")).toContain("Accept-Language");
-      expect(r1.headers.get("vary")).toContain("Cookie");
       expect(r1.headers.get("set-cookie")).toContain("bj_locale=ar");
 
       const r2 = await go("/ar/", { Cookie: "bj_locale=ar", "Accept-Language": "ar-SA" });
@@ -521,8 +525,7 @@ describe("End-to-end static pages, islands, SEO/sitemaps, crawlers, CDNs, and do
 
       const r5 = await go("/", { Cookie: "bj_locale=en", "Accept-Language": "ar" });
       expect(r5.status).toBe(200);
-      expect(r5.headers.get("content-language")).toBe("en");
-      expect(r5.headers.get("vary")).toContain("Accept-Language");
+      expect(r5.headers.get("cache-control")).toBe("private, no-store");
 
       expect((await go("/about/", { "Accept-Language": "ar" })).status).toBe(200);
     }
@@ -543,7 +546,7 @@ describe("End-to-end static pages, islands, SEO/sitemaps, crawlers, CDNs, and do
       export default {
         origin: "https://example.test",
         rewrites: i18n.rewrites(["/", "/about/"]),
-        middleware: { match: ["/"], handle: i18n.middleware() },
+        middleware: i18n.middleware(),
         pages: i18n.pages([
           { path: "/", page: (_l, t) => ({ meta: { title: t("title"), description: t("title") }, body: <main><h1>{t("title")}</h1></main> }) },
           { path: "/about/", page: (_l, t) => ({ meta: { title: t("about"), description: t("about") }, body: <main><h1>{t("about")}</h1></main> }) },
@@ -710,6 +713,22 @@ test("switching back to the default language answers a browser preload with 425,
   expect(resolve({})).toMatchObject({ status: 307, redirect: "/pricing/", setCookie: true });
 });
 
+test("a domain is found for every way to write its host, also in a request of the site's own code", () => {
+  const i18n = createI18n({
+    locales: ["en", "fr", "de"] as const,
+    defaultLocale: "en",
+    domains: { fr: "fr.example.com", de: "de.example.com." },
+  });
+  const localeAt = (host: string) =>
+    i18n.resolve(new Request("http://proxy.test/", { headers: { Host: host } })).locale;
+  for (const host of ["fr.example.com", "fr.example.com.", "FR.example.com.:8080"]) expect(localeAt(host)).toBe("fr");
+  for (const host of ["de.example.com", "de.example.com."]) expect(localeAt(host)).toBe("de");
+  expect(localeAt("fr.example.com.evil.test")).toBe("en");
+  expect(() =>
+    createI18n({ locales: ["en", "fr"], defaultLocale: "en", domains: { en: "a.example", fr: "a.example." } }),
+  ).toThrow(/Invalid domain/);
+});
+
 test("i18n.middleware({ detect: false }) skips Accept-Language auto-redirect while honoring saved locale cookies", async () => {
   const i18n = createI18n({
     locales: ["en", "ar"] as const,
@@ -717,7 +736,7 @@ test("i18n.middleware({ detect: false }) skips Accept-Language auto-redirect whi
     prefix: "as-needed",
     messages: { en: { hi: "Hello" }, ar: { hi: "مرحبا" } },
   });
-  const mw = i18n.middleware({ detect: false });
+  const { handle: mw } = i18n.middleware({ detect: false });
   const next = async () => new Response("OK", { headers: { "Content-Type": "text/html" } });
 
   // 1. Accept-Language: ar with NO cookie stays on "/" (no auto-redirect)
@@ -727,7 +746,6 @@ test("i18n.middleware({ detect: false }) skips Accept-Language auto-redirect whi
     next,
   )) as Response;
   expect(r1.status).toBe(200);
-  expect(r1.headers.get("vary")).toBe("Cookie");
 
   // 2. Explicit switch sets bj_locale=ar on ctx.cookies, then "/" redirects 307 -> "/ar/"
   const jar = new Bun.CookieMap();
@@ -758,4 +776,131 @@ test("i18n.middleware({ detect: false }) skips Accept-Language auto-redirect whi
     next,
   )) as Response;
   expect(r3.status).toBe(200);
+});
+
+test("dynamic i18n.pages emit real expanded hreflang per rendered request, and bj_locale Secure uses trusted-proxy client.proto (not NODE_ENV or raw headers)", async () => {
+  const loc = createI18n({
+    locales: ["en", "ar"] as const,
+    defaultLocale: "en",
+    prefix: "as-needed",
+    messages: { en: { title: "Shop" }, ar: { title: "سوق" } },
+  });
+
+  // 1. Dynamic page definition omits unexpanded [id] from static Page.meta and injects real hreflang on render
+  const dynPages = loc.pages([
+    {
+      path: "/products/[id]/",
+      page: (_l, f) => ({
+        meta: { title: f("title") },
+        render: async (ctx) => ({
+          meta: { title: `Item ${ctx.params.id}` },
+          body: (await import("preact")).h("h1", null, String(ctx.params.id)),
+        }),
+      }),
+    },
+    {
+      path: "/plain/[slug]/",
+      page: (_l, f) => ({
+        meta: { title: f("title") },
+        render: async (ctx) => (await import("preact")).h("h1", null, String(ctx.params.slug)),
+      }),
+    },
+  ]);
+  const dynMeta = dynPages[0]!.meta;
+  expect(typeof dynMeta === "object" ? dynMeta.alternates?.languages : undefined).toBeUndefined();
+
+  // Render EN /products/mug/ and AR /ar/products/mug/
+  const enView = (await dynPages[0]!.render!({
+    request: new Request("https://shop.example/products/mug/"),
+    params: { id: "mug" },
+  } as any)) as any;
+  expect(enView.meta.title).toBe("Item mug");
+  expect(enView.meta.alternates.languages).toEqual({
+    en: "/products/mug/",
+    ar: "/ar/products/mug/",
+    "x-default": "/products/mug/",
+  });
+
+  const arView = (await dynPages[1]!.render!({
+    request: new Request("https://shop.example/ar/products/mug/"),
+    params: { id: "mug" },
+  } as any)) as any;
+  expect(arView.meta.alternates.languages).toEqual({
+    en: "/products/mug/",
+    ar: "/ar/products/mug/",
+    "x-default": "/products/mug/",
+  });
+
+  // Plain JSX return gets wrapped in View with real hreflang too
+  const plainView = (await dynPages[2]!.render!({
+    request: new Request("https://shop.example/plain/tea/"),
+    params: { slug: "tea" },
+  } as any)) as any;
+  expect(plainView.meta.alternates.languages).toEqual({
+    en: "/plain/tea/",
+    ar: "/ar/plain/tea/",
+    "x-default": "/plain/tea/",
+  });
+
+  // 2. bj_locale is always Secure except in the dev server over plain HTTP (never decided from NODE_ENV or req.url)
+  const { handle: mw } = loc.middleware();
+  const { runRequestScope } = await import("../src/core/request-scope");
+  const prevEnv = Bun.env.NODE_ENV;
+  Bun.env.NODE_ENV = "production";
+  try {
+    // Production server over plain HTTP -> ALWAYS Secure
+    const cProd = new Bun.CookieMap();
+    const prodReq = new Request("http://127.0.0.1:4381/ar/products/mug/?bj_locale=ar");
+    await runRequestScope({ request: prodReq, locals: {}, dev: false, siteOrigin: null }, () =>
+      mw(prodReq, { cookies: cProd, locals: {} }, async () => new Response("ok")),
+    );
+    expect(cProd.toSetCookieHeaders()[0]).toContain("Secure");
+
+    // Dev server over plain HTTP (without https Site.origin) -> NOT Secure
+    const cDevHttp = new Bun.CookieMap();
+    const devReq = new Request("http://127.0.0.1:4381/ar/products/mug/?bj_locale=ar");
+    await runRequestScope({ request: devReq, locals: {}, dev: true, siteOrigin: null }, () =>
+      mw(devReq, { cookies: cDevHttp, locals: {} }, async () => new Response("ok")),
+    );
+    expect(cDevHttp.toSetCookieHeaders()[0]).not.toContain("Secure");
+  } finally {
+    if (prevEnv === undefined) delete Bun.env.NODE_ENV;
+    else Bun.env.NODE_ENV = prevEnv;
+  }
+});
+
+test("i18n.middleware() obeys Site.trailingSlash: false without repeating trailingSlash in createI18n()", async () => {
+  const { createTestApp } = await import("../src/server/test-helpers");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "bj-i18n-noslash-"));
+  try {
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+import { createI18n } from ${JSON.stringify(join(import.meta.dir, "../src/batteries/i18n.ts"))};
+const i18n = createI18n({
+  locales: ["en", "de"] as const,
+  defaultLocale: "en",
+  prefix: "always",
+  messages: { en: { title: "Home" }, de: { title: "Start" } },
+});
+export default {
+  trailingSlash: false,
+  middleware: i18n.middleware(),
+  pages: i18n.pages([{ path: "/", page: (_l, f) => ({ meta: { title: f("title") }, body: <h1>{f("title")}</h1> }) }]),
+} satisfies Site;
+`,
+    );
+    using app = await createTestApp(dir);
+    const rAuto = await app.get("/", { headers: { "Accept-Language": "de-DE,de;q=0.9" } });
+    expect(rAuto.status).toBe(307);
+    expect(rAuto.headers.get("location")).toBe("/de");
+    const rSwitch = await app.get("/de?bj_locale=de");
+    expect(rSwitch.status).toBe(307);
+    expect(rSwitch.headers.get("location")).toBe("/de");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

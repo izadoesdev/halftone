@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { publish } from "../src/build/build";
 import { compileTrustProxy, resolveClient } from "../src/routing/proxy";
 import { start } from "../src/server/serve";
-import { rmSafe } from "./_platform";
+import { NGINX_BIN, PROXY_PARAMS, rmSafe, skipIfNoNginx } from "./_platform";
 
 let root: string;
 const write = (rel: string, body: string) => Bun.write(join(root, rel), body);
@@ -36,7 +36,7 @@ function rawHttp(port: number, payload: string): Promise<{ status: number; body:
   });
 }
 
-test("resolveClient ignores Forwarded, X-Real-IP, X-Forwarded-Host, and X-Forwarded-Port unless explicitly named in trustProxy", () => {
+test("trustProxy accepts ONLY false | non-negative integer hops; never reads X-Forwarded-Proto/Host/Forwarded/CF-Connecting-IP", () => {
   const reqWithAll = new Request("http://127.0.0.1/a", {
     headers: {
       Host: "app.example.com",
@@ -45,90 +45,66 @@ test("resolveClient ignores Forwarded, X-Real-IP, X-Forwarded-Host, and X-Forwar
       "X-Forwarded-Host": "evil.attacker",
       "X-Forwarded-Port": "9999",
       "X-Real-IP": "9.9.9.9",
-      Forwarded: 'for=1.2.3.4;proto=http;host="spoof.attacker:8443"',
+      Forwarded: 'for=1.2.3.4;proto=https;host="spoof.attacker:8443"',
       "CF-Connecting-IP": "198.51.100.8",
     },
   });
 
-  // 1) Hop count uses X-Forwarded-For + X-Forwarded-Proto ONLY; ignores Forwarded, X-Real-IP, X-Forwarded-Host/Port.
+  // 1) Hop count extracts IP from X-Forwarded-For ONLY; ignores XFP/XFH/Forwarded/X-Real-IP/CF-Connecting-IP
   expect(resolveClient(reqWithAll, "127.0.0.1", compileTrustProxy(1)!)).toEqual({
     ip: "203.0.113.42",
-    proto: "https",
-    host: "app.example.com",
-    origin: "https://app.example.com",
-  });
-
-  // 2) CIDR list uses X-Forwarded-For + X-Forwarded-Proto ONLY.
-  expect(resolveClient(reqWithAll, "127.0.0.1", compileTrustProxy(["127.0.0.1"])!)).toEqual({
-    ip: "203.0.113.42",
-    proto: "https",
-    host: "app.example.com",
-    origin: "https://app.example.com",
-  });
-
-  // 3) Named IP header (cf-connecting-ip / x-real-ip) ignores Forwarded, XFF, and X-Forwarded-Host/Port.
-  expect(resolveClient(reqWithAll, "127.0.0.1", compileTrustProxy("cf-connecting-ip")!)).toEqual({
-    ip: "198.51.100.8",
-    proto: "https",
-    host: "app.example.com",
-    origin: "https://app.example.com",
-  });
-  expect(resolveClient(reqWithAll, "127.0.0.1", compileTrustProxy("x-real-ip")!)).toEqual({
-    ip: "9.9.9.9",
-    proto: "https",
-    host: "app.example.com",
-    origin: "https://app.example.com",
-  });
-
-  // 4) Explicit opt-in to RFC 7239 Forwarded parses Forwarded ONLY (host= requires host: true; rejects short chains).
-  const fwdHops1 = compileTrustProxy({ hops: 1, header: "forwarded" })!;
-  expect(resolveClient(reqWithAll, "127.0.0.1", fwdHops1)).toEqual({
-    ip: "1.2.3.4",
     proto: "http",
     host: "app.example.com",
     origin: "http://app.example.com",
   });
-  const fwdHops1Host = compileTrustProxy({ hops: 1, header: "forwarded", host: true })!;
-  expect(resolveClient(reqWithAll, "127.0.0.1", fwdHops1Host)).toEqual({
-    ip: "1.2.3.4",
-    proto: "http",
-    host: "spoof.attacker:8443",
-    origin: "http://spoof.attacker:8443",
-  });
-  const fwdHops2 = compileTrustProxy({ hops: 2, header: "forwarded" })!;
-  expect(resolveClient(reqWithAll, "127.0.0.1", fwdHops2)).toEqual({
-    ip: "127.0.0.1",
+  expect(resolveClient(reqWithAll, "127.0.0.1", compileTrustProxy(2)!)).toEqual({
+    ip: "5.5.5.5",
     proto: "http",
     host: "app.example.com",
     origin: "http://app.example.com",
   });
+  // Too few hops -> falls back to socket peerIp
+  expect(resolveClient(reqWithAll, "10.0.0.9", compileTrustProxy(3)!).ip).toBe("10.0.0.9");
 
-  // 5) Explicit opt-in to X-Forwarded-Host / X-Forwarded-Port via host: true (including IPv6 host + port).
-  const withHost = compileTrustProxy({ hops: 1, host: true })!;
-  expect(resolveClient(reqWithAll, "127.0.0.1", withHost)).toEqual({
+  // 2) Public origin & proto come from Site.origin when provided
+  expect(resolveClient(reqWithAll, "127.0.0.1", compileTrustProxy(1)!, "https://public.example")).toEqual({
     ip: "203.0.113.42",
     proto: "https",
-    host: "evil.attacker:9999",
-    origin: "https://evil.attacker:9999",
+    host: "public.example",
+    origin: "https://public.example",
   });
-  const ipv6Req = new Request("http://127.0.0.1/a", {
-    headers: {
-      Host: "internal",
-      "X-Forwarded-For": "203.0.113.1",
-      "X-Forwarded-Proto": "https",
-      "X-Forwarded-Host": "[::1]",
-      "X-Forwarded-Port": "8443",
-    },
-  });
-  expect(resolveClient(ipv6Req, "127.0.0.1", withHost).host).toBe("[::1]:8443");
 
-  // 6) Invalid combinations rejected cleanly.
-  expect(() => compileTrustProxy("forwarded")).toThrow(/hop count or CIDR/);
-  expect(() => compileTrustProxy({ header: "forwarded" })).toThrow(/hop count or CIDR/);
-  expect(() => compileTrustProxy({ hops: 1, cidrs: ["127.0.0.1"] })).toThrow();
+  // 3) Invalid IP in XFF falls back to socket peerIp
+  const badXff = new Request("http://127.0.0.1/a", {
+    headers: { Host: "app.example.com", "X-Forwarded-For": "5.5.5.5, not-an-ip" },
+  });
+  expect(resolveClient(badXff, "10.0.0.7", compileTrustProxy(1)!).ip).toBe("10.0.0.7");
+
+  // 4) false / 0 / undefined compile to null
+  expect(compileTrustProxy(false)).toBeNull();
+  expect(compileTrustProxy(0)).toBeNull();
+  expect(compileTrustProxy(undefined)).toBeNull();
+
+  // 5) Startup errors for unsupported forms (true, negative, float, header string, CIDR array, object)
+  for (const bad of [
+    true,
+    -1,
+    1.5,
+    NaN,
+    "cf-connecting-ip",
+    "x-real-ip",
+    "forwarded",
+    ["127.0.0.1"],
+    { hops: 1 },
+    { hops: 1, host: true },
+    { hops: 1, header: "forwarded" },
+    { cidrs: ["10.0.0.0/8"] },
+  ]) {
+    expect(() => compileTrustProxy(bad)).toThrow(/trustProxy: 1.*Site\.origin/);
+  }
 });
 
-test("repeated X-Forwarded-For headers over raw TCP pick rightmost trusted hop", async () => {
+test("repeated X-Forwarded-For headers over raw TCP pick rightmost trusted hop and ignore X-Forwarded-Proto/Host", async () => {
   await write("api/who.ts", "export const GET = (_req: Request, ctx: any) => Response.json(ctx.client);");
   await write(
     "site.tsx",
@@ -152,16 +128,13 @@ test("repeated X-Forwarded-For headers over raw TCP pick rightmost trusted hop",
   expect(res.status).toBe(200);
   expect(JSON.parse(res.body)).toEqual({
     ip: "203.0.113.77",
-    proto: "https",
+    proto: "http",
     host: "app.example.com",
-    origin: "https://app.example.com",
+    origin: "http://app.example.com",
   });
 });
 
-const NGINX_BIN = ["/usr/sbin/nginx", "/usr/bin/nginx"].find((p) => existsSync(p));
-const PROXY_PARAMS = "/etc/nginx/proxy_params";
-
-test.skipIf(!NGINX_BIN || !existsSync(PROXY_PARAMS))(
+test.skipIf(skipIfNoNginx("the settings nginx comes with"))(
   "real nginx default /etc/nginx/proxy_params blocks Forwarded/X-Forwarded-Host/X-Real-IP spoofing and CSRF bypass",
   async () => {
     await write("api/who.ts", "export const GET = (_req: Request, ctx: any) => Response.json(ctx.client);");
@@ -170,7 +143,7 @@ test.skipIf(!NGINX_BIN || !existsSync(PROXY_PARAMS))(
       `import type { Site } from "bloodjet";
       export default {
         trustProxy: 1,
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <main>Home</main> },
           { path: "/form/", meta: { title: "Form" }, render: () => <main>Form</main>, action: () => ({ ok: true }) },
         ],
@@ -210,7 +183,6 @@ http {
     );
     const ng = Bun.spawn([NGINX_BIN!, "-c", join(ngDir, "nginx.conf")], { stdout: "pipe", stderr: "pipe" });
     try {
-      // Wait for nginx to accept connections
       for (let i = 0; i < 40; i++) {
         try {
           const r = await fetch(`http://127.0.0.1:${ngPort}/`);
@@ -219,7 +191,6 @@ http {
         await Bun.sleep(25);
       }
 
-      // 1) Attacker sends every spoofed proxy header + repeated X-Forwarded-For through real nginx
       const who = await rawHttp(
         ngPort,
         "GET /api/who HTTP/1.1\r\n" +
@@ -240,7 +211,6 @@ http {
         origin: "http://app.example.com",
       });
 
-      // 2) CSRF bypass attempt via Forwarded MUST be blocked (403)
       const csrfFwd = await rawHttp(
         ngPort,
         "POST /form/ HTTP/1.1\r\n" +
@@ -253,7 +223,6 @@ http {
       );
       expect(csrfFwd.status).toBe(403);
 
-      // 3) CSRF bypass attempt via X-Forwarded-Host + X-Forwarded-Port MUST be blocked (403)
       const csrfXfh = await rawHttp(
         ngPort,
         "POST /form/ HTTP/1.1\r\n" +
@@ -267,7 +236,6 @@ http {
       );
       expect(csrfXfh.status).toBe(403);
 
-      // 4) Real same-origin POST through nginx succeeds (200)
       const legit = await rawHttp(
         ngPort,
         "POST /form/ HTTP/1.1\r\n" +

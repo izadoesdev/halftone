@@ -24,7 +24,7 @@ const TIER: Record<string, number> = {
 
 function layerOf(rel: string): string {
   if (rel === "src/index.tsx") return "index";
-  if (rel === "src/cli.ts") return "cli";
+  if (rel === "src/cli.ts" || rel === "src/commands.ts") return "cli";
   if (rel === "src/assets.d.ts") return "core";
   return rel.split("/")[1]!;
 }
@@ -45,12 +45,19 @@ function scanSourceFiles() {
   const files = [...new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: SRC })]
     .map((f) => `src/${f.replaceAll("\\", "/")}`)
     .sort();
-  return files.map((file) => {
+  const entries = files.map((file) => {
     let text = readFileSync(path.join(REPO, file), "utf8");
     if (text.startsWith("#!")) text = text.slice(text.indexOf("\n") + 1);
     const imports = (file.endsWith(".tsx") ? tsxScan : tsScan).scanImports(text);
     return { file, text, layer: layerOf(file), imports };
   });
+  const isFound = (importer: string, imported: string) =>
+    entries.some(
+      ({ file, imports }) => file === importer && imports.some((i) => resolveLocal(file, i.path) === imported),
+    );
+  expect(isFound("src/server/serve.ts", "src/core/log-error.ts")).toBe(true);
+  expect(isFound("src/client/preact.ts", "src/core/script-url.ts")).toBe(true);
+  return entries;
 }
 
 test("architecture: no static import cycles in src/", () => {

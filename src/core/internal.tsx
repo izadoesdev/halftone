@@ -1,11 +1,15 @@
 /** @jsxImportSource preact */
-import { Component, createContext, type ComponentChildren } from "preact";
-import type { Context } from "../index";
+import { Component, createContext, Fragment, h, type ComponentChildren, type VNode } from "preact";
+import { useContext } from "preact/hooks";
+import type { Context, Metadata, Page } from "../index";
+import type { ClientDep } from "./constants";
+
+export const staticPageMeta = (meta: Page["meta"]): Metadata | undefined =>
+  typeof meta === "function" ? undefined : meta;
 
 export type Mode = "load" | "visible" | "idle" | "only" | `media:${string}` | "enhance";
 export type DeferError = ComponentChildren | ((error: Error) => ComponentChildren);
 
-/** @internal Give a separately rendered subtree its own useId prefix without adding DOM nodes. */
 export class IdScope extends Component<{
   prefix?: string;
   mask?: [string, number];
@@ -18,6 +22,35 @@ export class IdScope extends Component<{
   }
 }
 
+/** On raw HTML where the code of the site or our own wrote it. No JSON and no other data of a request has a symbol as a key. */
+export const RAW_HTML = Symbol.for("bloodjet.rawHtml");
+
+/** An element that is HTML already. `h` takes any props, also those a site got as JSON, so the strings carry the mark. */
+export function readyHtml(strings: readonly string[], values?: unknown[], key?: string): VNode {
+  const tpl: string[] & { [RAW_HTML]?: true } = [...strings];
+  tpl[RAW_HTML] = true;
+  return h(Fragment, { key, tpl, exprs: values } as Record<string, unknown>);
+}
+
+export const isReadyHtml = (tpl: unknown): tpl is readonly string[] => Array.isArray(tpl) && RAW_HTML in tpl;
+
+/** A comment that the browser script acts on. */
+export const commentMark = (text: string, key?: string): VNode =>
+  readyHtml([`<!--${text.replaceAll(">", "&gt;")}-->`], undefined, key);
+
+/** Comes right before the marker of an island with parts that may arrive later, and lists their keys. */
+export const LATE_PARTS_MARK = "$l:";
+
+export type IslandExtra = {
+  exportName?: string;
+  deps?: ClientDep[];
+  /** Outlet depth and author key, used to recognise the island across soft navigations. */
+  place?: string;
+  key?: unknown;
+  /** The layouts whose content is in the props of the island. */
+  outlets?: number[];
+};
+
 export type IslandRegister = (
   path: string,
   mode: Mode,
@@ -27,66 +60,166 @@ export type IslandRegister = (
   suffix?: string,
   propsJson?: string,
   asyncScope?: string,
+  extra?: IslandExtra,
 ) => [number | string, [string, number], number, string];
 export const ISLAND_OUTSIDE_PAGE_ERROR = "An island must be rendered inside a page";
 
-/** @internal One registry per document, including concurrent server renders. */
 export const Islands = /* @__PURE__ */ createContext<IslandRegister | "nested" | null>(null);
+
+/**
+ * Scope of an island on a site with soft navigation: `<place>_<component>_<key>-<count>`. The part between the first `_`
+ * and the last `-` says which component it is, so the browser can recognise a layout island on the next page. The place
+ * keeps ids of a layout that stays from colliding with ids of the page that replaces its content.
+ */
+export function navigableScope(counts: Map<string, number>, place: string, component: string, key?: unknown): string {
+  const identity = `${place}_${component}_${key == null ? "" : Bun.hash(String(key)).toString(36)}`;
+  const count = counts.get(identity) ?? 0;
+  counts.set(identity, count + 1);
+  return `${identity}-${count}`;
+}
+
+/**
+ * Where a part of the page goes that arrives later, and what shows until then. `lateSlotStart` is its HTML.
+ *
+ * The part can be the visitor's own, so an answer that sends one names the place with `unguessable()`, anew each time:
+ * HTML of a writer in the same page can't have a place of that name. The box itself has the name, since a tag that a
+ * writer left open can put another element next to anything we write.
+ */
+export function LateSlot({ id, children }: { id: string; children?: ComponentChildren }) {
+  return (
+    <div data-bj-late={id} style="display:contents">
+      {children}
+    </div>
+  );
+}
+
+export const lateSlotStart = (id: string) => `<div data-bj-late="${id}" style="display:contents">`;
+
+// The browser acts on the marks below, so page content must not be able to write one. Each is a comment or a script,
+// which every HTML sanitizer drops, while many keep an id or a data attribute on any other element. Browser code looks
+// for the script, never for the attribute alone. The type keeps the script from running, also under a strict CSP.
+
+let heldOutlets: number[] | undefined;
+/** Runs `encode`, which turns the props of an island into text, and says of which layouts the content is in them. */
+export function outletsHeldBy<T>(encode: () => T): [T, number[]] {
+  const outer = heldOutlets;
+  const held: number[] = (heldOutlets = []);
+  try {
+    return [encode(), held];
+  } finally {
+    heldOutlets = outer;
+  }
+}
+
+/** Content a layout wraps. Its islands get a place of their own, so they never shift the numbering of layout islands. */
+export function OutletContent({ depth, children }: { depth: number; children?: ComponentChildren }) {
+  // `depth` is how many layouts are around the content, and the first of them has the number 0.
+  heldOutlets?.push(depth - 1);
+  const register = useContext(Islands);
+  if (typeof register !== "function") return children;
+  const placed = Object.assign(((...args) => register(...args)) as IslandRegister, register, { __bjPlace: `${depth}` });
+  return <Islands.Provider value={placed}>{children}</Islands.Provider>;
+}
 
 type Start = {
   (
     load: (signal: AbortSignal) => ComponentChildren | Promise<ComponentChildren>,
     error: DeferError | undefined,
     context: object,
-  ): number;
+  ): string;
   streams: boolean;
 };
 
-/** @internal Collects slow parts of the document being rendered. */
 export const Deferred = /* @__PURE__ */ createContext<Start | null>(null);
 
-export type PersonalLoad = (
-  request: Request,
-  context: Context,
-  signal: AbortSignal,
-) => ComponentChildren | Promise<ComponentChildren>;
+export const PERSONAL_OUTSIDE_PAGE_ERROR =
+  "A personal part goes straight into a page. It can't be in an island, a fallback, a <Defer> that arrives later or another personal part.";
 
-export type PersonalSlot = {
-  id: number;
-  load: PersonalLoad;
-  error: DeferError | undefined;
-  context: object;
-  hasFallback: boolean;
-  marker: string;
+/** A `personal()` of the site, by its name in `projectState()`. */
+export type PersonalPart = {
+  load: (props: never, context: Context & { signal: AbortSignal }) => ComponentChildren | Promise<ComponentChildren>;
+  error?: DeferError;
 };
 
-type PersonalStart = (
-  load: PersonalLoad,
-  error: DeferError | undefined,
-  context: object,
-  hasFallback: boolean,
-) => [number, string];
+/** Notes that the part `name` goes here, and gives the text of the comment that marks its place. */
+type PersonalStart = (name: string, props: object) => string;
 
-/** @internal Collects per-visitor personal holes that never enter shared caches or static output. */
 export const PersonalCtx = /* @__PURE__ */ createContext<PersonalStart | null>(null);
 
 export type SecretGuard = {
   find(s: string): string | undefined;
-  redact(s: string): string;
   values(): readonly string[];
 };
 export const secretGuard = (): SecretGuard | undefined =>
   (globalThis as Record<symbol, SecretGuard | undefined>)[Symbol.for("bloodjet.secrets")];
-export function redactError(error: unknown): string {
-  const g = secretGuard();
-  const t = (error instanceof Error ? (error.stack ?? error.message) : String(error)).replace(
-    /([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:)[^\s/]+@/gi,
-    "$1***@",
-  );
-  return g ? g.redact(t) : t;
+
+/** More than an error of a site holds. What goes on for longer may never end. */
+const MOST_PARTS = 20_000;
+
+/** Whether a secret is anywhere in a value, so that no text a page makes of it shows one. If part of it can't be read, it may be. */
+function mayHoldSecret(value: unknown, guard: SecretGuard): boolean {
+  // Grows while it is read.
+  const all = new Set([value]);
+  try {
+    for (const one of all) {
+      if (guard.find(asText(one)) !== undefined) return true;
+      for (const part of partsOf(one)) if (all.add(part).size > MOST_PARTS) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
-/** @internal Maps a live Page to its originating route/layout/boundary source files for island discovery. */
+const isBuiltIn = (code: () => unknown) => Function.prototype.toString.call(code).includes("[native code]");
+
+/** The names of what a value has itself and from its classes, such as a getter. Not of methods, nor of what every value has. */
+function* namesOf(object: object): Generator<string | symbol> {
+  yield* Reflect.ownKeys(object);
+  for (let from = object; (from = Object.getPrototypeOf(from)) && from !== Object.prototype; ) {
+    for (const [name, { get, value }] of Object.entries(Object.getOwnPropertyDescriptors(from)))
+      if (get ? !isBuiltIn(get) : typeof value !== "function") yield name;
+  }
+}
+
+/** What is in a value, and what JSON.stringify() and Bun.inspect() make of it where that is something else. */
+function* partsOf(value: unknown): Generator<unknown> {
+  if (Object(value) !== value || ArrayBuffer.isView(value)) return;
+  const object = value as { toJSON?: unknown; message?: unknown };
+  for (const key of namesOf(object)) yield* [key, Reflect.get(object, key)];
+  if (typeof object.toJSON === "function") yield object.toJSON();
+  if (object instanceof Map || object instanceof Set || object instanceof Headers) yield* object;
+  const isError = object instanceof Error;
+  // The message of a DOMException is no property of its own.
+  if (isError) yield object.message;
+  const isData = isError || Array.isArray(object) || [Object.prototype, null].includes(Object.getPrototypeOf(object));
+  if (!isData || Bun.inspect.custom in object) yield Bun.inspect(object);
+}
+
+/** Not every value can become text, such as an object without a prototype. */
+function asText(value: unknown): string {
+  try {
+    return ArrayBuffer.isView(value) ? new TextDecoder().decode(value) : String(value);
+  } catch {
+    return "";
+  }
+}
+
+/** What a page may show of an error. Its text, or that of a cause, can hold a secret that the site declared. */
+export function withoutSecret(error: unknown): unknown {
+  const guard = secretGuard();
+  return guard && mayHoldSecret(error, guard) ? new Error("Internal Server Error") : error;
+}
+
+/** The same as an `Error`, for everything on a page that takes one. */
+export function errorForView(thrown: unknown): Error {
+  const error = withoutSecret(thrown);
+  return error instanceof Error ? error : new Error(asText(error));
+}
+
+/** Marks a page that was made from a row of data. The page of a route or of Site.pages keeps its address before it. */
+export const ROW_PAGE = Symbol.for("bloodjet.rowPage");
+
 export const pageSources = /* @__PURE__ */ new WeakMap<object, readonly string[]>();
 
 const SCRIPT_ESCAPES: Record<string, string> = {
@@ -97,12 +230,10 @@ const SCRIPT_ESCAPES: Record<string, string> = {
   "\u2029": "\\u2029",
 };
 
-/** Escape serialized JSON so it cannot break out of an HTML <script> tag. */
 export function escapeJsonForScript(json: string): string {
   return json.replace(/[<>&\u2028\u2029]/g, (ch) => SCRIPT_ESCAPES[ch]);
 }
 
-/** Reorder a props bag and its island marker indices into exact HTML document order after async rendering. */
 export function reorderPropsBag(html: string, bagId: string, propsBag: string[]): string {
   if (propsBag.length <= 1) return html;
   const ordered: string[] = [];
@@ -119,7 +250,6 @@ export function reorderPropsBag(html: string, bagId: string, propsBag: string[])
 
 const SINGLE_ATTR_RE = /[&'<]/;
 
-/** Escape JSON for a single-quoted HTML attribute value (only &, ' and < need escaping). */
 export function escapeSingleAttr(text: string): string {
   if (!text.length || !SINGLE_ATTR_RE.test(text)) return text;
   let out = "";
@@ -136,11 +266,10 @@ export function escapeSingleAttr(text: string): string {
   return last !== i ? out + text.slice(last, i) : out;
 }
 
-/** A streamed part; `assets()` runs when it is written, so it returns only what no earlier part already sent. */
-export type LatePart = { html: string; assets: () => string };
+/** `leadsTo` is the address of a redirect, or "" to load this page again in full. */
+export type LatePart = { html: string; assets: () => string; leadsTo?: string };
 export const noAssets = () => "";
 
-/** Format late island CSS/JS/preload tags discovered after <head> was emitted (Defer or Personal). */
 export function formatLateAssets(urls: readonly string[], entryUrls: ReadonlySet<string>, nonce?: string): string {
   if (urls.length === 0) return "";
   const na = nonce ? ` nonce="${nonce}"` : "";
@@ -158,9 +287,14 @@ export function formatLateAssets(urls: readonly string[], entryUrls: ReadonlySet
   return out;
 }
 
-/** Serialize one shared JSON props bag as single-quoted data-props='...' for a document or streamed chunk. */
+/** What ends each part of an answer, see `PARTS_HEADER`. */
+export const partEnd = (mark: string) => `<!--${mark}-->`;
+
+/** Names something that arrives later, so that nobody can write that name into the page beforehand. */
+export const unguessable = () => Bun.randomUUIDv7().slice(-12);
+
 export function propsTag(bagId: string, propsBag: string[]): string {
   if (propsBag.length === 0) return "";
   const safeJson = escapeSingleAttr("[" + propsBag.join(",") + "]");
-  return `<template data-bj-p="${bagId}" data-props='${safeJson}'></template>`;
+  return `<script type="bj" data-bj-p="${bagId}" data-props='${safeJson}'></script>`;
 }

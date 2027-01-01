@@ -6,7 +6,7 @@ import { hash } from "../core/cache";
 const nativeDir = resolve(import.meta.dir, "../../native");
 const staticPkgDir = resolve(nativeDir, "static");
 const BLOOD_BUILD_FLAGS = ["build", "--release", "--opt", "3"] as const;
-const FALLBACK_HINT = "Omit --engine blood to use the default Bun engine.";
+const FALLBACK_HINT = "omit --engine blood to use the default Bun engine.";
 
 export class BloodUnavailableError extends Error {
   constructor(message: string) {
@@ -21,7 +21,6 @@ export const bloodVersion = (
     .catch(() => "0.0.25")
 ).trim();
 
-/** Blood ships compilers for Linux (x64, arm64) and Apple silicon. */
 export const bloodSupportsHost =
   (process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")) ||
   (process.platform === "darwin" && process.arch === "arm64");
@@ -98,7 +97,7 @@ export async function resolveBloodBinary(
   }
   if (!bloodSupportsHost)
     throw new BloodUnavailableError(
-      `--engine blood has no pinned Blood ${bloodVersion} target for ${process.platform}/${process.arch}. ${FALLBACK_HINT}`,
+      `--engine blood has no pinned Blood ${bloodVersion} target for ${process.platform}/${process.arch}, so ${FALLBACK_HINT}`,
     );
 
   const srcHash = await bloodSourceHash();

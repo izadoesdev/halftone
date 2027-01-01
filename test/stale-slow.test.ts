@@ -36,7 +36,7 @@ export default {
   return dir;
 }
 
-test("win32 sweep() + fastHinted() never drops a content-hash-detected edit", async () => {
+test("win32: an edit found by its content is never dropped, with or without an event", async () => {
   const origDesc = Object.getOwnPropertyDescriptor(process, "platform")!;
   Object.defineProperty(process, "platform", { value: "win32", configurable: true });
   const dir = makeSite();
@@ -47,17 +47,15 @@ test("win32 sweep() + fastHinted() never drops a content-hash-detected edit", as
       await s36.ensure?.("/p37/");
       expect(await s36.files.get("/p37/index.html")?.text()).toContain("Page 37 v36");
 
-      // Write v37 (same byte length as v36), sweep() detects it before check() & load()
+      // Write v37 (same byte length as v36), and no event reports it
       writeFileSync(resolve(dir, "content/data.ts"), "export const ver = 37;\nexport const failHidden = false;\n");
-      expect(site.sweep()).toBe(true);
       await site.check(new Set(["/"]));
       const s37 = await site.load(new Set(["/p37/"]));
       await s37.ensure?.("/p37/");
       expect(await s37.files.get("/p37/index.html")?.text()).toContain("Page 37 v37");
 
-      // Simultaneous sweep() + fs.watch touch() must still rebuild via fastHinted()
+      // An edit that an event does report
       writeFileSync(resolve(dir, "content/data.ts"), "export const ver = 38;\nexport const failHidden = false;\n");
-      expect(site.sweep()).toBe(true);
       site.touch("content/data.ts");
       await site.check(new Set(["/"]));
       const s38 = await site.load(new Set(["/p37/"]));

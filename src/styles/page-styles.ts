@@ -1,6 +1,10 @@
 import { dirname, relative, resolve } from "node:path";
-import { pageSources } from "../core/internal";
+import { hash } from "../core/cache";
+import { asList } from "../core/http-utils";
+import { pageSources, staticPageMeta } from "../core/internal";
+import { warnAboutValue } from "../core/value-warning";
 import type { Layout, Page, Site } from "../index";
+import { mayLimitStyles } from "../routing/rules";
 import {
   compareRouteFiles,
   discoverServerStyles,
@@ -14,19 +18,23 @@ import {
 } from "./discover";
 import type { FontSpec, ResolvedFont } from "./fonts";
 import { resolvePageFonts } from "./page-fonts";
-import { normalizeDarkMode, type CssAssetCacheEntry, type DarkModeOption, type TailwindCompiler } from "./process";
+import { normalizeDarkMode, type CssAssetCacheEntry, type DarkModeOption, type TailwindCompilerEntry } from "./process";
 
 export interface StyleCache {
   tokens: Map<string, { sig: string; list: string[] }>;
-  compilers: Map<string, { sig: string; deps: string[]; compile: TailwindCompiler }>;
+  compilers: Map<string, TailwindCompilerEntry>;
   fonts: Map<string, Promise<ResolvedFont>>;
   assets: Map<string, CssAssetCacheEntry>;
   serverStyles: Map<string, ScannedFileStyles>;
 }
 
-export function createStyleCache(): StyleCache {
+/** The words of every scanned file can be megabytes on disk, so they are loaded on first use. */
+export function createStyleCache(loadTokens: () => StyleCache["tokens"] = () => new Map()): StyleCache {
+  let tokens: StyleCache["tokens"] | undefined;
   return {
-    tokens: new Map(),
+    get tokens() {
+      return (tokens ??= loadTokens());
+    },
     compilers: new Map(),
     fonts: new Map(),
     assets: new Map(),
@@ -34,15 +42,11 @@ export function createStyleCache(): StyleCache {
   };
 }
 
-export function asStyleList(input?: string | readonly string[]): string[] {
-  if (!input) return [];
-  return Array.isArray(input) ? [...input] : [input as string];
-}
+export const asStyleList = (input?: string | readonly string[]): string[] => asList(input);
 
-/** Blocking head snippet applying dark mode before first paint with zero flash. */
-export function darkModeHead(option?: DarkModeOption, withToggle = false): string {
+function darkModeScript(option?: DarkModeOption, withToggle = false): { meta: string; script: string } | null {
   const config = normalizeDarkMode(option);
-  if (!config) return "";
+  if (!config) return null;
   const scheme = config.defaultTheme === "dark" ? "dark light" : "light dark";
   const key = JSON.stringify(config.storageKey);
   const def = JSON.stringify(config.defaultTheme);
@@ -69,7 +73,12 @@ export function darkModeHead(option?: DarkModeOption, withToggle = false): strin
     `a(g());m.addEventListener("change",()=>{g()==="system"&&a("system")});` +
     `addEventListener("storage",e=>{(!e.key||e.key===k)&&a(g())});${ev}` +
     `window.__bloodjetTheme={attr:${attr},get:g,set:s${withToggle ? ",toggle:t" : ""}}})()`;
-  return `<meta name="color-scheme" content="${scheme}"/><script>${script}</script>`;
+  return { meta: `<meta name="color-scheme" content="${scheme}"/>`, script };
+}
+
+export function darkModeHead(option?: DarkModeOption, withToggle = false): string {
+  const parts = darkModeScript(option, withToggle);
+  return parts ? `${parts.meta}<script>${parts.script}</script>` : "";
 }
 
 async function checkFontVarOverrides(
@@ -143,7 +152,6 @@ function selectPageStylePaths(
       }
     };
     addMods(siteRec?.modules);
-    // Exact cascade order: outer-to-inner layouts -> page -> scoped boundaries.
     const layoutSrcs = srcs.filter((f) => LAYOUT_FILE_RE.test(f));
     const pageSrc = srcs[0]!;
     const restSrcs = [
@@ -204,7 +212,6 @@ function selectPageStylePaths(
   return { sitePaths, layoutPaths, modPaths, pagePaths };
 }
 
-/** Lazily initialized build-time style coordinator so core stays small and unused features cost zero. */
 export async function createPageStyles(options: {
   root: string;
   srcDir: string;
@@ -214,6 +221,7 @@ export async function createPageStyles(options: {
   config: { publicAssetPrefix: string; localAssetPrefix: string };
   toLocalKey: (url: string) => string;
   files: Map<string, Blob>;
+  hashedAssets?: Set<string>;
   resolveStyle: (path: string) => string;
   link: (path: string) => Promise<string[]>;
   getCache: () => StyleCache;
@@ -238,39 +246,52 @@ export async function createPageStyles(options: {
   let runtimeSig = "";
   let lastPageCount = -1;
   let discovered: DiscoveredStyles = { byEntry: new Map(), modules: new Map(), dynamic: { plain: [], modules: [] } };
-  const refreshDiscovered = async () => {
-    const rt = getRuntimeLoadedCss(options.root);
-    const rtSig = `${rt.modules.size}:${rt.plain.size}`;
-    const pageCount = site.pages?.length ?? 0;
-    if (pageCount === lastPageCount && rtSig === runtimeSig) return discovered;
-    const prevRtSig = runtimeSig;
-    const roots = collectRoots();
-    const sig = roots.join("|");
-    lastPageCount = pageCount;
-    runtimeSig = rtSig;
-    if (sig === rootsSig && rtSig === prevRtSig) return discovered;
-    rootsSig = sig;
-    discovered = await discoverServerStyles(roots, assets, options.getCache(), options.root);
-    return discovered;
+  let inflight: { pageCount: number; rtSig: string; promise: Promise<DiscoveredStyles> } | undefined;
+  const refreshDiscovered = async (): Promise<DiscoveredStyles> => {
+    while (true) {
+      const rt = getRuntimeLoadedCss(options.root);
+      const rtSig = `${rt.modules.size}:${rt.plain.size}`;
+      const pageCount = site.pages?.length ?? 0;
+      if (inflight) {
+        if (inflight.pageCount === pageCount && inflight.rtSig === rtSig) return inflight.promise;
+        await inflight.promise;
+        continue;
+      }
+      if (pageCount === lastPageCount && rtSig === runtimeSig) return discovered;
+      const roots = collectRoots();
+      const sig = roots.join("|");
+      if (sig === rootsSig && rtSig === runtimeSig) {
+        lastPageCount = pageCount;
+        return discovered;
+      }
+      const promise = discoverServerStyles(roots, assets, options.getCache(), options.root).then((next) => {
+        discovered = next;
+        rootsSig = sig;
+        runtimeSig = rtSig;
+        lastPageCount = pageCount;
+        return next;
+      });
+      const current = { pageCount, rtSig, promise };
+      inflight = current;
+      try {
+        return await promise;
+      } finally {
+        if (inflight === current) inflight = undefined;
+      }
+    }
   };
   await refreshDiscovered();
 
   const checkedVars = new Set<string>();
-  const darkHeadBase = darkModeHead(site.darkMode, false) || undefined;
-  const darkHeadToggle = darkModeHead(site.darkMode, true) || undefined;
-  const compiledCache = new Map<string, string>();
-  const readCompiled = async (modPath: string): Promise<string> => {
-    let text = compiledCache.get(modPath);
-    if (text !== undefined) return text;
-    try {
-      const built = await Bun.build({ entrypoints: [modPath], minify: true });
-      text = (await Promise.all(built.outputs.filter((o) => o.path.endsWith(".css")).map((o) => o.text()))).join("\n");
-    } catch {
-      // Broken CSS modules are reported by the main bundler, not the missing-rule check.
-      text = "";
-    }
-    compiledCache.set(modPath, text);
-    return text;
+  const darkBase = darkModeScript(site.darkMode, false);
+  const darkToggle = darkModeScript(site.darkMode, true);
+  const darkHeadBase = darkBase?.meta;
+  const darkScriptBase = darkBase?.script;
+  const darkHeadToggle = darkToggle?.meta;
+  const darkScriptToggle = darkToggle?.script;
+  const readCss = async (urls: readonly string[]) => {
+    const sheets = urls.filter((u) => u.endsWith(".css"));
+    return (await Promise.all(sheets.map((u) => options.files.get(options.toLocalKey(u))?.text() ?? ""))).join("\n");
   };
 
   return {
@@ -313,13 +334,10 @@ export async function createPageStyles(options: {
       ];
 
       let fontHead: string | undefined;
+      let fontCss: string | undefined;
+      let fontUrl: string | undefined;
       if (pageFonts.length) {
-        const cssUrls = [...new Set([...siteUrls, ...layoutUrls, ...modUrls, ...pageUrls])].filter((u) =>
-          u.endsWith(".css"),
-        );
-        const cssText = (
-          await Promise.all(cssUrls.map((u) => options.files.get(options.toLocalKey(u))?.text() ?? ""))
-        ).join("\n");
+        const cssText = await readCss([...new Set([...siteUrls, ...layoutUrls, ...modUrls, ...pageUrls])]);
         const resolved = await resolvePageFonts(pageFonts, {
           root: options.root,
           srcDir: options.srcDir,
@@ -327,17 +345,33 @@ export async function createPageStyles(options: {
           localAssetPrefix: options.config.localAssetPrefix,
           cache: options.getCache().fonts,
           bodyHtml,
-          lang: page.meta?.lang ?? site.meta?.lang,
+          lang: staticPageMeta(page.meta)?.lang ?? site.meta?.lang,
           cssText,
         });
-        fontHead = resolved.headHtml || undefined;
-        for (const [key, blob] of resolved.files) options.files.set(key, blob);
+        fontHead = resolved.preloads || undefined;
+        fontCss = resolved.fontCss || undefined;
+        const fontFiles = resolved.files;
+        if (fontCss && site.navigation) {
+          const name = `${hash(fontCss)}.css`;
+          fontUrl = options.config.publicAssetPrefix + name;
+          if (mayLimitStyles(site))
+            fontFiles.set(
+              options.config.localAssetPrefix + name,
+              new Blob([fontCss], { type: "text/css;charset=utf-8" }),
+            );
+        }
+        for (const [key, blob] of fontFiles) {
+          options.files.set(key, blob);
+          options.hashedAssets?.add(key);
+        }
       }
 
       let darkHead = darkHeadBase;
-      if (darkHeadToggle) {
+      let darkScript = darkScriptBase;
+      if (darkScriptToggle) {
         const srcs = pageSources.get(page);
-        let on = bodyHtml.includes("data-theme-toggle");
+        // A page switch runs no new scripts, so with navigation all pages have the same one.
+        let on = Boolean(site.navigation) || bodyHtml.includes("data-theme-toggle");
         if (!on && page.render) {
           on = srcs?.length
             ? (await Promise.all(srcs.map((f) => readTextIfExists(f, assets)))).some((t) =>
@@ -345,12 +379,14 @@ export async function createPageStyles(options: {
               )
             : entryText.includes("data-theme-toggle");
         }
-        if (on) darkHead = darkHeadToggle;
+        if (on) {
+          darkHead = darkHeadToggle;
+          darkScript = darkScriptToggle;
+        }
       }
-      return { order, darkHead, fontHead };
+      return { order, darkHead, darkScript, fontHead, fontCss, fontUrl };
     },
 
-    /** Fail the build if rendered HTML uses a non-empty class from any loaded CSS module missing from CSS output. */
     async verifyPageCss(pagePath: string, bodyHtml: string, urls: readonly string[]) {
       if (!bodyHtml.includes("class=")) return;
       const runtime = getRuntimeLoadedCss(options.root);
@@ -363,21 +399,17 @@ export async function createPageStyles(options: {
       }
       if (!htmlClasses.size) return;
 
-      const pageCss = (
-        await Promise.all(
-          urls.filter((u) => u.endsWith(".css")).map((u) => options.files.get(options.toLocalKey(u))?.text() ?? ""),
-        )
-      ).join("\n");
+      const pageCss = await readCss(urls);
 
       for (const modPath of candidates) {
         const classes = discovered.modules.get(modPath) ?? (await readModuleClassTokens(modPath));
         for (const cls of classes) {
           if (!htmlClasses.has(cls) || hasCssClassRule(pageCss, cls)) continue;
-          if (hasCssClassRule(await readCompiled(modPath), cls)) {
+          if (hasCssClassRule(await readCss(await options.link(modPath)), cls)) {
             const label = (relative(options.root, modPath) || modPath).replaceAll("\\", "/");
-            throw new Error(
-              `Page "${pagePath}" uses CSS module class "${cls}" from "${label}", ` +
-                `but its rules are missing from the CSS output.`,
+            // The name can come from data of the site, so the build goes on.
+            warnAboutValue(
+              `Page ${pagePath}: class "${cls}" is one of "${label}", but the page doesn't load its rules.`,
             );
           }
         }

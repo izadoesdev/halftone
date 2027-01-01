@@ -7,15 +7,18 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+
+const MAX_INSTALLED_BYTES = 3_730_000;
 
 const repoRoot = resolve(import.meta.dir, "..");
 const pkgJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as {
-  exports: Record<string, string>;
+  exports: Record<string, string | { types?: string; default: string }>;
   dependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
   peerDependenciesMeta?: Record<string, { optional?: boolean }>;
@@ -145,6 +148,46 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   const inst = runCmd([process.execPath, "install"], installDir);
   expect(inst.exitCode, inst.stderr.toString()).toBe(0);
 
+  // 1b. Verify DIST-only layout: zero src/ shipped, compiled dist/*.js + *.js.map + *.d.ts present, usable source maps.
+  const installedBj = join(installDir, "node_modules", "bloodjet");
+  expect(existsSync(join(installedBj, "src"))).toBe(false);
+  expect(existsSync(join(installedBj, "dist", "cli.js"))).toBe(true);
+  expect(existsSync(join(installedBj, "dist", "index.js"))).toBe(true);
+  expect(existsSync(join(installedBj, "dist", "index.d.ts"))).toBe(true);
+  expect(existsSync(join(installedBj, "dist", "index.js.map"))).toBe(true);
+  expect(existsSync(join(installedBj, "dist", "react-compat.d.ts"))).toBe(true);
+  expect(existsSync(join(installedBj, "dist", "jsx-runtime.d.ts"))).toBe(true);
+
+  // 1c. What a site gets with Bloodjet. Raise a limit only for a feature that is worth it, and say why in that commit.
+  const productionDir = join(base, "production");
+  mkdirSync(productionDir);
+  writeFileSync(
+    join(productionDir, "package.json"),
+    JSON.stringify({ private: true, dependencies: { bloodjet: `file:${tgz}`, preact: "^11.3.0" } }),
+  );
+  const production = runCmd([process.execPath, "install", "--production"], productionDir);
+  expect(production.exitCode, production.stderr.toString()).toBe(0);
+  const installed = [...new Bun.Glob("**/*").scanSync({ cwd: join(productionDir, "node_modules"), dot: true })];
+  const installedBytes = installed.reduce(
+    (sum, name) => sum + statSync(join(productionDir, "node_modules", name)).size,
+    0,
+  );
+  expect(
+    installed.filter((name) => /^(?:@[^/]+\/)?[^/]+\/package\.json$/.test(name.replaceAll("\\", "/"))),
+  ).toHaveLength(3);
+
+  const stackProbe = runCmd(
+    [
+      process.execPath,
+      "-e",
+      `import { enhance } from "bloodjet"; try { enhance(null as any, () => null, "./x.ts"); } catch (e: any) { console.log(e.stack); }`,
+    ],
+    installDir,
+  );
+  expect(stackProbe.exitCode, stackProbe.stderr.toString()).toBe(0);
+  expect(stackProbe.stderr.toString()).not.toContain("InvalidSourceMap");
+  expect(stackProbe.stdout.toString()).toMatch(/src\/index\.tsx:\d+:\d+/);
+
   // 2. Scaffold starter via packed `bloodjet init`, install from tarball, and run check/build/dev/start.
   const starterDir = join(base, "starter");
   const initRes = runCmd([process.execPath, "run", "bloodjet", "init", starterDir], installDir);
@@ -159,7 +202,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   const starterCheck = runCmd([process.execPath, "check"], starterDir);
   expect(starterCheck.exitCode, starterCheck.stdout.toString() + starterCheck.stderr.toString()).toBe(0);
 
-  const starterCli = [process.execPath, join(starterDir, "node_modules", "bloodjet", "src", "cli.ts")];
+  const starterCli = [process.execPath, join(starterDir, "node_modules", "bloodjet", "dist", "cli.js")];
 
   const bjBuildRes = runCmd([...starterCli, "build"], starterDir);
   expect(bjBuildRes.exitCode, bjBuildRes.stdout.toString() + bjBuildRes.stderr.toString()).toBe(0);
@@ -168,11 +211,74 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   const bjCheckRes = runCmd([...starterCli, "check"], starterDir);
   expect(bjCheckRes.exitCode, bjCheckRes.stdout.toString() + bjCheckRes.stderr.toString()).toBe(0);
 
+  // Error hint file:line must point to user code (site.tsx), never Bloodjet dist/ or src/ internals.
+  const errSiteDir = join(base, "err-hint");
+  mkdirSync(errSiteDir, { recursive: true });
+  writeFileSync(
+    join(errSiteDir, "site.tsx"),
+    `import type { Site } from "bloodjet";\nexport default {\n  pages: [{ path: "/", meta: { title: "Bad" }, body: (() => { throw new Error("USER_BOOM"); })() }],\n} satisfies Site;\n`,
+  );
+  symlinkSync(
+    join(starterDir, "node_modules"),
+    join(errSiteDir, "node_modules"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const errBuild = runCmd([...starterCli, "build"], errSiteDir);
+  expect(errBuild.exitCode).not.toBe(0);
+  const errOut = errBuild.stdout.toString() + errBuild.stderr.toString();
+  expect(errOut).toContain("site.tsx:3");
+
+  // A file that holds server code and a helper of the browser stops the build and dev, until the helper has its own file.
+  const mixedDir = join(base, "mixed");
+  mkdirSync(mixedDir);
+  symlinkSync(
+    join(starterDir, "node_modules"),
+    join(mixedDir, "node_modules"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const price = "export const price = (cents: number) => cents / 100;\n";
+  const mixed = {
+    "price.ts": price,
+    "cart.tsx": `import { personal } from "bloodjet";\n${price}export const Cart = personal("cart", async () => <b>{(await fetch("http://db.internal/?key=PACKED_KEY")).status}</b>);\n`,
+    "tag.tsx": `"use client";\nimport { price } from "./cart";\nexport function Tag() { return <i>{price(250)}</i>; }\n`,
+    "site.tsx": `import { Tag } from "./tag";\nimport { Cart } from "./cart";\nexport default { visitor: null, pages: [{ path: "/", meta: { title: "Shop" }, body: <main><Tag /><Cart /></main> }] };\n`,
+  };
+  for (const [name, text] of Object.entries(mixed)) writeFileSync(join(mixedDir, name), text);
+  const refusal = /Server-only .{1,6}personal\(\) of bloodjet.{1,6} cannot .*cart\.tsx.*to a file of its own/;
+  const mixedBuild = runCmd([...starterCli, "build"], mixedDir);
+  expect(mixedBuild.exitCode).not.toBe(0);
+  expect(mixedBuild.stdout.toString() + mixedBuild.stderr.toString()).toMatch(refusal);
+  const mixedPort = freePort();
+  const mixedDev = Bun.spawn([...starterCli, "dev"], {
+    cwd: mixedDir,
+    env: { ...process.env, PORT: String(mixedPort), HOST: "127.0.0.1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    const ask = () =>
+      fetch(`http://127.0.0.1:${mixedPort}/`).then(
+        (res) => res.text(),
+        () => "",
+      );
+    for (let i = 0; i < 100 && !refusal.test(await ask()); i++) await Bun.sleep(60);
+    expect(await ask()).toMatch(refusal);
+    writeFileSync(join(mixedDir, "tag.tsx"), mixed["tag.tsx"].replace("./cart", "./price"));
+    for (let i = 0; i < 100 && !(await ask()).includes("2.5"); i++) await Bun.sleep(60);
+    expect(await ask()).toContain("2.5");
+  } finally {
+    await stopClean(mixedDev);
+  }
+  const apart = runCmd([...starterCli, "build"], mixedDir);
+  expect(apart.exitCode, apart.stderr.toString()).toBe(0);
+  for (const name of new Bun.Glob("dist/_bloodjet/**/*").scanSync({ cwd: mixedDir }))
+    expect(readFileSync(join(mixedDir, name), "utf8"), name).not.toContain("PACKED_KEY");
+
   // Project opened through a symlink (POSIX) must build cleanly without loading two copies of Preact
   if (process.platform !== "win32") {
     const linkDir = join(base, "starter-link");
     symlinkSync(starterDir, linkDir);
-    const linkCli = [process.execPath, join(linkDir, "node_modules", "bloodjet", "src", "cli.ts")];
+    const linkCli = [process.execPath, join(linkDir, "node_modules", "bloodjet", "dist", "cli.js")];
     for (const [cmd, cwd] of [
       [[...starterCli, "build"], linkDir],
       [[...linkCli, "build"], starterDir],
@@ -227,10 +333,16 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
     await stopClean(startProc);
   }
 
-  // 3. Type-check AND runtime-import EVERY public entry in package.json "exports" from the packed install.
+  // 3. Type-check AND runtime-import EVERY public entry in package.json "exports" (plus CSS/image ambient types) from the packed install.
   const exportSpecs = Object.keys(pkgJson.exports).map((k) => (k === "." ? "bloodjet" : `bloodjet/${k.slice(2)}`));
-  const allExportsLines = exportSpecs.map((spec, i) => `import * as e${i} from ${JSON.stringify(spec)};`);
-  allExportsLines.push(`export const all = [${exportSpecs.map((_, i) => `e${i}`).join(", ")}];`);
+  const allExportsLines = [
+    ...exportSpecs.map((spec, i) => `import * as e${i} from ${JSON.stringify(spec)};`),
+    `import "./style.css";`,
+    `import heroImg from "./hero.png";`,
+    `export const all = [${exportSpecs.map((_, i) => `e${i}`).join(", ")}, heroImg];`,
+  ];
+  writeFileSync(join(installDir, "style.css"), "body { margin: 0; }\n");
+  writeFileSync(join(installDir, "hero.png"), "");
   writeFileSync(join(installDir, "all-exports.ts"), allExportsLines.join("\n") + "\n");
   writeFileSync(
     join(installDir, "tsconfig.json"),
@@ -289,8 +401,9 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
       writeFileSync(
         join(imgDir, "site.tsx"),
         'import { Image, type Site } from "bloodjet";\\n' +
+          'import pic from "./pic.png";\\n' +
           'export default { pages: [{ path: "/", meta: { title: "Img" }, ' +
-          'body: <Image src="./pic.png" alt="p" width={1} /> }] } satisfies Site;\\n',
+          'body: <Image src={pic} alt="p" width={1} /> }] } satisfies Site;\\n',
       );
       const files = await compile(imgDir);
       const html = await files.get("/index.html")!.text();
@@ -401,8 +514,7 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   expect(withOptRes.exitCode, withOptRes.stderr.toString()).toBe(0);
   expect(withOptRes.stdout.toString()).toContain("WITH_OPT_OK:");
 
-  // 6. Verify every "bloodjet/..." import and type-check every ts/tsx block in docs, README & AGENTS.
-  const validSpecs = new Set(exportSpecs);
+  // 6. Compile every ts/tsx block of the docs exactly as printed: a reader copies it without anything we add here.
   const docFiles = [
     "README.md",
     "templates/AGENTS.md",
@@ -411,214 +523,128 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
       .sort()
       .map((f) => `docs/${f}`),
   ];
+  const docs = new Map(
+    docFiles.map((doc) => {
+      const text = readFileSync(join(repoRoot, doc), "utf8").replaceAll("\r\n", "\n");
+      const blocks = [...text.matchAll(/^```(tsx?)\b.*\n([\s\S]*?)^```/gm)].map((m) => ({
+        lang: m[1]!,
+        code: m[2]!,
+        line: text.slice(0, m.index).split("\n").length,
+      }));
+      const prose = text.replace(/^```[\s\S]*?^```/gm, (block) => block.replace(/[^\n]/g, ""));
+      return [doc, { blocks, prose }] as const;
+    }),
+  );
 
-  const invalidSpecErrors: string[] = [];
   const docWorkspace = join(installDir, "doc-check");
-  mkdirSync(join(docWorkspace, "lib"), { recursive: true });
-  mkdirSync(join(docWorkspace, "api", "items"), { recursive: true });
+  const writeDoc = (file: string, code: string) => {
+    mkdirSync(dirname(join(docWorkspace, file)), { recursive: true });
+    writeFileSync(join(docWorkspace, file), code);
+  };
 
-  // Ambient declarations for non-Bloodjet third-party libraries referenced in recipe docs.
-  writeFileSync(
-    join(docWorkspace, "doc-env.d.ts"),
+  // Other packages that the docs use and this install doesn't have.
+  writeDoc(
+    "packages.d.ts",
     [
-      'declare module "*.module.css" { const s: Record<string, string>; export default s; }',
-      'declare module "@mdx-js/mdx" { export function compile(s: string, o?: any): Promise<{ value: string }>; ' +
-        "export function evaluate(s: string, o?: any): Promise<{ default: any }>; }",
-      'declare module "shiki" { export function codeToHtml(c: string, o: any): Promise<string>; ' +
-        "export function createHighlighter(o?: any): Promise<{ codeToHtml(c: string, o: any): string }>; }",
+      'declare module "@mdx-js/mdx" { export function evaluate(s: string, o?: any): Promise<{ default: any }>; }',
+      ...["@shikijs/rehype", "rehype-katex", "remark-math"].map(
+        (name) => `declare module "${name}" { const plugin: any; export default plugin; }`,
+      ),
+      'declare module "shiki" { export function createHighlighter(o?: any): ' +
+        "Promise<{ codeToHtml(c: string, o: any): string; getLoadedLanguages(): string[] }>; }",
+      'declare module "dompurify" { export default function createDOMPurify(window: any): { sanitize(html: string, opts?: any): string }; }',
+      'declare module "jsdom" { export class JSDOM { constructor(html?: string); window: any; } }',
       'declare module "katex" { const k: { renderToString(tex: string, opts?: any): string }; export default k; }',
-      'declare module "@prisma/adapter-pg" { export class PrismaPg { constructor(opts: any); } }',
-      'declare module "pg" { export class Pool { constructor(opts?: any); } }',
       'declare module "better-auth" { export function betterAuth(opts: any): any; }',
+      'declare module "better-auth/api" { export const APIError: any; export function createAuthMiddleware(handler: (ctx: any) => unknown): any; }',
       'declare module "better-auth/db/migration" { ' +
         "export function getMigrations(o: any): Promise<{ runMigrations(): Promise<void> }>; }",
-      'declare module "@playwright/test" { ' +
-        "export function test(n: string, fn: (a: { page: any }) => any): void; " +
-        "export const expect: any; export function defineConfig(c: any): any; }",
       'declare module "@tanstack/react-query" { ' +
-        "export class QueryClient {} export function QueryClientProvider(p: any): any; }",
-    ].join("\n") + "\n",
+        "export class QueryClient {} export function QueryClientProvider(p: any): any; " +
+        'export const QueryClientContext: import("preact").Context<QueryClient | undefined>; ' +
+        "export function useQuery(o: { queryKey: unknown[]; queryFn: () => any }): { data: any }; }",
+    ].join("\n"),
+  );
+  // The MCP example checks its input with zod, which comes from this repository.
+  mkdirSync(join(docWorkspace, "node_modules"));
+  symlinkSync(join(repoRoot, "node_modules/zod"), join(docWorkspace, "node_modules/zod"), "junction");
+  // Files that the docs import: a block that shows the file, or else what its import says about it.
+  const blockOf = (doc: string, index: number) => docs.get(doc)!.blocks[index]!.code;
+  const component = (name: string, props: string) => `export function ${name}(_props: ${props}) { return <p />; }\n`;
+  writeDoc("counter.tsx", blockOf("docs/index.md", 0));
+  writeDoc("channels.ts", blockOf("docs/realtime.md", 0));
+  writeDoc("sessions.ts", blockOf("docs/session-and-draft.md", 0));
+  writeDoc("auth.ts", blockOf("docs/sign-in.md", 0));
+  writeDoc("lib/uploads.ts", blockOf("docs/uploads.md", 0));
+  writeDoc("card.tsx", component("Card", "{ user: { name: string } }") + "export default Card;\n");
+  writeDoc("callout.tsx", component("Callout", "{ type?: string }") + "export default Callout;\n");
+  writeDoc("sidebar.tsx", component("Sidebar", "{}"));
+  writeDoc("app-shell.tsx", blockOf("docs/navigation.md", 1));
+  writeDoc("orders.tsx", blockOf("docs/navigation.md", 2));
+  writeDoc("overview.tsx", component("Overview", "{}"));
+  writeDoc("events.tsx", component("Events", "{}"));
+  writeDoc("shell.tsx", component("Shell", '{ children: import("preact").ComponentChildren }'));
+  writeDoc("items.ts", "export declare function loadItems(sort: string): Promise<{ id: string; name: string }[]>;\n");
+  writeDoc(
+    "users.ts",
+    "type User = { id: string; email: string; role: string; passwordHash: string };\n" +
+      "export declare function findUserByEmail(email: string): Promise<User | null>;\n",
   );
 
-  // Minimal sibling guide modules imported by multi-file recipes in docs/ (typed with real Bloodjet APIs!)
-  writeFileSync(
-    join(docWorkspace, "counter.tsx"),
-    "export default function Counter({ start = 0 }: { start?: number }) { return <button>{start}</button>; }\n",
-  );
-  writeFileSync(
-    join(docWorkspace, "channels.ts"),
-    [
-      'import { createRealtime } from "bloodjet/realtime";',
-      "export const rt = createRealtime();",
-      'export const ticker = rt.channel<{ sym: string }, { html?: string }>("ticker:[sym]", { history: 20 });',
-    ].join("\n") + "\n",
-  );
-  writeFileSync(
-    join(docWorkspace, "lib", "uploads.ts"),
-    [
-      'import { createUploader, localStorage } from "bloodjet/uploads";',
-      'const secret = "a".repeat(32);',
-      'export const uploads = createUploader({ storage: localStorage("/tmp", { url: "/api/files", secret }), ' +
-        'maxBytes: 1024, accept: ["image/*"], secret });',
-    ].join("\n") + "\n",
-  );
-  writeFileSync(
-    join(docWorkspace, "auth.ts"),
-    "export const auth: any = { handler: async () => new Response() };\nexport const getAuth = (): any => auth;\n",
-  );
-
-  const checkFiles: string[] = ["doc-env.d.ts"];
   let blockCount = 0;
-
-  for (const relDoc of docFiles) {
-    const content = readFileSync(join(repoRoot, relDoc), "utf8");
-    const lines = content.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      for (const m of lines[i].matchAll(/["'](bloodjet(?:\/[a-zA-Z0-9._/-]+)?)["']/g)) {
-        if (!validSpecs.has(m[1])) invalidSpecErrors.push(`${relDoc}:${i + 1} -> "${m[1]}"`);
-      }
-    }
-
-    // Extract every ts/tsx code block and type-check against the packed bloodjet package.
-    for (let i = 0; i < lines.length; i++) {
-      const open = lines[i].match(/^```(tsx?|ts)\b/);
-      if (!open) continue;
-      const lang = open[1];
-      const startLine = i + 1;
-      const body: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith("```")) {
-        body.push(lines[i]);
-        i++;
-      }
-      const rawCode = body.join("\n");
+  const docErrors: string[] = [];
+  for (const [doc, { blocks }] of docs) {
+    for (const { lang, code, line } of blocks) {
       blockCount++;
-      const slug = `${String(blockCount).padStart(3, "0")}_${relDoc.replace(/[/\\.]/g, "_")}_L${startLine}`;
-
-      // Place relative-path recipe blocks at the depth matching their `../` or `../../` imports!
-      const depth = rawCode.includes('"../../') ? 2 : rawCode.includes('"../') ? 1 : 0;
-      const targetDir =
-        depth === 2 ? join(docWorkspace, "api", "items") : depth === 1 ? join(docWorkspace, "api") : docWorkspace;
-      const relOut =
-        depth === 2 ? `api/items/${slug}.${lang}` : depth === 1 ? `api/${slug}.${lang}` : `${slug}.${lang}`;
-
-      // Provide ambient declarations only for snippet-local illustrative variables
-      // while keeping ALL Bloodjet types 100% real and strict!
-      const hasRealImports = /^\s*(?:import|export)\b/m.test(rawCode);
-      const preamble: string[] = [];
-      if (relDoc === "docs/database.md" || relDoc === "docs/testing.md") {
-        if (
-          /\b(?:test|expect)\(/.test(rawCode) &&
-          !rawCode.includes("bun:test") &&
-          !rawCode.includes("@playwright/test")
-        ) {
-          preamble.push('import { test, expect } from "bun:test";');
-        }
+      if (/from "preact\/hooks"/.test(code) && !/^(?:\/\/.*\n)*"use client";/.test(code)) {
+        docErrors.push(`${doc}:${line} uses hooks, so it has to start with "use client"`);
       }
-      // Only declare unbound placeholder identifiers used in short fragment snippets
-      const placeholders = [
-        [
-          "db",
-          "declare const db: { listProducts(c: string): Promise<any[]>; findUserByEmail(e: string): Promise<any>; [k: string]: any };",
-        ],
-        ["sql", "declare const sql: any;"],
-        ["auth", "declare const auth: any;"],
-        ["category", "declare const category: string;"],
-        ["loadItems", "declare function loadItems(sort: string): Promise<{ id: string; name: string }[]>;"],
-        ["authorId", "declare const authorId: string;"],
-        ["id", "declare const id: string;"],
-        ["title", "declare const title: string;"],
-        ["from", "declare const from: string;"],
-        ["to", "declare const to: string;"],
-        ["Database", "interface Database { [k: string]: any }"],
-        ["Callout", "declare function Callout(p: any): any;"],
-        ["Counter", "declare function Counter(p: any): any;"],
-        ["CartIsland", "declare function CartIsland(p: any): any;"],
-        ["loc", "declare const loc: string;"],
-        ["t", "declare const t: any;"],
-        ["RootLayout", "declare function RootLayout(p: any): any;"],
-        ["FilterCtx", "declare const FilterCtx: any;"],
-        ["store", "declare const store: any;"],
-        ["session", 'declare const session: ReturnType<typeof import("bloodjet/session").createSession<any>>;'],
-        ["ctx", "declare const ctx: any;"],
-        ["SECRET", "declare const SECRET: string;"],
-        ["rawEmail", "declare const rawEmail: string;"],
-        ["rawPassword", "declare const rawPassword: string;"],
-        ["schema", "declare const schema: (raw: Record<string, unknown>) => { amount: number };"],
-        ["u", "declare const u: any;"],
-        ["data", "declare const data: any;"],
-        ["rememberMe", "declare const rememberMe: boolean;"],
-        ["Sidebar", "declare function Sidebar(p: any): any;"],
-        ["QueryClient", "declare class QueryClient {}"],
-        ["stripe", "declare const stripe: any;"],
-        ["saveLead", "declare function saveLead(email: string): Promise<void>;"],
-        ["app", "declare const app: any;"],
-        ["file", "declare const file: File;"],
-        ["abortController", "declare const abortController: AbortController;"],
-      ] as const;
-
-      if (!rawCode.includes("bloodjet/content") && /\bdefineCollection\(/.test(rawCode)) {
-        preamble.push('import { defineCollection } from "bloodjet/content";');
-      }
-      if (!rawCode.includes("bloodjet/ratelimit") && /\brateLimit(?:All)?\(/.test(rawCode)) {
-        preamble.push('import { rateLimit, rateLimitAll } from "bloodjet/ratelimit";');
-      }
-      if (!/^\s*import\b.*createRealtime/m.test(rawCode) && /\bcreateRealtime\b/.test(rawCode)) {
-        preamble.push('import { createRealtime } from "bloodjet/realtime";');
-      }
-      if (!rawCode.includes("bloodjet/test") && /\bcreateTestApp\(/.test(rawCode)) {
-        preamble.push('import { createTestApp } from "bloodjet/test";');
-      }
-      if (!rawCode.includes('"bloodjet"') && /\bSite\b/.test(rawCode)) {
-        preamble.push('import type { Site } from "bloodjet";');
-      }
-      if (!rawCode.includes('"bloodjet"') && /\bredirect\(/.test(rawCode)) {
-        preamble.push('import { redirect } from "bloodjet";');
-      }
-      if (!rawCode.includes("preact/hooks") && /\buseState\(/.test(rawCode)) {
-        preamble.push('import { useState } from "preact/hooks";');
-      }
-
-      // Only inject placeholders if the identifier is NOT declared or imported in the block itself
-      for (const [ident, decl] of placeholders) {
-        const used = new RegExp(`\\b${ident}\\b`).test(rawCode);
-        const declared = new RegExp(
-          `(?:\\b(?:const|let|var|function|interface|type|class)\\s+(?:\\{[^}]*)?${ident}\\b|` +
-            `import\\b[^;]*\\b${ident}\\b)`,
-        ).test(rawCode);
-        if (used && !declared) preamble.push(decl);
-      }
-
-      if (/\bt\.pick\(/.test(rawCode) && !preamble.some((p) => p.includes("const t:")))
-        preamble.push("declare const t: any;");
-      if (
-        /\$\{id\}/.test(rawCode) &&
-        !/\b(?:const|let|var)\s+id\b/.test(rawCode) &&
-        !preamble.some((p) => p.includes("const id:"))
-      )
-        preamble.push("declare const id: string;");
-      if (/\bsession\./.test(rawCode) && !preamble.some((p) => p.includes("const session:")))
-        preamble.push('declare const session: ReturnType<typeof import("bloodjet/session").createSession<any>>;');
-      const codeLines = rawCode.split("\n");
-      const importLines = codeLines.filter((l) => /^\s*import\b/.test(l));
-      const restCode = codeLines.filter((l) => !/^\s*import\b/.test(l)).join("\n");
-      const hasTopExportOrFn = /^\s*(?:export|async\s+function|function)\b/m.test(restCode);
-      const needsFnWrap = !hasTopExportOrFn && /(?:^|[;})\s])return\b/m.test(restCode);
-      const bodyOut = needsFnWrap
-        ? `${importLines.join("\n")}\nexport async function _docSnippet() {\n${restCode}\n}`
-        : hasRealImports
-          ? rawCode
-          : `${rawCode}\nexport {};`;
-      writeFileSync(join(targetDir, `${slug}.${lang}`), `${preamble.join("\n")}\n${bodyOut}\n`);
-      checkFiles.push(relOut);
+      const folder = code.includes('"../../') ? "api/items/" : code.includes('"../') ? "api/" : "";
+      writeDoc(`${folder}${doc.replace(/\W/g, "_")}_line_${line}.${lang}`, `${code}\nexport {};\n`);
     }
   }
-
-  expect(invalidSpecErrors).toEqual([]);
   expect(blockCount).toBeGreaterThanOrEqual(30);
 
-  writeFileSync(
-    join(docWorkspace, "tsconfig.json"),
+  // A function in the running text has to exist too: in the API reference, in JavaScript or in the code of that page.
+  const namesIn = (text: string) => [...text.matchAll(/([A-Za-z_$][\w$]*)(?=\??\s*[(:<={},])/g)].map((m) => m[1]!);
+  const known = new Set([
+    ...namesIn(readFileSync(join(repoRoot, "docs/api.md"), "utf8")),
+    ...Object.getOwnPropertyNames(globalThis),
+    "import",
+    "inline", // Tailwind
+    "getPlan", // made up: a cached() function of the reader
+    "getStore", // AsyncLocalStorage
+    "createError", // evlog
+    "organization", // better-auth
+    "twoFactor", // better-auth
+    "toStandardJsonSchema", // valibot
+    "getToken", // @auth/core
+    "useQuery", // @tanstack/react-query
+    "useQueryClient", // @tanstack/react-query
+  ]);
+  for (const [doc, { blocks, prose }] of docs) {
+    if (doc === "docs/api.md") continue;
+    const inline = [...prose.matchAll(/(`+)(.+?)\1/g)].map((m) => ({
+      code: m[2]!,
+      line: prose.slice(0, m.index).split("\n").length,
+    }));
+    const shown = [...blocks, ...inline].map((b) => b.code).join("\n");
+    const own = new Set([...shown.matchAll(/\b(?:const|function|class|import \{.*?) ([\w$]+)/g)].map((m) => m[1]!));
+    for (const { code, line } of inline) {
+      for (const [, spec] of code.matchAll(/(?:^|["'])(bloodjet(?:\/[\w/-]+)?)(?:$|["'])/g)) {
+        if (!exportSpecs.includes(spec!)) docErrors.push(`${doc}:${line} there is no "${spec}"`);
+      }
+      for (const [, name] of code.matchAll(/(?<![\w$.\-/:@#]|function )([A-Za-z_$][\w$]*)\((?!s\):)/g)) {
+        if (!known.has(name!) && !own.has(name!)) {
+          docErrors.push(`${doc}:${line} there is no ${name}()`);
+        }
+      }
+    }
+  }
+  expect(docErrors).toEqual([]);
+
+  writeDoc(
+    "tsconfig.json",
     JSON.stringify({
       compilerOptions: {
         target: "ESNext",
@@ -631,11 +657,21 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
         skipLibCheck: true,
         types: ["bun"],
       },
-      include: checkFiles,
+      include: ["**/*.ts", "**/*.tsx"],
     }),
   );
   const docsCheck = runCmd([process.execPath, "check", "--project", join(docWorkspace, "tsconfig.json")], installDir);
   expect(docsCheck.exitCode, docsCheck.stdout.toString() + docsCheck.stderr.toString()).toBe(0);
+
+  // A copy of the example, as a reader makes one.
+  const exampleCopy = join(installDir, "sign-in");
+  cpSync(join(repoRoot, "examples/sign-in"), exampleCopy, {
+    recursive: true,
+    filter: (path) => !path.endsWith("node_modules"),
+  });
+  cpSync(join(docWorkspace, "packages.d.ts"), join(exampleCopy, "packages.d.ts"));
+  const exampleCheck = runCmd([process.execPath, "check", "--project", join(exampleCopy, "tsconfig.json")], installDir);
+  expect(exampleCheck.exitCode, exampleCheck.stdout.toString() + exampleCheck.stderr.toString()).toBe(0);
 
   // Run cheap standalone doc examples directly against the packed install (i18n + ratelimit)!
   const runDocRes = runCmd(
@@ -668,13 +704,34 @@ test("packed install: starter, all 37 exports, CLI, optional peers & every doc e
   expect(runDocRes.exitCode, runDocRes.stderr.toString()).toBe(0);
   expect(runDocRes.stdout.toString().trim()).toBe("DOCS_RUN_OK");
 
+  // Like the real one, its hooks throw without a provider around them.
+  const queryDir = join(installDir, "node_modules/@tanstack/react-query");
+  mkdirSync(queryDir, { recursive: true });
+  writeFileSync(
+    join(queryDir, "package.json"),
+    '{ "name": "@tanstack/react-query", "type": "module", "main": "index.js" }',
+  );
+  writeFileSync(
+    join(queryDir, "index.js"),
+    `import { createContext, h } from "preact";
+import { useContext } from "preact/hooks";
+export class QueryClient {}
+export const QueryClientContext = createContext(undefined);
+export const QueryClientProvider = ({ client, children }) => h(QueryClientContext.Provider, { value: client }, children);
+export function useQuery() { if (!useContext(QueryClientContext)) throw new Error("No QueryClient set"); return {}; }
+`,
+  );
+
   // Compile and execute complete page, file-route, and Site samples from docs/*.md against the packed install.
   const runnerFile = join(installDir, "run-doc-pages.ts");
   writeFileSync(
     runnerFile,
-    'import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";\nimport { tmpdir } from "node:os";\nimport { join } from "node:path";\nimport { compile } from "bloodjet/build";\nimport { createTestApp } from "bloodjet/test";\n\nconst repoRoot = process.argv[2]!;\nconst installDir = process.cwd();\nconst work = mkdtempSync(join(tmpdir(), "bj-doc-pages-"));\nconst png1x1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");\n\nfunction blockOf(relDoc: string, index: number): string {\n  const lines = readFileSync(join(repoRoot, relDoc), "utf8").split("\\n");\n  const blocks: string[] = [];\n  for (let i = 0; i < lines.length; i++) {\n    if (!/^```(?:tsx?|ts)\\b/.test(lines[i]!)) continue;\n    const body: string[] = [];\n    i++;\n    while (i < lines.length && !lines[i]!.startsWith("```")) {\n      body.push(lines[i]!);\n      i++;\n    }\n    blocks.push(body.join("\\n"));\n  }\n  const hit = blocks[index - 1];\n  if (!hit) throw new Error("Missing doc block " + relDoc + "#" + index);\n  return hit;\n}\n\nfunction mkProject(name: string): string {\n  const dir = join(work, name);\n  mkdirSync(dir, { recursive: true });\n  symlinkSync(join(installDir, "node_modules"), join(dir, "node_modules"));\n  writeFileSync(join(dir, "style.css"), "body { margin: 0; }\\n");\n  writeFileSync(join(dir, "show.jpg"), png1x1);\n  writeFileSync(join(dir, "hero.jpg"), png1x1);\n  writeFileSync(join(dir, "mark.svg"), \'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>\');\n  writeFileSync(join(dir, "counter.tsx"), [\n    \'import { useState } from "preact/hooks";\',\n    \'import { island } from "bloodjet";\',\n    "function Counter({ start = 0 }: { start?: number }) { const [n, s] = useState(start); return <button onClick={() => s(n + 1)}>{n}</button>; }",\n    "export default island(import.meta, Counter);",\n  ].join("\\n") + "\\n");\n  writeFileSync(join(dir, "channels.ts"), [\n    \'import { createRealtime } from "bloodjet/realtime";\',\n    "export const rt = createRealtime();",\n    \'export const ticker = rt.channel<{ sym: string }, { html?: string }>("ticker:[sym]", { history: 20 });\',\n  ].join("\\n") + "\\n");\n  mkdirSync(join(dir, "lib"), { recursive: true });\n  writeFileSync(join(dir, "lib/uploads.ts"), [\n    \'import { createUploader, localStorage } from "bloodjet/uploads";\',\n    \'const secret = "a".repeat(32);\',\n    \'export const uploads = createUploader({ storage: localStorage("./.uploads", { url: "/api/files", secret }), maxBytes: 1024, accept: ["image/*"], secret });\',\n  ].join("\\n") + "\\n");\n  mkdirSync(join(dir, "content/blog"), { recursive: true });\n  writeFileSync(join(dir, "content/blog/hello.md"), "---\\ntitle: Hello Post\\ndate: 2026-01-01\\nsummary: Summary\\n---\\n\\nPost body.\\n");\n  return dir;\n}\n\ntry {\n  const siteSamples: Array<[string, number, string, string]> = [\n    ["docs/index.md", 2, "/index.html", "<h1>Notes</h1>"],\n    ["docs/routing-and-forms.md", 1, "/index.html", "Amman"],\n    ["docs/i18n.md", 1, "/ar/index.html", \'dir="rtl"\'],\n    ["docs/images.md", 1, "/index.html", "<img"],\n    ["docs/content.md", 1, "/blog/hello/index.html", "Hello Post"],\n    ["docs/seo-and-agents.md", 1, "/index.html", "application/ld+json"],\n    ["docs/navigation.md", 1, "/index.html", "<!doctype html>"],\n    ["docs/realtime.md", 2, "/prices/index.html", "$95,000"],\n  ];\n  for (const [doc, idx, outFile, needle] of siteSamples) {\n    const dir = mkProject(doc.replace(/[^\\w]/g, "_") + "_" + idx);\n    let code = blockOf(doc, idx);\n    if (!code.includes(\'path: "/"\') && !code.includes("i18n.pages") && !code.includes("posts.pages")) {\n      code = code.replace("pages: [", \'pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },\');\n    }\n    writeFileSync(join(dir, "site.tsx"), code);\n    const files = await compile(dir);\n    const blob = files.get(outFile);\n    if (!blob) throw new Error(doc + "#" + idx + " did not emit " + outFile);\n    const html = await blob.text();\n    if (!html.includes(needle)) throw new Error(doc + "#" + idx + " missing " + needle);\n  }\n\n  // File-route sample (docs/routing-and-forms.md#2): verifies single-object ({ params }) signature runs\n  {\n    const dir = mkProject("file_route_post");\n    writeFileSync(join(dir, "site.tsx"), \'import type { Site } from "bloodjet";\\nexport default { meta: { title: "Blog" }, pages: [{ path: "/", body: <h1>Home</h1> }] } satisfies Site;\\n\');\n    mkdirSync(join(dir, "routes/posts/[slug]"), { recursive: true });\n    writeFileSync(join(dir, "routes/posts/[slug]/page.tsx"), blockOf("docs/routing-and-forms.md", 2));\n    const files = await compile(dir);\n    const html = await files.get("/posts/hello/index.html")!.text();\n    if (!html.includes("<h1>hello</h1>") || !html.includes("Post: hello")) {\n      throw new Error("File route sample output mismatch: " + html.slice(0, 300));\n    }\n  }\n\n  // Live page, form, upload, and streaming samples executed over HTTP\n  {\n    const dir = mkProject("live_routing");\n    writeFileSync(join(dir, "site.tsx"), blockOf("docs/routing-and-forms.md", 1));\n    using app = await createTestApp(dir);\n    const ok = await app.get("/shows/Amman/");\n    if (ok.status !== 200 || !(await ok.text()).includes("<h1>Amman</h1>")) throw new Error("routing-and-forms#1 live failed");\n    const nf = await app.get("/shows/none/");\n    if (nf.status !== 404) throw new Error("routing-and-forms#1 notFound failed: " + nf.status);\n  }\n  {\n    const dir = mkProject("live_contact");\n    mkdirSync(join(dir, "pages"), { recursive: true });\n    writeFileSync(join(dir, "pages/contact.tsx"), blockOf("docs/routing-and-forms.md", 3));\n    writeFileSync(join(dir, "site.tsx"), \'import type { Site } from "bloodjet";\\nimport { contactPage } from "./pages/contact";\\nexport default { meta: { title: "T" }, pages: [{ path: "/", body: <h1>Home</h1> }, contactPage] } satisfies Site;\\n\');\n    using app = await createTestApp(dir);\n    const getRes = await app.get("/contact/");\n    if (getRes.status !== 200 || !(await getRes.text()).includes("<form")) throw new Error("contactPage GET failed");\n    const badRes = await app.post("/contact/", new URLSearchParams({ email: "bad", message: "hi" }));\n    if (badRes.status !== 422) throw new Error("contactPage invalid POST expected 422, got " + badRes.status);\n  }\n  {\n    const dir = mkProject("live_uploads");\n    mkdirSync(join(dir, "pages"), { recursive: true });\n    writeFileSync(join(dir, "pages/upload.tsx"), blockOf("docs/uploads.md", 2));\n    writeFileSync(join(dir, "site.tsx"), \'import type { Site } from "bloodjet";\\nimport { uploadPage } from "./pages/upload";\\nexport default { meta: { title: "T" }, pages: [{ path: "/", body: <h1>Home</h1> }, uploadPage] } satisfies Site;\\n\');\n    using app = await createTestApp(dir);\n    const res = await app.get("/upload/");\n    if (res.status !== 200 || !(await res.text()).includes("multipart/form-data")) throw new Error("uploadPage GET failed");\n  }\n  {\n    const dir = mkProject("live_streaming");\n    writeFileSync(join(dir, "site.tsx"), blockOf("docs/streaming.md", 1));\n    using app = await createTestApp(dir);\n    const res = await app.get("/");\n    if (res.status !== 200 || !(await res.text()).includes("data-defer")) throw new Error("streaming#1 failed");\n  }\n  console.log("DOCS_PAGES_OK");\n} finally {\n  rmSync(work, { recursive: true, force: true });\n}\n',
+    'import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";\nimport { tmpdir } from "node:os";\nimport { join } from "node:path";\nimport { compile } from "bloodjet/build";\nimport { createTestApp } from "bloodjet/test";\n\nconst repoRoot = process.argv[2]!;\nconst installDir = process.cwd();\nconst work = mkdtempSync(join(tmpdir(), "bj-doc-pages-"));\nconst png1x1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");\n\nfunction blockOf(relDoc: string, index: number): string {\n  const lines = readFileSync(join(repoRoot, relDoc), "utf8").split("\\n");\n  const blocks: string[] = [];\n  for (let i = 0; i < lines.length; i++) {\n    if (!/^```(?:tsx?|ts)\\b/.test(lines[i]!)) continue;\n    const body: string[] = [];\n    i++;\n    while (i < lines.length && !lines[i]!.startsWith("```")) {\n      body.push(lines[i]!);\n      i++;\n    }\n    blocks.push(body.join("\\n"));\n  }\n  const hit = blocks[index - 1];\n  if (!hit) throw new Error("Missing doc block " + relDoc + "#" + index);\n  return hit;\n}\n\nfunction mkProject(name: string): string {\n  const dir = join(work, name);\n  mkdirSync(dir, { recursive: true });\n  symlinkSync(join(installDir, "node_modules"), join(dir, "node_modules"));\n  writeFileSync(join(dir, "style.css"), "body { margin: 0; }\\n");\n  writeFileSync(join(dir, "show.jpg"), png1x1);\n  writeFileSync(join(dir, "hero.jpg"), png1x1);\n  writeFileSync(join(dir, "mark.svg"), \'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>\');\n  writeFileSync(join(dir, "counter.tsx"), [\n    \'"use client";\',\n\'import { useState } from "preact/hooks";\',\n    \n    "function Counter({ start = 0 }: { start?: number }) { const [n, s] = useState(start); return <button onClick={() => s(n + 1)}>{n}</button>; }",\n    "export default Counter;",\n  ].join("\\n") + "\\n");\n  writeFileSync(join(dir, "channels.ts"), [\n    \'import { createRealtime } from "bloodjet/realtime";\',\n    "export const rt = createRealtime();",\n    \'export const ticker = rt.channel<{ sym: string }, { html?: string }>("ticker:[sym]", { history: 20 });\',\n  ].join("\\n") + "\\n");\n  writeFileSync(join(dir, "items.ts"), \'export const loadItems = async (_sort: string) => [{ id: "1", name: "Shoe" }];\\n\');\n  writeFileSync(join(dir, "sidebar.tsx"), "export const Sidebar = () => <nav />;\\n");\n  writeFileSync(join(dir, "app-shell.tsx"), blockOf("docs/navigation.md", 2));\n  writeFileSync(join(dir, "orders.tsx"), blockOf("docs/navigation.md", 3));\n  mkdirSync(join(dir, "lib"), { recursive: true });\n  writeFileSync(join(dir, "lib/uploads.ts"), [\n    \'import { createUploader, localStorage } from "bloodjet/uploads";\',\n    \'const secret = "a".repeat(32);\',\n    \'export const uploads = createUploader({ storage: localStorage("files", { url: "/api/files", secret }), maxBytes: 1024, accept: ["image/*"], secret });\',\n  ].join("\\n") + "\\n");\n  mkdirSync(join(dir, "content/blog"), { recursive: true });\n  writeFileSync(join(dir, "content/blog/hello.md"), "---\\ntitle: Hello Post\\ndate: 2026-01-01\\nsummary: Summary\\n---\\n\\nPost body.\\n");\n  return dir;\n}\n\ntry {\n  const siteSamples: Array<[string, number, string, string]> = [\n    ["docs/index.md", 2, "/index.html", "<h1>Notes</h1>"],\n    ["docs/routing-and-forms.md", 1, "/index.html", "Amman"],\n    ["docs/i18n.md", 1, "/ar/index.html", \'dir="rtl"\'],\n    ["docs/images.md", 1, "/index.html", "<img"],\n    ["docs/content.md", 1, "/blog/hello/index.html", "Hello Post"],\n    ["docs/seo-and-agents.md", 1, "/index.html", "application/ld+json"],\n    ["docs/navigation.md", 1, "/index.html", "<!doctype html>"],\n    ["docs/navigation.md", 4, "/index.html", "<p>Loading…</p>"],\n    ["docs/caching.md", 1, "/index.html", "Catalog"],\n    ["docs/ratelimit.md", 1, "/index.html", "Sign in"],\n    ["docs/realtime.md", 2, "/prices/index.html", "$95,000"],\n  ];\n  for (const [doc, idx, outFile, needle] of siteSamples) {\n    const dir = mkProject(doc.replace(/[^\\w]/g, "_") + "_" + idx);\n    writeFileSync(join(dir, "site.tsx"), blockOf(doc, idx));\n    const files = await compile(dir);\n    const blob = files.get(outFile);\n    if (!blob) throw new Error(doc + "#" + idx + " did not emit " + outFile);\n    const html = await blob.text();\n    if (!html.includes(needle)) throw new Error(doc + "#" + idx + " missing " + needle);\n  }\n\n  // File-route sample (docs/routing-and-forms.md#2): verifies single-object ({ params }) signature runs\n  {\n    const dir = mkProject("file_route_post");\n    writeFileSync(join(dir, "site.tsx"), \'import type { Site } from "bloodjet";\\nexport default { meta: { title: "Blog" }, pages: [{ path: "/", body: <h1>Home</h1> }] } satisfies Site;\\n\');\n    mkdirSync(join(dir, "routes/posts/[slug]"), { recursive: true });\n    writeFileSync(join(dir, "routes/posts/[slug]/page.tsx"), blockOf("docs/routing-and-forms.md", 2));\n    const files = await compile(dir);\n    const html = await files.get("/posts/hello/index.html")!.text();\n    if (!html.includes("<h1>hello</h1>") || !html.includes("Post: hello")) {\n      throw new Error("File route sample output mismatch: " + html.slice(0, 300));\n    }\n  }\n\n  {\n    const dir = mkProject("live_observability");\n    writeFileSync(join(dir, "site.tsx"), blockOf("docs/observability.md", 1));\n    using app = await createTestApp(dir);\n    if (!(await (await app.get("/")).text()).includes("<h1>Amman</h1>")) throw new Error("observability#1 failed");\n  }\n\n  // The tests that the docs show, for a site made of what the other pages show\n  {\n    const dir = mkProject("testing");\n    writeFileSync(join(dir, "package.json"), \'{ "name": "testing" }\');\n    writeFileSync(join(dir, "counter.tsx"), blockOf("docs/index.md", 1));\n    writeFileSync(join(dir, "contact.tsx"), blockOf("docs/routing-and-forms.md", 3));\n    writeFileSync(join(dir, "sessions.ts"), blockOf("docs/session-and-draft.md", 1));\n    writeFileSync(join(dir, "users.ts"), \'const passwordHash = Bun.password.hashSync("secret");\\nexport const findUserByEmail = async (email: string) => ({ id: email, email, role: "user", passwordHash });\\n\');\n    mkdirSync(join(dir, "api"));\n    writeFileSync(join(dir, "api/items.ts"), "export const POST = async (req: Request) => Response.json(await req.json(), { status: 201 });\\n");\n    writeFileSync(join(dir, "site.tsx"), \'import { redirect } from "bloodjet";\\nimport { contactPage } from "./contact";\\nimport Counter from "./counter";\\nimport { loginAction, sessions } from "./sessions";\\nexport default { visitor: sessions, meta: { title: "T" }, pages: [{ path: "/", body: <Counter start={1} /> }, contactPage, { path: "/login/", render: () => <h1>Sign in</h1>, action: loginAction }, { path: "/account/", render: async (ctx) => { const user = await sessions.get(ctx); return user ? <h1>{user.email}</h1> : redirect("/login/"); } }] };\\n\');\n    writeFileSync(join(dir, "site.test.ts"), blockOf("docs/testing.md", 1));\n    const tests = Bun.spawnSync([process.execPath, "test"], { cwd: dir });\n    if (tests.exitCode !== 0) throw new Error("docs/testing.md: " + tests.stderr.toString().slice(-3000));\n  }\n\n  // Live page, form, upload, and streaming samples executed over HTTP\n  {\n    const dir = mkProject("live_routing");\n    writeFileSync(join(dir, "site.tsx"), blockOf("docs/routing-and-forms.md", 1));\n    using app = await createTestApp(dir);\n    const ok = await app.get("/shows/Amman/");\n    if (ok.status !== 200 || !(await ok.text()).includes("<h1>Amman</h1>")) throw new Error("routing-and-forms#1 live failed");\n    const nf = await app.get("/shows/none/");\n    if (nf.status !== 404) throw new Error("routing-and-forms#1 notFound failed: " + nf.status);\n  }\n  {\n    const dir = mkProject("live_contact");\n    mkdirSync(join(dir, "pages"), { recursive: true });\n    writeFileSync(join(dir, "pages/contact.tsx"), blockOf("docs/routing-and-forms.md", 3));\n    writeFileSync(join(dir, "site.tsx"), \'import type { Site } from "bloodjet";\\nimport { contactPage } from "./pages/contact";\\nexport default { meta: { title: "T" }, visitor: null, pages: [{ path: "/", body: <h1>Home</h1> }, contactPage] } satisfies Site;\\n\');\n    using app = await createTestApp(dir);\n    const getRes = await app.get("/contact/");\n    if (getRes.status !== 200 || !(await getRes.text()).includes("<form")) throw new Error("contactPage GET failed");\n    const badRes = await app.post("/contact/", new URLSearchParams({ email: "bad", message: "hi" }));\n    if (badRes.status !== 422) throw new Error("contactPage invalid POST expected 422, got " + badRes.status);\n  }\n  {\n    const dir = mkProject("live_uploads");\n    mkdirSync(join(dir, "pages"), { recursive: true });\n    writeFileSync(join(dir, "pages/upload.tsx"), blockOf("docs/uploads.md", 2));\n    writeFileSync(join(dir, "site.tsx"), \'import type { Site } from "bloodjet";\\nimport { uploadPage } from "./pages/upload";\\nexport default { meta: { title: "T" }, visitor: null, pages: [{ path: "/", body: <h1>Home</h1> }, uploadPage] } satisfies Site;\\n\');\n    using app = await createTestApp(dir);\n    const res = await app.get("/upload/");\n    if (res.status !== 200 || !(await res.text()).includes("multipart/form-data")) throw new Error("uploadPage GET failed");\n  }\n  {\n    const dir = mkProject("live_streaming");\n    writeFileSync(join(dir, "site.tsx"), blockOf("docs/streaming.md", 1));\n    using app = await createTestApp(dir);\n    const res = await app.get("/");\n    if (res.status !== 200 || !(await res.text()).includes("data-defer")) throw new Error("streaming#1 failed");\n  }\n  {\n    const dir = mkProject("live_preview");\n    process.env.BLOODJET_DRAFT_SECRET = "preview-key-of-this-test-0123456789";\n    writeFileSync(join(dir, "preview.tsx"), blockOf("docs/session-and-draft.md", 2));\n    writeFileSync(join(dir, "site.tsx"), \'import type { Site } from "bloodjet";\\nimport { previewPage } from "./preview";\\nexport default { meta: { title: "T" }, visitor: null, pages: [{ path: "/", body: <h1>Home</h1> }, { path: "/blog/", render: ({ draft }) => <h1>{draft ? "drafts" : "published"}</h1> }, previewPage] } satisfies Site;\\n\');\n    using app = await createTestApp(dir);\n    const wrong = await app.submit("/preview/", { key: "wrong" });\n    if (wrong.status !== 422 || !(await wrong.text()).includes("This key is wrong.")) throw new Error("preview with a wrong key: " + wrong.status);\n    if (!(await (await app.get("/blog/")).text()).includes("published")) throw new Error("a wrong key turned drafts on");\n    const right = await app.submit("/preview/", { key: process.env.BLOODJET_DRAFT_SECRET });\n    if (right.status !== 303 || right.headers.get("location") !== "/blog/") throw new Error("preview: " + right.status + " " + right.headers.get("location"));\n    if (!(await (await app.get("/blog/")).text()).includes("drafts")) throw new Error("the right key didn\'t turn drafts on");\n  }\n  {\n    const dir = mkProject("live_publish");\n    writeFileSync(join(dir, "users.ts"), "export const findUserByEmail = async () => null;\\n");\n    writeFileSync(join(dir, "sessions.ts"), blockOf("docs/session-and-draft.md", 1).replace(\'"./data/sessions.sqlite"\', \'":memory:"\'));\n    writeFileSync(join(dir, "channels.ts"), blockOf("docs/realtime.md", 1));\n    writeFileSync(join(dir, "site.tsx"), blockOf("docs/realtime.md", 2));\n    mkdirSync(join(dir, "api"), { recursive: true });\n    writeFileSync(join(dir, "api/prices.ts"), blockOf("docs/realtime.md", 3));\n    using app = await createTestApp(dir);\n    const res = await app.post("/api/prices", { sym: "BTC", price: 1 });\n    if (res.status !== 403) throw new Error("publishing without a session: " + res.status);\n  }\n  console.log("DOCS_PAGES_OK");\n} finally {\n  rmSync(work, { recursive: true, force: true });\n}\n',
   );
   const runPagesRes = runCmd([process.execPath, runnerFile, repoRoot], installDir);
   expect(runPagesRes.exitCode, runPagesRes.stderr.toString() + runPagesRes.stdout.toString()).toBe(0);
   expect(runPagesRes.stdout.toString().trim()).toContain("DOCS_PAGES_OK");
+
+  // Last, so that a package that grew too large doesn't hide what else is wrong.
+  expect(installedBytes).toBeLessThanOrEqual(MAX_INSTALLED_BYTES);
 }, 120_000);

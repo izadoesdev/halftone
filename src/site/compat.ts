@@ -1,10 +1,16 @@
-import { resolveSharedFramework } from "../core/project-state";
-import { resolve } from "node:path";
+import { writeWarn } from "../core/terminal";
+import { getProjectRuntime, resolveSharedFramework } from "../core/project-state";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { nodeModulePackageRoot } from "../core/client-boundary";
 
 export const REACT_SPECIFIER = new RegExp(
   "^react(?:-dom(?:/(?:client|server(?:\\.(?:browser|edge|node))?|test-utils))?" +
     "|/(?:jsx-(?:dev-)?runtime|compiler-runtime))?$",
 );
+
+/** Preact and its signals. A hook only finds its component when both come from the same copy. */
+export const PREACT_SPECIFIER = /^(?:preact|@preact\/signals(?:-core)?)(?:\/|$)/;
 
 export const NEXT_SPECIFIER = /^next(?:\/|$)/;
 
@@ -17,11 +23,34 @@ const NEXT_IMPORT_FIXES: readonly [RegExp, string][] = [
   [/^next(?:\/|$)/, 'Use Bloodjet built-ins instead of "next/*".'],
 ];
 
-export function checkNextPackage(specifier: string, importer?: string): never {
+/** Next.js itself ships the `next` command; a package or file the project wrote to stand in for it doesn't. */
+function isNextJs(resolvedPath: string): boolean {
+  const packageRoot = nodeModulePackageRoot(resolvedPath);
+  if (!packageRoot) return false;
+  try {
+    const { name, bin } = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as {
+      name?: string;
+      bin?: Record<string, string>;
+    };
+    return name === "next" && !!bin?.next;
+  } catch {
+    return true;
+  }
+}
+
+/** Refuse Next.js. An import the project resolves to its own code (tsconfig paths, a local package) goes through. */
+export function checkNextPackage(specifier: string, importer: string | undefined, resolveDir: string | undefined) {
+  try {
+    if (resolveDir && !isNextJs(Bun.resolveSync(specifier, resolveDir))) return;
+  } catch {
+    // Nothing resolves: the message below says what to use instead.
+  }
   const fix =
     NEXT_IMPORT_FIXES.find(([re]) => re.test(specifier))?.[1] ?? 'Use Bloodjet built-ins instead of "next/*".';
   const where = importer ? ` in "${importer}"` : "";
-  throw new Error(`Unsupported import "${specifier}"${where}. ${fix}`);
+  throw new Error(
+    `Unsupported import "${specifier}"${where}. ${fix} Or point it at your own replacement with "paths" in tsconfig.json.`,
+  );
 }
 
 export const INCOMPATIBLE_SPECIFIER =
@@ -50,14 +79,16 @@ export function checkIncompatiblePackage(specifier: string) {
   if (err) throw new Error(err);
   if (pkg === "react-aria-components" && !warnedPartial.has(pkg)) {
     warnedPartial.add(pkg);
-    console.warn(
+    writeWarn(
       'Bloodjet warning: "react-aria-components" Collection primitives (Tabs, Select, ListBox, Table) are not ' +
         'supported. Use "@base-ui/react", "@radix-ui/react-*", or "@headlessui/react" instead.',
     );
   }
 }
 
-const SERVER_SHIM = resolve(import.meta.dir, "../render/compat-server.ts");
+import { IS_DIST, fwPath, resolveDevBloodjetExport } from "../core/fw-path";
+
+const SERVER_SHIM = fwPath(import.meta.dir, "../render/compat-server.ts");
 
 export const REACT_COMPAT_MAP: Record<string, string> = {
   react: "preact/compat",
@@ -89,7 +120,33 @@ function resolveFrom(specifier: string, primary: string, fallback: string): stri
   }
 }
 
-/** Alias React specifiers to Preact's compat entrypoints during Bun.build(). */
+/** What browser code gets instead of these. Each one imports the real one. */
+const OWN_PREACT = new Map([
+  ["preact", fwPath(import.meta.dir, "../client/preact.ts")],
+  ["preact/compat", fwPath(import.meta.dir, "../client/compat.ts")],
+]);
+
+/** A linked package brings its own Preact, which nothing else on the page knows. It gets the site's copy instead. */
+function resolveOnePreact(build: Bun.PluginBuilder, lookup: (specifier: string) => string | undefined): void {
+  build.onResolve({ filter: PREACT_SPECIFIER }, (wanted) => {
+    try {
+      const path = lookup(wanted.path);
+      return path ? { path } : undefined;
+    } catch {
+      return undefined; // Only that package has it, so there is no second copy.
+    }
+  });
+}
+
+/** Browser code gets Preact with Bloodjet's own rules in it, whichever file or package imports it. */
+export function resolveBrowserPreact(build: Bun.PluginBuilder, lookup: (specifier: string) => string): void {
+  build.onResolve({ filter: /^preact(?:\/compat)?$/ }, ({ path, importer }) => {
+    const own = OWN_PREACT.get(path)!;
+    return { path: resolve(importer) === own ? lookup(path) : own };
+  });
+  resolveOnePreact(build, lookup);
+}
+
 export function reactCompatPlugin(root: string, target: "browser" | "bun" = "browser"): Bun.BunPlugin {
   const map = target === "browser" ? BROWSER_COMPAT_MAP : REACT_COMPAT_MAP;
   const base = resolve(root);
@@ -105,8 +162,17 @@ export function reactCompatPlugin(root: string, target: "browser" | "bun" = "bro
   return {
     name: "bloodjet-react-compat",
     setup(build) {
-      build.onResolve({ filter: NEXT_SPECIFIER }, ({ path, importer }) => {
-        checkNextPackage(path, importer);
+      if (target === "browser") resolveBrowserPreact(build, lookup);
+      else resolveOnePreact(build, lookup);
+      if (!IS_DIST) {
+        build.onResolve({ filter: /^bloodjet(?:\/.*)?$/ }, ({ path }) => {
+          const devTarget = resolveDevBloodjetExport(path);
+          return devTarget ? { path: devTarget } : undefined;
+        });
+      }
+      build.onResolve({ filter: NEXT_SPECIFIER }, ({ path, importer, resolveDir }) => {
+        checkNextPackage(path, importer, resolveDir);
+        return undefined;
       });
       build.onResolve({ filter: INCOMPATIBLE_SPECIFIER }, ({ path }) => {
         checkIncompatiblePackage(path);
@@ -115,7 +181,7 @@ export function reactCompatPlugin(root: string, target: "browser" | "bun" = "bro
       build.onResolve({ filter: REACT_SPECIFIER }, ({ path }) => {
         const mapped = map[path];
         if (!mapped) return;
-        return { path: lookup(mapped) };
+        return { path: (target === "browser" && OWN_PREACT.get(mapped)) || lookup(mapped) };
       });
     },
   };
@@ -124,7 +190,6 @@ export function reactCompatPlugin(root: string, target: "browser" | "bun" = "bro
 const RUNTIME_KEY = Symbol.for("bloodjet.reactCompat");
 let activeRoot = import.meta.dir;
 
-/** Alias React specifiers to Preact's compat entrypoints at Bun server runtime (SSR, build, dev). */
 export function enableReactCompat(root?: string) {
   if (root) activeRoot = resolve(root);
   if (process.browser || Reflect.get(globalThis, RUNTIME_KEY)) return;
@@ -132,8 +197,18 @@ export function enableReactCompat(root?: string) {
   Bun.plugin({
     name: "bloodjet-react-compat",
     setup(build) {
-      build.onResolve({ filter: NEXT_SPECIFIER }, ({ path, importer }) => {
-        checkNextPackage(path, importer);
+      if (!IS_DIST) {
+        build.onResolve({ filter: /^bloodjet(?:\/.*)?$/ }, ({ path, importer, resolveDir }) => {
+          const devTarget = resolveDevBloodjetExport(path);
+          if (!devTarget) return undefined;
+          return importer && importer !== resolveDir
+            ? resolveSharedFramework(devTarget, devTarget)
+            : { path: devTarget };
+        });
+      }
+      build.onResolve({ filter: NEXT_SPECIFIER }, ({ path, importer, resolveDir }) => {
+        checkNextPackage(path, importer, resolveDir);
+        return undefined;
       });
       build.onResolve({ filter: INCOMPATIBLE_SPECIFIER }, ({ path }) => {
         checkIncompatiblePackage(path);
@@ -144,6 +219,10 @@ export function enableReactCompat(root?: string) {
         if (!mapped) return;
         const resolved = resolveFrom(mapped, import.meta.dir, activeRoot);
         return importer && importer !== resolveDir ? resolveSharedFramework(resolved, mapped) : { path: resolved };
+      });
+      resolveOnePreact(build, (specifier) => {
+        // A build and the dev server load the site with a shared Preact already.
+        return getProjectRuntime() ? undefined : resolveFrom(specifier, import.meta.dir, activeRoot);
       });
     },
   });

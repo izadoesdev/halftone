@@ -1,5 +1,7 @@
+import { logError } from "../core/log-error";
+import { memoryOnceStore } from "../batteries/places";
 import { worker, type WorkerMessage } from "../batteries/worker-sync";
-import { serverLine } from "../core/terminal";
+import { serverLine, writeErr, writeStyled, writeWarn } from "../core/terminal";
 import { installSignalHandlers } from "./shutdown";
 
 export interface SupervisedChild {
@@ -15,38 +17,38 @@ export interface SuperviseOptions {
   onDrain?: () => void;
   onStop?: (force: boolean) => Promise<void> | void;
   onFatal?: (error: Error) => void;
-  exitOnSignal?: boolean;
+  /**
+   * Stops the workers and this process on SIGTERM and SIGINT, from the first worker on. A signal while the others still
+   * start would else end this process alone, and leave a worker answering.
+   */
+  handlesSignals?: boolean;
 }
 
 export interface SupervisedGroup {
   stop(force?: boolean): Promise<void>;
-  installSignals(): void;
 }
 
-/** Parse WORKERS (positive integer or "max") and cap to 1 on non-Linux hosts. */
 export function parseWorkerCount(setting: string): number {
   const count = setting === "max" ? navigator.hardwareConcurrency : Number(setting);
   if (!Number.isSafeInteger(count) || count < 1) {
     throw new Error('WORKERS must be a positive number or "max"');
   }
   if (process.platform !== "linux" && count > 1) {
-    console.warn("WORKERS needs Linux. Starting one process.");
+    writeWarn("WORKERS needs Linux. Starting one process.");
     return 1;
   }
   return count;
 }
 
-/** Report a taken port once instead of once per worker (and before spawning anything). */
 export async function checkPortAvailable(hostname: string, port: number): Promise<void> {
   if (!port) return;
   await Bun.serve({ hostname, port, reusePort: false, fetch: () => new Response() }).stop(true);
 }
 
-/** Supervise one or more worker processes: pre-check port, fail fast on startup error, restart on crash, stop together. */
 export async function supervise(options: SuperviseOptions): Promise<SupervisedGroup> {
   const { total, host = Bun.env.HOST ?? "127.0.0.1", port = 0, launch, onDrain, onStop, onFatal } = options;
-  const exitOnSignal = options.exitOnSignal ?? true;
-  if (port > 0) await checkPortAvailable(host, port);
+  const { handlesSignals = false } = options;
+  if (port > 0 && Bun.env.REUSE_PORT !== "1") await checkPortAvailable(host, port);
 
   const children = new Set<SupervisedChild>();
   const respawnTimers = new Set<Timer>();
@@ -74,7 +76,11 @@ export async function supervise(options: SuperviseOptions): Promise<SupervisedGr
     if (stopPromise) return stopPromise;
     stopPromise = (async () => {
       if (!force) killAll("SIGTERM");
-      const timeoutMs = (Math.max(0, Number(Bun.env.SHUTDOWN_TIMEOUT_MS ?? 10_000)) || 10_000) + 5_000;
+      const rawDrain = !onDrain ? Number(Bun.env.SHUTDOWN_DRAIN_DELAY_MS ?? 0) : 0;
+      const drainMs = Number.isFinite(rawDrain) && rawDrain > 0 ? rawDrain : 0;
+      const rawTimeout = Bun.env.SHUTDOWN_TIMEOUT_MS !== undefined ? Number(Bun.env.SHUTDOWN_TIMEOUT_MS) : 10_000;
+      const graceMs = Number.isFinite(rawTimeout) && rawTimeout >= 0 ? rawTimeout : 10_000;
+      const timeoutMs = drainMs + graceMs + 5_000;
       const forceTimer = setTimeout(() => killAll("SIGKILL"), timeoutMs);
       forceTimer.unref();
       await Promise.allSettled([...children].map((c) => c.exited));
@@ -86,10 +92,10 @@ export async function supervise(options: SuperviseOptions): Promise<SupervisedGr
 
   function handleFatal(error: Error) {
     if (onFatal) return onFatal(error);
-    console.error(error);
+    logError(error);
     process.exitCode = 1;
     void stop(false).finally(() => {
-      if (exitOnSignal) process.exit(1);
+      if (handlesSignals) process.exit(1);
     });
   }
 
@@ -117,17 +123,20 @@ export async function supervise(options: SuperviseOptions): Promise<SupervisedGr
         return;
       }
       const delay = fastCrashes > 1 ? Math.min(5000, 125 * 2 ** fastCrashes) : 0;
-      console.error("A worker stopped. Starting another.");
+      writeErr("A worker stopped. Starting another.");
       const respawn = () => {
         if (stopping) return;
-        void spawnOne().catch((e) => handleFatal(e instanceof Error ? e : new Error(String(e))));
+        void spawnOne().catch((e) => {
+          // One that was still starting when the site was stopped has not failed.
+          if (!stopping) handleFatal(e instanceof Error ? e : new Error(String(e)));
+        });
       };
       if (delay) {
         const timer = setTimeout(() => {
           respawnTimers.delete(timer);
           respawn();
         }, delay);
-        timer.unref();
+        // Not unref(): with every worker gone, nothing else keeps this process alive, and it would end as if all was well.
         respawnTimers.add(timer);
       } else {
         respawn();
@@ -147,49 +156,44 @@ export async function supervise(options: SuperviseOptions): Promise<SupervisedGr
     return promise;
   }
 
-  try {
-    await Promise.all(Array.from({ length: total }, spawnOne));
-  } catch (error) {
-    await stop(true);
-    throw error;
-  }
-
   let signalCount = 0;
-  function installSignals() {
-    const onSignal = (sig: NodeJS.Signals) => {
-      signalCount++;
-      if (signalCount > 1) {
-        clearTimers();
-        killAll("SIGKILL");
-        if (exitOnSignal) process.exit(sig === "SIGINT" ? 130 : 143);
+  const onSignal = (sig: NodeJS.Signals) => {
+    signalCount++;
+    if (signalCount > 1) {
+      clearTimers();
+      killAll("SIGKILL");
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    }
+    stopping = true;
+    clearTimers();
+    const finish = () => void stop(false).finally(() => process.exit(process.exitCode ? Number(process.exitCode) : 0));
+    if (onDrain) {
+      onDrain();
+      const drainMs = Math.max(0, Number(Bun.env.SHUTDOWN_DRAIN_DELAY_MS ?? 0)) || 0;
+      if (drainMs > 0) {
+        const timer = setTimeout(finish, drainMs);
+        timer.unref();
+        respawnTimers.add(timer);
         return;
       }
-      stopping = true;
-      clearTimers();
-      const finish = () =>
-        void stop(false).finally(() => {
-          if (exitOnSignal) process.exit(process.exitCode ? Number(process.exitCode) : 0);
-        });
-      if (onDrain) {
-        onDrain();
-        const drainMs = Math.max(0, Number(Bun.env.SHUTDOWN_DRAIN_DELAY_MS ?? 0)) || 0;
-        if (drainMs > 0) {
-          const timer = setTimeout(finish, drainMs);
-          timer.unref();
-          respawnTimers.add(timer);
-          return;
-        }
-      }
-      finish();
-    };
+    }
+    finish();
+  };
+  if (handlesSignals) {
     process.on("SIGTERM", () => onSignal("SIGTERM"));
     process.on("SIGINT", () => onSignal("SIGINT"));
   }
 
-  return { stop, installSignals };
+  try {
+    await Promise.all(Array.from({ length: total }, spawnOne));
+  } catch (error) {
+    await stop(!stopping);
+    throw error;
+  }
+
+  return { stop };
 }
 
-/** Serve from this process, or from several when WORKERS is set. */
 export async function serve(port: number, boot: (reusePort: boolean) => Promise<Bun.Server<unknown>>) {
   if (!worker && Bun.env.WORKERS) return runWorkers(Bun.env.WORKERS, port);
   let server: Bun.Server<unknown>;
@@ -201,7 +205,7 @@ export async function serve(port: number, boot: (reusePort: boolean) => Promise<
     throw error;
   }
   installSignalHandlers(server);
-  if (!worker) return console.log(serverLine("start", server.url));
+  if (!worker) return writeStyled(serverLine("start", server.url));
   // Never outlive the main process: an orphan would keep answering with an old build.
   const quit = () => process.kill(process.pid, "SIGTERM");
   if (!process.connected) return quit();
@@ -209,48 +213,59 @@ export async function serve(port: number, boot: (reusePort: boolean) => Promise<
   process.send!({ ready: true });
 }
 
-/** Start one server process per CPU, replace any that crash and stop them together. */
 async function runWorkers(setting: string, port: number) {
   const total = parseWorkerCount(setting);
   if (!port) throw new Error("WORKERS needs a fixed PORT");
 
   type Child = Bun.Subprocess<"ignore", "inherit", "inherit">;
   const children = new Set<Child>();
-  const acks = new Map<number, { child: Child; done: () => void }>();
+  const acks = new Map<number, { child: Child; done: (failed: boolean) => void }>();
   const cmd = process.argv[1]?.startsWith("/$bunfs/")
     ? [process.execPath, ...process.argv.slice(2)]
     : [process.execPath, ...process.execArgv, ...process.argv.slice(1)];
   let messages = 0;
 
-  const settle = (id: number) => {
-    acks.get(id)?.done();
+  const settle = (id: number, failed = false) => {
+    acks.get(id)?.done(failed);
     acks.delete(id);
   };
-  function clear(child: Child, tag: string, mode?: "expire" | "stale") {
-    const { promise, resolve } = Promise.withResolvers<void>();
+  /** A worker that stops closes its channel some time before it ends. Until then an answer to it leads nowhere. */
+  function tell(child: Child, message: WorkerMessage) {
+    try {
+      child.send(message);
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== "ERR_IPC_CHANNEL_CLOSED") throw error;
+    }
+  }
+  /** Whether it failed. A worker that has ended remembers nothing that could be wrong. */
+  function ask(child: Child, message: WorkerMessage) {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
     const id = messages++;
     acks.set(id, { child, done: resolve });
-    child.send({ clear: tag, mode, id });
+    tell(child, { ...message, id });
     return promise;
   }
 
   const h = Bun.env.HOST ?? "127.0.0.1";
-  const group = await supervise({
+  const forms = memoryOnceStore();
+  await supervise({
     total,
     host: h,
     port,
+    handlesSignals: true,
     launch(onExit) {
       const { promise: ready, resolve } = Promise.withResolvers<void>();
       const child: Child = Bun.spawn(cmd, {
-        env: { ...process.env, BLOODJET_WORKER: "1" },
+        env: { ...process.env, BLOODJET_WORKER: "1", WORKERS: String(total) },
         stdio: ["ignore", "inherit", "inherit"],
         async ipc(m: WorkerMessage) {
           if (m.ready) resolve();
-          if (m.cleared !== undefined) settle(m.cleared);
-          if (m.clear === undefined) return;
+          if (m.done !== undefined) settle(m.done, m.failed);
+          if (m.swaps) tell(child, { swapped: m.swaps.map((swap) => forms.swap(...swap)) });
+          if (m.id === undefined) return;
           const others = [...children].filter((other) => other !== child);
-          await Promise.all(others.map((other) => clear(other, m.clear!, m.mode)));
-          if (children.has(child)) child.send({ cleared: m.id });
+          const failures = await Promise.all(others.map((other) => ask(other, m)));
+          if (children.has(child)) tell(child, { done: m.id, failed: failures.includes(true) });
         },
         onExit(_proc, code) {
           children.delete(child);
@@ -262,7 +277,6 @@ async function runWorkers(setting: string, port: number) {
       return { child, ready };
     },
   });
-  group.installSignals();
   const host = h.includes(":") && !h.startsWith("[") ? `[${h}]` : h;
-  console.log(serverLine("start", `http://${host}:${port}/`, total));
+  writeStyled(serverLine("start", `http://${host}:${port}/`, total));
 }

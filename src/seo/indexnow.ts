@@ -1,5 +1,6 @@
+import { writeJson, writeOut } from "../core/terminal";
 import { resolve } from "node:path";
-import { decodeEntities } from "./markdown";
+import { readSitemapUrls } from "./sitemaps";
 
 const DEFAULT_INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
 const INDEXNOW_MAX_BATCH = 10_000;
@@ -29,7 +30,6 @@ function validateIndexNowKey(key: string): string {
   return key;
 }
 
-/** Explicitly submit URLs to IndexNow (Bing, Yandex, Naver, Seznam, Yep, Amazonbot, Internet Archive; not Google). */
 export async function submitIndexNow(opts: IndexNowOptions): Promise<IndexNowResult> {
   const key = validateIndexNowKey(opts.key);
   const host = opts.host.trim().toLowerCase();
@@ -76,18 +76,9 @@ export async function submitIndexNow(opts: IndexNowOptions): Promise<IndexNowRes
 
 export async function readUrlsFromBuiltSitemaps(distDir: string): Promise<string[]> {
   const dir = resolve(distDir);
-  const rootFile = Bun.file(dir + "/sitemap.xml");
-  if (!(await rootFile.exists())) throw new Error(`No sitemap.xml found in ${dir}. Run "bloodjet build" first.`);
-  const extract = (xml: string) => [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => decodeEntities(m[1]));
-  const rootXml = await rootFile.text();
-  if (!rootXml.includes("<sitemapindex")) return extract(rootXml);
-  const out: string[] = [];
-  for (const shardUrl of extract(rootXml)) {
-    const name = URL.parse(shardUrl)?.pathname.split("/").pop();
-    if (name && (await Bun.file(dir + "/" + name).exists()))
-      out.push(...extract(await Bun.file(dir + "/" + name).text()));
-  }
-  return out;
+  if (!(await Bun.file(dir + "/sitemap.xml").exists()))
+    throw new Error(`No sitemap.xml found in ${dir}. Run "bloodjet build" first.`);
+  return readSitemapUrls(dir);
 }
 
 export async function runIndexNowCli(
@@ -112,7 +103,8 @@ export async function runIndexNowCli(
     else if (a === "--dry-run") dryRun = true;
     else if (a === "--json") json = true;
     else if (!a.startsWith("-") && !hasDir) {
-      dir = a;
+      // Written back too, because the command goes on in the folder of the site.
+      dir = rawArgs[i] = resolve(a);
       hasDir = true;
     } else throw new Error(`Unknown indexnow option: ${a}`);
   }
@@ -122,9 +114,9 @@ export async function runIndexNowCli(
   if (!host && urls.length) host = new URL(urls[0]).host;
   if (!key) throw new Error("Missing IndexNow key. Pass --key <key> or set INDEXNOW_KEY.");
   const result = await submitIndexNow({ host, key, urls, keyLocation, endpoint, dryRun });
-  if (json) console.log(JSON.stringify(result));
+  if (json) writeJson(result);
   else
-    console.log(
+    writeOut(
       `IndexNow ${result.dryRun ? "dry-run" : result.ok ? "submitted" : "failed"}: ${result.totalUrls} URL(s) for ${result.host} -> ${result.endpoint}`,
     );
   process.exitCode = result.ok ? 0 : 1;

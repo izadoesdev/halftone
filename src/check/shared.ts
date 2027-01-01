@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -64,6 +64,8 @@ export interface CheckOptions {
   pages?: string[];
   shotsDir?: string;
   sqliteBefore?: ReadonlySet<string>;
+  /** Cookie headers of two signed-in visitors, for the two-visitor check. */
+  visitors?: string[];
 }
 
 export interface CheckReport {
@@ -96,9 +98,6 @@ export const BCP47_RE = /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|\d{3}))?$
 
 export const dynImport = <T>(specifier: string): Promise<T> => import(specifier);
 
-export const isProjectDir = (dir: string) =>
-  ["site.tsx", "src/site.tsx", "routes", "src/routes"].some((entry) => existsSync(join(dir, entry)));
-
 export function safeDecode(value: string): string {
   if (!value.includes("%")) return value;
   try {
@@ -121,9 +120,9 @@ export function buildReport(input: BuildReportInput): CheckReport {
     errors,
     warnings: issues.length - errors,
     issues_count: issues.length,
-    elapsed_ms: Number((performance.now() - started).toFixed(2)),
+    elapsed_ms: Math.round(performance.now() - started),
     issues,
-    ...(hints ? { hints } : {}),
+    ...(hints?.length ? { hints } : {}),
     ...(browser ? { browser } : {}),
   };
 }

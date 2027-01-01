@@ -1,5 +1,4 @@
-/** Single-tab Chrome worker and declarative browser state checks for `bloodjet check --browser`. */
-import { fileURLToPath } from "node:url";
+import { fwPath } from "../core/fw-path";
 import type {
   ActiveFocusResult,
   ControlTarget,
@@ -16,8 +15,11 @@ import type {
   StaticHit,
   VisualAuditOptions,
 } from "../client/page-probe";
+import { normalizeSelector } from "../client/page-probe-dom";
 import { parseErrorLocation } from "../core/constants";
 import type { BrowserPageCoverage, CheckFinding, CheckSeverity } from "./shared";
+
+export { normalizeSelector };
 
 export interface RawBrowserFinding extends CheckFinding {
   landmark?: string;
@@ -44,19 +46,6 @@ export interface BrowserWorkerConfig {
   siteHasRtl: boolean;
 }
 
-interface BrowserWebView extends EventTarget {
-  navigate(url: string): Promise<void>;
-  evaluate(script: string): Promise<unknown>;
-  screenshot(options?: Record<string, unknown>): Promise<string | Blob | Buffer>;
-  click(x: number, y: number): Promise<void>;
-  press(key: string): Promise<void>;
-  resize(width: number, height: number): Promise<void>;
-  cdp(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
-  close(): void;
-}
-
-type WebViewConstructor = new (options: Record<string, unknown>) => BrowserWebView;
-
 interface TabState {
   suppressErrors: boolean;
   simulateFormError: boolean;
@@ -68,7 +57,7 @@ interface TabState {
 }
 
 interface BrowserTab {
-  view: BrowserWebView;
+  view: Bun.WebView;
   probeScript: string;
   state: TabState;
   cdp: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -117,9 +106,6 @@ interface PageRunContext {
 
 type BrowserStateCheck = (ctx: PageRunContext) => Promise<void>;
 
-export const RTL_RE = /^(?:ar|he|fa|ur|ps|sd|yi|dv|ug|ku)(?:-|$)/i;
-export const normalizeSelector = (selector: string) => selector.replace(/:nth-of-type\(\d+\)/g, "");
-
 const VIEWPORT_WIDTHS = [1024, 900, 768, 640, 540, 390];
 const SLOW_RESOURCE_DELAYS: Record<string, number> = { Stylesheet: 100, Font: 220, Image: 160, Script: 240 };
 
@@ -135,6 +121,8 @@ export const BROWSER_FIXES: Record<string, string> = {
   "island-not-started": "Fix client errors and island/enhance export.",
   "hydration-mismatch": "Keep SSR deterministic; move browser code to useEffect.",
   "hidden-without-js": "Render initial HTML visible without JS.",
+  "defer-main-content":
+    "Render primary content directly (or use a personal() part without fallback) and keep <Defer> for secondary sections.",
   "focus-invisible": "Add a visible `:focus-visible` outline.",
   "focus-lost": "Keep focus visible and restore trigger focus on close.",
   "focus-trapped": "Trap Tab only in open modals with Escape.",
@@ -147,7 +135,7 @@ let cachedProbeScript: Promise<string> | undefined;
 
 function loadPageProbeScript(): Promise<string> {
   return (cachedProbeScript ??= Bun.build({
-    entrypoints: [fileURLToPath(new URL("../client/page-probe.ts", import.meta.url))],
+    entrypoints: [fwPath(import.meta.dir, "../client/page-probe.ts")],
     target: "browser",
     format: "iife",
     minify: true,
@@ -157,14 +145,7 @@ function loadPageProbeScript(): Promise<string> {
   }));
 }
 
-function getWebViewConstructor(): WebViewConstructor {
-  const ctor = Reflect.get(Bun, "WebView");
-  if (typeof ctor !== "function") throw new Error("Bun.WebView requires Bun 1.5.0+.");
-  return ctor as WebViewConstructor;
-}
-
 async function openBrowserTab(origin: string): Promise<BrowserTab> {
-  const WebView = getWebViewConstructor();
   const state: TabState = {
     suppressErrors: false,
     simulateFormError: false,
@@ -175,10 +156,10 @@ async function openBrowserTab(origin: string): Promise<BrowserTab> {
     onHttpError: () => {},
   };
 
-  let view: BrowserWebView;
+  let view: Bun.WebView;
   try {
     const argv = process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [];
-    view = new WebView({
+    view = new Bun.WebView({
       backend: { type: "chrome", url: false, ...(argv.length ? { argv } : {}) },
       width: 1280,
       height: 800,
@@ -224,8 +205,8 @@ async function openBrowserTab(origin: string): Promise<BrowserTab> {
       resourceType?: string;
       request: { url: string; method: string };
     };
-    const parsed = URL.parse(request.url);
-    if (!parsed || !/^(?:127\.0\.0\.1|localhost)$/.test(parsed.hostname)) {
+    // A page can show text and images of others, and those must not reach what else runs on this computer.
+    if (URL.parse(request.url)?.origin !== origin) {
       void fetchCdp("failRequest", { requestId, errorReason: "BlockedByClient" });
       return;
     }
@@ -570,10 +551,30 @@ async function checkMediaAndTextZoom(ctx: PageRunContext) {
       continue;
     }
     ctx.enterState(check.name);
-    await ctx.tab.emulate("setEmulatedMedia", { features: [{ name: check.feature, value: check.value }] });
+    await ctx.tab.emulate("setEmulatedMedia", {
+      features:
+        check.name === "dark-mode"
+          ? [
+              { name: check.feature, value: check.value },
+              { name: "prefers-reduced-motion", value: "reduce" },
+            ]
+          : [{ name: check.feature, value: check.value }],
+    });
+    if (check.name === "dark-mode") {
+      await ctx.tab.view
+        .evaluate(
+          "(() => { const s = document.createElement('style'); s.id = '__bj_notrans'; s.textContent = '*,*::before,*::after{transition-duration:0s!important;transition-delay:0s!important;animation-duration:0s!important}'; document.head?.appendChild(s); try { document.getAnimations?.().forEach((a) => a.finish()); } catch {} })()",
+        )
+        .catch(() => {});
+    }
     await ctx.tab.callProbe("frames");
     await ctx.auditVisual(check.audit);
     await ctx.tab.emulate("setEmulatedMedia", { features: [] });
+    if (check.name === "dark-mode") {
+      // A color that changes back takes its time without this style, and would still move in the next check.
+      await ctx.tab.callProbe("frames");
+      await ctx.tab.view.evaluate("document.getElementById('__bj_notrans')?.remove()").catch(() => {});
+    }
   }
   const runRtl = ctx.config.siteHasRtl || ctx.initialSettle.caps.isRtl;
   if (!runRtl) ctx.recordUnreached("rtl", "no RTL page or locale");
@@ -583,6 +584,8 @@ async function checkMediaAndTextZoom(ctx: PageRunContext) {
   }
 }
 
+const MAX_FORMS = 6;
+
 async function checkForms(ctx: PageRunContext) {
   const activeForms = ctx.job.full
     ? ctx.discovered.forms
@@ -591,7 +594,10 @@ async function checkForms(ctx: PageRunContext) {
     if (ctx.job.full) ctx.recordUnreached("form", "no form");
     return;
   }
-  for (const { formSelector, submitSelector } of activeForms) {
+  if (activeForms.length > MAX_FORMS) {
+    ctx.recordUnreached("form", `${activeForms.length - MAX_FORMS} form(s) beyond cap`);
+  }
+  for (const { formSelector, submitSelector } of activeForms.slice(0, MAX_FORMS)) {
     ctx.visited.push("form:invalid", "form:submitting", "form:error");
     ctx.currentState = "form:invalid";
     await ctx.tab.callProbe("mark");
@@ -617,17 +623,17 @@ async function checkForms(ctx: PageRunContext) {
 }
 
 async function checkNavigation(ctx: PageRunContext) {
-  if (!ctx.job.checkNavigation || !ctx.discovered.links.length) {
-    if (ctx.job.full && !ctx.discovered.links.length) ctx.recordUnreached("navigation", "no internal link");
-    return;
-  }
+  const { link, extraLinks } = ctx.discovered;
+  const { full, checkNavigation: isFollowed } = ctx.job;
+  if (full && !link) ctx.recordUnreached("navigation", "no internal link");
+  else if (full && !isFollowed) ctx.recordUnreached("navigation", "links are followed on the first page only");
+  else if (full && extraLinks) ctx.recordUnreached("navigation", `${extraLinks} other internal link(s) not followed`);
+  if (!link || !isFollowed) return;
   ctx.enterState(ctx.config.hasNavigation ? "navigation:soft" : "navigation:link");
   await ctx.tab.view.navigate(ctx.url);
   await ctx.tab.callProbe("frames");
   // Navigation click/history steps may reject if the target triggers a full document swap mid-evaluate.
-  await ctx.tab.view
-    .evaluate(`document.querySelector(${JSON.stringify(ctx.discovered.links[0])})?.click()`)
-    .catch(() => {});
+  await ctx.tab.view.evaluate(`document.querySelector(${JSON.stringify(link)})?.click()`).catch(() => {});
   for (const expr of ["history.back()", "history.forward()"]) {
     await Bun.sleep(240);
     await ctx.tab.view.evaluate(expr).catch(() => {});
@@ -650,10 +656,33 @@ async function checkSlowLoadAndJsOff(ctx: PageRunContext) {
   const noJs = (await ctx.tab.view.evaluate(
     `(() => { ${ctx.tab.probeScript}; return window.__bj.islands(${JSON.stringify(ctx.visibleBlocks)}); })()`,
   )) as NoJsIslandResult;
+  const deferOnlyMain = (await ctx.tab.view.evaluate(`(() => {
+    const main = document.querySelector("main");
+    if (!main) return false;
+    const boxes = [...main.querySelectorAll("[data-bj-late]")];
+    if (!boxes.length) return false;
+    const hasFallback = boxes.some((el) => (el.textContent || "").trim().length > 0);
+    const hasTemplate = boxes.some((el) =>
+      Boolean(document.querySelector(\`template[data-defer="\${CSS.escape(el.getAttribute("data-bj-late") || "")}"]\`)),
+    );
+    if (!hasFallback || !hasTemplate) return false;
+    const clone = main.cloneNode(true);
+    for (const el of clone.querySelectorAll("[data-bj-late],template,script,style")) el.remove();
+    return (clone.textContent || "").trim().length === 0;
+  })()`)) as boolean;
   const hiddenWithoutJs =
     noJs.hiddenBlocks.length > 0 || (ctx.textWithJs > 80 && noJs.textLength < ctx.textWithJs * 0.45);
   const noJsShot = hiddenWithoutJs ? await ctx.tab.captureShot() : "";
   await ctx.tab.emulate("setScriptExecutionDisabled", { value: false });
+  if (deferOnlyMain) {
+    ctx.pushFinding(
+      "defer-main-content",
+      "warning",
+      "main",
+      "Main content sits only inside <Defer> or a personal() part with a fallback; visitors without JavaScript stay on the fallback",
+      { state: "js-off" },
+    );
+  }
   if (hiddenWithoutJs) {
     ctx.pushFinding(
       "hidden-without-js",
@@ -680,7 +709,6 @@ async function checkSlowLoadAndJsOff(ctx: PageRunContext) {
   }
 }
 
-/** Add a new browser state check by appending one entry here. */
 const BROWSER_STATE_CHECKS: BrowserStateCheck[] = [
   checkIslandsAndHydration,
   checkKeyboardFocus,
@@ -727,7 +755,7 @@ function createPageRunContext(
     islands: [],
     visibleBlocks: [],
     textWithJs: 0,
-    discovered: { hovers: [], controls: [], forms: [], links: [], extraHovers: 0, extraControls: 0 },
+    discovered: { hovers: [], controls: [], forms: [], link: "", extraHovers: 0, extraControls: 0, extraLinks: 0 },
     stopEarly: false,
     enterState: (name) => {
       ctx.currentState = name;

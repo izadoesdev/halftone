@@ -1,7 +1,3 @@
-/**
- * Browser-side page probe: visual checks, island/hydration inspection, focus/hover/control/form probes.
- * Bundled into a self-executing IIFE once per process by `src/check/browser-worker.ts`.
- */
 import {
   type ActiveFocusResult,
   attr,
@@ -127,6 +123,8 @@ let focusSequence = 0;
 function checkImageElement(el: Element, box: DOMRect, add: AddVisualHit) {
   const img = el as HTMLImageElement;
   if (img.complete && !img.naturalWidth) {
+    // The check loads nothing from elsewhere, so it can't say whether such an image is broken.
+    if (URL.parse(img.currentSrc || img.src)?.origin !== location.origin) return;
     add({ kind: "broken-image", severity: "error", element: el, detail: `Image "${attr(el, "src")}" failed to load` });
   } else if (img.naturalWidth >= 400 && img.naturalWidth > box.width * 2.5 && img.naturalHeight > box.height * 2.5) {
     const dim = `${img.naturalWidth}x${img.naturalHeight} at ${Math.round(box.width)}x${Math.round(box.height)}`;
@@ -294,7 +292,6 @@ function checkReducedMotionIgnored(ctx: VisualPageContext) {
   }
 }
 
-/** Add a new page-level visual check by appending one entry here. */
 const PAGE_VISUAL_CHECKS: Array<(ctx: VisualPageContext) => void> = [
   checkHorizontalOverflow,
   checkSmallTapTargets,
@@ -491,7 +488,8 @@ function discoverInteractives(): DiscoverResult {
   const hovers: HoverTarget[] = [];
   const controls: ControlTarget[] = [];
   const forms: FormTarget[] = [];
-  const links: string[] = [];
+  const hrefs = new Set<string>();
+  let link = "";
   const seen = new Set<string>();
   let extraHovers = 0;
   let extraControls = 0;
@@ -504,7 +502,7 @@ function discoverInteractives(): DiscoverResult {
       const submit =
         attr(el, "method") !== "dialog" &&
         query('button:not([type="button"]):not([type="reset"]),input[type="submit"]', el);
-      if (submit && forms.length < 6) {
+      if (submit) {
         forms.push({ formSelector: selectorOf(el), submitSelector: selectorOf(submit), landmark: landmarkOf(el) });
       }
       continue;
@@ -521,14 +519,14 @@ function discoverInteractives(): DiscoverResult {
       const href = attr(el, "href");
       if (
         href.startsWith("/") &&
-        !href.startsWith("//") &&
+        (el as HTMLAnchorElement).origin === location.origin &&
         !href.includes("#") &&
         !/\.[a-z0-9]{2,5}$/i.test(href) &&
-        links.length < 2 &&
         href !== location.pathname &&
         href + "/" !== location.pathname
       ) {
-        links.push(selector);
+        link ||= selector;
+        hrefs.add(href);
       }
       continue;
     }
@@ -539,7 +537,8 @@ function discoverInteractives(): DiscoverResult {
       else extraControls++;
     }
   }
-  return { hovers, controls, forms, links, extraHovers, extraControls };
+  const extraLinks = Math.max(0, hrefs.size - 1);
+  return { hovers, controls, forms, link, extraHovers, extraControls, extraLinks };
 }
 
 async function inspectIslands(visibleBlocks?: string[]): Promise<IslandScanResult | NoJsIslandResult> {
@@ -563,10 +562,8 @@ async function inspectIslands(visibleBlocks?: string[]): Promise<IslandScanResul
   }
   return {
     islands: scanIslands(),
-    unmountedEnhance: queryAll("template[data-e]").map((tpl) =>
-      selectorOf(tpl.nextElementSibling || tpl.parentElement),
-    ),
-    unswappedDefer: queryAll("[data-defer]").map(selectorOf),
+    unmountedEnhance: queryAll("script[data-e]").map((tpl) => selectorOf(tpl.nextElementSibling || tpl.parentElement)),
+    unswappedDefer: queryAll("[data-bj-late]").map(selectorOf),
     hasNavigation: !!query("[data-bj-e]"),
     visibleBlocks: queryAll("main,section,article,h1")
       .filter((el) => !closest(el, "[inert],[hidden]") && boxOf(el).width > 2 && isVisibleStyle(styleOf(el), 0.1))

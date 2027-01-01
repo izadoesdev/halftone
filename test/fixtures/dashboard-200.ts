@@ -230,7 +230,7 @@ export function createDashboardFixture(dir: string, repoRoot = resolve(import.me
   writeFileSync(
     resolve(src, "DashboardApp.tsx"),
     [
-      'import { island } from "bloodjet";',
+      '"use client";',
       'import { DashProvider } from "./context";',
       ...imports,
       "",
@@ -245,7 +245,7 @@ export function createDashboardFixture(dir: string, repoRoot = resolve(import.me
       "  );",
       "}",
       "",
-      'export default island(import.meta, () => <DashboardApp />, "load");',
+      'export const hydrate = "load"; export default () => <DashboardApp />;',
     ].join("\n") + "\n",
   );
 

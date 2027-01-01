@@ -1,5 +1,4 @@
-/** RFC 9110 Accept negotiation and opt-in AI User-Agent detection (never serving Markdown to Googlebot/browsers). */
-
+import { trimEndSlashes } from "../core/slashes";
 export type UserAgentDetectionConfig = {
   enabled?: boolean;
   include?: readonly (string | RegExp)[];
@@ -25,9 +24,11 @@ export function createAgentDetector(config?: boolean | UserAgentDetectionConfig)
     !!ua && !ALWAYS_HTML.test(ua) && !exc.some((f) => f(ua)) && (DEFAULT_AGENTS.test(ua) || inc.some((f) => f(ua)));
 }
 
-/** RFC 9110 §12.5.1 + §12.4.2 Accept negotiation. Returns "markdown" only on explicit text/markdown with q > 0 and q >= htmlQ. */
+/** Every request for a page is asked this, and a copy of the header in lower case would take four times as long. */
+const NAMES_MARKDOWN = /markdown/i;
+
 export function negotiateAccept(accept: string | null): "markdown" | "html" {
-  if (!accept || !accept.toLowerCase().includes("markdown")) return "html";
+  if (!accept || !NAMES_MARKDOWN.test(accept)) return "html";
   const { mdQ, htmlQ, textQ, anyQ } = acceptQuality(accept);
   if (mdQ === undefined || mdQ <= 0) return "html";
   return mdQ >= (htmlQ ?? textQ ?? anyQ ?? 0) ? "markdown" : "html";
@@ -36,6 +37,7 @@ export function negotiateAccept(accept: string | null): "markdown" | "html" {
 // Explicitly authored pages keep their normal HTML response for wildcard clients.
 export function acceptsErrorHtml(accept: string | null, authored = false) {
   if (!accept) return authored;
+  if (!authored && !/html/i.test(accept)) return false;
   const { htmlQ, mdQ, plainQ, textQ, anyQ } = acceptQuality(accept);
   if (authored && htmlQ === undefined) return plainQ === 0 && (textQ ?? anyQ ?? 1) > 0;
   return !!htmlQ && htmlQ >= Math.max(mdQ ?? 0, plainQ);
@@ -75,28 +77,31 @@ function acceptQuality(accept: string) {
 export function wantsMarkdown(req: Request, detector: AgentDetector | null = null): boolean {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
   const accept = req.headers.get("accept");
-  if (accept && accept.toLowerCase().includes("markdown")) return negotiateAccept(accept) === "markdown";
+  if (accept && NAMES_MARKDOWN.test(accept)) return negotiateAccept(accept) === "markdown";
   return detector ? detector(req.headers.get("user-agent")) : false;
 }
 
 export const toMarkdownPath = (pagePath: string): string => {
-  const clean = pagePath.replace(/\/+$/, "");
+  const clean = trimEndSlashes(pagePath);
   return !clean || clean === "/" ? "/index.md" : clean + ".md";
 };
 
 export function canonicalMarkdownRedirect(pathname: string): string | null {
   if (!pathname.endsWith(".md")) return null;
   if (pathname === "/.md") return "/index.md";
-  if (pathname.endsWith("/.md")) return (pathname.slice(0, -4).replace(/\/+$/, "") || "/index") + ".md";
+  if (pathname.endsWith("/.md")) return (trimEndSlashes(pathname.slice(0, -4)) || "/index") + ".md";
   if (pathname !== "/index.md" && pathname.endsWith("/index.md"))
-    return (pathname.slice(0, -9).replace(/\/+$/, "") || "/index") + ".md";
+    return (trimEndSlashes(pathname.slice(0, -9)) || "/index") + ".md";
   return null;
 }
 
+const wireHeaderUri = (uri: string) =>
+  /[^\x21-\x7e]/.test(uri) ? uri.replace(/[^\x21-\x7e]+/g, (s) => encodeURI(s)) : uri;
+
 export const htmlLinkHeader = (twinPath: string, basePath: string, llmsPath?: string) =>
-  `<${encodeURI(basePath + twinPath)}>; rel="alternate"; type="text/markdown"` +
+  `<${wireHeaderUri(basePath + twinPath)}>; rel="alternate"; type="text/markdown"` +
   (llmsPath ? `, <${basePath}${llmsPath}>; rel="describedby"; type="text/plain"` : "");
 
 export const markdownLinkHeader = (canonicalUrl: string, basePath: string, llmsPath?: string) =>
-  `<${encodeURI(canonicalUrl)}>; rel="canonical"` +
+  `<${wireHeaderUri(canonicalUrl)}>; rel="canonical"` +
   (llmsPath ? `, <${basePath}${llmsPath}>; rel="describedby"; type="text/plain"` : "");

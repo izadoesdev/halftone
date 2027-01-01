@@ -1,12 +1,15 @@
 import { connect as connectRealtime } from "../src/batteries/realtime.client";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { chmod, mkdir, rm, symlink } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { chmod, cp, mkdir, rm, symlink } from "node:fs/promises";
+import net from "node:net";
 import { bloodCacheDir, bloodVersion, resolveBloodBinary } from "../src/blood/compiler";
 import { execBlood, startBlood } from "../src/blood/start";
-import { prepareBloodIndex } from "../src/blood/table";
+import { buildBloodTable } from "../src/blood/table";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
+import { hasPinnedBlood } from "./_platform";
+import { waitUntilReady } from "./security/helpers";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);
@@ -16,31 +19,36 @@ beforeEach(() => {
 });
 afterEach(() => rm(root, { force: true, recursive: true }));
 
-function hasPinnedBlood() {
-  const prebuilt = Bun.env.BLOODJET_BLOOD_BIN;
-  if (prebuilt && existsSync(prebuilt)) return true;
-  const bin = Bun.env.BLOODJET_BLOOD ?? Bun.which("blood");
-  if (!bin) return false;
-  const out = Bun.spawnSync([bin, "--version"], { stdout: "pipe", stderr: "pipe" });
-  return out.exitCode === 0 && out.stdout.toString().includes(`blood ${bloodVersion} `);
-}
+const compiler = Bun.env.BLOODJET_BLOOD ?? Bun.which("blood");
+test.skipIf(!compiler || !hasPinnedBlood())(
+  "the tests inside the Blood server pass",
+  async () => {
+    await cp(`${import.meta.dir}/../native/static`, root, { recursive: true });
+    // A machine that never compiled the server doesn't have its packages yet.
+    expect(Bun.spawnSync([compiler!, "pkg", "fetch"], { cwd: root }).exitCode).toBe(0);
+    const run = Bun.spawnSync([compiler!, "test"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    expect(`${run.stdout}${run.stderr}`).toContain("failed=0");
+    expect(run.exitCode).toBe(0);
+  },
+  60_000,
+);
 
 test("CLI rejects unknown engines and --engine blood rejects live sites and missing binaries", async () => {
   const bad = Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--engine", "nope"]);
-  expect(bad.exitCode).toBe(1);
+  expect(bad.exitCode).toBe(2);
   expect(bad.stderr.toString()).toContain("Unknown engine: nope");
 
   await write(
     "site.tsx",
-    'export default { pages: [{ path: "/", meta: { title: "Live" }, body: "Home", render: () => "Now" }] }',
+    'export default { visitor: null, pages: [{ path: "/", meta: { title: "Live" }, body: "Home", render: () => "Now" }] }',
   );
   await publish(root);
-  expect(await prepareBloodIndex(root)).toContain("table.bjtb");
+  expect((await buildBloodTable(root)).tablePath).toContain("table.bjtb");
 
   await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "Static" }, body: "Home" }] }');
   await write("api/ping.ts", 'export const GET = () => new Response("ok")');
   await publish(root);
-  expect(await prepareBloodIndex(root)).toContain("table.bjtb");
+  expect((await buildBloodTable(root)).tablePath).toContain("table.bjtb");
 
   await rm(root + "/api", { recursive: true, force: true });
   const prevBin = Bun.env.BLOODJET_BLOOD_BIN;
@@ -226,7 +234,7 @@ test.skipIf(!hasPinnedBlood())(
 
 async function spawnRawBloodProxy(rootDir: string, upstreamPort: number) {
   const binPath = await resolveBloodBinary(rootDir);
-  const idxPath = await prepareBloodIndex(rootDir);
+  const { tablePath: idxPath } = await buildBloodTable(rootDir);
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const proxyPort = probe.port!;
   await probe.stop(true);
@@ -243,24 +251,7 @@ async function spawnRawBloodProxy(rootDir: string, upstreamPort: number) {
     stdio: ["ignore", "ignore", "pipe"],
   });
 
-  let ready = false;
-  for (let i = 0; i < 80; i++) {
-    if (proc.exitCode !== null) break;
-    try {
-      const r = await fetch(`http://127.0.0.1:${proxyPort}/`, { headers: { Connection: "close" } });
-      if (r.status === 200) {
-        ready = true;
-        break;
-      }
-    } catch {}
-    await Bun.sleep(25);
-  }
-  if (!ready) {
-    const err = await new Response(proc.stderr).text();
-    proc.kill("SIGKILL");
-    await proc.exited;
-    throw new Error(`Blood proxy failed to start: ${err}`);
-  }
+  await waitUntilReady(proc, proxyPort, "/");
   return {
     port: proxyPort,
     url: new URL(`http://127.0.0.1:${proxyPort}/`),
@@ -372,11 +363,12 @@ test("Blood hybrid proxy serves static natively and proxies live, streaming, upl
 
   await write(
     "site.tsx",
-    `import { Defer, Personal } from ${JSON.stringify(import.meta.dir + "/../src/index.tsx")};
+    `import { Defer, personal } from ${JSON.stringify(import.meta.dir + "/../src/index.tsx")};
+const Visitor = personal("blood-visitor", (_props, { request }) => request.headers.get("x-visitor") ?? "anon");
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export default {
   meta: { title: "Hybrid" },
-  pages: [
+  visitor: null, pages: [
     { path: "/", meta: { title: "Static Home" }, body: <main><h1>Static Native</h1><p>{"x".repeat(300)}</p></main> },
     {
       path: "/live/",
@@ -398,9 +390,9 @@ export default {
       path: "/shop/",
       meta: { title: "Shop" },
       revalidate: 60,
-      body: <main><h1>Shop</h1><Personal fallback="0">{(req: Request) => req.headers.get("x-visitor") ?? "anon"}</Personal></main>,
+      body: <main><h1>Shop</h1><Visitor fallback="0" /></main>,
       render() {
-        return <main><h1>Shop</h1><Personal fallback="0">{(req: Request) => req.headers.get("x-visitor") ?? "anon"}</Personal></main>;
+        return <main><h1>Shop</h1><Visitor fallback="0" /></main>;
       },
     },
   ],
@@ -472,7 +464,7 @@ export function HEAD() { return new Response("hello-head-body", { status: 200 })
   const tooBigRes = await fetch(new URL("/live/", server.url), { headers: { "X-Huge": "Z".repeat(70_000) } });
   expect(tooBigRes.status).toBe(431);
 
-  // C) <Personal> cached shell + per-visitor streaming through proxy
+  // C) A cached shell with a personal part that streams to each visitor through the proxy
   const shopAlice = await fetch(new URL("/shop/", server.url), { headers: { "X-Visitor": "alice-42" } });
   expect(shopAlice.status).toBe(200);
   expect(await shopAlice.text()).toContain("alice-42");
@@ -618,6 +610,75 @@ export function HEAD() { return new Response("hello-head-body", { status: 200 })
     await wsUpstream.stop(true);
   }
 }, 60_000);
+
+/** What the Blood server under this process has used: memory in MB, and time on a processor in seconds. */
+function usedByBlood(): { memory: number; seconds: number } {
+  const pids = Bun.spawnSync(["pgrep", "-P", String(process.pid), "-f", "bloodjet-static"])
+    .stdout.toString()
+    .split("\n");
+  const pid = pids.filter(Boolean).at(-1);
+  const residentKb = /VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1];
+  const [userTicks, systemTicks] = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ").slice(11, 13);
+  return { memory: Number(residentKb) / 1024, seconds: (Number(userTicks) + Number(systemTicks)) / 100 };
+}
+
+test.skipIf(!hasPinnedBlood() || process.platform !== "linux").each([
+  {
+    who: "sends the next requests before the first answer",
+    send: () => {
+      const next = `HEAD / HTTP/1.1\r\nHost: localhost\r\nX-Long: ${"x".repeat(4000)}\r\n\r\n`;
+      return ["GET /api/late HTTP/1.1\r\nHost: localhost\r\n\r\n", ...Array.from({ length: 10_000 }, () => next)];
+    },
+    isWhole: (answer: string) => answer.split("HTTP/1.1 200 OK").length - 1 === 10_001,
+  },
+  {
+    who: "uploads faster than the site reads",
+    send: () => [
+      "POST /api/late HTTP/1.1\r\nHost: localhost\r\nContent-Length: 40000000\r\n\r\n",
+      ...Array.from({ length: 40 }, () => "u".repeat(1_000_000)),
+    ],
+    isWhole: (answer: string) => answer.endsWith("got 40000000"),
+  },
+  {
+    who: "reads slower than the site answers",
+    send: () => ["GET /api/large HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+    isWhole: (answer: string) => answer.endsWith("end") && answer.length > 40_000_000,
+  },
+])(
+  "a visitor who $who costs Blood no memory and no work meanwhile, and gets everything",
+  async ({ send, isWhole }) => {
+    await write(
+      "site.tsx",
+      `export default { limits: { body: 50_000_000 }, pages: [{ path: "/", meta: { title: "Home" }, body: <main>Home</main> }] };`,
+    );
+    await write(
+      "api/late.ts",
+      `export const GET = async () => (await Bun.sleep(1500), new Response("late"));
+export const POST = async (req) => (await Bun.sleep(1500), new Response("got " + (await req.bytes()).byteLength));`,
+    );
+    await write("api/large.ts", `export const GET = () => new Response("l".repeat(40_000_000) + "end");`);
+    await publish(root, { json: true });
+    using server = await startBlood(root, 0);
+    const before = usedByBlood();
+    const socket = net.connect({ port: Number(server.url.port), host: "127.0.0.1" });
+    socket.on("error", () => {}).pause();
+    for (const part of send()) socket.write(part);
+    await Bun.sleep(300);
+    const start = usedByBlood();
+    await Bun.sleep(1000);
+    const end = usedByBlood();
+    expect(end.memory - before.memory).toBeLessThan(10);
+    expect(end.seconds - start.seconds).toBeLessThan(0.3);
+
+    let answer = "";
+    socket.setEncoding("latin1").on("data", (part: string) => (answer += part));
+    socket.resume();
+    while (!isWhole(answer) && !socket.destroyed) await Bun.sleep(20);
+    expect(isWhole(answer)).toBe(true);
+    socket.destroy();
+  },
+  30_000,
+);
 
 test("Blood upstream keep-alive pool reuses sockets, survives Bun restart, and NEVER retries a request after upstream closes mid-reuse", async () => {
   if (!hasPinnedBlood()) return;
@@ -924,7 +985,7 @@ const chatCh = rt.channel<{ r: string }, { text: string }>("chat:[r]");
 Reflect.set(globalThis, "__bjBloodChatCh", chatCh);
 export default {
   realtime: rt,
-  pages: [
+  visitor: null, pages: [
     { path: "/", meta: { title: "Home" }, body: <p>STATIC</p> },
     { path: "/ip/", meta: { title: "IP" }, body: null, render: () => <p>ip={getClient().ip};</p> },
   ],
@@ -1028,14 +1089,15 @@ export default {
     expect(rtMsg).toBe("hi-blood-rt");
 
     // 6) Over-long upstream response head (> 64 KiB) AND unsolicited 101 -> fail closed with 502 (NEVER enter raw tunnel)!
-    let sawForgedReq = false;
+    let received = "";
+    const forged = (path: string) => `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Real-IP: 6.6.6.6\r\n\r\n`;
     const rogueUp = Bun.listen({
       hostname: "127.0.0.1",
       port: 0,
       socket: {
         data(sock, chunk) {
           const text = new TextDecoder().decode(chunk);
-          if (text.includes("6.6.6.6") && !text.includes("127.0.0.1")) sawForgedReq = true;
+          received += text;
           if (text.startsWith("GET /huge-head ")) {
             sock.write(`HTTP/1.1 200 OK\r\nX-Pad: ${"A".repeat(70_000)}\r\nContent-Length: 2\r\n\r\nok`);
             return;
@@ -1052,19 +1114,26 @@ export default {
     try {
       const hugeOut = await rawExchange(
         rogueProxy.port,
-        `GET /huge-head HTTP/1.1\r\nHost: 127.0.0.1:${rogueProxy.port}\r\n\r\n` +
-          `GET /ip/ HTTP/1.1\r\nHost: 127.0.0.1:${rogueProxy.port}\r\nX-Forwarded-For: 6.6.6.6\r\nX-Real-IP: 6.6.6.6\r\n\r\n`,
+        `GET /huge-head HTTP/1.1\r\nHost: 127.0.0.1:${rogueProxy.port}\r\n\r\n${forged("/after-huge-head")}`,
       );
+      expect(received).toContain("GET /huge-head ");
+      expect(received).not.toContain("/after-huge-head");
       expect(hugeOut).toContain("HTTP/1.1 502");
-      expect(sawForgedReq).toBe(false);
 
       const unsol101 = await rawExchange(
         rogueProxy.port,
-        `GET /fake-101 HTTP/1.1\r\nHost: 127.0.0.1:${rogueProxy.port}\r\n\r\n` +
-          `GET /ip/ HTTP/1.1\r\nHost: 127.0.0.1:${rogueProxy.port}\r\nX-Forwarded-For: 6.6.6.6\r\nX-Real-IP: 6.6.6.6\r\n\r\n`,
+        `GET /fake-101 HTTP/1.1\r\nHost: 127.0.0.1:${rogueProxy.port}\r\n\r\n${forged("/after-fake-101")}`,
       );
+      expect(received).toContain("GET /fake-101 ");
+      expect(received).not.toContain("/after-fake-101");
       expect(unsol101).toContain("HTTP/1.1 502");
-      expect(sawForgedReq).toBe(false);
+
+      // The app does record such a request when one reaches it, and Blood puts the real address into an honest one.
+      await rawExchange(rogueUp.port, forged("/straight"));
+      expect(received).toContain(forged("/straight"));
+      await rawExchange(rogueProxy.port, forged("/through-blood"));
+      expect(received).toContain("GET /through-blood ");
+      expect(received.slice(received.indexOf("GET /through-blood "))).not.toContain("6.6.6.6");
     } finally {
       await rogueProxy.stop();
       rogueUp.stop(true);
@@ -1118,7 +1187,7 @@ test.skipIf(!hasPinnedBlood())(
       `export default {
   origin: "http://127.0.0.1",
   navigation: true,
-  pages: [
+  visitor: null, pages: [
     { path: "/", meta: { title: "Home" }, body: <p>STATIC</p> },
     { path: "/account/", meta: { title: "Account" }, body: null, render: () => <p>ACC</p> },
     { path: "/redir/", meta: { title: "Redir" }, body: null, render: () => Response.redirect("/account/", 302) },
@@ -1140,22 +1209,12 @@ test.skipIf(!hasPinnedBlood())(
     });
     const base = `http://127.0.0.1:${port}`;
     try {
-      let ready = false;
-      for (let i = 0; i < 80; i++) {
-        try {
-          if ((await fetch(base)).ok) {
-            ready = true;
-            break;
-          }
-        } catch {}
-        await Bun.sleep(100);
-      }
-      expect(ready).toBe(true);
+      expect((await waitUntilReady(proc, port, "/")).ok).toBe(true);
       const p1 = await fetch(base + "/logout", { redirect: "manual", headers: { "X-Bloodjet-Prefetch": "1" } });
       expect(p1.status).toBe(204);
       expect(p1.headers.get("set-cookie")).toBeNull();
       const p2 = await fetch(base + "/logout", { redirect: "manual", headers: { "Sec-Purpose": "prefetch" } });
-      expect(p2.status).toBe(204);
+      expect(p2.status).toBe(425);
       expect(p2.headers.get("set-cookie")).toBeNull();
       const navRoute = await fetch(base + "/logout", { redirect: "manual", headers: { "X-Bloodjet-Nav": "1" } });
       expect(navRoute.status).toBe(204);
@@ -1193,6 +1252,250 @@ test.skipIf(!hasPinnedBlood())(
     const mwOk = await fetch(mwServer.url, { headers: { "x-auth": "ok" } });
     expect(mwOk.status).toBe(200);
     expect(await mwOk.text()).toContain("secret-home");
+  },
+  60_000,
+);
+
+/** Starts the published site in a process of its own, so a test can look at its memory or hold it. */
+async function startApart(engine: "bun" | "blood", env: Record<string, string> = {}) {
+  const src = JSON.stringify(import.meta.dir + "/../src");
+  await write(
+    "serve.ts",
+    `import { start } from ${src.replace(/"$/, '/server/serve"')};
+import { startBlood } from ${src.replace(/"$/, '/blood/start"')};
+const server = ${engine === "bun" ? "await start(import.meta.dir, 0)" : 'await startBlood(import.meta.dir, 0, "1")'};
+process.on("SIGTERM", async () => (await server.stop(), process.exit()));
+console.log("port " + server.url.port);`,
+  );
+  const app = Bun.spawn([process.execPath, root + "/serve.ts"], {
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  let port = 0;
+  for await (const text of app.stdout.pipeThrough(new TextDecoderStream())) {
+    port = Number(/port (\d+)/.exec(text)?.[1]);
+    if (port) break;
+  }
+  const processes = () =>
+    Bun.spawnSync(["ps", "-axo", "pid=,ppid=,rss="])
+      .stdout.toString()
+      .trim()
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/).map(Number));
+  const listener = engine === "bun" ? app.pid : processes().find(([, parent]) => parent === app.pid)![0]!;
+  const connect = () =>
+    new Promise<net.Socket>((done) => {
+      const socket = net.connect(port, "127.0.0.1", () => done(socket));
+      socket.on("error", () => {});
+    });
+  return {
+    app,
+    listener,
+    connect,
+    url: `http://127.0.0.1:${port}`,
+    megabytes: () => processes().find(([pid]) => pid === listener)![2]! / 1024,
+    [Symbol.dispose]: () => app.kill("SIGKILL"),
+  };
+}
+const get = (path: string, more = "", method = "GET") => `${method} ${path} HTTP/1.1\r\nHost: a\r\n${more}\r\n`;
+const attackedSite = (
+  settings = "",
+) => `import { rateLimit } from ${JSON.stringify(import.meta.dir + "/../src/batteries/ratelimit.ts")};
+export default {
+  ${settings}
+  visitor: null, pages: [
+    { path: "/", meta: { title: "Home" }, body: "<main>Home</main>" },
+    { path: "/live/", meta: { title: "Live" }, render: () => "<main>Live</main>" },
+  ],
+};`;
+
+test.skipIf(!hasPinnedBlood())(
+  "a visitor who asks for big files and never reads them takes no memory, and answers stay in order",
+  async () => {
+    const big = Buffer.from(Array.from({ length: 300_000 }, (_, i) => `line ${i}\n`).join(""));
+    await write("site.tsx", attackedSite());
+    await write("public/big.txt", new Blob([big]));
+    await publish(root);
+    using server = await startApart("blood");
+    const before = server.megabytes();
+
+    const sockets = [await server.connect()];
+    sockets[0]!.write(get("/big.txt").repeat(300));
+    for (let i = 0; i < 100; i++) {
+      const socket = await server.connect();
+      socket.pause();
+      socket.write(get("/big.txt"));
+      sockets.push(socket);
+    }
+    sockets[0]!.pause();
+    await Bun.sleep(1000);
+    expect(server.megabytes() - before).toBeLessThan(30);
+    for (const socket of sockets) socket.destroy();
+
+    // Files from the table, answers of the app and ones without a body, read in small steps.
+    const paths = [
+      get("/big.txt"),
+      get("/"),
+      get("/big.txt", "", "HEAD"),
+      get("/live/"),
+      get("/big.txt", "Range: bytes=5-2000004\r\n"),
+      get("/big.txt"),
+      get("/live/", "Connection: close\r\n"),
+    ];
+    const socket = await server.connect();
+    const parts: Buffer[] = [];
+    const isClosed = new Promise((done) => socket.on("close", done));
+    socket.on("data", (part: Buffer) => {
+      parts.push(part);
+      socket.pause();
+      setTimeout(() => socket.resume(), 1);
+    });
+    socket.write(paths.join(""));
+    await isClosed;
+    let rest = Buffer.concat(parts);
+    const bodies = paths.map((request) => {
+      const end = rest.indexOf("\r\n\r\n") + 4;
+      const length = Number(/content-length: (\d+)/i.exec(rest.subarray(0, end).toString())?.[1]);
+      const body = rest.subarray(end, end + (request.startsWith("HEAD") ? 0 : length));
+      rest = rest.subarray(end + body.length);
+      return body;
+    });
+    expect(rest.length).toBe(0);
+    expect(bodies.map((body) => body.equals(big))).toEqual([true, false, false, false, false, true, false]);
+    expect(bodies[4]!.equals(big.subarray(5, 2_000_005))).toBe(true);
+    expect([1, 2, 3, 6].map((i) => /Home|Live|$/.exec(bodies[i]!.toString())![0])).toEqual([
+      "Home",
+      "",
+      "Live",
+      "Live",
+    ]);
+  },
+  60_000,
+);
+
+test.skipIf(!hasPinnedBlood())(
+  "a visitor who hangs up at once never counts as this machine",
+  async () => {
+    await write(
+      "site.tsx",
+      attackedSite('middleware: { match: ["/api"], handle: rateLimit({ limit: 3, window: "1m" }) },'),
+    );
+    await write(
+      "api/act.ts",
+      `import { appendFileSync } from "node:fs";
+export const POST = (_req, { client }) => (appendFileSync(${JSON.stringify(root + "/seen")}, client.ip + "\\n"), new Response("ok"));`,
+    );
+    await publish(root);
+    for (const engine of ["bun", "blood"] as const) {
+      await write("seen", "");
+      using server = await startApart(engine);
+      for (let round = 0; round < 10; round++) {
+        // Held, the server accepts these connections only when nobody is there any more.
+        process.kill(server.listener, "SIGSTOP");
+        for (let i = 0; i < 5; i++) {
+          const socket = await server.connect();
+          await new Promise((done) => socket.write(get("/api/act", "Content-Length: 0\r\n", "POST"), done));
+          socket.resetAndDestroy();
+        }
+        process.kill(server.listener, "SIGCONT");
+        await Bun.sleep(20);
+      }
+      const seen = new Set(
+        readFileSync(root + "/seen", "utf8")
+          .split("\n")
+          .filter(Boolean),
+      );
+      expect([engine, ...seen]).toEqual(engine === "bun" ? [engine, "unknown"] : [engine]);
+      // The ones that are gone share one limit, and it is not the limit of anybody else.
+      expect((await fetch(server.url + "/api/act", { method: "POST" })).status).toBe(200);
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!compiler || !hasPinnedBlood())(
+  "who reads nothing of an answer loses the connection whatever they send, and who reads slowly gets all of it",
+  async () => {
+    // The same server, which waits 3 seconds instead of 60.
+    const copy = root + "/native";
+    await cp(`${import.meta.dir}/../native/static`, copy, { recursive: true });
+    const main = await Bun.file(copy + "/src/main.blood").text();
+    const impatient = main.replace("CLIENT_IDLE_SECS: i64 = 60", "CLIENT_IDLE_SECS: i64 = 3");
+    expect(impatient).not.toBe(main);
+    await Bun.write(copy + "/src/main.blood", impatient);
+    for (const step of [
+      ["pkg", "fetch"],
+      ["build", "--release", "-o", copy + "/server"],
+    ])
+      expect(Bun.spawnSync([compiler!, ...step], { cwd: copy }).exitCode, step[0]).toBe(0);
+
+    const size = 16_000_000;
+    await write("site.tsx", attackedSite());
+    await write("public/big.bin", new Blob([new Uint8Array(size)]));
+    await write("api/big.ts", `export const GET = () => new Response(new Uint8Array(${size}));`);
+    await publish(root);
+    using server = await startApart("blood", { BLOODJET_BLOOD_BIN: copy + "/server" });
+
+    const isCutOff = async (path: string) => {
+      const silent = await server.connect();
+      silent.pause();
+      silent.write(get(path) + "GET / HTTP/1.1\r\nHost: a\r\nX-Slow: ");
+      const drip = setInterval(() => silent.write("a"), 200);
+      // Without reading, only a byte that the server no longer takes tells that it is gone.
+      const isClosed = new Promise((done) => silent.on("close", () => done(true)));
+      const result = await Promise.race([isClosed, Bun.sleep(20_000)]);
+      clearInterval(drip);
+      silent.destroy();
+      return Boolean(result);
+    };
+    const readSlowly = async (path: string) => {
+      const reader = await server.connect();
+      let received = 0;
+      reader.on("data", (part) => {
+        received += part.length;
+        reader.pause();
+        setTimeout(() => reader.resume(), part.length / 2000);
+      });
+      reader.write(get(path, "Connection: close\r\n"));
+      await new Promise((done) => reader.on("close", done));
+      return received > size;
+    };
+    const paths = ["/big.bin", "/api/big"];
+    const all = [...paths.map(isCutOff), ...paths.map(readSlowly)];
+    expect(await Promise.all(all)).toEqual([true, true, true, true]);
+  },
+  90_000,
+);
+
+test.skipIf(!hasPinnedBlood())(
+  "a request that never ends is cut off, and a stop lets a download finish",
+  async () => {
+    await write("site.tsx", attackedSite());
+    await write("public/big.bin", new Blob([new Uint8Array(8_000_000)]));
+    await publish(root);
+    using server = await startApart("blood");
+    const slow = await server.connect();
+    const started = performance.now();
+    const cutOff = new Promise<number>((done) => slow.on("close", () => done(performance.now() - started)));
+    slow.write("GET / HTTP/1.1\r\nHost: a\r\nX-Slow: ");
+    const drip = setInterval(() => slow.write("a"), 500);
+    const cutOffAfter = await Promise.race([cutOff, Bun.sleep(25_000).then(() => Infinity)]);
+    expect(cutOffAfter).toBeGreaterThan(10_000);
+    expect(cutOffAfter).toBeLessThan(25_000);
+    clearInterval(drip);
+
+    const reader = await server.connect();
+    reader.pause();
+    reader.write(get("/big.bin"));
+    await Bun.sleep(200);
+    server.app.kill("SIGTERM");
+    await Bun.sleep(200);
+    let received = 0;
+    reader.on("data", (part) => (received += part.length));
+    reader.resume();
+    await new Promise((done) => reader.on("close", done));
+    expect(received).toBeGreaterThan(8_000_000);
   },
   60_000,
 );

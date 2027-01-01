@@ -27,11 +27,11 @@ function makeProject(files: Record<string, string>): string {
   return dir;
 }
 
-describe("Page/meta 2-arg and action 1-arg signature checks", () => {
+describe("Page/meta 2-arg signature checks", () => {
   test("rejects 2-arg Page.render, file-route default, meta, and layout", async () => {
     const r1 = makeProject({
       "site.tsx":
-        'export default { pages: [{ path: "/", body: <h1>H</h1> }, { path: "/p/[slug]/", render: (_req: any, { params }: any) => <h1>{params.slug}</h1> }] };\n',
+        'export default { visitor: null, pages: [{ path: "/", body: <h1>H</h1> }, { path: "/p/[slug]/", render: (_req: any, { params }: any) => <h1>{params.slug}</h1> }] };\n',
     });
     await expect(compile(r1)).rejects.toThrow(/takes 2 arguments.*one object/);
 
@@ -50,42 +50,6 @@ describe("Page/meta 2-arg and action 1-arg signature checks", () => {
     await expect(compile(r4)).rejects.toThrow(/Page meta.*takes 2 arguments.*one object/);
   });
 
-  test("rejects 1-arg destructured page-context in Page.action (arrow, function decl/expr, and object method shorthand)", async () => {
-    const arrow = makeProject({
-      "site.tsx":
-        'export default { pages: [{ path: "/", render: () => <form method="post"><button>Go</button></form>, action: async ({ request }: any) => new Response(request.method) }] };\n',
-    });
-    await expect(compile(arrow)).rejects.toThrow(/destructures a page context object.*actions take \(request, ctx\)/);
-
-    const withDefault = makeProject({
-      "site.tsx":
-        'export default { pages: [{ path: "/", render: () => <form method="post"><button>Go</button></form>, action: async ({ params } = {} as any) => new Response(String(params)) }] };\n',
-    });
-    await expect(compile(withDefault)).rejects.toThrow(
-      /destructures a page context object.*actions take \(request, ctx\)/,
-    );
-
-    const fnDecl = makeProject({
-      "routes/page.tsx":
-        'export async function action({ request }: any) { return new Response(request.method); }\nexport default function Home() { return <form method="post"><button>Go</button></form>; }\n',
-    });
-    await expect(compile(fnDecl)).rejects.toThrow(/destructures a page context object.*actions take \(request, ctx\)/);
-
-    const fnExpr = makeProject({
-      "site.tsx":
-        'export default { pages: [{ path: "/", render: () => <form method="post"><button>Go</button></form>, action: async function ({ request }: any) { return new Response(request.method); } }] };\n',
-    });
-    await expect(compile(fnExpr)).rejects.toThrow(/destructures a page context object.*actions take \(request, ctx\)/);
-
-    const shorthand = makeProject({
-      "site.tsx":
-        'export default { pages: [{ path: "/", render: () => <form method="post"><button>Go</button></form>, async action({ request }: any) { return new Response(request.method); } }] };\n',
-    });
-    await expect(compile(shorthand)).rejects.toThrow(
-      /destructures a page context object.*actions take \(request, ctx\)/,
-    );
-  });
-
   test("keeps valid shapes quiet (defaults, rest, destructuring, Request destructuring, formAction, actions)", async () => {
     const ok = makeProject({
       "site.tsx":
@@ -95,7 +59,7 @@ describe("Page/meta 2-arg and action 1-arg signature checks", () => {
           "export default {",
           '  meta: { title: "Valid" },',
           "  layout: ({ children, ...rest }) => <main data-l={rest.locale}>{children}</main>,",
-          "  pages: [",
+          "  visitor: null, pages: [",
           '    { path: "/", body: <h1>Home</h1> },',
           '    { path: "/rest/", render: (...args) => <p>{args.length}</p>, action: (...args) => new Response(String(args.length)) },',
           '    { path: "/def/", render: ({ searchParams = {} } = {} as any) => <p>{String(searchParams.q ?? "")}</p>, action: (req, ctx = {} as any) => new Response(req.method + String(!!ctx)) },',

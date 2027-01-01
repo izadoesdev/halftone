@@ -1,20 +1,32 @@
 import { promisify } from "node:util";
-import { brotliCompress, constants, createGzip } from "node:zlib";
+import type { Gzip } from "node:zlib";
 import { contentCache, hash as key } from "../core/cache";
+import { copySetCookies } from "../core/cookies";
+import { markOwnHeaders, parseByteRange } from "../core/http-utils";
+import { logError } from "../core/log-error";
+import { markRenderedPage, PAGE_HEADER, PARTS_HEADER, USUAL_PAGE } from "../core/page-mark";
+import { getRequestScope, sendInParts } from "../core/request-scope";
+import { takeMarkForPage, visitorComment } from "../core/visitor";
+import { MARK_LENGTH, VISITOR_COMMENT } from "../core/visitor-names";
+
+/** What describes the bytes of an answer, and not the page. */
+export const BODY_HEADERS = ["content-type", "content-length", "accept-ranges", "last-modified", "etag"];
 
 const text = /^(text\/|image\/svg\+xml|application\/(?:[\w.-]+\+)?(?:xml|json|javascript|wasm)\b)/;
 const compressible = (size: number, mime: string) => size >= 128 && text.test(mime);
 export const httpCache = (root: string) => contentCache(root, "http", "*.{br,gz}");
 type Cache = Pick<ReturnType<typeof httpCache>, "read"> & { quality?: number };
 export const uncached: Cache = { read: async () => undefined, quality: 5 };
-const brotli = promisify(brotliCompress);
+/** Loaded at the first use, because a server starts faster without it. `Bun.gzipSync` packs most answers. */
+const zlib = () => process.getBuiltinModule("node:zlib");
 
-const compress = (bytes: Uint8Array<ArrayBuffer>, ext: string, quality = 11) =>
-  ext === "gz"
-    ? Bun.gzipSync(bytes, { level: 9 })
-    : brotli(bytes, {
-        params: { [constants.BROTLI_PARAM_QUALITY]: quality, [constants.BROTLI_PARAM_SIZE_HINT]: bytes.length },
-      });
+function compress(bytes: Uint8Array<ArrayBuffer>, ext: string, quality = 11) {
+  if (ext === "gz") return Bun.gzipSync(bytes, { level: 9 });
+  const { brotliCompress, constants } = zlib();
+  return promisify(brotliCompress)(bytes, {
+    params: { [constants.BROTLI_PARAM_QUALITY]: quality, [constants.BROTLI_PARAM_SIZE_HINT]: bytes.length },
+  });
+}
 
 export async function prepare(root: string, files: Map<string, Blob>, quality = 11) {
   const cache = httpCache(root),
@@ -83,8 +95,9 @@ export function choose<T>(header: string | null, plain: T, br?: T, gzip?: T) {
 
 const unacceptable = () => new Response(null, { status: 406, headers: { Vary: "Accept-Encoding" } });
 
-export type Parts = AsyncIterable<string> & { cancel?: () => void };
-type SyncGzip = ReturnType<typeof createGzip> & {
+/** `mark` ends each part of an answer to `Site.navigation`, see `PARTS_HEADER`. */
+export type Parts = AsyncIterable<string> & { cancel?: () => void; mark?: string };
+type SyncGzip = Gzip & {
   _handle?: {
     writeSync(
       flush: number,
@@ -110,12 +123,16 @@ function acquireGzip(): SyncGzip {
     g._handle!.reset();
     return g;
   }
-  return createGzip({ level: 1 }) as SyncGzip;
+  return zlib().createGzip({ level: 1 }) as SyncGzip;
 }
 const releaseGzip = (g: SyncGzip, ok: boolean) =>
   ok && gzipPool.length < 32 && g._handle?.reset ? gzipPool.push(g) : g.close();
-const directStream = (pull: (c: ReadableStreamDirectController) => Promise<void>, cancel: () => void) =>
-  new ReadableStream({ type: "direct", pull, cancel } as unknown as UnderlyingSource);
+const directStream = (pull: (c: ReadableStreamDirectController) => Promise<void>, onCancel: () => void) =>
+  sendInParts((end) => {
+    const cancel = () => (onCancel(), end());
+    const source = { type: "direct", pull: (c: ReadableStreamDirectController) => pull(c).finally(end), cancel };
+    return new ReadableStream(source as unknown as UnderlyingSource);
+  });
 
 function stream(html: string, parts: Parts, gzip: boolean, signal?: AbortSignal) {
   let cancelled = false;
@@ -146,6 +163,7 @@ function stream(html: string, parts: Parts, gzip: boolean, signal?: AbortSignal)
   }
   return directStream(async (c) => {
     if (cancelled) return;
+    const { Z_SYNC_FLUSH, Z_FINISH } = zlib().constants;
     const g = acquireGzip(),
       handle = g._handle!,
       state = g._writeState!,
@@ -169,17 +187,17 @@ function stream(html: string, parts: Parts, gzip: boolean, signal?: AbortSignal)
       }
     };
     try {
-      writeChunk(Buffer.from(html), constants.Z_SYNC_FLUSH);
+      writeChunk(Buffer.from(html), Z_SYNC_FLUSH);
       await c.flush();
       for await (const part of parts) {
         if (cancelled) return;
         if (part) {
-          writeChunk(Buffer.from(part), constants.Z_SYNC_FLUSH);
+          writeChunk(Buffer.from(part), Z_SYNC_FLUSH);
           await c.flush();
         }
       }
       if (cancelled) return;
-      writeChunk(emptyBuf, constants.Z_FINISH);
+      writeChunk(emptyBuf, Z_FINISH);
       ok = true;
       c.close();
     } finally {
@@ -190,11 +208,11 @@ function stream(html: string, parts: Parts, gzip: boolean, signal?: AbortSignal)
 
 const privatePlainBase = {
   "Content-Type": "text/html;charset=utf-8",
-  "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
   Vary: "Accept-Encoding",
   "Referrer-Policy": "strict-origin-when-cross-origin",
   "X-Frame-Options": "SAMEORIGIN",
+  [PAGE_HEADER]: USUAL_PAGE,
 };
 const privatePlainHeaders = new Headers(privatePlainBase);
 const privateGzipHeaders = new Headers({ ...privatePlainBase, "Content-Encoding": "gzip" });
@@ -210,7 +228,10 @@ export type PrivateHeaderSet = {
   gzip: Headers;
   plainStream: Headers;
   gzipStream: Headers;
+  /** Nothing in them is a policy or about caching, so `finish()` has nothing to look for. */
+  isOwn: boolean;
 };
+const WITHOUT_POLICY = new Set(["vary", "link", "x-robots-tag"]);
 export function createPrivateHeaderSet(extra: HeadersInit): PrivateHeaderSet {
   const bake = (base: Headers) => {
     const h = new Headers(base);
@@ -222,12 +243,12 @@ export function createPrivateHeaderSet(extra: HeadersInit): PrivateHeaderSet {
     gzip: bake(privateGzipHeaders),
     plainStream: bake(privatePlainStreamHeaders),
     gzipStream: bake(privateGzipStreamHeaders),
+    isOwn: [...new Headers(extra).keys()].every((name) => WITHOUT_POLICY.has(name)),
   };
 }
 export function privateMarkdown(req: Request, markdown: string, status = 200, extra?: HeadersInit) {
   const headers = new Headers({
     "Content-Type": "text/markdown; charset=utf-8",
-    "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
     Vary: "Accept-Encoding",
   });
@@ -250,11 +271,12 @@ export function privateMarkdown(req: Request, markdown: string, status = 200, ex
 
 export function privatePage(
   req: Request,
-  { html, parts }: { html: string; parts?: Parts },
+  { html: page, parts }: { html: string; parts?: Parts },
   status = 200,
   extra?: HeadersInit,
   prebaked?: PrivateHeaderSet,
 ) {
+  const html = visitorComment() + page;
   // Compress live HTML with fast gzip. Streamed pages can grow past the shell size.
   const ae = req.headers.get("accept-encoding");
   const canGzip = parts !== undefined || html.length >= 512;
@@ -281,8 +303,14 @@ export function privatePage(
       : gzip
         ? privateGzipHeaders
         : privatePlainHeaders;
-  const response = new Response(body as BodyInit, { status, headers });
+  const response = markRenderedPage(new Response(body as BodyInit, { status, headers }));
   if (extra) setHeaders(response.headers, extra);
+  else if (status === 200 && prebaked?.isOwn !== false) markOwnHeaders(response);
+  if (parts?.mark) {
+    response.headers.set(PARTS_HEADER, parts.mark);
+    const scope = getRequestScope();
+    if (scope) scope.partsMark = parts.mark;
+  }
   return response;
 }
 
@@ -310,32 +338,40 @@ const MIME_BY_SUFFIX: readonly [string, string][] = [
   [".md", "text/markdown; charset=utf-8"],
 ];
 
-export function fileHeaders(key: string, localAssetPrefix = "/_bloodjet/", revalidate = "no-cache", preview = false) {
+export function fileHeaders(
+  key: string,
+  localAssetPrefix = "/_bloodjet/",
+  revalidate = "no-cache",
+  preview = false,
+  isRendered = false,
+) {
+  const lower = key.toLowerCase();
   const immutable = key.startsWith(localAssetPrefix) || key.startsWith("/_bloodjet/");
   const mime =
-    key === "/llms.txt" || key === "/llms-full.txt"
+    lower === "/llms.txt" || lower === "/llms-full.txt"
       ? "text/plain; charset=utf-8"
-      : (MIME_BY_SUFFIX.find(([s]) => key.endsWith(s))?.[1] ?? Bun.file(key).type);
+      : (MIME_BY_SUFFIX.find(([s]) => lower.endsWith(s))?.[1] ?? Bun.file(key).type);
+  const isHtml = lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".xhtml");
+  const isSvg = lower.endsWith(".svg") || lower.endsWith(".svgz");
   return {
     "Content-Type": mime,
     "Cache-Control": immutable ? "public,max-age=31536000,immutable" : revalidate,
     "X-Content-Type-Options": "nosniff",
-    ...(key.endsWith(".html")
+    ...(isHtml
       ? {
           "Referrer-Policy": "strict-origin-when-cross-origin",
           "X-Frame-Options": "SAMEORIGIN",
+          ...(isRendered ? { [PAGE_HEADER]: USUAL_PAGE } : {}),
           ...(preview ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
         }
       : {}),
-    ...(key.endsWith(".svg")
-      ? { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" }
-      : {}),
+    ...(isSvg ? { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" } : {}),
   };
 }
 
 export function setHeaders(headers: Headers, extra: HeadersInit) {
   const added = new Headers(extra);
-  for (const c of added.getSetCookie()) headers.append("Set-Cookie", c);
+  copySetCookies(added, headers);
   added.delete("Set-Cookie");
   const vary = mergeVary(headers.get("Vary"), added.get("Vary"));
   added.forEach((v, k) => headers.set(k, v));
@@ -351,7 +387,7 @@ const matches = (list: string, tag: string, weak: boolean) =>
   });
 
 const httpDate = (v: string | null) =>
-  v && /^[A-Za-z]{3}.* \d\d:\d\d:\d\d (?:GMT|\d{4})$/.test(v) ? Date.parse(v) : NaN;
+  v && /^[A-Za-z]{3,9},?[^,]* \d\d:\d\d:\d\d (?:GMT|\d{4})$/.test(v) ? Date.parse(v) : NaN;
 
 function precondition(headers: Headers, tag: string, modified: number) {
   const ifM = headers.get("if-match");
@@ -365,16 +401,14 @@ function partial(request: Headers, body: Blob, headers: Headers) {
   if (!range) return;
   const validator = request.get("if-range");
   if (validator !== null && validator !== headers.get("etag")) return;
-  const parts = /^bytes=(\d*)-(\d*)$/i.exec(range);
-  if (!parts || (!parts[1] && !parts[2])) return;
-  const size = body.size;
-  const start = parts[1] ? Number(parts[1]) : Math.max(0, size - Number(parts[2]));
-  const end = parts[1] && parts[2] ? Number(parts[2]) : size - 1;
-  if (parts[1] && parts[2] && end < start) return;
-  if (start >= size) return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${size}` } });
-  const stop = Math.min(end + 1, size);
-  const res = new Response(body.slice(start, stop), { status: 206, headers });
-  res.headers.set("Content-Range", `bytes ${start}-${stop - 1}/${size}`);
+  const parsed = parseByteRange(range, body.size);
+  if (parsed === "ignore") return;
+  if (parsed === "unsatisfiable") {
+    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${body.size}` } });
+  }
+  const res = new Response(body.slice(parsed.start, parsed.end + 1), { status: 206, headers });
+  res.headers.set("Content-Length", String(parsed.end - parsed.start + 1));
+  res.headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${body.size}`);
   return res;
 }
 
@@ -415,16 +449,19 @@ async function snapshot(
     ...(Number.isFinite(modified) && { "Last-Modified": new Date(modified).toUTCString() }),
     ...(varyVal && { Vary: varyVal }),
   };
-  const representation = (payload: BodyInit, digest: string, encoding?: string) => {
+  const representation = (payload: Blob | Uint8Array<ArrayBuffer>, digest: string, encoding?: string) => {
     const tag = `"${digest}"`,
-      validators = { ...common, ETag: tag };
+      validators = { ...common, ETag: tag },
+      length = payload instanceof Blob ? payload.size : payload.byteLength;
     return {
       tag,
+      bytes: length,
       valid: new Response(null, { status: 304, headers: validators }),
       full: new Response(payload, {
         status,
         headers: {
           ...validators,
+          "Content-Length": String(length),
           "Content-Type": type,
           ...(encoding ? { "Content-Encoding": encoding } : status === 200 && { "Accept-Ranges": "bytes" }),
         },
@@ -441,18 +478,75 @@ async function snapshot(
     return representation(data, stored?.digest ?? key(data), encoding);
   };
   const [br, gzip] = await Promise.all([variant("br", "br"), variant("gz", "gzip")]);
-  return { body, plain, br, gzip, modified };
+  const heldBytes = bytes.byteLength + (br?.bytes ?? 0) + (gzip?.bytes ?? 0);
+  return { body, plain, br, gzip, modified, heldBytes };
 }
 
-export type AssetResponder = ((req: Request) => Response) & { hasBr: boolean; hasGzip: boolean };
+/** A finished page, and the same with a place for whose it is once somebody asked for that. */
+interface FinishedPage {
+  readonly html: Blob;
+  marked?: { bytes: Buffer<ArrayBuffer>; at: number };
+  making?: Promise<void>;
+}
+/** By the answer that has exactly these bytes. One that middleware made anew is not in here. */
+const finishedPages = new WeakMap<Response, FinishedPage>();
+
+/**
+ * Brotli takes random bytes as they are when they are a block of their own, so others can be written over them later. The
+ * end of the comment is in that block too, because how the next bytes are packed can depend on the two before them.
+ */
+async function packWithPlace(html: Uint8Array): Promise<FinishedPage["marked"]> {
+  const start = Buffer.from(`<!--${VISITOR_COMMENT}`);
+  const place = crypto.getRandomValues(Buffer.alloc(MARK_LENGTH));
+  const { brotliDecompress, constants, createBrotliCompress } = zlib();
+  const packer = createBrotliCompress({ params: { [constants.BROTLI_PARAM_SIZE_HINT]: html.length } });
+  packer.write(start);
+  packer.write(Buffer.concat([place, Buffer.from("-->")]));
+  packer.flush();
+  packer.end(html);
+  const bytes = await (await import("node:stream/consumers")).buffer(packer);
+  const at = bytes.indexOf(place);
+  if (at < 0) return undefined;
+
+  // The page may take a letter from the place, such as the "e" of "For everybody" after "visitor ". Then it changes too, or
+  // can't be unpacked any more, and another place is needed.
+  const other = Buffer.from(bytes);
+  for (let i = at; i < at + MARK_LENGTH; i++) other[i]! ^= 255;
+  const read = await promisify(brotliDecompress)(other).catch(() => undefined);
+  return read?.subarray(start.length + MARK_LENGTH + 3).equals(html) ? { bytes, at } : undefined;
+}
+
+async function leavePlace(page: FinishedPage): Promise<void> {
+  const html = await page.html.bytes();
+  for (let tries = 0; tries < 5 && !page.marked; tries++) page.marked = await packWithPlace(html);
+}
+
+/** This finished page, with whose it is, or undefined where that needs the page to be packed again. */
+export function markFinishedPage(page: Response, asked: Request): Response | undefined {
+  const finished = finishedPages.get(page);
+  if (!finished) return undefined;
+  finished.making ??= leavePlace(finished).catch((error) => logError(error));
+  if (!finished.marked || choose(asked.headers.get("accept-encoding"), "", "br") !== "br") return undefined;
+  const bytes = Buffer.from(finished.marked.bytes);
+  bytes.write((takeMarkForPage() ?? "").padEnd(MARK_LENGTH), finished.marked.at);
+  const answer = markRenderedPage(new Response(bytes, page));
+  for (const name of BODY_HEADERS.slice(1)) answer.headers.delete(name);
+  answer.headers.set("Content-Encoding", "br");
+  return answer;
+}
+
+export type AssetResponder = ((req: Request) => Response) & { hasBr: boolean; hasGzip: boolean; heldBytes: number };
 
 export async function asset(
   cache: Cache | undefined,
   file: Blob | RawAsset,
   headers: Record<string, string>,
   status = 200,
+  /** False where nothing can make this answer one for a single visitor, so nobody writes into the page whose it is. */
+  mayGetMark = true,
 ): Promise<AssetResponder> {
-  const { body, plain, br, gzip, modified } = await snapshot(cache, file, headers, status);
+  const { body, plain, br, gzip, modified, heldBytes } = await snapshot(cache, file, headers, status);
+  const page: FinishedPage | undefined = mayGetMark && headers[PAGE_HEADER] ? { html: body } : undefined;
   return Object.assign(
     (req: Request) => {
       const response = choose(req.headers.get("accept-encoding"), plain, br, gzip);
@@ -465,8 +559,10 @@ export async function asset(
         const part = partial(req.headers, body, response.full.headers);
         if (part) return part;
       }
-      return response.full.clone();
+      const answer = response.full.clone();
+      if (page) finishedPages.set(answer, page);
+      return answer;
     },
-    { hasBr: Boolean(br), hasGzip: Boolean(gzip) },
+    { hasBr: Boolean(br), hasGzip: Boolean(gzip), heldBytes },
   );
 }

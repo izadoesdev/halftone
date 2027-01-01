@@ -25,7 +25,6 @@ async function getChrome(): Promise<ChromeInstance> {
 
 async function openBrowserPage(url: string) {
   const chrome = await getChrome();
-  const base = chrome.httpBase;
   const target = await chrome.newTab();
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise<void>((res, rej) => {
@@ -72,7 +71,7 @@ async function openBrowserPage(url: string) {
     waitFor,
     async close() {
       ws.close();
-      await fetch(`${base}/json/close/${target.id}`).catch(() => {});
+      await chrome.closeTab(target.id);
     },
   };
 }
@@ -85,6 +84,8 @@ afterAll(async () => {
 const SRC = process.cwd().replaceAll("\\", "/") + "/src";
 
 function writeLiveOnlySite(dir: string, extraClientPath?: string) {
+  // Every test starts this site from a new folder in one process, where each part needs its own name.
+  const id = Bun.randomUUIDv7();
   mkdirSync(join(dir, "api"), { recursive: true });
   writeFileSync(
     join(dir, "channels.ts"),
@@ -95,11 +96,10 @@ export const room = rt.channel<{ name: string }, any>("room:[name]", { history: 
   );
   writeFileSync(
     join(dir, "api/push.ts"),
-    `import { h } from "preact";
-import { room } from "../channels";
+    `import { room } from "../channels";
 export async function POST(req: Request) {
   const { name, text } = await req.json();
-  const id = await room.publishHtml({ name }, h("strong", null, text));
+  const id = await room.publish({ name }, String(text));
   return Response.json({ id });
 }
 `,
@@ -107,6 +107,7 @@ export async function POST(req: Request) {
   const extImport = extraClientPath
     ? `import { enhance } from ${JSON.stringify(SRC + "/index.tsx")};
 const ExtBadge = enhance(import.meta, ({ label }: { label: string }) => <span data-ext="">{label}</span>, ${JSON.stringify(extraClientPath)});
+const ExtPersonal = personal("ext-${id}", async () => { await Bun.sleep(15); return <ExtBadge label="personal-ext" />; });
 `
     : "";
   const extPages = extraClientPath
@@ -124,20 +125,33 @@ const ExtBadge = enhance(import.meta, ({ label }: { label: string }) => <span da
     {
       path: "/ext-personal",
       meta: { title: "Ext Personal" },
-      render: () => <main><Personal fallback={<p>wait</p>}>{async () => { await Bun.sleep(15); return <ExtBadge label="personal-ext" />; }}</Personal></main>,
+      render: () => <main><ExtPersonal fallback={<p>wait</p>} /></main>,
     }`
     : "";
 
   writeFileSync(
     join(dir, "site.tsx"),
-    `import { Defer, Personal } from ${JSON.stringify(SRC + "/index.tsx")};
+    `import { Defer, personal } from ${JSON.stringify(SRC + "/index.tsx")};
 import { Live } from ${JSON.stringify(SRC + "/batteries/realtime")};
 import { rt, room } from "./channels";
 ${extImport}
+const InOrder = personal("in-order-${id}", async () => (
+  <Live id="pin-box" channel={room} params={{ name: "pin" }} mode="text">
+    <span>pin-init</span>
+  </Live>
+));
+const OutOfOrder = personal("out-of-order-${id}", async () => {
+  await Bun.sleep(20);
+  return (
+    <Live id="pout-box" channel={room} params={{ name: "pout" }} mode="text">
+      <span>pout-init</span>
+    </Live>
+  );
+});
 let bootRenders = 0;
 export default {
   realtime: rt,
-  pages: [
+  visitor: null, pages: [
     {
       path: "/plain",
       meta: { title: "Plain" },
@@ -148,7 +162,7 @@ export default {
       meta: { title: "Live WS" },
       render: () => (
         <main>
-          <Live id="ws-box" channel={room} params={{ name: "general" }} mode="update">
+          <Live id="ws-box" channel={room} params={{ name: "general" }} mode="text">
             <span>boot-{++bootRenders}</span>
           </Live>
         </main>
@@ -159,7 +173,7 @@ export default {
       meta: { title: "Live SSE" },
       render: () => (
         <main>
-          <Live id="sse-box" channel={room} params={{ name: "general" }} mode="update" transport="sse">
+          <Live id="sse-box" channel={room} params={{ name: "general" }} mode="text" transport="sse">
             <span>sse-boot-{++bootRenders}</span>
           </Live>
         </main>
@@ -173,7 +187,7 @@ export default {
         return (
           <main>
             {on ? (
-              <Live id="cond-box" channel={room} params={{ name: "cond" }} mode="update">
+              <Live id="cond-box" channel={room} params={{ name: "cond" }} mode="text">
                 <span>cond-init</span>
               </Live>
             ) : (
@@ -192,7 +206,7 @@ export default {
             {async () => {
               await Bun.sleep(20);
               return (
-                <Live id="defer-box" channel={room} params={{ name: "defer" }} mode="update">
+                <Live id="defer-box" channel={room} params={{ name: "defer" }} mode="text">
                   <span>defer-init</span>
                 </Live>
               );
@@ -206,13 +220,7 @@ export default {
       meta: { title: "Personal In-Order" },
       render: () => (
         <main>
-          <Personal>
-            {async () => (
-              <Live id="pin-box" channel={room} params={{ name: "pin" }} mode="update">
-                <span>pin-init</span>
-              </Live>
-            )}
-          </Personal>
+          <InOrder />
         </main>
       ),
     },
@@ -221,16 +229,7 @@ export default {
       meta: { title: "Personal Out-Of-Order" },
       render: () => (
         <main>
-          <Personal fallback={<p id="pout-fb">loading</p>}>
-            {async () => {
-              await Bun.sleep(20);
-              return (
-                <Live id="pout-box" channel={room} params={{ name: "pout" }} mode="update">
-                  <span>pout-init</span>
-                </Live>
-              );
-            }}
-          </Personal>
+          <OutOfOrder fallback={<p id="pout-fb">loading</p>} />
         </main>
       ),
     }${extPages}
@@ -406,7 +405,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
     }
   }, 30_000);
 
-  test("dev: live-only <Live> works for ws, sse, conditional, <Defer>, and <Personal> in a real browser", async () => {
+  test("dev: live-only <Live> works for ws, sse, conditional, <Defer>, and personal() in a real browser", async () => {
     const dir = makeDir();
     writeLiveOnlySite(dir);
     const server = dev(dir, 0);
@@ -442,7 +441,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
         await ssePage.evalJs<string>(`document.querySelector('[data-live-id="sse-box"]')?.textContent?.trim()`),
       ).toBe("DEV_OK");
 
-      // Conditional, <Defer>, and <Personal> also work in dev mode
+      // Conditional, <Defer>, and personal() also work in dev mode
       for (const [route, boxId, roomName, msg] of [
         ["/cond/?live=1", "cond-box", "cond", "DEV_COND"],
         ["/defer/", "defer-box", "defer", "DEV_DEFER"],
@@ -472,7 +471,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
     }
   }, 30_000);
 
-  test("conditional <Live>, <Defer>, and <Personal> (in-order & out-of-order) work on live-only pages", async () => {
+  test("conditional <Live>, <Defer>, and personal() (in-order & out-of-order) work on live-only pages", async () => {
     const dir = makeDir();
     writeLiveOnlySite(dir);
     await publish(dir, { json: true });
@@ -530,7 +529,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
         await deferPage.close();
       }
 
-      // Inside <Personal> (in-order) -> mounts, receives publish!
+      // Inside a personal part without a fallback (in-order) -> mounts, receives publish!
       const pinPage = await openBrowserPage(`${base}/personal-in/`);
       try {
         await pinPage.waitFor(
@@ -549,7 +548,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
         await pinPage.close();
       }
 
-      // Inside <Personal fallback={...}> (out-of-order) -> mounts, receives publish!
+      // Inside a personal part with a fallback (out-of-order) -> mounts, receives publish!
       const poutPage = await openBrowserPage(`${base}/personal-out/`);
       try {
         await poutPage.waitFor(
@@ -575,7 +574,7 @@ describe("live-only pages with <Live> and package-external enhance()", () => {
     }
   }, 30_000);
 
-  test("package-external enhance() works on live-only pages, inside <Defer>, and inside <Personal>", async () => {
+  test("package-external enhance() works on live-only pages, inside <Defer>, and inside a personal part", async () => {
     const extPkg = mkdtempSync(join(tmpdir(), "bj-ext-pkg-"));
     dirs.push(extPkg);
     const extClient = join(extPkg, "badge.client.ts");
@@ -625,11 +624,10 @@ export const ch = rt.channel<{ r: string }, any>("r:[r]", { history: 5 });
     );
     writeFileSync(
       join(dir, "api/push.ts"),
-      `import { h } from "preact";
-import { ch } from "../channels";
+      `import { ch } from "../channels";
 export async function POST(req: Request) {
   const { r, t } = await req.json();
-  return Response.json({ id: await ch.publishHtml({ r }, h("b", null, t)) });
+  return Response.json({ id: await ch.publish({ r }, String(t)) });
 }
 export function GET() {
   return Response.json({ subs: ch.subscribers({ r: "nav" }) });
@@ -644,7 +642,7 @@ import { rt, ch } from "./channels";
 export default {
   navigation: true,
   realtime: rt,
-  pages: [
+  visitor: null, pages: [
     { path: "/plain", meta: { title: "Plain" }, body: <main><a id="to-live" href="/">Go Live</a></main> },
     {
       path: "/",
@@ -653,7 +651,7 @@ export default {
         <main>
           <a id="to-plain" href="/plain/">Plain</a>
           <ErrorBoundary fallback={<p id="eb-hit">EB_CAUGHT</p>}>
-            <Live id="nav-live" channel={ch} params={{ r: "nav" }} mode="update"><span>nav-init</span></Live>
+            <Live id="nav-live" channel={ch} params={{ r: "nav" }} mode="text"><span>nav-init</span></Live>
           </ErrorBoundary>
         </main>
       ),
@@ -697,4 +695,204 @@ export default {
       await server.stop(true);
     }
   }, 30_000);
+
+  test("an event stream that was refused comes back by itself once there is room", async () => {
+    const dir = makeDir();
+    writeFileSync(
+      join(dir, "channels.ts"),
+      `import { createRealtime } from ${JSON.stringify(SRC + "/batteries/realtime")};
+export const rt = createRealtime({ maxConnections: 1 });
+export const news = rt.channel("news", { public: true, history: 5 });
+export const seen = { refused: 0 };
+`,
+    );
+    mkdirSync(join(dir, "api"));
+    writeFileSync(
+      join(dir, "api/push.ts"),
+      `import { news, seen } from "../channels";
+export const GET = () => Response.json(seen);
+export const POST = async () => Response.json({ id: await news.publish({}, "after the wait") });
+`,
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `import { Live } from ${JSON.stringify(SRC + "/batteries/realtime")};
+import { rt, news, seen } from "./channels";
+export default {
+  realtime: rt,
+  middleware: async (_req, _ctx, next) => {
+    const res = await next();
+    if (res.status === 503) seen.refused++;
+    return res;
+  },
+  pages: [{ path: "/", meta: { title: "News" }, body: <main><Live id="news" channel={news} transport="sse">before</Live></main> }],
+};
+`,
+    );
+    await publish(dir, { json: true });
+    const server = await start(dir, 0);
+    const base = `http://127.0.0.1:${server.port}`;
+    const other = new AbortController();
+    const stream = `${base}/_bloodjet/rt?channel=news`;
+    // Kept until the end: a stream that nothing refers to is closed when memory is freed, and its place with it.
+    const held = await fetch(stream, { signal: other.signal });
+    expect(held.status).toBe(200);
+    const page = await openBrowserPage(`${base}/`);
+    try {
+      const refused = await page.waitFor(
+        async () => (await (await fetch(`${base}/api/push`)).json()).refused as number,
+        (count) => count > 0,
+      );
+      expect(refused).toBe(1);
+      expect(held.bodyUsed).toBe(false);
+      other.abort();
+      const shown = await page.waitFor(
+        async () => {
+          await fetch(`${base}/api/push`, { method: "POST" });
+          return page.evalJs<string>(`document.querySelector('[data-live-id="news"]')?.textContent ?? ""`);
+        },
+        (text) => text === "after the wait",
+        35_000,
+      );
+      expect(shown).toBe("after the wait");
+    } finally {
+      other.abort();
+      await page.close();
+      await server.stop(true);
+    }
+  }, 60_000);
+
+  test("another tab signs in and out with a token of its own: the live parts of this page follow, without soft navigation", async () => {
+    const dir = makeDir();
+    writeFileSync(
+      join(dir, "live.ts"),
+      `import { createRealtime } from ${JSON.stringify(SRC + "/batteries/realtime")};
+export const seen = { asked: 0, isBanned: false };
+export const rt = createRealtime({ auth: (_req, cookies) => (seen.asked++, cookies.get("token") && !seen.isBanned ? { id: "ann" } : null) });
+export const inbox = rt.channel("inbox", { authorize: ({ auth }) => auth?.id === "ann" });
+`,
+    );
+    mkdirSync(join(dir, "api"));
+    writeFileSync(
+      join(dir, "api/do.ts"),
+      `import { inbox, rt, seen } from "../live";
+const actions = {
+  in: (ctx) => ctx.cookies.set("token", crypto.randomUUID()),
+  out: (ctx) => ctx.cookies.delete("token"),
+  revoke: () => rt.revoke({ userId: "ann" }),
+  ban: () => ((seen.isBanned = true), rt.revoke({ userId: "ann" })),
+  allow: () => void (seen.isBanned = false),
+  tell: () => inbox.publish({}, "for ann"),
+};
+export const GET = () => Response.json({ asked: seen.asked, listening: inbox.subscribers({}) });
+export async function POST(req, ctx) {
+  await actions[new URL(req.url).searchParams.get("op")](ctx);
+  return new Response("");
+}`,
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `import { Live } from ${JSON.stringify(SRC + "/batteries/realtime")};
+import { rt, inbox } from "./live";
+export default {
+  visitor: ({ headers }) => (new Bun.CookieMap(headers.get("cookie") ?? "").has("token") ? "ann" : null),
+  realtime: rt,
+  pages: [
+    { path: "/", meta: { title: "Inbox" }, body: <main><Live id="ws" channel={inbox}>-</Live><Live id="sse" channel={inbox} transport="sse">-</Live></main> },
+    { path: "/stream/", meta: { title: "Stream" }, body: <main><Live id="alone" channel={inbox} transport="sse">-</Live></main> },
+    { path: "/other/", meta: { title: "Other" }, body: <main>Other</main> },
+  ],
+};
+`,
+    );
+    await publish(dir, { json: true });
+    const server = await start(dir, 0);
+    const base = `http://127.0.0.1:${server.port}`;
+    const [page, other] = [await openBrowserPage(`${base}/`), await openBrowserPage(`${base}/other/`)];
+    const act = (op: string) => other.evalJs(`fetch("/api/do?op=${op}", { method: "POST" }).then(() => 1)`);
+    const state = async () => (await (await fetch(`${base}/api/do`)).json()) as { asked: number; listening: number };
+    const listening = (count: number) =>
+      page.waitFor(
+        async () => (await state()).listening,
+        (now) => now === count,
+        15_000,
+      );
+    try {
+      // A refused stream alone tells the page nothing of who it is. It comes back at the sign-in and not at its next try.
+      const alone = await openBrowserPage(`${base}/stream/`);
+      await page.waitFor(
+        async () => (await state()).asked,
+        (asked) => asked >= 3,
+      );
+      await act("in");
+      const joined = await page.waitFor(
+        async () => (await state()).listening,
+        (now) => now === 3,
+        5000,
+      );
+      expect(joined).toBe(3);
+      await act("out");
+      expect(await listening(0)).toBe(0);
+      await alone.close();
+      // As a guest neither of them gets in.
+      await page.waitFor(
+        async () => (await state()).asked,
+        (asked) => asked >= 2,
+      );
+      expect(await listening(0)).toBe(0);
+      /** Chrome has no answer while one page replaces the other. */
+      const loadedAt = () =>
+        page.waitFor(
+          () => page.evalJs<number>("performance.timeOrigin"),
+          (at) => at > 0,
+        );
+      const shown = `[...document.querySelectorAll("[data-live-id]")].map((el) => el.textContent).join()`;
+      /**
+       * The page before it can still get in for a moment, so a count alone doesn't say that both parts of this one are. One
+       * that has shown nothing yet may also become ann's as it is, without another load.
+       */
+      const isInSince = async (before = 0) => {
+        const isFresh = `performance.timeOrigin > ${before} ? ${shown} : "the page before"`;
+        const text = await page.waitFor(
+          () => act("tell").then(() => page.evalJs<string>(isFresh)),
+          (now) => now === "for ann,for ann",
+          15_000,
+        );
+        expect(text).toBe("for ann,for ann");
+        expect(await listening(2)).toBe(2);
+      };
+      await act("in");
+      await isInSince();
+      // Nobody tells the server that this token ended.
+      await act("out");
+      expect(await listening(0)).toBe(0);
+
+      await act("in");
+      await isInSince();
+      // No part of a page stays silent: it loads by itself, and comes back where `auth` still says yes.
+      let before = await loadedAt();
+      await act("revoke");
+      await isInSince(before);
+      // Once, and not again and again for somebody who may not come back.
+      before = await loadedAt();
+      await act("ban");
+      await page.waitFor(loadedAt, (at) => at > before);
+      before = await loadedAt();
+      await Bun.sleep(6000);
+      expect([await loadedAt(), (await state()).listening]).toEqual([before, 0]);
+      await act("allow");
+      await act("out");
+      await act("in");
+      await isInSince();
+
+      // A token that is signed again with each answer doesn't open them each time.
+      const { asked } = await state();
+      for (let i = 0; i < 20; i++) await act("in");
+      expect((await state()).asked - asked).toBeLessThan(10);
+    } finally {
+      await page.close();
+      await other.close();
+      await server.stop(true);
+    }
+  }, 60_000);
 });

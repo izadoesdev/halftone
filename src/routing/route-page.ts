@@ -1,7 +1,7 @@
-import { isValidElement, type ComponentChildren, type ComponentType } from "preact";
+import { dirname, relative } from "node:path";
+import { h, isValidElement, type ComponentChildren, type ComponentType } from "preact";
 import { pageSources } from "../core/internal";
-import { PageContext, pageContexts, renderView } from "../core/page-context";
-import { importUserModule } from "../core/project-state";
+import { PageContext, pageContexts, renderView, SharedContext } from "../core/page-context";
 import {
   forbidden,
   notFound,
@@ -13,12 +13,7 @@ import {
   type View,
 } from "../index";
 import type { Metadata } from "../seo/head";
-import {
-  assertEndpointMethodNames,
-  validateActionFnSignature,
-  validatePageExports,
-  validatePageFnSignature,
-} from "../site/validate";
+import { assertEndpointMethodNames, validatePageExports, validatePageFnSignature } from "../site/validate";
 import {
   HTTP_METHODS,
   materializeStaticParam,
@@ -28,7 +23,9 @@ import {
   type FileEndpoint,
   type HttpMethod,
 } from "./route-claims";
+import { href } from "./route-match";
 import { formatRoutePath, relPath, toLiveSyntax, type DirectoryNode, type RouteTreeScan } from "./route-scan";
+import type { PageModule } from "./route-types";
 
 export type BoundaryComponent = ComponentType<Record<string, unknown>>;
 
@@ -40,16 +37,6 @@ export interface InheritedScope {
   unauthorized?: { id: string; file: string; component: BoundaryComponent };
   forbidden?: { id: string; file: string; component: BoundaryComponent };
 }
-
-export type PageModule = Partial<Omit<Page, "path" | "body" | "meta" | "head">> & {
-  default?: unknown;
-  body?: ComponentChildren;
-  live?: boolean;
-  meta?: Metadata | ((context: Context) => Metadata);
-  head?: ComponentChildren | ((context: Context) => ComponentChildren);
-  staticParams?: () => unknown;
-  dynamicParams?: boolean;
-};
 
 export interface ScopeResult {
   scope: InheritedScope;
@@ -63,13 +50,10 @@ function isViewObject(value: unknown): value is View {
 const buildContextFor = (path: string, params?: Record<string, string | string[]>): PageContext =>
   new PageContext({ request: new Request("http://bloodjet.local" + encodeURI(path)), params, buildPath: path });
 
-function makeStatusView(component: BoundaryComponent, status: number, context: Context): View {
-  return {
-    status,
-    headers: { "Cache-Control": "no-store" },
-    meta: { robots: { index: false } },
-    body: renderView({ component, context, path: URL.parse(context.request.url)?.pathname ?? "/" }),
-  };
+function makeStatusView(component: BoundaryComponent, status: number, context: Context, route: string): View {
+  const path =
+    context instanceof SharedContext ? href(route, context.params) : (URL.parse(context.request.url)?.pathname ?? "/");
+  return { status, meta: { robots: { index: false } }, body: renderView({ component, context, path }) };
 }
 
 function resolvePageLayouts(
@@ -125,16 +109,16 @@ function classifyPageMode(
   return { isLive: false, reason: "static" };
 }
 
-function createStaticPage(
+async function createStaticPage(
   path: string,
   mod: PageModule,
   reply: unknown,
   meta: { context: PageContext; layout: Page["layout"]; sourceFiles?: readonly string[] },
-): Page {
+): Promise<Page> {
   const { context, layout, sourceFiles } = meta;
   const view = isViewObject(reply) ? reply : undefined;
-  const metaVal = typeof mod.meta === "function" ? mod.meta(context) : mod.meta;
-  const headVal = typeof mod.head === "function" ? mod.head(context) : mod.head;
+  const metaVal = typeof mod.meta === "function" ? await mod.meta(context) : mod.meta;
+  const headVal = typeof mod.head === "function" ? await mod.head(context) : mod.head;
   const page: Page = {
     path,
     style: mod.style,
@@ -149,6 +133,20 @@ function createStaticPage(
   if (sourceFiles) pageSources.set(page, sourceFiles);
   pageContexts.set(page, context);
   return page;
+}
+
+/** A page whose own code throws fails later, when it is built, so that one build can name every page like it. */
+async function createPageOrFail(path: string, sourceFiles: readonly string[], create: () => Promise<Page>) {
+  try {
+    return await create();
+  } catch (error) {
+    const Fail = () => {
+      throw error;
+    };
+    const page: Page = { path, layout: false, body: h(Fail, null) };
+    pageSources.set(page, sourceFiles);
+    return page;
+  }
 }
 
 function createLivePage(
@@ -170,7 +168,7 @@ function createLivePage(
     const statusCode = reply === notFound ? 404 : reply === unauthorized ? 401 : reply === forbidden ? 403 : 0;
     if (statusCode) {
       const boundary = statusCode === 404 ? scope.notFound : statusCode === 401 ? scope.unauthorized : scope.forbidden;
-      return boundary ? makeStatusView(boundary.component, statusCode, context) : (reply as StatusSymbol);
+      return boundary ? makeStatusView(boundary.component, statusCode, context, urlPath) : (reply as StatusSymbol);
     }
     if (reply instanceof Response) return reply;
     if (isViewObject(reply)) {
@@ -185,13 +183,34 @@ function createLivePage(
       ? { body: reply as ComponentChildren, meta: dynMeta, head: dynHead }
       : (reply as ComponentChildren);
   };
-  const render: NonNullable<Page["render"]> = (context) => {
-    const dynMeta = metaFn?.(context);
-    const dynHead = headFn?.(context);
-    const result = invoke(context);
-    return result && typeof (result as PromiseLike<unknown>).then === "function"
-      ? (result as Promise<unknown>).then((r) => finalize(r, context, dynMeta, dynHead))
-      : finalize(result, context, dynMeta, dynHead);
+  const isStatusSymbol = (v: unknown) => v === notFound || v === unauthorized || v === forbidden;
+  const render = (context: Context) => {
+    const catchStatus = (err: unknown) => {
+      if (isStatusSymbol(err)) return finalize(err, context);
+      throw err;
+    };
+    try {
+      const result = invoke(context);
+      const isThenable = (v: unknown): v is PromiseLike<unknown> =>
+        !!v &&
+        (typeof v === "object" || typeof v === "function") &&
+        typeof (v as PromiseLike<unknown>).then === "function";
+      const finish = (resolved: unknown) => {
+        if (isStatusSymbol(resolved) || resolved instanceof Response) return finalize(resolved, context);
+        const dynMeta = metaFn?.(context);
+        const dynHead = headFn?.(context);
+        if (isThenable(dynMeta) || isThenable(dynHead)) {
+          return Promise.all([dynMeta, dynHead]).then(
+            ([m, h]) => finalize(resolved, context, m as Metadata | undefined, h as ComponentChildren),
+            catchStatus,
+          );
+        }
+        return finalize(resolved, context, dynMeta as Metadata | undefined, dynHead as ComponentChildren);
+      };
+      return isThenable(result) ? (result as Promise<unknown>).then(finish).catch(catchStatus) : finish(result);
+    } catch (err) {
+      return catchStatus(err);
+    }
   };
 
   let fallbackBody: ComponentChildren = mod.body ?? null;
@@ -199,7 +218,7 @@ function createLivePage(
     fallbackBody = defaultFn ? defaultFn() : (mod.default as ComponentChildren);
   }
 
-  const page: Page = {
+  const page = {
     path: urlPath,
     style: mod.style,
     layout,
@@ -214,18 +233,20 @@ function createLivePage(
     revalidate: mod.revalidate,
     error: mod.error ?? scope.error?.component,
     loading: mod.loading ?? scope.loading?.component,
-  };
+  } as Page;
   pageSources.set(page, sourceFiles);
   return page;
 }
 
-// ---------------------------------------------------------------------------
-// Route Tree Scan & Compilation Steps
-// ---------------------------------------------------------------------------
-export async function loadComponent<T = BoundaryComponent>(absRoot: string, file: string, label: string): Promise<T> {
-  const mod = await importUserModule<{ default?: unknown }>(file);
+export async function loadComponent<T = BoundaryComponent>(
+  scan: RouteTreeScan,
+  out: CompileBuckets,
+  file: string,
+  label: string,
+): Promise<T> {
+  const mod = await out.load<{ default?: unknown }>(file);
   if (typeof mod.default !== "function") {
-    throw new Error(`${label} "${relPath(absRoot, file)}" must default-export a component`);
+    throw new Error(`${label} "${relPath(scan.root, file)}" must default-export a component`);
   }
   return mod.default as T;
 }
@@ -237,7 +258,7 @@ export async function compileRootErrorPage(
   inheritedLayouts: readonly { id: string; file: string; component: Layout }[],
 ): Promise<void> {
   const { file, code, defaultTitle, bareByDefault } = spec;
-  const mod = await importUserModule<PageModule>(file);
+  const mod = await out.load<PageModule>(file);
   const rel = relPath(scan.root, file);
   if (mod.default === undefined) throw new Error(`Error page "${rel}" must have a default export`);
   const errorContext = buildContextFor(`/${code}`);
@@ -259,7 +280,7 @@ export async function compileRootErrorPage(
   const id = `/${code}`;
   out.claims.push({ order: 0, sub: errSub, path: id, file: rel });
   out.errorPages[code] = rel;
-  const page = createStaticPage(id, mod, body, {
+  const page = await createStaticPage(id, mod, body, {
     context: errorContext,
     layout: resolvedLayout.layout,
     sourceFiles: [file, ...resolvedLayout.files],
@@ -326,11 +347,13 @@ async function compileStaticParamsPages(
     );
     staticPaths.push(concretePath);
     const buildContext = buildContextFor(concretePath, params);
-    const reply = await invoke(buildContext);
-    if (reply instanceof Response || typeof reply === "symbol") {
-      throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
-    }
-    const page = createStaticPage(concretePath, mod, reply, { context: buildContext, layout, sourceFiles });
+    const page = await createPageOrFail(concretePath, sourceFiles, async () => {
+      const reply = await invoke(buildContext);
+      if (reply instanceof Response || typeof reply === "symbol") {
+        throw new Error(`staticParams() for "${concretePath}" (${rel}) returned Response or StatusSymbol`);
+      }
+      return createStaticPage(concretePath, mod, reply, { context: buildContext, layout, sourceFiles });
+    });
     recordCompiledPage(out, nodePages, {
       order,
       sub: sub++,
@@ -361,12 +384,45 @@ function compileLivePageNode(ctx: PageCompileContext, modeReason: string): void 
   recordCompiledPage(out, nodePages, { order, sub: 0, path: urlPath, file: rel, page, modeReason });
 }
 
-function compileStaticPageNode(ctx: PageCompileContext, modeReason: string): void {
+async function compileStaticPageNode(ctx: PageCompileContext, modeReason: string): Promise<void> {
   const { out, nodePages, order, urlPath, rel, mod, defaultFn, layout, sourceFiles } = ctx;
   const buildContext = buildContextFor(urlPath);
-  const reply = defaultFn ? defaultFn(buildContext) : mod.default;
-  const page = createStaticPage(urlPath, mod, reply, { context: buildContext, layout, sourceFiles });
+  const page = await createPageOrFail(urlPath, sourceFiles, async () => {
+    const reply = defaultFn ? await defaultFn(buildContext) : mod.default;
+    return createStaticPage(urlPath, mod, reply, { context: buildContext, layout, sourceFiles });
+  });
   recordCompiledPage(out, nodePages, { order, sub: 0, path: urlPath, file: rel, page, modeReason });
+}
+
+async function loadMdxPageModule(pageFile: string, { root, routesDir }: RouteTreeScan): Promise<PageModule> {
+  const { parseFrontmatter, readWritten, renderMarkdown } = await import("../content/parse");
+  const { data, body, bodyLine } = parseFrontmatter(await readWritten(pageFile), pageFile);
+  const { createContentFiles } = await import("../content/content-files");
+  const folder = relative(routesDir, dirname(pageFile)).replaceAll("\\", "/").normalize("NFC") || ".";
+  const { picture } = createContentFiles(routesDir, relPath(root, routesDir)).filesFor(folder);
+  const files = { picture, download: () => undefined };
+  const mdOpts = { filePath: pageFile, files, lineOffset: bodyLine };
+  let rendered: { render: () => ComponentChildren };
+  let exportsObj: Record<string, unknown> = {};
+  if (pageFile.toLowerCase().endsWith(".mdx")) {
+    const { renderMdxPage } = await import("../content/mdx");
+    const r = await renderMdxPage(body, mdOpts);
+    rendered = r;
+    exportsObj = r.exports;
+  } else {
+    rendered = renderMarkdown(body, mdOpts);
+  }
+  const fm = data as Record<string, unknown>;
+  const fmMeta: Metadata = {};
+  if (typeof fm.title === "string") fmMeta.title = fm.title;
+  if (typeof fm.description === "string") fmMeta.description = fm.description;
+  else if (typeof fm.summary === "string") fmMeta.description = fm.summary;
+  const expMeta = exportsObj.meta && typeof exportsObj.meta === "object" ? (exportsObj.meta as Metadata) : undefined;
+  const mergedMeta = Object.keys(fmMeta).length || expMeta ? { ...fmMeta, ...expMeta } : undefined;
+  return {
+    default: () => rendered.render(),
+    ...(mergedMeta ? { meta: mergedMeta } : {}),
+  };
 }
 
 export async function compilePageNode(
@@ -378,7 +434,9 @@ export async function compilePageNode(
   const { scope, boundaries } = resolved;
   const pageFile = node.files.page!;
   const rel = relPath(scan.root, pageFile);
-  const mod = await importUserModule<PageModule>(pageFile);
+  const mod = /\.mdx?$/i.test(pageFile)
+    ? await loadMdxPageModule(pageFile, scan)
+    : await out.load<PageModule>(pageFile);
   validatePageExports(mod as Record<string, unknown>, rel, HTTP_METHODS);
   if (mod.default === undefined && mod.render === undefined) {
     throw new Error(`Page "${rel}" must export default or render`);
@@ -387,7 +445,6 @@ export async function compilePageNode(
   if (typeof mod.render === "function") validatePageFnSignature(mod.render, "Page render", rel);
   if (typeof mod.meta === "function") validatePageFnSignature(mod.meta, "Page meta", rel);
   if (typeof mod.head === "function") validatePageFnSignature(mod.head, "Page head", rel);
-  if (typeof mod.action === "function") validateActionFnSignature(mod.action, rel);
   const urlPath = formatRoutePath(node.segments, scan.trailingSlash);
   const resolvedLayout = resolvePageLayouts(mod.layout, scope.layouts, rel);
   const hasDynamic = node.segments.some((s) => s.kind !== "static");
@@ -434,7 +491,7 @@ export async function compilePageNode(
       mode = "live";
       compileLivePageNode(ctx, modeReason);
     } else {
-      compileStaticPageNode(ctx, modeReason);
+      await compileStaticPageNode(ctx, modeReason);
     }
   }
 
@@ -461,8 +518,8 @@ export async function compileEndpointNode(
   const order = scan.nodeOrder.get(node)!;
   const routeFile = node.files.route!;
   const rel = relPath(scan.root, routeFile);
-  const mod = await importUserModule<Record<string, unknown>>(routeFile);
-  assertEndpointMethodNames(Object.keys(mod), rel, typeof mod.default === "function");
+  const mod = await out.load<Record<string, unknown>>(routeFile);
+  assertEndpointMethodNames(mod, rel, true);
   const handlers: FileEndpoint["handlers"] = {};
   const allowed: string[] = [];
   for (const verb of HTTP_METHODS) {

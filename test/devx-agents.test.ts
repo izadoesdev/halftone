@@ -55,7 +55,7 @@ test("dev-only /_bloodjet/mcp exposes routes, weights, requests, docs, errors, S
     export default {
       origin: "https://acme.example",
       meta: { title: "Acme", description: "Acme site" },
-      pages: [
+      visitor: null, pages: [
         { path: "/", body: <main><h1>Home</h1><a href="/about/">About</a></main> },
         { path: "/about/", meta: { title: "About", description: "About us" }, body: <main><h1>About</h1><a href="/">Home</a></main> },
         { path: "/live/", meta: { title: "Live" }, body: null, render: () => <main><h1>Live</h1></main> },
@@ -81,16 +81,17 @@ test("dev-only /_bloodjet/mcp exposes routes, weights, requests, docs, errors, S
   // Legitimate loopback calls succeed
   const listRes = await devMcp(mcpUrl, "tools/list");
   expect(listRes.status).toBe(200);
-  const toolNames = (await listRes.json()).result.tools.map((t: any) => t.name);
-  expect(toolNames).toEqual([
+  const { tools } = (await listRes.json()).result;
+  // An agent asks its user before every call of a tool that doesn't say it only reads.
+  expect(tools.filter((tool: any) => tool.annotations?.readOnlyHint !== true)).toEqual([]);
+  expect(tools.map((tool: any) => tool.name)).toEqual([
     "list_routes",
     "get_errors",
     "get_page_weights",
     "get_recent_requests",
     "lookup_docs",
-    "run_seo_check",
+    "run_check",
     "inspect_page",
-    "run_browser_check",
   ]);
 
   const routesOut = JSON.parse(
@@ -119,12 +120,36 @@ test("dev-only /_bloodjet/mcp exposes routes, weights, requests, docs, errors, S
   );
   expect(docsOut.content).toContain("bloodjet/mcp");
 
-  const seoOut = JSON.parse(
-    (await (await devMcp(mcpUrl, "tools/call", { name: "run_seo_check", arguments: {} })).json()).result.content[0]
-      .text,
-  );
-  expect(seoOut.schema).toBe(1);
-  expect(seoOut.errors).toBe(0);
+  const call = async (name: string, args: Record<string, unknown>) =>
+    JSON.parse((await (await devMcp(mcpUrl, "tools/call", { name, arguments: args })).json()).result.content[0].text);
+
+  // docs/api.md names it in several sections, and so do other pages.
+  for (const [name, given, reason] of [
+    ["get_recent_requests", { limit: 51 }, "limit: must be a whole number from 1 to 50"],
+    ["lookup_docs", { topic: 5 }, "topic: must be a string"],
+    ["run_check", { url: "/" }, "url: unknown, expected: browser, page"],
+    ["inspect_page", {}, "path: missing"],
+  ] as const) {
+    const { result } = await (await devMcp(mcpUrl, "tools/call", { name, arguments: given })).json();
+    expect([result.isError, result.content[0].text]).toEqual([true, `Invalid arguments: ${reason}`]);
+  }
+  const { matches } = await call("lookup_docs", { query: "defineTool" });
+  expect(new Set(matches.map((match: any) => match.file)).size).toBeGreaterThan(1);
+  for (const match of matches) expect(match.text).toContain("defineTool");
+  const both = await call("lookup_docs", { query: "ttl tags" });
+  expect(both.matches.length).toBeGreaterThan(2);
+  for (const match of both.matches) expect(match.text.toLowerCase()).toMatch(/ttl[^]*tags|tags[^]*ttl/);
+
+  // The same findings as `bloodjet check`: a type error and a broken link, which the SEO check alone never told.
+  expect(await call("run_check", {})).toMatchObject({ schema: 1, errors: 0 });
+  await write("lib/price.ts", `export const price: number = "free";\n`);
+  await write("site.tsx", (await Bun.file(`${root}/site.tsx`).text()).replace('href="/"', 'href="/gone/"'));
+  const broken = await call("run_check", {});
+  const kinds = broken.issues.map((issue: any) => issue.kind);
+  expect(kinds).toContain("type-error");
+  expect(kinds).toContain("broken-link");
+  await write("lib/price.ts", "");
+  await write("site.tsx", (await Bun.file(`${root}/site.tsx`).text()).replace('href="/gone/"', 'href="/"'));
 
   // 2. Verify production start() NEVER mounts /_bloodjet/mcp!
   await publish(root);
@@ -152,7 +177,7 @@ test("CLI --json works on --version, init, build, and unknown commands with prop
   expect(JSON.parse(ver.stdout).name).toBe("bloodjet");
 
   const bad = await runCli("buidl", "--json");
-  expect(bad.code).toBe(1);
+  expect(bad.code).toBe(2);
   const badJson = JSON.parse(bad.stdout);
   expect(badJson.ok).toBe(false);
   expect(badJson.fix).toContain("build");
@@ -163,4 +188,17 @@ test("CLI --json works on --version, init, build, and unknown commands with prop
   const builtJson = JSON.parse(built.stdout);
   expect(builtJson.ok).toBe(true);
   expect(builtJson.pages).toBe(1);
+});
+
+test("docs/api.md includes full option/interface field types and omits removed island()", async () => {
+  const actual = await Bun.file(`${import.meta.dir}/../docs/api.md`).text();
+  expect(actual).toContain("## `bloodjet`");
+  expect(actual).toContain("interface Context<");
+  expect(actual).toContain("request: Request;");
+  expect(actual).toContain("type RateLimitOptions =");
+  expect(actual).toContain("type CollectionOptions<");
+  expect(actual).toContain("interface CacheOptions<");
+  expect(actual).toContain("interface RedirectRule");
+  expect(actual).toContain("signIn(path: string");
+  expect(actual).not.toContain("function island<");
 });

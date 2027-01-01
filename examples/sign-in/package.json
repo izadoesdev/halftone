@@ -6,8 +6,7 @@
     "dev": "bloodjet dev .",
     "build": "bloodjet build .",
     "start": "bloodjet start .",
-    "check": "bun check",
-    "test": "bun test sign-in.ci.ts"
+    "check": "bloodjet check ."
   },
   "dependencies": {
     "better-auth": "1.7.32",

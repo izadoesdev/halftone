@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { z } from "zod";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { createMcpHandler, defineTool, MCP_PROTOCOL_VERSION, pageResources } from "../src/batteries/mcp";
 import { publish } from "../src/build/build";
@@ -50,6 +51,7 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   await write(
     "api/mcp.ts",
     `import { createMcpHandler, defineTool, pageResources } from "bloodjet/mcp";
+    import { z } from ${JSON.stringify(import.meta.resolve("zod"))};
     const handler = createMcpHandler({
       name: "acme-mcp",
       version: "1.0.0",
@@ -61,18 +63,12 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
         defineTool({
           name: "sum",
           description: "Add two numbers",
-          inputSchema: {
-            type: "object",
-            properties: { a: { type: "number" }, b: { type: "number" } },
-            required: ["a", "b"],
-            additionalProperties: false,
-          },
-          handler: ({ a, b }: { a: number; b: number }, { auth }) => ({ total: a + b, by: auth.user }),
+          inputSchema: z.strictObject({ a: z.number(), b: z.number() }),
+          handler: ({ a, b }, { auth }) => ({ total: a + b, by: auth.user }),
         }),
         defineTool({
           name: "crash",
           description: "Throws internal error",
-          inputSchema: { type: "object" },
           handler: () => { throw new Error("DATABASE_PASSWORD=leaked"); },
         }),
       ],
@@ -132,19 +128,19 @@ test("bloodjet/mcp enforces auth, Origin checks, 2026-07-28 headers, input valid
   expect(callRes.status).toBe(200);
   expect(JSON.parse((await callRes.json()).result.content[0].text)).toEqual({ total: 42, by: "alice" });
 
-  // 6. Invalid args & prototype pollution rejected with -32602
-  const badArgs = await mcpPost(url, "tools/call", { name: "sum", arguments: { a: "nope", b: 2 } }, { headers: auth });
-  expect(badArgs.status).toBe(400);
-  expect((await badArgs.json()).error.code).toBe(-32602);
-
-  const extraKey = await mcpPost(
-    url,
-    "tools/call",
-    { name: "sum", arguments: { a: 1, b: 2, extra: 3 } },
-    { headers: auth },
-  );
-  expect(extraKey.status).toBe(400);
-  expect((await extraKey.json()).error.code).toBe(-32602);
+  // 6. Wrong arguments go back to the model, which can correct them; prototype pollution is rejected with -32602
+  for (const [reason, args] of [
+    ["a: Invalid input: expected number, received string", { a: "nope", b: 2 }],
+    ["b: Invalid input: expected number, received undefined", { a: 1 }],
+    ['Unrecognized key: "extra"', { a: 1, b: 2, extra: 3 }],
+  ]) {
+    const refused = await mcpPost(url, "tools/call", { name: "sum", arguments: args }, { headers: auth });
+    expect(refused.status).toBe(200);
+    expect((await refused.json()).result).toEqual({
+      content: [{ type: "text", text: `Invalid arguments: ${reason}` }],
+      isError: true,
+    });
+  }
 
   const protoAttack = await fetch(url, {
     method: "POST",
@@ -228,7 +224,7 @@ test("bloodjet/mcp cancels oversized chunked streams without full buffering and 
     version: "1",
     auth: "public",
     maxBodyBytes: 256,
-    tools: [defineTool({ name: "echo", description: "Echo", inputSchema: { type: "object" }, handler: () => "ok" })],
+    tools: [defineTool({ name: "echo", description: "Echo", handler: () => "ok" })],
   });
   const stream = new ReadableStream({
     pull(ctrl) {
@@ -268,6 +264,39 @@ test("bloodjet/mcp cancels oversized chunked streams without full buffering and 
   expect(okRes.status).toBe(200);
 });
 
+test("a tool shows the schema that checks its arguments, and one that can't check them is refused at the start", async () => {
+  const serve = (tool: object) =>
+    createMcpHandler({ name: "x", version: "1", auth: "public", tools: [tool as ReturnType<typeof defineTool>] });
+  const tool = { name: "t", description: "T", handler: (input: unknown) => input };
+  const call = async (over: object, method: string, args?: object) => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { name: "t", arguments: args } });
+    const headers = { "Content-Type": "application/json" };
+    return (
+      await (await serve({ ...tool, ...over })(new Request("http://x.test/", { method: "POST", headers, body }))).json()
+    ).result;
+  };
+  const inputSchema = z.object({ a: z.number() });
+  expect((await call({ inputSchema }, "tools/list")).tools[0].inputSchema).toMatchObject({
+    type: "object",
+    properties: { a: { type: "number" } },
+    required: ["a"],
+  });
+  expect((await call({}, "tools/list")).tools[0].inputSchema).toEqual({ type: "object", additionalProperties: false });
+  // A tool that takes nothing gets nothing, whatever an agent sends.
+  expect((await call({}, "tools/call", { a: 1 })).content[0].text).toBe("{}");
+
+  const { validate, jsonSchema } = inputSchema["~standard"];
+  for (const cannot of [
+    { type: "object", properties: { a: { type: "number" } } },
+    { "~standard": { version: 1, validate } },
+    { "~standard": { version: 1, jsonSchema } },
+    null,
+  ]) {
+    expect(() => serve({ ...tool, inputSchema: cannot })).toThrow('MCP tool "t": inputSchema must be a schema that');
+  }
+  expect(() => serve({ ...tool, inputSchema: z.string() })).toThrow("must be an object");
+});
+
 test("bloodjet/mcp supports stateless 2025-11-25 and 2025-06-18 initialize/initialized negotiation without Mcp-Method headers", async () => {
   const h = createMcpHandler({
     name: "compat-mcp",
@@ -277,8 +306,8 @@ test("bloodjet/mcp supports stateless 2025-11-25 and 2025-06-18 initialize/initi
       defineTool({
         name: "double",
         description: "Double a number",
-        inputSchema: { type: "object", properties: { n: { type: "number" } }, required: ["n"] },
-        handler: ({ n }: { n: number }) => n * 2,
+        inputSchema: z.object({ n: z.number() }),
+        handler: ({ n }) => n * 2,
       }),
     ],
   });
@@ -377,7 +406,6 @@ test("bloodjet/mcp accepts any app-supplied bearer-token auth returning Auth, fa
       defineTool({
         name: "whoami",
         description: "Return caller subject",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
         handler: (_input, { auth }) => ({ sub: auth.sub }),
       }),
     ],
@@ -437,4 +465,43 @@ test("F-14b: createMcpHandler checks exact media type application/json (rejects 
     }),
   );
   expect(ok.status).toBe(200);
+});
+
+test("a tool that fails tells the agent nothing, and the server's own log why", async () => {
+  const tool = defineTool({
+    name: "sync",
+    description: "Fetches from GitHub",
+    handler: () => {
+      throw new Error("GitHub refused token=ghp_1234567890");
+    },
+  });
+  const config = { name: "x", version: "1", auth: "public", tools: [tool] } as const;
+  const request = new Request("http://127.0.0.1/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "sync", arguments: {} } }),
+  });
+  using printed = spyOn(console, "error").mockImplementation(() => {});
+  const { result } = await (await createMcpHandler(config)(request)).json();
+  expect(result).toEqual({ content: [{ type: "text", text: "Tool execution failed" }], isError: true });
+  expect(printed.mock.calls.join()).toContain('MCP tool "sync" failed: Error: GitHub refused token=ghp_1234567890');
+  expect(() => createMcpHandler({ ...config, exposeErrors: true } as never)).toThrow(/"exposeErrors" is gone. Catch/);
+});
+
+test("createMcpHandler returns 400 (not 413) when request body stream fails mid-read", async () => {
+  const h = createMcpHandler({ name: "err-stream", version: "1.0.0", auth: "public" });
+  const broken = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error("connection reset"));
+    },
+  });
+  const res = await h(
+    new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: broken,
+    }),
+  );
+  expect(res.status).toBe(400);
+  expect((await res.json()).error.message).not.toContain("exceeds");
 });

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
+import { admitPathname } from "../src/routing/admit";
 import { filename } from "../src/routing/route-match";
 import { asset, mergeVary, setHeaders } from "../src/http/delivery";
 import { match } from "../src/server/live";
@@ -11,8 +12,11 @@ import {
   evaluateRedirects,
   evaluateRewrites,
   isAllowedDevOrigin,
+  type ResolvedConfig,
   stripHopByHop,
 } from "../src/routing/rules";
+import { hasAddressesToMove } from "../src/core/site-files";
+import { hasPictures } from "../src/render/document-assets";
 import { createTestApp } from "../src/server/test-helpers";
 
 // Time budget with a minimum number of rounds, so a slow machine takes longer instead of failing, and fuzzing runs cleanly in CI (override with BLOODJET_FUZZ_MS=4000 for deeper runs).
@@ -55,6 +59,8 @@ const PATH_TOKENS = [
   "%",
   "%E0%A4%A",
   "%ZZ",
+  "\n",
+  "\\",
   "index.md",
   ".md",
   "docs",
@@ -138,9 +144,10 @@ test("fuzz: URL parsing, route matching, filename, Markdown paths, and middlewar
       { path: "/api/items/:id", methods: {} },
       { path: "/shows/:city.md", methods: {} },
     ];
-    const mwMatch = createMiddlewareMatcher(["/members/*", "/docs/:section/"]);
+    const mwMatch = createMiddlewareMatcher(["/members", "/docs"]);
     const deadline = performance.now() + PER_TARGET_MS;
     let iters = 0;
+    let named = 0;
 
     while (iters < 200 || performance.now() < deadline) {
       iters++;
@@ -163,18 +170,44 @@ test("fuzz: URL parsing, route matching, filename, Markdown paths, and middlewar
       } catch {
         decodable = false;
       }
-      const hit = mwMatch(p);
-      if (!decodable) expect(hit).toBe(true); // Must fail closed on malformed percent-encoding
+      // admitPathname rejects malformed percent-encoding at the front door; mwMatch sees canonical paths only.
+      const admitted = admitPathname(p);
+      if (!decodable) expect(admitted).toBeNull();
+      if (admitted !== null) {
+        const lower = admitted.toLowerCase();
+        const oracle =
+          lower === "/members" ||
+          lower.startsWith("/members/") ||
+          lower.startsWith("/members.") ||
+          lower === "/docs" ||
+          lower.startsWith("/docs/") ||
+          lower.startsWith("/docs.");
+        expect(mwMatch(admitted)).toBe(oracle);
+        // Markdown forms of matched sections must always match as well
+        const mdPath = toMarkdownPath(admitted);
+        const mdLower = mdPath.toLowerCase();
+        const mdOracle =
+          mdLower === "/members" ||
+          mdLower.startsWith("/members/") ||
+          mdLower.startsWith("/members.") ||
+          mdLower === "/docs" ||
+          mdLower.startsWith("/docs/") ||
+          mdLower.startsWith("/docs.");
+        expect(mwMatch(mdPath)).toBe(mdOracle);
+      }
 
+      let out = "";
       try {
-        const out = filename(p);
-        expect(out.includes("..")).toBe(false);
-        expect(out.includes("//")).toBe(false);
-        expect(/[\x00-\x1f\x7f\\]/.test(out)).toBe(false);
+        out = filename(p);
+        named++;
       } catch {
         // Invalid routes are expected to throw
       }
+      expect(out.split("/")).not.toContain("..");
+      expect(out.includes("//")).toBe(false);
+      expect(/[\x00-\x1f\x7f\\]/.test(out)).toBe(false);
     }
+    expect(named).toBeGreaterThan(0);
   }));
 
 test("fuzz: HTTP headers (Accept, Accept-Encoding, preconditions, Range, Vary, hop-by-hop, Dev Origin)", () =>
@@ -254,10 +287,11 @@ test("fuzz: HTTP headers (Accept, Accept-Encoding, preconditions, Range, Vary, h
       expect(h.getSetCookie()).toEqual(["c=1", "d=2"]);
 
       // Dev origin never allows evil suffix bypasses or non-http schemes
-      expect(isAllowedDevOrigin("https://evil.example.com.attacker.test", "127.0.0.1:4381", ["*.example.com"])).toBe(
-        false,
-      );
-      expect(isAllowedDevOrigin("javascript:alert(1)", "127.0.0.1:4381", ["*.example.com"])).toBe(false);
+      const isAllowed = (origin: string) => isAllowedDevOrigin(origin, "127.0.0.1:4381", ["*.example.com"]);
+      expect(isAllowed("https://a.example.com")).toBe(true);
+      expect(isAllowed("https://evil.example.com.attacker.test")).toBe(false);
+      expect(isAllowed("ftp://a.example.com")).toBe(false);
+      expect(isAllowed("javascript:alert(1)")).toBe(false);
     }
   }));
 
@@ -269,7 +303,7 @@ test("fuzz: form bodies and CSRF Origin / Sec-Fetch-Site enforcement", () =>
       await Bun.write(
         root + "/site.tsx",
         `export default {
-        pages: [{
+        visitor: null, pages: [{
           path: "/",
           meta: { title: "Form" },
           body: null,
@@ -337,7 +371,7 @@ test("fuzz: declarative rules (redirects, rewrites, headers) never emit CRLF, op
       redirects: [
         { from: "/go/*rest", to: "/:rest", status: 307 },
         { from: "/legacy/:slug", to: "/posts/:slug/", status: 301 },
-        { from: "/ext/:sub", to: "https://:sub.trusted.example/", status: 302 },
+        { from: "/ext/:sub", to: "https://trusted.example/:sub", status: 302 },
       ],
       rewrites: [
         { from: "/rw/*rest", to: "/internal/:rest" },
@@ -350,6 +384,8 @@ test("fuzz: declarative rules (redirects, rewrites, headers) never emit CRLF, op
     const prefixes = ["/go/", "/legacy/", "/ext/", "/rw/", "/proxy/", "/p/", "/h/"];
     const deadline = performance.now() + PER_TARGET_MS;
     let iters = 0;
+    let redirects = 0;
+    let tagged = 0;
 
     while (iters < 200 || performance.now() < deadline) {
       iters++;
@@ -360,24 +396,66 @@ test("fuzz: declarative rules (redirects, rewrites, headers) never emit CRLF, op
       const path = url.pathname;
       const req = new Request(url.href);
 
-      const redir = evaluateRedirects(compiled, req, url, path, "");
-      if (redir && redir.status >= 300 && redir.status < 400) {
-        const loc = redir.headers.get("location") ?? "";
+      const redir = evaluateRedirects(compiled, req, () => url, path, "");
+      if (redir instanceof Response && redir.status >= 300 && redir.status < 400) {
+        const loc = redir.headers.get("location")!;
+        redirects++;
         expect(/[\x00-\x1f\x7f]|%0[ad0]/i.test(loc)).toBe(false);
         expect(loc.startsWith("//")).toBe(false);
         expect(loc.startsWith("/\\")).toBe(false);
         expect(/^(?:javascript|data|vbscript|file):/i.test(loc)).toBe(false);
       }
 
-      const rw = evaluateRewrites(compiled, req, url, path);
+      const rw = evaluateRewrites(compiled, req, () => url, path);
       if (rw && rw.kind === "proxy") {
         expect(/^https?:$/.test(rw.url.protocol)).toBe(true);
         expect(rw.url.origin).toBe("https://api.internal");
       }
 
-      const hRes = applyHeaders(new Response("ok"), compiled, req, url, path);
+      const hRes = applyHeaders(new Response("ok"), compiled, req, () => url, path);
+      if (hRes.headers.has("x-tag")) tagged++;
       for (const [, v] of hRes.headers) {
         expect(/[\x00-\x1f\x7f]/.test(v)).toBe(false);
       }
     }
+    expect(redirects).toBeGreaterThan(0);
+    expect(tagged).toBeGreaterThan(0);
+  }));
+
+test("fuzz: a page has pictures exactly when a look for each whole address finds one, wherever the assets are", () =>
+  withSeed(() => {
+    const rand = createRng(SEED ^ 5);
+    const signs = ["data-avif", "data-remote", 'src="/_bloodjet/', 'src="./'];
+    const pieces = [
+      ...signs,
+      ...[
+        'src="',
+        "src='",
+        ' src="',
+        "/",
+        ".",
+        '"',
+        "=",
+        "<img ",
+        '<a href="',
+        "</p>",
+        "data-",
+        "avif",
+        "remote",
+        "é",
+        "_",
+      ],
+      ...["./", "../", "/_bloodjet/", "_bloodjet/", "bloodjet/", "/docs", "https://cdn.test", "a.png", "x".repeat(40)],
+    ];
+    const found = { yes: 0, no: 0 };
+    for (const publicAssetPrefix of ["/_bloodjet/", "/docs/_bloodjet/", "https://cdn.test/_bloodjet/", "/assets/"]) {
+      for (let i = 0; i < 4000; i++) {
+        const html = gen(rand, pieces, 9, "");
+        const expected = signs.some((sign) => html.includes(sign)) || hasAddressesToMove(html, publicAssetPrefix);
+        if (hasPictures(html, { publicAssetPrefix } as ResolvedConfig) !== expected)
+          throw new Error(`Assets at ${publicAssetPrefix}, expected ${expected} for ${JSON.stringify(html)}`);
+        found[expected ? "yes" : "no"]++;
+      }
+    }
+    expect(Math.min(found.yes, found.no)).toBeGreaterThan(1000);
   }));

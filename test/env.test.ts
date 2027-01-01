@@ -1,9 +1,9 @@
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { defineEnv, e, EnvValidationError, getSecrets, taint, type StandardSchemaV1 } from "../src/site/env";
-import { assertServerOnly, serverOnlyPlugin } from "../src/site/server-only";
+import { serverOnlyPlugin } from "../src/site/client-files";
 
 describe("bloodjet/env", () => {
   test("validates built-in e.* fields and Standard Schema v1 validators with strict types", () => {
@@ -63,9 +63,9 @@ describe("bloodjet/env", () => {
     }).toThrow(TypeError);
     expect(() => JSON.stringify(env)).toThrow(/Cannot serialize env/);
     const secs = getSecrets();
-    expect(secs).toContain("sk_live_fake_00112233");
     expect(secs).toContain("my_custom_signing_value_99");
-    expect(secs).toContain("pass_secret_99");
+    // A name or a value that looks like a secret says nothing. The author does.
+    expect(secs.join()).not.toMatch(/pass_secret_99|sk_live_fake/);
   });
 
   test("enforces PUBLIC_ boundary strictly, rejects forbidden keys and async validators, and never monkey-patches console", () => {
@@ -176,93 +176,36 @@ describe("bloodjet/env", () => {
     }
   });
 
-  test("classifies 33 ordinary OSS .env.example settings as NON-secret (zero false alarms) while classifying real secrets, HTML-escaped, short (<8 warn), and uppercase forms", () => {
-    // Reset secret registry for clean false-alarm verification
+  test("only what the site declares is a secret, in every form that a page can show it", () => {
     delete (globalThis as Record<symbol, unknown>)[Symbol.for("bloodjet.secrets")];
-
-    const ordinary: Record<string, string> = {
-      APP_URL: "https://acme-shop.com",
-      SITE_URL: "https://acme-shop.com",
-      NEXTAUTH_URL: "https://acme-shop.com",
-      BASE_URL: "https://acme-shop.com",
-      API_URL: "https://api.acme-shop.com",
-      EMAIL_FROM: "hello@acme-shop.com",
-      SMTP_FROM: "noreply@acme-shop.com",
-      SMTP_HOST: "smtp.postmarkapp.com",
-      SMTP_USER: "postmark-sender",
-      AWS_REGION: "us-east-1",
-      AWS_DEFAULT_REGION: "eu-west-1",
-      S3_PREFIX: "uploads/v1",
-      REDIS_PORT: "6379",
-      S3_BUCKET: "acme-uploads-prod",
-      S3_ENDPOINT: "https://s3.us-east-1.amazonaws.com",
-      DB_NAME: "postgres",
-      DB_HOST: "db.internal.local",
-      DB_USER: "app_readonly",
-      POSTGRES_DB: "myapp_prod",
-      POSTGRES_USER: "postgres",
-      REDIS_HOST: "redis.internal",
-      SITE_NAME: "Acme Shop",
-      APP_NAME: "Acme Shop",
-      NODE_ENV: "production",
-      LOG_LEVEL: "info",
-      TZ: "America/New_York",
-      DEFAULT_LOCALE: "en-US",
-      CORS_ORIGIN: "https://acme-shop.com",
-      SENTRY_ORG: "acme-corp",
-      SENTRY_PROJECT: "web-frontend",
-      GITHUB_CLIENT_ID: "Iv1.8a61f9b3a7aba766",
-      GOOGLE_CLIENT_ID: "1234567890-abc.apps.googleusercontent.com",
-      STRIPE_PRICE_ID: "price_1Nxyz12345",
-      TURNSTILE_SITE_KEY: "0x4AAAAAAA_site_key",
-      STRIPE_PUBLISHABLE_KEY: "pk_live_1234567890abcdef",
-      OPT_OUT_KEY: "explicitly-non-secret-key",
+    const source = {
+      API_KEY: "sk_live_abc123456789",
+      DATABASE_URL: "postgres://app:hunter2secret@db.internal/app",
+      QUOTED: 'k&y<9"zz12345',
+      SHORT: "xyz789",
+      LETTERS: "custom_explicit_secret_77",
     };
-    const serverSchemas: Record<string, StandardSchemaV1> = {};
-    for (const k of Object.keys(ordinary)) {
-      serverSchemas[k] = k === "OPT_OUT_KEY" ? e.string({ secret: false }) : e.string();
-    }
-    defineEnv({ server: serverSchemas, source: ordinary });
+    using warn = spyOn(console, "warn").mockImplementation(() => {});
+    const { API_KEY, DATABASE_URL, ...declared } = source;
+    defineEnv({ server: { API_KEY: e.string(), DATABASE_URL: e.url() }, source });
     expect(getSecrets()).toEqual([]);
+    const server = Object.fromEntries(Object.keys(declared).map((name) => [name, e.string({ secret: true })]));
+    defineEnv({ server, source });
 
-    // Now test real secrets: HTML chars, short secret warning, uppercase, provider prefix, e.secret(), and taint()
-    const warnings: string[] = [];
-    const origWarn = console.warn;
-    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
-    try {
-      defineEnv({
-        server: {
-          API_KEY: e.string(),
-          SHORT_KEY: e.string(),
-          PROVIDER_VAL: e.string(),
-          EXPLICIT_SECRET: e.secret(),
-        },
-        source: {
-          API_KEY: 'k&y<9"zz12345',
-          SHORT_KEY: "abc123",
-          PROVIDER_VAL: "sk_live_abc123456789",
-          EXPLICIT_SECRET: "custom_explicit_secret_77",
-        },
-      });
-    } finally {
-      console.warn = origWarn;
-    }
-
-    expect(warnings.some((w) => w.includes("SHORT_KEY") && w.includes("6 chars"))).toBe(true);
-    const guard = (globalThis as Record<symbol, { find(s: string): string | undefined; redact(s: string): string }>)[
+    expect(warn.mock.calls.join()).toContain('"SHORT" (6 chars)');
+    const guard = (globalThis as Record<symbol, { find(s: string): string | undefined }>)[
       Symbol.for("bloodjet.secrets")
     ];
     // Text-node HTML escaping (quotes stay literal) & attribute escaping (quotes -> &quot;)
-    expect(guard.find(`<main>k&amp;y&lt;9"zz12345</main>`)).toBe("API_KEY");
-    expect(guard.find(`<i title="k&amp;y&lt;9&quot;zz12345"/>`)).toBe("API_KEY");
-    // Short 6-char secret still caught
-    expect(guard.find(`<p>abc123</p>`)).toBe("SHORT_KEY");
-    // Uppercase transform & provider prefix caught
-    expect(guard.find("SK_LIVE_ABC123456789")).toBe("PROVIDER_VAL");
-    expect(guard.find("custom_explicit_secret_77")).toBe("EXPLICIT_SECRET");
+    expect(guard.find(`<main>k&amp;y&lt;9"zz12345</main>`)).toBe("QUOTED");
+    expect(guard.find(`<i title="k&amp;y&lt;9&quot;zz12345"/>`)).toBe("QUOTED");
+    expect(guard.find(`<p>xyz789</p>`)).toBe("SHORT");
+    expect(guard.find("CUSTOM_EXPLICIT_SECRET_77")).toBe("LETTERS");
+    expect(guard.find(`${API_KEY} ${DATABASE_URL}`)).toBeUndefined();
 
     taint("FAKE_TAINT_B_日本語_🔐");
     expect(guard.find(encodeURIComponent("FAKE_TAINT_B_日本語_🔐"))).toBe("secret");
+    expect(() => e.string({ secret: false } as never)).toThrow(/remove `secret: false`/);
   });
 
   test("supports *_FILE (server only), rejects public embedding a server secret, and skipServerValidation keeps PUBLIC_* + defaults", () => {
@@ -288,7 +231,7 @@ describe("bloodjet/env", () => {
 
     expect(() =>
       defineEnv({
-        server: { STRIPE_SECRET: e.string() },
+        server: { STRIPE_SECRET: e.secret() },
         public: { PUBLIC_CONFIG: e.string() },
         source: {
           STRIPE_SECRET: "sk_live_EMBEDDED_7766",
@@ -319,17 +262,20 @@ describe("bloodjet/env", () => {
 });
 
 describe("bloodjet/server-only", () => {
-  test("runtime guard passes on Bun server and throws when process.browser is true", () => {
-    expect(() => assertServerOnly()).not.toThrow();
-    const proc = process as { browser?: boolean };
-    const prev = proc.browser;
-    try {
-      proc.browser = true;
-      expect(() => assertServerOnly()).toThrow(/Server-only/);
-    } finally {
-      if (prev === undefined) delete proc.browser;
-      else proc.browser = prev;
-    }
+  test("the import publishes no names, works on a server and throws in a browser", async () => {
+    expect(Object.keys(await import("bloodjet/server-only"))).toEqual([]);
+    const file = resolve(import.meta.dir, "../src/site/server-only.ts");
+    const importIn = async (setup: string) => {
+      const run = Bun.spawn([process.execPath, "-e", `${setup}; await import(${JSON.stringify(file)})`], {
+        stderr: "pipe",
+      });
+      const [errors, code] = await Promise.all([new Response(run.stderr).text(), run.exited]);
+      return { errors, code };
+    };
+    const [onServer, inBrowser] = await Promise.all([importIn(""), importIn("process.browser = true")]);
+    expect(onServer).toEqual({ errors: "", code: 0 });
+    expect(inBrowser.errors).toContain("Server-only in browser");
+    expect(inBrowser.code).toBe(1);
   });
 
   test("serverOnlyPlugin blocks direct, multi-hop, barrel re-export, dynamic, JSON, dir-index, and bloodjet/env imports while allowing import type and clean islands", async () => {
@@ -364,6 +310,7 @@ describe("bloodjet/server-only", () => {
           entrypoints: [entry],
           target: "browser",
           minify: true,
+          metafile: true,
           plugins: [serverOnlyPlugin(root)],
           throw: false,
         });
@@ -412,6 +359,7 @@ describe("bloodjet/server-only", () => {
         resolves.push({ filter: opts.filter, cb }),
       onLoad: (opts: { filter: RegExp }, cb: (args: { path: string }) => unknown) =>
         loads.push({ filter: opts.filter, cb }),
+      onEnd() {},
     } as never);
     const runResolve = (path: string, importer: string) => {
       for (const h of resolves) if (h.filter.test(path)) h.cb({ path, importer });
@@ -434,6 +382,136 @@ describe("bloodjet/server-only", () => {
       runResolve(".\\server\\internal.ts", "C:\\app\\site\\node_modules\\third-party\\index.ts"),
     ).not.toThrow();
     expect(() => runLoad("C:\\app\\site\\node_modules\\third-party\\server\\index.ts")).not.toThrow();
+    expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\client\\forms-client.ts")).not.toThrow();
+    expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\build\\deploy.ts")).toThrow(/Server-only/);
+    expect(() => runLoad("C:\\app\\site\\node_modules\\bloodjet\\src\\batteries\\realtime-dom.client.ts")).toThrow(
+      /Server-only/,
+    );
+  });
+
+  test("a browser bundle that can't be checked for code of the server is refused", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bj-unchecked-"));
+    const entry = join(root, "island.tsx");
+    writeFileSync(entry, `import { Image, personal } from "bloodjet";\nconsole.log(Image, personal);\n`);
+    const built = (metafile: boolean, plugins: Bun.BunPlugin[] = []) =>
+      Bun.build({ entrypoints: [entry], target: "browser", metafile, plugins: [...plugins, serverOnlyPlugin(root)] });
+    try {
+      await expect(built(true)).rejects.toThrow(/personal\(\) of bloodjet/);
+      await expect(built(false)).rejects.toThrow("can't check it for code of the server: it has no metafile");
+      // As if Bun named an output in another way than its metafile does.
+      const ends: ((result: Bun.BuildOutput) => unknown)[] = [];
+      serverOnlyPlugin(root).setup({ onResolve() {}, onLoad() {}, onEnd: (end: never) => ends.push(end) } as never);
+      const metafile = {
+        inputs: {},
+        outputs: { "./a.js": { inputs: { "bloodjet-for:/island.tsx": { bytesInOutput: 9 } } } },
+      };
+      const result = { success: true, logs: [], outputs: [], metafile } as unknown as Bun.BuildOutput;
+      for (const end of ends) await expect(end(result)).rejects.toThrow("it has no text for ./a.js");
+      expect(ends).toHaveLength(1);
+      writeFileSync(entry, "const broken = ;");
+      await expect(built(false)).rejects.toThrow(/Bundle failed|Unexpected/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("exact realpath allowlist blocks symlinks, query strings, and non-allowlisted Bloodjet modules while allowing client entrypoints", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bj-bundle-allow-"));
+    const bjSrc = resolve(import.meta.dir, "../src");
+    try {
+      mkdirSync(join(root, "src/server"), { recursive: true });
+      writeFileSync(join(root, "src/server/secret.ts"), `export const DB_SECRET = "SUPER_SECRET_123";\n`);
+      symlinkSync(join(root, "src/server/secret.ts"), join(root, "src/public-link.ts"));
+      symlinkSync(join(bjSrc, "site/env.ts"), join(root, "src/env-link.ts"));
+      symlinkSync(join(bjSrc, "build/deploy.ts"), join(root, "src/deploy-link.ts"));
+
+      const buildOne = async (name: string, code: string) => {
+        const entry = join(root, name);
+        writeFileSync(entry, code);
+        return Bun.build({
+          entrypoints: [entry],
+          target: "browser",
+          metafile: true,
+          plugins: [serverOnlyPlugin(root)],
+          throw: false,
+        });
+      };
+
+      const blocked: [string, string][] = [
+        ["symlink-user-server.ts", `import { DB_SECRET } from "./src/public-link.ts"; console.log(DB_SECRET);`],
+        ["symlink-bj-env.ts", `import * as e from "./src/env-link.ts"; console.log(e);`],
+        ["symlink-bj-deploy.ts", `import * as d from "./src/deploy-link.ts"; console.log(d);`],
+        ["query-bj-env.ts", `import * as e from ${JSON.stringify(join(bjSrc, "site/env.ts?v=1"))}; console.log(e);`],
+        ["query-user-server.ts", `import { DB_SECRET } from "./src/server/secret.ts?x=1"; console.log(DB_SECRET);`],
+        [
+          "direct-bj-deploy.ts",
+          `import * as d from ${JSON.stringify(join(bjSrc, "build/deploy.ts"))}; console.log(d);`,
+        ],
+        [
+          "direct-bj-origin.ts",
+          `import * as o from ${JSON.stringify(join(bjSrc, "routing/origin.ts"))}; console.log(o);`,
+        ],
+        [
+          "direct-bj-outbound.ts",
+          `import * as o from ${JSON.stringify(join(bjSrc, "core/outbound.ts"))}; console.log(o);`,
+        ],
+        [
+          "direct-bj-session.ts",
+          `import * as s from ${JSON.stringify(join(bjSrc, "batteries/session.ts"))}; console.log(s);`,
+        ],
+        [
+          "direct-bj-rt-dom.ts",
+          `import * as r from ${JSON.stringify(join(bjSrc, "batteries/realtime-dom.client.ts"))}; console.log(r);`,
+        ],
+        ["spec-deploy.ts", `import * as d from "bloodjet/deploy"; console.log(d);`],
+        ["spec-session.ts", `import * as s from "bloodjet/session"; console.log(s);`],
+        ["spec-forms.ts", `import * as f from "bloodjet/forms"; console.log(f);`],
+        ["spec-mcp.ts", `import * as m from "bloodjet/mcp"; console.log(m);`],
+        ["spec-og.ts", `import * as o from "bloodjet/og"; console.log(o);`],
+      ];
+      for (const [name, code] of blocked) {
+        const res = await buildOne(name, code);
+        expect(res.success, `${name} must be refused`).toBe(false);
+        expect(res.outputs.length).toBe(0);
+      }
+
+      const allowed: [string, string][] = [
+        [
+          "ok-forms-client.ts",
+          `import { callAction } from ${JSON.stringify(join(bjSrc, "client/forms-client.ts"))}; console.log(callAction);`,
+        ],
+        [
+          "ok-prefetch.ts",
+          `import { onIntent } from ${JSON.stringify(join(bjSrc, "client/prefetch.ts"))}; console.log(onIntent);`,
+        ],
+        [
+          "ok-uploads-client.ts",
+          `import { uploadFile } from ${JSON.stringify(join(bjSrc, "batteries/uploads.client.ts"))}; console.log(uploadFile);`,
+        ],
+        [
+          "ok-vitals-client.ts",
+          `import { reportBrowser } from ${JSON.stringify(join(bjSrc, "batteries/vitals.client.ts"))}; console.log(reportBrowser);`,
+        ],
+        [
+          "ok-nav.ts",
+          `import { usePathname } from ${JSON.stringify(join(bjSrc, "render/navigation.tsx"))}; console.log(usePathname);`,
+        ],
+        [
+          "ok-index.ts",
+          `import { Image, ErrorBoundary, href } from "bloodjet"; console.log(Image, ErrorBoundary, href);`,
+        ],
+        [
+          "ok-i18n.ts",
+          `import { createTranslator } from ${JSON.stringify(join(bjSrc, "batteries/i18n.ts"))}; console.log(createTranslator);`,
+        ],
+      ];
+      for (const [name, code] of allowed) {
+        const res = await buildOne(name, code);
+        expect(res.success, `${name} must succeed: ${res.logs.map((l) => l.message).join("; ")}`).toBe(true);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -453,6 +531,22 @@ function makeTmpSite(files: Record<string, string>) {
     writeFileSync(full, content);
   }
   return dir;
+}
+
+/** The page at an address and every file of the site that it, or one of its files, names. */
+async function filesOfPage(page: URL) {
+  const seen = new Map<string, string>();
+  const queue = [page.pathname];
+  while (queue.length) {
+    const path = queue.pop()!;
+    if (seen.has(path)) continue;
+    const answer = await fetch(new URL(path, page));
+    const text = answer.ok ? await answer.text() : "";
+    seen.set(path, text);
+    for (const [, name] of text.matchAll(/["'(]((?:\/_bloodjet\/|\.\/)[^"'()\s]+)["')]/g))
+      queue.push(new URL(name!, new URL("/_bloodjet/", page)).pathname);
+  }
+  return seen;
 }
 
 function collectFiles(dir: string): [string, string][] {
@@ -513,7 +607,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
             /** @jsxImportSource preact */
             import type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
             import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};
-            const env = defineEnv({ server: { API_KEY: e.string() }, source: { API_KEY: ${JSON.stringify(secretVal)} } });
+            const env = defineEnv({ server: { API_KEY: e.secret() }, source: { API_KEY: ${JSON.stringify(secretVal)} } });
             export default { env, pages: [{ path: "/", body: <main>${jsx}</main> }] } satisfies Site;
           `,
         });
@@ -544,18 +638,18 @@ describe("end-to-end secret boundary & leak prevention", () => {
     process.env.PUBLIC_API_URL = "https://public.bloodjet.test";
 
     const dir = makeTmpSite({
-      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { STRIPE_SECRET: e.string(), DATABASE_URL: e.url() }, public: { PUBLIC_APP_NAME: e.string(), PUBLIC_API_URL: e.url() } });`,
+      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { STRIPE_SECRET: e.secret(), DATABASE_URL: e.url({ secret: true }) }, public: { PUBLIC_APP_NAME: e.string(), PUBLIC_API_URL: e.url() } });`,
       "db.server.ts": `import ${JSON.stringify(join(ROOT_SRC, "site/server-only.ts"))}; export const dbSecret = "FAKE_SERVER_FILE_SECRET_111"; export function status() { return "ok"; }`,
       "server/vault.json": JSON.stringify({ key: "FAKE_SERVER_JSON_SECRET_222" }),
       "widget.tsx": `
         /** @jsxImportSource preact */
-        import { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
+        "use client";
         // FAKE_COMMENT_SECRET_888
         function Widget({ label }: { label: string }) {
           const check = () => [process.env.STRIPE_SECRET, process.env.UNDECLARED_SECRET];
           return <button data-app={process.env.PUBLIC_APP_NAME} data-api={import.meta.env.PUBLIC_API_URL} onClick={check}>{label}</button>;
         }
-        export default island(import.meta, Widget, "load");
+        export const hydrate = "load"; export default Widget;
       `,
       "api/status.ts": `import { env } from "../env"; import { status } from "../db.server"; import vault from "../server/vault.json"; export function GET() { return Response.json({ ok: status() === "ok" && env.STRIPE_SECRET.length > 0 && vault.key.length > 0, app: env.PUBLIC_APP_NAME }); }`,
       "site.tsx": `
@@ -564,7 +658,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         import { env } from "./env"; import { status } from "./db.server"; import Widget from "./widget";
         export default {
           env, origin: "https://demo.bloodjet.test", meta: { title: "Env Demo", description: "Env boundary demo" },
-          pages: [
+          visitor: null, pages: [
             { path: "/", body: <main><h1>{env.PUBLIC_APP_NAME}</h1><Widget label="Click" /></main> },
             { path: "/live/", body: <main><Widget label="Fallback" /></main>, render() { return <main><h1>Live {status()}</h1><Widget label={env.PUBLIC_APP_NAME} /></main>; } },
           ],
@@ -634,7 +728,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
           "hop3.ts": `import ${JSON.stringify(join(ROOT_SRC, "site/server-only.ts"))}; export const k = "FAKE_HOP_SECRET_333";`,
           "hop2.ts": `export { k } from "./hop3";`,
           "hop1.ts": `export * from "./hop2";`,
-          "island.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { k } from "./hop1";\nexport default island(import.meta, () => <span>{k}</span>);`,
+          "island.tsx": `/** @jsxImportSource preact */\n"use client";\nimport { k } from "./hop1";\nexport default () => <span>{k}</span>;`,
         },
       ],
       [
@@ -642,28 +736,28 @@ describe("end-to-end secret boundary & leak prevention", () => {
         {
           "secret.server.ts": `export const s = "FAKE_BARREL_SECRET_444";`,
           "barrel.ts": `export * from "./secret.server"; export const ok = "hi";`,
-          "island.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { ok } from "./barrel";\nexport default island(import.meta, () => <span>{ok}</span>);`,
+          "island.tsx": `/** @jsxImportSource preact */\n"use client";\nimport { ok } from "./barrel";\nexport default () => <span>{ok}</span>;`,
         },
       ],
       [
         "json-secret",
         {
           "secrets.server.json": JSON.stringify({ key: "FAKE_JSON_SECRET_555" }),
-          "island.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport s from "./secrets.server.json";\nexport default island(import.meta, () => <span>{s.key}</span>);`,
+          "island.tsx": `/** @jsxImportSource preact */\n"use client";\nimport s from "./secrets.server.json";\nexport default () => <span>{s.key}</span>;`,
         },
       ],
       [
         "dynamic-import",
         {
           "db.server.ts": `export const s = "FAKE_DYN_SECRET_666";`,
-          "island.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nexport default island(import.meta, () => <button onClick={() => void import("./db.server")}>go</button>);`,
+          "island.tsx": `/** @jsxImportSource preact */\n"use client";\nexport default () => <button onClick={() => void import("./db.server")}>go</button>;`,
         },
       ],
       [
         "import-env",
         {
           "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { S: e.secret() }, source: { S: "FAKE_ENV_IMPORT_777" } });`,
-          "island.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { env } from "./env";\nexport default island(import.meta, () => <span>{String(Boolean(env))}</span>);`,
+          "island.tsx": `/** @jsxImportSource preact */\n"use client";\nimport { env } from "./env";\nexport default () => <span>{String(Boolean(env))}</span>;`,
         },
       ],
     ];
@@ -673,7 +767,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         "site.tsx": `/** @jsxImportSource preact */\nimport type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport Island from "./island";\nexport default { pages: [{ path: "/", body: <Island /> }] } satisfies Site;`,
       });
       try {
-        await expect(compile(dir), label).rejects.toThrow();
+        await expect(compile(dir), label).rejects.toThrow(/Server-only ".+" cannot be imported in a browser bundle/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -684,28 +778,31 @@ describe("end-to-end secret boundary & leak prevention", () => {
     const SECRET = "FAKE_PROP_SECRET_99887766",
       DB_PW = "FAKE_DB_PW_55443322",
       TAINTED = "FAKE_TAINT_TOKEN_11223344";
-    const propExprs: [string, string][] = [
-      ["direct", `env.API_SECRET`],
-      ["interpolated", "`Bearer ${env.API_SECRET}`"],
-      ["base64", `Buffer.from(env.API_SECRET).toString("base64")`],
-      ["url-encoded", "`https://evil.test/?k=${encodeURIComponent(env.API_SECRET)}`"],
-      ["uint8array", `new TextEncoder().encode(env.API_SECRET)`],
-      ["url-obj", `new URL(env.DATABASE_URL)`],
-      ["url-password", `new URL(env.DATABASE_URL).password`],
-      ["whole-env", `env as any`],
-      ["spread-env", `{ ...env } as any`],
-      ["process-env", `process.env as any`],
-      ["tainted-token", `taintedToken`],
+    const propExprs: [label: string, expression: string, refusedFor: string][] = [
+      ["direct", `env.API_SECRET`, `props contain server secret "API_SECRET"`],
+      ["interpolated", "`Bearer ${env.API_SECRET}`", `props contain server secret "API_SECRET"`],
+      ["base64", `Buffer.from(env.API_SECRET).toString("base64")`, `props contain server secret "API_SECRET"`],
+      [
+        "url-encoded",
+        "`https://evil.test/?k=${encodeURIComponent(env.API_SECRET)}`",
+        `props contain server secret "API_SECRET"`,
+      ],
+      ["uint8array", `new TextEncoder().encode(env.API_SECRET)`, `props contain server secret "API_SECRET"`],
+      ["url-obj", `new URL(env.DATABASE_URL)`, `props contain server secret "DATABASE_URL"`],
+      ["whole-env", `env as any`, "cannot pass env"],
+      ["spread-env", `{ ...env } as any`, `props contain server secret "DATABASE_URL"`],
+      ["process-env", `process.env as any`, "cannot pass env"],
+      ["tainted-token", `taintedToken`, `props contain server secret "DB_TOKEN"`],
     ];
-    for (const [label, expr] of propExprs) {
+    for (const [label, expr, refusedFor] of propExprs) {
       const dir = makeTmpSite({
-        "widget.tsx": `/** @jsxImportSource preact */\nimport { island } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nexport default island(import.meta, ({ v }: { v: unknown }) => <span>{String(v)}</span>);`,
+        "widget.tsx": `/** @jsxImportSource preact */\n"use client";\nexport default ({ v }: { v: unknown }) => <span>{String(v)}</span>;`,
         "site.tsx": `
           /** @jsxImportSource preact */
           import type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
           import { defineEnv, e, taint } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};
           import Widget from "./widget";
-          const env = defineEnv({ server: { API_SECRET: e.string(), DATABASE_URL: e.url() }, source: { API_SECRET: ${JSON.stringify(SECRET)}, DATABASE_URL: "postgres://u:${DB_PW}@db.internal/app" } });
+          const env = defineEnv({ server: { API_SECRET: e.secret(), DATABASE_URL: e.url({ secret: true }) }, source: { API_SECRET: ${JSON.stringify(SECRET)}, DATABASE_URL: "postgres://u:${DB_PW}@db.internal/app" } });
           const taintedToken = ${JSON.stringify(TAINTED)};
           taint(taintedToken, "DB_TOKEN");
           export default { env, pages: [{ path: "/", body: <Widget v={${expr}} /> }] } satisfies Site;
@@ -720,6 +817,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         }
         expect(caught, label).toBeInstanceOf(Error);
         const msg = (caught as Error).message;
+        expect(msg, label).toContain(refusedFor);
         expect(msg).not.toContain(SECRET);
         expect(msg).not.toContain(DB_PW);
         expect(msg).not.toContain(TAINTED);
@@ -728,32 +826,97 @@ describe("end-to-end secret boundary & leak prevention", () => {
       }
     }
 
-    const staticDir = makeTmpSite({
-      "public/leak.json": JSON.stringify({ oops: SECRET }),
-      "site.tsx": `/** @jsxImportSource preact */\nimport type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};\nconst env = defineEnv({ server: { API_SECRET: e.string() }, source: { API_SECRET: ${JSON.stringify(SECRET)} } });\nexport default { env, pages: [{ path: "/", body: <p>ok</p> }] } satisfies Site;`,
-    });
-    try {
-      await expect(compile(staticDir)).rejects.toThrow(/Build blocked.*leak\.json/);
-    } finally {
-      rmSync(staticDir, { recursive: true, force: true });
+    for (const [file, content] of [
+      ["leak.json", JSON.stringify({ oops: SECRET })],
+      ["leak.svg", `<svg xmlns="http://www.w3.org/2000/svg"><desc>${SECRET}</desc></svg>`],
+      [".well-known/leak", SECRET],
+    ] as const) {
+      const staticDir = makeTmpSite({
+        [`public/${file}`]: content,
+        "site.tsx": `/** @jsxImportSource preact */\nimport type { Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};\nimport { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))};\nconst env = defineEnv({ server: { API_SECRET: e.secret() }, source: { API_SECRET: ${JSON.stringify(SECRET)} } });\nexport default { env, pages: [{ path: "/", body: <p>ok</p> }] } satisfies Site;`,
+      });
+      try {
+        await expect(compile(staticDir)).rejects.toThrow(new RegExp(`Build blocked.*"/${RegExp.escape(file)}"`));
+      } finally {
+        rmSync(staticDir, { recursive: true, force: true });
+      }
     }
   });
 
-  test("redacts secrets from thrown errors (prod 500, dev HTML, dev WS, dev MCP, Defer, API, logs) and dev-only live HTML leak check", async () => {
+  test("a secret in an error stays in the server's own log, and dev stops a page that shows one", async () => {
     const SECRET = "FAKE_THROW_SECRET_AABBCCDD",
       DB_PW = "FAKE_THROW_DBPW_EEFF0011";
     const dir = makeTmpSite({
-      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { API_SECRET: e.string(), DATABASE_URL: e.url() }, source: { API_SECRET: ${JSON.stringify(SECRET)}, DATABASE_URL: "postgres://u:${DB_PW}@db.internal/app" } });`,
+      "env.ts": `import { defineEnv, e } from ${JSON.stringify(join(ROOT_SRC, "site/env.ts"))}; export const env = defineEnv({ server: { API_SECRET: e.secret(), ODD: e.secret(), PIN: e.secret(), DATABASE_URL: e.url({ secret: true }) }, source: { API_SECRET: ${JSON.stringify(SECRET)}, ODD: "odd/${DB_PW}?#", PIN: "73914862", DATABASE_URL: "postgres://u:${DB_PW}@db.internal/app" } });`,
       "api/boom.ts": `import { env } from "../env"; export function GET() { throw new Error("API crashed " + env.API_SECRET); }`,
       "site.tsx": `
         /** @jsxImportSource preact */
-        import { Defer, type Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
+        import { Defer, ErrorBoundary, personal, type Site } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
         import { env } from "./env";
+        const secret = "at " + env.API_SECRET;
+        const errors = {
+          harmless: () => new Error("The shop is closed"),
+          message: () => new Error(secret),
+          text: () => secret,
+          cause: () => new Error("a", { cause: new Error("b", { cause: secret }) }),
+          many: () => new AggregateError([new Error("a"), new Error("b", { cause: new Error(secret) })], "c"),
+          property: () => Object.assign(new Error("a"), { query: { values: [secret] } }),
+          dom: () => new DOMException(secret, "DataError"),
+          address: () => new URL("postgres://admin:" + env.API_SECRET + "@db.internal/app"),
+          escaped: () => new URL("postgres://admin:" + encodeURIComponent(env.ODD) + "@db.internal/app"),
+          addressAsCause: () => new Error("a", { cause: errors.address() }),
+          ownText: () => ({ toString: () => secret }),
+          ownClass: () => new Error("a", { cause: new (class Query { values = [secret]; })() }),
+          headers: () => new Error("a", { cause: new Headers({ authorization: "Bearer " + env.API_SECRET }) }),
+          bare: () => Object.assign(Object.create(null), { secret }),
+          number: () => Object.assign(new Error("a"), { pin: Number(env.PIN) }),
+          name: () => Object.assign(new Error("a"), { limits: { [env.API_SECRET]: 5 } }),
+          longClass: () => new Error("a", { cause: new (class Query { values = [...Array(200).fill("x"), secret]; })() }),
+          longMap: () => new Error("a", { cause: new Map([...Array(200).keys(), secret].map((key) => [key, 1])) }),
+          bytes: () => new Error("a", { cause: new TextEncoder().encode(secret) }),
+          ownJson: () => new Error("a", { cause: new (class Client { #key = secret; toJSON() { return { key: this.#key }; } })() }),
+          errorJson: () => new (class Failed extends Error { #key = secret; toJSON() { return { key: this.#key }; } })("a"),
+          ownInspect: () => new (class Failed extends Error { #key = secret; [Bun.inspect.custom]() { return this.#key; } })("a"),
+          ownGetter: () => new (class Failed extends Error { #key = secret; get token() { return this.#key; } })("a"),
+          inheritedGetter: () => new (class Late extends (class Failed extends Error { #key = secret; get token() { return this.#key; } }) {})("a"),
+          getterInField: () => Object.assign(new Error("a"), { client: new (class Client { #key = secret; get token() { return this.#key; } })() }),
+          // Nobody can say what is in these.
+          throws: () => Object.defineProperty(new Error("a"), "query", { enumerable: true, get() { throw new Error("no"); } }),
+          throwsJson: () => Object.assign(new Error("a"), { toJSON() { throw new Error("no"); } }),
+          endless: () => Object.defineProperty(new Error("a"), "next", { enumerable: true, get: () => errors.endless() }),
+          endlessJson: () => { const more = () => ({ toJSON: more }); return Object.assign(new Error("a"), { more: more() }); },
+          huge: () => Object.assign(new Error("a"), { rows: Array.from({ length: 1e6 }, (_, i) => i) }),
+          // All of these can be read to the end.
+          circle: () => { const error = new Error("The shop is closed"); return Object.assign(error, { self: [error] }); },
+          rich: () => Object.assign(new Error("The shop is closed"), { at: new Date(0), list: new Set([1]), rows: Array(500).fill({ a: 1n }), ask: () => 5 }),
+          getters: () => Object.assign(new (class Failed extends Error { get code() { return 5; } ask() { return secret; } })("The shop is closed"), { list: new (class Rows extends Map { get first() { return 1; } })() }),
+          ownMessage: () => Object.defineProperty(new Error(), "message", { get: () => "The shop is closed" }),
+        };
+        const fail = (kind) => { throw errors[kind](); };
+        const Show = ({ error }) => {
+          const json = (value) => { try { return JSON.stringify(value); } catch { return ""; } };
+          return <pre>{Bun.inspect(error, { depth: 9 })}{error.message}{error.token}{error.client?.token}{json(error)}{json(error.cause)}</pre>;
+        };
+        const show = (error) => <Show error={error} />;
+        const Fail = ({ kind }) => fail(kind);
+        const Part = personal("part", async ({ kind }) => fail(kind), { error: show });
+        const Late = personal("late", async () => <p>{env.API_SECRET}</p>);
+        const places = {
+          page: { error: Show, render: ({ params }) => fail(params.kind) },
+          loading: { error: Show, loading: <p>wait</p>, render: async ({ params }) => fail(params.kind) },
+          defer: { render: ({ params }) => <Defer error={show}>{async () => fail(params.kind)}</Defer> },
+          personal: { render: ({ params }) => <Part kind={params.kind} /> },
+          boundary: { render: ({ params }) => <ErrorBoundary fallback={show}><Fail kind={params.kind} /></ErrorBoundary> },
+        };
         export default {
           env,
-          pages: [
+          visitor: null, pages: [
+            ...Object.entries(places).map(([place, page]) => ({ path: "/" + place + "/[kind]/", ...page })),
+            { path: "/shows/defer/", render: () => <Defer fallback={<p>wait</p>}>{async () => <p>{env.API_SECRET}</p>}</Defer> },
+            { path: "/shows/personal/", render: () => <Late fallback={<p>wait</p>} /> },
             { path: "/", body: <h1>Home</h1> },
             { path: "/500", body: <h1>Custom 500</h1> },
+            { path: "/shown/", error: ({ error }) => <p>Failed: {error.message}</p>, body: <p>fallback</p>, render() { throw new Error("Shown " + env.API_SECRET); } },
             { path: "/boom/", body: <p>fallback</p>, render() { throw new Error("Render crashed: " + env.DATABASE_URL + " " + env.API_SECRET); } },
             { path: "/oops/", body: <p>fallback</p>, render() { return <main><p>{env.API_SECRET}</p></main>; } },
             { path: "/defer-boom/", body: <p>fallback</p>, render() { return <main><Defer fallback={<p>wait</p>} error={<p>safe error</p>}>{async () => { throw new Error("Defer " + env.API_SECRET); }}</Defer></main>; } },
@@ -761,9 +924,7 @@ describe("end-to-end secret boundary & leak prevention", () => {
         } satisfies Site;
       `,
     });
-    const origError = console.error;
-    const logs: string[] = [];
-    console.error = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    using printed = spyOn(console, "error").mockImplementation(() => {});
     try {
       await publish(dir, { json: true });
       const prod = await start(dir, 0);
@@ -774,52 +935,154 @@ describe("end-to-end secret boundary & leak prevention", () => {
         expect(t1).toContain("Custom 500");
         expect(t1).not.toContain(SECRET);
         expect(t1).not.toContain(DB_PW);
-        expect((await fetch(new URL("/api/boom", prod.url))).status).toBe(500);
+        const api = await fetch(new URL("/api/boom", prod.url));
+        expect([api.status, (await api.text()).includes(SECRET)]).toEqual([500, false]);
+        expect(await (await fetch(new URL("/shown/", prod.url))).text()).toContain("Failed: Internal Server Error");
+        for (const place of ["page", "loading", "defer", "personal", "boundary"]) {
+          const show = async (kind: string) => (await fetch(new URL(`/${place}/${kind}/`, prod.url))).text();
+          for (const kind of ["harmless", "circle", "rich", "getters", "ownMessage"])
+            expect(await show(kind), `${place} ${kind}`).toContain("The shop is closed");
+          for (const kind of [
+            ...["message", "text", "cause", "many", "property", "dom", "address", "escaped", "addressAsCause"],
+            ...["ownText", "ownClass", "headers", "bare", "number", "name", "longClass", "longMap", "bytes", "ownJson"],
+            ...["errorJson", "ownInspect", "throws", "throwsJson", "endless", "endlessJson", "huge"],
+            ...["ownGetter", "inheritedGetter", "getterInField"],
+          ]) {
+            const shown = await show(kind);
+            expect(shown, `${place} ${kind}`).toContain("Internal Server Error");
+            expect(shown, `${place} ${kind}`).not.toContain(SECRET);
+            expect(shown, `${place} ${kind}`).not.toContain(DB_PW);
+            expect(shown, `${place} ${kind}`).not.toContain("73914862");
+          }
+        }
         const t3 = await (await fetch(new URL("/defer-boom/", prod.url))).text();
         expect(t3).toContain("safe error");
         expect(t3).not.toContain(SECRET);
+        expect(printed.mock.calls.join("\n")).toContain(`API crashed ${SECRET}`);
       } finally {
         await prod.stop(true);
       }
 
       const devSrv = dev(dir, 0);
       try {
-        const dt1 = await (await fetch(new URL("/boom/", devSrv.url))).text();
-        expect(dt1).toContain("[REDACTED]");
-        expect(dt1).not.toContain(SECRET);
-        expect(dt1).not.toContain(DB_PW);
-
         const rOops = await fetch(new URL("/oops/", devSrv.url));
         expect(rOops.status).toBe(500);
         const oopsBody = await rOops.text();
         expect(oopsBody).toContain("API_SECRET");
         expect(oopsBody).toContain("production skips live HTML body scans");
         expect(oopsBody).not.toContain(SECRET);
-
-        const mcpText = await (
-          await fetch(new URL("/_bloodjet/mcp", devSrv.url), {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/call",
-              params: { name: "get_errors", arguments: {} },
-            }),
-          })
-        ).text();
-        expect(mcpText).not.toContain(SECRET);
-        expect(mcpText).not.toContain(DB_PW);
+        for (const place of ["defer", "personal"]) {
+          printed.mockClear();
+          expect(await (await fetch(new URL(`/shows/${place}/`, devSrv.url))).text(), place).not.toContain(SECRET);
+          expect(printed.mock.calls.join("\n"), place).toContain('rendered server secret "API_SECRET"');
+        }
       } finally {
         await devSrv.stop(true);
       }
-
-      const allLogs = logs.join("\n");
-      expect(allLogs).toContain("[REDACTED]");
-      expect(allLogs).not.toContain(SECRET);
-      expect(allLogs).not.toContain(DB_PW);
     } finally {
-      console.error = origError;
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // It asks for 150 pages, five of them with an error of a million parts.
+  }, 20_000);
+
+  describe("a secret that only code for a request declares", () => {
+    const LATE = "FAKE_LATE_SECRET_5b1f9c77";
+    const shows = "<p>{process.env.LATE_SECRET}</p>";
+    const declares = `import { defineEnv, e } from "bloodjet/env";
+      export const env = defineEnv({ server: { LATE_NEEDED: e.string(), LATE_SECRET: e.secret() } });`;
+    const endpoint = `import { env } from "../lib/env";
+      globalThis.lateEndpointRan = true;
+      export const GET = () => Response.json({ ok: Boolean(env.LATE_SECRET) });`;
+    const page = (path: string, more: string) => `{ path: "${path}", meta: { title: "Late" }, ${more} }`;
+    const site = (...pages: string[]) => `export default { visitor: null, pages: [${pages.join()}] };`;
+    const sites = {
+      "an API route": { "api/pay.ts": endpoint, "site.tsx": site(page("/", `body: ${shows}`)) },
+      "an import() in a page for each visitor": {
+        "site.tsx": site(
+          page("/", `body: ${shows}`),
+          page("/buy/", `render: async () => <p>{typeof (await import("./lib/env")).env}</p>`),
+        ),
+      },
+      "instrumentation.ts": {
+        "instrumentation.ts": `import "./lib/env";`,
+        "site.tsx": site(page("/", `body: ${shows}`)),
+      },
+    };
+    beforeEach(() => {
+      process.env.LATE_SECRET = LATE;
+    });
+    afterEach(() => {
+      delete process.env.LATE_SECRET;
+      delete (globalThis as Record<symbol, unknown>)[Symbol.for("bloodjet.secrets")];
+    });
+
+    test.each(Object.entries(sites))("stops the build, %s", async (_, files) => {
+      const dir = makeTmpSite({ "lib/env.ts": declares, ...files });
+      using _dir = { [Symbol.dispose]: () => rmSync(dir, { recursive: true, force: true }) };
+      // LATE_NEEDED is missing, as on a computer that only builds.
+      await expect(publish(dir, { json: true })).rejects.toThrow('contains server secret "LATE_SECRET"');
+      expect(globalThis).not.toHaveProperty("lateEndpointRan");
+      delete process.env.LATE_SECRET;
+      delete (globalThis as Record<symbol, unknown>)[Symbol.for("bloodjet.secrets")];
+      using warned = spyOn(console, "warn").mockImplementation(() => {});
+      const other = makeTmpSite({ "lib/env.ts": declares, ...files });
+      using _other = { [Symbol.dispose]: () => rmSync(other, { recursive: true, force: true }) };
+      await publish(other, { json: true });
+      expect(warned.mock.calls.join("\n")).not.toContain("LATE_");
+    });
+
+    test("isn't shown by dev, on the first page that anybody opens", async () => {
+      const dir = makeTmpSite({
+        "lib/env.ts": declares,
+        "site.tsx": site(
+          page("/", `body: "Home"`),
+          page("/live/", `render: () => ${shows}`),
+          page("/buy/", `render: async () => <p>{typeof (await import("./lib/env")).env}</p>`),
+        ),
+      });
+      using _dir = { [Symbol.dispose]: () => rmSync(dir, { recursive: true, force: true }) };
+      using _printed = spyOn(console, "error").mockImplementation(() => {});
+      await using server = dev(dir, 0);
+      const answer = await fetch(new URL("/live/", server.url));
+      const text = await answer.text();
+      expect([answer.status, text.includes(LATE)]).toEqual([500, false]);
+      expect(text).toContain(Bun.escapeHTML('rendered server secret "LATE_SECRET"'));
+    });
+
+    test("is named in the log when the file that declares it can't run in a build", async () => {
+      const dir = makeTmpSite({
+        "lib/db.ts": `throw new Error("No database here");`,
+        "api/pay.ts": `import "../lib/db";\n${declares}\nexport const GET = () => new Response("ok");`,
+        "site.tsx": site(page("/", `body: "Home"`)),
+      });
+      using _dir = { [Symbol.dispose]: () => rmSync(dir, { recursive: true, force: true }) };
+      using warned = spyOn(console, "warn").mockImplementation(() => {});
+      await publish(dir, { json: true });
+      const text = warned.mock.calls.join("\n");
+      expect(text).toContain("Secrets that api/pay.ts declares may be in what is built");
+      expect(text).toContain("No database here");
+    });
+  });
+
+  test("no file that a dev server gives to the browser says in which folder the site is", async () => {
+    const dir = makeTmpSite({
+      "eager.tsx": `"use client";\nexport default ({ children }) => <b>{children}</b>;`,
+      "later.tsx": `"use client";\nexport default () => <b>later</b>;\nexport const Other = () => <i>other</i>;`,
+      "grow.client.ts": `export default (element) => void element.focus();`,
+      "site.tsx": `
+        import { enhance } from ${JSON.stringify(join(ROOT_SRC, "index.tsx"))};
+        import Eager from "./eager"; import Later, { Other } from "./later";
+        const Grow = enhance(import.meta, () => <textarea />, "./grow.client.ts");
+        const body = <><Eager hydrate="load"><Other hydrate="visible" /></Eager><Later hydrate="visible" /><Grow /></>;
+        export default { navigation: true, pages: [{ path: "/", body }] };`,
+    });
+    const server = dev(dir, 0);
+    try {
+      const seen = await filesOfPage(server.url);
+      expect([...seen.values()].join()).toContain("later.tsx:default");
+      for (const [path, text] of seen) expect(text.includes(dir), path).toBe(false);
+    } finally {
+      await server.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -829,11 +1092,11 @@ describe("end-to-end secret boundary & leak prevention", () => {
       [
         process.execPath,
         "-e",
-        `import "./src/index.tsx"; import "./src/server/serve.ts"; console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("/src/site/env.ts"))));`,
+        `import "./src/index.tsx"; import "./src/server/serve.ts"; console.log(JSON.stringify(Object.keys(require.cache).filter((k) => /\\/src\\/(site\\/env|server\\/serve)\\.ts$/.test(k)).map((k) => k.split("/").pop())));`,
       ],
       { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe" },
     );
     expect(proc.exitCode).toBe(0);
-    expect(JSON.parse(proc.stdout.toString().trim())).toEqual([]);
+    expect(JSON.parse(proc.stdout.toString().trim())).toEqual(["serve.ts"]);
   });
 });

@@ -1,23 +1,40 @@
 import { watch, type FSWatcher } from "node:fs";
+import { resolve } from "node:path";
+import { fromElsewhere, runAsArrived } from "../core/elsewhere";
+import { sanitizeTerminalLine, writeOut } from "../core/terminal";
 import type { RealtimeServer } from "../index";
 import { resolvePushableHtml } from "./push-html";
 import type { devSite } from "./site";
 import type { Snapshot } from "./snapshot";
 import type { DevState } from "./state";
 
-const CHANNEL = "bloodjet";
+/** What an open page is told. The code in an error stays on this computer. */
+type Message = { here: string; elsewhere: string };
+
+/** Marks the socket of a page's reload script: whether it is a page of this server, open on this computer. */
+export type ReloadSocketData = { isHere: boolean };
 
 export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, state: DevState, logBuilds: boolean) {
   let server: Bun.Server<unknown> | undefined;
   let checking = false;
   let recheck = false;
-  let status = "";
-  let timer: Timer | undefined;
+  let status: Message = { here: "", elsewhere: "" };
+  let isWatching = false;
+  let pollTimer: Timer | undefined;
   let bgTimer: Timer | undefined;
   let watcher: FSWatcher | undefined;
+  const extraWatchers = new Map<string, FSWatcher>();
   let activeRealtime: RealtimeServer | undefined;
   const devSockets = new Set<Bun.ServerWebSocket<unknown>>();
   const tabPaths = new Map<unknown, string>();
+
+  const send = (socket: Bun.ServerWebSocket<unknown>, { here, elsewhere }: Message) =>
+    socket.send((socket.data as ReloadSocketData).isHere ? here : elsewhere);
+
+  const errorMessage = (error: unknown): Message => {
+    const { here, elsewhere } = state.log(error);
+    return { here: JSON.stringify({ error: here }), elsewhere: JSON.stringify({ error: elsewhere }) };
+  };
 
   const activeTabs = () => (tabPaths.size ? new Set(tabPaths.values()) : undefined);
 
@@ -28,8 +45,10 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
       () => {
         void complete().catch((error) => {
           if (site.build() === buildId || !site.build()) {
-            const msg = JSON.stringify({ error: state.log(error) });
-            if (msg !== status) server?.publish(CHANNEL, (status = msg));
+            const message = errorMessage(error);
+            if (message.here === status.here) return;
+            status = message;
+            for (const socket of devSockets) send(socket, message);
           }
         });
       },
@@ -37,7 +56,7 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
     );
   };
 
-  async function broadcastBuild(snapshot: Snapshot | undefined, fallbackMessage: string) {
+  async function broadcastBuild(snapshot: Snapshot | undefined, fallbackMessage: Message) {
     if (
       !snapshot ||
       snapshot.htmlStale ||
@@ -46,7 +65,7 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
       !tabPaths.size ||
       !devSockets.size
     ) {
-      server?.publish(CHANNEL, fallbackMessage);
+      for (const socket of devSockets) send(socket, fallbackMessage);
       return;
     }
     const htmlByKey = new Map<string, string>();
@@ -55,7 +74,7 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
       const tabPath = tabPaths.get(socket);
       const pushable = resolvePushableHtml(snapshot, tabPath);
       if (!pushable) {
-        socket.send(fallbackMessage);
+        send(socket, fallbackMessage);
         continue;
       }
       let html = htmlByKey.get(pushable.key);
@@ -78,69 +97,103 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
         recheck = false;
         let bg: { id: string; complete: () => Promise<boolean> } | undefined;
         let builtSnapshot: Snapshot | undefined;
-        const next = JSON.stringify(
-          await site.check(activeTabs()).then(
-            (snapshot) => {
-              builtSnapshot = snapshot;
-              const { id, pub, css, hmr, complete } = snapshot;
-              state.clearBuildError(id);
-              if (complete) bg = { id, complete };
-              return { id, pub, ...(css?.length ? { css } : {}), ...(hmr?.length ? { hmr } : {}) };
-            },
-            (error) => ({ error: state.log(error) }),
-          ),
-        );
-        if (next !== status) {
+        const next = await site.check(activeTabs()).then((snapshot): Message => {
+          builtSnapshot = snapshot;
+          const { id, from, pub, css, hmr, complete } = snapshot;
+          state.clearBuildError(id);
+          if (complete) bg = { id, complete };
+          const isWholePage = !css?.length && !hmr?.length;
+          const update = JSON.stringify(
+            isWholePage
+              ? { id, pub }
+              : { id, from, pub, ...(css?.length ? { css } : {}), ...(hmr?.length ? { hmr } : {}) },
+          );
+          return { here: update, elsewhere: update };
+        }, errorMessage);
+        if (next.here !== status.here) {
           status = next;
           await broadcastBuild(builtSnapshot, next);
         }
+        syncExtraWatchers();
         if (bg) runBackground(bg.id, bg.complete);
-        setTimeout(() => {
-          if (watcher && site.sweep()) void check();
-        }, 25);
       } while (recheck);
     } finally {
       checking = false;
     }
   }
 
-  const startWatching = () => {
-    timer ??= setInterval(check, 1000);
-    if (watcher) return;
+  /** Looks at every file once a second, for edits the system doesn't report. */
+  const poll = () => {
+    if (isWatching) pollTimer ??= setInterval(check, 1000);
+  };
+
+  const watchDir = (dir: string, onEvent: (name: string | null) => void): FSWatcher | undefined => {
     try {
-      watcher = watch(root, { recursive: true }, (_, name) => {
-        if (name) {
-          if (site.isIgnored(name)) return;
-          site.touch(String(name));
-        }
-        void check();
-      });
-      watcher.on("error", () => undefined);
+      return watch(dir, { recursive: true }, (_, name) => onEvent(name)).on("error", poll);
     } catch {
-      // Fall back to the 1s poll timer when recursive fs.watch is unavailable on this OS/FS.
+      poll();
+      return undefined;
     }
+  };
+
+  const syncExtraWatchers = () => {
+    if (!isWatching) return;
+    if (site.hasSilentFiles()) poll();
+    const wanted = site.watchDirs();
+    for (const [dir, w] of extraWatchers) {
+      if (!wanted.has(dir)) {
+        w.close();
+        extraWatchers.delete(dir);
+      }
+    }
+    for (const dir of wanted) {
+      if (extraWatchers.has(dir)) continue;
+      const extraWatcher = watchDir(dir, (name) => {
+        if (name && site.touch(resolve(dir, name))) void check();
+      });
+      if (extraWatcher) extraWatchers.set(dir, extraWatcher);
+    }
+  };
+
+  const startWatching = () => {
+    isWatching = true;
+    watcher ??= watchDir(root, (name) => {
+      if (name) {
+        if (site.isIgnored(name)) return;
+        site.touch(name);
+      }
+      void check();
+    });
+    syncExtraWatchers();
   };
 
   const stopWatching = () => {
     clearTimeout(bgTimer);
     bgTimer = undefined;
-    clearInterval(timer);
-    timer = undefined;
+    isWatching = false;
+    clearInterval(pollTimer);
+    pollTimer = undefined;
     watcher?.close();
     watcher = undefined;
+    for (const w of extraWatchers.values()) w.close();
+    extraWatchers.clear();
   };
+
+  /** Only `open` runs inside the request. */
+  const openedElsewhere = new WeakSet<object>();
+  const asOpened = (ws: object, fn: () => void | Promise<void>) => runAsArrived(openedElsewhere.has(ws), fn);
 
   const websocket: Bun.WebSocketHandler<unknown> = {
     open(ws) {
+      if (fromElsewhere.getStore()) openedElsewhere.add(ws);
       if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.open?.(ws);
       devSockets.add(ws);
-      ws.subscribe(CHANNEL);
-      if (status) ws.send(status);
+      if (status.here) send(ws, status);
       startWatching();
       void check();
     },
     message(ws, raw) {
-      if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.message?.(ws, raw);
+      if (activeRealtime?.owns?.(ws)) return asOpened(ws, () => activeRealtime!.websocket.message?.(ws, raw));
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -148,34 +201,35 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
         // Ignore malformed non-JSON messages from browser clients.
         return;
       }
+      const { isHere } = ws.data as ReloadSocketData;
       if (typeof parsed?.path === "string" && parsed.path.startsWith("/")) {
         tabPaths.set(ws, parsed.path);
       } else if (typeof parsed?.reloadReason === "string" && parsed.reloadReason.trim()) {
-        if (logBuilds) console.log(`  reloaded (${parsed.reloadReason.slice(0, 200)})`);
+        if (logBuilds && isHere) writeOut(`  reloaded (${sanitizeTerminalLine(parsed.reloadReason).slice(0, 200)})`);
       } else if (typeof parsed?.clientError === "string" && parsed.clientError.trim()) {
-        state.recordBrowserError(parsed.clientError);
+        const { clientError } = parsed;
+        if (isHere) state.recordBrowserError(clientError);
+        else fromElsewhere.run(true, () => state.recordBrowserError(clientError));
       }
     },
     close(ws, code, reason) {
-      devSockets.delete(ws);
-      tabPaths.delete(ws);
-      if (ws.data !== undefined) {
-        if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.close?.(ws, code, reason);
+      if (!devSockets.delete(ws)) {
+        if (activeRealtime?.owns?.(ws)) return asOpened(ws, () => activeRealtime!.websocket.close?.(ws, code, reason));
         return;
       }
-      if (server && !server.subscriberCount(CHANNEL)) {
-        stopWatching();
-        status = "";
-      }
+      tabPaths.delete(ws);
+      if (devSockets.size) return;
+      stopWatching();
+      status = { here: "", elsewhere: "" };
     },
     drain(ws) {
-      if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.drain?.(ws);
+      if (activeRealtime?.owns?.(ws)) return asOpened(ws, () => activeRealtime!.websocket.drain?.(ws));
     },
     ping(ws, data) {
-      if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.ping?.(ws, data);
+      if (activeRealtime?.owns?.(ws)) return asOpened(ws, () => activeRealtime!.websocket.ping?.(ws, data));
     },
     pong(ws, data) {
-      if (activeRealtime?.owns?.(ws)) return activeRealtime.websocket.pong?.(ws, data);
+      if (activeRealtime?.owns?.(ws)) return asOpened(ws, () => activeRealtime!.websocket.pong?.(ws, data));
     },
   };
 

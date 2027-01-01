@@ -10,5 +10,6 @@
     "noEmit": true,
     "skipLibCheck": true,
     "types": ["bun"]
-  }
+  },
+  "exclude": ["node_modules", "sign-in.ci.ts"]
 }

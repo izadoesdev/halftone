@@ -1,69 +1,72 @@
 /** @jsxImportSource preact */
+import { ownGlobal } from "../core/own-global";
 import { createContext, type ComponentChildren, type JSX } from "preact";
 import { useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { stopsAtMistakes } from "../core/development";
+import { documentMark } from "../core/document-mark";
+import { forEverybody, isActionName } from "../core/form-address";
+import { isPrefetchRequest, NO_STORE } from "../core/http-utils";
+import { leavePage, reloadPage, replacePage } from "../core/leave-page";
+import { BUILD_HEADER, INLINE_CSS_RX, ownStylesIn, replaceOwnStyles } from "../core/page-mark";
+import { headersInPlaceOf, safeHref } from "../core/redirect";
+import type { SizedCache } from "../core/sized-cache";
 import type { CheckedHref } from "../index";
 
+export { isPrefetchRequest };
 export const NAV_HEADER = "X-Bloodjet-Nav";
 export const REDIRECT_HEADER = "X-Bloodjet-Redirect";
-export const BUILD_HEADER = "X-Bloodjet-Build";
+/** Tells the browser it may keep shared layouts for a redirect: `form` for any target, `path` for the same path only. */
+const KEEP_HEADER = "X-Bloodjet-Keep";
+export { BUILD_HEADER };
 export const PREFETCH_HEADER = "X-Bloodjet-Prefetch";
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-/** True when the request is a browser or Bloodjet prefetch/prerender (must never run side-effect handlers). */
-export function isPrefetchRequest(req: Request): boolean {
-  const h = req.headers;
-  return (
-    h.get("x-bloodjet-prefetch") === "1" ||
-    /\b(?:prefetch|prerender)\b/i.test(h.get("sec-purpose") ?? "") ||
-    /\bprefetch\b/i.test(h.get("purpose") ?? "")
-  );
-}
-
-/** True when the request was initiated by Bloodjet in-page navigation. */
 export function isSoftNavRequest(req: Request): boolean {
   return req.headers.get("x-bloodjet-nav") === "1";
 }
 
-/** Convert a 3xx redirect to 204 + `X-Bloodjet-Redirect` for soft-nav requests, preserving cookies. */
-export function softNavRedirect(res: Response, req: Request): Response {
+/**
+ * Turns a redirect into one the soft navigation code can read. A redirect to another path may be the site asking the
+ * visitor to sign in again, so the browser then loads it in full. Only the page's own answer to a form keeps layouts.
+ */
+export function softNavRedirect(res: Response, req: Request, byMiddleware = false): Response {
   if (!isSoftNavRequest(req) || !REDIRECT_STATUSES.has(res.status)) return res;
   const location = res.headers.get("location");
   if (!location) return res;
-  const headers = new Headers({
-    [NAV_HEADER]: "1",
-    [REDIRECT_HEADER]: location,
-    "Cache-Control": "private, no-store",
-    Vary: NAV_HEADER,
-  });
-  for (const cookie of res.headers.getSetCookie()) {
-    headers.append("Set-Cookie", cookie);
-  }
+  const target = safeHref(location, req.url);
+  if (!target || !/^https?:/i.test(target)) return res;
+  const headers = headersInPlaceOf(res);
+  for (const [name, value] of Object.entries(NO_STORE)) headers.set(name, value);
+  headers.set(NAV_HEADER, res.status === 307 || res.status === 308 ? String(res.status) : "1");
+  headers.set(REDIRECT_HEADER, location);
+  headers.append("Vary", NAV_HEADER);
+  if (!byMiddleware) headers.set(KEEP_HEADER, req.method === "POST" ? "form" : "path");
   return new Response(null, { status: 204, headers });
 }
 
-export const CSS_HEADER = "X-Bloodjet-Css";
-const INLINE_CSS_RX = /<style data-bloodjet-css="([^"]*)">[\s\S]*?<\/style>/g;
-
-/** Elide inline stylesheets already mounted in document.head on soft-nav requests. */
 export function slimSoftNavHtml(html: string, css: string): string {
   if (!css) return html;
   const have = new Set(css.split(","));
-  return html.replace(INLINE_CSS_RX, (m, u) => (have.has(u) ? `<style data-bloodjet-css="${u}"></style>` : m));
+  return replaceOwnStyles(html, (style, url) => (have.has(url) ? `<style data-bloodjet-css="${url}"></style>` : style));
 }
 
-/** Wraps static HTML page handlers to elide already-loaded inline CSS on soft-nav requests. */
+/** As it is, for ranges, with Brotli and with gzip. */
+const KEPT_COPIES = 4;
+
+/** A visitor chooses the styles that a page comes without, so the same page can be in `slimmed` many times. */
 export function createSoftNavStatic<C>(
   assetFn: (c: C, b: Blob, h: Record<string, string>, s: number) => Promise<(r: Request) => Response>,
   uncachedStore: C,
+  slimmed: SizedCache<Promise<(r: Request) => Response>>,
 ) {
-  const lru = new Map<string, Promise<(r: Request) => Response>>();
   return (path: string, file: Blob, hdrs: Record<string, string>, fullH: (r: Request) => Response) => {
     let styles: string[] | undefined;
-    let isPublicStatic = false;
     return (req: Request): Response | Promise<Response> => {
-      const css = isSoftNavRequest(req) ? req.headers.get("x-bloodjet-css") : null;
+      if (!isSoftNavRequest(req)) return fullH(req);
+      const css = req.headers.get("x-bloodjet-css") ?? "";
       if (!css || css.length > 512) return fullH(req);
+      // A visitor may have the whole page, and its inline styles will do.
       if (req.headers.get("if-none-match")) {
         const res = fullH(req);
         if (res.status === 304) return res;
@@ -74,35 +77,25 @@ export function createSoftNavStatic<C>(
         if (!matched.length) return fullH(req);
         const canon = matched.join(",");
         const key = path + "\0" + canon;
-        let p = lru.get(key);
+        let p = slimmed.get(key);
         if (!p) {
-          if (lru.size >= 128) lru.delete(lru.keys().next().value!);
           p = (raw !== undefined ? Promise.resolve(raw) : file.text()).then((html) => {
             const slim = slimSoftNavHtml(html, canon);
             if (slim.length >= html.length) return fullH;
             const Vary = (hdrs.Vary ? hdrs.Vary + ", " : "") + "X-Bloodjet-Nav, X-Bloodjet-Css";
-            const sh: Record<string, string> = {
-              ...hdrs,
-              "Cache-Control": "private, no-store",
-              "CDN-Cache-Control": "no-store",
-              "Surrogate-Control": "no-store",
-              Vary,
-              ...(isPublicStatic && !/private|no-store/i.test(hdrs["Cache-Control"] ?? "")
-                ? { [CSS_HEADER]: "1" }
-                : {}),
-            };
+            const sh: Record<string, string> = { ...hdrs, Vary };
             return assetFn(uncachedStore, new Blob([slim], { type: "text/html;charset=utf-8" }), sh, 200);
           });
-          lru.set(key, p);
+          slimmed.set(key, p, KEPT_COPIES * file.size);
         }
         return p.then((h) => h(req));
       };
       if (styles !== undefined) return serveFor(styles);
       return file.text().then((raw) => {
         const found: string[] = [];
-        for (const m of raw.matchAll(INLINE_CSS_RX)) if (m[1] && !found.includes(m[1])) found.push(m[1]);
+        for (const m of ownStylesIn(raw).tags.matchAll(INLINE_CSS_RX))
+          if (m[1] && !found.includes(m[1])) found.push(m[1]);
         styles = found;
-        isPublicStatic = raw.includes('data-cache="1"');
         return serveFor(found, raw);
       });
     };
@@ -132,12 +125,12 @@ export interface NavEventDetail extends NavigationState {
 }
 
 type ResolvedState = Required<NavigationState> & { router?: Router };
-type NavWindow = Window & { __bloodjetNav?: Router & { basePath?: string } };
+type ClientNav = Router & { basePath?: string; _state?: NavigationState };
 
 const isBrowser = typeof window !== "undefined";
 
-function clientNav(): (Router & { basePath?: string }) | undefined {
-  return isBrowser ? (window as NavWindow).__bloodjetNav : undefined;
+function clientNav(): ClientNav | undefined {
+  return isBrowser ? ownGlobal<ClientNav>("__bloodjetNav") : undefined;
 }
 
 function toResolvedState(v: NavigationState, router?: Router): ResolvedState {
@@ -154,7 +147,12 @@ function toResolvedState(v: NavigationState, router?: Router): ResolvedState {
 
 function readDomState(): ResolvedState {
   if (!isBrowser) return toResolvedState({ pathname: "/" });
-  const basePath = clientNav()?.basePath ?? "";
+  const nav = clientNav();
+  if (nav?._state) return toResolvedState(nav._state);
+  const basePath =
+    nav?.basePath ??
+    document.querySelector<HTMLMetaElement>('meta[name="bloodjet-build"]')?.getAttribute("data-base") ??
+    "";
   const rawParams = document.querySelector<HTMLMetaElement>('meta[name="bloodjet-params"]')?.content;
   let params: Record<string, string> = {};
   if (rawParams) {
@@ -169,12 +167,13 @@ function readDomState(): ResolvedState {
   return toResolvedState({ pathname, search: location.search, params });
 }
 
+/** Moves made before the client runtime has loaded are full page loads. */
 const fallbackRouter: Router = {
-  push: (h: string, o) => clientNav()?.push(h, o) ?? (isBrowser ? location.assign(h) : undefined),
-  replace: (h: string, o) => clientNav()?.replace(h, o) ?? (isBrowser ? location.replace(h) : undefined),
+  push: (h: string, o) => clientNav()?.push(h, o) ?? (isBrowser ? leavePage(h, "") : undefined),
+  replace: (h: string, o) => clientNav()?.replace(h, o) ?? (isBrowser ? replacePage(h) : undefined),
   back: () => (clientNav() ? clientNav()!.back() : isBrowser && history.back()),
   forward: () => (clientNav() ? clientNav()!.forward() : isBrowser && history.forward()),
-  refresh: () => clientNav()?.refresh() ?? (isBrowser ? location.reload() : undefined),
+  refresh: () => clientNav()?.refresh() ?? (isBrowser ? reloadPage() : undefined),
   prefetch: (h: string) => clientNav()?.prefetch(h),
   invalidate: () => clientNav()?.invalidate(),
 };
@@ -197,7 +196,6 @@ export interface NavigationProviderProps {
   children?: ComponentChildren;
 }
 
-/** Seeds navigation state on SSR so route hooks match initial client hydration. */
 export function NavigationProvider({ value, router, children }: NavigationProviderProps) {
   const state = isBrowser
     ? useMemo(
@@ -215,12 +213,28 @@ function useNavState(): ResolvedState {
 
   useEffect(() => {
     if (!isBrowser) return;
+    const follow = (shown: ResolvedState | null) => {
+      const cur = readDomState();
+      setLive((prev) => {
+        const base = prev ?? shown;
+        return base?.pathname === cur.pathname && base.search === cur.search
+          ? prev
+          : toResolvedState(cur, context?.router);
+      });
+    };
+    follow(context ?? readDomState());
     const onNav = (event: Event) => {
       const detail = (event as CustomEvent<NavEventDetail>).detail;
       if (detail?.pathname) setLive(toResolvedState(detail, context?.router));
     };
+    // The site changed the address by itself. While a page is on its way, the event above tells when it is there.
+    const onAddress = () => window.navigation.transition || follow(context);
     window.addEventListener("bloodjet:nav", onNav);
-    return () => window.removeEventListener("bloodjet:nav", onNav);
+    window.navigation?.addEventListener("currententrychange", onAddress);
+    return () => {
+      window.removeEventListener("bloodjet:nav", onNav);
+      window.navigation?.removeEventListener("currententrychange", onAddress);
+    };
   }, [context?.router]);
 
   return live ?? context ?? readDomState();
@@ -303,11 +317,16 @@ export type LinkProps<T extends string = string> = Omit<
     prefetch?: boolean | "intent";
   };
 
-export type FormProps = Omit<JSX.IntrinsicElements["form"], "action" | "method"> &
-  NavElementOptions & {
-    action: string;
-    method?: "get" | "post" | "GET" | "POST";
-  };
+/** An address you write out says so with a slash or a question mark: "search" would be the name of an action. */
+type FormAddress<T extends string> = string extends T
+  ? T
+  : T extends "" | `${string}${"/" | "?"}${string}`
+    ? CheckedHref<T>
+    : never;
+
+export type FormProps<T extends string = string> = Omit<JSX.IntrinsicElements["form"], "action" | "method"> &
+  NavElementOptions &
+  ({ method?: "post" | "POST"; action?: T } | { method: "get" | "GET"; action?: FormAddress<T> });
 
 function renderNavEl(
   Tag: "a" | "form",
@@ -333,14 +352,47 @@ function renderNavEl(
   );
 }
 
-/** Progressive semantic `<a>`. Works with 0 B JS; upgrades when `Site.navigation` is enabled. */
 export function Link<const T extends string>({ href, prefetch = "intent", ...rest }: LinkProps<T>) {
   return renderNavEl("a", rest, { href, "data-no-prefetch": prefetch === false ? "" : undefined });
 }
 
-/** Progressive semantic `<form>`. Works with 0 B JS; upgrades when `Site.navigation` is enabled. */
-export function Form({ action, method = "get", ...rest }: FormProps) {
-  return renderNavEl("form", rest, { action, method: method.toLowerCase() === "post" ? "post" : "get" });
+/** The server makes the token itself, see `createFormToken`. */
+function createToken(): string | undefined {
+  const onServer = (globalThis as Record<symbol, (() => string | undefined) | undefined>)[
+    Symbol.for("bloodjet.createFormToken")
+  ];
+  return onServer ? onServer() : [crypto.randomUUID?.() ?? Date.now(), documentMark() ?? []].flat().join(".");
+}
+
+/**
+ * Sends its fields with POST to an action of the page (`action="save"`) or to an address (`action="/contact/"`). A search
+ * writes `method="get"`.
+ */
+export function Form<const T extends string>({ action, method = "post", children, ...rest }: FormProps<T>) {
+  const isPost = method.toLowerCase() === "post";
+  const isName = isActionName(action);
+  if (isName && !isPost && stopsAtMistakes()) {
+    throw new TypeError(
+      `<Form method="get" action="${action}">: only a POST can run the action "${action}". Leave the method out, or write the address with a slash: "/${action}/".`,
+    );
+  }
+  const token = isBrowser ? useState(createToken)[0] : isPost && createToken();
+  const address = isName && isPost ? `?_action=${action}` : action;
+  const isShared = isPost && (isBrowser ? !documentMark() : !token);
+  return renderNavEl(
+    "form",
+    {
+      ...rest,
+      children: (
+        <>
+          {children}
+          {/* Last and by default, so an island that starts takes over the fields and the token that the server wrote. */}
+          {isPost && token && <input type="hidden" name="_token" defaultValue={token} />}
+        </>
+      ),
+    },
+    { action: isShared ? forEverybody(address) : address, method: isPost ? "post" : "get" },
+  );
 }
 
 type ProviderEntry = { host: unknown; wrap: (children: ComponentChildren) => ComponentChildren };
@@ -351,48 +403,40 @@ type ProviderBridge = {
 };
 
 function getBridge(): ProviderBridge {
-  const g = globalThis as Record<string, unknown>;
-  let b = g.__bjP as ProviderBridge | undefined;
-  if (!b) {
-    let queued = false;
-    const pendingHosts = new Set<unknown>();
-    b = {
-      p: new Map(),
-      s: new Set(),
-      n(host: unknown) {
-        pendingHosts.add(host);
-        if (queued) return;
-        queued = true;
-        queueMicrotask(() => {
-          queued = false;
-          const hosts = [...pendingHosts];
-          pendingHosts.clear();
-          for (const sub of b!.s) {
-            if (!hosts.includes(sub.el)) sub.update();
-          }
-        });
-      },
-    };
-    g.__bjP = b;
-  }
+  const existing = ownGlobal<Partial<ProviderBridge>>("__bjP");
+  if (existing?.n) return existing as ProviderBridge;
+  let queued = false;
+  const pendingHosts = new Set<unknown>();
+  const b: ProviderBridge = Object.assign(existing ?? {}, {
+    p: existing?.p ?? new Map(),
+    s: existing?.s ?? new Set(),
+    n(host: unknown) {
+      pendingHosts.add(host);
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        const hosts = [...pendingHosts];
+        pendingHosts.clear();
+        for (const sub of b.s) {
+          if (!hosts.includes(sub.el)) sub.update();
+        }
+      });
+    },
+  });
+  (globalThis as { __bjP?: ProviderBridge }).__bjP = b;
   return b;
 }
 
 export interface IslandProviderProps {
-  /** Stable identifier for this provider layer (defaults to "default"). */
   id?: string;
-  /** Wraps local children and separately hydrated page islands with live Context Providers. */
   wrap: (children: ComponentChildren) => ComponentChildren;
   children?: ComponentChildren;
 }
 
-/**
- * Bridges React/Preact Context Providers from a persistent layout shell island to separately
- * hydrated page islands across `Site.navigation` route swaps. On SSR it renders `wrap(children)`.
- */
 export function IslandProvider({ id = "default", wrap, children }: IslandProviderProps) {
   if (!isBrowser) return <>{wrap(children)}</>;
-  const hostRef = useRef<unknown>((globalThis as Record<string, unknown>).__bjCur ?? null);
+  const hostRef = useRef<unknown>(ownGlobal("__bjCur") ?? null);
   const bridge = getBridge();
   bridge.p.set(id, { host: hostRef.current, wrap });
   useEffect(() => {

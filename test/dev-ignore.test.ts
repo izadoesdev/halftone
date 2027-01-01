@@ -24,7 +24,6 @@ async function getChrome(): Promise<ChromeInstance> {
 
 async function openTab(url: string) {
   const chrome = await getChrome();
-  const base = chrome.httpBase;
   const target = await chrome.newTab();
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise<void>((res, rej) => {
@@ -65,7 +64,7 @@ async function openTab(url: string) {
   await waitFor(async () => (await evalJs<string>("document.readyState")) === "complete");
   const close = async () => {
     ws.close();
-    await fetch(`${base}/json/close/${target.id}`).catch(() => {});
+    await chrome.closeTab(target.id);
   };
   return { evalJs, waitFor, close };
 }
@@ -76,7 +75,7 @@ afterAll(async () => {
 });
 
 describe("Shared dev file-watch ignore rule", () => {
-  test("isIgnoredDevPath ignores DB files, sidecars, and .uploads/ without ever ignoring real source files", () => {
+  test("isIgnoredDevPath ignores DB files, sidecars, and .data/ without ever ignoring real source files", () => {
     const ignored = [
       "app.sqlite",
       "app.sqlite3",
@@ -92,10 +91,9 @@ describe("Shared dev file-watch ignore rule", () => {
       "data/sessions-wal",
       "data/sessions-shm",
       "data/sessions-journal",
-      ".uploads",
-      ".uploads/photo.png",
-      ".uploads/nested/tmp.bin",
-      "data/.uploads/file.jpg",
+      ".data",
+      ".data/photo.png",
+      ".data/nested/tmp.bin",
       "dist",
       "dist/index.html",
       ".bloodjet/routes.d.ts",
@@ -149,7 +147,7 @@ describe("Shared dev file-watch ignore rule", () => {
     expect(isIgnoredDevPath("runtime.db", "dist", false, isImp)).toBe(true);
   });
 
-  test("inputChanges ignores DB files, sidecars, .uploads/, and tracked directory touch hints", () => {
+  test("inputChanges ignores DB files, sidecars, .data/, and tracked directory touch hints", () => {
     const root = makeDir(".site-ign-unit-");
     mkdirSync(join(root, "data"), { recursive: true });
     writeFileSync(join(root, "lib.ts"), "export const a = 1;");
@@ -161,12 +159,12 @@ describe("Shared dev file-watch ignore rule", () => {
     writeFileSync(join(root, "app.sqlite-shm"), "s");
     writeFileSync(join(root, "data/sub.db"), "x");
     writeFileSync(join(root, "data/sub.db-journal"), "j");
-    mkdirSync(join(root, ".uploads/tmp"), { recursive: true });
-    writeFileSync(join(root, ".uploads/tmp/a.png"), "png");
+    mkdirSync(join(root, ".data/tmp"), { recursive: true });
+    writeFileSync(join(root, ".data/tmp/a.png"), "png");
     // Simulate OS fs.watch emitting parent dir & ignored file hints
     watch.hint(join(root, "data"));
     watch.hint(join(root, "app.sqlite-wal"));
-    watch.hint(join(root, ".uploads/tmp/a.png"));
+    watch.hint(join(root, ".data/tmp/a.png"));
     expect([...watch.changes()]).toEqual([]);
 
     // Real source files in same folders ARE detected
@@ -175,7 +173,7 @@ describe("Shared dev file-watch ignore rule", () => {
     expect(changes).toContain("/data/db.ts");
   });
 
-  test("real Chromium dev server: SQLite WAL and .uploads/ writes cause 0 rebuilds & 0 tab reloads; db.ts edit DOES rebuild", async () => {
+  test("real Chromium dev server: SQLite WAL and .data/ writes cause 0 rebuilds & 0 tab reloads; db.ts edit DOES rebuild", async () => {
     const root = makeDir(".site-dev-ign-");
     const indexMod = join(import.meta.dir, "../src/index.tsx");
     mkdirSync(join(root, "lib"), { recursive: true });
@@ -199,7 +197,7 @@ function openDb(name: string) {
 
 export default {
   meta: { title: "Dev Ignore E2E" },
-  pages: [
+  visitor: null, pages: [
     {
       path: "/",
       body: null,
@@ -223,8 +221,8 @@ export default {
         const db2 = openDb("data/nested.db");
         db2.query("INSERT INTO hits (note) VALUES (?)").run(note);
         db2.close();
-        mkdirSync(join(root, ".uploads/nested"), { recursive: true });
-        writeFileSync(join(root, ".uploads/nested/up.png"), note);
+        mkdirSync(join(root, ".data/nested"), { recursive: true });
+        writeFileSync(join(root, ".data/nested/up.png"), note);
         return redirect("/");
       },
     },
@@ -243,7 +241,7 @@ export default {
       expect(buildBefore).toBeTruthy();
       await tab.evalJs(`window.__tabMarker = "must-not-reload"`);
 
-      // Trigger 3 real SQLite WAL writes (root + data/nested.db) + .uploads/ writes
+      // Trigger 3 real SQLite WAL writes (root + data/nested.db) + .data/ writes
       for (let i = 1; i <= 3; i++) {
         const body = new URLSearchParams({ note: `write-${i}` });
         const r = await fetch(`${server.url.origin}/`, {

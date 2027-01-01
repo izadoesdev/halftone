@@ -19,19 +19,20 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
   await write("item.ts", 'export const value="original"');
   await write(
     "client.ts",
-    'import {value} from "./item";import url from "./data.json" with {type:"file"};export default el=>el.innerText=value+url',
+    'import {value} from "./item";import url from "./data.mp3";export default el=>el.innerText=value+url',
   );
-  await write("data.json", "[]");
+  await write("data.mp3", "[]");
   await write("version", "1");
   await write("icon.svg", "<svg></svg>");
   await write(
     "site.tsx",
     `
     import {enhance} from "bloodjet";
+    import icon from "./icon.svg";
     const C=enhance(import.meta,()=><strong>content</strong>,"./client.ts");
     const version=await Bun.file(import.meta.dir+"/version").text();
-    const body=<img src="./icon.svg"/>;
-    export default {style:"base.css",inlineStyles:false,assets:{"data.json":"["+version+"]"},pages:[
+    const body=<img src={icon}/>;
+    export default {style:"base.css",inlineStyles:false,assets:{"data.mp3":"["+version+"]"},visitor: null, pages:[
       {path:"/",meta: { title: "" },body,style:"base.css",render:()=>body},
       {path:"/a",meta: { title: "" },body:<C/>,style:"section.css"},
       {path:"/b",meta: { title: "" },body:<em>plain</em>,style:"section.css"}
@@ -44,7 +45,7 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
       a = "/a/index.html",
       b = "/b/index.html";
     const first = await load();
-    const data = [...first.keys()].find((k) => k.endsWith(".json"))!;
+    const data = [...first.keys()].find((k) => k.endsWith(".mp3"))!;
     expect(await first.get(data)!.text()).toBe("[1]");
     const css = async (files: Map<string, Blob>, page: string) =>
       [...(await files.get(page)!.text()).matchAll(/href="([^"]+\.css)"/g)].map((m) => m[1]);
@@ -64,7 +65,10 @@ test("dev retains unrelated HTML, nested styles and client outputs, and updates 
     expect(third.get(b)).not.toBe(second.get(b));
     expect(third.get(a)).not.toBe(second.get(a));
     expect(third.get(home)).toBe(second.get(home));
-    const rendered = await site.render(await site.load(), "/", new Request("http://localhost/"))!;
+    const snap = await site.load();
+    const { match } = await import("../src/server/live");
+    const hit = match(snap.routes, "/")!;
+    const rendered = await snap.graph.run(() => hit.route.methods.GET!(new Request("http://localhost/"), hit.params));
     expect(await rendered.text()).toContain('src="/_bloodjet/');
     await write("version", "2");
     const edited = await load();
@@ -125,24 +129,25 @@ test("production accounts for compressed resources once and never replaces a goo
   await assert.rejects(publish(root), /non-negative/);
 });
 
-test("the opt-in dev waterfall works for static and live HTML without entering production", async () => {
+const INLINE_SCRIPT = /<script(?![^>]*(?: src=| type="speculationrules"))/;
+
+test("dev never injects waterfall script into static or live HTML (?__bloodjet does no HTML editing)", async () => {
   await write(
     "site.tsx",
-    `export default {pages:[{path:"/",meta: { title: "test" },body:"static"},{path:"/live/",meta: { title: "" },body:"static",render:()=>"live".repeat(256)}]}`,
+    `export default {visitor: null, pages:[{path:"/",meta: { title: "test" },body:"static"},{path:"/live/",meta: { title: "" },body:"static",render:()=>"live".repeat(256)}]}`,
   );
   using server = dev(root, 0);
   for (const path of ["", "live/"]) {
     const url = new URL(path, server.url);
     const plain = await (await fetch(url)).text();
-    expect(plain).not.toContain("PerformanceObserver");
+    expect(plain).toContain(path ? "livelive" : "static");
+    expect(plain).not.toMatch(INLINE_SCRIPT);
     const diagnostic = await fetch(url + "?__bloodjet");
-    expect(diagnostic.headers.get("cache-control")).toBe("no-store");
     const html = await diagnostic.text();
-    expect(html).toContain("PerformanceObserver");
-    expect(html.replace(/<script>[\s\S]+?<\/script>/, "")).toEqual(plain);
+    expect(html).toEqual(plain);
   }
   await publish(root);
-  expect(await Bun.file(root + "/dist/index.html").text()).not.toContain("PerformanceObserver");
+  expect(await Bun.file(root + "/dist/index.html").text()).not.toMatch(INLINE_SCRIPT);
 });
 
 test("deferred image hints stay in their template and select the same resource as the destination", async () => {
@@ -159,10 +164,12 @@ test("deferred image hints stay in their template and select the same resource a
   await write(
     "site.tsx",
     `import {Image,ImagePreload} from "bloodjet";
-  const props={src:"./photo.png",width:180,widths:[220],sizes:"(width < 500px) 44vw, 180px"};
+  import icon from "./icon.svg";
+  import photo from "./photo.png";
+  const props={src:photo,width:180,widths:[220],sizes:"(width < 500px) 44vw, 180px"};
   export default {pages:[
-    {path:"/",meta: { title: "" },body:<template><ImagePreload {...props}/><ImagePreload src="./icon.svg"/></template>},
-    {path:"/project",meta: { title: "" },body:<><Image {...props} alt="photo" priority/><Image src="./icon.svg" alt="" priority/></>}
+    {path:"/",meta: { title: "" },body:<template><ImagePreload {...props}/><ImagePreload src={icon}/></template>},
+    {path:"/project",meta: { title: "" },body:<><Image {...props} alt="photo" priority/><Image src={icon} alt="" priority/></>}
   ]}`,
   );
   await publish(root);
@@ -176,59 +183,57 @@ test("deferred image hints stay in their template and select the same resource a
   expect(home.split("</head>")[0]).not.toContain('rel="preload"');
 });
 
-test("probeImageSize parses PNG, JPEG (+EXIF orientation), GIF, WebP (VP8/VP8L/VP8X), and AVIF headers", async () => {
-  const { probeImageSize } = await import("../src/images/optimize");
+test("probeImage parses PNG, JPEG (+EXIF orientation), GIF, WebP (VP8/VP8L/VP8X), and AVIF headers", async () => {
+  const { probeImage } = await import("../src/images/optimize");
   const { default: sharp } = await import("sharp");
 
   const png = await sharp({ create: { width: 123, height: 77, channels: 3, background: "red" } })
     .png()
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(png), "png")).toEqual({ width: 123, height: 77 });
+  expect(probeImage(new Uint8Array(png))).toMatchObject({ format: "png", width: 123, height: 77 });
 
   const jpgNormal = await sharp({ create: { width: 90, height: 45, channels: 3, background: "green" } })
     .jpeg()
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(jpgNormal), "jpg")).toEqual({ width: 90, height: 45 });
-  expect(probeImageSize(new Uint8Array(jpgNormal), "jpeg")).toEqual({ width: 90, height: 45 });
+  expect(probeImage(new Uint8Array(jpgNormal))).toMatchObject({ format: "jpeg", width: 90, height: 45 });
 
   const jpgRotated = await sharp({ create: { width: 80, height: 40, channels: 3, background: "blue" } })
     .withMetadata({ orientation: 6 })
     .jpeg()
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(jpgRotated), "jpg")).toEqual({ width: 40, height: 80 });
+  expect(probeImage(new Uint8Array(jpgRotated))).toMatchObject({ format: "jpeg", width: 40, height: 80 });
 
   const gif = await sharp({ create: { width: 32, height: 24, channels: 3, background: "yellow" } })
     .gif()
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(gif), "gif")).toEqual({ width: 32, height: 24 });
+  expect(probeImage(new Uint8Array(gif))).toMatchObject({ format: "gif", width: 32, height: 24 });
 
   const webpLossy = await sharp({ create: { width: 64, height: 48, channels: 3, background: "purple" } })
     .webp({ lossless: false })
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(webpLossy), "webp")).toEqual({ width: 64, height: 48 });
+  expect(probeImage(new Uint8Array(webpLossy))).toMatchObject({ format: "webp", width: 64, height: 48 });
 
   const webpLossless = await sharp({
     create: { width: 50, height: 30, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0.5 } },
   })
     .webp({ lossless: true })
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(webpLossless), "webp")).toEqual({ width: 50, height: 30 });
+  expect(probeImage(new Uint8Array(webpLossless))).toMatchObject({ format: "webp", width: 50, height: 30 });
 
   const frames = Buffer.concat([Buffer.alloc(18 * 14 * 3), Buffer.alloc(18 * 14 * 3, 255)]);
   const webpAnimated = await sharp(frames, { raw: { width: 18, height: 28, channels: 3, pageHeight: 14 } })
     .webp()
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(webpAnimated), "webp")).toEqual({ width: 18, height: 14 });
+  expect(probeImage(new Uint8Array(webpAnimated))).toMatchObject({ format: "webp", width: 18, height: 14 });
 
   const avif = await sharp({ create: { width: 72, height: 36, channels: 3, background: "orange" } })
     .avif({ effort: 0 })
     .toBuffer();
-  expect(probeImageSize(new Uint8Array(avif), "avif")).toEqual({ width: 72, height: 36 });
+  expect(probeImage(new Uint8Array(avif))).toMatchObject({ format: "avif", width: 72, height: 36 });
 
   // Truncated / unrecognized inputs return undefined safely.
-  expect(probeImageSize(new Uint8Array([1, 2, 3]), "png")).toBeUndefined();
-  expect(probeImageSize(new Uint8Array(32), "webp")).toBeUndefined();
-  expect(probeImageSize(new Uint8Array(32), "avif")).toBeUndefined();
+  expect(probeImage(new Uint8Array([1, 2, 3]))).toBeUndefined();
+  expect(probeImage(new Uint8Array(32))).toBeUndefined();
 });
 
 test("bloodjet build --fast uses Brotli Q9 and produces valid compressed output", async () => {

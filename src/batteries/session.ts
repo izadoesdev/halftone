@@ -1,8 +1,27 @@
-import { Database } from "bun:sqlite";
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { randomId, timingSafeEqual, toBase64Url } from "../core/crypto";
+import { once } from "../core/once";
+import type { Database } from "bun:sqlite";
+import {
+  clearCookie,
+  clearHostCookie,
+  isInsecureDevCookie,
+  readCookie,
+  readCookieIn,
+  setCookie,
+} from "../core/cookies";
+import { openJson, randomId, sealJson, sessionKeyOf, signForBuild } from "../core/crypto";
+import { CONTROL_CHARS, requireNonNegativeInt, requirePositiveInt } from "../core/http-utils";
+import {
+  type AskedSessions,
+  getRequestScope,
+  isInPart,
+  noteShownOnce,
+  refuseCookieInPart,
+  type SeenSessions,
+  sessionReaders,
+} from "../core/request-scope";
+import { openSqliteWal, sqlitePath } from "../core/sqlite";
+import { isPromise, SESSION_VISITORS, type SessionVisitors } from "../core/visitor";
+import type { RevokeTarget } from "./realtime-redis";
 
 export type SameSite = "strict" | "lax" | "none";
 type MaybePromise<T> = T | Promise<T>;
@@ -13,17 +32,14 @@ export type SessionContext = CookieMapLike | { cookies: CookieMapLike; request?:
 export type SessionTarget = Request | SessionContext;
 
 export type CookieOptions = {
-  httpOnly?: boolean;
   sameSite?: SameSite;
-  path?: string;
-  domain?: string;
   secure?: boolean;
-  hostPrefix?: boolean;
   partitioned?: boolean;
 };
 
 export type SessionRecord<T = unknown> = {
-  data: T;
+  data?: T;
+  flash?: Record<string, unknown>;
   userId?: string;
   expiresAt: number;
   absoluteExpiresAt?: number;
@@ -31,32 +47,41 @@ export type SessionRecord<T = unknown> = {
 };
 
 export type SessionStore = {
+  /**
+   * May return a session that ran out, which counts as none. Reading never deletes one, because another request may have
+   * renewed it since it was read. Removing them is up to the store. It has to see what any server has written or deleted
+   * before, so not a copy of the database that lags behind, or a session that was ended could go on.
+   */
   get(id: string): MaybePromise<SessionRecord | null | undefined>;
   set(id: string, record: SessionRecord): MaybePromise<void>;
-  /** Update-only write; must return false if deleted or expired. Omitting this falls back to get()+set(), which can lose a concurrent revoke race. */
-  update?(id: string, record: SessionRecord): MaybePromise<boolean>;
+  /**
+   * Update-only write; must return false if deleted or expired, and if its `userId`, `data` or `flash` isn't that of
+   * `expected` any more, or two requests at once can undo each other's change. Omitting this falls back to get()+set(),
+   * which can also lose a concurrent revoke race.
+   */
+  update?(id: string, record: SessionRecord, expected: SessionRecord): MaybePromise<boolean>;
   /** Update-only expiry extension; must return false if the session was deleted or expired. */
   touch?(id: string, expiresAt: number): MaybePromise<boolean>;
   delete(id: string): MaybePromise<void>;
-  deleteByUser?(userId: string, exceptId?: string): MaybePromise<void>;
+  /**
+   * Returns the ids of the sessions it found, by which their live connections are found. `revokeAll()` asks again until
+   * there are none, so an empty answer has to mean that nothing was there at one moment after this call: also none that
+   * another request is just deleting. A `DELETE` that waits for such a request says nothing about it, so look once more
+   * when it deleted nothing.
+   */
+  deleteByUser?(userId: string, exceptId?: string): MaybePromise<readonly string[]>;
   prune?(nowMs?: number): MaybePromise<void>;
   close?(): MaybePromise<void>;
 };
 
-export type CookieHelperOptions = {
-  name: string;
-  secrets?: string | readonly string[];
-  maxAge?: number;
-  cookie?: CookieOptions;
-  maxBytes?: number;
-};
+export type SessionStoreOption = SessionStore | (string & {});
 
-export type SessionStoreOption = SessionStore | "cookie-only-unrevocable" | (string & {});
-
-export type CreateSessionOptions = Omit<CookieHelperOptions, "name"> & {
+export type CreateSessionOptions = {
   name?: string;
+  maxAge?: number;
   absoluteMaxAge?: number;
   rolling?: boolean | number;
+  cookie?: CookieOptions;
   store: SessionStoreOption;
 };
 
@@ -67,39 +92,71 @@ export type WriteSessionOptions = {
   request?: Request;
 };
 
-export type SessionManager<T = JsonObject> = {
-  readonly name: string;
-  get(target: SessionTarget, cookies?: CookieMapLike): Promise<T | null>;
-  set(ctx: SessionContext, data: T, options?: WriteSessionOptions): Promise<void>;
-  regenerate(ctx: SessionContext, data: T, options?: WriteSessionOptions): Promise<void>;
-  clear(ctx: SessionContext, options?: { request?: Request }): Promise<void>;
-  revokeAll(userId: string, options?: { except?: SessionTarget }): Promise<void>;
-  flash(ctx: SessionContext, key: string, value: unknown, options?: { request?: Request }): void;
-  consumeFlash<F = JsonObject>(ctx: SessionContext, options?: { request?: Request }): F | null;
+const START_PROVEN = Symbol.for("bloodjet.startProven");
+
+interface SessionStarter<T> {
+  /** Starts a session when `isProven` still says so once it is stored. The browser gets nothing before that. */
+  readonly [START_PROVEN]: (
+    ctx: SessionContext,
+    data: T,
+    options: WriteSessionOptions,
+    isProven: () => Promise<boolean>,
+  ) => Promise<boolean>;
+}
+
+export type SessionManager<T = JsonObject> = SessionVisitors &
+  SessionStarter<T> & {
+    readonly name: string;
+    get(target: SessionTarget, cookies?: CookieMapLike): Promise<T | null>;
+    set(ctx: SessionContext, data: T, options?: WriteSessionOptions): Promise<void>;
+    regenerate(ctx: SessionContext, data: T, options?: WriteSessionOptions): Promise<void>;
+    clear(ctx: SessionContext, options?: { request?: Request }): Promise<void>;
+    revokeAll(userId: string, options?: { except?: SessionTarget }): Promise<void>;
+    flash(ctx: SessionContext, key: string, value: unknown, options?: { request?: Request }): Promise<void>;
+    consumeFlash<F = JsonObject>(ctx: SessionContext, options?: { request?: Request }): Promise<F | null>;
+  };
+
+type CookieConfig = {
+  hostName: string;
+  devName: string;
+  sameSite: SameSite;
+  partitioned?: boolean;
+  forceSecure: boolean;
 };
 
-type DerivedKey = { enc: Uint8Array; mac: Uint8Array };
-type Envelope<T> = { d: T; exp: number; abs?: number; eph?: 1; jti?: string };
-type CookieConfig = { name: string; init: Bun.CookieInit; forceSecure: boolean; maxBytes: number };
-
 const DAY_SECONDS = 86_400;
+const FLASH_TTL_SECONDS = 300;
 const PRUNE_EVERY_WRITES = 16;
 const PRUNE_INTERVAL_MS = 60_000;
 const PRUNE_BATCH_SIZE = 500;
-const HKDF_SALT = Buffer.from("bloodjet-session-v1", "utf8");
+/** Each time another request got ahead, so only a store that never updates gets here. */
+const MAX_UPDATE_TRIES = 100;
 const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
-const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[?::1\]?|.*\.localhost)$/i;
 const EMAIL_RE = /^[^\s@]+@[^\s@.]+\.[^\s@]+$/;
-const COOKIE_ONLY_STORE = "cookie-only-unrevocable";
-const SQLITE_PATH_RE = /[/\\]|\.(?:sqlite3?|db3?)$/i;
 const STORE_FIX =
-  'pass a SQLite path (e.g. "./sessions.sqlite"), a SessionStore, or ' +
-  '"cookie-only-unrevocable" (sign-out cannot revoke cookies)';
-const WAIT_LOCK = new Int32Array(new SharedArrayBuffer(4));
-const PASSIVE_READ_KEY = Symbol.for("bloodjet.passiveSessionRead");
-const isPassiveRead = () =>
-  Boolean((globalThis as Record<symbol, { getStore?: () => boolean } | undefined>)[PASSIVE_READ_KEY]?.getStore?.());
+  'pass a name for a SQLite file (such as "main"), ":memory:", sqliteSessionStore(), sqlSessionStore(url), or a SessionStore';
+/** The live connections of `bloodjet/realtime` on every server, which end together with their session. */
+const END_LIVE_KEY = Symbol.for("bloodjet.endLive");
+const endLive = (target: RevokeTarget) => {
+  type Listeners = Record<symbol, Set<(target: RevokeTarget) => Promise<unknown>> | undefined>;
+  return Promise.all([...((globalThis as Listeners)[END_LIVE_KEY] ?? [])].map((end) => end(target)));
+};
+/** While a live connection asks `auth`: whether that extends the session, and what it is named by. */
+const AUTH_READS_KEY = Symbol.for("bloodjet.authReads");
+const authReads = () => {
+  type Reads = {
+    getStore(): { isPassive: boolean; names: Set<string> } | undefined;
+  };
+  return (globalThis as Record<symbol, Reads | undefined>)[AUTH_READS_KEY]?.getStore();
+};
+const noteAsked = (asked: AskedSessions | undefined, name: string, isAlive: boolean | undefined) =>
+  asked?.set(name, isAlive || (asked.get(name) ?? isAlive));
+function noteRead(key: string, userId: string | undefined): void {
+  const scope = getRequestScope();
+  const names = authReads()?.names ?? (scope && (scope.sessionNames ??= new Set()));
+  names?.add(`session ${key}`);
+  if (userId !== undefined) names?.add(`user ${userId}`);
+}
 
 // Precomputed Argon2id dummy hash matching Bun.password default (m=65536, t=2, p=1) for login timing parity.
 const DUMMY_HASH =
@@ -107,22 +164,20 @@ const DUMMY_HASH =
   "bHb5K0HjLTBv8ti1PqE+PDpbTIxad+bmf3TNJZpboug$" +
   "37A4fxsb4dHM9l+KLCT7wbwEpPsM6gagDchTkvfGKVM";
 
+/** Outside a request, such as in a test, what was passed stands for it. */
+const seenAlone = new WeakMap<object, SeenSessions>();
+
+/** The sessions that the request has read alive, whichever object it read them from. */
+function seenBy(target: SessionTarget): SeenSessions {
+  const scope = getRequestScope();
+  if (scope) return (scope.seenSessions ??= new Map());
+  const whole = "cookies" in target ? (target.request ?? target.cookies) : target;
+  return seenAlone.getOrInsertComputed(whole, () => new Map());
+}
+
 const byteLength = Buffer.byteLength;
-const utf8 = (value: string) => Buffer.from(value, "utf8");
-function fromBase64Url(value: string): Buffer | null {
-  if (!value || !BASE64URL_RE.test(value)) return null;
-  const decoded = Buffer.from(value, "base64url");
-  return toBase64Url(decoded) === value ? decoded : null;
-}
-
-const sha256 = (message: string, key?: Uint8Array) => new Bun.CryptoHasher("sha256", key).update(message).digest();
-
-function requirePositive(value: number, label: string): number {
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new RangeError(`${label} must be a positive finite number`);
-  }
-  return Math.floor(value);
-}
+/** Hashing and verifying share this limit, so every password that was accepted once can also log in. */
+const MAX_PASSWORD_BYTES = 4096;
 
 function toJson(value: unknown): string {
   const serialized = JSON.stringify(value);
@@ -143,239 +198,60 @@ function isExpired(nowMs: number, expiresAt: unknown, absoluteExpiresAt?: unknow
 
 const secondsUntil = (expiresAt: number, nowMs: number) => Math.max(1, Math.ceil((expiresAt - nowMs) / 1000));
 
-function readRawCookie(target: SessionTarget, name: string, maxBytes?: number): string | null {
-  let raw: string | null;
-  if (target instanceof Request) {
-    const header = target.headers.get("cookie");
-    raw = header ? new Bun.CookieMap(header).get(name) : null;
-  } else {
-    raw = ("cookies" in target ? target.cookies : target).get(name);
+function resolveCookieConfig(rawName: string, options: CookieOptions = {}): CookieConfig {
+  const rawOpts = options as Record<string, unknown>;
+  if (rawOpts.httpOnly === false) throw new Error("Session cookie requires httpOnly: true.");
+  if (rawOpts.path !== undefined && rawOpts.path !== "/") {
+    throw new Error('Session cookie uses __Host- and requires path "/".');
   }
-  if (!raw) return null;
-  if (maxBytes && byteLength(name) + 1 + byteLength(raw) > maxBytes) return null;
-  return raw;
-}
+  if (rawOpts.domain !== undefined) throw new Error("Session cookie uses __Host- and cannot set domain.");
+  if (options.secure === false) throw new Error("Session cookie uses __Host- and requires secure: true.");
 
-/** @internal */
-export function resolveSecrets(
-  input?: string | readonly string[],
-  envVar = "BLOODJET_SESSION_SECRET",
-  fallback?: () => string,
-): string[] {
-  let list: string[];
-  if (input !== undefined) {
-    list = typeof input === "string" ? [input] : [...input];
-  } else if (Bun.env[envVar]) {
-    list = [Bun.env[envVar]!];
-  } else if (fallback) {
-    list = [fallback()];
-  } else {
-    list = [];
+  const devName = rawName.replace(/^__host-/i, "");
+  const hostName = `__Host-${devName}`;
+  if (!devName || !COOKIE_NAME_RE.test(devName) || /^__(?:host|secure|http)-/i.test(devName)) {
+    throw new Error(`Invalid cookie name: "${rawName}"`);
   }
-  if (!list.length) {
-    throw new Error(`Missing secret: set ${envVar} (>= 32 bytes) or pass { secrets }`);
-  }
-  if (list.some((secret) => typeof secret !== "string" || !secret.trim() || byteLength(secret) < 32)) {
-    throw new Error("Every secret must be a non-empty string of at least 32 UTF-8 bytes");
-  }
-  return list;
-}
-
-function deriveKeys(secrets: readonly string[]): DerivedKey[] {
-  return secrets.map((secret) => {
-    const raw = utf8(secret);
-    return {
-      enc: new Uint8Array(hkdfSync("sha256", raw, HKDF_SALT, "enc", 32)),
-      mac: new Uint8Array(hkdfSync("sha256", raw, HKDF_SALT, "mac", 32)),
-    };
-  });
-}
-
-function isLocalHttp(request?: Request): boolean {
-  if (!request || Bun.env.NODE_ENV === "production") return false;
-  const xfp = request.headers.get("x-forwarded-proto");
-  if (xfp && /^\s*https\s*(?:,|$)/i.test(xfp)) return false;
-  const forwarded = request.headers.get("forwarded");
-  if (forwarded && /(?:^|;\s*)proto="?https"?/i.test(forwarded.split(",")[0]!)) return false;
-  const url = URL.parse(request.url);
-  return url?.protocol === "http:" && LOCAL_HOST_RE.test(url.hostname);
-}
-
-function resolveCookieConfig(rawName: string, options: CookieOptions = {}, maxBytes = 4096): CookieConfig {
-  const { hostPrefix, ...rest } = options;
-  const name = hostPrefix && !rawName.startsWith("__Host-") ? `__Host-${rawName}` : rawName;
-  if (!name || !COOKIE_NAME_RE.test(name)) {
-    throw new Error(`Invalid cookie name: "${name}"`);
-  }
-  const init: Bun.CookieInit = { httpOnly: true, sameSite: "lax", path: "/", ...rest };
-  const isHost = name.startsWith("__Host-");
-  const forceSecure = isHost || name.startsWith("__Secure-") || init.sameSite === "none" || !!init.partitioned;
-  if (isHost && (init.path !== "/" || init.domain !== undefined || init.secure === false)) {
-    throw new Error(`Cookie "${name}" uses __Host- and requires path "/", no domain, and secure: true`);
-  }
-  if (forceSecure && init.secure === false) {
-    throw new Error(`Cookie "${name}" requires secure: true`);
-  }
-  return { name, init, forceSecure, maxBytes: requirePositive(maxBytes, "maxBytes") };
-}
-
-function writeCookie(
-  ctx: SessionContext,
-  config: CookieConfig,
-  value: string,
-  maxAge?: number,
-  request?: Request,
-  clear = false,
-): void {
-  const hasWrapper = "cookies" in ctx;
-  const cookies = hasWrapper ? ctx.cookies : ctx;
-  const req = request ?? (hasWrapper ? ctx.request : undefined);
-  const secure = config.forceSecure ? true : (config.init.secure ?? !isLocalHttp(req));
-  const attrs: Bun.CookieInit = {
-    ...config.init,
-    secure,
-    maxAge: clear ? 0 : maxAge,
-    expires: clear ? new Date(0) : undefined,
-  };
-  if (!clear) {
-    const size = byteLength(new Bun.Cookie(config.name, value, attrs).toString());
-    if (size > config.maxBytes) {
-      throw new RangeError(`Cookie "${config.name}" exceeds ${config.maxBytes} B (${size} B); use a server-side store`);
-    }
-  }
-  cookies.set(config.name, value, attrs);
-}
-
-/** @internal */
-export function expireCookie(ctx: SessionContext, name: string, options?: CookieOptions, request?: Request): void {
-  writeCookie(ctx, resolveCookieConfig(name, options), "", 0, request, true);
-}
-
-function macSign(key: Uint8Array, aad: string, payload: string): string {
-  const version = aad.slice(0, 2);
-  const tag = toBase64Url(sha256(`${aad}.${payload}`, key));
-  return `${version}.${payload}.${tag}`;
-}
-
-function macVerify(keys: readonly DerivedKey[], aad: string, parts: string[]) {
-  const signature = fromBase64Url(parts[2]!);
-  if (signature?.length !== 32) return null;
-  const message = `${aad}.${parts[1]}`;
-  for (let i = 0; i < keys.length; i++) {
-    if (timingSafeEqual(sha256(message, keys[i]!.mac), signature)) {
-      return { payload: parts[1]!, keyIndex: i };
-    }
-  }
-  return null;
-}
-
-function sealEnvelope<T>(key: DerivedKey, encrypt: boolean, aad: string, envelope: Envelope<T>): string {
-  toJson(envelope.d);
-  const json = toJson(envelope);
-  if (!encrypt) {
-    return macSign(key.mac, aad, toBase64Url(utf8(json)));
-  }
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key.enc, iv).setAAD(utf8(aad));
-  const sealed = Buffer.concat([cipher.update(json, "utf8"), cipher.final(), cipher.getAuthTag()]);
-  return `${aad.slice(0, 2)}.${toBase64Url(iv)}.${toBase64Url(sealed)}`;
-}
-
-function openEnvelope<T>(
-  keys: readonly DerivedKey[],
-  encrypt: boolean,
-  aad: string,
-  config: CookieConfig,
-  target: SessionTarget,
-  nowMs: number,
-): { env: Envelope<T>; keyIndex: number } | null {
-  const parts = readRawCookie(target, config.name, config.maxBytes)?.split(".");
-  if (!parts || parts.length !== 3 || parts[0] !== aad.slice(0, 2) || !parts[1]) return null;
-
-  let json: string | undefined;
-  let keyIndex = -1;
-
-  if (!encrypt) {
-    const verified = macVerify(keys, aad, parts);
-    const decoded = verified && fromBase64Url(verified.payload);
-    if (verified && decoded) {
-      json = decoded.toString("utf8");
-      keyIndex = verified.keyIndex;
-    }
-  } else {
-    const iv = fromBase64Url(parts[1]);
-    const ct = iv?.length === 12 ? fromBase64Url(parts[2]!) : null;
-    if (!iv || !ct || ct.length < 16) return null;
-    const aadBuf = utf8(aad);
-    const ciphertext = ct.subarray(0, -16);
-    const authTag = ct.subarray(-16);
-    for (let i = 0; i < keys.length && keyIndex < 0; i++) {
-      try {
-        const decipher = createDecipheriv("aes-256-gcm", keys[i]!.enc, iv).setAAD(aadBuf).setAuthTag(authTag);
-        json = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-        keyIndex = i;
-      } catch {
-        // Key ring rotation: try the next secret when AES-GCM auth tag fails.
-      }
-    }
-  }
-
-  if (!json) return null;
-  try {
-    const parsed = JSON.parse(json);
-    if (!parsed || typeof parsed !== "object" || !("d" in parsed)) return null;
-    if (isExpired(nowMs, parsed.exp, parsed.abs)) return null;
-    return { env: parsed as Envelope<T>, keyIndex };
-  } catch {
-    return null;
-  }
-}
-
-function makeCookieHelper<T>(
-  options: CookieHelperOptions,
-  encrypt: boolean,
-  sharedKeys?: DerivedKey[],
-  version = encrypt ? "e1" : "m1",
-) {
-  const keys = sharedKeys ?? deriveKeys(resolveSecrets(options.secrets));
-  const primary = keys[0]!;
-  const config = resolveCookieConfig(options.name, options.cookie, options.maxBytes);
-  const aad = `${version}.${config.name}`;
-  const defaultMaxAge = requirePositive(options.maxAge ?? 7 * DAY_SECONDS, "maxAge");
-
+  const sameSite: SameSite = options.sameSite ?? "lax";
+  const forceSecure = options.secure === true || sameSite === "none" || !!options.partitioned;
   return {
-    name: config.name,
-    get(target: SessionTarget): T | null {
-      const nowMs = Date.now();
-      const result = openEnvelope<T>(keys, encrypt, aad, config, target, nowMs);
-      if (!result) return null;
-      if (result.keyIndex > 0 && !(target instanceof Request)) {
-        const upgraded = sealEnvelope(primary, encrypt, aad, result.env);
-        writeCookie(target, config, upgraded, secondsUntil(result.env.exp, nowMs));
-      }
-      return result.env.d;
-    },
-    set(ctx: SessionContext, value: T, opts?: { maxAge?: number; request?: Request }): void {
-      const age = requirePositive(opts?.maxAge ?? defaultMaxAge, "maxAge");
-      const sealed = sealEnvelope(primary, encrypt, aad, { d: value, exp: Date.now() + age * 1000 });
-      writeCookie(ctx, config, sealed, age, opts?.request);
-    },
-    clear(ctx: SessionContext, opts?: { request?: Request }): void {
-      writeCookie(ctx, config, "", 0, opts?.request, true);
-    },
+    hostName,
+    devName,
+    sameSite,
+    partitioned: options.partitioned,
+    forceSecure,
   };
 }
 
-export const signedCookie = <T = string>(options: CookieHelperOptions) => makeCookieHelper<T>(options, false);
-export const encryptedCookie = <T = unknown>(options: CookieHelperOptions) => makeCookieHelper<T>(options, true);
+function writeCookie(ctx: SessionContext, config: CookieConfig, value: string, maxAge?: number, clear = false): void {
+  const cookies = "cookies" in ctx ? ctx.cookies : ctx;
+  const devPlain = !config.forceSecure && isInsecureDevCookie();
+  const name = devPlain ? config.devName : config.hostName;
+  if (devPlain) clearHostCookie(ctx, config.hostName);
+  const opts = {
+    httpOnly: true,
+    sameSite: config.sameSite,
+    path: "/",
+    secure: !devPlain,
+    partitioned: config.partitioned,
+    maxAge,
+  };
+  if (clear) {
+    clearCookie(cookies, name, opts);
+  } else {
+    setCookie(cookies, name, value, opts);
+  }
+}
 
-function resolveStore(raw: unknown): SessionStore | undefined {
+function resolveStore(raw: unknown): SessionStore {
+  if (raw === "cookie-only-unrevocable") {
+    throw new Error(
+      "createSession() requires a server-backed store (a name, sqliteSessionStore(), sqlSessionStore(), or a custom SessionStore); cookie-only sessions are not supported.",
+    );
+  }
   if (raw == null) throw new Error(`createSession() requires \`store\`: ${STORE_FIX}`);
-  if (raw === COOKIE_ONLY_STORE) return undefined;
-  if (typeof raw === "string") {
-    const path = raw.trim();
-    if (path && (path === ":memory:" || SQLITE_PATH_RE.test(path))) return sqliteSessionStore(path);
-  } else if (typeof raw === "object") {
+  if (typeof raw === "string") return sqliteSessionStore(raw);
+  if (typeof raw === "object") {
     const candidate = raw as Partial<SessionStore>;
     if (
       typeof candidate.get === "function" &&
@@ -385,15 +261,13 @@ function resolveStore(raw: unknown): SessionStore | undefined {
       return candidate as SessionStore;
     }
   }
-  throw new Error(`Invalid createSession() store ${typeof raw === "string" ? JSON.stringify(raw) : ""}: ${STORE_FIX}`);
+  throw new Error(`Invalid createSession() store: ${STORE_FIX}`);
 }
 
 export function createSession<T = JsonObject>(options: CreateSessionOptions): SessionManager<T> {
   const store = resolveStore(options?.store);
-  const keys = deriveKeys(resolveSecrets(options.secrets));
-  const primary = keys[0]!;
-  const config = resolveCookieConfig(options.name ?? "__bloodjet_session", options.cookie, options.maxBytes);
-  const defaultAge = requirePositive(options.maxAge ?? 7 * DAY_SECONDS, "maxAge");
+  const config = resolveCookieConfig(options.name ?? "bloodjet_session", options.cookie);
+  const defaultAge = requirePositiveInt(options.maxAge ?? 7 * DAY_SECONDS, "maxAge");
   const defaultAgeMs = defaultAge * 1000;
   const rollingOpt = options.rolling ?? true;
 
@@ -402,255 +276,349 @@ export function createSession<T = JsonObject>(options: CreateSessionOptions): Se
     updateAgeMs = Infinity;
   } else if (rollingOpt === true) {
     updateAgeMs = Math.max(1, Math.floor(defaultAge / 2)) * 1000;
-  } else if (Number.isFinite(rollingOpt) && rollingOpt >= 0) {
-    updateAgeMs = rollingOpt * 1000;
   } else {
-    throw new RangeError("rolling must be a boolean or non-negative finite number");
+    updateAgeMs = requireNonNegativeInt(rollingOpt, "rolling") * 1000;
   }
 
   const absoluteAgeMs =
     options.absoluteMaxAge !== undefined
-      ? requirePositive(options.absoluteMaxAge, "absoluteMaxAge") * 1000
+      ? requirePositiveInt(options.absoluteMaxAge, "absoluteMaxAge") * 1000
       : updateAgeMs < Infinity
         ? Math.max(defaultAge, 30 * DAY_SECONDS) * 1000
         : 0;
 
-  const statelessAad = `v1.${config.name}`;
-  const sidAad = `s1.${config.name}`;
-  const sealStateless = (env: Envelope<T>) => sealEnvelope(primary, true, statelessAad, env);
-  const signSid = (token: string) => macSign(primary.mac, sidAad, token);
-
-  const flashCookie = makeCookieHelper<JsonObject>(
-    { name: `${config.name}_flash`, maxAge: 300, cookie: options.cookie, maxBytes: config.maxBytes },
-    true,
-    keys,
-    "f1",
-  );
-
-  function readSid(target: SessionTarget, fallback?: Request) {
-    const raw =
-      readRawCookie(target, config.name, config.maxBytes) ??
-      (fallback ? readRawCookie(fallback, config.name, config.maxBytes) : null);
-    const parts = raw?.split(".");
-    if (!parts || parts.length !== 3 || parts[0] !== "s1" || !parts[1]) return null;
-    const verified = macVerify(keys, sidAad, parts);
-    if (!verified || fromBase64Url(verified.payload)?.length !== 32) return null;
-    const token = verified.payload;
-    return { token, key: toBase64Url(sha256(token)), keyIndex: verified.keyIndex };
+  function readOwnCookie({ hostName, devName }: CookieConfig, target: SessionTarget, fallback?: Request) {
+    const value = readCookie(target, hostName, fallback);
+    return value || config.forceSecure || !isInsecureDevCookie() ? value : readCookie(target, devName, fallback);
   }
 
-  const seenLive = new WeakMap<object, { key: string; userId?: string }>();
+  function readSid(target: SessionTarget, fallback?: Request) {
+    const raw = readOwnCookie(config, target, fallback);
+    const key = raw && sessionKeyOf(raw);
+    return key ? { token: raw, key } : null;
+  }
+  /** For cookies that this request can't change, or must not seem to have read. */
+  function keyAmong(valueOf: (name: string) => string | null | undefined, isInsecureDev: boolean) {
+    const token = valueOf(config.hostName) || (isInsecureDev && !config.forceSecure && valueOf(config.devName));
+    return token ? sessionKeyOf(token) : null;
+  }
+  sessionReaders.set(config.hostName, {
+    keyOf: (cookies) => readSid({ cookies })?.key,
+    async renew(cookies, hasLeft) {
+      if (updateAgeMs === Infinity) return;
+      const nowMs = Date.now();
+      const loaded = await loadRecord({ cookies }, nowMs);
+      if (!loaded || hasLeft.aborted || !(await extendSession({ cookies }, loaded, nowMs))) return;
+      justRead.set(loaded.sid.key, loaded.record);
+      setImmediate(() => justRead.delete(loaded.sid.key));
+    },
+  });
+
+  /**
+   * The messages for a visitor without a session. They stay in their browser, sealed, because everybody can cause them,
+   * such as with a wrong password: in the store they would push out sessions or fill the disk.
+   */
+  const purpose = `flash:${config.devName}`;
+  const flashCookie = {
+    ...config,
+    hostName: `__Host-bj_flash_${config.devName}`,
+    devName: `bj_flash_${config.devName}`,
+  };
+  /** Of the build, so that a message set by one process can be read by another. */
+  const flashSecret = () => signForBuild("flash", []);
+  const readFlashCookie = async (ctx: SessionContext, req?: Request) => {
+    const sealed = readOwnCookie(flashCookie, ctx, req);
+    return sealed ? openJson<Record<string, unknown>>(sealed, [flashSecret()], { purpose })?.data : undefined;
+  };
+
   const inferUserId = (value: unknown): string | undefined => {
     const raw = (value as { userId?: unknown } | null)?.userId;
     return typeof raw === "string" ? raw : typeof raw === "number" && Number.isFinite(raw) ? String(raw) : undefined;
   };
-  const markSeen = (target: SessionTarget, info: { key: string; userId?: string }, extra?: CookieMapLike) => {
-    seenLive.set(target, info);
-    if ("cookies" in target) {
-      seenLive.set(target.cookies, info);
-      if (target.request) seenLive.set(target.request, info);
-    }
-    if (extra) seenLive.set(extra, info);
-  };
-  const getSeen = (ctx: SessionContext, req?: Request) =>
-    seenLive.get(ctx) ??
-    ("cookies" in ctx
-      ? (seenLive.get(ctx.cookies) ?? (ctx.request ? seenLive.get(ctx.request) : undefined))
-      : undefined) ??
-    (req ? seenLive.get(req) : undefined);
-  const clearSeen = (ctx: SessionContext, req?: Request) => {
-    seenLive.delete(ctx);
-    if ("cookies" in ctx) {
-      seenLive.delete(ctx.cookies);
-      if (ctx.request) seenLive.delete(ctx.request);
-    }
-    if (req) seenLive.delete(req);
-  };
+  const requestOf = (ctx: SessionContext, opts?: { request?: Request }) =>
+    opts?.request ?? ("cookies" in ctx ? ctx.request : undefined);
+  const dropCookie = (ctx: SessionContext) => writeCookie(ctx, config, "", 0, true);
 
-  async function loadSession(target: SessionTarget, nowMs: number, fallback?: Request) {
-    if (!store) {
-      const opened = openEnvelope<T>(keys, true, statelessAad, config, target, nowMs);
-      if (!opened) return null;
-      return {
-        ...opened.env,
-        userId: inferUserId(opened.env.d),
-        ephemeral: !!opened.env.eph,
-        keyIndex: opened.keyIndex,
-        sid: undefined,
-      };
-    }
+  /** What `renew()` read for a page, for the first part that asks right after it. The next turn asks the store again. */
+  const justRead = new Map<string, SessionRecord>();
+  async function loadRecord(target: SessionTarget, nowMs: number, fallback?: Request) {
     const sid = readSid(target, fallback);
+    const asked = getRequestScope()?.askedSessions;
+    noteAsked(asked, config.hostName, sid ? false : undefined);
     if (!sid) return null;
-    const record = await store.get(sid.key);
-    if (!record) return null;
-    if (isExpired(nowMs, record.expiresAt, record.absoluteExpiresAt)) {
-      await store.delete(sid.key);
-      return null;
+    const known = isInPart() && justRead.get(sid.key);
+    if (known) justRead.delete(sid.key);
+    const record = known || (await store.get(sid.key));
+    if (record && !isExpired(nowMs, record.expiresAt, record.absoluteExpiresAt)) {
+      noteAsked(asked, config.hostName, true);
+      seenBy(target).set(sid.key, { key: sid.key, userId: record.userId });
+      return { record, sid };
     }
-    return {
-      d: record.data as T,
-      userId: record.userId,
-      exp: record.expiresAt,
-      abs: record.absoluteExpiresAt,
-      ephemeral: !!record.ephemeral,
-      keyIndex: sid.keyIndex,
-      sid,
-    };
+    return null;
   }
 
+  /** Extends the session and its cookie together when it is time to. False if the session has ended in between. */
+  async function extendSession(
+    target: SessionTarget,
+    { record, sid }: NonNullable<Awaited<ReturnType<typeof loadRecord>>>,
+    nowMs: number,
+  ): Promise<boolean> {
+    const until = Math.min(nowMs + defaultAgeMs, record.absoluteExpiresAt ?? Infinity);
+    const isDue = defaultAgeMs - (record.expiresAt - nowMs) >= updateAgeMs && until > record.expiresAt;
+    // A request alone can't take a cookie, and a browser drops the old one when its time is up.
+    if (!isDue || !store.touch || target instanceof Request) return true;
+    if (!(await store.touch(sid.key, until))) return false;
+    writeCookie(target, config, sid.token, record.ephemeral ? undefined : secondsUntil(until, nowMs));
+    return true;
+  }
+
+  /** For who the visitor is with the answer, if one of these is the session of this request. */
+  function noteChange(keys: readonly (string | undefined)[], change: "written" | "ended"): void {
+    const scope = getRequestScope();
+    if (!scope) return;
+    const isInsecureDev = isInsecureDevCookie(scope);
+    const own = [
+      keyAmong((name) => readCookieIn(scope.arrivedCookies, name), isInsecureDev),
+      keyAmong((name) => scope.rawCookies?.get(name), isInsecureDev),
+    ];
+    if (own.some((key) => key && keys.includes(key))) (scope.sessionChanges ??= new Map()).set(config.hostName, change);
+  }
+
+  /** The store comes first, so that nobody gets in again. */
+  async function endSession(key: string) {
+    await store.delete(key);
+    await endLive({ sessionId: key, reconnect: true });
+  }
+
+  async function isLive(key: string): Promise<boolean> {
+    const record = await store.get(key);
+    return !!record && !isExpired(Date.now(), record.expiresAt, record.absoluteExpiresAt);
+  }
+
+  async function updateRecord(key: string, record: SessionRecord, expected: SessionRecord): Promise<boolean> {
+    return store.update
+      ? await store.update(key, record, expected)
+      : (await store.get(key)) != null && (await store.set(key, record), true);
+  }
+
+  /** Writes the session with another flash, and starts again when another request changed the session in between. */
+  async function changeFlash(
+    ctx: SessionContext,
+    req: Request | undefined,
+    change: (flash: SessionRecord["flash"]) => SessionRecord["flash"],
+  ) {
+    for (let tries = 0; tries < MAX_UPDATE_TRIES; tries++) {
+      const loaded = await loadRecord(ctx, Date.now(), req);
+      if (!loaded) return null;
+      const { record, sid } = loaded;
+      const flash = change(record.flash);
+      if (flash === record.flash || (await updateRecord(sid.key, { ...record, flash }, record))) return loaded;
+    }
+    throw new Error("The session store doesn't update this session.");
+  }
+
+  /**
+   * Stores a session and gives the browser its cookie. False if nothing came of it, and then nobody got a cookie.
+   *
+   * A session of the same person follows from the one the request came with. It keeps its user, so that `revokeAll()` finds
+   * it, and there is none once that one has ended. Only `isProven` starts one from something else, such as a password.
+   */
   async function saveSession(
     ctx: SessionContext,
     data: T,
     opts: WriteSessionOptions | undefined,
-    fresh: boolean,
-  ): Promise<void> {
+    { isNew = false, isProven, tries = 1 }: { isNew?: boolean; isProven?: () => Promise<boolean>; tries?: number } = {},
+  ): Promise<boolean> {
+    refuseCookieInPart();
     const nowMs = Date.now();
-    const ageMs = requirePositive(opts?.maxAge ?? defaultAge, "maxAge") * 1000;
-    const prior = store ? readSid(ctx, opts?.request) : null;
-    if (fresh) {
-      clearSeen(ctx, opts?.request);
-      if (store && prior) await store.delete(prior.key);
-    }
-    const current = fresh ? null : await loadSession(ctx, nowMs, opts?.request);
+    const ageMs = requirePositiveInt(opts?.maxAge ?? defaultAge, "maxAge") * 1000;
+    const req = requestOf(ctx, opts);
+    const prior = readSid(ctx, req);
+    const loaded = await loadRecord(ctx, nowMs, req);
     const explicitUserId = opts?.userId ?? inferUserId(data);
-    if (!fresh && store && prior && !current) {
-      const wasLive = getSeen(ctx, opts?.request);
-      if (wasLive?.key === prior.key && (explicitUserId === undefined || explicitUserId === wasLive.userId)) {
-        clearSeen(ctx, opts?.request);
-        writeCookie(ctx, config, "", 0, opts?.request, true);
-        return;
-      }
-    }
-    if (!fresh && current && explicitUserId !== undefined && explicitUserId !== current.userId) {
-      return saveSession(ctx, data, opts, true);
-    }
-    const baseAbsolute = current?.abs ?? (absoluteAgeMs ? nowMs + absoluteAgeMs : Infinity);
+    const seen = seenBy(ctx);
+    const before = seen.get(prior?.key ?? config.hostName);
+    const goesOn = before && !isProven && (explicitUserId === undefined || explicitUserId === before.userId);
+    const refuse = (): false => {
+      // Without its cookie the request still comes from that session, also when it tries again.
+      if (before) seen.set(config.hostName, before);
+      dropCookie(ctx);
+      return false;
+    };
+    if (!isNew && loaded && !goesOn) return saveSession(ctx, data, opts, { isNew: true });
+
+    const current = isNew ? undefined : loaded?.record;
+    const baseAbsolute = current?.absoluteExpiresAt ?? (absoluteAgeMs ? nowMs + absoluteAgeMs : Infinity);
     const cappedAbsolute = ageMs < defaultAgeMs ? Math.min(baseAbsolute, nowMs + ageMs) : baseAbsolute;
     const abs = Number.isFinite(cappedAbsolute) ? cappedAbsolute : undefined;
     const exp = Math.min(nowMs + ageMs, cappedAbsolute);
     const ephemeral = opts?.ephemeral ?? current?.ephemeral ?? false;
     const cookieAge = ephemeral ? undefined : secondsUntil(exp, nowMs);
-
-    if (!store) {
-      const env: Envelope<T> = {
-        d: data,
-        exp,
-        abs,
-        eph: ephemeral ? 1 : undefined,
-        jti: fresh ? randomId(12) : undefined,
-      };
-      writeCookie(ctx, config, sealStateless(env), cookieAge, opts?.request);
-      return;
-    }
-
-    const token = current?.sid?.token ?? randomId(32);
-    const storeKey = current?.sid?.key ?? toBase64Url(sha256(token));
-    const userId = explicitUserId ?? current?.userId;
     const record: SessionRecord = {
       data: JSON.parse(toJson(data)),
-      userId,
+      flash: current?.flash,
+      userId: explicitUserId ?? (goesOn ? before.userId : undefined),
       expiresAt: exp,
       absoluteExpiresAt: abs,
       ephemeral: ephemeral || undefined,
     };
-    if (current?.sid) {
-      const ok = store.update
-        ? await store.update(storeKey, record)
-        : (await store.get(storeKey)) != null && (await store.set(storeKey, record), true);
-      if (!ok) {
-        clearSeen(ctx, opts?.request);
-        writeCookie(ctx, config, "", 0, opts?.request, true);
-        return;
+    if (loaded && current) {
+      const { key, token } = loaded.sid;
+      if (!(await updateRecord(key, record, current))) {
+        // Another request changed the session or ended it, and the next try sees which.
+        return tries >= MAX_UPDATE_TRIES ? refuse() : saveSession(ctx, data, opts, { tries: tries + 1 });
       }
-    } else {
-      await store.set(storeKey, record);
+      // It can say that somebody has lost a role. `auth` of a live connection can write too, and would be asked for ever.
+      if (!authReads() && !Bun.deepEquals(record.data, current.data)) await endLive({ sessionId: key, recheck: true });
+      writeCookie(ctx, config, token, cookieAge);
+      noteChange([key], "written");
+      return true;
     }
-    writeCookie(ctx, config, signSid(token), cookieAge, opts?.request);
-    markSeen(ctx, { key: storeKey, userId });
+
+    const token = randomId(32);
+    const key = sessionKeyOf(token)!;
+    let isKept = false;
+    await store.set(key, record);
+    try {
+      // It is in the store before this look. So `revokeAll()` finds it there, or has already deleted the one before.
+      if (isProven ? !(await isProven()) : goesOn && !(await isLive(before.key))) return isProven ? false : refuse();
+      if (prior) await endSession(prior.key);
+      noteChange([prior?.key], "written");
+      writeCookie(ctx, config, token, cookieAge);
+      isKept = true;
+    } finally {
+      if (!isKept) await store.delete(key);
+    }
+    seen.set(key, { key, userId: record.userId });
+    return true;
   }
 
   return {
-    name: config.name,
+    name: config.hostName,
 
-    async get(target, cookies) {
-      const effective: SessionTarget = target instanceof Request && cookies ? { cookies, request: target } : target;
-      const nowMs = Date.now();
-      const current = await loadSession(effective, nowMs);
-      if (!current) return null;
-
-      const { d, exp, abs, ephemeral, keyIndex, sid } = current;
-      const nextExp = Math.min(nowMs + defaultAgeMs, abs ?? Infinity);
-      const passive = isPassiveRead();
-      let shouldRoll = !passive && defaultAgeMs - (exp - nowMs) >= updateAgeMs && nextExp > exp;
-
-      if (shouldRoll && store && sid) {
-        if (!store.touch) {
-          shouldRoll = false;
-        } else if (!(await store.touch(sid.key, nextExp))) {
-          return null;
-        }
-      }
-
-      if (sid) markSeen(target, { key: sid.key, userId: current.userId }, cookies);
-
-      if (!passive && (shouldRoll || keyIndex > 0) && !(effective instanceof Request)) {
-        const effExp = shouldRoll ? nextExp : exp;
-        const cookieVal = sid
-          ? signSid(sid.token)
-          : sealStateless({ d, exp: effExp, abs, eph: ephemeral ? 1 : undefined });
-        writeCookie(effective, config, cookieVal, ephemeral ? undefined : secondsUntil(effExp, nowMs));
-      }
-      return d;
+    [SESSION_VISITORS]: {
+      cookie: config,
+      read(cookies, isInsecureDev, seen, asked) {
+        const key = keyAmong((name) => readCookieIn(cookies, name), isInsecureDev);
+        noteAsked(asked, config.hostName, key ? false : undefined);
+        if (!key) return null;
+        const nameOf = (record: SessionRecord | null | undefined) => {
+          if (!record || isExpired(Date.now(), record.expiresAt, record.absoluteExpiresAt)) return null;
+          noteAsked(asked, config.hostName, true);
+          seen.set(key, { key, userId: record.userId });
+          return record.userId === undefined ? `session ${key}` : `user ${record.userId}`;
+        };
+        const record = store.get(key);
+        return isPromise(record) ? record.then(nameOf) : nameOf(record);
+      },
     },
 
-    set: (ctx, data, opts) => saveSession(ctx, data, opts, false),
-    regenerate: (ctx, data, opts) => saveSession(ctx, data, opts, true),
+    async get(target, cookies) {
+      const reads = authReads();
+      const effective: SessionTarget = target instanceof Request && cookies ? { cookies, request: target } : target;
+      const fallback = target instanceof Request ? target : "cookies" in target ? target.request : undefined;
+      const nowMs = Date.now();
+      const loaded = await loadRecord(effective, nowMs, fallback);
+      if (!loaded) return null;
+
+      const { record, sid } = loaded;
+      if (!reads?.isPassive && !isInPart() && !(await extendSession(effective, loaded, nowMs))) return null;
+      noteRead(sid.key, record.userId);
+      return record.data as T;
+    },
+
+    async set(ctx, data, opts) {
+      await saveSession(ctx, data, opts);
+    },
+    async regenerate(ctx, data, opts) {
+      await saveSession(ctx, data, opts, { isNew: true });
+    },
+    [START_PROVEN]: (ctx, data, opts, isProven) => saveSession(ctx, data, opts, { isNew: true, isProven }),
 
     async clear(ctx, opts) {
-      clearSeen(ctx, opts?.request);
-      if (store) {
-        const prior = readSid(ctx, opts?.request);
-        if (prior) await store.delete(prior.key);
-      }
-      writeCookie(ctx, config, "", 0, opts?.request, true);
+      refuseCookieInPart();
+      const req = requestOf(ctx, opts);
+      const prior = readSid(ctx, req);
+      if (prior) await endSession(prior.key);
+      noteChange([prior?.key], "ended");
+      dropCookie(ctx);
     },
 
     async revokeAll(userId, opts) {
-      if (!store?.deleteByUser) {
+      if (!store.deleteByUser) {
         throw new Error("revokeAll() requires a SessionStore implementing deleteByUser()");
       }
       const exceptKey = opts?.except ? readSid(opts.except)?.key : undefined;
-      await store.deleteByUser(userId, exceptKey);
-    },
-
-    flash(ctx, key, value, opts) {
-      flashCookie.set(ctx, { ...flashCookie.get(ctx), [key]: value }, opts);
-    },
-
-    consumeFlash<F = JsonObject>(ctx: SessionContext, opts?: { request?: Request }): F | null {
-      const bag = flashCookie.get(ctx);
-      if (readRawCookie(ctx, flashCookie.name) !== null) {
-        flashCookie.clear(ctx, opts);
+      const ended = new Set<string>();
+      let found: readonly string[] = [];
+      // A request can go on from a session while it is being deleted, and the new one may come too late for that delete.
+      // Once a look finds none, there is none to come: what was stored before the look is gone, and what is stored after
+      // it looks for the session it follows from even later (see `saveSession`), and that one is gone. A login follows from
+      // a password instead, see `loginWithPassword`.
+      for (let tries = 0; tries < MAX_UPDATE_TRIES; tries++) {
+        found = await store.deleteByUser(userId, exceptKey);
+        if (!Array.isArray(found) || !found.length) break;
+        for (const key of found) ended.add(key);
       }
-      return bag && Object.keys(bag).length ? (bag as F) : null;
+      noteChange([...ended], "ended");
+      await endLive({ userId, exceptSessionId: exceptKey, reconnect: true });
+      // `auth` can know somebody by another id than the one their session was saved with.
+      await Promise.all([...ended].map((key) => endLive({ sessionId: key, reconnect: true })));
+      if (!Array.isArray(found))
+        throw new TypeError(
+          "revokeAll(): deleteByUser() of the session store must return the ids of the sessions it found, or their live connections could stay open.",
+        );
+      if (found.length) throw new Error("revokeAll(): the session store still finds sessions of this user.");
+    },
+
+    async flash(ctx, key, value, opts) {
+      const parsedVal = JSON.parse(toJson(value));
+      const req = requestOf(ctx, opts);
+      if (await changeFlash(ctx, req, (flash) => ({ ...flash, [key]: parsedVal }))) return;
+      const flash = { ...(await readFlashCookie(ctx, req)), [key]: parsedVal };
+      const sealed = sealJson(flash, [flashSecret()], { purpose, maxAgeSeconds: FLASH_TTL_SECONDS });
+      writeCookie(ctx, flashCookie, sealed, FLASH_TTL_SECONDS);
+    },
+
+    async consumeFlash<F = JsonObject>(ctx: SessionContext, opts?: { request?: Request }): Promise<F | null> {
+      const req = requestOf(ctx, opts);
+      const carried = await readFlashCookie(ctx, req);
+      if (carried) writeCookie(ctx, flashCookie, "", 0, true);
+      const loaded = await changeFlash(ctx, req, () => undefined);
+      const flash = loaded?.record.flash;
+      if (!carried && !flash) return null;
+      noteShownOnce();
+      return { ...carried, ...flash } as F;
     },
   };
 }
 
-function execSqliteInit(db: Database, sql: string): void {
-  db.exec("PRAGMA busy_timeout = 5000;");
-  for (let attempt = 0; ; attempt++) {
-    try {
-      db.exec(sql);
-      return;
-    } catch (err) {
-      if (attempt >= 12 || !/locked|busy/i.test(String(err))) throw err;
-      Atomics.wait(WAIT_LOCK, 0, 0, 5 + Math.floor(Math.random() * 20));
-    }
-  }
-}
+type SqlRow = {
+  u: string | null;
+  d: string | null;
+  f: string | null;
+  e: number | string;
+  a: number | string | null;
+  p: number;
+};
 
-type SqlRow = { u: string | null; d: string; e: number | string; a: number | string | null; p: number };
+const rowFields = (record: SessionRecord) =>
+  [
+    record.userId ?? null,
+    record.data !== undefined ? toJson(record.data) : null,
+    record.flash !== undefined ? toJson(record.flash) : null,
+    record.expiresAt,
+    record.absoluteExpiresAt ?? null,
+    record.ephemeral ? 1 : 0,
+  ] as const;
+
+const SESSION_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, u TEXT, d TEXT, f TEXT, e INTEGER NOT NULL, a INTEGER, p INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS s_u ON sessions (u);
+  CREATE INDEX IF NOT EXISTS s_e ON sessions (e);
+  CREATE INDEX IF NOT EXISTS s_a ON sessions (a);`;
 
 function decodeRow(row: SqlRow): SessionRecord | null {
   const expiresAt = Number(row.e);
@@ -658,7 +626,8 @@ function decodeRow(row: SqlRow): SessionRecord | null {
   if (isExpired(Date.now(), expiresAt, absoluteExpiresAt)) return null;
   try {
     return {
-      data: JSON.parse(row.d),
+      data: row.d !== null && row.d !== undefined ? JSON.parse(row.d) : undefined,
+      flash: row.f !== null && row.f !== undefined ? JSON.parse(row.f) : undefined,
       userId: row.u ?? undefined,
       expiresAt,
       absoluteExpiresAt,
@@ -667,6 +636,13 @@ function decodeRow(row: SqlRow): SessionRecord | null {
   } catch {
     return null;
   }
+}
+
+/** Compares what the row says. Its text can differ, as when somebody changed a role with SQL. */
+function isRowOf(row: SqlRow, expected: SessionRecord): boolean {
+  const stored = decodeRow(row);
+  const same = (key: "userId" | "data" | "flash") => Bun.deepEquals(stored?.[key], expected[key]);
+  return !!stored && same("userId") && same("data") && same("flash");
 }
 
 function makePruneGate() {
@@ -685,58 +661,21 @@ function makePruneGate() {
   };
 }
 
-export function sqliteSessionStore(path = ":memory:"): SessionStore {
+export function sqliteSessionStore(name = ":memory:"): SessionStore {
+  const path = sqlitePath("The SQLite store of sessions", "sessions", name);
   let db: Database | undefined;
   const pruneGate = makePruneGate();
-
-  function open(): Database {
-    if (db) return db;
-    if (path !== ":memory:" && !path.startsWith("file:")) {
-      const dir = dirname(path);
-      if (dir && dir !== ".") mkdirSync(dir, { recursive: true });
-    }
-    const conn = new Database(path, { create: true });
-    execSqliteInit(
-      conn,
-      `PRAGMA journal_mode = WAL;
-       PRAGMA synchronous = NORMAL;
-       CREATE TABLE IF NOT EXISTS sessions (
-         id TEXT PRIMARY KEY,
-         u TEXT,
-         d TEXT NOT NULL,
-         e INTEGER NOT NULL,
-         a INTEGER,
-         p INTEGER NOT NULL
-       ) STRICT;
-       CREATE INDEX IF NOT EXISTS s_u ON sessions (u);
-       CREATE INDEX IF NOT EXISTS s_e ON sessions (e);
-       CREATE INDEX IF NOT EXISTS s_a ON sessions (a);`,
-    );
-    return (db = conn);
-  }
+  const open = (): Database => (db ??= openSqliteWal(path, SESSION_SCHEMA_SQL));
 
   return {
     get(id) {
-      const conn = open();
-      const row = conn.query("SELECT * FROM sessions WHERE id = ?").get(id) as SqlRow | null;
-      if (!row) return null;
-      const record = decodeRow(row);
-      if (!record) conn.query("DELETE FROM sessions WHERE id = ?").run(id);
-      return record;
+      const row = open().query("SELECT * FROM sessions WHERE id = ?").get(id) as SqlRow | null;
+      return row && decodeRow(row);
     },
     set(id, record) {
       const conn = open();
       const nowMs = Date.now();
-      conn
-        .query("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?)")
-        .run(
-          id,
-          record.userId ?? null,
-          toJson(record.data),
-          record.expiresAt,
-          record.absoluteExpiresAt ?? null,
-          record.ephemeral ? 1 : 0,
-        );
+      conn.query("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)").run(id, ...rowFields(record));
       if (pruneGate.due(nowMs)) {
         const pruneSql =
           "DELETE FROM sessions WHERE id IN " +
@@ -744,23 +683,18 @@ export function sqliteSessionStore(path = ":memory:"): SessionStore {
         conn.query(pruneSql).run(nowMs, nowMs);
       }
     },
-    update(id, record) {
+    update(id, record, expected) {
       const nowMs = Date.now();
+      const conn = open();
+      const row = conn.query("SELECT * FROM sessions WHERE id = ?").get(id) as SqlRow | null;
+      if (!row || !isRowOf(row, expected)) return false;
       return (
-        open()
+        conn
           .query(
-            "UPDATE sessions SET u = ?, d = ?, e = ?, a = ?, p = ? WHERE id = ? AND e > ? AND (a IS NULL OR a > ?)",
+            `UPDATE sessions SET u = ?, d = ?, f = ?, e = ?, a = ?, p = ?
+             WHERE id = ? AND e > ? AND (a IS NULL OR a > ?) AND u IS ? AND d IS ? AND f IS ?`,
           )
-          .run(
-            record.userId ?? null,
-            toJson(record.data),
-            record.expiresAt,
-            record.absoluteExpiresAt ?? null,
-            record.ephemeral ? 1 : 0,
-            id,
-            nowMs,
-            nowMs,
-          ).changes > 0
+          .run(...rowFields(record), id, nowMs, nowMs, row.u, row.d, row.f).changes > 0
       );
     },
     touch(id, expiresAt) {
@@ -775,9 +709,10 @@ export function sqliteSessionStore(path = ":memory:"): SessionStore {
       open().query("DELETE FROM sessions WHERE id = ?").run(id);
     },
     deleteByUser(userId, exceptId) {
-      open()
-        .query("DELETE FROM sessions WHERE u = ? AND (? IS NULL OR id != ?)")
-        .run(userId, exceptId ?? null, exceptId ?? null);
+      const deleted = open()
+        .query("DELETE FROM sessions WHERE u = ? AND (? IS NULL OR id != ?) RETURNING id")
+        .all(userId, exceptId ?? null, exceptId ?? null) as { id: string }[];
+      return deleted.map(({ id }) => id);
     },
     prune(nowMs = Date.now()) {
       pruneGate.mark(nowMs);
@@ -791,67 +726,56 @@ export function sqliteSessionStore(path = ":memory:"): SessionStore {
   };
 }
 
-/** Postgres / SQLite session store backed by Bun.SQL with bounded automatic expiry cleanup. */
 export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore {
   const ownsClient = typeof urlOrSql === "string" || urlOrSql instanceof URL;
   const db = ownsClient ? new Bun.SQL(String(urlOrSql)) : urlOrSql;
 
-  let ready: Promise<void> | undefined;
   const pruneGate = makePruneGate();
   let pruning = false;
 
-  function ensureTable(): Promise<void> {
-    return (ready ??= (async () => {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await db`CREATE TABLE IF NOT EXISTS sessions (
-            id TEXT PRIMARY KEY,
-            u TEXT,
-            d TEXT NOT NULL,
-            e BIGINT NOT NULL,
-            a BIGINT,
-            p SMALLINT NOT NULL
-          )`;
-          await db`CREATE INDEX IF NOT EXISTS s_u ON sessions (u)`;
-          await db`CREATE INDEX IF NOT EXISTS s_e ON sessions (e)`;
-          await db`CREATE INDEX IF NOT EXISTS s_a ON sessions (a)`;
-          return;
-        } catch (err) {
-          const msg = String(err);
-          const transient = /23505|duplicate key|locked|busy/i.test(msg);
-          if (attempt >= 5 || !transient) throw err;
-          await Bun.sleep(10 + Math.floor(Math.random() * 25));
-        }
+  const ensureTable = once(async () => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await db`CREATE TABLE IF NOT EXISTS sessions (
+          id TEXT PRIMARY KEY,
+          u TEXT,
+          d TEXT,
+          f TEXT,
+          e BIGINT NOT NULL,
+          a BIGINT,
+          p SMALLINT NOT NULL
+        )`;
+        await db`CREATE INDEX IF NOT EXISTS s_u ON sessions (u)`;
+        await db`CREATE INDEX IF NOT EXISTS s_e ON sessions (e)`;
+        await db`CREATE INDEX IF NOT EXISTS s_a ON sessions (a)`;
+        return;
+      } catch (err) {
+        const msg = String(err);
+        const transient = /23505|duplicate key|locked|busy/i.test(msg);
+        if (attempt >= 5 || !transient) throw err;
+        await Bun.sleep(10 + Math.floor(Math.random() * 25));
       }
-    })().catch((err) => {
-      ready = undefined;
-      throw err;
-    }));
-  }
+    }
+  });
 
   return {
     async get(id) {
       await ensureTable();
-      const rows = (await db`SELECT u, d, e, a, p FROM sessions WHERE id = ${id}`) as SqlRow[];
+      const rows = (await db`SELECT u, d, f, e, a, p FROM sessions WHERE id = ${id}`) as SqlRow[];
       const row = rows[0];
-      if (!row) return null;
-      const record = decodeRow(row);
-      if (!record) await db`DELETE FROM sessions WHERE id = ${id}`;
-      return record;
+      return row ? decodeRow(row) : null;
     },
 
     async set(id, record) {
       await ensureTable();
       const nowMs = Date.now();
-      const dataJson = toJson(record.data);
-      const userId = record.userId ?? null;
-      const abs = record.absoluteExpiresAt ?? null;
-      const eph = record.ephemeral ? 1 : 0;
-      await db`INSERT INTO sessions (id, u, d, e, a, p)
-        VALUES (${id}, ${userId}, ${dataJson}, ${record.expiresAt}, ${abs}, ${eph})
+      const [userId, dataJson, flashJson, exp, abs, eph] = rowFields(record);
+      await db`INSERT INTO sessions (id, u, d, f, e, a, p)
+        VALUES (${id}, ${userId}, ${dataJson}, ${flashJson}, ${exp}, ${abs}, ${eph})
         ON CONFLICT (id) DO UPDATE SET
           u = EXCLUDED.u,
           d = EXCLUDED.d,
+          f = EXCLUDED.f,
           e = EXCLUDED.e,
           a = EXCLUDED.a,
           p = EXCLUDED.p`;
@@ -867,16 +791,16 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
       }
     },
 
-    async update(id, record) {
+    async update(id, record, expected) {
       await ensureTable();
       const nowMs = Date.now();
-      const dataJson = toJson(record.data);
-      const userId = record.userId ?? null;
-      const abs = record.absoluteExpiresAt ?? null;
-      const eph = record.ephemeral ? 1 : 0;
+      const [row] = (await db`SELECT u, d, f, e, a, p FROM sessions WHERE id = ${id}`) as SqlRow[];
+      if (!row || !isRowOf(row, expected)) return false;
+      const [userId, dataJson, flashJson, exp, abs, eph] = rowFields(record);
       const updated =
-        (await db`UPDATE sessions SET u = ${userId}, d = ${dataJson}, e = ${record.expiresAt}, a = ${abs}, p = ${eph}
-        WHERE id = ${id} AND e > ${nowMs} AND (a IS NULL OR a > ${nowMs})
+        (await db`UPDATE sessions SET u = ${userId}, d = ${dataJson}, f = ${flashJson}, e = ${exp}, a = ${abs}, p = ${eph}
+        WHERE id = ${id} AND e > ${nowMs} AND (a IS NULL OR a > ${nowMs}) AND u IS NOT DISTINCT FROM ${row.u}
+          AND d IS NOT DISTINCT FROM ${row.d} AND f IS NOT DISTINCT FROM ${row.f}
         RETURNING id`) as { id: string }[];
       return updated.length > 0;
     },
@@ -897,11 +821,12 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
 
     async deleteByUser(userId, exceptId) {
       await ensureTable();
-      if (exceptId !== undefined) {
-        await db`DELETE FROM sessions WHERE u = ${userId} AND id != ${exceptId}`;
-      } else {
-        await db`DELETE FROM sessions WHERE u = ${userId}`;
-      }
+      // No session has an empty id.
+      const except = exceptId ?? "";
+      let found: { id: string }[] = await db`DELETE FROM sessions WHERE u = ${userId} AND id != ${except} RETURNING id`;
+      // Postgres shows a statement what was there when it began. This one begins after everything the first waited for.
+      if (!found.length) found = await db`SELECT id FROM sessions WHERE u = ${userId} AND id != ${except}`;
+      return found.map(({ id }) => id);
     },
 
     async prune(nowMs = Date.now()) {
@@ -917,7 +842,7 @@ export function sqlSessionStore(urlOrSql: string | URL | Bun.SQL): SessionStore 
 }
 
 export function normalizeEmail(email: string): string | null {
-  if (typeof email !== "string" || /[\x00-\x1f\x7f]/.test(email)) return null;
+  if (typeof email !== "string" || CONTROL_CHARS.test(email)) return null;
   const normalized = email.trim().toLowerCase();
   return normalized.length <= 254 && EMAIL_RE.test(normalized) ? normalized : null;
 }
@@ -927,8 +852,12 @@ export async function hashPassword(
   options: { memoryCost?: number; timeCost?: number; minLength?: number; maxLength?: number } = {},
 ): Promise<string> {
   if (typeof password !== "string") throw new TypeError("Password must be a string");
-  const min = options.minLength ?? 8;
-  const max = options.maxLength ?? 1024;
+  const min = requirePositiveInt(options.minLength ?? 8, "minLength");
+  const max = requirePositiveInt(options.maxLength ?? 1024, "maxLength");
+  if (max > MAX_PASSWORD_BYTES) throw new RangeError(`maxLength must be <= ${MAX_PASSWORD_BYTES}`);
+  if (min > max) throw new RangeError("minLength must be <= maxLength");
+  if (options.memoryCost !== undefined) requirePositiveInt(options.memoryCost, "memoryCost");
+  if (options.timeCost !== undefined) requirePositiveInt(options.timeCost, "timeCost");
   if (password.length < min || byteLength(password) > max) {
     throw new RangeError(`Password must be between ${min} characters and ${max} bytes`);
   }
@@ -947,7 +876,7 @@ export async function verifyPassword(
   const validInput =
     typeof password === "string" &&
     password.length > 0 &&
-    byteLength(password) <= 1024 &&
+    byteLength(password) <= MAX_PASSWORD_BYTES &&
     typeof hash === "string" &&
     hash.length > 0;
   if (validInput) {
@@ -978,14 +907,19 @@ export async function loginWithPassword<U extends { passwordHash?: string | null
   const email = normalizeEmail(options.email);
   const user = email ? await options.findUser(email) : null;
   const valid = await verifyPassword(options.password, user?.passwordHash, options.dummyHash);
-  if (!valid || !user) {
+  if (!valid || !user || !email) {
     return { ok: false, error: "Invalid email or password" };
   }
-  const { passwordHash: _stripped, ...safeUser } = user;
-  await session.regenerate(ctx, options.toSession(safeUser), {
-    maxAge: options.maxAge,
-    ephemeral: options.ephemeral,
-    request: options.request,
-  });
+  const { passwordHash, ...safeUser } = user;
+  const { maxAge, ephemeral, request } = options;
+  // Whoever changes a password ends all sessions after that. So the new one is gone by then, or the change shows here.
+  const isProven = async () => (await options.findUser(email))?.passwordHash === passwordHash;
+  const hasStarted = await session[START_PROVEN](
+    ctx,
+    options.toSession(safeUser),
+    { maxAge, ephemeral, request },
+    isProven,
+  );
+  if (!hasStarted) return { ok: false, error: "Invalid email or password" };
   return { ok: true, user: safeUser };
 }

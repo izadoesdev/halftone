@@ -18,7 +18,9 @@ export function mountDevPanel(base = "") {
   const host = document.createElement("bloodjet-panel");
   const root = host.attachShadow({ mode: "open" });
   host.id = "bloodjet-dev-panel";
-  root.innerHTML = `<style>
+  const sheet = new CSSStyleSheet();
+  // A <style> would need the permission of Site.csp.
+  sheet.replaceSync(`
 :host{all:initial;position:fixed;bottom:14px;right:14px;z-index:2147483647;color-scheme:light dark;font:13px/1.4 system-ui;--ink:light-dark(#961027,#ff8796);--rule:#85919845}
 button{border:0;font:inherit;color:inherit;cursor:pointer;background:none}
 #t,section{color:light-dark(#172128,#eef3f5);background:light-dark(#f7fafa,#192025);border:1px solid var(--rule);box-shadow:0 5px 24px #00132224,0 2px 5px #0002}
@@ -39,10 +41,10 @@ button:has(.warn)+section article:first-child>b:first-child{color:var(--ink)}
 code{float:right;font-size:13px}
 b~code,b~b{margin-top:9px;font-weight:550}
 button:hover{color:var(--ink)}
-button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
-
-</style><button id=t aria-label="Bloodjet inspector" aria-expanded=false aria-controls=p><svg width=24 viewBox="-16 -16 32 32">${Array.from({ length: 24 }, (_, i) => `<path transform="rotate(${i * 15})" d="M0-3Q-4-10 0-16H3Q-2-10 0-3"/>`).join("")}<circle r="3"/></svg><span aria-live=polite>…</span></button><section id=p aria-label=Bloodjet hidden><header><button>Hide</button>Bloodjet &nbsp; <strong></strong></header><div></div></section>`;
-  const [, toggle, panel] = root.children as unknown as [Element, HTMLButtonElement, HTMLElement];
+button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}`);
+  root.adoptedStyleSheets = [sheet];
+  root.innerHTML = `<button id=t aria-label="Bloodjet inspector" aria-expanded=false aria-controls=p><svg width=24 viewBox="-16 -16 32 32">${Array.from({ length: 24 }, (_, i) => `<path transform="rotate(${i * 15})" d="M0-3Q-4-10 0-16H3Q-2-10 0-3"/>`).join("")}<circle r="3"/></svg><span aria-live=polite>…</span></button><section id=p aria-label=Bloodjet hidden><header><button>Hide</button>Bloodjet &nbsp; <strong></strong></header><div></div></section>`;
+  const [toggle, panel] = root.children as unknown as [HTMLButtonElement, HTMLElement];
   const [header, body] = panel.children as unknown as [HTMLElement, HTMLElement];
   const [hideButton, title] = header.children as unknown as [HTMLButtonElement, HTMLElement];
   const badge = toggle.lastElementChild!;
@@ -158,14 +160,18 @@ button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
   toggle.onclick = flip;
   hideButton.onclick = () => {
     host.remove();
-    // Best-effort hide notification; panel is already removed from the page.
     fetch(panelUrl, { method: "POST" }).catch(() => undefined);
   };
   addEventListener("keydown", (e) => {
     if ((e as KeyboardEvent).key === "Escape" && !panel.hidden) flip();
   });
   addEventListener("bloodjet:nav", load);
-  addEventListener("bloodjet:dev-update", load);
+  // The answer needs the server's copy rebuilt, which would hold up the next save in a run of edits.
+  let updateTimer: ReturnType<typeof setTimeout> | undefined;
+  addEventListener("bloodjet:dev-update", () => {
+    clearTimeout(updateTimer);
+    updateTimer = setTimeout(load, 1000);
+  });
   document.documentElement.append(host);
   load();
 }

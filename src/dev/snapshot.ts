@@ -4,11 +4,14 @@ import { manifestPath, type Files } from "../core/constants";
 import type { ClientInfo } from "../core/request-scope";
 import type { Middleware, RealtimeServer, Site } from "../index";
 import { wantsMarkdown, type AgentDetector } from "../routing/negotiate";
-import { decodePathname, filename, type RouteManifest } from "../routing/route-match";
+import { filename, type RouteManifest } from "../routing/route-match";
 import type { CompiledRules, MiddlewareMatcher, ResolvedConfig } from "../routing/rules";
 import { match, type Route } from "../server/live";
 import type { loadSite } from "../site/load";
 import type { ProjectGraph } from "./project-graph";
+
+/** A script the page runs and its replacement. With `ids`, the new script replaces only those files. */
+export type ScriptSwap = [oldUrl: string, newUrl: string, ids?: string[]];
 
 export type BuildPhase = "current" | "building" | "stale" | "closed";
 
@@ -26,6 +29,7 @@ export type Snapshot = {
   detector: AgentDetector | null;
   middleware?: Middleware;
   mwMatches: MiddlewareMatcher | null;
+  csp?: import("../site/load").CompiledCsp;
   routeManifest?: RouteManifest;
   realtime?: RealtimeServer;
   resolveClient: (req: Request, peerIp?: string) => ClientInfo;
@@ -38,8 +42,9 @@ export type Snapshot = {
   modeReasons?: Map<string, string>;
   pageMeta?: Map<string, { clients: { name?: string; path: string; mode: string }[]; personal: boolean }>;
   css?: [string, string, string?][];
-  hmr?: [string, string][];
-  /** True on fast CSS/island snapshots whose files map still holds pre-edit HTML until SSR/URL flush. */
+  /** The build that `css` and `hmr` change. */
+  from?: string;
+  hmr?: ScriptSwap[];
   htmlStale?: true;
   hasLlms?: boolean;
   liveOutputs?: ReadonlySet<string>;
@@ -145,15 +150,9 @@ export function attachLazyLifecycle(
     if (isStale()) return false;
     if (isDerived(effPath, req)) return finishFg();
 
-    let decoded = effPath;
-    try {
-      decoded = decodeURIComponent(effPath);
-    } catch {
-      // Keep raw pathname when percent-encoding is malformed; static guard handles 404.
-    }
     let out = "";
     try {
-      out = filename(decoded);
+      out = filename(effPath);
     } catch {
       // Unmappable path falls through to route matching / finishFg.
     }
@@ -197,52 +196,4 @@ export function attachLazyLifecycle(
     if (emitted && !snap.files.has(effPath)) return finishFg();
     return !isStale();
   };
-}
-
-export function renderSnapshot(
-  snapshot: Snapshot,
-  path: string,
-  req: Request,
-  isCurrent: () => boolean,
-  client?: ClientInfo,
-) {
-  const found = match(snapshot.routes, path);
-  const dec = path.includes("%") ? decodePathname(path) : null;
-  const cleanPath = dec && !dec.hasSlash ? dec.normalized : path;
-  const staticMatch =
-    snapshot.files.has(cleanPath) ||
-    snapshot.files.has(
-      snapshot.config.trailingSlash
-        ? cleanPath + "index.html"
-        : cleanPath === "/"
-          ? "/index.html"
-          : cleanPath + "/index.html",
-    );
-  if ((found?.route.path.includes(":") || found?.route.path.includes("*")) && staticMatch) return;
-  const handler = found?.route.methods[req.method === "HEAD" ? "GET" : req.method];
-  if (!handler) return;
-  snapshot.rendering++;
-  let finished = false;
-  const done = () => {
-    if (finished) return;
-    finished = true;
-    snapshot.rendering--;
-    if (!snapshot.rendering && !isCurrent()) snapshot.graph.dispose();
-  };
-  return snapshot.graph
-    .run(async () => handler(req, found!.params, undefined, client))
-    .then(
-      (response) => {
-        if (!response.headers.has("X-Accel-Buffering") || !response.body) {
-          done();
-          return response;
-        }
-        const body = response.body.pipeThrough(new TransformStream({ flush: done, cancel: done } as Transformer));
-        return new Response(body, response);
-      },
-      (error) => {
-        done();
-        throw error;
-      },
-    );
 }

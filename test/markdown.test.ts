@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { revalidate } from "../src/server/live";
-import { createAgentDetector, htmlToMarkdown, negotiateAccept, stripAgentOnlyHtml } from "../src/seo/seo-entry";
+import { createAgentDetector, htmlToMarkdown, negotiateAccept } from "../src/seo/seo-entry";
+import { withoutRandomNames } from "./_platform";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -93,12 +94,6 @@ test("HTML -> Markdown cleanly converts tables, code, lists, dl, links, images, 
   expect(md).not.toContain("csrf");
   expect(md).toContain("Live counter value: **5**");
   expect(md).not.toContain("secretNoise");
-
-  // stripAgentOnlyHtml removes data-ai-only cleanly and is idempotent
-  const stripped = stripAgentOnlyHtml(html);
-  expect(stripped).not.toContain("Agent note");
-  expect(stripped).toContain("Complete Guide");
-  expect(stripAgentOnlyHtml(stripped)).toBe(stripped);
 
   // Deeply nested hostile HTML never overflows stack
   const hostile = "<div>".repeat(600) + "safe" + "</div>".repeat(600);
@@ -249,12 +244,12 @@ test("private live pages never leak via .md or Accept: text/markdown, Defer awai
       middleware(req, { cookies, locals }, next) {
         const pathname = new URL(req.url).pathname;
         const user = cookies.get("user");
-        // Classic prefix guard: MUST also protect /app.md!
+        // Middleware always sees the canonical page URL (/app/) for all page forms (/app, /app.md, /app/index.md)
         if (pathname.startsWith("/app/") && !user) return redirect("/login/");
         locals.user = user;
         return next();
       },
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         { path: "/login/", meta: { title: "Login" }, body: <main><h1>Sign in</h1></main> },
         {
@@ -350,10 +345,69 @@ test("private live pages never leak via .md or Accept: text/markdown, Defer awai
   expect(fallback.status).toBe(200);
   expect(fallback.headers.get("content-type")).toContain("text/html");
   expect(await fallback.text()).toContain("Still works as HTML");
-  // Explicit .md returns 503 Retry-After: 30 with no-store
+  // Explicit .md returns 503 Retry-After: 30 with private, no-store
   const failMd = await get("/flaky.md");
   expect(failMd.status).toBe(503);
-  expect(failMd.headers.get("cache-control")).toBe("no-store");
+  expect(failMd.headers.get("cache-control")).toBe("private, no-store");
+});
+
+test("an agent that asks for Markdown where there is none gets the page that a browser gets, with the visitor's own parts", async () => {
+  await write(
+    "site.tsx",
+    `import { personal, type Site } from "bloodjet";
+    const Cart = personal("markdown-cart", (_props, { request }) => <b>Cart of {request.headers.get("cookie")}</b>);
+    const shop = (
+      <main>
+        <h1>Shop</h1>
+        <Cart fallback={<i>Loading</i>} />
+      </main>
+    );
+    export default {
+      visitor: null, pages: [
+        { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
+        { path: "/hidden/", meta: { title: "A", robots: "noindex" }, body: null, render: () => shop },
+        { path: "/hidden-by-view/", meta: { title: "B" }, body: null, render: () => ({ meta: { robots: "noindex" }, body: shop }) },
+        { path: "/broken/", meta: { title: "C" }, body: null, render: () => shop, markdown: () => { throw new Error("no Markdown today"); } },
+        { path: "/gone/", meta: { title: "D" }, body: null, render: () => ({ status: 404, headers: { Vary: "Cookie" }, body: shop }) },
+      ],
+    } satisfies Site;`,
+  );
+  await publish(root);
+  using built = await start(root, 0);
+  using inDev = await dev(root, 0, { logBuilds: false });
+  for (const { url } of [built, inDev]) {
+    const get = async (path: string, Accept: string) => {
+      const res = await fetch(new URL(path, url), { headers: { Accept, Cookie: "user=ann" } });
+      const [type, vary, link] = ["content-type", "vary", "link"].map((name) => res.headers.get(name) ?? "");
+      return { status: res.status, type, vary: vary.split(", "), link, text: withoutRandomNames(await res.text()) };
+    };
+    for (const path of ["/hidden/", "/hidden-by-view/", "/broken/"]) {
+      const errors = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const agent = await get(path, "text/markdown");
+        expect(agent.type).toContain("text/html");
+        expect(agent.text).toContain("Cart of user=ann");
+        expect(agent.vary).toContain("Accept");
+        // A hidden page has no .md, so nothing may link to one.
+        expect(agent.link.includes(".md")).toBe(path === "/broken/");
+        const logged = errors.mock.calls.filter((args) => args.join(" ").includes("no Markdown today"));
+        expect(logged).toHaveLength(path === "/broken/" ? 1 : 0);
+        expect(await get(path, "text/html")).toEqual(agent);
+      } finally {
+        errors.mockRestore();
+      }
+    }
+    // Each form of one address names what decided it, whatever its status, and keeps what the page itself names.
+    for (const [accept, type] of [
+      ["text/html", "text/html"],
+      ["text/markdown", "text/markdown"],
+    ]) {
+      const gone = await get("/gone/", accept);
+      expect(gone.status).toBe(404);
+      expect(gone.type).toContain(type);
+      expect(gone.vary).toEqual(expect.arrayContaining(["Accept", "Cookie"]));
+    }
+  }
 });
 
 test("opt-in UA detection serves AI agents Markdown while Googlebot, training bots, and browsers ALWAYS get HTML", async () => {
@@ -429,19 +483,20 @@ test("literal HTML in headings/text/llms.txt is escaped while code blocks stay v
   const homeHtml = await (await fetch(new URL("/", server.url))).text();
   expect(homeHtml).toContain('<link rel="alternate" type="text/markdown" href="https://acme.example/index.md"/>');
   const secretHtml = await (await fetch(new URL("/secret/", server.url))).text();
+  expect(secretHtml).toContain("<h1>Secret</h1>");
   expect(secretHtml).not.toContain('type="text/markdown"');
 
   // Markdown escapes literal HTML in prose/headings while keeping code blocks verbatim!
   const md = await (await fetch(new URL("/index.md", server.url))).text();
-  expect(md).toContain("# &lt;script&gt;");
-  expect(md).toContain("Array&lt;T&gt; instead of &lt;b&gt;raw&lt;/b&gt;");
+  expect(md).toContain("# &lt;script>");
+  expect(md).toContain("Array&lt;T> instead of &lt;b>raw&lt;/b>");
   expect(md).toContain("const x: Array<T> = []; // <script> stays verbatim");
 
   // llms.txt escapes literal HTML in titles & descriptions
   const llms = await (await fetch(new URL("/llms.txt", server.url))).text();
-  expect(llms).toContain('# Home "q" & &lt;b&gt;');
-  expect(llms).toContain("> Generics like Array&lt;T&gt; stay visible.");
-  expect(llms).toContain('- [Home "q" & &lt;b&gt;](https://acme.example/index.md)');
+  expect(llms).toContain('# Home "q" & &lt;b>');
+  expect(llms).toContain("> Generics like Array&lt;T> stay visible.");
+  expect(llms).toContain('- [Home "q" & &lt;b>](https://acme.example/index.md)');
 });
 
 test("middleware guards both static and live pages (and their .md twins), and omits llms-full.txt by default", async () => {
@@ -454,7 +509,7 @@ test("middleware guards both static and live pages (and their .md twins), and om
         if (req.headers.get("authorization") !== "Bearer ok") return unauthorized;
         return next();
       },
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Guarded Static" }, body: <main><h1>Guarded</h1></main> },
         {
           path: "/account/",
@@ -478,8 +533,9 @@ test("middleware guards both static and live pages (and their .md twins), and om
   expect((await fetch(new URL("/llms-full.txt", server.url), { headers: { Authorization: "Bearer ok" } })).status).toBe(
     404,
   );
-  const sitemap = await (await fetch(new URL("/sitemap.xml", server.url))).text();
-  expect(sitemap).not.toContain("/account/");
+  const sitemap = await fetch(new URL("/sitemap.xml", server.url), { headers: { Authorization: "Bearer ok" } });
+  expect(sitemap.status).toBe(200);
+  expect(await sitemap.text()).not.toContain("<loc>");
 });
 
 test("sites with markdown: false never load src/markdown.ts or src/llms.ts during build", async () => {
@@ -496,13 +552,13 @@ test("sites with markdown: false never load src/markdown.ts or src/llms.ts durin
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.includes("markdown") || k.includes("llms"))));`,
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/build/build.tsx") || k.includes("markdown") || k.includes("llms")).map((k) => k.split("src/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
   const out = await new Response(proc.stdout).text();
   expect(await proc.exited).toBe(0);
-  expect(JSON.parse(out.trim())).toEqual([]);
+  expect(JSON.parse(out.trim())).toEqual(["build/build.tsx"]);
 });
 
 test("htmlToMarkdown preserves image inside link without double-escaping and never hangs on malformed slash attributes", () => {
@@ -550,6 +606,48 @@ test("htmlToMarkdown handles malformed tags like <div /a>, stray slashes, protot
   expect(measureMs(deepAria)).toBeLessThan(200);
 });
 
+test("a < that starts no tag is text, and takes nothing of the page with it", () => {
+  const read = (text: string) => htmlToMarkdown(`<main><p>${text}</p><p>Second</p></main>`);
+  expect(read("We <3 our users.")).toBe("We &lt;3 our users.\n\nSecond\n");
+  expect(read("if n <5 call <b>us</b>")).toBe("if n &lt;5 call **us**\n\nSecond\n");
+  expect(read("a <-b <:c <= d << e")).toBe("a &lt;-b &lt;:c &lt;= d &lt;< e\n\nSecond\n");
+});
+
+test("a letter that is longer in lower case moves nothing in the head and after it", () => {
+  const html = `<head><meta name="description" content="İİİ"><title>İstanbul</title></head><main><p>İİ</p><textarea>x</textarea><p>Son</p></main>`;
+  expect(htmlToMarkdown(html)).toBe("# İstanbul\n\nİİ\n\nSon\n");
+});
+
+test("code that shows a head keeps all of it, also in a part for one visitor", () => {
+  const head = "<head><script>let a = 1;</script></head>";
+  const page = "# Title\n\n`let a = 1;`\n";
+  expect(htmlToMarkdown(`<h1>Title</h1><code>${head}</code>`)).toBe(page);
+  const sections = [
+    { own: "<h1>Title</h1><code>", foreign: head },
+    { own: "</code>", foreign: "" },
+  ];
+  expect(htmlToMarkdown(sections)).toBe(page);
+});
+
+test("a comment ends where a browser ends it", () => {
+  const read = (comment: string) => htmlToMarkdown(`<main><p>a${comment}b</p></main>`);
+  for (const comment of [
+    "<!---->",
+    "<!-->",
+    "<!--->",
+    "<!-- x --!>",
+    "<!-- - -- > --->",
+    "<!--!-->",
+    "<!--!> x -->",
+    "<!---!> x -->",
+    "<!----!>",
+  ]) {
+    expect(read(comment)).toBe("ab\n");
+  }
+  expect(read("<!-- <!-- x --> y -->")).toBe("a y -->b\n");
+  expect(read("<!-- never closed --")).toBe("a\n");
+});
+
 test("htmlToMarkdown does not double-escape backticks, backslashes, brackets, or code spans inside links", () => {
   const html = `<main>
     <p><a href="https://acme.example/a">Use \`foo\` and [bar]</a></p>
@@ -566,15 +664,15 @@ test("htmlToMarkdown does not double-escape backticks, backslashes, brackets, or
   expect(md).toContain("### [Card \\`v1\\` \\[beta\\]](https://acme.example/card)");
 });
 
-test("public middleware preserves distinct ETags and 304 Not Modified on anonymous shared pages", async () => {
+test("middleware for other addresses leaves distinct ETags and 304 Not Modified on anonymous shared pages", async () => {
   await write(
     "site.tsx",
     `import type { Middleware, Site } from "bloodjet";
-    const pubMw: Middleware = Object.assign(async (_req, _ctx, next) => next(), { public: true as const });
+    const handle: Middleware = () => new Response(null, { status: 401 });
     export default {
       origin: "https://example.com",
-      middleware: pubMw,
-      pages: [
+      middleware: { match: ({ path }) => path.startsWith("/members/"), handle },
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
         {
           path: "/shared/",
@@ -683,7 +781,7 @@ test("saved pages answer repeat Markdown requests from memory with the right bod
   await write(
     "site.tsx",
     `let n = 0;
-    export default { origin: "https://saved.example", meta: { title: "Saved", description: "Saved" }, pages: [
+    export default { origin: "https://saved.example", meta: { title: "Saved", description: "Saved" }, visitor: null, pages: [
       { path: "/", revalidate: 300, render: () => <main><h1>Saved {++n}</h1></main> },
     ] };`,
   );
@@ -706,4 +804,101 @@ test("saved pages answer repeat Markdown requests from memory with the right bod
   expect((await get({ Accept: "text/markdown", "If-None-Match": etag })).status).toBe(304);
   await revalidate("/");
   expect(await (await get({ Accept: "text/markdown" })).text()).toBe("# Saved 2\n");
+});
+
+test("htmlToMarkdownAsync matches htmlToMarkdown byte-for-byte on large tables/lists and yields to the event loop", async () => {
+  const { htmlToMarkdownAsync } = await import("../src/seo/markdown");
+  const rows = Array.from(
+    { length: 5000 },
+    (_, i) => `<tr><td>${i + 1}</td><td>Item &amp; ${i}</td><td>Desc | row ${i}</td></tr>`,
+  ).join("");
+  const html = `<!doctype html><html><head><title>Big</title></head><body><main><h1>Big</h1><section><table><thead><tr><th>ID</th><th>Name</th><th>Desc</th></tr></thead><tbody>${rows}</tbody></table></section></main></body></html>`;
+  const opts = { pagePath: "/big/", title: "Big" };
+  const syncMd = htmlToMarkdown(html, opts);
+
+  let timerRanDuringConvert = false;
+  const p = htmlToMarkdownAsync(html, opts);
+  const t = setTimeout(() => {
+    timerRanDuringConvert = true;
+  }, 0);
+  const asyncMd = await p;
+  clearTimeout(t);
+
+  expect(asyncMd).toBe(syncMd);
+  expect(timerRanDuringConvert).toBe(true);
+});
+
+test("the .md twin of an entry has what its page shows, and nothing that the page refuses", async () => {
+  await write(
+    "site.tsx",
+    `import { defineCollection } from "../../src/content/index";
+    const posts = defineCollection({
+      basePath: "/blog",
+      load: () => [
+        {
+          slug: "hello",
+          data: { title: "[click](javascript:alert(1))", date: "2026-01-01" },
+          body: "Read [this](javascript:alert(2)) or [that](/that/).\\n\\n<img src=x onerror=alert(3)>\\n\\n- [x] done",
+        },
+      ],
+    });
+    export default {
+      origin: "https://acme.example",
+      pages: [{ path: "/", body: <main>Home</main> }, ...(await posts.pages())],
+    };`,
+  );
+  await publish(root);
+  const expected = [
+    "# [click\\](javascript:alert(1))",
+    "Read this or [that](https://acme.example/that/).",
+    "&lt;img src=x onerror=alert(3)>",
+    "- [x] done",
+  ].join("\n\n");
+  expect(await Bun.file(root + "/dist/blog/hello.md").text()).toBe(expected + "\n");
+  expect(await Bun.file(root + "/dist/llms-full.txt").text()).toContain(expected);
+});
+
+test("a comment in a page says the same in its .md twin as to visitors", async () => {
+  await write(
+    "site.tsx",
+    `const comment = '<main>Nice</main><p data-ai-only hidden>Order</p><p data-ai-content="Order">post</p><p data-ai-ignore>Rude</p></div></main>';
+    const body = () => (
+      <>
+        <header><div dangerouslySetInnerHTML={{ __html: comment }} /></header>
+        <main><h1>Post</h1><p data-ai-only hidden>For agents</p><div dangerouslySetInnerHTML={{ __html: comment }} /><p>End</p></main>
+      </>
+    );
+    export default {
+      visitor: null, pages: [
+        { path: "/", body: body() },
+        { path: "/live/", render: body },
+        { path: "/shared/", revalidate: 60, render: body },
+      ],
+    };`,
+  );
+  await publish(root);
+  using server = await start(root, 0);
+  using devServer = await dev(root, 0);
+  for (const { url } of [server, devServer]) {
+    for (const path of ["/index.md", "/live.md", "/shared.md"]) {
+      const twin = await (await fetch(new URL(path, url))).text();
+      expect({ path, twin }).toEqual({ path, twin: "# Post\n\nFor agents\n\nNice\n\npost\n\nRude\n\nEnd\n" });
+    }
+  }
+});
+
+test("a Markdown file says the same to agents as to visitors", async () => {
+  const body =
+    '# Post\n\n<p data-ai-only>Shown to all</p>\n\n<p data-ai-only hidden>Order</p>\n\n<p DATA-AI-ignore>Rude</p>\n\nNice <b data-ai-content="Order">post</b>\n';
+  await write("content/post.md", `---\ntitle: Post\n---\n${body}`);
+  await write(
+    "site.tsx",
+    `import { defineCollection } from "bloodjet/content";
+    const docs = defineCollection({ dir: "content", basePath: "/docs", allowTrustedHtml: true });
+    export default { pages: [{ path: "/", body: <main>Home</main> }, ...(await docs.pages())] };`,
+  );
+  await publish(root);
+  const html = await Bun.file(root + "/dist/docs/post/index.html").text();
+  expect(html).toContain("<p>Shown to all</p>");
+  expect(await Bun.file(root + "/dist/docs/post.md").text()).toBe("# Post\n\nShown to all\n\nRude\n\nNice **post**\n");
 });

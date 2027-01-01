@@ -1,7 +1,13 @@
 import { readdirSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
 
+/** A file changed this recently may change again within one clock tick, so its timestamp proves nothing. */
+export const RECENT_NS = 2_000_000_000n;
+
 export const hash = (bytes: string | Uint8Array) => Bun.hash(bytes).toString(36);
+
+/** For a file that somebody else can have made: with `hash` they could make one that takes the place of another. */
+export const hashContent = (bytes: Uint8Array) => Bun.CryptoHasher.hash("sha256", bytes, "hex");
 
 export function contentCache(root: string, kind: "images" | "http" | "data" | "og", pattern: string) {
   const base = Bun.env.VERCEL === "1" ? ".vercel/cache/bloodjet" : ".bloodjet-cache";
@@ -28,14 +34,13 @@ export function contentCache(root: string, kind: "images" | "http" | "data" | "o
     async read(source: string, ext: string) {
       const entry = entries.get(source + "." + ext);
       if (!entry) return;
-      const bytes = await Bun.file(root + "/" + entry.path)
-        .bytes()
-        .catch((error: Bun.SystemError) => {
-          if (error.code !== "ENOENT") throw error;
-        });
+      const file = Bun.file(root + "/" + entry.path);
+      const bytes = await file.bytes().catch((error: Bun.SystemError) => {
+        if (error.code !== "ENOENT") throw error;
+      });
       if (!bytes || hash(bytes) !== entry.digest) return;
       unused.delete(entry.path);
-      return { bytes, digest: entry.digest };
+      return { bytes, digest: entry.digest, file };
     },
     async write(source: string, ext: string, bytes: Uint8Array) {
       const digest = hash(bytes);
@@ -48,6 +53,7 @@ export function contentCache(root: string, kind: "images" | "http" | "data" | "o
       if (old) unused.add(old.path);
       unused.delete(path);
       entries.set(source + "." + ext, { path, digest });
+      return { digest, file: Bun.file(target) };
     },
     async prune() {
       if (!unused.size) return;
@@ -59,7 +65,6 @@ export function contentCache(root: string, kind: "images" | "http" | "data" | "o
 type JSONValue = null | boolean | number | string | JSONValue[] | { [key: string]: JSONValue };
 const loads = new Map<string, Promise<unknown>>();
 
-/** Cache explicitly public build data. Never pass request-specific or private data. */
 export function cacheJSON<T extends JSONValue>(
   root: string,
   name: string,

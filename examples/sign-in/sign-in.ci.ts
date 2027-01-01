@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import zlib from "node:zlib";
@@ -143,6 +144,10 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
   beforeAll(async () => {
     process.env.AUTH_DB_PATH = appDb;
     process.env.BETTER_AUTH_SECRET = SECRET;
+    for (const name of ["GITHUB", "GOOGLE"]) {
+      process.env[`${name}_CLIENT_ID`] = "test-client";
+      process.env[`${name}_CLIENT_SECRET`] = "test-secret";
+    }
     providers = await startFakeProviders();
   });
 
@@ -197,6 +202,7 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
       method: "POST",
       redirect: "manual",
       headers: { Cookie: adaCookie, Origin: base, "Sec-Fetch-Site": "same-origin" },
+      body: new URLSearchParams(),
     });
     expect(out.status).toBe(303);
     const cleared = mergeCookies(out, adaCookie);
@@ -248,27 +254,241 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
       headers: { "Content-Type": "application/json", Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
       body: JSON.stringify({ email: "ada@acme.test", password: "StrongPassword123!" }),
     })).status).toBe(403);
+
+    // Guessing passwords ends at the limit, and then the right one doesn't get in either
+    const signIn = (password: string) => fetch(`${base}/login/`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: base, "Sec-Fetch-Site": "same-origin" },
+      body: new URLSearchParams({ email: "ada@acme.test", password }),
+    });
+    expect((await signIn("StrongPassword123!")).status).toBe(303);
+    const guesses: number[] = [];
+    for (let i = 0; i < 20; i++) guesses.push((await signIn(`wrong-${i}`)).status);
+    expect(guesses.at(-1)).toBe(429);
+    expect(new Set(guesses.slice(0, 16))).toEqual(new Set([422]));
+    expect((await signIn("StrongPassword123!")).status).toBe(429);
+
+    // Nor does asking Better Auth itself, by any of its ways to try a password, an account or a reset link
+    const askAuth = (path: string, body: object) => fetch(`${base}/api/auth${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: base, "Sec-Fetch-Site": "same-origin", Cookie: ghSession },
+      body: JSON.stringify(body),
+    });
+    const email = "ada@acme.test", password = "StrongPassword123!";
+    for (const [path, body] of Object.entries({
+      "/sign-in/email": { email, password },
+      "/sign-up/email": { email, password, name: "Ada" },
+      "/request-password-reset": { email },
+      "/reset-password": { token: "guess", newPassword: password },
+      "/verify-password": { password },
+      "/change-password": { currentPassword: password, newPassword: password },
+    })) expect({ path, status: (await askAuth(path, body)).status }).toEqual({ path, status: 429 });
+  });
+
+  test("a session that is renewed reaches the browser, wherever the site asks for it", async () => {
+    await publish(APP_DIR);
+    using srv = await start(APP_DIR, 0);
+    const base = srv.url.origin;
+    // Not by its address, where the test before has used up the tries.
+    const { getAuth } = await import("./auth");
+    const up = await (await getAuth()).api.signUpEmail({
+      headers: new Headers({ Host: srv.url.host }),
+      body: { email: "kay@acme.test", password: "StrongPassword123!", name: "Kay" },
+      asResponse: true,
+    });
+    expect(up.status).toBe(200);
+    const Cookie = mergeCookies(up);
+    const day = 24 * 60 * 60 * 1000;
+    using db = new Database(appDb);
+    const lasts = () => {
+      const row = db.query("SELECT s.expiresAt FROM session s JOIN user u ON u.id = s.userId WHERE u.email = 'kay@acme.test'").get();
+      return (new Date((row as { expiresAt: string }).expiresAt).getTime() - Date.now()) / day;
+    };
+    const paths = ["/account/", "/api/me"];
+    for (const path of [...paths, ...paths].sort(() => Math.random() - 0.5)) {
+      // As if the last visit was two days ago.
+      db.query("UPDATE session SET expiresAt = ?, updatedAt = ?").run(new Date(Date.now() + 5 * day).toISOString(), new Date(Date.now() - 2 * day).toISOString());
+      const page = await fetch(base + path, { headers: { Cookie } });
+      expect(page.status, path).toBe(200);
+      const sent = page.headers.getSetCookie().find((line) => line.startsWith("better-auth.session_token="));
+      expect(lasts() > 6, path).toBe(sent !== undefined);
+      expect(sent, path).toContain("Max-Age=604800");
+    }
+  });
+
+  test("trusts the site's own address alone, and localhost only while there is no other", async () => {
+    const code = `
+      const { getAuth } = await import("./auth");
+      const [site, callbackURL] = process.argv.slice(1);
+      const res = await (await getAuth()).handler(new Request(site + "/api/auth/sign-in/social", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: site, Host: new URL(site).host },
+        body: JSON.stringify({ provider: "github", callbackURL }),
+      }));
+      console.log(res.status);
+    `;
+    const app = "https://app.example.com", local = "http://localhost:4381", preview = "https://pr-1.example.com";
+    const hosts = { AUTH_ALLOWED_HOSTS: "app.example.com,*.example.com", AUTH_PROTOCOL: "https" };
+    const cases: [settings: Record<string, string>, site: string, callback: string, answer: string][] = [
+      [{ BETTER_AUTH_URL: app }, app, `${app}/account/`, "200"],
+      [{ BETTER_AUTH_URL: app }, app, "http://localhost:3000/", "403"],
+      [{ BETTER_AUTH_URL: app }, app, "http://127.0.0.1:4381/", "403"],
+      [hosts, preview, `${preview}/account/`, "200"],
+      [hosts, app, "http://localhost:3000/", "403"],
+      [hosts, app, "http://127.0.0.1:4381/", "403"],
+      [{}, local, "http://localhost:3000/", "200"],
+      // On a server without its address nobody can sign in, instead of with cookies and addresses for localhost
+      [{}, app, "/account/", "not allowed"],
+    ];
+    const answers = await Promise.all(cases.map(async ([settings, site, callback]) => {
+      const proc = Bun.spawn([process.execPath, "-e", code, site, callback], {
+        // As on a server: Better Auth checks no addresses in a test
+        cwd: APP_DIR, env: { ...process.env, NODE_ENV: undefined, ...settings }, stderr: "pipe",
+      });
+      const [output, errors] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return errors.includes(`Host "${new URL(site).host}" is not in the allowed hosts list`) ? "not allowed" : output.trim() || errors;
+    }));
+    expect(cases.map(([settings, site, callback], i) => [settings, site, callback, answers[i]!])).toEqual(cases);
+  });
+
+  test("no address in a request to Better Auth takes a visitor, or the token of a reset mail, to another site", async () => {
+    const code = `
+      import { betterAuth } from "better-auth";
+      const { getAuth } = await import("./auth");
+      const { options } = await getAuth();
+      let mailed;
+      const sendResetPassword = async ({ url }) => { mailed = url; };
+      const { handler } = betterAuth({ ...options, emailAndPassword: { enabled: true, sendResetPassword } });
+      const site = "http://localhost:4381";
+      const ask = (url, headers = {}) => handler(new Request(url, { headers: { Host: "localhost:4381", ...headers } }));
+      const post = (path, body) => handler(new Request(site + "/api/auth" + path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: site, Host: "localhost:4381" },
+        body: JSON.stringify(body),
+      }));
+      await post("/sign-up/email", { email: "reset@acme.test", password: "StrongPassword123!", name: "Reset" });
+
+      /** Where a browser ends up, or the status when it is told no. */
+      const leadsTo = (res) => {
+        const location = res.headers.get("location");
+        return location ? new URL(location, site).href.replace(/token=[^&]{20,}/, "token=REAL") : res.status;
+      };
+      const signInWith = (name) => async (address) => {
+        const started = await post("/sign-in/social", { provider: "github", callbackURL: "/", [name]: address });
+        if (!started.ok) return started.status;
+        const state = new URL((await started.json()).url).searchParams.get("state");
+        const cookie = started.headers.getSetCookie().map((line) => line.split(";")[0]).join("; ");
+        return leadsTo(await ask(site + "/api/auth/callback/github?error=denied&state=" + state, { Cookie: cookie }));
+      };
+      const get = (path) => async (address) => leadsTo(await ask(site + path + encodeURIComponent(address)));
+      const places = {
+        "verify-email": get("/api/auth/verify-email?token=x&callbackURL="),
+        "reset-password": get("/api/auth/reset-password/x?callbackURL="),
+        "request-password-reset": async (address) => {
+          mailed = undefined;
+          const { status } = await post("/request-password-reset", { email: "reset@acme.test", redirectTo: address });
+          return mailed ? leadsTo(await ask(mailed)) : status;
+        },
+        "social callbackURL": signInWith("callbackURL"),
+        "social errorCallbackURL": signInWith("errorCallbackURL"),
+        "social newUserCallbackURL": signInWith("newUserCallbackURL"),
+      };
+      const answers = {};
+      for (const [place, go] of Object.entries(places)) {
+        answers[place] = {};
+        for (const address of JSON.parse(process.argv[1])) answers[place][address] = await go(address);
+      }
+      console.log(JSON.stringify(answers));
+    `;
+    const site = "http://localhost:4381";
+    const elsewhere = [
+      "//evil.test", "/\\evil.test", "/\t/evil.test", "https://evil.test/", "http://localhost:4381@evil.test/", "evil.test",
+      "/\u2028/evil.test",
+    ];
+    const proc = Bun.spawn([process.execPath, "-e", code, JSON.stringify(["/account/", `${site}/account/`, ...elsewhere])], {
+      // As on a server: Better Auth checks no addresses in a test
+      cwd: APP_DIR, env: { ...process.env, NODE_ENV: undefined }, stderr: "pipe",
+    });
+    const [output, errors] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    if (!output) throw new Error(errors);
+    const refused = Object.fromEntries(elsewhere.map((address) => [address, 403]));
+    const allowed = (end: string) => ({ "/account/": end, [`${site}/account/`]: end });
+    const noted = `${site}/api/auth/error?error=denied`;
+    expect(JSON.parse(output)).toEqual({
+      "verify-email": { ...allowed(`${site}/account/?error=INVALID_TOKEN`), ...refused },
+      "reset-password": { ...allowed(`${site}/account/?error=INVALID_TOKEN`), ...refused },
+      "request-password-reset": { ...allowed(`${site}/account/?token=REAL`), ...refused },
+      "social callbackURL": { ...allowed(noted), ...refused },
+      "social errorCallbackURL": { ...allowed(`${site}/account/?error=denied`), ...refused },
+      "social newUserCallbackURL": { ...allowed(noted), ...refused },
+    });
+  });
+
+  test("a visitor who asks Better Auth too often keeps nobody else out", async () => {
+    const code = `
+      const { getAuth } = await import("./auth");
+      const { handler } = await getAuth();
+      const signIn = () => handler(new Request("http://localhost/api/auth/sign-in/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost", Host: "localhost" },
+        body: JSON.stringify({ email: "nobody@acme.test", password: "wrong-guess" }),
+      }));
+      const statuses = [];
+      for (let i = 0; i < 6; i++) statuses.push((await signIn()).status);
+      console.log(new Set(statuses));
+    `;
+    const proc = Bun.spawn([process.execPath, "-e", code], {
+      cwd: APP_DIR, env: { ...process.env, NODE_ENV: "production" }, stderr: "ignore",
+    });
+    expect((await new Response(proc.stdout).text()).trim()).toBe("Set(1) {\n  401,\n}");
+  });
+
+  test("processes that start together on a new database all answer", async () => {
+    const path = resolve(APP_DIR, `.ci-start-${Bun.randomUUIDv7()}.sqlite`);
+    const code = `
+      const { getAuth } = await import("./auth");
+      await (await getAuth()).api.getSession({ headers: new Headers({ Host: "localhost" }) });
+    `;
+    try {
+      const procs = Array.from({ length: 6 }, () =>
+        Bun.spawn([process.execPath, "-e", code], {
+          cwd: APP_DIR,
+          env: { ...process.env, AUTH_DB_PATH: path },
+          stderr: "pipe",
+        }),
+      );
+      const errors = await Promise.all(procs.map((proc) => new Response(proc.stderr).text()));
+      expect({ codes: await Promise.all(procs.map((proc) => proc.exited)), errors }).toEqual({
+        codes: procs.map(() => 0),
+        errors: procs.map(() => ""),
+      });
+    } finally {
+      for (const end of ["", "-wal", "-shm"]) await rm(path + end, { force: true });
+    }
   });
 
   test("50 concurrent sign-ins on SQLite + 2 visitors x 500 requests isolation + 8-process SQLite WAL race", async () => {
     using srv = await start(APP_DIR, 0);
     const base = srv.url.origin;
 
+    // Straight to Better Auth: one address would soon be at the limit of the login
+    const { handler } = await (await import("./auth")).getAuth();
     const signUps = await Promise.all(Array.from({ length: 50 }, (_, i) =>
-      fetch(`${base}/api/auth/sign-up/email`, {
+      handler(new Request(`${base}/api/auth/sign-up/email`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Origin: base, "Sec-Fetch-Site": "same-origin" },
         body: JSON.stringify({ email: `load${i}@acme.test`, password: "StrongPassword123!", name: `Load ${i}` }),
-      }),
+      })),
     ));
     expect(signUps.filter((r) => r.status === 200).length).toBe(50);
 
     const signIns = await Promise.all(Array.from({ length: 50 }, (_, i) =>
-      fetch(`${base}/api/auth/sign-in/email`, {
+      handler(new Request(`${base}/api/auth/sign-in/email`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Origin: base, "Sec-Fetch-Site": "same-origin" },
         body: JSON.stringify({ email: `load${i}@acme.test`, password: "StrongPassword123!" }),
-      }),
+      })),
     ));
     expect(signIns.filter((r) => r.status === 200).length).toBe(50);
 
@@ -386,6 +606,10 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
         export default {
           basePath: "/app",
           preview: true,
+          async visitor({ headers }: Request) {
+            await ready();
+            return (await auth.api.getSession({ headers }))?.user.id ?? null;
+          },
           pages: [
             { path: "/", meta: { title: "Home" }, body: <h1>${ver}</h1> },
             {
@@ -443,7 +667,7 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
         import { Pool } from "pg";
         import { betterAuth } from "better-auth";
         import { getMigrations } from "better-auth/db/migration";
-        export const pool = new Pool({ connectionString: ${JSON.stringify(pgUrl)} });
+        const pool = new Pool({ connectionString: ${JSON.stringify(pgUrl)} });
         export const auth = betterAuth({
           database: pool,
           baseURL: { allowedHosts: ["127.0.0.1:*", "localhost:*"], fallback: "http://127.0.0.1:3000" },
@@ -451,9 +675,25 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
           secret: "${SECRET}",
           emailAndPassword: { enabled: true },
         });
+        // As docs/sign-in.md says it for PostgreSQL
+        async function createTables() {
+          const client = await pool.connect();
+          await client.query("SELECT pg_advisory_lock(1)");
+          try {
+            await (await getMigrations(auth.options)).runMigrations();
+          } finally {
+            await client.query("SELECT pg_advisory_unlock(1)");
+            client.release();
+          }
+        }
         let m: Promise<void> | undefined;
-        export const ready = () => (m ??= getMigrations(auth.options).then(({ runMigrations }) => runMigrations()));
+        export const ready = () => (m ??= createTables());
       `);
+      const starts = Array.from({ length: 6 }, () => Bun.spawn(
+        [process.execPath, "-e", `await (await import("${tmp}/auth.ts")).ready(); process.exit()`],
+        { stderr: "pipe" },
+      ));
+      expect(await Promise.all(starts.map((proc) => new Response(proc.stderr).text()))).toEqual(starts.map(() => ""));
       await Bun.write(`${tmp}/api/auth/[...all].ts`, `
         import { auth, ready } from "../../auth";
         export const GET = async (r: Request) => { await ready(); return auth.handler(r); };
@@ -463,6 +703,10 @@ describe("Better Auth 1.7.32 on Bloodjet — docs app + real failure modes", () 
         import { unauthorized } from "bloodjet";
         import { auth, ready } from "./auth";
         export default {
+          async visitor({ headers }: Request) {
+            await ready();
+            return (await auth.api.getSession({ headers }))?.user.id ?? null;
+          },
           pages: [
             { path: "/", meta: { title: "Home" }, body: <h1>PG</h1> },
             {

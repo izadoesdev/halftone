@@ -57,7 +57,7 @@ test("dev fast refresh and production build handle JSX text, comments, quotes, r
   try {
     mkdirSync(dir, { recursive: true });
 
-    // 1. Exact repro: <div>ok</div> + /* It's a comment */ + default function using a custom hook
+    // 1. JSX + comment + custom hook: <div>ok</div> + /* It's a comment */ + default function using a custom hook
     writeFileSync(
       resolve(dir, "panel.tsx"),
       `import { useState } from "preact/hooks";
@@ -74,10 +74,10 @@ function Header() {
 export default function Panel() {
   const [count, setCount] = useCounter(1);
   return (
-    <section id="repro-panel">
+    <section id="counter-panel">
       <Header />
-      <button id="repro-btn" type="button" onClick={() => setCount(count + 1)}>
-        Repro {count}
+      <button id="counter-btn" type="button" onClick={() => setCount(count + 1)}>
+        Clicks {count}
       </button>
     </section>
   );
@@ -141,29 +141,27 @@ export default async function loadValue<T extends string>(v: T): Promise<string>
     // 4. Island combining all three modules
     writeFileSync(
       resolve(dir, "app-island.tsx"),
-      `import { useEffect, useState } from "preact/hooks";
-import { island } from "bloodjet";
+      `"use client";
+import { useEffect, useState } from "preact/hooks";
+
 import Panel from "./panel";
 import GenericView from "./tricky";
 import loadValue from "./async-fn";
 
-export default island(
-  import.meta,
-  function AppIsland() {
-    const [loaded, setLoaded] = useState("pending");
-    useEffect(() => {
-      void loadValue("ready").then(setLoaded);
-    }, []);
-    return (
-      <div>
-        <Panel />
-        <GenericView label="gen" />
-        <span id="async-out">{loaded}</span>
-      </div>
-    );
-  },
-  "load",
-);
+export const hydrate = "load";
+export default function AppIsland() {
+  const [loaded, setLoaded] = useState("pending");
+  useEffect(() => {
+    void loadValue("ready").then(setLoaded);
+  }, []);
+  return (
+    <div>
+      <Panel />
+      <GenericView label="gen" />
+      <span id="async-out">{loaded}</span>
+    </div>
+  );
+}
 `,
     );
 
@@ -255,8 +253,8 @@ export default {
           );
 
           // Click interactive buttons -> state updates!
-          await cdp.evalJs(`document.getElementById("repro-btn").click()`);
-          await cdp.waitFor(`document.getElementById("repro-btn")?.textContent?.includes("Repro 2")`);
+          await cdp.evalJs(`document.getElementById("counter-btn").click()`);
+          await cdp.waitFor(`document.getElementById("counter-btn")?.textContent?.includes("Clicks 2")`);
           await cdp.evalJs(`document.getElementById("tricky-btn").click()`);
           await cdp.waitFor(`document.getElementById("tricky-btn")?.textContent === "gen:tag-v1:match:on"`);
 
@@ -271,19 +269,19 @@ function Header() { return <div>ok-v2</div>; }
 export default function Panel() {
   const [count, setCount] = useCounter(1);
   return (
-    <section id="repro-panel">
+    <section id="counter-panel">
       <Header />
-      <button id="repro-btn" type="button" onClick={() => setCount(count + 1)}>
-        Repro {count}
+      <button id="counter-btn" type="button" onClick={() => setCount(count + 1)}>
+        Clicks {count}
       </button>
     </section>
   );
 }
 `,
           );
-          await cdp.waitFor(`document.getElementById("repro-panel")?.textContent?.includes("ok-v2")`);
+          await cdp.waitFor(`document.getElementById("counter-panel")?.textContent?.includes("ok-v2")`);
           expect(await cdp.evalJs<number>(`window.__stay`)).toBe(1);
-          expect(await cdp.evalJs<string>(`document.getElementById("repro-btn")?.textContent`)).toContain("Repro 2");
+          expect(await cdp.evalJs<string>(`document.getElementById("counter-btn")?.textContent`)).toContain("Clicks 2");
           expect(errors).toEqual([]);
           await cdp.close();
         }
@@ -304,8 +302,8 @@ export default function Panel() {
           await cdp.send("Page.navigate", { url: prod.url.origin + "/" });
           await cdp.waitFor(`document.getElementById("async-out")?.textContent === "async:ready"`);
           await cdp.waitFor(`document.getElementById("enh-box")?.dataset?.enhanced === "yes"`);
-          await cdp.evalJs(`document.getElementById("repro-btn").click()`);
-          await cdp.waitFor(`document.getElementById("repro-btn")?.textContent?.includes("Repro 2")`);
+          await cdp.evalJs(`document.getElementById("counter-btn").click()`);
+          await cdp.waitFor(`document.getElementById("counter-btn")?.textContent?.includes("Clicks 2")`);
           await cdp.evalJs(`document.getElementById("tricky-btn").click()`);
           await cdp.waitFor(`document.getElementById("tricky-btn")?.textContent === "gen:tag-v1:match:on"`);
           expect(await cdp.evalJs<string>(`document.getElementById("static-re")?.textContent`)).toBe("true");

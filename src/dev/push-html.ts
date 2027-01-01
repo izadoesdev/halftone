@@ -6,7 +6,6 @@ import type { Snapshot } from "./snapshot";
 // Cap inline WS HTML push at 256 KiB; larger pages stay on HTTP so JSON serialization does not stall the socket.
 const PUSH_HTML_MAX_BYTES = 256 * 1024;
 
-/** Resolve a normalized request pathname to its static output file key in snapshot.files. */
 export function resolveStaticKey(
   normalizedPath: string,
   config: ResolvedConfig,
@@ -20,7 +19,6 @@ export function resolveStaticKey(
   return files.has(normalizedPath) ? normalizedPath : undefined;
 }
 
-/** Return the static HTML file eligible for direct WS push to a tab, or undefined to fall back to HTTP fetch. */
 export function resolvePushableHtml(
   snapshot: Snapshot,
   tabPath: string | undefined,

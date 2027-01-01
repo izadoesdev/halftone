@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
@@ -59,7 +61,7 @@ test("sitemaps emit true lastmod, dynamic params, images, hreflang, omit noindex
           ],
         },
       },
-      pages: [
+      visitor: null, pages: [
         {
           path: "/",
           meta: {
@@ -184,6 +186,38 @@ test("sitemaps emit true lastmod, dynamic params, images, hreflang, omit noindex
   ]);
 });
 
+test("a sitemap with no entry, one or several is read, and an index of one file too", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bj-locs-"));
+  const read = async (name: string, xml: string) => {
+    await Bun.write(join(dir, name), xml);
+    return readUrlsFromBuiltSitemaps(dir);
+  };
+  const urlset = (...locs: string[]) =>
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${locs
+      .map((loc) => `\n<url><loc>${loc}</loc><lastmod>2026-06-01</lastmod></url>`)
+      .join("")}\n</urlset>`;
+  try {
+    expect(await read("sitemap.xml", urlset())).toEqual([]);
+    expect(await read("sitemap.xml", urlset("https://a.test/?x=1&amp;y=2"))).toEqual(["https://a.test/?x=1&y=2"]);
+    expect(await read("sitemap.xml", urlset("https://a.test/1", "<![CDATA[https://a.test/?x&y]]>"))).toEqual([
+      "https://a.test/1",
+      "https://a.test/?x&y",
+    ]);
+    const withAttributes =
+      '<urlset><url><loc xml:space="preserve">https://a.test/1</loc></url><url><loc a="b"/></url></urlset>';
+    expect(await read("sitemap.xml", withAttributes)).toEqual(["https://a.test/1"]);
+    await Bun.write(join(dir, "sitemap-1.xml"), urlset("https://a.test/only"));
+    expect(
+      await read(
+        "sitemap.xml",
+        "<sitemapindex><sitemap><loc>https://a.test/sitemap-1.xml</loc></sitemap></sitemapindex>",
+      ),
+    ).toEqual(["https://a.test/only"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("sitemaps split by byte limit, reject invalid lastmod, and robots blocks CRLF injection", () => {
   const cfg = resolveConfig({});
   expect(() => normalizeLastmod("2026-06-01T12:00:00")).toThrow(); // missing timezone!
@@ -285,13 +319,13 @@ test("sites without feeds or indexnow never load src/feeds.ts or src/indexnow.ts
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/seo/feeds.ts") || k.endsWith("src/seo/indexnow.ts"))));`,
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/seo/feeds.ts") || k.endsWith("src/seo/indexnow.ts")).map((k) => k.split("src/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
   const out = await new Response(proc.stdout).text();
   expect(await proc.exited).toBe(0);
-  expect(JSON.parse(out.trim())).toEqual([]);
+  expect(JSON.parse(out.trim())).toEqual(["build/build.tsx"]);
 });
 
 test("generateLlmsTxt trims trailing slashes on origin, order, and sections", () => {

@@ -5,6 +5,7 @@ import { rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
+import { freePort, readLateParts } from "./security/helpers";
 
 let root: string;
 const write = (path: string, body: string) => Bun.write(root + "/" + path, body);
@@ -27,7 +28,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
   await write(
     "site.tsx",
     `import { notFound } from "bloodjet";
-    export default { origin: "https://example.org", layout: ({path, children}) => <main data-path={path}>{children}</main>, pages: [
+    export default { origin: "https://example.org", layout: ({path, children}) => <main data-path={path}>{children}</main>, visitor: null, pages: [
       { path: "/", meta: { title: "Home" }, body: "Home" },
       { path: "/shows/new/", meta: { title: "New" }, body: "Add a show" },
       { path: "/shows/[city]/", meta: { title: "Show" }, body: null, render({ request, params }) {
@@ -44,7 +45,7 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     expect(oslo.status).toBe(203);
     expect(oslo.headers.get("x-city")).toBe("yes");
     expect(oslo.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(oslo.headers.get("vary")).toBe("Accept-Encoding, Cookie");
+    expect(oslo.headers.get("vary")).toBe("Accept-Encoding, Cookie, Accept");
     expect(oslo.headers.getSetCookie()).toEqual(["a=1", "b=2"]);
     expect((await get("/shows/Oslo", { method: "POST" })).status).toBe(308);
     const html = await oslo.text();
@@ -57,21 +58,29 @@ test("dynamic pages read params, set their own metadata and never shadow a fixed
     const moved = await get("/shows/Oslo?day=1");
     expect(moved.status).toBe(308);
     expect(moved.headers.get("location")).toBe("/shows/Oslo/?day=1");
-    for (const path of ["/shows/nowhere/", "/shows/a/b/", "/shows//", "/shows/%E0%A4%A/"]) {
+    for (const path of ["/shows/nowhere/", "/shows/a/b/"]) {
       const missing = await get(path, { headers: { Accept: "text/html" } });
       expect(missing.status).toBe(404);
       expect(await missing.text()).toContain("Nothing here");
     }
+    // Path admission: double slashes and malformed % return bare 400
+    for (const bad of ["/shows//", "/shows/%E0%A4%A/"]) {
+      const res = await get(bad, { headers: { Accept: "text/html" } });
+      expect(res.status).toBe(400);
+      expect(await res.text()).toBe("");
+    }
     expect(await (await get("/sitemap.xml")).text()).not.toContain("city");
   });
-  expect([...new Bun.Glob("dist/**/*city*").scanSync({ cwd: root })]).toEqual([]);
+  const files = [...new Bun.Glob("dist/**").scanSync({ cwd: root })];
+  expect(files).toContain("dist/shows/new/index.html");
+  expect(files.filter((file) => file.includes("city"))).toEqual([]);
 });
 
 test("forms work without JavaScript, keep errors on the page and reject other sites", async () => {
   await write(
     "site.tsx",
     `import { redirect } from "bloodjet";
-    export default { pages: [{ path: "/", meta: { title: "Guests" }, body: null,
+    export default { visitor: null, pages: [{ path: "/", meta: { title: "Guests" }, body: null,
       render: ({ request, cookies, result }) => <p>{result?.error ?? "Hello " + (cookies.get("name") ?? "stranger")}</p>,
       async action(request, { cookies }) {
         const name = (await request.formData()).get("name");
@@ -114,12 +123,12 @@ test("shared pages hide the visitor, refresh in the background and survive a fai
     await write(
       "site.tsx",
       `const state = globalThis[import.meta.dir];
-      export default { pages: [{ path: "/", meta: { title: "News" }, body: null, revalidate: 0.15, cacheQuery: ["q"], async render(context) { const { request } = context;
+      export default { visitor: null, pages: [{ path: "/", meta: { title: "News" }, body: null, revalidate: 0.15, cacheQuery: ["q"], async render(context) {
         const count = ++state.renders;
-        state.headers += request.headers.get("cookie") ?? "";
+        try { state.headers += context.request.headers.get("cookie") ?? ""; } catch {}
         await Bun.sleep(5);
         if (state.fail) throw Error("Feed is down");
-        return { status: state.status, body: "Render " + count + new URL(request.url).search + (context.result ?? "") };
+        return { status: state.status, body: "Render " + count + ("q" in context.searchParams ? "?q" : "") + (context.result ?? "") };
       }, action: async request => (await request.text()) || undefined },
       { path: "/private/", meta: { title: "" }, body: null, revalidate: 1, render: ({ request, cookies }) => cookies.get("a") },
       { path: "/cookie-hdr/", meta: { title: "" }, body: null, revalidate: 1, render: () => ({ headers: { "Set-Cookie": "leak=1" }, body: "bad" }) }]}`,
@@ -176,7 +185,9 @@ test("endpoints accept every method, read params and pick up edits in dev", asyn
     }`;
   await write("api/items/[id].ts", source);
   await onBothServers(async (get) => {
-    expect(await (await get("/api/items/a%2Fb")).json()).toEqual({ id: "a/b", version: 1 });
+    expect(await (await get("/api/items/hello%20world")).json()).toEqual({ id: "hello world", version: 1 });
+    // Path admission: encoded slash %2F is rejected with bare 400
+    expect((await get("/api/items/a%2Fb")).status).toBe(400);
     const saved = await get("/api/items/7", { method: "PUT", body: "Saved" });
     expect(saved.status).toBe(201);
     expect(await saved.text()).toBe("Saved");
@@ -229,7 +240,7 @@ test("navigation hints ship no executable script", async () => {
 
 test("open tabs hear about a broken build once, then the fix, and strangers hear nothing", async () => {
   using log = spyOn(console, "error").mockImplementation(() => {});
-  const source = `export default { pages: [{ path: "/", meta: { title: "Home" }, body: "Ready" },
+  const source = `export default { visitor: null, pages: [{ path: "/", meta: { title: "Home" }, body: "Ready" },
     { path: "/live/", meta: { title: "Live" }, body: null, render: () => "Now" }] }`;
   await write("site.tsx", source);
   const server = dev(root, 0);
@@ -241,7 +252,7 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
     const url = new URL("/_bloodjet/dev.js", server.url);
     const open = (origin: string) => {
       const socket = new WebSocket(url.href.replace("http", "ws"), { headers: { Origin: origin } } as never);
-      const messages: { id?: string; error?: string }[] = [];
+      const messages: { id?: string; error?: { text: string } }[] = [];
       socket.onmessage = ({ data }) => messages.push(JSON.parse(data));
       return { socket, messages };
     };
@@ -266,7 +277,7 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
     const first = messages.at(-1)!.id;
     await write("site.tsx", "export default {");
     await until(() => errors().length > 0);
-    expect(errors()[0].error).toContain("site.tsx");
+    expect(errors()[0].error!.text).toContain("site.tsx");
     await Bun.sleep(700);
     expect(errors()).toHaveLength(1);
     expect(log).toHaveBeenCalledTimes(1);
@@ -280,6 +291,23 @@ test("open tabs hear about a broken build once, then the fix, and strangers hear
   }
 });
 
+test("a page rendered per request sends the props of an enhance() element once, as a static page does", async () => {
+  await write("tag.ts", "export default (el, { id }) => { el.title = id }");
+  await write(
+    "site.tsx",
+    `import { enhance } from "bloodjet";
+    const Tag = enhance(import.meta, () => <b>tag</b>, "./tag.ts");
+    export default { visitor: null, pages: [
+      { path: "/", meta: { title: "Static" }, body: <Tag id="only-once"/> },
+      { path: "/live/", meta: { title: "Live" }, body: <Tag id="only-once"/>, render: () => <Tag id="only-once"/> },
+    ]}`,
+  );
+  await onBothServers(async (get) => {
+    for (const path of ["/", "/live/"])
+      expect([path, (await (await get(path)).text()).split("only-once").length - 1]).toEqual([path, 1]);
+  });
+});
+
 test("a slow part streams after the page, brings its islands and waits its turn when nested", async () => {
   await write("tag.ts", "export default el => { el.title = 'ready' }");
   await write(
@@ -290,16 +318,16 @@ test("a slow part streams after the page, brings its islands and waits its turn 
     const Tag = enhance(import.meta, ({ name }) => <b>{name}</b>, "./tag.ts");
     const Theme = createContext("light");
     const Themed = () => <i>{useContext(Theme)}</i>;
-    const slow = ({ request } = {}) => <Theme.Provider value="dark"><h1>Shell</h1>
+    const slow = ({ searchParams } = {}) => <Theme.Provider value="dark"><h1>Shell</h1>
       <Defer fallback={<p>Loading</p>}>{async () => {
         await Bun.sleep(120);
         return <><Tag name="<Slow>"/><Themed/><Defer fallback="Inner">{async () => <em>Nested</em>}</Defer></>;
       }}</Defer>
       <Defer fallback="Wait" error={<p>Sorry</p>}>{async () => {
-        if (new URL(request?.url ?? "http://x").search) throw Error("Down");
+        if (Object.keys(searchParams ?? {}).length) throw Error("Down");
         return "Fine";
       }}</Defer></Theme.Provider>;
-    export default { pages: [
+    export default { visitor: null, pages: [
       { path: "/", meta: { title: "Static" }, body: slow() },
       { path: "/live/", meta: { title: "Live" }, body: <Tag name=""/>, render: slow },
       { path: "/shared/", meta: { title: "Shared" }, body: <Tag name=""/>, revalidate: 60, render: slow },
@@ -313,7 +341,7 @@ test("a slow part streams after the page, brings its islands and waits its turn 
       expect(whole).toContain("<i>dark</i>");
       expect(whole).toContain("<em>Nested</em>");
       expect(whole).toContain("Fine");
-      expect(whole).not.toMatch(/Loading|Inner|data-defer|<template data-defer/);
+      expect(whole).not.toMatch(/Loading|Inner|data-bj-late|<template data-defer/);
     }
     for (const encoding of ["identity", "gzip"]) {
       const res = await get("/live/?fail", { headers: { "Accept-Encoding": encoding } });
@@ -328,7 +356,7 @@ test("a slow part streams after the page, brings its islands and waits its turn 
       expect(parts[0]).toContain("Shell");
       expect(parts[0]).toContain("Loading");
       expect(parts[0]).toMatch(/<script type="module" async fetchpriority="low" src="[^"]+"><\/script>/);
-      const html = parts.join("");
+      const html = readLateParts(parts.join(""));
       expect(html.indexOf("<p>Sorry</p>")).toBeLessThan(html.indexOf("&lt;Slow>"));
       expect(html.indexOf("&lt;Slow>")).toBeLessThan(html.indexOf("Nested"));
       expect(html).toContain("<i>dark</i>");
@@ -346,6 +374,36 @@ test("a slow part streams after the page, brings its islands and waits its turn 
   expect(log).toHaveBeenCalled();
 });
 
+for (const navigation of [false, true])
+  test(`who gets no island gets the same page before and after somebody who does, navigation: ${navigation}`, async () => {
+    await write("counter.tsx", '"use client"; export default function Counter() { return <button>Count</button>; }');
+    await write(
+      "site.tsx",
+      `import Counter from "./counter";
+      const body = ({ request }) => <main><h1>1 &lt; 2 🙂</h1>{request.headers.get("x-member") && <Counter />}<p>End</p></main>;
+      export default { visitor: null, navigation: ${navigation}, origin: "https://example.org", bodyAttrs: { class: "site" }, pages: [
+        { path: "/", meta: { title: "Home" }, body: <main /> },
+        { path: "/plain/", meta: { title: "Plain & simple" }, render: body },
+        { path: "/own/", meta: { title: "Own" }, render: (context) => ({ meta: { title: "Mine" }, bodyAttrs: { id: "mine" }, body: body(context) }) },
+        { path: "/of/[name]/", meta: { title: "Of" }, render: body },
+      ] };`,
+    );
+    await onBothServers(async (get) => {
+      for (const path of ["/plain/", "/own/", "/of/ada/"]) {
+        const visit = async (init?: RequestInit) => {
+          const answer = await get(path, init);
+          const headers = Object.fromEntries(answer.headers);
+          delete headers.date;
+          return { status: answer.status, headers, html: await answer.text() };
+        };
+        const before = await visit();
+        expect((await visit({ headers: { "X-Member": "1" } })).html).toContain("<button>Count</button>");
+        expect(before.html).not.toContain("Count");
+        expect(await visit()).toEqual(before);
+      }
+    });
+  });
+
 test("dev islands get a bundle that keeps state, and production does not", async () => {
   await write(
     "part.tsx",
@@ -353,15 +411,15 @@ test("dev islands get a bundle that keeps state, and production does not", async
   );
   await write(
     "counter.tsx",
-    'import { island } from "bloodjet"; import Part from "./part"; function Counter() { return <Part /> } export default island(import.meta, Counter, "load");',
+    '"use client"; import Part from "./part"; function Counter() { return <Part /> } export const hydrate = "load"; export default Counter;',
   );
   await write(
     "lazy.tsx",
-    'import { island } from "bloodjet"; import Part from "./part"; const Lazy = () => <Part />; export default island(import.meta, Lazy, "visible");',
+    '"use client"; import Part from "./part"; const Lazy = () => <Part />; export const hydrate = "visible"; export default Lazy;',
   );
   await write(
     "site.tsx",
-    'import C from "./counter"; import L from "./lazy"; export default { limits: { js: 20000 }, pages: [{ path: "/", meta: { title: "" }, body: <><C/><L/></> }] }',
+    'import C from "./counter"; import L from "./lazy"; export default { limits: { js: 21400 }, pages: [{ path: "/", meta: { title: "" }, body: <><C/><L/></> }] }',
   );
   await publish(root);
   using server = dev(root, 0);
@@ -389,13 +447,14 @@ test("dev islands get a bundle that keeps state, and production does not", async
 test("useId values stay unique across shell, Defer parts and multiple island instances", async () => {
   await write(
     "field.tsx",
-    `import { useId } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useId } from "preact/hooks";
+    
     function Field({ label }: { label: string }) {
       const id = useId();
       return <label for={id}>{label}<input id={id} /></label>;
     }
-    export default island(import.meta, Field);`,
+    export default Field;`,
   );
   await write(
     "site.tsx",
@@ -413,7 +472,7 @@ test("useId values stay unique across shell, Defer parts and multiple island ins
       <Defer fallback="...">{async () => <><ServerField name="d0" /><Field label="c" /></>}</Defer>
       <Defer fallback="...">{async () => <ServerField name="d1" />}</Defer>
     </>;
-    export default { pages: [
+    export default { visitor: null, pages: [
       { path: "/", meta: { title: "Static" }, body: page() },
       { path: "/live/", meta: { title: "Live" }, body: <Field label="" />, render: page },
     ] };`,
@@ -434,7 +493,7 @@ test("useId values stay unique across shell, Defer parts and multiple island ins
 test("dev preserves immutable headers on HTML responses from fetch", async () => {
   await write(
     "site.tsx",
-    `export default { pages: [
+    `export default { visitor: null, pages: [
       { path: "/", meta: { title: "Home" }, body: "Home" },
       { path: "/proxy/", meta: { title: "Proxy" }, body: null, render: async () => {
         const res = new Response("<h1>Upstream</h1>", { headers: { "Content-Type": "text/html" } });
@@ -456,7 +515,7 @@ test("dev tracks enhance client versions separately from islands so unchanged en
   await write("enh.ts", "export default function attach(el) { el.dataset.v = '1'; return () => {}; }");
   await write(
     "widget.tsx",
-    'import { useState } from "preact/hooks"; import { island } from "bloodjet"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>{n}</b>; });',
+    '"use client"; import { useState } from "preact/hooks"; export default function Widget() { const [n] = useState(0); return <b>{n}</b>; };',
   );
   await write(
     "site.tsx",
@@ -475,12 +534,13 @@ test("dev tracks enhance client versions separately from islands so unchanged en
   expect(v1).toBeTruthy();
   await write(
     "widget.tsx",
-    'import { useState } from "preact/hooks"; import { island } from "bloodjet"; export default island(import.meta, function Widget() { const [n] = useState(0); return <b>v2:{n}</b>; });',
+    '"use client"; import { useState } from "preact/hooks"; export default function Widget() { const [n] = useState(0); return <b>v2:{n}</b>; };',
   );
   const v2 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
   expect(v2).toBe(v1);
   await write("enh.ts", "export default function attach(el) { el.dataset.v = '2'; return () => {}; }");
   const v3 = (await entryCode()).match(/version:\s*\[([^\]]+)\]\[0\]/)?.[1];
+  expect(v3).toBeTruthy();
   expect(v3).not.toBe(v2);
 });
 
@@ -507,12 +567,12 @@ test("middleware guards live pages and endpoints, passes locals, sets cookies an
         res.headers.set("X-Guard", "ok");
         return res;
       },
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: "Static" },
         { path: "/login/", meta: { title: "Login" }, body: "Please sign in" },
         { path: "/app/", meta: { title: "App" }, body: null, render: ({ locals }) => "User:" + locals.user },
         { path: "/hidden/", meta: { title: "Hidden" }, body: null, render: () => "Secret" },
-        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: ({ locals }) => "Shared:" + String(locals.user) },
+        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: (ctx) => { let u = "blocked"; try { u = String(ctx.locals.user); } catch {} return "Shared:" + u; } },
         { path: "/404", meta: { title: "Missing" }, body: "Custom 404" },
       ],
     };`,
@@ -532,7 +592,7 @@ test("middleware guards live pages and endpoints, passes locals, sets cookies an
     const shared = await get("/shared/", { headers: { Cookie: "user=ada" } });
     expect(shared.headers.get("x-guard")).toBe("ok");
     expect(shared.headers.get("set-cookie")).toContain("mw=yes");
-    expect(await shared.text()).toContain("Shared:undefined");
+    expect(await shared.text()).toContain("Shared:blocked");
     const api = await get("/api/me", { headers: { Cookie: "user=ada" } });
     expect(api.headers.get("x-guard")).toBe("ok");
     expect(api.headers.getSetCookie().join(";")).toContain("mw=yes");
@@ -549,7 +609,7 @@ test("pages can nest one or more layouts or opt out of the site layout", async (
     const InnerLayout = ({ children }) => <article data-inner="">{children}</article>;
     export default {
       layout: SiteLayout,
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
         { path: "/docs/", meta: { title: "Docs" }, layout: DocsLayout, body: "Guide" },
         { path: "/docs/deep/", meta: { title: "Deep" }, layout: [DocsLayout, InnerLayout], body: "Deep" },
@@ -576,7 +636,7 @@ test("catch-all routes match multi-segment pages and endpoints with proper prece
     "site.tsx",
     `export default {
       origin: "https://example.org",
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
         { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed intro" },
         { path: "/docs/[section]/", meta: { title: "Section" }, body: null, render: ({ params }) => "Section:" + params.section },
@@ -592,20 +652,21 @@ test("catch-all routes match multi-segment pages and endpoints with proper prece
     const moved = await get("/docs/a/b?x=1");
     expect(moved.status).toBe(308);
     expect(moved.headers.get("location")).toBe("/docs/a/b/?x=1");
-    expect((await get("/docs/a//b/")).status).toBe(404);
-    expect((await get("/docs/%E0%A4%A/b/")).status).toBe(404);
+    // Path admission: double slashes and malformed % return bare 400
+    expect((await get("/docs/a//b/")).status).toBe(400);
+    expect((await get("/docs/%E0%A4%A/b/")).status).toBe(400);
     expect((await get("/docs/a/b/", { method: "POST" })).status).toBe(405);
     expect(await (await get("/api/files/a/b%20c/d.txt")).json()).toEqual(["a", "b c", "d.txt"]);
     expect(await (await get("/sitemap.xml")).text()).not.toContain("slug");
   });
   await write(
     "site.tsx",
-    'export default { pages: [{ path: "/", meta: { title: "" }, body: "" }, { path: "/docs/[...slug]/edit/", meta: { title: "" }, body: null, render: () => "" }] }',
+    'export default { visitor: null, pages: [{ path: "/", meta: { title: "" }, body: "" }, { path: "/docs/[...slug]/edit/", meta: { title: "" }, body: null, render: () => "" }] }',
   );
   await expect(publish(root)).rejects.toThrow("Invalid route");
   await write(
     "site.tsx",
-    'export default { pages: [{ path: "/", meta: { title: "" }, body: "" }, { path: "/docs/[...a]/", meta: { title: "" }, body: null, render: () => "" }, { path: "/docs/[...b]/", meta: { title: "" }, body: null, render: () => "" }] }',
+    'export default { visitor: null, pages: [{ path: "/", meta: { title: "" }, body: "" }, { path: "/docs/[...a]/", meta: { title: "" }, body: null, render: () => "" }, { path: "/docs/[...b]/", meta: { title: "" }, body: null, render: () => "" }] }',
   );
   await expect(publish(root)).rejects.toThrow("same addresses");
 });
@@ -615,7 +676,7 @@ test("custom /500 page serves production errors without appearing in sitemap or 
     "site.tsx",
     `export default {
       origin: "https://example.org",
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
         { path: "/boom/", meta: { title: "Boom" }, body: null, render() { throw new Error("kaboom"); } },
         { path: "/500", meta: { title: "Oops" }, body: <h1>Custom 500</h1> },
@@ -630,7 +691,7 @@ test("custom /500 page serves production errors without appearing in sitemap or 
   using server = await start(root, 0);
   const boom = await fetch(new URL("/boom/", server.url), { headers: { Accept: "text/html" } });
   expect(boom.status).toBe(500);
-  expect(boom.headers.get("cache-control")).toBe("no-store");
+  expect(boom.headers.get("cache-control")).toBe("private, no-store");
   expect(await boom.text()).toContain("<h1>Custom 500</h1>");
   expect((await fetch(new URL("/500.html", server.url))).status).toBe(404);
   expect(log).toHaveBeenCalled();
@@ -686,7 +747,8 @@ test("starter passes bloodjet check after adding routes/blog/page.tsx, a form, a
   await Bun.write(
     target + "/routes/blog/page.tsx",
     `import { redirect, type Context } from "bloodjet";
-import { fail, Form, formAction, type FormResult } from "bloodjet/forms";
+import { fail, formAction, type FormResult } from "bloodjet/forms";
+import { Form } from "bloodjet/navigation";
 export const meta = { title: "Blog" };
 export default function Blog({ result }: Context<string, FormResult>) {
   return <main><h1>Blog</h1>{result?.ok && <p role="status">Saved</p>}<Form><input name="slug" /><button>Go</button></Form></main>;
@@ -707,11 +769,12 @@ export const action = formAction(
   expect(report.warnings).toBe(0);
 }, 25_000);
 
-test("route precedence, fixed-route 405, middleware sync error catch and template literal default export", async () => {
+test("route precedence, fixed-route 405, middleware behind a page that throws and template literal default export", async () => {
   await write(
     "demo.tsx",
-    `import { useState } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useState } from "preact/hooks";
+    
     const sample = \`
 export default function Fake() {}
 \`;
@@ -722,17 +785,18 @@ export default function Fake() {}
   );
   await write(
     "site.tsx",
-    `import { island } from "bloodjet";
+    `"use client";
     import Demo from "./demo";
-    export const Wrapped = island(import.meta, Demo);
+    export const Wrapped = Demo;
     export default {
       async middleware(request, _ctx, next) {
         if (new URL(request.url).pathname === "/sync-throw/") {
-          return await next().catch(() => new Response("caught", { status: 200 }));
+          const answer = await next();
+          return new Response("got a " + answer.status);
         }
         return next();
       },
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: <Wrapped /> },
         { path: "/docs/intro/", meta: { title: "Intro" }, body: "Fixed" },
         { path: "/docs/[section]/[item]/", meta: { title: "Item" }, body: null, render: ({ params }) => "Param:" + params.section + "/" + params.item },
@@ -749,19 +813,35 @@ export default function Fake() {}
     expect(await (await get("/docs/guide/start/")).text()).toContain("Param:guide/start");
     expect((await get("/docs/intro/", { method: "POST" })).status).toBe(405);
     expect(await (await get("/crew/new/page/")).text()).toContain("TeamNew:crew/page");
-    expect(await (await get("/sync-throw/")).text()).toBe("caught");
+    expect(await (await get("/sync-throw/")).text()).toBe("got a 500");
   });
 });
 
-test.skipIf(process.platform !== "linux")("workers share a port and clear each other's pages", async () => {
+test.skipIf(process.platform !== "linux")("workers share a port and clear each other's pages and values", async () => {
   await write(
     "site.tsx",
-    `const start = process.pid; let n = 0;
-    export default { pages: [{ path: "/", meta: { title: "" }, body: null, revalidate: 60, render: () => start + ":" + ++n, action() {} },
+    `import { cached, memoryCacheStore, revalidateTag } from "bloodjet/server";
+    const start = process.pid; let n = 0; let loads = 0;
+    const prices = memoryCacheStore();
+    const getPrice = cached("price", async () => ++loads, { store: prices, tags: ["price"] });
+    let answersForm = false;
+    const full = memoryCacheStore();
+    const failing = { ...full, deleteByTag: async (tag, mode) => {
+      if (!answersForm) return full.deleteByTag(tag, mode);
+      while (!(await Bun.file(import.meta.dir + "/release").exists())) await Bun.sleep(10);
+      throw new Error("disk full");
+    } };
+    const getStock = cached("stock", async () => ++loads, { store: failing, tags: ["stock"] });
+    export default { visitor: null, pages: [
+      { path: "/price/", meta: { title: "" }, body: null, render: async () => start + ":" + await getPrice(),
+        action: () => revalidateTag("price", "expire", prices) },
+      { path: "/stock/", meta: { title: "" }, body: null, render: async () => start + ":" + await getStock(),
+        action: () => { answersForm = true; return revalidateTag("stock", "expire", failing); } },
+      { path: "/", meta: { title: "" }, body: null, revalidate: 60, render: () => start + ":" + ++n, action() {} },
       { path: "/crash/", meta: { title: "" }, body: null, render: () => process.exit(1) }] }`,
   );
   await publish(root);
-  const port = 10000 + Math.floor(Math.random() * 20000); // below the range Linux hands out
+  const port = freePort();
   const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
     env: { ...process.env, PORT: String(port), WORKERS: "3" },
     stdout: "pipe",
@@ -770,19 +850,30 @@ test.skipIf(process.platform !== "linux")("workers share a port and clear each o
   try {
     for await (const chunk of cli.stdout) if (new TextDecoder().decode(chunk).includes("3 processes")) break;
     const url = `http://127.0.0.1:${port}/`;
-    const visit = async () => {
+    const visit = async (page = "") => {
       const seen = new Map<string, number>();
       for (let i = 0; i < 60; i++) {
-        const html = await (await fetch(url, { headers: { Connection: "close" }, keepalive: false })).text();
+        const html = await (await fetch(url + page, { headers: { Connection: "close" }, keepalive: false })).text();
         const [, pid, n] = html.match(/<body>(\d+):(\d+)/)!;
         seen.set(pid, Number(n));
       }
       return seen;
     };
-    const before = await visit();
-    expect(before.size).toBe(3);
-    expect((await fetch(url, { method: "POST", redirect: "manual" })).status).toBe(303);
-    for (const [pid, n] of await visit()) expect(n).toBe(before.get(pid)! + 1);
+    for (const page of ["", "price/"]) {
+      const before = await visit(page);
+      expect(before.size).toBe(3);
+      expect((await fetch(url + page, { method: "POST", redirect: "manual" })).status).toBe(303);
+      for (const [pid, n] of await visit(page)) expect(n).toBe(before.get(pid)! + 1);
+    }
+    // The store hangs in the worker with the form. The two others clear theirs meanwhile. Then it fails, and its code hears of it.
+    const before = await visit("stock/");
+    const form = fetch(url + "stock/", { method: "POST", redirect: "manual" });
+    let cleared = 0;
+    while (cleared < 2) {
+      cleared = [...(await visit("stock/"))].filter(([pid, loads]) => loads > before.get(pid)!).length;
+    }
+    await write("release", "");
+    expect((await form).status).toBe(500);
     await fetch(url + "crash/").catch(() => {});
     await Bun.sleep(1000);
     expect((await visit()).size).toBe(3);
@@ -792,25 +883,186 @@ test.skipIf(process.platform !== "linux")("workers share a port and clear each o
   expect(await cli.exited).toBe(0);
 });
 
+test.each(["fails", "throws", "hangs"])(
+  "when the cache of the site %s, a form that has saved is answered, and code that clears it is told",
+  async (how) => {
+    await write(
+      "site.tsx",
+      `import { memoryCacheStore, revalidateTag } from "bloodjet/server";
+    const how = {
+      fails: () => Promise.reject(new Error("no disk")),
+      throws: () => { throw new Error("no disk"); },
+      hangs: () => new Promise(() => {}),
+    };
+    const saved = [];
+    export default {
+      cache: { ...memoryCacheStore(), deleteByTag: how.${how} },
+      visitor: null, pages: [
+        { path: "/", meta: { title: "Form" }, body: null, revalidate: 60, render: () => "Form", async action() {
+          saved.push("order");
+          for (const tag of ["a", "b"]) await revalidateTag(tag).catch(() => void saved.push("failed " + tag));
+        } },
+        { path: "/saved/", meta: { title: "Saved" }, body: null, render: () => "Saved: " + saved },
+      ],
+    };`,
+    );
+    await publish(root);
+    const printed: string[] = [];
+    using _warn = spyOn(console, "warn").mockImplementation((text) => void printed.push(String(text)));
+    using server = await start(root, 0);
+    expect((await fetch(server.url, { method: "POST", redirect: "manual" })).status).toBe(303);
+    expect(await (await fetch(server.url + "saved/")).text()).toContain("Saved: order,failed a,failed b<");
+    const lines = printed.filter((text) => text.includes("[bloodjet/cache] deleteByTag failed"));
+    // The three waits of this form for a store that hangs don't add up.
+    expect(lines).toHaveLength(how === "hangs" ? 1 : 3);
+  },
+);
+
+/** A page for each kind of store. Only the worker that answers the form can clear the broken ones. The others try all. */
+const brokenStoresSite = `import { cached, memoryCacheStore, revalidateTag } from "bloodjet/server";
+  let answersForm = false;
+  const clears = (elsewhere) => {
+    const store = memoryCacheStore();
+    const deleteByTag = (tag, mode) => answersForm ? store.deleteByTag(tag, mode) : elsewhere();
+    return { ...store, deleteByTag };
+  };
+  const fails = () => { throw new Error("broken store") };
+  const page = (path, store, tag) => {
+    let loads = 0;
+    const load = cached(path, async () => ++loads, { store, tags: [tag] });
+    return { path, meta: { title: "" }, body: null, render: async () => process.pid + ":" + await load(), async action() {
+      answersForm = true;
+      let failed = 0;
+      for (let i = 0; i < 3; i++) await revalidateTag(tag, "expire", store).catch(() => failed++);
+      return new Response(failed + " failed");
+    } };
+  };
+  const siteStore = clears(fails);
+  export default { visitor: null, cache: siteStore, pages: [
+    { path: "/", meta: { title: "" }, body: "Home" },
+    page("/broken/", clears(fails), "price"),
+    page("/healthy/", memoryCacheStore(), "price"),
+    page("/hanging/", clears(() => new Promise(() => {})), "price"),
+    page("/site-store/", siteStore, "site"),
+  ] }`;
+
+test.skipIf(process.platform !== "linux")(
+  "a store that fails or hangs in another worker holds up neither the visitor nor the other stores, and the code is told",
+  async () => {
+    await write("site.tsx", brokenStoresSite);
+    await publish(root);
+    const port = freePort();
+    const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
+      env: { ...process.env, PORT: String(port), WORKERS: "3" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const log = new Response(cli.stderr).text();
+    try {
+      for await (const chunk of cli.stdout) if (new TextDecoder().decode(chunk).includes("3 processes")) break;
+      const send = (path: string, method = "GET") =>
+        fetch(`http://127.0.0.1:${port}${path}`, {
+          method,
+          redirect: "manual",
+          headers: { Connection: "close" },
+          keepalive: false,
+        });
+      const visit = async () => {
+        const seen = new Map<string, number>();
+        for (let i = 0; i < 60; i++) {
+          const [, pid, loads] = (await (await send("/healthy/")).text()).match(/<body>(\d+):(\d+)/)!;
+          seen.set(pid, Number(loads));
+        }
+        return seen;
+      };
+      const before = await visit();
+      expect(before.size).toBe(3);
+      expect(await (await send("/broken/", "POST")).text()).toBe("3 failed");
+      // The worker with the form clears the store it was asked to clear. The two others clear this one too.
+      const cleared = [...(await visit())].filter(([pid, loads]) => loads > before.get(pid)!);
+      expect(cleared.length).toBe(2);
+      expect(await (await send("/site-store/", "POST")).text()).toBe("3 failed");
+    } finally {
+      cli.kill("SIGTERM");
+    }
+    expect(await cli.exited).toBe(0);
+    const lines = await log;
+    expect(lines).toContain("deleteByTag failed: Error: broken store");
+    // Only the first of the three clears waited for the store that hangs. Both workers wait for two seconds, so the log has
+    // the line of whichever gave up first.
+    expect(lines).toMatch(/No answer from every other worker|The store gave no answer/);
+    expect(lines.split("No answer from every other worker").length).toBeLessThanOrEqual(2);
+  },
+  20_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+  "the site goes on when a worker leaves before the others have answered it",
+  async () => {
+    await write(
+      "site.tsx",
+      `import { cached, memoryCacheStore, revalidateTag } from "bloodjet/server";
+      const file = (name) => Bun.file(import.meta.dir + "/" + name);
+      let answersForm = false;
+      const store = memoryCacheStore();
+      const slow = { ...store, deleteByTag: async (tag, mode) => {
+        while (!answersForm && !(await file("release").exists())) await Bun.sleep(10);
+        return store.deleteByTag(tag, mode);
+      } };
+      const getPrice = cached("price", async () => 1, { store: slow, tags: ["price"] });
+      export default { visitor: null, pages: [
+        { path: "/", meta: { title: "" }, body: null, render: async () => "Price " + await getPrice(), async action() {
+          answersForm = true;
+          const cleared = revalidateTag("price", "expire", slow);
+          process.disconnect();
+          await file("left").write("");
+          await cleared;
+        } },
+      ] };`,
+    );
+    await publish(root);
+    const port = freePort();
+    const cli = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
+      env: { ...process.env, PORT: String(port), WORKERS: "2" },
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    try {
+      for await (const chunk of cli.stdout) if (new TextDecoder().decode(chunk).includes("2 processes")) break;
+      const send = (method: string) =>
+        fetch(`http://127.0.0.1:${port}/`, { method, redirect: "manual", headers: { Connection: "close" } });
+      const form = send("POST");
+      while (!(await Bun.file(`${root}/left`).exists())) await Bun.sleep(10);
+      await write("release", "");
+      expect((await form).status).toBe(303);
+      expect(await (await send("GET")).text()).toContain("Price 1");
+    } finally {
+      cli.kill("SIGTERM");
+    }
+    expect(await cli.exited).toBe(0);
+  },
+);
+
 test("production fault isolation: a throwing render never breaks subsequent live, async, or interactive pages", async () => {
   const errSpy = spyOn(console, "error").mockImplementation(() => {});
   try {
     await write(
       "counter.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function Counter({ start = 0 }: { start?: number }) {
         const [n, setN] = useState(start);
         return <button onClick={() => setN(n + 1)}>Count:{n}</button>;
       }
-      export default island(import.meta, Counter);`,
+      export default Counter;`,
     );
     await write(
       "site.tsx",
       `import { Defer, type Site } from "bloodjet";
       import Counter from "./counter";
       export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
           {
             path: "/throw/",
@@ -851,6 +1103,7 @@ test("production fault isolation: a throwing render never breaks subsequent live
     const bad = await fetch(new URL("/throw/", server.url));
     expect(bad.status).toBe(500);
     expect(await bad.text()).not.toContain("SECRET_RENDER_BOOM");
+    expect(Bun.inspect(errSpy.mock.calls)).toContain("SECRET_RENDER_BOOM");
 
     // Subsequent healthy live, async (Defer), and interactive (island) pages MUST all return 200.
     const live = await fetch(new URL("/live/?v=healthy", server.url));
@@ -917,9 +1170,27 @@ test("api/** supports dots/uppercase/underscores/index.ts, skips tests & helpers
   await expect(publish(root)).rejects.toThrow(/Invalid HTTP method export "get".*uppercase "GET"/);
   await rm(root + "/api/lower.ts");
 
-  // Misspelled HTTP method must fail build clearly
+  // Non-function uppercase constants next to GET must never be flagged as misspelled methods,
+  // even when module top-level code requires runtime-only env vars during build.
+  await write("api/with-const.ts", `export const PORT = 1; export const GET = () => Response.json({ port: PORT });`);
+  await write(
+    "api/runtime-env.ts",
+    `if (!Bun.env.ONLY_AT_RUNTIME_XYZ) throw new Error("runtime only"); export const PORT = 1; export const GET = () => Response.json({ ok: true });`,
+  );
+  await write(
+    "api/runtime-const-only.ts",
+    `if (!Bun.env.ONLY_AT_RUNTIME_XYZ) throw new Error("runtime DB"); export const PORT = 1;`,
+  );
+  await publish(root);
+  await rm(root + "/api/with-const.ts");
+  await rm(root + "/api/runtime-env.ts");
+  await rm(root + "/api/runtime-const-only.ts");
+
+  // Misspelled HTTP method function must fail build clearly (including transpositions like POTS)
   await write("api/typo.ts", `export const DELET = () => new Response("no");`);
   await expect(publish(root)).rejects.toThrow(/Misspelled HTTP method export "DELET".*DELETE/);
+  await write("api/typo.ts", `export function POTS() { return new Response("no"); }`);
+  await expect(publish(root)).rejects.toThrow(/Misspelled HTTP method export "POTS".*POST/);
   await rm(root + "/api/typo.ts");
 
   // Conflicting api/foo.ts and api/foo/index.ts must fail build
@@ -937,8 +1208,11 @@ test("api/** supports dots/uppercase/underscores/index.ts, skips tests & helpers
   await expect(publish(root)).rejects.toThrow(/catch-all segment/i);
   await rm(root + "/api/[...rest]/more.ts");
 
-  // Same rules in routes/**: test/spec/d.ts skipped, lowercase/misspelled method fails build
-  await write("routes/api/ping/route.ts", `export const GET = () => Response.json({ ok: true });`);
+  // Same rules in routes/**: test/spec/d.ts skipped, non-function constants allowed, lowercase/misspelled method fails build
+  await write(
+    "routes/api/ping/route.ts",
+    `export const PORT = 1; export const GET = () => Response.json({ ok: true, port: PORT });`,
+  );
   await write("routes/api/ping/route.test.ts", `import { test } from "bun:test"; test("never", () => {});`);
   await write("routes/api/ping/route.spec.ts", `throw new Error("never");`);
   await write("routes/api/ping/types.d.ts", `export type P = number;`);
@@ -947,4 +1221,6 @@ test("api/** supports dots/uppercase/underscores/index.ts, skips tests & helpers
   await expect(publish(root)).rejects.toThrow(/Invalid HTTP method export "post".*uppercase "POST"/);
   await write("routes/api/bad/route.ts", `export const PACH = () => new Response("no");`);
   await expect(publish(root)).rejects.toThrow(/Misspelled HTTP method export "PACH".*PATCH/);
+  await write("routes/api/bad/route.ts", `export function POTS() { return new Response("no"); }`);
+  await expect(publish(root)).rejects.toThrow(/Misspelled HTTP method export "POTS".*POST/);
 });

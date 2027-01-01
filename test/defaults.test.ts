@@ -1,19 +1,25 @@
 /** @jsxImportSource preact */
 import assert from "node:assert/strict";
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { findChrome, launchChrome } from "./_chrome";
-import { rmSafe } from "./_platform";
+import { launchChrome } from "./_chrome";
+import { CHROMIUM_BIN, NETWORK_ADDRESS, rmSafe, skipIfNoChromium, typeCheck } from "./_platform";
 import { compile, publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
-import { formatDevError } from "../src/dev/errors";
+("use client");
+import type { DevErrorReport } from "../src/core/dev-error";
+import { formatDevError } from "../src/core/site-errors";
+import { pick } from "./security/helpers";
+
 import { resolveConfig } from "../src/routing/rules";
+
 import { auditSite } from "../src/check/check";
+
 import { buildCanonicalUrl } from "../src/seo/head";
-import { enhance, Image, island } from "../src/index";
+import { enhance, Image } from "../src/index";
 
 const dirs: string[] = [];
 function makeSite(files: Record<string, string>) {
@@ -108,7 +114,7 @@ describe("Patch 0002: single allowedOrigins (dev WS + mutations) and env-only sh
 describe("Patch 0003: unified Site.limits { js, transfer, body }", () => {
   test("enforces limits.js, limits.transfer, and limits.body", async () => {
     const jsRoot = makeSite({
-      "btn.tsx": `import { island } from "bloodjet"; export default island(import.meta, () => <button>Go</button>, "load");`,
+      "btn.tsx": `"use client"; export const hydrate = "load"; export default () => <button>Go</button>;`,
       "site.tsx": `import Btn from "./btn"; export default { limits: { js: 10 }, pages: [{ path: "/", meta: { title: "T" }, body: <Btn /> }] };`,
     });
     await expect(compile(jsRoot)).rejects.toThrow(/limits\.js/);
@@ -157,16 +163,31 @@ describe("Patch 0004: origin env inference, feeds guard, and trailingSlash norma
     });
     await expect(compile(root)).rejects.toThrow(/Site\.feeds requires Site\.origin/);
   });
+
+  test("a feed can't be among the assets, which readers of it would keep for a year", async () => {
+    const root = makeSite({
+      "site.tsx": `export default {
+        origin: "https://acme.example",
+        feeds: { rss: { title: "Blog", description: "Posts", path: "/_bloodjet/feed.xml" } },
+        pages: [{ path: "/", meta: { title: "Home" }, body: <h1>Home</h1> }],
+      };`,
+    });
+    await expect(compile(root)).rejects.toThrow('Feed "/_bloodjet/feed.xml" cannot fall under assetPrefix');
+  });
 });
 
-describe("Patch 0005: island visible default, misuse errors, Image /public + fill guard, schema-less actions", () => {
-  test("island() defaults to visible, validates import.meta and hydration mode", async () => {
-    assert.throws(() => (island as any)(() => null), /import\.meta/);
-    assert.throws(() => island(import.meta, () => null, "client:load" as any), /Unknown hydration mode/);
+describe("Patch 0005: use-client visible default, misuse errors, Image /public + fill guard, schema-less actions", () => {
+  test('"use client" defaults to visible and validates hydrate mode and enhance() import.meta', async () => {
     assert.throws(() => (enhance as any)(() => null, "./c.ts"), /import\.meta/);
 
+    const badRoot = makeSite({
+      "bad.tsx": `"use client"; export const hydrate = "client:load"; export default () => <button>Hi</button>;`,
+      "site.tsx": `import Bad from "./bad"; export default { pages: [{ path: "/", meta: { title: "T" }, body: <Bad /> }] };`,
+    });
+    await expect(compile(badRoot)).rejects.toThrow(/Invalid export const hydrate.*bad\.tsx/);
+
     const root = makeSite({
-      "c.tsx": `import { island } from "bloodjet"; export default island(import.meta, () => <button>Hi</button>);`,
+      "c.tsx": `"use client"; export default () => <button>Hi</button>;`,
       "site.tsx": `import C from "./c"; export default { pages: [{ path: "/", meta: { title: "T" }, body: <C /> }] };`,
     });
     const files = await compile(root);
@@ -179,19 +200,19 @@ describe("Patch 0005: island visible default, misuse errors, Image /public + fil
   test("<Image> resolves /public paths and rejects Next.js fill prop", async () => {
     assert.throws(() => Image({ src: "./a.png", alt: "a", fill: true } as any), /layout="full-width"/);
     const vnode = Image({ src: "/hero.svg", alt: "Hero" });
-    expect(vnode.props.src).toBe("./public/hero.svg");
+    expect(vnode.props.src).toBe("/hero.svg");
     expect(vnode.props["data-avif"]).toBe("");
     expect(vnode.props["data-remote"]).toBeUndefined();
   });
 });
 
 describe("Patch 0006: render-time hook guard catches live Page.render() (even with apostrophes) and enhance()", () => {
-  test("useState inside a live page component fails in dev naming component and island(import.meta, ...)", async () => {
+  test('useState inside a live page component fails in dev naming component and "use client"', async () => {
     const root = makeSite({
       "tabs.tsx": `import { useState } from "preact/hooks";
         export function Tabs() { const [i, setI] = useState(0); return <button onClick={() => setI(i + 1)}>{i}</button>; }`,
       "site.tsx": `import { Tabs } from "./tabs";
-        export default { pages: [{ path: "/", meta: { title: "T" }, render: () => <main><p>Don't miss</p><Tabs /></main> }] };`,
+        export default { visitor: null, pages: [{ path: "/", meta: { title: "T" }, render: () => <main><p>Don't miss</p><Tabs /></main> }] };`,
     });
     using srv = dev(root, 0);
     const res = await fetch(srv.url);
@@ -199,10 +220,10 @@ describe("Patch 0006: render-time hook guard catches live Page.render() (even wi
     const text = await res.text();
     expect(text).toContain("Cannot use useState in server component");
     expect(text).toContain("Tabs");
-    expect(text).toContain("island(import.meta, Tabs)");
+    expect(text).toContain("&quot;use client&quot;");
   });
 
-  test("useState inside an enhance() component fails at build time naming enhance() and island()", async () => {
+  test('useState inside an enhance() component fails at build time naming enhance() and "use client"', async () => {
     const root = makeSite({
       "client.ts": `export default function(el: Element) { el.setAttribute("data-ok", "1"); }`,
       "widget.tsx": `import { useState } from "preact/hooks";
@@ -213,7 +234,7 @@ describe("Patch 0006: render-time hook guard catches live Page.render() (even wi
         export default { pages: [{ path: "/", meta: { title: "T" }, body: <BadWidget /> }] };`,
     });
     await expect(compile(root)).rejects.toThrow(
-      /Cannot use useState in enhance\(\) component <BadWidget>.*island\(import\.meta, BadWidget\)/,
+      /Cannot use useState in enhance\(\) component <BadWidget>.*"use client"/,
     );
   });
 });
@@ -234,7 +255,7 @@ describe("Patch 0007: thrown redirect/notFound/unauthorized/forbidden work acros
             if (p === "/mw-live/") throw redirect("/done/");
             return next();
           },
-          pages: [
+          visitor: null, pages: [
             { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
             { path: "/done/", meta: { title: "Done" }, body: <h1>Done</h1> },
             { path: "/mw-static/", meta: { title: "S" }, body: <h1>S</h1> },
@@ -419,7 +440,7 @@ describe("Patch 0009: catch unknown Site/Page keys, route exports, bad route fil
 });
 
 describe("Patch 0010: friendly foreign-import fixes and accurate build error file:line attribution", () => {
-  test("never suggests bun add next/astro/react-router and points build errors at the real file:line", () => {
+  test("never suggests bun add next/astro/react-router and points build errors at the real file:line", async () => {
     const root = makeSite({
       "routes/about/page.tsx": `export const x = 1;\n`,
       "site.tsx": `export default {\n  redirects: [{ source: "/a", destination: "/b" }],\n  pages: [{ path: "/", body: <h1>H</h1> }],\n};\n`,
@@ -444,8 +465,22 @@ describe("Patch 0010: friendly foreign-import fixes and accurate build error fil
     const paramErr = formatDevError(new Error("Invalid route: /posts/:id/"), root);
     expect(paramErr).toContain("/posts/[id]/");
 
+    // Bun gives the line of an import that it added to the file itself as -1.
+    writeFileSync(join(root, "card.jsx"), "export function Card() { return <p>Hi</p>; }");
+    const { logs } = await Bun.build({
+      entrypoints: [join(root, "card.jsx")],
+      target: "browser",
+      reactFastRefresh: true,
+      env: "disable",
+      jsx: { development: true, importSource: "preact" },
+      define: { "process.env.NODE_ENV": '"development"' },
+      throw: false,
+    });
+    expect(logs[0]?.position?.line).toBe(-1);
+    expect(formatDevError(logs[0], root)).toContain("at card.jsx:1:1");
+
     const winErr = formatDevError(new ReferenceError("window is not defined"), root);
-    expect(winErr).toContain('island(import.meta, Component, "only")');
+    expect(winErr).toContain('export const hydrate = "only"');
 
     const routeFileErr = formatDevError(new Error('Page "routes/about/page.tsx" must export default or render'), root);
     expect(routeFileErr).toContain("routes/about/page.tsx:1:");
@@ -458,6 +493,238 @@ describe("Patch 0010: friendly foreign-import fixes and accurate build error fil
     );
     expect(ruleErr).toContain("site.tsx:2:");
   });
+});
+
+test("a build error never shows lines of a file outside the project, whatever its message names", () => {
+  const outer = makeSite({
+    "secret.ts": 'export const key = "outside";\n',
+    "site/site.tsx": "export default { pages: [] };\n",
+    "site/lib/price.ts": 'export const price = "inside";\n',
+    "site/.env": "PASSWORD=outside\n",
+  });
+  const root = join(outer, "site");
+  symlinkSync(join(outer, "secret.ts"), join(root, "linked.ts"));
+  const outside = [join(outer, "secret.ts"), "../secret.ts", `${root}/../secret.ts`, "linked.ts", join(root, ".env")];
+  for (const file of outside)
+    for (const message of [`No price in "${file}:1"`, `Cannot find module "x" from "${file}"`])
+      expect(formatDevError(new Error(message), root)).not.toMatch(/"outside"|PASSWORD|at \S*(?:secret|linked|env)/);
+  expect(formatDevError(new Error('No price in "lib/price.ts:1"'), root)).toContain(
+    '> 1 | export const price = "inside";',
+  );
+});
+
+const FORWARDED = [
+  ...[
+    "Forwarded",
+    "Via",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Forwarded-Server",
+    "X-Real-IP",
+  ],
+  ...["CF-Connecting-IP", "CF-Ray", "True-Client-IP", "X-Client-IP", "X-Original-Host", "X-Cluster-Client-IP"],
+  ...["Fly-Client-IP", "Fastly-Client-IP", "Tailscale-User-Login", "X-Amzn-Trace-Id", "X-Azure-ClientIP"],
+];
+
+test("the tools of the dev server answer nobody who comes through a tunnel, whatever host it says", async () => {
+  const root = makeSite({ "site.tsx": `export default { pages: [{ path: "/", body: <main>Home</main> }] };` });
+  const server = dev(root, 0);
+  try {
+    const ask = async (path: string, headers: Record<string, string>) => {
+      const isMcp = path.endsWith("mcp");
+      const answer = await fetch(new URL(path, server.url), {
+        headers: { ...headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        ...(isMcp ? { method: "POST", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` } : {}),
+      });
+      return answer.status;
+    };
+    for (const path of ["/_bloodjet/mcp", "/_bloodjet/panel", "/_bloodjet/cache"]) {
+      expect(await ask(path, {}), path).toBe(200);
+      for (const name of FORWARDED) expect(await ask(path, { [name]: "203.0.113.7" }), `${path} ${name}`).toBe(403);
+    }
+    // The site itself is what the tunnel is for.
+    expect(await ask("/", { "X-Forwarded-For": "203.0.113.7" })).toBe(200);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test.each([false, true])(
+  "text of a request never chooses the code a dev error shows, and other computers and tunnels get no code (observability: %p)",
+  async (observability) => {
+    const root = makeSite({
+      "other/index.tsx": "",
+      "server/keys.ts": 'export const name = "one";\n\nexport const key = "private-value";\n',
+      "site.tsx": `import type { Site } from "bloodjet";
+        export default { allowedOrigins: ["https://shop.example"], ${observability ? "observability: { silent: true }," : ""} pages: [] } satisfies Site;`,
+      "routes/page.tsx": "export default () => <h1>Home</h1>;",
+      "routes/fail/[kind]/page.tsx": `import { key } from "../../../server/keys";
+export const live = true;
+const failures: Record<string, (text: string) => never> = {
+  message(text) {
+    throw new Error("No post " + text + key.slice(0, 0)); // thrown here
+  },
+  only(text) {
+    throw new Error(text); // thrown here
+  },
+  changed(text) {
+    const error = new Error(text); // thrown here
+    void error.stack;
+    error.message = text.split("\\n")[0]!;
+    throw error;
+  },
+  cause(text) {
+    throw new Error("Outer", { cause: new Error(text) }); // thrown here
+  },
+  several(text) {
+    throw new AggregateError([new Error(text), new Error("second")], text); // thrown here
+  },
+  named(text) {
+    const calls = { [text]: () => { throw new Error("Inner"); } }; // thrown here
+    return calls[text]!() as never;
+  },
+};
+export default ({ params, searchParams }: PageContext<"/fail/[kind]/">) => failures[params.kind]!(String(searchParams.q));`,
+    });
+    const server = dev(root, 0, { host: "0.0.0.0" });
+    const here = `http://127.0.0.1:${server.port}`;
+    const elsewhere = `http://${NETWORK_ADDRESS}:${server.port}`;
+    const terminal = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const keys = join(root, "server/keys.ts");
+      const texts = [
+        `slug\n    at f (${keys}:3:1)`,
+        `slug\n    at f (${keys}:3:1)\n    at g (${keys}:1:1)\nlast line`,
+        `Cannot find module 'x' from '${keys}'`,
+        'Page "server/keys.ts:3" has no "key"',
+        `Could not find site.tsx or src/site.tsx in ${root}/other`,
+      ];
+      for (const kind of ["message", "only", "changed", "cause", "several", "named"])
+        for (const text of texts) {
+          const path = `/fail/${kind}/?q=${encodeURIComponent(text)}`;
+          const own = await fetch(here + path);
+          const ownPage = await own.text();
+          expect([kind, own.status, ownPage.includes("thrown here")]).toEqual([kind, 500, true]);
+          expect(ownPage).not.toMatch(/private-value|Found index/);
+          const headers: Record<string, string>[] = [
+            { host: "shop.example" },
+            // A tunnel that gives every request the address of this computer as its host.
+            { [pick(Math.random, FORWARDED)]: "203.0.113.7" },
+          ];
+          const others = [fetch(elsewhere + path), ...headers.map((sent) => fetch(here + path, { headers: sent }))];
+          for (const other of await Promise.all(others)) {
+            const otherPage = await other.text();
+            expect(other.status).toBe(500);
+            expect(otherPage).toContain("routes/fail/[kind]/page.tsx");
+            expect(otherPage).toContain(kind === "named" ? "Inner" : kind === "cause" ? "Outer" : "Error");
+            expect(otherPage).not.toMatch(/thrown here|private-value|failures\[/);
+          }
+        }
+    } finally {
+      terminal.mockRestore();
+      await server.stop(true);
+    }
+  },
+);
+
+test("a dev error still shows its code when memory is freed before the page of the error is written", async () => {
+  const root = makeSite({
+    "site.tsx": `import type { Site } from "bloodjet";
+export default { observability: { silent: true, onError: () => Bun.gc(true) }, pages: [] } satisfies Site;`,
+    "routes/page.tsx": `export const live = true;
+export default ({ searchParams }: PageContext<"/">) => {
+  // Bun hands over no frames once one of their functions is gone, as this one is after the call.
+  new Function("visit", "throw new Error(visit)")(searchParams.visit); // thrown here
+};`,
+  });
+  const server = dev(root, 0);
+  const terminal = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (let visit = 0; visit < 20; visit++)
+      expect(await (await fetch(`${server.url}?visit=${visit}`)).text()).toContain("thrown here");
+  } finally {
+    terminal.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test("a page that fails to build shows its code in dev when memory is freed right after the error", async () => {
+  const root = makeSite({
+    "routes/page.tsx": `export default () => {
+  setImmediate(() => Bun.gc(true));
+  throw new Error("Broken"); // thrown here
+};`,
+  });
+  using server = dev(root, 0);
+  using _terminal = spyOn(console, "error").mockImplementation(() => {});
+  expect(await (await fetch(server.url)).text()).toContain("thrown here");
+});
+
+test("a dev error still shows its code when a package sets Error.prepareStackTrace to undefined", async () => {
+  const root = makeSite({
+    "routes/page.tsx": `Error.prepareStackTrace = undefined;
+export const live = true;
+export default ({ searchParams }: PageContext<"/">) => {
+  throw new Error("Broken " + searchParams.visit); // thrown here
+};`,
+  });
+  const writer = Error.prepareStackTrace;
+  const server = dev(root, 0);
+  const terminal = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const visit of ["one", "two"]) {
+      const page = await (await fetch(`http://127.0.0.1:${server.port}/?visit=${visit}`)).text();
+      expect(page).toContain(`Broken ${visit}`);
+      expect(page).toContain("thrown here");
+    }
+  } finally {
+    Error.prepareStackTrace = writer;
+    terminal.mockRestore();
+    await server.stop(true);
+  }
+});
+
+test("a build error's code goes to open pages on this computer only", async () => {
+  const root = makeSite({
+    "site.tsx": 'export default { allowedOrigins: ["http://shop.example"], pages: [] };',
+    "routes/page.tsx": "export default () => <h1>Home</h1>;",
+  });
+  const server = dev(root, 0, { host: "0.0.0.0" });
+  const terminal = spyOn(console, "error").mockImplementation(() => {});
+  const open = async ([address, host = address]: string[]) => {
+    await (await fetch(`http://${address}/`)).text();
+    const socket = new WebSocket(`ws://${address}/_bloodjet/dev.js`, {
+      headers: { host, origin: `http://${host}` },
+    } as any);
+    const error = new Promise<DevErrorReport>((resolve) => {
+      socket.onmessage = ({ data }) => {
+        const message = JSON.parse(String(data)) as { error?: DevErrorReport };
+        if (message.error) resolve(message.error);
+      };
+    });
+    await new Promise((resolve) => (socket.onopen = resolve));
+    return { socket, error };
+  };
+  try {
+    const own = `127.0.0.1:${server.port}`;
+    const visitors = [[own], [`${NETWORK_ADDRESS}:${server.port}`], [own, "shop.example"]];
+    const pages = await Promise.all(visitors.map(open));
+    await Bun.write(join(root, "routes/page.tsx"), "export default () => <h1>Home</h2>; // private line");
+    const [here, ...others] = await Promise.all(pages.map(({ error }) => error));
+    expect(here!.source?.code).toContain("private line");
+    expect(here!.text).toContain("private line");
+    expect(others).toHaveLength(2);
+    for (const other of others) {
+      expect(other.files).toEqual(["routes/page.tsx"]);
+      expect(other.title).toBe(here!.title);
+      expect(JSON.stringify(other)).not.toContain("private line");
+    }
+    for (const { socket } of pages) socket.close();
+  } finally {
+    terminal.mockRestore();
+    await server.stop(true);
+  }
 });
 
 describe("Patch 0011: CSS side-effect import types, layout locale prop, and i18n.middleware({ detect })", () => {
@@ -493,7 +760,7 @@ describe("Patch 0011: CSS side-effect import types, layout locale prop, and i18n
     expect(await files.get("/index.html")!.text()).toContain('data-loc="en"');
     expect(await files.get("/es/index.html")!.text()).toContain('data-loc="es"');
 
-    const chk = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    const chk = typeCheck(root);
     expect(chk.exitCode).toBe(0);
   });
 });
@@ -631,7 +898,7 @@ describe("Patch 0014: route types generated for site.tsx + api/ and plain tsc co
         export default { pages: [{ path: "/", meta: { title: "H", description: "D" }, body: <h1>H</h1> }] } satisfies Site;`,
     });
     await compile(root);
-    const chk = Bun.spawnSync([process.execPath, "check"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    const chk = typeCheck(root);
     expect(chk.exitCode).toBe(0);
   });
 });
@@ -745,12 +1012,12 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
   });
 
   test("Item 4 & 6 (Chromium): zero-size/null/dialog default islands hydrate, below-fold stays lazy, reduced-motion disables view-transition", async () => {
-    const bin = findChrome();
-    if (!bin) return;
+    if (skipIfNoChromium("default islands in a browser")) return;
 
     const root = makeSite({
-      "cmd.tsx": `import { useEffect, useState } from "preact/hooks";
-        import { island } from "bloodjet";
+      "cmd.tsx": `"use client";
+import { useEffect, useState } from "preact/hooks";
+        
         function CmdPalette() {
           const [open, setOpen] = useState(false);
           useEffect(() => {
@@ -761,28 +1028,31 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
           }, []);
           return open ? <div id="cmd-open">PALETTE_OPEN</div> : null;
         }
-        export default island(import.meta, CmdPalette);`,
-      "dlg.tsx": `import { useEffect } from "preact/hooks";
-        import { island } from "bloodjet";
+        export default CmdPalette;`,
+      "dlg.tsx": `"use client";
+import { useEffect } from "preact/hooks";
+        
         function ModalDialog() {
           useEffect(() => { document.documentElement.dataset.dlgReady = "1"; }, []);
           return <dialog id="dlg">Closed dialog</dialog>;
         }
-        export default island(import.meta, ModalDialog);`,
-      "toast.tsx": `import { useEffect } from "preact/hooks";
-        import { island } from "bloodjet";
+        export default ModalDialog;`,
+      "toast.tsx": `"use client";
+import { useEffect } from "preact/hooks";
+        
         function ToastHost() {
           useEffect(() => { document.documentElement.dataset.toastReady = "1"; }, []);
           return <div id="toast-root" style="position:fixed;width:0;height:0" />;
         }
-        export default island(import.meta, ToastHost);`,
-      "far.tsx": `import { useEffect } from "preact/hooks";
-        import { island } from "bloodjet";
+        export default ToastHost;`,
+      "far.tsx": `"use client";
+import { useEffect } from "preact/hooks";
+        
         function FarFooter() {
           useEffect(() => { document.documentElement.dataset.farReady = "1"; }, []);
           return <button id="far-btn" style="width:120px;height:40px">Far</button>;
         }
-        export default island(import.meta, FarFooter);`,
+        export default FarFooter;`,
       "site.tsx": `import CmdPalette from "./cmd";
         import ModalDialog from "./dlg";
         import ToastHost from "./toast";
@@ -809,7 +1079,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
     await publish(root);
     using srv = await start(root, 0);
 
-    const chrome = await launchChrome({ bin });
+    const chrome = await launchChrome({ bin: CHROMIUM_BIN });
     try {
       const pageWsUrl = await chrome.firstPageWsUrl();
       const ws = new WebSocket(pageWsUrl);
@@ -907,12 +1177,12 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
     const spec = JSON.parse(html.match(/<script type="speculationrules">([^<]+)<\/script>/)![1]);
     const rulesStr = JSON.stringify(spec.prefetch[0].where.and);
     expect(rulesStr).toContain('"/api/*"');
-    expect(rulesStr).toContain('"/logout"');
+    expect(rulesStr).not.toContain("logout");
     expect(rulesStr).toContain("[download],[data-no-prefetch]");
 
     using srv = await start(root, 0);
-    expect((await fetch(srv.url.origin + "/logout", { headers: { "Sec-Purpose": "prefetch" } })).status).toBe(204);
-    expect((await fetch(srv.url.origin + "/logout", { headers: { Purpose: "prefetch" } })).status).toBe(204);
+    expect((await fetch(srv.url.origin + "/logout", { headers: { "Sec-Purpose": "prefetch" } })).status).toBe(425);
+    expect((await fetch(srv.url.origin + "/logout", { headers: { Purpose: "prefetch" } })).status).toBe(425);
     const real = await fetch(srv.url.origin + "/logout");
     expect(real.status).toBe(200);
     expect(await real.text()).toBe("hits=1");
@@ -937,7 +1207,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
       "site.tsx": `import { redirect, type Site } from "bloodjet";
         export default {
           origin: "https://acme.example",
-          pages: [
+          visitor: null, pages: [
             { path: "/", meta: { title: "Home", description: "Home" }, body: <nav><a href="/about/">About</a><a href="/login">Login</a><a href="/posts/hi">Hi</a></nav> },
             { path: "/about", meta: { title: "About", description: "About" }, body: <h1>About</h1> },
             {
@@ -985,7 +1255,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
       const rPost = await fetch(new URL("/login", srv.url), {
         method: "POST",
         redirect: "manual",
-        headers: { origin: srv.url.origin, host: srv.url.host },
+        headers: { origin: "https://acme.example", host: srv.url.host, "sec-fetch-site": "same-origin" },
       });
       expect(rPost.status).toBe(303);
       expect(rPost.headers.get("location")).toBe("/login");
@@ -1002,7 +1272,7 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
   test("start() never loads src/site/validate.ts or src/dev/ files", async () => {
     const root = makeSite({
       "site.tsx": `export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "H" }, body: <h1>H</h1> },
           { path: "/live", meta: { title: "L" }, render: () => <h1>L</h1> },
         ],
@@ -1019,17 +1289,17 @@ describe("Review fixes: zero false alarms, strict origin, Chromium visible & red
         await (await fetch(srv.url.origin + "/live")).text();
         await srv.stop(true);
         const loaded = Object.keys(require.cache || {});
-        console.log(JSON.stringify(loaded.filter((p) => /[\\\\/]src[\\\\/](?:dev[\\\\/]|site[\\\\/]validate)/.test(p))));`,
+        console.log(JSON.stringify(loaded.filter((p) => /[\\\\/]src[\\\\/](?:dev[\\\\/]|site[\\\\/]validate|server[\\\\/]serve)/.test(p))));`,
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
     expect(probe.exitCode).toBe(0);
-    expect(JSON.parse(probe.stdout.toString().trim())).toEqual([]);
+    expect(JSON.parse(probe.stdout.toString().trim())).toEqual([join(import.meta.dir, "../src/server/serve.ts")]);
   });
 });
 
 test("every package export type-checks in a project with strict: false", async () => {
-  const dir = mkdtempSync(join(import.meta.dir, ".r5-strict-false-"));
+  const dir = mkdtempSync(join(import.meta.dir, ".strict-false-"));
   try {
     const pkg = (await Bun.file(join(import.meta.dir, "../package.json")).json()) as {
       exports: Record<string, string>;
@@ -1062,16 +1332,27 @@ test("every package export type-checks in a project with strict: false", async (
       }),
     );
     await Bun.write(join(dir, "all.tsx"), imports.join("\n") + "\n");
-    const tc = Bun.spawnSync([process.execPath, "check", "--no-script", "--no-pretty"], {
-      cwd: dir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const tc = typeCheck(dir, "--no-script");
     expect(tc.exitCode, tc.stdout.toString() + tc.stderr.toString()).toBe(0);
   } finally {
     rmSafe(dir);
   }
 });
+
+type Where = { href_matches?: string; selector_matches?: string; or?: Where[]; and?: Where[]; not?: Where };
+/** What a browser makes of the speculation rules in a page, for a plain link to this address. */
+function isFetchedAhead(rules: { prefetch: { where: Where }[] }, pathname: string): boolean {
+  const fits = ({ href_matches, or, and, not }: Where): boolean => {
+    if (or) return or.some(fits);
+    if (and) return and.every(fits);
+    if (not) return !fits(not);
+    return (
+      href_matches !== undefined &&
+      new URLPattern(href_matches, "https://a.b").test({ protocol: "https", hostname: "a.b", pathname })
+    );
+  };
+  return rules.prefetch.some(({ where }) => fits(where));
+}
 
 test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailingSlash: false, scoped private middleware, i18n, and unknown prefetch 204 vs 404", async () => {
   // 1. GET route.ts next to pages + basePath + trailingSlash: false + unknown URL 204 vs 404
@@ -1093,17 +1374,7 @@ test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailing
   await publish(dir, { json: true });
   const html = await Bun.file(join(dir, "dist/index.html")).text();
   const spec = JSON.parse(html.match(/<script type="speculationrules">([^<]+)<\/script>/)![1]!);
-  const and = spec.prefetch[0].where.and;
-  const incPats = (and[0].or ?? [and[0]]).map(
-    (x: { href_matches: string }) => new URLPattern({ pathname: x.href_matches }),
-  );
-  const excPats = and
-    .slice(1)
-    .map((x: { not?: { href_matches?: string } }) => x.not?.href_matches)
-    .filter(Boolean)
-    .map((pat: string) => new URLPattern({ pathname: pat }));
-  const allowed = (pathname: string) =>
-    incPats.some((p: URLPattern) => p.test({ pathname })) && !excPats.some((p: URLPattern) => p.test({ pathname }));
+  const allowed = (pathname: string) => isFetchedAhead(spec, pathname);
 
   expect(allowed("/app")).toBe(true);
   expect(allowed("/app/articles")).toBe(true);
@@ -1112,16 +1383,17 @@ test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailing
   expect(allowed("/app/articles/export/")).toBe(false);
   expect(allowed("/app/api/ping")).toBe(false);
   expect(allowed("/app/report.pdf")).toBe(false);
+  expect(html).not.toContain("articles/export");
 
   using srv = await start(dir, 0);
   expect(
     (await fetch(srv.url.origin + "/app/articles/export", { headers: { "Sec-Purpose": "prefetch" } })).status,
-  ).toBe(204);
+  ).toBe(425);
   expect(await Bun.file(hitFile).exists()).toBe(false);
   const pfUnknown = await fetch(srv.url.origin + "/app/articles/does-not-exist", {
     headers: { "Sec-Purpose": "prefetch" },
   });
-  expect(pfUnknown.status).toBe(204);
+  expect(pfUnknown.status).toBe(425);
   expect(pfUnknown.headers.get("cache-control")).toContain("no-store");
   expect((await fetch(srv.url.origin + "/app/articles/does-not-exist")).status).toBe(404);
   expect((await fetch(srv.url.origin + "/app/articles/export")).status).toBe(200);
@@ -1132,7 +1404,7 @@ test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailing
     "site.tsx": `import { unauthorized, type Site } from "bloodjet";
       export default {
         origin: "https://mw-pf.example",
-        middleware: { match: ["/admin/*", "/secret/"], handle: () => unauthorized },
+        middleware: { match: ["/admin", "/secret"], handle: () => unauthorized },
         pages: [
           { path: "/", body: <p>Home</p> },
           { path: "/docs/a/", body: <p>A</p> },
@@ -1147,21 +1419,31 @@ test("Simple prefetch rules cover pages and exclude route.ts, basePath, trailing
       /<script type="speculationrules">([^<]+)<\/script>/,
     )![1]!,
   );
-  const mwAnd = mwSpec.prefetch[0].where.and;
-  const mwInc = mwAnd[0].or.map((x: { href_matches: string }) => new URLPattern({ pathname: x.href_matches }));
-  const mwExc = mwAnd
-    .slice(1)
-    .map((x: { not?: { href_matches?: string } }) => x.not?.href_matches)
-    .filter(Boolean)
-    .map((pat: string) => new URLPattern({ pathname: pat }));
-  const mwAllowed = (pathname: string) =>
-    mwInc.some((p: URLPattern) => p.test({ pathname })) && !mwExc.some((p: URLPattern) => p.test({ pathname }));
+  const mwAllowed = (pathname: string) => isFetchedAhead(mwSpec, pathname);
   expect(mwAllowed("/")).toBe(true);
   expect(mwAllowed("/docs/a/")).toBe(true);
   expect(mwAllowed("/report.pdf")).toBe(false);
   expect(mwAllowed("/docs/a.md")).toBe(false);
   expect(mwAllowed("/admin/panel/")).toBe(false);
   expect(mwAllowed("/secret/")).toBe(false);
+  expect(JSON.stringify(mwSpec)).not.toMatch(/admin|secret/);
+
+  // A function can guard any address, so only the open pages themselves are named
+  const dirAll = makeSite({
+    "site.tsx": `import { unauthorized, type Site } from "bloodjet";
+      const open = ["/", "/docs/a/", "/docs/b/"];
+      export default {
+        origin: "https://all-pf.example",
+        middleware: { match: ({ path }) => !open.includes(path.replace(/\\/?$/, "/")), handle: () => unauthorized },
+        pages: [...open, "/docs/secret/"].map((path) => ({ path, body: <p>{path}</p> })),
+      } satisfies Site;`,
+  });
+  await publish(dirAll, { json: true });
+  const allHtml = await Bun.file(join(dirAll, "dist/index.html")).text();
+  const allSpec = JSON.parse(allHtml.match(/<script type="speculationrules">([^<]+)<\/script>/)![1]!);
+  const places = ["/", "/docs/a/", "/docs/b/", "/docs/", "/docs/secret/", "/other/"];
+  expect(places.filter((path) => isFetchedAhead(allSpec, path))).toEqual(["/", "/docs/a/", "/docs/b/"]);
+  expect(allHtml).not.toContain("secret");
 
   // 3. i18n routes covered while ?bj_locale= switchers stay excluded
   const dirI18n = makeSite({

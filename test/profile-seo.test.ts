@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -18,7 +19,7 @@ function makeProject(name: string, siteTsx: string) {
   dirs.push(dir);
   mkdirSync(dir, { recursive: true });
   mkdirSync(dir + "/node_modules");
-  linkDirSync(repoRoot + "/node_modules/preact", dir + "/node_modules/preact");
+  for (const name of ["preact", "zod"]) linkDirSync(`${repoRoot}/node_modules/${name}`, `${dir}/node_modules/${name}`);
   writeFileSync(dir + "/package.json", JSON.stringify({ name: "t", private: true, type: "module" }));
   writeFileSync(
     dir + "/tsconfig.json",
@@ -175,8 +176,8 @@ test("createMcpHandler token fails closed on unset/empty and validates Bearer he
   const echo = defineTool({
     name: "echo",
     description: "Echo",
-    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-    handler: ({ text }: { text: string }) => text,
+    inputSchema: z.object({ text: z.string() }),
+    handler: ({ text }) => text,
   });
 
   // Unset, empty, whitespace, and conflicting auth+token all refuse to start
@@ -282,7 +283,7 @@ test("bloodjet check: deliberate OG title/desc allowed, og:url mismatch/dangling
     export default {
       origin,
       meta: { title: "Home", description: "Home page description." },
-      pages: [
+      visitor: null, pages: [
         {
           path: "/",
           meta: {
@@ -593,7 +594,7 @@ test("public/*.html wins over root catch-all /[...slug]/ across trailingSlash tr
         trailingSlash: ${cfg.trailingSlash},
         ${cfg.basePath ? `basePath: "${cfg.basePath}",` : ""}
         meta: { title: "Home", description: "Home page description.", openGraph: { images: ["${cfg.basePath}/card.png"] } },
-        pages: [
+        visitor: null, pages: [
           { path: "/", body: <main><h1>Home</h1><a href="${cfg.basePath}${aboutPath}">About</a></main> },
           { path: "${aboutPath}", meta: { title: "About", description: "About description." }, body: <main><h1>About</h1><a href="${cfg.basePath ? (cfg.trailingSlash ? cfg.basePath + "/" : cfg.basePath) : "/"}">Home</a></main> },
           { path: "${catchAllPath}", render: ({ params }) => ({ meta: { title: String(params.slug) }, body: <main><h1>CMS {String(params.slug)}</h1></main> }) },

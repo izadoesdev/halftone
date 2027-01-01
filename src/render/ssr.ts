@@ -1,17 +1,26 @@
+import { logError } from "../core/log-error";
 import { Fragment, h, isValidElement, type VNode } from "preact";
-import { ISLAND_OUTSIDE_PAGE_ERROR } from "../core/internal";
+import { isReadyHtml, ISLAND_OUTSIDE_PAGE_ERROR, PERSONAL_OUTSIDE_PAGE_ERROR, withoutSecret } from "../core/internal";
 import {
   ENUM_ATTRS,
   escapeHtml,
   getTplNode,
+  htmlTemplate,
+  siteHtml,
   HTML_LOWER,
   INVALID_NAME,
+  invalidChildError,
   styleObjToCss,
+  SUBMIT_HANDLER,
   SVG_CAMEL,
-  unwrapSignal,
   VOID_TAGS,
   XML_NS,
 } from "../core/jsx-runtime";
+import { noteFailedPart } from "../core/request-scope";
+import { isInIsland } from "./hook-guard";
+import { isOtherAddress } from "../core/form-address";
+import { isScriptUrl } from "../core/script-url";
+import { unwrapSignal } from "../core/signal";
 import {
   ASYNC_BAIL,
   ASYNC_FN_CTOR,
@@ -19,10 +28,10 @@ import {
   COMP_CHILD_SUSPEND,
   COMP_DIRTY,
   COMP_NEXT_STATE,
+  COMP_RENDER,
   COMP_VNODE,
   createAsyncScope,
   deferUnmount,
-  describeInvalidObject,
   EMPTY_ARR,
   EMPTY_OBJ,
   flattenTopLevelFragment,
@@ -33,6 +42,7 @@ import {
   isRecoverableError,
   isSignalObject,
   markAsDirty,
+  ownElement,
   renderClassComponent,
   resolveRenderOutput,
   VNODE_CHILDREN,
@@ -44,9 +54,28 @@ import {
   type CapturedHooks,
   type RenderOutput,
 } from "./ssr-hooks";
-import { renderLegacyTpl, renderTplFull, renderTplPrim } from "./ssr-template";
+import { checkPropWrites, ownProps } from "../core/props";
+import type { ForeignHtml } from "./foreign-html";
+import { renderTplFull } from "./ssr-template";
 
 export { ASYNC_BAIL, isControlFlow };
+
+/**
+ * Components that waited for something once. `lazy()` waits only until its code is loaded, but in the browser it waits
+ * again, on each page. Only marks around it tell Preact there which elements belong to it.
+ */
+let waitedBefore: WeakSet<Function> | undefined;
+
+/**
+ * A form without a written method, in the context of all it holds. Where such a form goes wrong, the browser puts every
+ * field, a password too, in the address of the page. So these two leave as a POST:
+ * - One with a password field, which nobody means to have in an address.
+ * - One with a submit handler and no address. Only the code of its island can send it, but it may be pressed before.
+ */
+type OpenForm = { hasPassword: boolean };
+const OPEN_FORM = Symbol("form");
+const hasSubmitHandler = (props: Record<string, unknown>) =>
+  Object.keys(props).some((name) => SUBMIT_HANDLER.test(name) && props[name]);
 
 function renderElement(
   vnode: Record<string, unknown>,
@@ -60,6 +89,15 @@ function renderElement(
   let openTag = "<" + tag;
   let rawHtml = "";
   let children: unknown;
+  let form: OpenForm | undefined;
+  let formAround: OpenForm | undefined;
+  if (tag === "form" && !unwrapSignal(props.method)) {
+    form = { hasPassword: false };
+    context = { ...context, [OPEN_FORM]: form };
+    props = { ...props, method: undefined }; // Of two methods in a tag, an empty one first, the browser takes the first.
+  } else if (tag === "input") {
+    formAround = (context as { [OPEN_FORM]?: OpenForm })[OPEN_FORM];
+  }
 
   for (const rawName in props) {
     let val = props[rawName];
@@ -69,7 +107,8 @@ function renderElement(
       continue;
     }
     if (rawName === "dangerouslySetInnerHTML") {
-      rawHtml = (val as { __html?: string } | null)?.__html ?? "";
+      rawHtml = siteHtml((val as { __html?: string } | null)?.__html);
+      if (hooks.foreign) rawHtml = hooks.foreign.keep(rawHtml);
       continue;
     }
     if (typeof val === "function" && rawName !== "class" && rawName !== "className") continue;
@@ -142,7 +181,9 @@ function renderElement(
       if (val === true || val === "") {
         openTag += " " + name;
       } else {
-        openTag += " " + name + '="' + escapeHtml("" + val) + '"';
+        const text = "" + val;
+        if (formAround && /^password$/i.test(text) && name.toLowerCase() === "type") formAround.hasPassword = true;
+        if (!isScriptUrl(name, text)) openTag = `${openTag} ${name}="${escapeHtml(text)}"`;
       }
     }
   }
@@ -165,9 +206,18 @@ function renderElement(
   if (hooks.unmountHook) hooks.unmountHook(vnode as unknown as VNode);
 
   if (body === "" && VOID_TAGS.has(tag)) return openTag + "/>";
+  const endTag = `</${tag}>`;
+  if (form) {
+    const action = unwrapSignal(props.action);
+    const hasNoText = action == null || action === false || typeof action === "function";
+    const hasAddress = !hasNoText && isOtherAddress(`${action}`);
+    const needsIsland = hasSubmitHandler(props) && !hasAddress;
+    const close = (html: string) =>
+      openTag + (needsIsland || form.hasPassword ? ' method="post">' : ">") + html + endTag;
+    return typeof body === "string" ? close(body) : resolveRenderOutput(body).then(close);
+  }
   const startTag = openTag + ">";
-  const endTag = "</" + tag + ">";
-  if (typeof body === "string") return startTag + body + endTag;
+  if (typeof body === "string") return `${startTag}${body}${endTag}`;
   if (Array.isArray(body)) return [startTag, ...body, endTag];
   return [startTag, body, endTag];
 }
@@ -195,7 +245,8 @@ function renderList(
     let part: RenderOutput;
     const tp = noBeforeDiff ? getTplNode(child) : null;
     if (tp) {
-      const fast = renderTplPrim(tp._s!, tp._e, tp._o);
+      const template = tp._t!;
+      const fast = template.write(tp._e, hooks.foreign);
       if (fast !== null) {
         text += fast;
         continue;
@@ -203,7 +254,7 @@ function renderList(
       if (multi) path[depth] = i;
       const tv = tp as unknown as Record<string, unknown>;
       tv[VNODE_PARENT] = parent;
-      part = renderTplFull(tp._s!, tp._e, tp._o, context, isSvgMode, selectValue, tv, hooks, renderNode);
+      part = renderTplFull(template, tp._e, context, isSvgMode, selectValue, tv, hooks, renderNode);
     } else {
       if (multi) path[depth] = i;
       part = renderNode(child, context, isSvgMode, selectValue, parent, hooks);
@@ -242,13 +293,7 @@ function renderNode(
   const kind = typeof node;
   if (kind === "string") return escapeHtml(node as string);
   if (kind === "number" || kind === "bigint") return "" + node;
-  if (kind === "function") {
-    const fnName = (node as { name?: string }).name || "anonymous";
-    throw new TypeError(`Functions are not valid JSX children (got function "${fnName}"). Did you mean <${fnName} />?`);
-  }
-  if (kind === "symbol") {
-    throw new TypeError(`Symbols are not valid JSX children (got ${String(node)}).`);
-  }
+  if (kind === "function" || kind === "symbol") throw invalidChildError(node);
 
   if (Array.isArray(node)) {
     return renderList(node, context, isSvgMode, selectValue, parent, hooks);
@@ -271,22 +316,20 @@ function renderNode(
     if (typeof (node as Iterable<unknown>)[Symbol.iterator] === "function") {
       return renderList([...(node as Iterable<unknown>)], context, isSvgMode, selectValue, parent, hooks);
     }
-    const found = describeInvalidObject(node as object);
-    throw new TypeError(
-      `Objects are not valid JSX children (found ${found}). Render a string, number, or JSX element instead.`,
-    );
+    throw invalidChildError(node);
   }
 
-  const vnode = node as unknown as Record<string, unknown>;
+  const vnode = ownElement(node as unknown as Record<string, unknown>, hooks);
   vnode[VNODE_PARENT] = parent;
   if (hooks.beforeDiff) hooks.beforeDiff(vnode as unknown as VNode);
 
   const tplNode = getTplNode(vnode);
   if (tplNode) {
-    const fast = renderTplPrim(tplNode._s!, tplNode._e, tplNode._o);
-    return fast !== null
-      ? fast
-      : renderTplFull(tplNode._s!, tplNode._e, tplNode._o, context, isSvgMode, selectValue, vnode, hooks, renderNode);
+    const template = tplNode._t!;
+    return (
+      template.write(tplNode._e, hooks.foreign) ??
+      renderTplFull(template, tplNode._e, context, isSvgMode, selectValue, vnode, hooks, renderNode)
+    );
   }
 
   const type = vnode.type;
@@ -297,20 +340,18 @@ function renderNode(
   }
 
   if (type === Fragment) {
-    if ("tpl" in props) {
-      return renderLegacyTpl(
-        props.tpl as readonly string[],
-        props.exprs as unknown[] | undefined,
+    if (isReadyHtml(props.tpl)) {
+      return renderTplFull(
+        htmlTemplate(props.tpl),
+        props.exprs,
         context,
         isSvgMode,
         selectValue,
         vnode,
         hooks,
         renderNode,
+        true,
       );
-    }
-    if ("UNSTABLE_comment" in props) {
-      return "<!--" + escapeHtml(String(props.UNSTABLE_comment)) + "-->";
     }
     const savedDepth = hooks.path.length;
     try {
@@ -334,7 +375,7 @@ function renderNode(
     }
   }
 
-  return renderComponent(vnode, type as Function, props, context, isSvgMode, selectValue, parent, hooks);
+  return renderComponent(vnode, type as Function, ownProps(props), context, isSvgMode, selectValue, parent, hooks);
 }
 
 function renderComponent(
@@ -365,8 +406,9 @@ function renderComponent(
   let rendered: unknown;
 
   if (isClass) {
-    rendered = renderClassComponent(vnode, cctx, hooks, context);
+    rendered = renderClassComponent(vnode, props, cctx, hooks, context);
     component = vnode[VNODE_COMPONENT] as Record<string, unknown>;
+    checkPropWrites?.(type, vnode.props as Record<string, unknown>, props);
   } else {
     component = {
       [COMP_VNODE]: vnode,
@@ -376,8 +418,10 @@ function renderComponent(
       setState: markAsDirty,
       forceUpdate: markAsDirty,
       [COMP_DIRTY]: true,
+      [COMP_RENDER]: hooks,
     };
     vnode[VNODE_COMPONENT] = component;
+    if (waitedBefore?.has(type)) vnode._suspended = true;
 
     let count = 0;
     while (component[COMP_DIRTY] === true && count++ < 25) {
@@ -389,6 +433,7 @@ function renderComponent(
         if (isPromiseLike(error)) {
           if (hooks.bailOnAsync) throw ASYNC_BAIL;
           vnode._suspended = true;
+          (waitedBefore ??= new WeakSet()).add(type);
         }
         if (hooks.unmountHook) deferUnmount(vnode as unknown as VNode, component, hooks);
         throw error;
@@ -396,11 +441,12 @@ function renderComponent(
       if (!component[COMP_DIRTY] || isPromiseLike(rendered)) break;
     }
     component[COMP_DIRTY] = true;
+    checkPropWrites?.(type, vnode.props as Record<string, unknown>, props);
 
     if (component.getChildContext === undefined && !component[COMP_CHILD_SUSPEND] && !hooks.beforeDiff) {
       const tp = getTplNode(rendered);
       if (tp) {
-        const fast = renderTplPrim(tp._s!, tp._e, tp._o);
+        const fast = tp._t!.write(tp._e, hooks.foreign);
         if (fast !== null) {
           if (hooks.afterDiff) hooks.afterDiff(vnode as unknown as VNode);
           if (hooks.unmountHook) hooks.unmountHook(vnode as unknown as VNode);
@@ -409,18 +455,17 @@ function renderComponent(
       }
     }
   }
-
   if (typeof component.getChildContext === "function") {
     context = Object.assign({}, context, component.getChildContext());
   }
 
-  // Handle async function components and functions returning a Promise.
   if (!getTplNode(rendered) && isPromiseLike(rendered)) {
     if (hooks.bailOnAsync) throw ASYNC_BAIL;
     const asyncScope = createAsyncScope(parent, hooks);
     if (hooks.afterDiff) hooks.afterDiff(vnode as unknown as VNode);
     if (hooks.unmountHook) deferUnmount(vnode as unknown as VNode, component, hooks);
     return Promise.resolve(rendered).then((resolved) => {
+      checkPropWrites?.(type, vnode.props as Record<string, unknown>, props);
       if (hooks.done) return "";
       hooks.path.length = 0;
       const next = withSkipEffects(() =>
@@ -430,7 +475,7 @@ function renderComponent(
     });
   }
 
-  // Class ErrorBoundary: catches BOTH sync throws and async rejections (never HTTP control flow).
+  // Class ErrorBoundary: catches both sync throws and async rejections (never HTTP control flow).
   if (isClass && hooks.errorBoundaries && (type.getDerivedStateFromError || component.componentDidCatch)) {
     const childTree = flattenTopLevelFragment(rendered);
     const recoverBoundary = (error: unknown, fallbackParent: Record<string, unknown>): RenderOutput => {
@@ -441,20 +486,25 @@ function renderComponent(
         (hooks.bailOnAsync &&
           error instanceof Error &&
           (error.message === "Use Defer inside a page and outside islands" ||
-            error.message === "Use Personal inside a page and outside islands" ||
+            error.message === PERSONAL_OUTSIDE_PAGE_ERROR ||
             error.message === ISLAND_OUTSIDE_PAGE_ERROR))
       ) {
         throw error;
       }
+      if (!isInIsland(context)) {
+        const { displayName, name } = type as { displayName?: string; name?: string };
+        if (noteFailedPart(`<${displayName || name || "Component"}>`, error)) logError(error);
+      }
       if (type.getDerivedStateFromError) {
-        component[COMP_NEXT_STATE] = type.getDerivedStateFromError(error);
+        component[COMP_NEXT_STATE] = type.getDerivedStateFromError(withoutSecret(error));
       }
       if (typeof component.componentDidCatch === "function") {
-        component.componentDidCatch(error, EMPTY_OBJ);
+        // The one that reports gets the error as it is. Without the method above it is also what the page shows.
+        component.componentDidCatch(type.getDerivedStateFromError ? error : withoutSecret(error), EMPTY_OBJ);
       }
       if (!isDirty(component)) return "";
       const fallbackTree = withSkipEffects(() => {
-        const nextRendered = renderClassComponent(vnode, cctx, hooks, context);
+        const nextRendered = renderClassComponent(vnode, props, cctx, hooks, context);
         const nextComp = vnode[VNODE_COMPONENT] as Record<string, unknown>;
         const nextCtx =
           typeof nextComp.getChildContext === "function"
@@ -589,14 +639,14 @@ function retrySuspended(
   });
 }
 
-/**
- * Render a Preact VNode tree to HTML.
- * Returns a plain `string` synchronously when no async components or Promise children are encountered,
- * or a `Promise<string>` resolving parallel async subtrees in exact document order.
- */
-
-export function renderServer(vnode: unknown, context?: object, bailOnAsync = false): string | Promise<string> {
-  const hooks = captureHooks(bailOnAsync);
+/** With `foreign`, the HTML of every `dangerouslySetInnerHTML` is kept there, and a stand-in is written. */
+export function renderServer(
+  vnode: unknown,
+  context?: object,
+  bailOnAsync = false,
+  foreign?: ForeignHtml,
+): string | Promise<string> {
+  const hooks = captureHooks(bailOnAsync, foreign);
   const root = hooks.rootHook
     ? (h(Fragment, null) as unknown as Record<string, unknown>)
     : ({} as Record<string, unknown>);
@@ -605,38 +655,37 @@ export function renderServer(vnode: unknown, context?: object, bailOnAsync = fal
     hooks.rootHook(vnode as VNode, { [VNODE_CHILDREN]: root, nodeType: 1 });
   }
 
+  const cleanup = () => {
+    const unmountError = flushUnmounts(hooks);
+    if (hooks.commitHook) withSkipEffects(() => hooks.commitHook!(vnode as VNode, EMPTY_ARR));
+    EMPTY_ARR.length = 0;
+    return unmountError;
+  };
+
   let output: RenderOutput;
   try {
     output = withSkipEffects(() =>
       renderNode(vnode, (context as Record<string, unknown>) || EMPTY_OBJ, false, undefined, root, hooks),
     );
   } catch (error) {
-    flushUnmounts(hooks);
-    if (hooks.commitHook) withSkipEffects(() => hooks.commitHook!(vnode as VNode, EMPTY_ARR));
-    EMPTY_ARR.length = 0;
+    cleanup();
     throw error;
   }
 
   if (typeof output === "string") {
-    const unmountError = flushUnmounts(hooks);
-    if (hooks.commitHook) withSkipEffects(() => hooks.commitHook!(vnode as VNode, EMPTY_ARR));
-    EMPTY_ARR.length = 0;
+    const unmountError = cleanup();
     if (unmountError) throw unmountError.error;
     return output;
   }
 
   return resolveRenderOutput(output).then(
     (html) => {
-      const unmountError = flushUnmounts(hooks);
-      if (hooks.commitHook) withSkipEffects(() => hooks.commitHook!(vnode as VNode, EMPTY_ARR));
-      EMPTY_ARR.length = 0;
+      const unmountError = cleanup();
       if (unmountError) throw unmountError.error;
       return html;
     },
     (error) => {
-      flushUnmounts(hooks);
-      if (hooks.commitHook) withSkipEffects(() => hooks.commitHook!(vnode as VNode, EMPTY_ARR));
-      EMPTY_ARR.length = 0;
+      cleanup();
       throw error;
     },
   );

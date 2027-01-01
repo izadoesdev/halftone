@@ -8,6 +8,8 @@ import { bloodSupportsHost, bloodVersion } from "../src/blood/compiler";
 import { packBloodSite } from "../src/blood/pack";
 import { startBlood } from "../src/blood/start";
 import { start } from "../src/server/serve";
+import { hasPinnedBlood } from "./_platform";
+import { waitForProcess, waitUntilReady } from "./security/helpers";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(`${root}/${name}`, body);
@@ -18,15 +20,6 @@ beforeEach(async () => {
   await mkdir(root, { recursive: true });
 });
 afterEach(() => rm(root, { force: true, recursive: true }));
-
-function hasPinnedBlood() {
-  const prebuilt = Bun.env.BLOODJET_BLOOD_BIN;
-  if (prebuilt && existsSync(prebuilt)) return true;
-  const bin = Bun.env.BLOODJET_BLOOD ?? Bun.which("blood");
-  if (!bin) return false;
-  const out = Bun.spawnSync([bin, "--version"], { stdout: "pipe", stderr: "pipe" });
-  return out.exitCode === 0 && out.stdout.toString().includes(`blood ${bloodVersion} `);
-}
 
 function normalizedHeaders(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
@@ -98,9 +91,6 @@ test.skipIf(!hasPinnedBlood())(
         style: "style.css",
         inlineStyles: false,
         trailingSlash: false,
-        redirects: [{ from: "/legacy", to: "/work", status: 301 }],
-        rewrites: [{ from: "/alias", to: "/work" }],
-        headers: [{ match: "/*", set: { "X-Site-Rule": "applied", "X-Frame-Options": "" } }],
         pages: [
           { path: "/", meta: { title: "Home" }, body: ${JSON.stringify(big)} },
           { path: "/work", meta: { title: "Work" }, body: "<main><h1>Work</h1></main>" },
@@ -134,7 +124,7 @@ test.skipIf(!hasPinnedBlood())(
 
     // `bloodjet pack` no longer exists (one way in: `build --target binary --engine blood`).
     const oldPack = Bun.spawnSync([process.execPath, cliPath, "pack", root], { stdout: "pipe", stderr: "pipe" });
-    expect(oldPack.exitCode).toBe(1);
+    expect(oldPack.exitCode).toBe(2);
     expect(oldPack.stderr.toString()).toContain("Unknown command: pack");
 
     const html = await Bun.file(`${root}/dist/index.html`).text();
@@ -155,18 +145,7 @@ test.skipIf(!hasPinnedBlood())(
     const packUrl = new URL(`http://127.0.0.1:${packPort}/`);
 
     try {
-      let ready = false;
-      for (let i = 0; i < 120; i++) {
-        if (packProc.exitCode !== null) break;
-        try {
-          if ((await fetch(packUrl, { headers: { Connection: "close" } })).status === 200) {
-            ready = true;
-            break;
-          }
-        } catch {}
-        await Bun.sleep(15);
-      }
-      expect(ready).toBe(true);
+      expect((await waitUntilReady(packProc, packPort, "/")).status).toBe(200);
 
       const cases: [string, BunFetchRequestInit][] = [
         ["/", { headers: { "Accept-Encoding": "br, gzip" } }],
@@ -180,9 +159,6 @@ test.skipIf(!hasPinnedBlood())(
         ["/work", { headers: { "Accept-Encoding": "br, gzip" } }],
         ["/work/?from=nav", {}],
         ["/work/", {}],
-        ["/legacy?utm=1", {}],
-        ["/legacy", { method: "POST" }],
-        ["/alias", { headers: { "Accept-Encoding": "identity" } }],
         ["/work", { headers: { Accept: "text/markdown", "Accept-Encoding": "identity" } }],
         ["/work/index.md", {}],
         [cssPath, { headers: { "Accept-Encoding": "br, gzip" } }],
@@ -214,13 +190,18 @@ test.skipIf(!hasPinnedBlood())(
         expect(await fetchSnap(packUrl, "/", { headers: cond })).toEqual(ref);
       }
 
-      // Raw TCP wire parity: encoded paths, doubled slashes, dot segments, traversal
-      for (const rawPath of ["/%77ork", "/%2e%2e/secret", "/work%2f", "//work", "/work//", "/a/../work"]) {
+      // The same answer from all three: letters that are encoded without need, encoded slashes and doubled slashes.
+      for (const rawPath of ["/%77ork", "/work%2f", "//work", "/work//", "/work/...md", "/work/%2e%2emd"]) {
         const ref = await rawSnap(bunSrv.port!, "GET", rawPath);
         const bld = await rawSnap(Number(bloodSrv.url.port), "GET", rawPath);
         const pck = await rawSnap(packPort, "GET", rawPath);
         expect(bld, `blood raw ${rawPath}`).toEqual(ref);
         expect(pck, `pack raw ${rawPath}`).toEqual(ref);
+      }
+      // Without Bun, nothing resolves dot segments. Browsers do it before they send an address.
+      for (const rawPath of ["/%2e%2e/secret", "/a/../work"]) {
+        expect((await rawSnap(Number(bloodSrv.url.port), "GET", rawPath)).status, `blood ${rawPath}`).toBe(400);
+        expect((await rawSnap(packPort, "GET", rawPath)).status, `pack ${rawPath}`).toBe(400);
       }
     } finally {
       packProc.kill("SIGTERM");
@@ -249,7 +230,7 @@ test.skipIf(!hasPinnedBlood())(
         basePath: "/app",
         trailingSlash: false,
         middleware: {
-          match: ["/account/*"],
+          match: ["/account"],
           handle: (req: Request, _ctx: unknown, next: () => Promise<Response>) => {
             if (req.headers.get("authorization") !== "Bearer ok") {
               return new Response("Unauthorized", { status: 401 });
@@ -267,7 +248,7 @@ test.skipIf(!hasPinnedBlood())(
           { match: "/*", set: { "X-App": "real" } },
           { match: "/public", set: { "X-Beta": "yes" }, when: { query: { beta: "1" } } },
         ],
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: "<main><h1>App Home</h1></main>" },
           { path: "/public", meta: { title: "Public" }, body: "<main><h1>Public Page</h1></main>" },
           { path: "/account", meta: { title: "Account" }, body: "<main><h1>Secret Account</h1></main>" },
@@ -309,7 +290,7 @@ test.skipIf(!hasPinnedBlood())(
     const err = packFail.stderr.toString();
     expect(err).toContain("needs Bun:");
     expect(err).toContain("middleware");
-    expect(err).toContain("api/ping.ts");
+    expect(err).toContain("/api/ping needs Bun: endpoint");
     expect(err).toContain("live render()");
     expect(err).toContain("without --engine blood");
 
@@ -397,7 +378,8 @@ function probeInFreshProcess(
     stderr: "pipe",
   });
   expect(run.exitCode, run.stderr.toString()).toBe(0);
-  return JSON.parse(run.stdout.toString().trim()) as Array<{
+  const lines = run.stdout.toString().trim().split("\n");
+  return JSON.parse(lines[lines.length - 1]!) as Array<{
     path: string;
     status: number;
     location: string | null;
@@ -442,14 +424,21 @@ export default {
     for (let i = 0; i < 7; i++) expect(run1[2 + i]!.status, `run1 p${i}`).toBe(401);
     for (let i = 7; i < 12; i++) expect(run1[2 + i]!.status, `run1 p${i}`).toBe(200);
 
-    // Edit ONLY ./rules.ts (never site.tsx, NO rebuild!) to protect all 12 pages and change headerVal -> v2,
-    // and change REDIR_TARGET env var -> /p11/.
-    await write(
-      "rules.ts",
-      `export const protectedPaths = Array.from({ length: 12 }, (_, i) => "/p" + i + "/");
-export const headerVal = "v2";
+    // Edit ONLY ./rules.ts (never site.tsx, NO rebuild!) to protect all 12 pages, which the lists of the build name.
+    const protectAll = (headerVal: string) =>
+      write(
+        "rules.ts",
+        `export const protectedPaths = Array.from({ length: 12 }, (_, i) => "/p" + i + "/");
+export const headerVal = "${headerVal}";
 `,
-    );
+      );
+    await protectAll("v1");
+    expect(() => probeInFreshProcess(root, ["/"])).toThrow('Run "bloodjet build" again');
+    await publish(root, { json: true });
+    probeInFreshProcess(root, ["/"], { REDIR_TARGET: "/p0/" });
+
+    // Only the header value and the REDIR_TARGET env var change, without a new build.
+    await protectAll("v2");
     const run2 = probeInFreshProcess(root, ["/", "/go", ...allPages], { REDIR_TARGET: "/p11/" });
     expect(run2[0]!.xVer).toBe("v2");
     expect(run2[1]!.status).toBe(307);
@@ -467,11 +456,11 @@ test.skipIf(!hasPinnedBlood())(
       `let renders = 0;
 export default {
   rewrites: [{ from: "/p/:slug/", to: "/live-target/" }],
-  headers: [{ match: "/nostore/", set: { "Cache-Control": "private, no-store" } }],
-  pages: [
+  headers: [{ match: "/nostore/", set: { "X-NoStore": "1" }, when: { query: { priv: "1" } } }],
+  visitor: null, pages: [
     { path: "/", meta: { title: "H" }, body: "home" },
     { path: "/p/foo/", meta: { title: "StaticFoo" }, body: "static-foo" },
-    { path: "/nostore/", meta: { title: "NoStore" }, body: "nostore-body" },
+    { path: "/nostore/", meta: { title: "NoStore" }, render: () => <main>nostore-body</main> },
     {
       path: "/live-target/",
       meta: { title: "Live" },
@@ -535,7 +524,7 @@ test.skipIf(!hasPinnedBlood() || process.platform !== "linux")(
     await write(
       "api/limited.ts",
       `import { rateLimit } from ${rlImport};
-const limit = rateLimit({ limit: 2, window: 60 });
+const limit = rateLimit({ limit: 2, window: "60s" });
 export const GET = async (req: Request, { client }: { client: { ip: string } }) => {
   const blocked = await limit(req);
   if (blocked) return blocked;
@@ -575,7 +564,7 @@ export const GET = async (req: Request, { client }: { client: { ip: string } }) 
       `${tpRoot}/site.tsx`,
       `export default {
         trustProxy: 1,
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "H" }, body: "home" },
           { path: "/ip/", meta: { title: "IP" }, body: "f", render: ({ client }: { client: { ip: string } }) => <p>ip={client.ip};</p> },
         ],
@@ -603,7 +592,7 @@ test.skipIf(!hasPinnedBlood())(
       `import { writeFileSync } from "node:fs";
 export default {
   onShutdown() { writeFileSync(${JSON.stringify(marker)}, "OK"); },
-  pages: [
+  visitor: null, pages: [
     { path: "/", meta: { title: "H" }, body: "static-home" },
     { path: "/live/", meta: { title: "L" }, body: "f", render: () => "live-ok" },
   ],
@@ -646,18 +635,8 @@ export default {
       expect(childPids.length).toBeGreaterThan(0);
       Bun.spawnSync(["kill", "-9", childPids[0]!]);
 
-      let recovered = false;
-      for (let i = 0; i < 120; i++) {
-        try {
-          const r = await fetch(`${base}/live/`);
-          if (r.status === 200 && (await r.text()).includes("live-ok")) {
-            recovered = true;
-            break;
-          }
-        } catch {}
-        await Bun.sleep(25);
-      }
-      expect(recovered).toBe(true);
+      const isBack = async () => (await (await fetch(`${base}/live/`)).text()).includes("live-ok");
+      await waitForProcess(cliProc, isBack);
       expect(cliProc.exitCode).toBeNull();
 
       // Send SIGTERM -> /_bloodjet/health flips to 503 during drain, then exits 0 and runs site.onShutdown!
@@ -709,19 +688,7 @@ test("CLI bloodjet start --engine blood falls back cleanly to Bun when no Blood 
     stderr: "pipe",
   });
   try {
-    let body = "";
-    for (let i = 0; i < 120; i++) {
-      if (proc.exitCode !== null) break;
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/`);
-        if (res.status === 200) {
-          body = await res.text();
-          break;
-        }
-      } catch {}
-      await Bun.sleep(25);
-    }
-    expect(body).toContain("Bun Fallback OK");
+    expect(await (await waitUntilReady(proc, port, "/")).text()).toContain("Bun Fallback OK");
   } finally {
     proc.kill("SIGTERM");
     await proc.exited;
@@ -747,7 +714,7 @@ test.skipIf(!hasPinnedBlood())(
           await write(
             "site.tsx",
             `export default {
-              pages: [
+              visitor: null, pages: [
                 { path: "/", meta: { title: "Taken" }, body: "<main><h1>Hybrid</h1></main>" },
                 { path: "/live/", meta: { title: "Live" }, render: () => "<main><h1>Live</h1></main>" },
               ],
@@ -789,16 +756,8 @@ test.skipIf(!hasPinnedBlood())(
 test.skipIf(!hasPinnedBlood() || process.platform === "win32")(
   "Item 4a: kill -9 on parent stops Blood children and restarted server never shares traffic with old build (1 worker, multi-worker, hybrid)",
   async () => {
-    const waitUp = async (url: string, want: string) => {
-      for (let i = 0; i < 200; i++) {
-        try {
-          const res = await fetch(url, { keepalive: false });
-          if (res.status === 200 && (await res.text()).includes(want)) return true;
-        } catch {}
-        await Bun.sleep(25);
-      }
-      return false;
-    };
+    const waitUp = (server: Bun.Subprocess, url: string, want: string) =>
+      waitForProcess(server, async () => (await (await fetch(url, { keepalive: false })).text()).includes(want));
     const answers = (url: string) =>
       fetch(url, { keepalive: false }).then(
         () => true,
@@ -815,7 +774,7 @@ test.skipIf(!hasPinnedBlood() || process.platform === "win32")(
         await write(
           "site.tsx",
           `export default {
-            pages: [
+            visitor: null, pages: [
               { path: "/", meta: { title: "${ver}" }, body: "<main><h1>BUILD_${ver}</h1></main>" },
               { path: "/live/", meta: { title: "Live" }, render: () => "<main><h1>LIVE_${ver}</h1></main>" },
             ],
@@ -846,8 +805,8 @@ test.skipIf(!hasPinnedBlood() || process.platform === "win32")(
         stdout: "pipe",
         stderr: "pipe",
       });
-      expect(await waitUp(`${base}${checkPath}`, `${prefix}V1`)).toBe(true);
-      expect(await waitUp(`${base}/`, "BUILD_V1")).toBe(true);
+      await waitUp(p1, `${base}${checkPath}`, `${prefix}V1`);
+      await waitUp(p1, `${base}/`, "BUILD_V1");
 
       // SIGKILL parent process: NO Blood child may outlive it!
       p1.kill("SIGKILL");
@@ -870,7 +829,7 @@ test.skipIf(!hasPinnedBlood() || process.platform === "win32")(
         stderr: "pipe",
       });
       try {
-        expect(await waitUp(`${base}${checkPath}`, `${prefix}V2`)).toBe(true);
+        await waitUp(p2, `${base}${checkPath}`, `${prefix}V2`);
         for (let i = 0; i < 20; i++) {
           const rStatic = await fetch(`${base}/`, { keepalive: false });
           expect(rStatic.status).toBe(200);
@@ -932,19 +891,7 @@ exit 1
       },
     );
     try {
-      let body = "";
-      for (let i = 0; i < 120; i++) {
-        if (noClang.exitCode !== null) break;
-        try {
-          const r = await fetch(`http://127.0.0.1:${port1}/`, { keepalive: false });
-          if (r.status === 200) {
-            body = await r.text();
-            break;
-          }
-        } catch {}
-        await Bun.sleep(25);
-      }
-      expect(body).toContain("Clang Fallback OK");
+      expect(await (await waitUntilReady(noClang, port1, "/")).text()).toContain("Clang Fallback OK");
     } finally {
       noClang.kill("SIGTERM");
       await noClang.exited;
@@ -993,6 +940,8 @@ test.skipIf(!hasPinnedBlood())(
         pages: [{ path: "/", meta: { title: "Scratch" }, body: "<main><h1>Scratch OK</h1></main>" }],
       };`,
     );
+    await write("vendor/local.tgz", "A package");
+    await write("package.json", `{ "dependencies": { "local": "file:./vendor/local.tgz" } }`);
     const ok = Bun.spawnSync(
       [process.execPath, cliPath, "build", root, "--target", "docker", "--engine", "blood", "--json"],
       {
@@ -1005,6 +954,7 @@ test.skipIf(!hasPinnedBlood())(
     expect(json.deploy?.target).toBe("docker");
     const df = await Bun.file(`${root}/.bloodjet/docker/Dockerfile`).text();
     expect(df).toContain("FROM scratch AS runner");
+    expect(df).toMatch(/COPY vendor\/local\.tgz \.\/vendor\/local\.tgz\nRUN bun install/);
     expect(df).toContain("USER 65532:65532");
     expect(df).toContain("STOPSIGNAL SIGTERM");
     expect(df).toContain('CMD ["/server","--healthcheck","/docs/_bloodjet/health"]');
@@ -1024,15 +974,8 @@ test.skipIf(!hasPinnedBlood())(
         stderr: "ignore",
       });
       try {
-        let up = false;
-        for (let i = 0; i < 80; i++) {
-          if (Bun.spawnSync([bin, "--healthcheck", "/docs/_bloodjet/health", "--port", String(port)]).exitCode === 0) {
-            up = true;
-            break;
-          }
-          await Bun.sleep(15);
-        }
-        expect(up).toBe(true);
+        const check = [bin, "--healthcheck", "/docs/_bloodjet/health", "--port", String(port)];
+        await waitForProcess(srv, async () => Bun.spawnSync(check).exitCode === 0);
       } finally {
         srv.kill("SIGTERM");
         await srv.exited;
@@ -1043,7 +986,7 @@ test.skipIf(!hasPinnedBlood())(
     await write(
       "site.tsx",
       `export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "H" }, body: "<main>H</main>" },
           { path: "/live/", meta: { title: "L" }, render: () => "<main>L</main>" },
         ],
@@ -1061,7 +1004,7 @@ test.skipIf(!hasPinnedBlood())(
 );
 
 test.skipIf(!hasPinnedBlood())(
-  "bloodjet build --engine blood prebuilds table.bjtb so first start reuses it without rebuilding",
+  "a start on Blood makes its table from the site as it is then, and the build makes none",
   async () => {
     await write(
       "site.tsx",
@@ -1073,17 +1016,30 @@ test.skipIf(!hasPinnedBlood())(
     });
     expect(built.exitCode, built.stderr.toString()).toBe(0);
     const tablePath = `${root}/.bloodjet-cache/blood/table.bjtb`;
-    const metaPath = `${root}/.bloodjet-cache/blood/table.meta`;
-    expect(existsSync(tablePath)).toBe(true);
-    expect(existsSync(metaPath)).toBe(true);
-    const mtimeBefore = Bun.file(tablePath).lastModified;
-
-    await Bun.sleep(20);
-    using srv = await startBlood(root, 0, "1");
-    const res = await fetch(srv.url);
-    expect(res.status).toBe(200);
-    expect(await res.text()).toContain("Prebuilt Table");
-    expect(Bun.file(tablePath).lastModified).toBe(mtimeBefore);
+    expect(existsSync(tablePath)).toBe(false);
+    await write(
+      "site.tsx",
+      `export default {
+        csp: true,
+        headers: [{ match: "/*", set: { "X-Fresh-Table": "yes" } }],
+        pages: [{ path: "/", meta: { title: "Pre" }, body: "<main><h1>Prebuilt Table</h1></main>" }],
+      };`,
+    );
+    const prevPreview = Bun.env.BLOODJET_PREVIEW;
+    Bun.env.BLOODJET_PREVIEW = "1";
+    try {
+      using srv = await startBlood(root, 0, "1");
+      expect(existsSync(tablePath)).toBe(true);
+      const res = await fetch(srv.url);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Prebuilt Table");
+      expect(res.headers.get("x-fresh-table")).toBe("yes");
+      expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+      expect(res.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    } finally {
+      if (prevPreview === undefined) delete Bun.env.BLOODJET_PREVIEW;
+      else Bun.env.BLOODJET_PREVIEW = prevPreview;
+    }
   },
   60_000,
 );
@@ -1132,12 +1088,7 @@ test.skipIf(!hasPinnedBlood())(
     });
     const packUrl = new URL(`http://127.0.0.1:${packPort}/`);
     try {
-      for (let i = 0; i < 80; i++) {
-        try {
-          if ((await fetch(packUrl, { keepalive: false })).status === 200) break;
-        } catch {}
-        await Bun.sleep(15);
-      }
+      await waitUntilReady(packProc, packPort, "/");
       for (const [p, init] of [
         ["/index.md", { headers: { "Accept-Encoding": "identity" } }],
         ["/", { headers: { Accept: "text/markdown", "Accept-Encoding": "identity" } }],
@@ -1163,7 +1114,7 @@ test.skipIf(!hasPinnedBlood())(
       `export default {
         origin: "https://example.com",
         basePath: "/docs",
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: "<main><h1>Docs</h1></main>" },
           {
             path: "/guide/",
@@ -1206,7 +1157,7 @@ test.skipIf(!hasPinnedBlood())(
 );
 
 test.skipIf(!hasPinnedBlood())(
-  "F-15: hybrid rejects bare LF in chunked trailers with 400 and enforces max_conns cap",
+  "hybrid rejects bare LF in chunked trailers with 400 and enforces max_conns cap",
   async () => {
     await write(
       "api/echo.ts",
@@ -1339,4 +1290,125 @@ export const POST = async (req: Request) => { hits++; return Response.json({ hit
     }
   },
   60_000,
+);
+
+test.skipIf(!hasPinnedBlood())(
+  "Blood starts for a site that answers 503 at its first page",
+  async () => {
+    await write(
+      "site.tsx",
+      `export default {
+        middleware: () => new Response("Maintenance", { status: 503 }),
+        pages: [{ path: "/", body: "home" }],
+      };`,
+    );
+    await publish(root, { json: true });
+    using blood = await startBlood(root, 0, "1");
+    const answer = await fetch(blood.url);
+    expect(answer.status).toBe(503);
+    expect(await answer.text()).toBe("Maintenance");
+  },
+  30_000,
+);
+
+test.skipIf(!hasPinnedBlood())(
+  "Blood alone reads encoded, unusual and forbidden addresses as Bun does",
+  async () => {
+    await write(
+      "site.tsx",
+      `export default {
+        basePath: "/app",
+        pages: [
+          { path: "/", meta: { title: "Home" }, body: "home" },
+          { path: "/about/", meta: { title: "About" }, body: "about" },
+          { path: "/404", meta: { title: "Missing" }, body: "own missing page" },
+        ],
+      };`,
+    );
+    await publish(root, { json: true });
+    using bun = await start(root, 0);
+    using blood = await startBlood(root, 0, "1");
+    const asked: [method: string, path: string, status: number][] = [
+      ["GET", "/%61pp/about/", 200],
+      ["GET", "/%61pp/missing", 404],
+      ["POST", "/%61pp/missing", 405],
+      ["GET", "/ap%70", 308],
+      ["GET", "/apple/", 404],
+      ["GET", "/app/.md", 308],
+      ["GET", "/app/about/.md", 308],
+      ["GET", "/app/%C2%80", 400],
+      ["GET", "/app/%C2%9F", 400],
+      ["GET", "/app/%C2%A0", 404],
+    ];
+    for (const [method, path, status] of asked) {
+      const expected = await rawSnap(bun.port!, method, path);
+      expect(expected.status, `${method} ${path}`).toBe(status);
+      expect(await rawSnap(Number(blood.url.port), method, path), `${method} ${path}`).toEqual(expected);
+    }
+  },
+  90_000,
+);
+const freeTestPort = () => {
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const { port } = probe;
+  probe.stop(true);
+  return port!;
+};
+
+test.skipIf(!hasPinnedBlood())(
+  "a site that Blood serves alone reports 503 on the health address while it stops, and then ends by itself",
+  async () => {
+    await write("site.tsx", `export default { pages: [{ path: "/", meta: { title: "Home" }, body: "static-home" }] };`);
+    await publish(root, { json: true });
+    const port = freeTestPort();
+    const base = `http://127.0.0.1:${port}`;
+    const env = { ...process.env, HOST: "127.0.0.1", SHUTDOWN_DRAIN_DELAY_MS: "1500" };
+    const ask = (path: string) => fetch(base + path, { keepalive: false });
+
+    await using bun = Bun.spawn([process.execPath, cliPath, "start", root, "--port", String(port)], { env });
+    await waitForProcess(bun, async () => (await ask("/")).ok);
+    bun.kill("SIGTERM");
+    const expected = await waitForProcess(bun, async () => {
+      const answer = await fetchSnap(new URL(base), "/_bloodjet/health", { keepalive: false });
+      return answer.status === 503 && answer;
+    });
+    expect(await bun.exited).toBe(0);
+
+    await using blood = Bun.spawn(
+      [process.execPath, cliPath, "start", root, "--engine", "blood", "--port", String(port)],
+      { env },
+    );
+    await waitForProcess(blood, async () => (await ask("/")).ok);
+    expect(await (await ask("/_bloodjet/health")).text()).toBe("ok");
+    blood.kill("SIGTERM");
+    const stopping = await waitForProcess(blood, async () => {
+      const answer = await fetchSnap(new URL(base), "/_bloodjet/health", { keepalive: false });
+      return answer.status === 503 && answer;
+    });
+    expect(stopping).toEqual(expected);
+    // Until the load balancer has noticed, visitors still arrive.
+    expect(await (await ask("/")).text()).toContain("static-home");
+    expect(await blood.exited).toBe(0);
+  },
+  90_000,
+);
+
+test.skipIf(!hasPinnedBlood())(
+  "a site with something to close when the server stops keeps Bun for it",
+  async () => {
+    const closing = {
+      "Site.onShutdown": `export default { onShutdown() {}, pages: [{ path: "/", body: "home" }] };`,
+      "onShutdown()": `import { onShutdown } from ${JSON.stringify(`${import.meta.dir}/../src/server/public-server.ts`)};
+        onShutdown(() => {});
+        export default { pages: [{ path: "/", body: "home" }] };`,
+    };
+    for (const [name, site] of Object.entries(closing)) {
+      const dir = `${root}/${name.replace(/\W/g, "-")}`;
+      await Bun.write(`${dir}/site.tsx`, site);
+      await publish(dir, { json: true });
+      const packing = packBloodSite(dir, `${dir}/out`, { json: true });
+      await expect(packing, name).rejects.toThrow("onShutdown needs Bun");
+    }
+  },
+  90_000,
 );

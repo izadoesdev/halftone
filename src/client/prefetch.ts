@@ -1,14 +1,11 @@
-/** Warm a local navigation on sustained hover, keyboard focus or a primary press. */
+import { mayFetchAhead, onMouseRest } from "./link-intent";
+
 export function onIntent(link: HTMLAnchorElement, warm: () => void) {
-  let timer: number;
-  const cancel = () => clearTimeout(timer);
+  let cancel = () => {};
   function run(event?: MouseEvent) {
     cancel();
-    const network = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } })
-      .connection;
     if (
-      network?.saveData ||
-      network?.effectiveType?.endsWith("2g") ||
+      !mayFetchAhead() ||
       link.origin !== location.origin ||
       link.hasAttribute("download") ||
       link.target ||
@@ -18,9 +15,9 @@ export function onIntent(link: HTMLAnchorElement, warm: () => void) {
     warm();
   }
   link.addEventListener("pointerenter", (e) => {
-    if (e.pointerType !== "touch") timer = window.setTimeout(run, 80);
+    if (e.pointerType !== "touch") cancel = onMouseRest(link, run);
   });
-  link.addEventListener("pointerleave", cancel);
+  link.addEventListener("pointerleave", () => cancel());
   link.addEventListener("focus", () => {
     if (link.matches(":focus-visible")) run();
   });

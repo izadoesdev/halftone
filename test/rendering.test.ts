@@ -1,12 +1,20 @@
 import { resolve } from "node:path";
 import { launchChrome } from "./_chrome";
 import { CHROMIUM_BIN, rmSafe, skipIfNoChromium } from "./_platform";
+import { readLateParts } from "./security/helpers";
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { detectEnhanceWantsProps, publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
-import { clientPropsDecoder, decodeProps, encodeProps } from "../src/core/props";
+import {
+  clientPropsDecoder,
+  clientPropsReviverV,
+  collectVNodeRefKeys,
+  decodeProps,
+  encodeProps,
+  reviveProps,
+} from "../src/core/props";
 
 const CHROMIUM = !skipIfNoChromium("rendering Chromium E2E") ? CHROMIUM_BIN : undefined;
 
@@ -25,7 +33,6 @@ type BrowserHandle = {
 
 async function launchBrowser(): Promise<BrowserHandle> {
   const chrome = await launchChrome({ bin: CHROMIUM! });
-  const port = chrome.port;
 
   async function openPage(url: string, opts?: { width?: number; height?: number }) {
     const tab = await chrome.newTab();
@@ -84,7 +91,7 @@ async function launchBrowser(): Promise<BrowserHandle> {
       errors,
       async close() {
         ws.close();
-        await fetch(`http://127.0.0.1:${port}/json/close/${tab.id}`).catch(() => {});
+        await chrome.closeTab(tab.id);
       },
     };
   }
@@ -97,6 +104,17 @@ async function launchBrowser(): Promise<BrowserHandle> {
 
 let browser: BrowserHandle | undefined;
 let browserPromise: Promise<BrowserHandle | undefined> | undefined;
+/** Waits until an expression about the page is true. `TEXT(id)` is the text of an element. */
+async function until(page: { evalJs<T>(expression: string): Promise<T> }, condition: string) {
+  const script = `((TEXT) => Boolean(${condition}))((id) => document.getElementById(id)?.textContent)`;
+  for (let attempt = 0; attempt < 250; attempt++) {
+    // Preact draws an update after the event that caused it.
+    if (await page.evalJs<boolean>(script).catch(() => false)) return;
+    await Bun.sleep(40);
+  }
+  throw new Error(`Never became true: ${condition}`);
+}
+
 const getBrowser = () =>
   (browserPromise ??= CHROMIUM ? launchBrowser().then((b) => (browser = b)) : Promise.resolve(undefined));
 afterAll(async () => {
@@ -189,8 +207,8 @@ test("ErrorBoundary, Page.error, and Page.loading handle sync/async/SSR failures
     const Loading = () => <p data-loading="">Loading route...</p>;
     export default {
       layout: ({ children }) => <div data-shell="">{children}</div>,
-      pages: [
-        { path: "/", meta: { title: "Home" }, body: (
+      visitor: null, pages: [
+        { path: "/", meta: { title: "Home" }, render: () => (
           <ErrorBoundary fallback={(err) => <p data-eb="">Subtree: {err.message}</p>}>
             <Boom msg="widget-failed" />
           </ErrorBoundary>
@@ -235,7 +253,7 @@ test("ErrorBoundary, Page.error, and Page.loading handle sync/async/SSR failures
     const chunks: string[] = [];
     for await (const c of res.body!.pipeThrough(new TextDecoderStream())) chunks.push(c);
     expect(chunks[0]).toContain("Loading route...");
-    expect(chunks.join("")).toContain("<article>Loaded content</article>");
+    expect(readLateParts(chunks.join(""))).toContain("<article>Loaded content</article>");
 
     // Streaming Page.loading catches async failure with Page.error
     const failHtml = await (await get("/loading-ok/?mode=fail")).text();
@@ -250,6 +268,32 @@ test("ErrorBoundary, Page.error, and Page.loading handle sync/async/SSR failures
     expect(headRedir.headers.get("location")).toBe("/dest/");
   }
   expect(log).toHaveBeenCalled();
+});
+
+test("an error of a page can't control the terminal of the server", async () => {
+  await write(
+    "site.tsx",
+    `import { Defer, personal } from "bloodjet";
+    const fail = (where) => { throw new Error(where + " \\x1b]0;owned\\x07\\x1b[2J postgres://root:hunter2@db/x"); };
+    const Failing = personal("terminal", () => fail("personal"), { error: <p>Sorry</p> });
+    export default {
+      visitor: null, pages: [
+        { path: "/", meta: { title: "Home" }, body: <Failing /> },
+        { path: "/page/", render: () => fail("page") },
+        { path: "/caught/", render: () => fail("caught"), error: () => <p>Sorry</p> },
+        { path: "/defer/", render: () => <Defer error={() => fail("fallback")}>{async () => fail("defer")}</Defer> },
+      ],
+    };`,
+  );
+  await publish(root);
+  const logs: string[] = [];
+  using _log = spyOn(console, "error").mockImplementation((...parts) => void logs.push(parts.map(String).join(" ")));
+  using server = await start(root, 0);
+  for (const path of ["/", "/page/", "/caught/", "/defer/"]) await (await fetch(new URL(path, server.url))).text();
+  for (const where of ["personal", "page", "caught", "fallback", "defer"]) {
+    expect(logs.filter((line) => line.includes(`${where}  postgres://root:hunter2@db/x`))).toHaveLength(1);
+  }
+  expect(logs.join("\n")).not.toMatch(/[\x07\x1b]/);
 });
 
 test("Defer aborts cleanly on client disconnect, survives failing error fallbacks, and stays consistent on HEAD & revalidate", async () => {
@@ -267,7 +311,7 @@ test("Defer aborts cleanly on client disconnect, survives failing error fallback
       const tracker = globalThis[${JSON.stringify(trackerKey)}];
       function BrokenFallback(): any { throw new Error("fallback-also-failed"); }
       export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: "Home" },
           { path: "/abort/", meta: { title: "Abort" }, body: null, render: () => (
             <Defer fallback={<p>Waiting</p>}>{(signal) => new Promise((resolve) => {
@@ -347,50 +391,53 @@ test.skipIf(!CHROMIUM)(
     );
     await write(
       "crash.tsx",
-      `import { island } from "bloodjet";
+      `"use client";
       function Crash() {
         if (typeof window !== "undefined") throw new Error("island-0-crash");
         return <p>crash-ssr</p>;
       }
-      export default island(import.meta, Crash, "load");`,
+      export const hydrate = "load"; export default Crash;`,
     );
     await write(
       "inner.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function Inner({ label }: { label: string }) {
         const [n, setN] = useState(0);
         return <button id="inner-btn" onClick={() => setN((c) => c + 1)}>{label}:{n}</button>;
       }
-      export default island(import.meta, Inner, "load");`,
+      export const hydrate = "load"; export default Inner;`,
     );
     await write(
       "outer.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       import { bump } from "./store";
       import Inner from "./inner";
       function Outer() {
         const [n, setN] = useState(0);
         return <div><button id="outer-btn" onClick={() => { setN((c) => c + 1); bump(); }}>Outer:{n}</button><Inner label="Nested" /></div>;
       }
-      export default island(import.meta, Outer, "load");`,
+      export const hydrate = "load"; export default Outer;`,
     );
     await write(
       "shared-read.tsx",
-      `import { useEffect, useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useEffect, useState } from "preact/hooks";
+      
       import { getCount, subscribe } from "./store";
       function SharedRead() {
         const [n, setN] = useState(getCount);
         useEffect(() => subscribe(() => setN(getCount())), []);
         return <span id="shared-val">{n}</span>;
       }
-      export default island(import.meta, SharedRead, "load");`,
+      export const hydrate = "load"; export default SharedRead;`,
     );
     await write(
       "typed-widget.tsx",
-      `import { island } from "bloodjet";
+      `"use client";
       function TypedWidget({ when, map, undef, list, dangerous, big }: {
         when: Date; map: Map<string, number>; undef?: string; list: (number | undefined)[]; dangerous: string; big: string;
       }) {
@@ -398,45 +445,49 @@ test.skipIf(!CHROMIUM)(
           && undef === undefined && list.length === 3 && list[1] === undefined && big.length === 200_000;
         return <div id="typed-out" data-ok={String(ok)}>{dangerous}</div>;
       }
-      export default island(import.meta, TypedWidget, "load");`,
+      export const hydrate = "load"; export default TypedWidget;`,
     );
     await write(
       "client-only.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function ClientOnly({ prefix }: { prefix: string }) {
         // Touches window during render — would throw if ever executed on the server!
         const w = window.innerWidth;
         const [n, setN] = useState(0);
         return <button id="only-btn" onClick={() => setN((c) => c + 1)}>{prefix}:{w}:{n}</button>;
       }
-      export default island(import.meta, ClientOnly, "only", <span id="only-fallback">Client loading...</span>);`,
+      export const hydrate = "only"; export const Fallback = <span id="only-fallback">Client loading...</span>; export default ClientOnly;`,
     );
     await write(
       "media-box.tsx",
-      `import { useEffect, useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useEffect, useState } from "preact/hooks";
+      
       function MediaBox() {
         const [ready, setReady] = useState(false);
         useEffect(() => setReady(true), []);
         return <div id="media-box" data-hydrated={String(ready)}>{ready ? "mobile-ready" : "ssr-only"}</div>;
       }
-      export default island(import.meta, MediaBox, "media:(max-width: 600px)");`,
+      export const hydrate = "media:(max-width: 600px)"; export default MediaBox;`,
     );
     await write(
       "idle-defer.tsx",
-      `import { useEffect } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useEffect } from "preact/hooks";
+      
       function IdleDefer({ name }: { name: string }) {
         useEffect(() => { ((window as any).__idleMounts ||= []).push(name); }, []);
         return <span data-idle={name}>{name}</span>;
       }
-      export default island(import.meta, IdleDefer, "idle");`,
+      export const hydrate = "idle"; export default IdleDefer;`,
     );
     await write(
       "eb-island.tsx",
-      `import { useState } from "preact/hooks";
-      import { ErrorBoundary, island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+       import { ErrorBoundary } from "bloodjet";
       function Flaky({ fail }: { fail: boolean }) {
         if (fail) throw new Error("client-boom");
         return <span id="eb-ok">Healthy</span>;
@@ -452,16 +503,16 @@ test.skipIf(!CHROMIUM)(
           </div>
         );
       }
-      export default island(import.meta, EbIsland, "load");`,
+      export const hydrate = "load"; export default EbIsland;`,
     );
     await write(
       "live-typed.tsx",
-      `import { island } from "bloodjet";
+      `"use client";
       function LiveTyped({ payload }: { payload: unknown }) {
         const label = payload instanceof Map ? "Map:" + payload.get("live") : "Plain:" + String(payload);
         return <div id="live-typed">{label}</div>;
       }
-      export default island(import.meta, LiveTyped, "load");`,
+      export const hydrate = "load"; export default LiveTyped;`,
     );
     await write(
       "site.tsx",
@@ -476,7 +527,7 @@ test.skipIf(!CHROMIUM)(
       import EbIsland from "./eb-island";
       import LiveTyped from "./live-typed";
       export default {
-        pages: [
+        visitor: null, pages: [
           {
             path: "/",
             meta: { title: "Hydration Suite" },
@@ -530,12 +581,13 @@ test.skipIf(!CHROMIUM)(
       // Desktop viewport (1280px): media:(max-width: 600px) must NOT hydrate yet
       const b = (await getBrowser())!;
       const page = await b.openPage(server.url.href, { width: 1280, height: 800 });
-      await Bun.sleep(450);
 
-      // 1. Error isolation + nested islands + shared state
-      await page.evalJs(`document.getElementById("outer-btn").click(); document.getElementById("outer-btn").click();`);
+      // 1. Error isolation + nested islands + shared state. A click before the island has started does nothing.
+      await until(page, `TEXT("outer-btn") === "Outer:1" || (document.getElementById("outer-btn").click(), false)`);
+      expect(await page.evalJs(`document.getElementById("outer-btn").textContent`)).toBe("Outer:1");
+      await page.evalJs(`document.getElementById("outer-btn").click();`);
       await page.evalJs(`document.getElementById("inner-btn").click();`);
-      await Bun.sleep(80);
+      await until(page, `TEXT("shared-val") === "2" && TEXT("inner-btn") === "Nested:1"`);
       expect(await page.evalJs(`document.getElementById("outer-btn").textContent`)).toBe("Outer:2");
       expect(await page.evalJs(`document.getElementById("inner-btn").textContent`)).toBe("Nested:1");
       expect(await page.evalJs(`document.getElementById("shared-val").textContent`)).toBe("2");
@@ -548,30 +600,31 @@ test.skipIf(!CHROMIUM)(
       expect(await page.evalJs(`Boolean(window.__xss)`)).toBe(false);
 
       // 3. Client-only island replaced fallback cleanly and is interactive
+      await until(page, `document.getElementById("only-btn")`);
       expect(await page.evalJs(`document.getElementById("only-fallback")`)).toBeNull();
       await page.evalJs(`document.getElementById("only-btn").click()`);
-      await Bun.sleep(50);
+      await until(page, `TEXT("only-btn") === "W:1280:1"`);
       expect(await page.evalJs(`document.getElementById("only-btn").textContent`)).toBe("W:1280:1");
 
       // 4. Media-query island stays unhydrated at 1280px, then hydrates when resized to 500px!
       expect(await page.evalJs(`document.getElementById("media-box").dataset.hydrated`)).toBe("false");
       await page.resize(500, 800);
-      await Bun.sleep(300);
+      await until(page, `document.getElementById("media-box").dataset.hydrated === "true"`);
       expect(await page.evalJs(`document.getElementById("media-box").dataset.hydrated`)).toBe("true");
 
       // 5. Client ErrorBoundary catches & resets cleanly
       expect(await page.evalJs(`document.getElementById("eb-ok").textContent`)).toBe("Healthy");
-      await page.evalJs(`document.getElementById("eb-trip").click()`);
-      await Bun.sleep(80);
+      await until(page, `document.getElementById("eb-reset") || (document.getElementById("eb-trip").click(), false)`);
       expect(await page.evalJs(`document.getElementById("eb-reset").textContent`)).toBe("Reset:client-boom");
       await page.evalJs(`document.getElementById("eb-reset").click()`);
-      await Bun.sleep(80);
+      await until(page, `document.getElementById("eb-ok")`);
       expect(await page.evalJs(`document.getElementById("eb-ok").textContent`)).toBe("Healthy");
       await page.close();
 
       // 6. Streamed page: idle island inside Defer mounts STRICTLY ONCE + lazy typed prop decoder works on live route!
       const sp = await (await getBrowser())!.openPage(new URL("/stream/", server.url).href);
-      await Bun.sleep(600);
+      await until(sp, `window.__idleMounts?.length >= 2`);
+      await Bun.sleep(100);
       const mounts = await sp.evalJs<string[]>(`window.__idleMounts`);
       expect(mounts.sort()).toEqual(["deferred", "shell"]);
       expect(await sp.evalJs(`document.getElementById("live-typed").textContent`)).toBe("Map:99");
@@ -586,10 +639,10 @@ test("memory stays bounded over thousands of live, revalidate, and streamed rend
     "site.tsx",
     `import { Defer } from "bloodjet";
     export default {
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: "Home" },
         { path: "/live/", meta: { title: "Live" }, body: null, render: ({ request: req }) => <div style={{ color: "red" }}>Live {new URL(req.url).search}</div> },
-        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: ({ request: req }) => <p>{req.url}</p> },
+        { path: "/shared/", meta: { title: "Shared" }, body: null, revalidate: 60, render: ({ searchParams }) => <p>{JSON.stringify(searchParams)}</p> },
         { path: "/stream/", meta: { title: "Stream" }, body: null, render: () => <Defer fallback="...">{async () => <p>ok</p>}</Defer> },
       ],
     };`,
@@ -618,18 +671,20 @@ test("memory stays bounded over thousands of live, revalidate, and streamed rend
 test("named island exports work in build/start/dev (including multiple per file) and unexported/broken islands give clear errors", async () => {
   await write(
     "isle.tsx",
-    `import { useState } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useState } from "preact/hooks";
+    
     function I({ label }: { label: string }) {
       const [n, setN] = useState(0);
       return <button id="named-btn" onClick={() => setN((c) => c + 1)}>{label}:{n}</button>;
     }
-    export const Isle = island(import.meta, I);`,
+    export const Isle = I;`,
   );
   await write(
     "pair.tsx",
-    `import { useState } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useState } from "preact/hooks";
+    
     function A({ init }: { init: number }) {
       const [n, setN] = useState(init);
       return <button id="pair-a" onClick={() => setN((c) => c + 1)}>A:{n}</button>;
@@ -638,8 +693,9 @@ test("named island exports work in build/start/dev (including multiple per file)
       const [n, setN] = useState(init);
       return <button id="pair-b" onClick={() => setN((c) => c + 1)}>B:{n}</button>;
     }
-    export const Plus = island(import.meta, A, "load");
-    export const Idle = island(import.meta, B, "idle");`,
+    export const hydrate = "load";
+    export const Plus = A;
+    export const Idle = B;`,
   );
   await write(
     "site.tsx",
@@ -666,18 +722,15 @@ test("named island exports work in build/start/dev (including multiple per file)
     }
   }
 
-  // Unexported island -> actionable error naming file & fix (never bare "Bundle failed")
+  // Invalid hydrate export -> actionable error naming file & allowed modes
   const r2 = import.meta.dir + "/.render-err-" + Bun.randomUUIDv7();
   try {
-    await Bun.write(
-      r2 + "/local.tsx",
-      `import { island } from "bloodjet"; const Secret = island(import.meta, function Secret() { return <b/>; }); export const Wrap = () => <Secret />;`,
-    );
+    await Bun.write(r2 + "/local.tsx", `"use client"; export const hydrate = "eager"; export const Wrap = () => <b/>;`);
     await Bun.write(
       r2 + "/site.tsx",
       `import { Wrap } from "./local"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Wrap /> }] };`,
     );
-    await expect(publish(r2)).rejects.toThrow(/Island "Secret" in local\.tsx is not exported/);
+    await expect(publish(r2)).rejects.toThrow(/Invalid export const hydrate.*local\.tsx/);
 
     // Enhance script missing default export -> clear error
     await Bun.write(r2 + "/bad-enh.ts", `export const attach = () => {};`);
@@ -690,47 +743,61 @@ test("named island exports work in build/start/dev (including multiple per file)
     // Broken import inside island -> formatted with file & reason, not bare "Bundle failed"
     await Bun.write(
       r2 + "/broken.tsx",
-      `import { island } from "bloodjet"; import nope from "./missing-mod"; export const Broken = island(import.meta, () => <b>{String(nope)}</b>);`,
+      `"use client"; import nope from "./missing-mod"; export const Broken = () => <b>{String(nope)}</b>;`,
     );
     await Bun.write(
       r2 + "/site.tsx",
       `import { Broken } from "./broken"; export default { pages: [{ path: "/", meta: { title: "E" }, body: <Broken /> }] };`,
     );
-    await expect(publish(r2)).rejects.toThrow(/broken\.tsx.*missing-mod/);
+    await expect(publish(r2)).rejects.toThrow(/missing-mod.*broken\.tsx/);
   } finally {
     await rm(r2, { recursive: true, force: true });
   }
 });
 
-test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor parallel isolation, 0 B JS in-order, out-of-order streaming, 0 leaks to .md/llms, abort & middleware", async () => {
+test("personal() mixes a cached shared shell with per-visitor streaming: 2-visitor parallel isolation, 0 B JS in-order, out-of-order streaming, 0 leaks to .md/llms, abort & middleware", async () => {
   using log = spyOn(console, "error").mockImplementation(() => {});
   const key = "__bj_personal_test_" + Bun.randomUUIDv7();
   const stats = { shellRenders: 0, personalBuildRuns: 0, shellSawMember: false, aborted: 0 };
   Reflect.set(globalThis, key, stats);
+  // What marks the place of a part while a page is made, but with a guessed random part.
+  const SPOOFED_MARK = "000000000000:0";
   try {
     await write(
       "badge.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function BadgeView({ count }: { count: number }) {
         const [n, setN] = useState(count);
         return <button id="cart-badge" onClick={() => setN((c) => c + 1)}>Cart:{n}</button>;
       }
-      export const Badge = island(import.meta, BadgeView);`,
+      export const Badge = BadgeView;`,
     );
     await write(
       "site.tsx",
-      `import { Personal } from "bloodjet";
+      `import { personal } from "bloodjet";
       import { Badge } from "./badge";
       const stats = globalThis[${JSON.stringify(key)}];
+      const Bag = personal("shop-bag", (_props, { cookies, locals }) => {
+        stats.personalBuildRuns++;
+        const c = cookies.get("cart") ?? "guest";
+        return locals.member ? \`\${locals.member}:\${c}\` : c;
+      });
+      const CartBadge = personal("shop-badge", async (_props, { cookies }) => {
+        const raw = cookies.get("cart") ?? "0";
+        await Bun.sleep(40);
+        if (raw === "mutate") { cookies.set("bad", "1"); return "nope"; }
+        return <Badge count={Number(raw) || 0} />;
+      }, { error: <span>err-caught</span> });
+      const Endless = personal("shop-endless", (_props, { signal }) => new Promise((resolve) => {
+        const t = setTimeout(() => resolve(<b>late</b>), 2000);
+        signal.addEventListener("abort", () => { clearTimeout(t); stats.aborted++; resolve(<b>aborted</b>); }, { once: true });
+      }));
       const Layout = ({ children }: any) => (
         <div>
           <header>
-            <a href="/cart/">Bag (<Personal>{(req, { cookies, locals }) => {
-              stats.personalBuildRuns++;
-              const c = cookies.get("cart") ?? "guest";
-              return locals.member ? \`\${locals.member}:\${c}\` : c;
-            }}</Personal>)</a>
+            <a href="/cart/">Bag (<Bag />)</a>
           </header>
           {children}
         </div>
@@ -746,7 +813,7 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
           return next();
           },
         },
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <main><h1>Welcome</h1></main> },
           { path: "/about/", meta: { title: "About" }, body: <main><h1>About Static</h1></main> },
           {
@@ -756,19 +823,16 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
             body: <main><Badge count={0} /></main>,
             render: async (ctx) => {
               stats.shellRenders++;
-              if (ctx.locals.member) stats.shellSawMember = true;
+              try {
+                if (ctx.locals.member) stats.shellSawMember = true;
+              } catch {
+                // Expected: shared revalidate shell cannot access visitor locals.
+              }
               return (
                 <main>
                   <h1>Catalog</h1>
-                  <div dangerouslySetInnerHTML={{ __html: "<!--$p:0:spoofed-->" }} />
-                  <Personal fallback={<span id="ooo-slot">0</span>} error={<span>err-caught</span>}>
-                    {async (_req, { cookies }) => {
-                      await Bun.sleep(40);
-                      const raw = cookies.get("cart") ?? "0";
-                      if (raw === "mutate") { cookies.set("bad", "1"); return "nope"; }
-                      return <Badge count={Number(raw) || 0} />;
-                    }}
-                  </Personal>
+                  <div dangerouslySetInnerHTML={{ __html: "<!--${SPOOFED_MARK}-->" }} />
+                  <CartBadge fallback={<span id="ooo-slot">0</span>} />
                 </main>
               );
             },
@@ -790,12 +854,7 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
             body: null,
             render: () => (
               <main>
-                <Personal fallback={<i>loading</i>}>
-                  {(_req, _ctx, signal) => new Promise((resolve) => {
-                    const t = setTimeout(() => resolve(<b>late</b>), 2000);
-                    signal.addEventListener("abort", () => { clearTimeout(t); stats.aborted++; resolve(<b>aborted</b>); }, { once: true });
-                  })}
-                </Personal>
+                <Endless fallback={<i>loading</i>} />
               </main>
             ),
           },
@@ -804,19 +863,17 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
     );
 
     await publish(root);
-    // 1. Personal loaders MUST NOT run at build time, and static/md/llms files MUST NOT contain personal data or markers
+    // 1. Personal parts MUST NOT run at build time, and static/md/llms files MUST NOT contain personal data or markers
     expect(stats.personalBuildRuns).toBe(0);
     for (const file of ["/index.html", "/about/index.html", "/about.md", "/llms.txt", "/llms-full.txt"]) {
       const content = await Bun.file(root + "/dist" + file).text();
-      expect(content).not.toContain("$p:");
-      expect(content).not.toContain("alice");
-      expect(content).not.toContain("bob");
+      expect(content).not.toMatch(/<!--\w+:\d+\/?-->/);
     }
 
     using server = await start(root, 0);
     const get = (p: string, headers?: HeadersInit) => fetch(new URL(p, server.url), { headers });
 
-    // 2. Parallel 2-visitor isolation proof on /shop/ (revalidate: 60 + middleware locals + out-of-order Personal)
+    // 2. Parallel 2-visitor isolation proof on /shop/ (revalidate: 60 + middleware locals + a part that comes late)
     stats.shellRenders = 0;
     const batch = await Promise.all(
       Array.from({ length: 20 }, (_, i) => {
@@ -838,16 +895,16 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
       if (item.isAlice) {
         expect(item.html).toContain("Bag (alice:5)");
         expect(item.html).toContain("Cart:5");
-        expect(item.html).not.toContain("bob");
+        expect(item.html).not.toMatch(/\bbob\b/);
         expect(item.html).not.toContain("Cart:99");
       } else {
         expect(item.html).toContain("Bag (bob:99)");
         expect(item.html).toContain("Cart:99");
-        expect(item.html).not.toContain("alice");
+        expect(item.html).not.toMatch(/\balice\b/);
         expect(item.html).not.toContain("Cart:5");
       }
-      // Spoofed comment marker in shell must remain harmless literal HTML, never interpreted as a slot
-      expect(item.html).toContain("<!--$p:0:spoofed-->");
+      // A comment in the shell that looks like the mark of a part stays harmless literal HTML, never the place of a part
+      expect(item.html).toContain(`<!--${SPOOFED_MARK}-->`);
     }
 
     // 3. Markdown twin & Accept: text/markdown on /shop/ NEVER leak Alice or Bob
@@ -863,7 +920,7 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
       expect(md).not.toContain("Cart:99");
     }
 
-    // 4. In-order Personal on /inorder-only/ ships ZERO <script> tags (0 B browser JS, works with JS disabled!)
+    // 4. A personal part without a fallback on /inorder-only/ ships ZERO <script> tags (0 B browser JS, works with JS disabled!)
     const nojsA = await get("/inorder-only/", { Cookie: "cart=17" });
     const nojsHtml = await nojsA.text();
     expect(nojsA.headers.get("cache-control")).toBe("private, no-store");
@@ -871,18 +928,18 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
     expect(nojsHtml).not.toMatch(/<script(?![^>]*(?:ld\+json|speculationrules))/);
     expect(nojsHtml).not.toContain("<template");
 
-    // 5. Static page /about/ (no render()) using Site.layout's Personal personalizes per visitor!
+    // 5. Static page /about/ (no render()) with the personal part of Site.layout is made for each visitor!
     const aboutAlice = await (await get("/about/", { Cookie: "user=alice; cart=3" })).text();
     const aboutBob = await (await get("/about/", { Cookie: "user=bob; cart=8" })).text();
     expect(aboutAlice).toContain("Bag (alice:3)");
     expect(aboutBob).toContain("Bag (bob:8)");
 
-    // 6. Calling cookies.set() inside Personal triggers error boundary cleanly instead of crashing
+    // 6. Calling cookies.set() inside a personal part shows its error cleanly instead of crashing
     const mutHtml = await (await get("/shop/", { Cookie: "cart=mutate" })).text();
     expect(mutHtml).toContain("err-caught");
     expect(mutHtml.endsWith("</body></html>")).toBe(true);
 
-    // 7. Client disconnecting mid-stream aborts Personal's AbortSignal immediately
+    // 7. Client disconnecting mid-stream aborts the signal of a personal part immediately
     const ac = new AbortController();
     try {
       const res = await fetch(new URL("/personal-abort/", server.url), { signal: ac.signal });
@@ -894,7 +951,7 @@ test("Personal mixes cached shared shell with per-visitor streaming: 2-visitor p
     await Bun.sleep(150);
     expect(stats.aborted).toBe(1);
 
-    // 8. Chromium E2E: out-of-order Personal swaps fallback & hydrates named-export <Badge count={7} /> inside Personal!
+    // 8. Chromium E2E: a late personal part takes the place of its fallback & hydrates the named-export <Badge count={7} /> in it!
     if (CHROMIUM) {
       const page = await browser!.openPage(new URL("/shop/", server.url).href);
       // Set cookie via document.cookie then reload so server sees visitor cookie
@@ -928,15 +985,25 @@ test("rendering guards: class props, Defer inside island, request abort & stream
   // 2. $defer swap script is null-safe when target template/div is absent (kills render-swap-null-guard)
   const { swap } = await import("../src/render/head");
   const swapCode = swap.replace(/^<script>|<\/script>$/g, "");
-  const fakeDoc = { querySelector: () => null, currentScript: null };
-  const runSwap = new Function("document", "window", `${swapCode}; $defer(999);`);
-  expect(() => runSwap(fakeDoc, {})).not.toThrow();
+  class FakeDocument {
+    get currentScript() {
+      return { previousElementSibling: null, remove() {} };
+    }
+    querySelector() {
+      return null;
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+  const runSwap = new Function("Document", "document", "window", `${swapCode}; $defer(999);`);
+  expect(() => runSwap(FakeDocument, new FakeDocument(), {})).not.toThrow();
 
   // 3. Defer inside an island throws (kills idx-defer-inside-island)
   await write(
     "bad-island.tsx",
-    `import { Defer, island } from "bloodjet";
-    export default island(import.meta, () => <Defer>{async () => "x"}</Defer>);`,
+    `"use client"; import { Defer } from "bloodjet";
+    export default () => <Defer>{async () => "x"}</Defer>;`,
   );
   await write(
     "site.tsx",
@@ -950,8 +1017,8 @@ test("rendering guards: class props, Defer inside island, request abort & stream
   try {
     await write(
       "btn.tsx",
-      `import { island } from "bloodjet";
-      export default island(import.meta, ({ n }: { n: number }) => <button>{n}</button>);`,
+      `"use client";
+      export default ({ n }: { n: number }) => <button>{n}</button>;`,
     );
     await write(
       "site.tsx",
@@ -959,7 +1026,7 @@ test("rendering guards: class props, Defer inside island, request abort & stream
       import Btn from "./btn";
       const sigs = globalThis[import.meta.dir + ":sig"] as AbortSignal[];
       export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "H" }, body: <main><Btn n={0} /></main>, render: () => <main><Btn n={1} /></main> },
           {
             path: "/abort/",
@@ -1062,7 +1129,7 @@ test.skipIf(!CHROMIUM)(
       `import { redirect } from "bloodjet";
       const Loading = () => <p>Loading...</p>;
       export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: "Home" },
           { path: "/dest/", meta: { title: "Dest" }, body: <main id="dest">ARRIVED</main> },
           {
@@ -1087,11 +1154,11 @@ test.skipIf(!CHROMIUM)(
     await publish(root);
     using server = await start(root, 0);
 
-    // 1. </script> in redirect target must be JSON-escaped (\u003c) and execute cleanly without XSS
+    // 1. </script> in redirect target must be percent-encoded and execute cleanly without XSS
     const xssRes = await fetch(new URL("/redir/?k=xss", server.url));
     const xssHtml = await xssRes.text();
     expect(xssHtml).not.toContain("</script><script>window.__xss=1");
-    expect(xssHtml).toContain("\\u003c/script\\u003e");
+    expect(xssHtml).toContain("%3C/script%3E");
 
     // 2. Hostile schemes and protocol-relative targets must emit NO location.replace or meta refresh
     for (const k of ["js", "data", "proto", "bslash"]) {
@@ -1118,23 +1185,24 @@ test.skipIf(!CHROMIUM)(
   30_000,
 );
 
-test("async server components work everywhere (static, live, shared, Defer, Personal, ErrorBoundary, parallel siblings, thrown control flow) and fail if used as islands", async () => {
+test("async server components work everywhere (static, live, shared, Defer, personal(), ErrorBoundary, parallel siblings, thrown control flow) and fail if used as islands", async () => {
   using log = spyOn(console, "error").mockImplementation(() => {});
   await write(
     "mini-island.tsx",
-    `import { useState } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useState } from "preact/hooks";
+    
     function MiniView({ initial }: { initial: number }) {
       const [n, setN] = useState(initial);
       return <button id="async-isl" onClick={() => setN((c) => c + 1)}>N:{n}</button>;
     }
-    export const Mini = island(import.meta, MiniView);`,
+    export const Mini = MiniView;`,
   );
   await write(
     "site.tsx",
     `import { createContext } from "preact";
     import { useContext, useId } from "preact/hooks";
-    import { Defer, ErrorBoundary, Personal, forbidden, notFound, redirect, unauthorized, type Site } from "bloodjet";
+    import { Defer, ErrorBoundary, forbidden, notFound, personal, redirect, unauthorized, type Site } from "bloodjet";
     import { Mini } from "./mini-island";
 
     const Theme = createContext("light");
@@ -1144,9 +1212,10 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
       await Bun.sleep(ms);
       return <div data-id={id} data-theme={theme}>GOT-{n}</div>;
     };
+    const Cookie = personal("async-cookie", ({ name }: { name: string }, { cookies }) => cookies.get(name) ?? "none");
     const AsyncWithPersonal = async () => {
       await Bun.sleep(25);
-      return <span>FIRST(<Personal>{(_req, { cookies }) => cookies.get("a") ?? "none"}</Personal>)</span>;
+      return <span>FIRST(<Cookie name="a" />)</span>;
     };
     const AsyncWithIsland = async () => {
       await Bun.sleep(5);
@@ -1172,7 +1241,7 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
 
     export default {
       layout: ({ children }) => <Theme.Provider value="dark"><section>{children}</section></Theme.Provider>,
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Static" }, body: <main>1<Slow n="static" />2 END</main> },
         { path: "/live/", meta: { title: "Live" }, body: <Mini initial={0} />, render: () => <main>1<Slow n="live" /><AsyncWithIsland />2 END</main> },
         { path: "/shared/", meta: { title: "Shared" }, revalidate: 60, body: null, render: () => <main>1<Slow n="shared" />2 END</main> },
@@ -1189,7 +1258,7 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
             <main>
               <AsyncWithPersonal />
               <span>MIDDLE</span>
-              <span>SECOND(<Personal>{(_req, { cookies }) => cookies.get("b") ?? "none"}</Personal>)</span>
+              <span>SECOND(<Cookie name="b" />)</span>
               <span>TAIL-INTACT</span>
             </main>
           ),
@@ -1247,7 +1316,7 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
   const ids = [...parHtml.matchAll(/data-id="([^"]+)"/g)].map((m) => m[1]);
   expect(new Set(ids).size).toBe(2);
 
-  // Async component registering <Personal> LATE before a sync <Personal> must NOT drop the rest of the page!
+  // An async component that places a personal part LATE, before one placed at once, must NOT drop the rest of the page!
   const lateHtml = await (await get("/late-personal/", { headers: { Cookie: "a=ALICE; b=BOB" } })).text();
   expect(lateHtml).toContain("FIRST(ALICE)");
   expect(lateHtml).toContain("MIDDLE");
@@ -1283,13 +1352,10 @@ test("async server components work everywhere (static, live, shared, Defer, Pers
     await page.close();
   }
 
-  // Async function passed to island() fails build with clear error
+  // Async function exported from "use client" fails build with clear error
   const rBad = import.meta.dir + "/.render-async-isl-" + Bun.randomUUIDv7();
   try {
-    await Bun.write(
-      rBad + "/bad.tsx",
-      `import { island } from "bloodjet"; export default island(import.meta, async function AsyncBtn() { return <button/>; });`,
-    );
+    await Bun.write(rBad + "/bad.tsx", `"use client"; export default async function AsyncBtn() { return <button/>; }`);
     await Bun.write(
       rBad + "/site.tsx",
       `import Bad from "./bad"; export default { pages: [{ path: "/", body: <Bad /> }] };`,
@@ -1330,13 +1396,14 @@ test("no silent drops: Promises & iterables work as children while unknown objec
   expect(() => renderServer(h("div", null, Symbol("oops") as any))).toThrow(/Symbols are not valid JSX children/);
 });
 
-test("static page with Personal fails on static hosts (VERCEL=1, CF_PAGES=1, NETLIFY=true, BLOODJET_STATIC_HOST=1) and lazy-loads personal.tsx only when used", async () => {
+test("a static page with a personal part fails on a static host (VERCEL=1), and a local build says that it needs bloodjet start", async () => {
   await write(
     "site.tsx",
-    `import { Personal } from "bloodjet";
+    `import { personal } from "bloodjet";
+    const Count = personal("static-host-count", (_props, { cookies }) => cookies.get("c") ?? "0");
     export default {
-      pages: [
-        { path: "/", meta: { title: "Home" }, body: <main>Cart: <Personal>{(_, { cookies }) => cookies.get("c") ?? "0"}</Personal></main> },
+      visitor: null, pages: [
+        { path: "/", meta: { title: "Home" }, body: <main>Cart: <Count /></main> },
       ],
     };`,
   );
@@ -1345,7 +1412,7 @@ test("static page with Personal fails on static hosts (VERCEL=1, CF_PAGES=1, NET
   try {
     Bun.env.VERCEL = "1";
     await expect(publish(root)).rejects.toThrow(
-      /Static page\(s\) \(\/\) use <Personal>, which static hosting \(VERCEL=1\) cannot render/,
+      /Static page\(s\) \(\/\) use personal\(\), which static hosting \(VERCEL=1\) cannot render/,
     );
   } finally {
     if (prevVercel === undefined) delete Bun.env.VERCEL;
@@ -1356,7 +1423,7 @@ test("static page with Personal fails on static hosts (VERCEL=1, CF_PAGES=1, NET
   const notes: string[] = [];
   using logSpy = spyOn(console, "log").mockImplementation((...args: unknown[]) => notes.push(args.join(" ")));
   await publish(root);
-  expect(notes.some((line) => line.includes("use <Personal>") && line.includes("bloodjet start"))).toBe(true);
+  expect(notes.some((line) => line.includes("use personal()") && line.includes("bloodjet start"))).toBe(true);
 });
 
 test.skipIf(!CHROMIUM)(
@@ -1364,43 +1431,47 @@ test.skipIf(!CHROMIUM)(
   async () => {
     await write(
       "inline.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function InlineView({ items }: { items: { id: number; name: string }[] }) {
         const [n, setN] = useState(items.length);
         return <button id="p-btn" onClick={() => setN((c) => c + 1)}>P:{n}</button>;
       }
-      export const Inline = island(import.meta, InlineView);`,
+      export const Inline = InlineView;`,
     );
     await write(
       "row.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function RowView() {
         const [n, setN] = useState(1);
         return <tr id="tbl-row"><td><button id="row-btn" onClick={() => setN((c) => c + 1)}>R:{n}</button></td></tr>;
       }
-      export const Row = island(import.meta, RowView);`,
+      export const Row = RowView;`,
     );
     await write(
       "item.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function ListItemView() {
         const [n, setN] = useState(1);
         return <li id="ul-item"><button id="li-btn" onClick={() => setN((c) => c + 1)}>L:{n}</button></li>;
       }
-      export const ListItem = island(import.meta, ListItemView);`,
+      export const ListItem = ListItemView;`,
     );
     await write(
       "card.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function GridCardView() {
         const [n, setN] = useState(1);
         return <article id="grid-card"><button id="card-btn" onClick={() => setN((c) => c + 1)}>G:{n}</button></article>;
       }
-      export const GridCard = island(import.meta, GridCardView);`,
+      export const GridCard = GridCardView;`,
     );
     await write(
       "site.tsx",
@@ -1540,23 +1611,25 @@ test("useId is deterministic across concurrent async renders and preserves sync-
   // Full Bloodjet page with racing parallel async siblings rendering islands produces 1 distinct HTML output
   await write(
     "alpha.tsx",
-    `import { useId } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useId } from "preact/hooks";
+    
     function AlphaView({ tag }: { tag: string }) {
       const id = useId();
       return <span data-alpha={tag} id={id}>{tag}:{id}</span>;
     }
-    export const Alpha = island(import.meta, AlphaView);`,
+    export const Alpha = AlphaView;`,
   );
   await write(
     "beta.tsx",
-    `import { useId } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useId } from "preact/hooks";
+    
     function BetaView({ tag }: { tag: string }) {
       const id = useId();
       return <span data-beta={tag} id={id}>{tag}:{id}</span>;
     }
-    export const Beta = island(import.meta, BetaView);`,
+    export const Beta = BetaView;`,
   );
   await write(
     "site.tsx",
@@ -1571,7 +1644,7 @@ test("useId is deterministic across concurrent async renders and preserves sync-
       return <><Beta tag="b" /><Alpha tag="a2" /></>;
     }
     export default {
-      pages: [
+      visitor: null, pages: [
         {
           path: "/",
           meta: { title: "Det" },
@@ -1596,12 +1669,13 @@ test("useId is deterministic across concurrent async renders and preserves sync-
 });
 
 test.skipIf(!CHROMIUM)(
-  "island useId keeps its exact server id after hydration inside async components, Defer, and Personal",
+  "island useId keeps its exact server id after hydration inside async components, Defer, and personal parts",
   async () => {
     await write(
       "id-widget.tsx",
-      `import { useId, useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useId, useState } from "preact/hooks";
+      
       function IdWidgetView({ label }: { label: string }) {
         const inputId = useId();
         const hintId = useId();
@@ -1615,12 +1689,12 @@ test.skipIf(!CHROMIUM)(
           </div>
         );
       }
-      export const IdWidget = island(import.meta, IdWidgetView);`,
+      export const IdWidget = IdWidgetView;`,
     );
     await write(
       "site.tsx",
       `import { useId } from "preact/hooks";
-      import { Defer, Personal } from "bloodjet";
+      import { Defer, personal } from "bloodjet";
       import { IdWidget } from "./id-widget";
 
       function ServerLeaf({ tag }: { tag: string }) {
@@ -1631,9 +1705,28 @@ test.skipIf(!CHROMIUM)(
         await Bun.sleep(delay);
         return <IdWidget label={label} />;
       }
+      const InOrder = personal("id-in-order", async () => {
+        await Bun.sleep(10);
+        return (
+          <section>
+            <ServerLeaf tag="personal-in-leaf" />
+            <IdWidget label="personal-in" />
+            <SlowIsland label="personal-async" delay={4} />
+          </section>
+        );
+      });
+      const OutOfOrder = personal("id-out-of-order", async () => {
+        await Bun.sleep(20);
+        return (
+          <section>
+            <ServerLeaf tag="personal-ooo-leaf" />
+            <IdWidget label="personal-ooo" />
+          </section>
+        );
+      });
 
       export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <main>home</main> },
           {
             path: "/async/",
@@ -1679,29 +1772,8 @@ test.skipIf(!CHROMIUM)(
               <main>
                 <ServerLeaf tag="personal-shell" />
                 <IdWidget label="personal-shell-island" />
-                <Personal>
-                  {async () => {
-                    await Bun.sleep(10);
-                    return (
-                      <section>
-                        <ServerLeaf tag="personal-in-leaf" />
-                        <IdWidget label="personal-in" />
-                        <SlowIsland label="personal-async" delay={4} />
-                      </section>
-                    );
-                  }}
-                </Personal>
-                <Personal fallback={<p>loading-personal</p>}>
-                  {async () => {
-                    await Bun.sleep(20);
-                    return (
-                      <section>
-                        <ServerLeaf tag="personal-ooo-leaf" />
-                        <IdWidget label="personal-ooo" />
-                      </section>
-                    );
-                  }}
-                </Personal>
+                <InOrder />
+                <OutOfOrder fallback={<p>loading-personal</p>} />
               </main>
             ),
           },
@@ -1802,7 +1874,7 @@ test.skipIf(!CHROMIUM)(
 );
 
 test.skipIf(!CHROMIUM)(
-  "single-quoted data-props round-trips hostile strings in Chromium, Defer, Personal, dev, and check",
+  "single-quoted data-props round-trips hostile strings in Chromium, Defer, personal parts, dev, and check",
   async () => {
     const { escapeSingleAttr } = await import("../src/core/internal");
     const { auditSite } = await import("../src/check/check");
@@ -1812,8 +1884,9 @@ test.skipIf(!CHROMIUM)(
 
     await write(
       "hostile.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useEffect, useState } from "preact/hooks";
+      
       export type HostilePayload = {
         quotes: string;
         closeScript: string;
@@ -1827,8 +1900,10 @@ test.skipIf(!CHROMIUM)(
       };
       function HostileView({ tag, payload }: { tag: string; payload: HostilePayload }) {
         const [clicks, setClicks] = useState(0);
+        const [isReady, setReady] = useState(false);
+        useEffect(() => setReady(true), []);
         return (
-          <div data-hostile={tag}>
+          <div data-hostile={tag} data-ready={String(isReady)}>
             <pre data-json={tag}>{JSON.stringify({ ...payload, typedMap: [...payload.typedMap.entries()] })}</pre>
             <button type="button" data-hbtn={tag} onClick={() => setClicks((c) => c + 1)}>
               {tag}:{clicks}
@@ -1836,11 +1911,11 @@ test.skipIf(!CHROMIUM)(
           </div>
         );
       }
-      export const Hostile = island(import.meta, HostileView);`,
+      export const Hostile = HostileView;`,
     );
     await write(
       "site.tsx",
-      `import { Defer, Personal } from "bloodjet";
+      `import { Defer, personal } from "bloodjet";
       import { Hostile, type HostilePayload } from "./hostile";
 
       const payload: HostilePayload = {
@@ -1854,10 +1929,15 @@ test.skipIf(!CHROMIUM)(
         gt: "a > b >> c > 0",
         typedMap: new Map([["k'<>&>", "</script><!--&#39;\\u2028\\u0000"]]),
       };
+      const InOrder = personal("hostile-in-order", () => <Hostile tag="personal-in" payload={payload} />);
+      const OutOfOrder = personal("hostile-out-of-order", async () => {
+        await Bun.sleep(12);
+        return <Hostile tag="personal-ooo" payload={payload} />;
+      });
 
       export default {
         origin: "https://hostile.example",
-        pages: [
+        visitor: null, pages: [
           {
             path: "/",
             meta: { title: "Hostile Static", description: "Single-quoted data-props check" },
@@ -1892,13 +1972,8 @@ test.skipIf(!CHROMIUM)(
             render: () => (
               <main>
                 <h1>Personal</h1>
-                <Personal>{() => <Hostile tag="personal-in" payload={payload} />}</Personal>
-                <Personal fallback={<p>wait</p>}>
-                  {async () => {
-                    await Bun.sleep(12);
-                    return <Hostile tag="personal-ooo" payload={payload} />;
-                  }}
-                </Personal>
+                <InOrder />
+                <OutOfOrder fallback={<p>wait</p>} />
               </main>
             ),
           },
@@ -1909,7 +1984,7 @@ test.skipIf(!CHROMIUM)(
     await publish(root);
     const staticHtml = await Bun.file(root + "/dist/index.html").text();
     // Single-quoted data-props with zero &quot; bloat and unescaped >
-    const tplMatch = staticHtml.match(/<template data-bj-p="" data-props='([^']*)'><\/template>/);
+    const tplMatch = staticHtml.match(/<script type="bj" data-bj-p="" data-props='([^']*)'><\/script>/);
     expect(tplMatch).not.toBeNull();
     const rawAttr = tplMatch![1];
     expect(rawAttr).not.toContain("&quot;");
@@ -1944,7 +2019,8 @@ test.skipIf(!CHROMIUM)(
       using server = await open(root, 0);
       for (const [routePath, tags] of routes) {
         const page = await (await getBrowser())!.openPage(new URL(routePath, server.url).href);
-        await Bun.sleep(600);
+        const selectors = tags.map((tag) => `[data-hostile="${tag}"][data-ready="true"]`);
+        await until(page, selectors.map((selector) => `document.querySelector('${selector}')`).join(" && "));
 
         const state = await page.evalJs<{
           xss: unknown;
@@ -1958,7 +2034,7 @@ test.skipIf(!CHROMIUM)(
           return {
             xss: window.__bjXss,
             parsed,
-            remainingBags: document.querySelectorAll("template[data-bj-p]").length,
+            remainingBags: document.querySelectorAll("script[data-bj-p]").length,
           };
         })()`);
 
@@ -2032,7 +2108,6 @@ test.skipIf(!CHROMIUM)(
     await write(
       "site.tsx",
       `import { enhance, type Site } from "bloodjet";
-      import { csp } from "../../src/server/csp";
       const Cell = enhance(
         import.meta,
         ({ tag }: { tag: string }) => <div id="enh-cell" class="cell">{tag}</div>,
@@ -2041,7 +2116,7 @@ test.skipIf(!CHROMIUM)(
       export default {
         origin: "https://csp-grid.test",
         style: "grid.css",
-        middleware: csp({ directives: { "style-src-attr": ["'none'"] } }),
+        csp: { directives: { "style-src-attr": ["'none'"] } },
         pages: [
           {
             path: "/",
@@ -2060,7 +2135,7 @@ test.skipIf(!CHROMIUM)(
     await publish(root);
     const html = await Bun.file(root + "/dist/index.html").text();
     expect(html).not.toContain("style=");
-    expect(html).toContain("<template data-e=");
+    expect(html).toContain('<script type="bj" data-e=');
 
     using server = await start(root, 0);
     const res = await fetch(server.url);
@@ -2090,7 +2165,7 @@ test.skipIf(!CHROMIUM)(
           return {
             mounted: document.getElementById("enh-cell").dataset.mounted || "",
             childCount: grid.children.length,
-            templatesLeft: document.querySelectorAll("template[data-e]").length,
+            templatesLeft: document.querySelectorAll("script[data-e]").length,
             aTop: Math.round(a.top),
             bTop: Math.round(b.top),
             aRight: Math.round(a.right),
@@ -2112,39 +2187,41 @@ test.skipIf(!CHROMIUM)(
   },
 );
 
-test("Personal in layout preserves all auto-discovered live island entry scripts on dynamic pages", async () => {
+test("a personal part in a layout preserves all auto-discovered live island entry scripts on dynamic pages", async () => {
   const dir = import.meta.dir + "/.pers-island-" + Bun.randomUUIDv7();
   try {
     await Bun.write(
       dir + "/badge.tsx",
-      `import { island } from "bloodjet";
+      `"use client";
       function Badge({ n = 0 }: { n?: number }) { return <span data-badge>{n}</span>; }
-      export default island(import.meta, Badge, "load");`,
+      export const hydrate = "load"; export default Badge;`,
     );
     await Bun.write(
       dir + "/picker.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function Picker() {
         const [v, setV] = useState("a");
         return <button data-picker onClick={() => setV("b")}>{v}</button>;
       }
-      export default island(import.meta, Picker, "load");`,
+      export const hydrate = "load"; export default Picker;`,
     );
     await Bun.write(
       dir + "/site.tsx",
-      `import { Personal, type Layout, type Site } from "bloodjet";
+      `import { personal, type Layout, type Site } from "bloodjet";
       import Badge from "./badge";
       import Picker from "./picker";
+      const Count = personal("layout-count", () => <Badge n={3} />);
       const Shell: Layout = ({ children }) => (
         <>
-          <header><Personal fallback={<Badge n={0} />}>{() => <Badge n={3} />}</Personal></header>
+          <header><Count fallback={<Badge n={0} />} /></header>
           <main>{children}</main>
         </>
       );
       export default {
         layout: Shell,
-        pages: [
+        visitor: null, pages: [
           { path: "/", body: <h1>Home</h1> },
           { path: "/item/[id]/", render: () => <Picker /> },
         ],
@@ -2169,61 +2246,68 @@ test("Personal in layout preserves all auto-discovered live island entry scripts
 });
 
 test.skipIf(!CHROMIUM)(
-  "late islands in Defer, Personal & combined pages work with CSS, enhance, modes, revalidate, CSP & soft-nav",
+  "late islands in Defer, personal parts & combined pages work with CSS, enhance, modes, revalidate, CSP & soft-nav",
   async () => {
     await write("late-a.css", ".late-a { color: rgb(11, 22, 33); }\n");
     await write("late-b.css", ".late-b { color: rgb(44, 55, 66); }\n");
     await write(
       "shell-isle.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function ShellIsle({ id }: { id: string }) {
         const [n, setN] = useState(0);
         return <button id={id} onClick={() => setN((c) => c + 1)}>shell:{n}</button>;
       }
-      export default island(import.meta, ShellIsle);`,
+      export default ShellIsle;`,
     );
     await write(
       "late-a.tsx",
-      `import "./late-a.css";
-      import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import "./late-a.css";
+      
+import { useState } from "preact/hooks";
+      
       function LateA({ id, tag }: { id: string; tag: string }) {
         const [n, setN] = useState(0);
         return <button class="late-a" id={id} onClick={() => setN((c) => c + 1)}>{tag}:{n}</button>;
       }
-      export default island(import.meta, LateA);`,
+      export default LateA;`,
     );
     await write(
       "late-b.tsx",
-      `import "./late-b.css";
-      import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import "./late-b.css";
+      
+import { useState } from "preact/hooks";
+      
       function LateB({ id, tag }: { id: string; tag: string }) {
         const [n, setN] = useState(0);
         return <button class="late-b" id={id} onClick={() => setN((c) => c + 1)}>{tag}:{n}</button>;
       }
-      export default island(import.meta, LateB);`,
+      export default LateB;`,
     );
     await write(
       "vis-isle.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function VisIsle({ id }: { id: string }) {
         const [n, setN] = useState(0);
         return <button id={id} onClick={() => setN((c) => c + 1)}>vis:{n}</button>;
       }
-      export default island(import.meta, VisIsle, "visible");`,
+      export const hydrate = "visible"; export default VisIsle;`,
     );
     await write(
       "idle-isle.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from "bloodjet";
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function IdleIsle({ id }: { id: string }) {
         const [n, setN] = useState(0);
         return <button id={id} onClick={() => setN((c) => c + 1)}>idle:{n}</button>;
       }
-      export default island(import.meta, IdleIsle, "idle");`,
+      export const hydrate = "idle"; export default IdleIsle;`,
     );
     await write(
       "enh.client.ts",
@@ -2242,14 +2326,19 @@ test.skipIf(!CHROMIUM)(
     );
     await write(
       "site.tsx",
-      `import { Defer, Personal, type Layout, type Site } from "bloodjet";
-      import { csp } from "bloodjet/server";
+      `import { Defer, personal, type Layout, type Site } from "bloodjet";
       import ShellIsle from "./shell-isle";
       import LateA from "./late-a";
       import LateB from "./late-b";
       import VisIsle from "./vis-isle";
       import IdleIsle from "./idle-isle";
       import EnhIsle from "./enh-isle";
+
+      const whoIn = (request: Request, other: string) => request.headers.get("x-who") ?? other;
+      const InLayout = personal("islands-layout", (_props, { request }) => <LateA id="layout-p" tag={"p-" + whoIn(request, "guest")} />);
+      const Failing = personal("islands-failing", () => { throw new Error("slot-boom"); }, { error: <span id="p-err">recovered</span> });
+      const InOrder = personal("islands-in-order", (_props, { request }) => <LateB id="p-inorder" tag={"in-" + whoIn(request, "guest")} />);
+      const InShared = personal("islands-shared", (_props, { request }) => <LateB id="reval-p" tag={"rv-" + whoIn(request, "anon")} />);
 
       const LayoutShell: Layout = ({ children }) => (
         <div>
@@ -2260,12 +2349,7 @@ test.skipIf(!CHROMIUM)(
               <a id="nav-both" href="/both/">Both</a>
               <a id="nav-reval" href="/reval/">Reval</a>
             </nav>
-            <Personal fallback={<i>p-fb</i>}>
-              {(req) => {
-                const who = req.headers.get("x-who") ?? "guest";
-                return <LateA id="layout-p" tag={"p-" + who} />;
-              }}
-            </Personal>
+            <InLayout fallback={<i>p-fb</i>} />
           </header>
           <main>{children}</main>
         </div>
@@ -2275,8 +2359,8 @@ test.skipIf(!CHROMIUM)(
         origin: "https://late.example",
         layout: LayoutShell,
         navigation: true,
-        middleware: csp(),
-        pages: [
+        csp: true,
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <h1>Home</h1> },
           {
             path: "/plain/",
@@ -2321,12 +2405,8 @@ test.skipIf(!CHROMIUM)(
             render: () => (
               <section>
                 <ShellIsle id="sh1" />
-                <Personal error={<span id="p-err">recovered</span>}>
-                  {() => { throw new Error("slot-boom"); }}
-                </Personal>
-                <Personal>
-                  {(req) => <LateB id="p-inorder" tag={"in-" + (req.headers.get("x-who") ?? "guest")} />}
-                </Personal>
+                <Failing />
+                <InOrder />
                 <Defer fallback={<i>d-fb</i>}>
                   {async () => {
                     await Bun.sleep(25);
@@ -2343,9 +2423,7 @@ test.skipIf(!CHROMIUM)(
             render: () => (
               <section>
                 <h1>Cached Shell</h1>
-                <Personal>
-                  {(req) => <LateB id="reval-p" tag={"rv-" + (req.headers.get("x-who") ?? "anon")} />}
-                </Personal>
+                <InShared />
               </section>
             ),
           },
@@ -2372,7 +2450,7 @@ test.skipIf(!CHROMIUM)(
     expect(rA).toMatch(/<script nonce="[^"]+" type="module"[^>]* src="\/_bloodjet\/[^"]+\.js"><\/script>/);
     expect(rB).toMatch(/<script nonce="[^"]+" type="module"[^>]* src="\/_bloodjet\/[^"]+\.js"><\/script>/);
 
-    // 3. Real Chromium with strict nonce CSP: Defer-only, Personal+Defer, failing slot, shell island & soft nav
+    // 3. Real Chromium with strict nonce CSP: Defer-only, personal parts with Defer, a failing part, shell island & soft nav
     const page = await (await getBrowser())!.openPage(new URL("/defer-only/", server.url).href);
     await Bun.sleep(700);
     expect(await page.evalJs(`getComputedStyle(document.getElementById("d-slow")).color`)).toBe("rgb(11, 22, 33)");
@@ -2419,25 +2497,28 @@ test.skipIf(!CHROMIUM)(
 test("a late part that fails or is slow never holds back the island script another part needs", async () => {
   const dir = import.meta.dir + "/.late-shared-" + Bun.randomUUIDv7();
   const wait = "await new Promise((r) => setTimeout(r, 30));";
-  const parts = (Tag: string) => `<main>
-    <${Tag} fallback={<i>.</i>} error={<em>sorry</em>}>{() => <div><Pick id="a" /><Boom /></div>}</${Tag}>
-    <${Tag} fallback={<i>.</i>}>{async () => { ${wait} return <Pick id="b" />; }}</${Tag}>
-  </main>`;
+  const failing = `() => <div><Pick id="a" /><Boom /></div>`;
+  const slow = `async () => { ${wait} return <Pick id="b" />; }`;
   try {
     await Bun.write(
       dir + "/pick.tsx",
-      `import { island } from "bloodjet";
-      export default island(import.meta, function Pick({ id }: { id: string }) { return <button id={id}>{id}</button>; });`,
+      `"use client";
+      export default function Pick({ id }: { id: string }) { return <button id={id}>{id}</button>; };`,
     );
     await Bun.write(
       dir + "/site.tsx",
-      `import { Defer, Personal, type Site } from "bloodjet";
+      `import { Defer, personal, type Site } from "bloodjet";
       import Pick from "./pick";
       const Boom = () => { throw new Error("late-part-boom"); };
-      export default { pages: [
+      const Failing = personal("script-failing", ${failing}, { error: <em>sorry</em> });
+      const Slow = personal("script-slow", ${slow});
+      export default { visitor: null, pages: [
         { path: "/", body: <h1>Home</h1> },
-        { path: "/defer/", render: () => ${parts("Defer")} },
-        { path: "/personal/", render: () => ${parts("Personal")} },
+        { path: "/defer/", render: () => <main>
+          <Defer fallback={<i>.</i>} error={<em>sorry</em>}>{${failing}}</Defer>
+          <Defer fallback={<i>.</i>}>{${slow}}</Defer>
+        </main> },
+        { path: "/personal/", render: () => <main><Failing fallback={<i>.</i>} /><Slow fallback={<i>.</i>} /></main> },
         { path: "/slow/", render: () => <main>
           <Defer fallback={<i>.</i>}>{() => <div><Pick id="a" /><Later /></div>}</Defer>
           <Defer fallback={<i>.</i>}>{() => <Pick id="b" />}</Defer>
@@ -2456,4 +2537,106 @@ test("a late part that fails or is slow never holds back the island script anoth
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
+});
+
+test("encodeProps fast path handles Preact 11 VNodes, drops own __proto__, skips JSON.parse on plain JSON, and keeps exact error paths", async () => {
+  const { cloneElement, Fragment, h } = await import("preact");
+  const { jsx } = await import("preact/jsx-runtime");
+
+  // 1. Plain JSON skips redundant JSON.parse and isolates value from caller mutation.
+  const input = {
+    constructor: 123,
+    zero: 0,
+    u: undefined,
+    items: [
+      { id: 1, text: "alpha" },
+      { id: 2, text: "beta" },
+    ],
+  };
+  const parseSpy = spyOn(JSON, "parse");
+  try {
+    const out = encodeProps(input, "/live/");
+    expect(out.typed).toBe(false);
+    expect(parseSpy).not.toHaveBeenCalled();
+    expect(out.data).toBe('{"constructor":123,"zero":0,"items":[{"id":1,"text":"alpha"},{"id":2,"text":"beta"}]}');
+    expect("u" in out.value).toBe(false);
+    input.items[0]!.text = "changed";
+    expect((out.value.items as { text: string }[])[0]!.text).toBe("alpha");
+  } finally {
+    parseSpy.mockRestore();
+  }
+
+  // 2. Preact 11 VNodes (h, Fragment, jsx, cloneElement) encode as $t:V rather than plain objects.
+  const resolveRef = () => null;
+  const vnodeProps = {
+    b: h("b", { id: "x" }, "bold"),
+    frag: h(Fragment, null, h("span", null, "a")),
+    j: jsx("em", { children: "it" }),
+    c: cloneElement(h("i", null, "c"), { id: "k" }),
+  };
+  const vOut = encodeProps(vnodeProps, "/v", resolveRef);
+  expect(vOut.typed).toBe(true);
+  expect(vOut.hasVNodes).toBe(true);
+  expect(vOut.data).toContain('"$t":"V"');
+  expect((vOut.value.b as { type: string; props: { id: string } }).type).toBe("b");
+  expect((vOut.value.b as { props: { id: string } }).props.id).toBe("x");
+  expect((vOut.value.j as { type: string }).type).toBe("em");
+  expect((vOut.value.c as { props: { id: string } }).props.id).toBe("k");
+
+  // Data that is spread into an element can't pass for one of the codec's own tags.
+  const row = JSON.parse('{"$t":"O","v":{"isAdmin":true,"dangerouslySetInnerHTML":{"__html":"<b>x</b>"}}}');
+  const Part = () => null;
+  const spread = { host: h("div", { ...row, title: "mine" }), part: h(Part, { ...row, isAdmin: false }, h("i", row)) };
+  const sOut = encodeProps(spread, "/s", (type) => (type === Part ? ["part"] : null));
+  const parts = { part: "PART" };
+  const revive = new Function(
+    "s",
+    "c",
+    `const Fragment=0,jsx=(type,props)=>({type,props}),$z=0;${clientPropsReviverV}return $w(JSON.parse(s),c)`,
+  );
+  const inBrowser = revive(sOut.data, parts) as Record<string, { type: string; props: Record<string, any> }>;
+  for (const { host, part } of [decodeProps(sOut.data, parts) as typeof inBrowser, inBrowser]) {
+    expect(host.props).toEqual({ ...row, title: "mine" });
+    expect(part.type).toBe("PART");
+    expect(part.props).toMatchObject({ ...row, isAdmin: false });
+    expect(part.props.children.props).toEqual(row);
+  }
+  expect([...collectVNodeRefKeys(JSON.parse(sOut.data))]).toEqual(["part"]);
+
+  // 3. Own "__proto__" key is dropped (never serialized or applied to prototype, server or browser decoder).
+  const hostile = JSON.parse('{"__proto__":{"admin":true},"ok":1}') as Record<string, unknown>;
+  const hOut = encodeProps(hostile, "/sec");
+  expect(hOut.data).toBe('{"ok":1}');
+  expect(Object.getPrototypeOf(hOut.value)).toBe(Object.prototype);
+  expect((hOut.value as { admin?: unknown }).admin).toBeUndefined();
+  const browserDecode = new Function(`${clientPropsDecoder} return $d;`)() as (s: string) => Record<string, any>;
+  const inElement = '{"$t":"V","v":["b",{"__proto__":{"admin":true},"id":"x"}]}';
+  const text = `{"__proto__":{"admin":true},"ok":{"$t":"D","v":"2026-01-01"},"in":{"__proto__":{"admin":true}}}`;
+  const withElement = text.replace("{", `{"el":${inElement},`);
+  const decoded = [browserDecode(text), revive(withElement, {}), reviveProps(JSON.parse(withElement))];
+  for (const value of decoded.flatMap((props) => [props, props.in, props.el?.props ?? {}])) {
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+    expect(value.admin).toBeUndefined();
+  }
+  expect(decoded.map(({ ok, el }) => [ok, el?.props.id])).toEqual([
+    [new Date("2026-01-01"), undefined],
+    [new Date("2026-01-01"), "x"],
+    [new Date("2026-01-01"), "x"],
+  ]);
+  expect(({} as { admin?: unknown }).admin).toBeUndefined();
+
+  // 4. Exact error paths on circular references and invalid nested values.
+  const cyc: Record<string, unknown> = { x: 1 };
+  cyc.self = cyc;
+  expect(() => encodeProps(cyc, "/p")).toThrow('/p: island prop "self" contains a circular reference');
+  expect(() => encodeProps({ items: [{ fn: () => {} }] }, "/p")).toThrow(
+    '/p: island prop "items[0].fn" must be JSON data',
+  );
+
+  // 5. Typed edge cases round-trip.
+  const neg = encodeProps({ negZero: -0, arr: [1, undefined, 3], $t: "literal" }, "/p");
+  expect(neg.typed).toBe(true);
+  expect(Object.is(neg.value.negZero, -0)).toBe(true);
+  expect(neg.value.arr).toEqual([1, undefined, 3]);
+  expect(neg.value.$t).toBe("literal");
 });

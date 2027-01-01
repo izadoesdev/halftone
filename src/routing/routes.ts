@@ -1,6 +1,5 @@
 import { resolve } from "node:path";
 import type { ComponentType } from "preact";
-import { importUserModule } from "../core/project-state";
 import type { Layout, Page } from "../index";
 import type { Metadata } from "../seo/head";
 import { validateLayoutExports, validatePageFnSignature } from "../site/validate";
@@ -23,12 +22,14 @@ import {
   type ScopeResult,
 } from "./route-page";
 import {
+  diskRouteSource,
   findRoutesDir,
   formatRoutePath,
   relPath,
   scanRouteTree,
   STATUS_FILES,
   type DirectoryNode,
+  type RouteSource,
   type RouteTreeScan,
 } from "./route-scan";
 
@@ -42,12 +43,13 @@ export interface LazyFileRoutes {
 }
 
 export interface CompiledFileRoutes {
-  rootLayout?: Layout;
+  rootLayout?: { component: Layout; file: string };
   pages: Page[];
   endpoints: FileEndpoint[];
   manifest: RouteManifest;
   modeReasons: Map<string, string>;
   lazy?: LazyFileRoutes;
+  /** Missing only for a site without a routes folder. */
   scan?: RouteTreeScan;
 }
 
@@ -67,7 +69,7 @@ async function resolveNodeScope(
   const prevLen = pages.length;
   let currentLayouts = parent.layouts;
   if (node.files.layout) {
-    const mod = await importUserModule<{ default?: unknown; meta?: Metadata }>(node.files.layout);
+    const mod = await out.load<{ default?: unknown; meta?: Metadata }>(node.files.layout);
     const id = relPath(root, node.files.layout);
     validateLayoutExports(mod as Record<string, unknown>, id, HTTP_METHODS);
     if (typeof mod.default !== "function") throw new Error(`Layout "${id}" must default-export a component`);
@@ -93,14 +95,14 @@ async function resolveNodeScope(
     scope.loading = {
       id: relPath(root, node.files.loading),
       file: node.files.loading,
-      component: await loadComponent<ComponentType>(root, node.files.loading, "Loading"),
+      component: await loadComponent<ComponentType>(scan, out, node.files.loading, "Loading"),
     };
   }
   if (node.files.error) {
     scope.error = {
       id: relPath(root, node.files.error),
       file: node.files.error,
-      component: await loadComponent<ComponentType<{ error: Error }>>(root, node.files.error, "Error"),
+      component: await loadComponent<ComponentType<{ error: Error }>>(scan, out, node.files.error, "Error"),
     };
     if (node.isRoot) {
       await compileRootErrorPage(
@@ -117,7 +119,7 @@ async function resolveNodeScope(
     if (node.isRoot) {
       await compileRootErrorPage(scan, out, { file, code, defaultTitle, bareByDefault: false }, currentLayouts);
     } else {
-      scope[field] = { id: relPath(root, file), file, component: await loadComponent(root, file, key) };
+      scope[field] = { id: relPath(root, file), file, component: await loadComponent(scan, out, file, key) };
     }
   }
 
@@ -274,7 +276,7 @@ async function createLazyCompiledRoutes(
     endpoints,
     modeReasons,
     manifest,
-    rootLayout: root.scope.layouts[0]?.component,
+    rootLayout: root.scope.layouts[0],
     scan,
     lazy: {
       remainingCount: () => pendingTemplate.length - compiledNodes.size,
@@ -309,13 +311,15 @@ export async function compileFileRoutes(
     priorityPaths?: ReadonlySet<string>;
     routeScan?: RouteTreeScan;
     treeVersion?: number;
+    source?: RouteSource;
   },
 ): Promise<CompiledFileRoutes> {
   const trailingSlash = options?.trailingSlash ?? true;
   const basePath = options?.basePath ?? "";
   const absRoot = resolve(root);
-  const found = findRoutesDir(absRoot);
-  if (!found) {
+  const found = options?.source ? undefined : findRoutesDir(absRoot);
+  const source = options?.source ?? (found && diskRouteSource(absRoot, found.dir));
+  if (!source) {
     return {
       pages: [],
       endpoints: [],
@@ -324,7 +328,7 @@ export async function compileFileRoutes(
     };
   }
 
-  const scan = scanRouteTree(absRoot, found.dir, {
+  const scan = scanRouteTree(absRoot, source, {
     trailingSlash,
     basePath,
     treeVersion: options?.treeVersion,
@@ -340,6 +344,7 @@ export async function compileFileRoutes(
     claims: [],
     rootErrors: [],
     claimer: createRouteClaimer(),
+    load: source.load,
   };
   const compiler = createNodeCompiler(scan, out);
 
@@ -361,7 +366,8 @@ export async function compileFileRoutes(
     pages,
     endpoints,
     modeReasons: out.modeReasons,
-    rootLayout: (await compiler.getScope(scan.rootNode)).scope.layouts[0]?.component,
+    scan,
+    rootLayout: (await compiler.getScope(scan.rootNode)).scope.layouts[0],
     manifest: { version: 1, basePath, trailingSlash, routes: out.routes, layouts, errorPages: out.errorPages },
   };
 }

@@ -1,35 +1,46 @@
+import { logError, printFew } from "../core/log-error";
+import { SizedCache } from "../core/sized-cache";
+import { writeWarn } from "../core/terminal";
+import { warnAboutValue } from "../core/value-warning";
 import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { hash } from "../core/cache";
 import { timingSafeEqual } from "../core/crypto";
-import { decodeEntities } from "../seo/markdown";
+import { decodeEntities } from "../core/entities";
+import { markPublicResponse, NO_STORE, requireNonNegativeInt, requirePositiveInt } from "../core/http-utils";
 import {
-  fetchPublicUrl,
-  isPrivateIp,
-  matchesRemotePattern,
-  SsrfError,
-  validateRemoteUrl,
-  type DnsLookupRecord,
+  compileAllowedOrigins,
+  fetchAllowedOrigin,
+  OutboundError,
+  type FetchAllowedOriginOptions,
   type FetchLike,
-  type RemotePattern,
-  type SafeFetchOptions,
-} from "../core/ssrf";
+} from "../core/outbound";
+import { markImageLayout } from "../core/image-layout";
+import { safeLocation } from "../core/redirect";
 import {
   createLimiter,
   DEFAULT_MAX_PIXELS,
   encodeImage,
-  probeImage,
+  isQuality,
+  isWidth,
+  MAX_DIMENSION,
+  MAX_QUALITY,
+  srcsetOf,
+  takeAskedSizes,
   type ImageFormat,
-  type ImageLayout,
   type RasterFormat,
 } from "./optimize";
+import { probeForeignImage } from "./safe";
 
-export { isPrivateIp, matchesRemotePattern, type DnsLookupRecord, type FetchLike, type RemotePattern };
+export type { FetchLike };
+
+const REMOTE_PATTERNS_ERROR =
+  "Site.images.remotePatterns is not supported; use remoteOrigins: string[] with exact http(s)://host[:port] origins.";
 
 export type ImageSignParams = { src: string; w: number; q?: number; fmt?: string };
 export type ImageLoader = (params: { src: string; width: number; quality?: number }) => string;
 export type ImageRouteOptions = {
-  remotePatterns?: readonly RemotePattern[];
+  remoteOrigins?: readonly string[];
   loader?: ImageLoader;
   secret?: string;
   widths?: readonly number[] | null;
@@ -37,25 +48,23 @@ export type ImageRouteOptions = {
   formats?: readonly ("avif" | "webp")[];
   maxInputBytes?: number;
   maxPixels?: number;
-  maxRedirects?: number;
   maxConcurrency?: number;
   maxQueue?: number;
   queueTimeoutMs?: number;
-  cacheDir?: string;
   maxMemoryCacheBytes?: number;
   maxDiskCacheBytes?: number;
   minimumCacheTTL?: number;
   timeoutMs?: number;
   fetch?: FetchLike;
-  lookup?: (hostname: string) => Promise<readonly DnsLookupRecord[]>;
 };
 
 export const DEFAULT_IMAGE_WIDTHS = [320, 480, 640, 750, 828, 1080, 1200, 1920, 2048, 3840] as const;
 export const DEFAULT_IMAGE_QUALITIES = [50, 75, 85] as const;
-const MAX_DIMENSION = 8192;
 const MAX_AVIF_WIDTH = 1200;
 const DEFAULT_MAX_QUEUE = 512;
 const DEFAULT_QUEUE_TIMEOUT_MS = 20_000;
+/** A year in seconds. No picture is kept longer, whatever number the other server sends. */
+const LONGEST_TTL = 31_536_000;
 const OUTPUT_FORMATS = new Set<ImageFormat>(["webp", "avif", "png", "jpeg"]);
 const MIME_TYPES: Record<RasterFormat, string> = {
   webp: "image/webp",
@@ -64,13 +73,14 @@ const MIME_TYPES: Record<RasterFormat, string> = {
   jpeg: "image/jpeg",
   gif: "image/gif",
 };
-const IMAGE_ACCEPT = "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
+const INSTEAD_OF_REFUSED =
+  "Use an address that answers with WebP, JPEG or PNG, or a plain <img>, which loads it from there.";
+const IMAGE_ACCEPT = "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8";
 
 function hmacDigest(params: ImageSignParams, secret: string): Buffer {
   if (secret.length < 16) throw new Error("Image secret must be at least 16 characters");
-  const validW = Number.isSafeInteger(params.w) && params.w >= 1 && params.w <= MAX_DIMENSION;
-  const validQ = params.q === undefined || (Number.isSafeInteger(params.q) && params.q >= 1 && params.q <= 100);
-  if (!params.src || !validW || !validQ) throw new Error("Invalid image sign params");
+  const validQ = params.q === undefined || isQuality(params.q);
+  if (!params.src || !isWidth(params.w) || !validQ) throw new Error("Invalid image sign params");
   const payload = JSON.stringify([params.src, params.w, params.q ?? null, params.fmt ?? null]);
   return new Bun.CryptoHasher("sha256", secret).update(payload).digest();
 }
@@ -87,14 +97,14 @@ function parseParams(sp: URLSearchParams) {
   const src = sp.get("src");
   const wRaw = sp.get("w");
   const qRaw = sp.get("q");
-  if (!src || !wRaw || !/^\d+$/.test(wRaw)) return null;
+  if (!src || !wRaw || !/^[1-9]\d*$/.test(wRaw)) return null;
   const w = Number(wRaw);
-  if (!Number.isSafeInteger(w) || w < 1 || w > MAX_DIMENSION) return null;
+  if (!isWidth(w)) return null;
   let q: number | undefined;
   if (qRaw !== null) {
-    if (!/^\d+$/.test(qRaw)) return null;
+    if (!/^[1-9]\d*$/.test(qRaw)) return null;
     q = Number(qRaw);
-    if (q < 1 || q > 100) return null;
+    if (!isQuality(q)) return null;
   }
   return { src, w, q, fmt: sp.get("fmt") ?? undefined, sig: sp.get("sig") };
 }
@@ -121,52 +131,112 @@ export function verifyImageSignature(
   }
 }
 
+type Accepted = readonly number[] | null;
+
+/** What the route takes, smallest first, or null for any. Each address that is written into a page keeps to it. */
+function acceptedBy({ secret, widths, qualities }: ImageRouteOptions): { widths: Accepted; qualities: Accepted } {
+  const listOf = (own: Accepted | undefined, standard: readonly number[], name: string, max: number): Accepted => {
+    // A signed address is one that the site made, so it knows what it asks for.
+    const list = own === undefined && secret === undefined ? standard : own;
+    return list?.map((n) => requirePositiveInt(n, name, max)).sort((a, b) => a - b) ?? null;
+  };
+  return {
+    widths: listOf(widths, DEFAULT_IMAGE_WIDTHS, "widths[]", MAX_DIMENSION),
+    qualities: listOf(qualities, DEFAULT_IMAGE_QUALITIES, "qualities[]", MAX_QUALITY),
+  };
+}
+
+/** The smallest that is enough, or else the largest. */
+const closest = (wanted: number, accepted: Accepted): number =>
+  accepted?.find((n) => n >= wanted) ?? accepted?.at(-1) ?? wanted;
+
+/**
+ * Returns what is wrong with the image, since its address and size can come from data. One from an origin that the site
+ * doesn't allow loses its address, so that nobody's browser asks that host.
+ */
 export function rewriteRemoteImage(
   el: HTMLRewriterTypes.Element,
   config: ImageRouteOptions | undefined,
   basePath: string,
   extraTags: string[],
-) {
-  const src = decodeEntities(el.getAttribute("src")!);
-  if (
-    /^(?:https?:)?\/\//i.test(src) &&
-    !(Number(el.getAttribute("width")) > 0 && Number(el.getAttribute("height")) > 0)
-  ) {
-    throw new Error(`<Image src="${src}">: remote images require positive width and height.`);
-  }
-  const extra = el.getAttribute("data-widths") ?? "";
-  const layout = el.getAttribute("data-layout") as ImageLayout | null;
-  const qualityAttr = el.getAttribute("data-quality");
-  const quality = qualityAttr ? Number(qualityAttr) : undefined;
-  for (const attr of ["data-remote", "data-widths", "data-layout", "data-placeholder", "data-quality"]) {
-    el.removeAttribute(attr);
-  }
+): string | undefined {
+  const rawSrc = decodeEntities(el.getAttribute("src") ?? "");
+  const src = rawSrc.startsWith("//") ? `https:${rawSrc}` : rawSrc;
+  const hasSize = Number(el.getAttribute("width")) > 0 && Number(el.getAttribute("height")) > 0;
+  const sizeProblem =
+    hasSize || !/^https?:\/\//i.test(src)
+      ? undefined
+      : `<Image src="${rawSrc}"> needs a positive width and height, or the page jumps while it loads.`;
+  const { asked, problem: limitProblem } = takeAskedSizes(el, rawSrc);
+  const { layout } = asked;
+  el.removeAttribute("data-remote");
+  markImageLayout(el, layout);
   const high = el.getAttribute("fetchpriority") === "high";
   if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
   if (!el.hasAttribute("decoding")) el.setAttribute("decoding", high ? "auto" : "async");
-  if (!config) return;
-  const hasMatch = Boolean(config.remotePatterns?.length) && matchesRemotePattern(new URL(src), config.remotePatterns!);
-  if (!config.loader && !hasMatch) throw new Error(`Remote image ${src} is not allowed by site.images.remotePatterns`);
+  const percentProblem = /^\/[^?#]*%(?![\da-f]{2})/i.test(src)
+    ? `<Image src="${rawSrc}"> names no file of this site. In an address "%" is written "%25".`
+    : undefined;
+  if (!config) return percentProblem ?? sizeProblem;
+  if ((config as Record<string, unknown>).remotePatterns !== undefined) {
+    throw new Error(REMOTE_PATTERNS_ERROR);
+  }
+  // The renderer takes away an address that would run as code, and a loader would make one of this page out of nothing.
+  if (!src.trim()) {
+    el.removeAttribute("src");
+    return "An <Image> is shown without its picture, because its address is empty or isn't one of a picture.";
+  }
+  const parsedUrl = URL.parse(src);
+  if (!config.loader) {
+    const allowed = compileAllowedOrigins(config.remoteOrigins ?? [], "Site.images.remoteOrigins");
+    const hasMatch = Boolean(
+      parsedUrl &&
+        (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") &&
+        !parsedUrl.username &&
+        !parsedUrl.password &&
+        allowed.has(parsedUrl.origin),
+    );
+    if (!hasMatch) {
+      el.removeAttribute("src");
+      if (percentProblem) return percentProblem;
+      const fix = /^https?:$/.test(parsedUrl?.protocol ?? "")
+        ? ` Allow ${parsedUrl!.origin} in Site.images.remoteOrigins.`
+        : "";
+      return `<Image src="${rawSrc}"> is shown without its picture, because its origin isn't allowed.${fix}`;
+    }
+  }
 
   const endpoint = basePath + "/_bloodjet/image";
-  const width = Number(el.getAttribute("width")) || 0;
+  const width = Math.max(0, Number(el.getAttribute("width")) || 0);
+  // Another service has sizes of its own, and only the loader knows them.
+  const accepted = config.loader ? { widths: null, qualities: null } : acceptedBy(config);
   const pool = config.widths ?? DEFAULT_IMAGE_WIDTHS;
-  let requested: number[];
-  if (extra) requested = extra.trim().split(/\s+/).map(Number);
-  else if (width && layout !== "full-width") {
-    requested = pool.filter((w) => (layout === "fixed" ? w === width || w === width * 2 : w <= width * 2));
-  } else requested = [...pool];
-  const widths = [...new Set(requested.length ? requested : [pool[0] ?? (width || 640)])].sort((a, b) => a - b);
+  let requested: readonly number[] = asked.widths;
+  if (!requested.length) {
+    if (!width || layout === "full-width") requested = pool;
+    else if (layout === "fixed") requested = [width, width * 2];
+    else requested = pool.filter((w) => w <= width * 2);
+  }
+  if (!requested.length) requested = [pool[0] ?? (width || 640)];
+  const sizeOf = (w: number) => closest(Math.min(Math.ceil(w), MAX_DIMENSION), accepted.widths);
+  const widths = [...new Set(requested.map(sizeOf))].sort((a, b) => a - b);
+  const quality = asked.quality && closest(asked.quality, accepted.qualities);
 
   const urlFor = (w: number) => {
-    if (config.loader) return config.loader({ src, width: w, quality });
+    if (config.loader) return config.loader({ src, width: w, quality }).trim().replace(/^\/\//, "https://");
     if (config.secret) return signImageUrl({ src, w, q: quality }, config.secret, endpoint);
     const qs = new URLSearchParams({ src, w: String(w) });
     if (quality !== undefined) qs.set("q", String(quality));
     return `${endpoint}?${qs}`;
   };
-  const primary = Bun.escapeHTML(urlFor(widths[widths.length - 1]!));
-  const srcset = Bun.escapeHTML(widths.map((w) => `${urlFor(w)} ${w}w`).join(","));
+  // A loader puts the address from data into its own, so what it returns is read like one from data.
+  const addresses = widths.map((w) => safeLocation(urlFor(w))!);
+  if (!addresses.every(Boolean)) {
+    el.removeAttribute("src");
+    return `<Image src="${rawSrc}"> is shown without its picture, because Site.images.loader returned no path or http(s) address.`;
+  }
+  const primary = Bun.escapeHTML(addresses.at(-1)!);
+  const srcset = Bun.escapeHTML(srcsetOf(widths.map((w, index) => [w, addresses[index]!])));
   const rawSizes = el.getAttribute("sizes");
   let fallback = "100vw";
   if (layout === "fixed" && width) fallback = `${width}px`;
@@ -182,52 +252,14 @@ export function rewriteRemoteImage(
       ` href="${primary}" imagesrcset="${srcset}" imagesizes="${sizes}">`;
     if (!extraTags.includes(preload)) extraTags.push(preload);
   }
+  const formatProblem =
+    !config.loader &&
+    /\.avif$/i.test(parsedUrl?.pathname ?? "") &&
+    `<Image src="${rawSrc}"> isn't shown, because AVIF from another server isn't taken. ${INSTEAD_OF_REFUSED}`;
+  return [sizeProblem, limitProblem, formatProblem].filter(Boolean).join(" ");
 }
 
 type CacheEntry = { bytes: Uint8Array; type: string; etag: string; ttl: number; exp: number; isPrivate?: boolean };
-
-function createByteLru<T>(maxBytes: number, sizeOf: (value: T) => number) {
-  const map = new Map<string, T>();
-  let usedBytes = 0;
-  return {
-    get(key: string): T | undefined {
-      const value = map.get(key);
-      if (value === undefined) return undefined;
-      map.delete(key);
-      map.set(key, value);
-      return value;
-    },
-    delete(key: string) {
-      const prev = map.get(key);
-      if (prev === undefined) return;
-      usedBytes -= sizeOf(prev);
-      map.delete(key);
-    },
-    set(key: string, value: T, keepOne = false): string[] {
-      const size = sizeOf(value);
-      const prev = map.get(key);
-      if (prev !== undefined) {
-        usedBytes -= sizeOf(prev);
-        map.delete(key);
-      }
-      if (size > maxBytes) return [];
-      map.set(key, value);
-      usedBytes += size;
-      const evicted: string[] = [];
-      const minSize = keepOne ? 1 : 0;
-      while (usedBytes > maxBytes && map.size > minSize) {
-        const oldest = map.keys().next().value!;
-        usedBytes -= sizeOf(map.get(oldest)!);
-        map.delete(oldest);
-        evicted.push(oldest);
-      }
-      return evicted;
-    },
-    addExternal(bytes: number) {
-      usedBytes += bytes;
-    },
-  };
-}
 
 function isLiveTemp(name: string, activeTemps: ReadonlySet<string>): boolean {
   if (activeTemps.has(name)) return true;
@@ -249,9 +281,10 @@ async function readDiskEntry(dir: string, key: string, now: number): Promise<Cac
     if (nl < 4) return null;
     const [type, etag, ttlStr, expStr] = new TextDecoder().decode(raw.subarray(0, nl)).split("\t");
     const bytes = raw.subarray(nl + 1);
+    const ttl = Number(ttlStr);
     const exp = Number(expStr);
-    if (!type || !etag || now > exp || hash(bytes) !== etag) return null;
-    return { bytes, type, etag, ttl: Number(ttlStr), exp };
+    if (!type || !etag || !(ttl <= LONGEST_TTL && now <= exp) || hash(bytes) !== etag) return null;
+    return { bytes, type, etag, ttl, exp };
   } catch {
     // Cache miss or unreadable disk entry: fall through to origin fetch.
     return null;
@@ -260,11 +293,7 @@ async function readDiskEntry(dir: string, key: string, now: number): Promise<Cac
 
 const removeQuietly = (path: string) => rm(path, { force: true }).catch(() => {});
 
-async function initDiskCache(
-  dir: string,
-  disk: ReturnType<typeof createByteLru<number>>,
-  activeTemps: ReadonlySet<string>,
-) {
+async function initDiskCache(dir: string, disk: SizedCache<number>, activeTemps: ReadonlySet<string>) {
   await mkdir(dir, { recursive: true });
   const names = await readdir(dir).catch(() => [] as string[]);
   const found: { name: string; size: number; mtime: number }[] = [];
@@ -272,7 +301,6 @@ async function initDiskCache(
     const full = join(dir, name);
     if (name.endsWith(".tmp")) {
       if (!isLiveTemp(name, activeTemps)) await removeQuietly(full);
-      else disk.addExternal((await stat(full).catch(() => null))?.size ?? 0);
       continue;
     }
     const info = await stat(full).catch(() => null);
@@ -280,13 +308,13 @@ async function initDiskCache(
   }
   found.sort((a, b) => a.mtime - b.mtime);
   for (const item of found) {
-    for (const evicted of disk.set(item.name, item.size, true)) await removeQuietly(join(dir, evicted));
+    for (const evicted of disk.set(item.name, item.size, item.size)) await removeQuietly(join(dir, evicted.key));
   }
 }
 
 function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes = 128 * 1024 * 1024) {
-  const mem = createByteLru<CacheEntry>(maxMemBytes, (entry) => entry.bytes.byteLength);
-  const disk = createByteLru<number>(maxDiskBytes, (size) => size);
+  const mem = new SizedCache<CacheEntry>(maxMemBytes);
+  const disk = new SizedCache<number>(maxDiskBytes);
   const activeTemps = new Set<string>();
   let diskReady: Promise<void> | null = null;
   let warnedDisk = false;
@@ -308,7 +336,7 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
       if (!dir || maxDiskBytes <= 0) return null;
       const entry = await readDiskEntry(dir, key, now);
       if (entry) {
-        mem.set(key, entry);
+        mem.set(key, entry, entry.bytes.byteLength);
         disk.get(key);
       }
       return entry;
@@ -316,7 +344,7 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
 
     async set(key: string, entry: CacheEntry) {
       if (entry.isPrivate) return;
-      mem.set(key, entry);
+      mem.set(key, entry, entry.bytes.byteLength);
       if (!dir || maxDiskBytes <= 0 || entry.bytes.byteLength > maxDiskBytes) return;
       const tmpName = `${key}.p${process.pid}.${Bun.randomUUIDv7()}.tmp`;
       const tmpPath = join(dir, tmpName);
@@ -327,13 +355,15 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
         const out = Buffer.concat([head, entry.bytes]);
         await Bun.write(tmpPath, out);
         await rename(tmpPath, join(dir, key));
-        for (const evicted of disk.set(key, out.byteLength, true)) await removeQuietly(join(dir, evicted));
+        for (const evicted of disk.set(key, out.byteLength, out.byteLength)) {
+          await removeQuietly(join(dir, evicted.key));
+        }
       } catch (error) {
         await removeQuietly(tmpPath);
         if (!warnedDisk) {
           warnedDisk = true;
           const detail = error instanceof Error ? error.message : String(error);
-          console.warn(`[bloodjet/images] Disk cache unavailable (${dir}): ${detail}`);
+          logError(detail, `[bloodjet/images] Disk cache unavailable (${dir})`, writeWarn);
         }
       } finally {
         activeTemps.delete(tmpName);
@@ -345,62 +375,90 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
 function errorResponse(status: number, message: string, extra?: Record<string, string>) {
   return new Response(message, {
     status,
-    headers: {
-      "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-      ...extra,
-    },
+    headers: { "Content-Type": "text/plain; charset=utf-8", ...extra },
   });
 }
 
 function overloadResponse(req: Request, target: URL): Response {
-  const isDoc = req.headers.get("sec-fetch-dest")?.toLowerCase() === "document";
+  // Nobody has looked at what is there, so only an <img> may be sent to it. A link could lead to a page of others.
+  const isForImage = req.headers.get("sec-fetch-dest") === "image";
   const isSvg = /\.svg$/i.test(target.pathname);
-  if (req.method === "GET" && !isDoc && !isSvg) {
+  if (req.method === "GET" && isForImage && !isSvg) {
     return new Response(null, {
       status: 302,
-      headers: {
-        Location: target.toString(),
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-        "X-Bloodjet-Image-Fallback": "overload",
-      },
+      // It holds only while the server is busy, and only for an <img>.
+      headers: { ...NO_STORE, Location: target.toString(), "X-Bloodjet-Image-Fallback": "overload" },
     });
   }
   return errorResponse(503, "Image optimizer busy", { "Retry-After": "2" });
 }
 
 function respondImage(req: Request, entry: CacheEntry, state: "HIT" | "MISS", negotiated: boolean): Response {
-  const tag = `"${entry.etag}"`;
-  const cacheControl = entry.isPrivate
-    ? "private, no-store"
-    : `public, max-age=${entry.ttl}, stale-while-revalidate=604800`;
   const headers: Record<string, string> = {
     "Content-Type": entry.type,
-    "Cache-Control": cacheControl,
+    "Cache-Control": entry.isPrivate
+      ? "private, no-store"
+      : `public, max-age=${entry.ttl}, stale-while-revalidate=604800`,
     "Content-Disposition": "inline",
     "Content-Security-Policy": "default-src 'none'; sandbox",
     "X-Content-Type-Options": "nosniff",
-    ETag: tag,
     "X-Bloodjet-Image-Cache": state,
   };
   if (negotiated) headers.Vary = "Accept";
-  const ifNoneMatch = req.headers.get("if-none-match");
-  if (
-    ifNoneMatch &&
-    (ifNoneMatch === "*" || ifNoneMatch.split(",").some((t) => t.trim() === tag || t.trim() === `W/${tag}`))
-  ) {
-    return new Response(null, { status: 304, headers });
+  if (!entry.isPrivate) {
+    const tag = `"${entry.etag}"`;
+    headers.ETag = tag;
+    const ifNoneMatch = req.headers.get("if-none-match");
+    if (
+      ifNoneMatch &&
+      (ifNoneMatch === "*" || ifNoneMatch.split(",").some((t) => t.trim() === tag || t.trim() === `W/${tag}`))
+    ) {
+      return markPublicResponse(new Response(null, { status: 304, headers }));
+    }
   }
   headers["Content-Length"] = String(entry.bytes.byteLength);
-  return new Response(req.method === "HEAD" ? null : new Uint8Array(entry.bytes), { status: 200, headers });
+  const res = new Response(req.method === "HEAD" ? null : new Uint8Array(entry.bytes), { status: 200, headers });
+  return entry.isPrivate ? res : markPublicResponse(res);
+}
+
+function cachingIn(headers: Headers, header: string): Map<string, string> {
+  const directives = new Map<string, string>();
+  for (const directive of (headers.get(header) ?? "").toLowerCase().split(",")) {
+    const [name = "", value = ""] = directive.split("=", 2);
+    directives.set(name.trim(), value.trim().replaceAll('"', ""));
+  }
+  return directives;
+}
+
+/**
+ * The seconds for which the other server lets everybody share its picture, or undefined when nobody may keep it. A plain
+ * `max-age=0` is no such word, as in Next.js: many servers say that about every file.
+ */
+function sharedSeconds(headers: Headers): number | undefined {
+  const caching = cachingIn(headers, "cache-control");
+  // These are only for a cache that many share, and this is one. So a plain `max-age` in them is about us.
+  const forShared = [cachingIn(headers, "cdn-cache-control"), cachingIn(headers, "surrogate-control")];
+  const isZero = (seconds = "") => /^0+$/.test(seconds);
+  const mayKeep =
+    !forShared.some((said) => isZero(said.get("s-maxage") ?? said.get("max-age"))) &&
+    !isZero(caching.get("s-maxage")) &&
+    ![caching, ...forShared].some((said) => said.has("no-store") || said.has("no-cache") || said.has("private"));
+  if (!mayKeep || headers.get("vary")?.includes("*")) return undefined;
+  const seconds = caching.get("s-maxage") ?? caching.get("max-age") ?? "";
+  return /^\d+$/.test(seconds) ? Number(seconds) : 0;
+}
+
+const printFailed = printFew("of images");
+/** Without the address, which a visitor chooses. A refusal, such as of a file that is too large, is no failure. */
+function logFailedImage(error: unknown, origin: string): void {
+  if (error instanceof OutboundError && error.status < 500 && error.status !== 422) return;
+  printFailed(() => logError(error, `[bloodjet/images] An image from ${origin} could not be optimized`));
 }
 
 async function optimizeRemoteImage(
   target: URL,
-  fetchOpts: SafeFetchOptions,
-  records: readonly DnsLookupRecord[] | null,
+  allowedOrigins: ReadonlySet<string>,
+  fetchOpts: FetchAllowedOriginOptions,
   width: number,
   wanted: ImageFormat,
   explicitQuality: number | undefined,
@@ -408,13 +466,12 @@ async function optimizeRemoteImage(
   maxPixels: number,
   minTtl: number,
 ): Promise<CacheEntry> {
-  const { bytes: sourceBytes, cacheControl } = await fetchPublicUrl(target, fetchOpts, records);
-  if (!sourceBytes.byteLength) throw new SsrfError(415, "Empty image");
+  const { bytes: sourceBytes, headers } = await fetchAllowedOrigin(target, allowedOrigins, fetchOpts);
+  if (!sourceBytes.byteLength) throw new OutboundError(415, "Empty image");
   let outBytes: Uint8Array;
   let outFmt: RasterFormat = wanted;
   try {
-    const info = probeImage(sourceBytes, maxPixels);
-    if (!info) throw new SsrfError(415, "Unsupported media type");
+    const info = await probeForeignImage(sourceBytes, maxPixels);
     if (info.animated) {
       outBytes = sourceBytes;
       outFmt = info.format;
@@ -425,18 +482,17 @@ async function optimizeRemoteImage(
         outFmt = "webp";
         encoded = await encodeImage(sourceBytes, { width, format: "webp", quality: explicitQuality ?? 75, maxPixels });
       }
-      if (!encoded) throw new SsrfError(501, "Encoder unavailable");
+      if (!encoded) throw new OutboundError(501, "Encoder unavailable");
       outBytes = encoded;
     }
   } catch (error: unknown) {
-    if (error instanceof SsrfError) throw error;
+    if (error instanceof OutboundError) throw error;
     const tooBig = error instanceof Error && "code" in error && error.code === "ERR_IMAGE_TOO_MANY_PIXELS";
-    throw new SsrfError(tooBig ? 413 : 422, "Invalid image");
+    throw new OutboundError(tooBig ? 413 : 422, "Invalid image", undefined, error);
   }
-  const lowerCacheControl = cacheControl?.toLowerCase() ?? "";
-  const isPrivate = lowerCacheControl.includes("no-store") || lowerCacheControl.includes("private");
-  const maxAge = Number(/(?:s-maxage|max-age)\s*=\s*(\d+)/.exec(lowerCacheControl)?.[1] ?? 0);
-  const ttl = isPrivate ? 0 : Math.max(minTtl, maxAge);
+  const seconds = sharedSeconds(headers);
+  const isPrivate = seconds === undefined;
+  const ttl = isPrivate ? 0 : Math.min(Math.max(minTtl, seconds), LONGEST_TTL);
   return {
     bytes: outBytes,
     type: MIME_TYPES[outFmt],
@@ -447,39 +503,61 @@ async function optimizeRemoteImage(
   };
 }
 
-export function createImageRoute(opts: ImageRouteOptions): (request: Request) => Promise<Response> {
-  if (!opts.remotePatterns?.length) throw new Error("createImageRoute requires remotePatterns");
+type InflightEntry = { promise: Promise<CacheEntry>; waiters: number; controller: AbortController };
+
+async function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) throw Object.assign(new Error("Client aborted"), { code: "ABORT" });
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(Object.assign(new Error("Client aborted"), { code: "ABORT" }));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export function createImageRoute(opts: ImageRouteOptions, cacheDir?: string): (request: Request) => Promise<Response> {
+  if ((opts as Record<string, unknown>).remotePatterns !== undefined) {
+    throw new Error(REMOTE_PATTERNS_ERROR);
+  }
+  if (!opts.remoteOrigins?.length) {
+    throw new Error("createImageRoute requires remoteOrigins: string[] with exact http(s)://host[:port] origins.");
+  }
+  const allowedOrigins = compileAllowedOrigins(opts.remoteOrigins, "images.remoteOrigins");
   if (opts.secret !== undefined && opts.secret.length < 16) {
     throw new Error("Image secret must be at least 16 characters");
   }
 
-  const maxPixels = opts.maxPixels ?? DEFAULT_MAX_PIXELS;
-  const minTtl = opts.minimumCacheTTL ?? 14_400;
+  const maxPixels = requirePositiveInt(opts.maxPixels ?? DEFAULT_MAX_PIXELS, "maxPixels");
+  const minTtl = requireNonNegativeInt(opts.minimumCacheTTL ?? 14_400, "minimumCacheTTL");
   const allowAvif = opts.formats?.includes("avif") ?? false;
-  const allowedW = opts.widths === null ? null : new Set(opts.widths ?? (opts.secret ? null : DEFAULT_IMAGE_WIDTHS));
-  const allowedQ =
-    opts.qualities === null ? null : new Set(opts.qualities ?? (opts.secret ? null : DEFAULT_IMAGE_QUALITIES));
+  const accepted = acceptedBy(opts);
   const cpus = navigator.hardwareConcurrency || 4;
-  const maxConcurrency = opts.maxConcurrency ?? Math.max(4, Math.min(cpus * 2, 8));
-  const maxQueue = opts.maxQueue ?? DEFAULT_MAX_QUEUE;
-  const queueTimeoutMs = opts.queueTimeoutMs ?? DEFAULT_QUEUE_TIMEOUT_MS;
+  const maxConcurrency = requirePositiveInt(
+    opts.maxConcurrency ?? Math.max(4, Math.min(cpus * 2, 8)),
+    "maxConcurrency",
+  );
+  const maxQueue = requireNonNegativeInt(opts.maxQueue ?? DEFAULT_MAX_QUEUE, "maxQueue");
+  const queueTimeoutMs = requirePositiveInt(opts.queueTimeoutMs ?? DEFAULT_QUEUE_TIMEOUT_MS, "queueTimeoutMs");
   const runBounded = createLimiter(maxConcurrency, maxQueue, () => {
-    throw new SsrfError(503, "Image optimizer busy");
+    throw new OutboundError(503, "Image optimizer busy");
   });
   const cache = createDiskMemoryCache(
-    opts.maxMemoryCacheBytes ?? 32 * 1024 * 1024,
-    opts.cacheDir,
-    opts.maxDiskCacheBytes ?? 128 * 1024 * 1024,
+    requireNonNegativeInt(opts.maxMemoryCacheBytes ?? 32 * 1024 * 1024, "maxMemoryCacheBytes"),
+    cacheDir,
+    requireNonNegativeInt(opts.maxDiskCacheBytes ?? 128 * 1024 * 1024, "maxDiskCacheBytes"),
   );
-  const inflight = new Map<string, Promise<CacheEntry>>();
-  const fetchOpts: SafeFetchOptions = {
-    remotePatterns: opts.remotePatterns,
-    maxBytes: opts.maxInputBytes ?? 10 * 1024 * 1024,
-    maxRedirects: opts.maxRedirects ?? 3,
-    timeoutMs: opts.timeoutMs ?? 10_000,
-    accept: IMAGE_ACCEPT,
+  const inflight = new Map<string, InflightEntry>();
+  const fetchOpts: FetchAllowedOriginOptions = {
+    maxBytes: requirePositiveInt(opts.maxInputBytes ?? 10 * 1024 * 1024, "maxInputBytes"),
+    timeoutMs: requirePositiveInt(opts.timeoutMs ?? 10_000, "timeoutMs"),
+    headers: { Accept: IMAGE_ACCEPT },
     fetch: opts.fetch,
-    lookup: opts.lookup,
   };
 
   return async function handle(req: Request): Promise<Response> {
@@ -488,7 +566,9 @@ export function createImageRoute(opts: ImageRouteOptions): (request: Request) =>
     }
     const parsed = parseParams(new URL(req.url).searchParams);
     if (!parsed) return errorResponse(400, "Invalid image parameters");
-    if (parsed.q !== undefined && allowedQ && !allowedQ.has(parsed.q)) return errorResponse(400, "Disallowed quality");
+    if (parsed.q !== undefined && accepted.qualities?.includes(parsed.q) === false) {
+      return errorResponse(400, "Disallowed quality");
+    }
     if (parsed.fmt !== undefined && !OUTPUT_FORMATS.has(parsed.fmt as ImageFormat)) {
       return errorResponse(400, "Unsupported format");
     }
@@ -497,37 +577,51 @@ export function createImageRoute(opts: ImageRouteOptions): (request: Request) =>
       const ok = parsed.sig && verifyImageSignature({ ...parsed, fmt: explicitFmt, sig: parsed.sig }, opts.secret);
       if (!ok) return errorResponse(403, "Invalid signature");
     }
-    if (allowedW && !allowedW.has(parsed.w)) return errorResponse(400, "Disallowed width");
-
-    const target = URL.parse(parsed.src);
-    if (!target) return errorResponse(400, "Invalid src URL");
-    let records: readonly DnsLookupRecord[] | null;
-    try {
-      records = await validateRemoteUrl(target, fetchOpts);
-    } catch (error) {
-      return error instanceof SsrfError ? errorResponse(error.status, error.message) : errorResponse(500, "Error");
+    if (accepted.widths?.includes(parsed.w) === false) return errorResponse(400, "Disallowed width");
+    const canBeAvif = allowAvif && parsed.w <= MAX_AVIF_WIDTH;
+    // AVIF takes long to make. A signed address is one that the site made, so it knows what it asks for.
+    if (explicitFmt === "avif" && !canBeAvif && opts.secret === undefined) {
+      return errorResponse(400, "AVIF is not available for this image");
     }
 
+    const target = URL.parse(parsed.src);
+    if (
+      !target ||
+      (target.protocol !== "http:" && target.protocol !== "https:") ||
+      target.username ||
+      target.password
+    ) {
+      return errorResponse(400, "Invalid src URL");
+    }
+    if (!allowedOrigins.has(target.origin)) {
+      return errorResponse(403, "Origin not allowed");
+    }
+    // It names the same image, and each other one would be fetched and kept again.
+    target.hash = "";
+
     const negotiated = explicitFmt === undefined;
-    const acceptsAvif =
-      allowAvif && parsed.w <= MAX_AVIF_WIDTH && !!req.headers.get("accept")?.toLowerCase().includes("image/avif");
+    const acceptsAvif = canBeAvif && !!req.headers.get("accept")?.toLowerCase().includes("image/avif");
     const wanted: ImageFormat = explicitFmt ?? (acceptsAvif ? "avif" : "webp");
     const quality = parsed.q ?? (wanted === "avif" ? 50 : 75);
-    const cacheKey = hash(`${target}:${parsed.w}:${quality}:${wanted}`);
+    // Visitors choose the address, and could find two with the same short hash: one would then show the other's image.
+    const cacheKey = Bun.CryptoHasher.hash("sha256", `${target}:${parsed.w}:${quality}:${wanted}`, "hex");
 
     const cached = await cache.get(cacheKey);
     if (cached) return respondImage(req, cached, "HIT", negotiated);
+    if (req.signal.aborted) return errorResponse(499, "Client closed request");
 
+    let shared: InflightEntry | undefined;
     try {
-      const existing = inflight.get(cacheKey);
-      const entry = await (existing ??
-        inflight.getOrInsertComputed(cacheKey, () =>
-          runBounded(
-            async () => {
+      shared = inflight.get(cacheKey);
+      if (!shared) {
+        const controller = new AbortController();
+        const promise = runBounded(
+          async () => {
+            try {
               const built = await optimizeRemoteImage(
                 target,
+                allowedOrigins,
                 fetchOpts,
-                records,
                 parsed.w,
                 wanted,
                 parsed.q,
@@ -537,19 +631,34 @@ export function createImageRoute(opts: ImageRouteOptions): (request: Request) =>
               );
               await cache.set(cacheKey, built);
               return built;
-            },
-            { signal: req.signal, timeoutMs: queueTimeoutMs },
-          ).finally(() => inflight.delete(cacheKey)),
-        ));
+            } catch (error) {
+              logFailedImage(error, target.origin);
+              throw error;
+            }
+          },
+          { signal: controller.signal, timeoutMs: queueTimeoutMs },
+        ).finally(() => inflight.delete(cacheKey));
+        void promise.catch(() => {});
+        shared = { promise, waiters: 0, controller };
+        inflight.set(cacheKey, shared);
+      }
+      shared.waiters++;
+      const entry = await awaitWithSignal(shared.promise, req.signal);
       return respondImage(req, entry, "MISS", negotiated);
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "ABORT") {
         return errorResponse(499, "Client closed request");
       }
-      if (error instanceof SsrfError) {
+      if (error instanceof OutboundError) {
+        if (error.status === 415) {
+          const what = `An image from ${target.origin} isn't shown: ${error.message}.`;
+          warnAboutValue(`${what} ${INSTEAD_OF_REFUSED} (Shown once for each host.)`, what);
+        }
         return error.status === 503 ? overloadResponse(req, target) : errorResponse(error.status, error.message);
       }
       return errorResponse(502, "Image optimization failed");
+    } finally {
+      if (shared && --shared.waiters === 0) shared.controller.abort();
     }
   };
 }

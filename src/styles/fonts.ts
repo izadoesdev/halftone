@@ -1,7 +1,10 @@
 import { mkdir, rename } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
-import { brotliDecompressSync } from "node:zlib";
 import { hash } from "../core/cache";
+import { type FetchLike, fetchAllowedOrigin, type OutboundError } from "../core/outbound";
+import { fileAt } from "../core/site-files";
+import { assertClientCssAsset } from "../site/client-files";
+import { closestWeight, readOpenTypeTables, readTag4, readWidthChanges, viewOf } from "./font-file";
 
 export type FontDisplay = "auto" | "block" | "swap" | "fallback" | "optional";
 export type FontStyle = "normal" | "italic" | "oblique";
@@ -78,7 +81,7 @@ export interface ResolveFontOptions {
   publicPrefix?: string;
   localPrefix?: string;
   cacheDir?: string;
-  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  fetch?: FetchLike;
   offline?: boolean;
 }
 
@@ -113,16 +116,30 @@ interface FontFaceEntry {
   bytes: Uint8Array;
 }
 
-interface ParsedCssBlock {
+interface GoogleFontFace {
   subset?: string;
-  weight: string;
-  style: string;
-  block: string;
-  urls: string[];
+  url: string;
+  format: string;
+  fields: Map<string, string>;
 }
+
+const GOOGLE_FONT_ORIGINS = new Set(["https://fonts.googleapis.com", "https://fonts.gstatic.com"]);
+const GOOGLE_FONT_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Every field Google's font CSS uses, and the only text from it that reaches a page. Anything else stops the build. */
+const GOOGLE_FONT_FIELDS = new Map([
+  ["font-family", /^'[^'\\]+'$/],
+  ["font-style", /^(?:normal|italic|oblique(?: -?[\d.]+deg){0,2})$/],
+  ["font-weight", /^[\d.]+(?: [\d.]+)?$/],
+  ["font-stretch", /^[\d.]+%(?: [\d.]+%)?$/],
+  ["font-display", /^(?:auto|block|swap|fallback|optional)$/],
+  ["src", /^url\(https:\/\/fonts\.gstatic\.com\/[\w./?=&%-]+\) format\('(?:woff2|woff|truetype|opentype)'\)$/],
+  ["unicode-range", /^[U+\dA-F?, -]+$/i],
+]);
 
 interface SystemFallbackSpec {
   ratio: number;
+  boldRatio: number;
   locals: readonly string[];
   generics: readonly string[];
 }
@@ -144,16 +161,19 @@ const GENERIC_FAMILY_RE =
 const SYSTEM_FALLBACKS: Record<SystemFallback, SystemFallbackSpec> = {
   Arial: {
     ratio: 904 / 2048,
+    boldRatio: 979 / 2048,
     locals: ["Arial", "Liberation Sans", "Arimo", "Nimbus Sans", "Helvetica Neue", "DejaVu Sans"],
     generics: ["system-ui", "sans-serif"],
   },
   "Times New Roman": {
     ratio: 819 / 2048,
+    boldRatio: 873 / 2048,
     locals: ["Times New Roman", "Liberation Serif", "Tinos", "Nimbus Roman", "DejaVu Serif"],
     generics: ["serif"],
   },
   "Courier New": {
     ratio: 1229 / 2048,
+    boldRatio: 1229 / 2048,
     locals: ["Courier New", "Liberation Mono", "Cousine", "Nimbus Mono PS", "DejaVu Sans Mono"],
     generics: ["monospace"],
   },
@@ -247,7 +267,6 @@ export function scriptFromSubset(subset?: string): FontScript | undefined {
   return SUBSET_SCRIPTS.find((sc) => lower.startsWith(sc));
 }
 
-const WOFF2_KNOWN_TAGS = ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post"];
 const LATIN_FREQ_CHARS = " etaoinsrhldcumfpgwybvkxjqz";
 const LATIN_FREQ_WEIGHTS = [
   1717, 1052, 751, 681, 626, 582, 566, 529, 504, 442, 339, 328, 258, 231, 210, 176, 175, 170, 164, 149, 131, 88, 61, 15,
@@ -269,14 +288,6 @@ function slugify(value: string): string {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "") || "font"
   );
-}
-
-function viewOf(bytes: Uint8Array): DataView {
-  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
-
-function readTag4(bytes: Uint8Array, offset: number): string {
-  return String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
 }
 
 function formatPercent(ratio: number): string {
@@ -358,12 +369,10 @@ function createFontSpec(
   };
 }
 
-/** Declare a self-hosted Google Font downloaded and cached at build time. */
 export function googleFont(family: string, options: GoogleFontOptions = {}): FontSpec {
   return createFontSpec("google", family, options);
 }
 
-/** Declare a self-hosted local font (`.woff2`, `.woff`, `.ttf`, or `.otf`). */
 export function localFont(options: LocalFontOptions): FontSpec {
   const sources = normalizeLocalSources(options.src);
   if (!sources.length) {
@@ -383,70 +392,6 @@ function normalizeLocalSources(src: LocalFontOptions["src"]): LocalFontSource[] 
   if (typeof src === "string") return [{ path: src }];
   if (Array.isArray(src)) return [...src];
   return [src as LocalFontSource];
-}
-
-function readOpenTypeTables(bytes: Uint8Array): Map<string, { data: Uint8Array; transform: number }> | null {
-  if (bytes.byteLength < 12) return null;
-  const view = viewOf(bytes);
-  const signature = view.getUint32(0);
-  const tables = new Map<string, { data: Uint8Array; transform: number }>();
-
-  if (signature === 0x774f4632) {
-    let cursor = 48;
-    const readBase128 = (): number => {
-      let value = 0;
-      for (let i = 0; i < 5; i++) {
-        const byte = bytes[cursor++]!;
-        value = (value << 7) | (byte & 0x7f);
-        if ((byte & 0x80) === 0) return value;
-      }
-      throw new Error("Invalid WOFF2 UIntBase128");
-    };
-    const entries: { tag: string; transform: number; length: number }[] = [];
-    const numTables = view.getUint16(12);
-    for (let i = 0; i < numTables; i++) {
-      const flags = bytes[cursor++]!;
-      const tagIndex = flags & 63;
-      const transform = (flags >> 6) & 3;
-      let tag = "";
-      if (tagIndex === 63) {
-        tag = readTag4(bytes, cursor);
-        cursor += 4;
-      } else {
-        tag = WOFF2_KNOWN_TAGS[tagIndex] ?? "";
-      }
-      const origLength = readBase128();
-      const isTransformed = tagIndex === 10 || tagIndex === 11 ? transform !== 3 : transform !== 0;
-      const length = isTransformed ? readBase128() : origLength;
-      entries.push({ tag, transform, length });
-    }
-    const compressedSize = view.getUint32(20);
-    const decompressed = new Uint8Array(brotliDecompressSync(bytes.subarray(cursor, cursor + compressedSize)));
-    let offset = 0;
-    for (const entry of entries) {
-      if (entry.tag) {
-        tables.set(entry.tag, {
-          data: decompressed.subarray(offset, offset + entry.length),
-          transform: entry.transform,
-        });
-      }
-      offset += entry.length;
-    }
-    return tables;
-  }
-
-  const isSfnt = signature === 0x00010000 || signature === 0x4f54544f || signature === 0x74727565;
-  if (!isSfnt) return null;
-
-  const numTables = view.getUint16(4);
-  for (let i = 0; i < numTables; i++) {
-    const entryOff = 12 + i * 16;
-    const tag = readTag4(bytes, entryOff);
-    const dataOff = view.getUint32(entryOff + 8);
-    const length = view.getUint32(entryOff + 12);
-    tables.set(tag, { data: bytes.subarray(dataOff, dataOff + length), transform: 0 });
-  }
-  return tables;
 }
 
 function openCmapFormat4(cmap: Uint8Array) {
@@ -487,6 +432,7 @@ function measureScriptAverageWidth(
   hmtx: { data: Uint8Array; transform: number },
   numHMetrics: number,
   script: FontScript,
+  widthChangeOf: (glyph: number) => number = () => 0,
 ): { avgWidth: number; detectedScript: FontScript } {
   const f4 = openCmapFormat4(cmap);
   if (!f4) return { avgWidth: 0, detectedScript: script };
@@ -495,7 +441,7 @@ function measureScriptAverageWidth(
   const hmtxStride = hmtx.transform === 1 ? 2 : 4;
   const advanceOf = (gid: number) => {
     const off = hmtxStart + Math.min(gid, numHMetrics - 1) * hmtxStride;
-    return gid && off + 2 <= hmtx.data.byteLength ? hmtxView.getUint16(off) : 0;
+    return gid && off + 2 <= hmtx.data.byteLength ? hmtxView.getUint16(off) + widthChangeOf(gid) : 0;
   };
 
   let activeScript = script;
@@ -541,37 +487,98 @@ function measureScriptAverageWidth(
   return { avgWidth: matched > 0 ? sum / matched : 0, detectedScript: activeScript };
 }
 
-/** Format a metric-adjusted fallback `@font-face` rule from computed OpenType metrics. */
+/** Falls back to the weight the file starts at when the font has only that one, or its other widths make no sense. */
+function measureAtWeight(
+  tables: ReadonlyMap<string, { data: Uint8Array }>,
+  weight: number,
+  measure: (widthChangeOf?: (glyph: number) => number) => ReturnType<typeof measureScriptAverageWidth>,
+) {
+  const initial = measure();
+  try {
+    const widthChangeOf = readWidthChanges(tables, weight);
+    const wanted = widthChangeOf && measure(widthChangeOf);
+    const isPlausible = wanted && wanted.avgWidth > initial.avgWidth / 2 && wanted.avgWidth < initial.avgWidth * 2;
+    if (isPlausible) return { ...wanted, isAtWeight: true };
+  } catch {
+    // A damaged table. The widths of the first weight are still there.
+  }
+  return { ...initial, isAtWeight: false };
+}
+
 export function formatFallbackFontFace(
   fallbackFamily: string,
   m: Required<FontMetrics>,
   customLocals?: readonly string[],
   unicodeRange?: string,
+  isBold = false,
 ): string {
   const locals =
     customLocals ??
     (m.fallbackFont in SYSTEM_FALLBACKS ? SYSTEM_FALLBACKS[m.fallbackFont as SystemFallback].locals : [m.fallbackFont]);
   const ur = unicodeRange ? `;unicode-range:${unicodeRange}` : "";
   return (
-    `@font-face{font-family:'${escapeCssString(fallbackFamily)}';` +
+    `@font-face{font-family:'${escapeCssString(fallbackFamily)}';${isBold ? "font-weight:700;" : ""}` +
     `src:${locals.map((n) => `local('${escapeCssString(n)}')`).join(",")};` +
     `ascent-override:${m.ascentOverride};descent-override:${m.descentOverride};` +
     `line-gap-override:${m.lineGapOverride};size-adjust:${m.sizeAdjust}${ur}}`
   );
 }
 
-/** Extract zero-CLS fallback metrics directly from `.woff2`, `.ttf`, or `.otf` font bytes. */
+/**
+ * A fallback of its own for headings, from the bold file of the font. Otherwise the browser thickens the regular
+ * fallback, which keeps its narrower width, and a heading can lose or gain a line when the font arrives.
+ */
+export function formatBoldFallbackFontFace(
+  fallbackFamily: string,
+  bold: { bytes: Uint8Array; weight: string; isAlsoRegular: boolean },
+  system: SystemFallback,
+): string {
+  const weight = closestWeight(bold.weight, 700);
+  const extracted = extractFontMetrics(bold.bytes, { system, weight, isBold: true });
+  if (extracted?.script !== "latin") return "";
+  // The file has only the widths of the regular weight.
+  if (bold.isAlsoRegular && !extracted.isAtWeight) return "";
+  const locals = SYSTEM_FALLBACKS[system].locals.map((name) => `${name} Bold`);
+  return formatFallbackFontFace(fallbackFamily, extracted.metrics, locals, undefined, true);
+}
+
+export const isForBoldText = (weight: string): boolean => closestWeight(weight, 700) >= 600;
+
+/**
+ * The dev server measures at each save, and unpacking a font takes longer than the rest of a small save. What a file
+ * contains is part of the key, so a changed font is measured again.
+ */
+const measuredFonts = new Map<string, MeasuredFont>();
+
 export function extractFontMetrics(
   bytes: Uint8Array,
-  preferredFallback?: SystemFallback,
-  script: FontScript = "latin",
+  options: {
+    system?: SystemFallback;
+    script?: FontScript;
+    /** The weight to measure, when the file has several. */
+    weight?: number;
+    /** Whether to compare with the bold face of the system font. */
+    isBold?: boolean;
+  } = {},
 ): {
   metrics: Required<FontMetrics>;
   system: SystemFallback;
   script: FontScript;
+  /** Whether these are the widths of that weight. False when the file has one weight only. */
+  isAtWeight: boolean;
   locals?: readonly string[];
   alt?: { metrics: Required<FontMetrics>; locals: readonly string[] };
 } | null {
+  const { system = "", script = "", weight = "", isBold = "" } = options;
+  const key = [Bun.hash(bytes), bytes.byteLength, system, script, weight, isBold].join(" ");
+  return measuredFonts.getOrInsertComputed(key, () => measureFont(bytes, options));
+}
+
+type MeasureOptions = NonNullable<Parameters<typeof extractFontMetrics>[1]>;
+type MeasuredFont = ReturnType<typeof extractFontMetrics>;
+
+function measureFont(bytes: Uint8Array, options: MeasureOptions): MeasuredFont {
+  const { script = "latin", weight = 400, isBold = false } = options;
   try {
     const tables = readOpenTypeTables(bytes);
     const headBytes = tables?.get("head")?.data;
@@ -589,11 +596,15 @@ export function extractFontMetrics(
 
     let avgWidth = os2View ? os2View.getInt16(2) : 0;
     let detectedScript: FontScript = script;
+    let isAtWeight = false;
     const hmtx = tables.get("hmtx");
     const cmapBytes = tables.get("cmap")?.data;
     if (hmtx && cmapBytes && numHMetrics) {
-      const measured = measureScriptAverageWidth(cmapBytes, hmtx, numHMetrics, script);
+      const measured = measureAtWeight(tables, weight, (widthChangeOf) =>
+        measureScriptAverageWidth(cmapBytes, hmtx, numHMetrics, script, widthChangeOf),
+      );
       detectedScript = measured.detectedScript;
+      isAtWeight = measured.isAtWeight;
       if (measured.avgWidth > 0) avgWidth = measured.avgWidth;
     }
     if (avgWidth <= 0) return null;
@@ -611,8 +622,8 @@ export function extractFontMetrics(
     const isSerif = !isMonospace && ((familyClass >= 1 && familyClass <= 7) || (panoseSerif >= 2 && panoseSerif <= 10));
 
     let system: SystemFallback = "Arial";
-    if (preferredFallback) {
-      system = preferredFallback;
+    if (options.system) {
+      system = options.system;
     } else if (isMonospace) {
       system = "Courier New";
     } else if (isSerif) {
@@ -639,6 +650,7 @@ export function extractFontMetrics(
       return {
         system,
         script: detectedScript,
+        isAtWeight,
         locals,
         metrics: buildMetrics(locals[0]!, ratio),
         ...(spec.alt
@@ -650,7 +662,8 @@ export function extractFontMetrics(
     return {
       system,
       script: "latin",
-      metrics: buildMetrics(system, SYSTEM_FALLBACKS[system].ratio),
+      isAtWeight,
+      metrics: buildMetrics(system, isBold ? SYSTEM_FALLBACKS[system].boldRatio : SYSTEM_FALLBACKS[system].ratio),
     };
   } catch {
     // Corrupt or unsupported font binaries skip fallback metrics rather than blocking builds.
@@ -692,22 +705,40 @@ function buildGoogleCssUrl(familyName: string, options: GoogleFontOptions): stri
   return `https://fonts.googleapis.com/css2?family=${encodedFamily}:${axisList}&display=${display}${textParam}`;
 }
 
-function parseAndFilterGoogleCss(rawCss: string, familyName: string, subsets: Set<string> | null): ParsedCssBlock[] {
-  const blocks: ParsedCssBlock[] = [];
+function readGoogleFontFace(body: string, familyName: string): Omit<GoogleFontFace, "subset"> {
+  const fields = new Map<string, string>();
+  for (const line of body.split(";")) {
+    const declaration = line.trim();
+    if (!declaration) continue;
+    const colon = declaration.indexOf(":");
+    const name = declaration.slice(0, colon).trimEnd();
+    const value = declaration.slice(colon + 1).trimStart();
+    if (!GOOGLE_FONT_FIELDS.get(name)?.test(value)) throw unexpectedGoogleCss(familyName, declaration);
+    fields.set(name, value);
+  }
+  const [, url, , format] = fields.get("src")?.split(/[()]/) ?? [];
+  if (!url || !format) throw unexpectedGoogleCss(familyName, "a font without a file");
+  fields.delete("src");
+  fields.delete("font-family");
+  return { url, format, fields };
+}
+
+function unexpectedGoogleCss(familyName: string, found: string): Error {
+  return new Error(
+    `Google Fonts answered with CSS that Bloodjet doesn't know for "${familyName}": ${JSON.stringify(found.slice(0, 200))}. ` +
+      "Only the usual @font-face fields and files from https://fonts.gstatic.com are used. Try again, or use localFont().",
+  );
+}
+
+function parseGoogleCss(rawCss: string, familyName: string, subsets: Set<string> | null): GoogleFontFace[] {
+  const blocks: GoogleFontFace[] = [];
   const pattern = /(?:\/\*\s*([^*]+?)\s*\*\/\s*)?@font-face\s*\{([^}]*)\}/g;
   for (const match of rawCss.matchAll(pattern)) {
     const rawSubset = match[1]?.trim().toLowerCase();
     const subset = rawSubset && !/^\[\d+\]$/.test(rawSubset) ? rawSubset : undefined;
-    const body = match[2] ?? "";
-    const weight = body.match(/font-weight\s*:\s*([^;]+)/i)?.[1]?.trim() ?? "400";
-    const style =
-      body
-        .match(/font-style\s*:\s*([^;]+)/i)?.[1]
-        ?.trim()
-        .toLowerCase() ?? "normal";
-    const urls = [...body.matchAll(/url\(\s*['"]?(https:\/\/[^'")\s]+)['"]?\s*\)/g)].map((item) => item[1]!);
-    blocks.push({ subset, weight, style, block: `@font-face{${body}}`, urls });
+    blocks.push({ subset, ...readGoogleFontFace(match[2] ?? "", familyName) });
   }
+  if (!blocks.length) throw unexpectedGoogleCss(familyName, rawCss);
   if (!subsets || subsets.has("*")) return blocks;
 
   const wantsCjk = CJK_SUBSET_ALIASES.some((alias) => subsets.has(alias));
@@ -785,31 +816,40 @@ function selectPreloadLinks(
 async function resolveLocalFilePath(rawPath: string, root: string, srcDir: string): Promise<string> {
   if (srcDir !== root) {
     const fromSrc = resolve(srcDir, rawPath);
-    if (await Bun.file(fromSrc).exists()) return fromSrc;
+    if (await Bun.file(fromSrc).exists()) {
+      assertClientCssAsset(fromSrc, root, undefined, false, rawPath);
+      return fromSrc;
+    }
   }
   const fromRoot = resolve(root, rawPath);
-  if (await Bun.file(fromRoot).exists()) return fromRoot;
+  if (await Bun.file(fromRoot).exists()) {
+    assertClientCssAsset(fromRoot, root, undefined, false, rawPath);
+    return fromRoot;
+  }
   throw new Error(`Local font not found: "${rawPath}" (checked ${fromRoot})`);
 }
 
 const cacheHint = (dir: string) => `Populate "${dir}" online once (or commit it for offline CI), or use localFont().`;
 
-async function resolveLocal(
-  spec: FontSpec,
-  localOpts: LocalFontOptions,
-  root: string,
-  srcDir: string,
-  nameSlug: string,
-  publicPrefix: string,
-  localPrefix: string,
-  files: Map<string, Uint8Array>,
-  cssBlocks: string[],
-  faces: FontFaceEntry[],
-): Promise<void> {
+type FontResolveCtx = {
+  spec: FontSpec;
+  root: string;
+  srcDir: string;
+  nameSlug: string;
+  publicPrefix: string;
+  localPrefix: string;
+  files: Map<string, Uint8Array>;
+  cssBlocks: string[];
+  faces: FontFaceEntry[];
+};
+
+async function resolveLocal(ctx: FontResolveCtx, localOpts: LocalFontOptions): Promise<void> {
+  const { spec, root, srcDir, nameSlug, publicPrefix, localPrefix, files, cssBlocks, faces } = ctx;
   for (const source of normalizeLocalSources(localOpts.src)) {
     const ext = extname(source.path).slice(1).toLowerCase();
     const fmt = FONT_FORMATS[ext]!;
-    const bytes = await Bun.file(await resolveLocalFilePath(source.path, root, srcDir)).bytes();
+    const file = fileAt(source.path) ?? (await resolveLocalFilePath(source.path, root, srcDir));
+    const bytes = await Bun.file(file).bytes();
     const fileName = `${nameSlug}-${hash(bytes)}.${ext}`;
     const publicUrl = publicPrefix + fileName;
     files.set(localPrefix + fileName, bytes);
@@ -835,45 +875,34 @@ async function fetchGoogle(
   specName: string,
   cacheDir: string,
   options: ResolveFontOptions,
-): Promise<Response> {
-  const fetchFn = options.fetch ?? globalThis.fetch;
-  if (!options.fetch && !/^https:\/\/fonts\.(?:googleapis|gstatic)\.com\//.test(targetUrl)) {
-    throw new Error(`Refusing non-Google font URL: ${targetUrl}`);
-  }
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+): Promise<Uint8Array> {
+  for (let attempt = 1; ; attempt++) {
     try {
-      const response = await fetchFn(targetUrl, {
+      const { bytes } = await fetchAllowedOrigin(new URL(targetUrl), GOOGLE_FONT_ORIGINS, {
         headers: { "User-Agent": MODERN_CHROME_UA },
-        signal: AbortSignal.timeout(15_000),
+        timeoutMs: 15_000,
+        maxBytes: GOOGLE_FONT_MAX_BYTES,
+        fetch: options.fetch,
       });
-      if (response.ok) return response;
-      if (response.status < 500) {
-        throw new Error(`Google Fonts HTTP ${response.status} for "${specName}" (${targetUrl})`);
-      }
-      lastError = new Error(`HTTP ${response.status}`);
+      return bytes;
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Google Fonts HTTP 4")) throw error;
-      lastError = error;
+      const { status, upstreamStatus = 500, message } = error as OutboundError;
+      if (upstreamStatus < 500) throw new Error(`Google Fonts HTTP ${upstreamStatus} for "${specName}" (${targetUrl})`);
+      const mayPass = status === 502 || status === 504;
+      if (!mayPass || attempt === 3) {
+        throw new Error(`Failed to fetch Google Font "${specName}" (${message}). ${cacheHint(cacheDir)}`);
+      }
     }
-    if (attempt < 2) await Bun.sleep(150 * (attempt + 1));
+    await Bun.sleep(150 * attempt);
   }
-  const reason = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new Error(`Failed to fetch Google Font "${specName}" (${reason}). ${cacheHint(cacheDir)}`);
 }
 
 async function resolveGoogle(
-  spec: FontSpec,
+  ctx: FontResolveCtx,
   googleOpts: GoogleFontOptions,
   options: ResolveFontOptions,
-  root: string,
-  nameSlug: string,
-  publicPrefix: string,
-  localPrefix: string,
-  files: Map<string, Uint8Array>,
-  cssBlocks: string[],
-  faces: FontFaceEntry[],
 ): Promise<void> {
+  const { spec, root, nameSlug, publicPrefix, localPrefix, files, cssBlocks, faces } = ctx;
   const cacheDir = resolve(
     options.cacheDir ?? join(root, Bun.env.VERCEL === "1" ? ".vercel/cache/bloodjet/fonts" : ".bloodjet-cache/fonts"),
   );
@@ -885,7 +914,7 @@ async function resolveGoogle(
     cacheDir,
     `m-${hash(JSON.stringify([cssUrl, subsetFilter ? [...subsetFilter].sort() : null]))}.json`,
   );
-  let rawCss: string | null = null;
+  let selectedBlocks: GoogleFontFace[] | null = null;
   const assetsByUrl = new Map<string, { bytes: Uint8Array; digest: string; ext: string }>();
 
   if (await Bun.file(manifestPath).exists()) {
@@ -896,40 +925,33 @@ async function resolveGoogle(
         assets: [string, string, string][];
       };
       if (cached?.cssUrl === cssUrl && typeof cached.rawCss === "string" && Array.isArray(cached.assets)) {
-        let valid = true;
         for (const [remoteUrl, digest, ext] of cached.assets) {
           const blobFile = Bun.file(join(cacheDir, `${digest}.${ext}`));
           const bytes = (await blobFile.exists()) ? await blobFile.bytes() : null;
-          if (!bytes || hash(bytes) !== digest) {
-            valid = false;
-            break;
-          }
-          assetsByUrl.set(remoteUrl, { bytes, digest, ext });
+          if (bytes && hash(bytes) === digest) assetsByUrl.set(remoteUrl, { bytes, digest, ext });
         }
-        if (valid) rawCss = cached.rawCss;
-        else assetsByUrl.clear();
+        const blocks = parseGoogleCss(cached.rawCss, spec.name, subsetFilter);
+        if (blocks.every((item) => assetsByUrl.has(item.url))) selectedBlocks = blocks;
       }
     } catch {
-      // Corrupt cache manifest is discarded and re-fetched.
-      assetsByUrl.clear();
+      // A damaged cache is fetched again.
     }
   }
 
-  let selectedBlocks: ParsedCssBlock[];
-  if (rawCss === null) {
+  if (!selectedBlocks) {
     if (options.offline) {
       throw new Error(`Offline build cannot fetch uncached Google Font "${spec.name}". ${cacheHint(cacheDir)}`);
     }
-    rawCss = await (await fetchGoogle(cssUrl, spec.name, cacheDir, options)).text();
-    selectedBlocks = parseAndFilterGoogleCss(rawCss, spec.name, subsetFilter);
+    const rawCss = new TextDecoder().decode(await fetchGoogle(cssUrl, spec.name, cacheDir, options));
+    selectedBlocks = parseGoogleCss(rawCss, spec.name, subsetFilter);
     try {
       await mkdir(cacheDir, { recursive: true });
     } catch {
       // Ignore read-only cache directory creation failures.
     }
     const manifestAssets: [string, string, string][] = [];
-    for (const remoteUrl of [...new Set(selectedBlocks.flatMap((item) => item.urls))]) {
-      const bytes = new Uint8Array(await (await fetchGoogle(remoteUrl, spec.name, cacheDir, options)).arrayBuffer());
+    for (const remoteUrl of [...new Set(selectedBlocks.map((item) => item.url))]) {
+      const bytes = await fetchGoogle(remoteUrl, spec.name, cacheDir, options);
       const digest = hash(bytes);
       const ext = detectFontExtension(remoteUrl, bytes);
       const blobPath = join(cacheDir, `${digest}.${ext}`);
@@ -938,30 +960,33 @@ async function resolveGoogle(
       manifestAssets.push([remoteUrl, digest, ext]);
     }
     await tryWriteAtomic(manifestPath, JSON.stringify({ cssUrl, rawCss, assets: manifestAssets }));
-  } else {
-    selectedBlocks = parseAndFilterGoogleCss(rawCss, spec.name, subsetFilter);
   }
 
-  for (const item of selectedBlocks) {
-    let rewritten = item.block;
-    for (const remoteUrl of item.urls) {
-      const asset = assetsByUrl.get(remoteUrl);
-      if (!asset) continue;
-      const fileName = `${nameSlug}-${asset.digest}.${asset.ext}`;
-      const publicUrl = publicPrefix + fileName;
-      files.set(localPrefix + fileName, asset.bytes);
-      rewritten = rewritten.split(remoteUrl).join(publicUrl);
-      faces.push({
-        url: publicUrl,
-        mime: FONT_FORMATS[asset.ext]?.mime ?? "font/woff2",
-        weight: item.weight,
-        style: item.style,
-        subset: item.subset,
-        bytes: asset.bytes,
-      });
-    }
-    cssBlocks.push(rewritten);
+  for (const { subset, url, format, fields } of selectedBlocks) {
+    const asset = assetsByUrl.get(url)!;
+    const fileName = `${nameSlug}-${asset.digest}.${asset.ext}`;
+    const publicUrl = publicPrefix + fileName;
+    files.set(localPrefix + fileName, asset.bytes);
+    faces.push({
+      url: publicUrl,
+      mime: FONT_FORMATS[asset.ext]?.mime ?? "font/woff2",
+      weight: fields.get("font-weight") ?? "400",
+      style: fields.get("font-style") ?? "normal",
+      subset,
+      bytes: asset.bytes,
+    });
+    const decls = [
+      `font-family:'${escapeCssString(spec.name)}'`,
+      `src:url('${publicUrl}') format(${format})`,
+      ...Array.from(fields, ([name, value]) => `${name}:${value}`),
+    ];
+    cssBlocks.push(`@font-face{${decls.join(";")}}`);
   }
+}
+
+function pickBoldFace(list: readonly FontFaceEntry[]): FontFaceEntry | undefined {
+  const bold = list.filter((f) => f.style === "normal" && isForBoldText(f.weight));
+  return bold.find((f) => weightMatches(f.weight, 700)) ?? bold[0];
 }
 
 function appendFallbacks(spec: FontSpec, faces: FontFaceEntry[], cssBlocks: string[]) {
@@ -971,7 +996,7 @@ function appendFallbacks(spec: FontSpec, faces: FontFaceEntry[], cssBlocks: stri
   const byScript = new Map<FontScript, FontFaceEntry[]>();
   const faceMeta: ResolvedFontFace[] = [];
   for (const face of faces) {
-    const script = scriptFromSubset(face.subset) ?? extractFontMetrics(face.bytes, preferred)?.script ?? "latin";
+    const script = scriptFromSubset(face.subset) ?? extractFontMetrics(face.bytes)?.script ?? "latin";
     (byScript.get(script) ?? byScript.set(script, []).get(script)!).push(face);
     faceMeta.push({
       url: face.url,
@@ -995,7 +1020,9 @@ function appendFallbacks(spec: FontSpec, faces: FontFaceEntry[], cssBlocks: stri
         list.find((f) => f.style === "normal" && weightMatches(f.weight, 400)) ??
         list.find((f) => f.style === "normal") ??
         list[0];
-      const extracted = sample ? extractFontMetrics(sample.bytes, preferred, script) : null;
+      const extracted = sample
+        ? extractFontMetrics(sample.bytes, { system: preferred, script, weight: closestWeight(sample.weight, 400) })
+        : null;
       if (extracted) system = extracted.system;
       let metrics: Required<FontMetrics> | null = null;
       if (typeof adjust === "object") {
@@ -1023,6 +1050,12 @@ function appendFallbacks(spec: FontSpec, faces: FontFaceEntry[], cssBlocks: stri
       cssBlocks.push(
         formatFallbackFontFace(fallbackFamily, metrics, typeof adjust === "object" ? undefined : extracted?.locals, ur),
       );
+      const bold = multiScript || typeof adjust === "object" ? undefined : pickBoldFace(list);
+      if (bold && extracted) {
+        const { bytes, weight } = bold;
+        const isAlsoRegular = bold.url === sample!.url;
+        cssBlocks.push(formatBoldFallbackFontFace(fallbackFamily, { bytes, weight, isAlsoRegular }, extracted.system));
+      }
       if (typeof adjust !== "object" && extracted?.alt) {
         hasAlt = true;
         cssBlocks.push(
@@ -1041,7 +1074,6 @@ function appendFallbacks(spec: FontSpec, faces: FontFaceEntry[], cssBlocks: stri
   return { family, fallbackFamily: emitted, faceMeta };
 }
 
-/** Resolve a `googleFont()` or `localFont()` spec into self-hosted files, CSS, and preload links. */
 export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = {}): Promise<ResolvedFont> {
   const root = resolve(options.root ?? process.cwd());
   const srcDir = resolve(options.srcDir ?? root);
@@ -1053,33 +1085,9 @@ export async function resolveFont(spec: FontSpec, options: ResolveFontOptions = 
   const faces: FontFaceEntry[] = [];
   const hasText = spec.kind === "google" && !!(spec.options as GoogleFontOptions).text;
 
-  if (spec.kind === "local") {
-    await resolveLocal(
-      spec,
-      spec.options as LocalFontOptions,
-      root,
-      srcDir,
-      nameSlug,
-      publicPrefix,
-      localPrefix,
-      files,
-      cssBlocks,
-      faces,
-    );
-  } else {
-    await resolveGoogle(
-      spec,
-      spec.options as GoogleFontOptions,
-      options,
-      root,
-      nameSlug,
-      publicPrefix,
-      localPrefix,
-      files,
-      cssBlocks,
-      faces,
-    );
-  }
+  const ctx: FontResolveCtx = { spec, root, srcDir, nameSlug, publicPrefix, localPrefix, files, cssBlocks, faces };
+  if (spec.kind === "local") await resolveLocal(ctx, spec.options as LocalFontOptions);
+  else await resolveGoogle(ctx, spec.options as GoogleFontOptions, options);
 
   const { family, fallbackFamily, faceMeta } = appendFallbacks(spec, faces, cssBlocks);
   if (spec.variable) cssBlocks.push(`:root{${spec.variable}:${family}}`);

@@ -1,5 +1,3 @@
-/** Browser-only DOM, color, selector, and visible-tree traversal helpers for the page probe. */
-
 export type ProbeSeverity = "error" | "warning";
 export type DiffKind = "load" | "focus" | "hover" | "open" | "submit";
 
@@ -138,9 +136,11 @@ export interface DiscoverResult {
   hovers: HoverTarget[];
   controls: ControlTarget[];
   forms: FormTarget[];
-  links: string[];
+  /** The first link to another page of the site, or "". */
+  link: string;
   extraHovers: number;
   extraControls: number;
+  extraLinks: number;
 }
 
 export interface PrepFocusResult {

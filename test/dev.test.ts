@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
 import { publish } from "../src/build/build";
+import { hash } from "../src/core/cache";
 import { dev } from "../src/dev/server";
 import { start } from "../src/server/serve";
 import { createFileWatch } from "../src/dev/file-watch";
@@ -121,7 +122,7 @@ test("dev retries edits during compilation and lets an in-flight render finish o
       const value = await Bun.file(import.meta.dir + "/data.txt").text();
       gates.building.resolve();
       await gates.resume.promise;
-      export default { pages: [{ path: "/", meta: { title: "Test" }, body: value, async render({ request: req }) {
+      export default { visitor: null, pages: [{ path: "/", meta: { title: "Test" }, body: value, async render({ request: req }) {
         if (new URL(req.url).search) {
           gates.rendering.resolve();
           await gates.finish.promise;
@@ -146,6 +147,7 @@ test("dev retries edits during compilation and lets an in-flight render finish o
       expect(await slow).toContain("Ready");
       expect(gates.graphs).toHaveLength(3);
       expect(() => gates.graphs[1].run(() => {})).toThrow();
+      gates.graphs[2].run(() => {});
     } finally {
       gates.resume.resolve();
       gates.finish.resolve();
@@ -182,26 +184,60 @@ test("dev recovers from a malformed site on first use and keeps existing assets 
   expect(await recovered.text()).toContain("Changed");
 });
 
-test("dev and production reject request-only assets without leaking a private response", async () => {
-  await write("private.txt", "Only on the server");
+test("a file that a page names per request is not published, and its answer stays private", async () => {
   await write(
     "site.tsx",
-    `export default { pages: [{ path: "/", meta: { title: "Test" }, body: "Fallback", render({ request }) {
-      return new URL(request.url).search ? <a download href="./private.txt"/> : "Personal";
+    `export default { visitor: null, pages: [{ path: "/", meta: { title: "Test" }, body: "Fallback", render({ request }) {
+      const src = new URL(request.url).searchParams.get("picture");
+      return src ? <img alt="" src={src} srcset={src + " 2x"}/> : "Personal";
     }}] }`,
   );
   await publish(root);
   using production = await start(root, 0);
   using development = dev(root, 0);
-  using log = spyOn(console, "error").mockImplementation(() => {});
+  using warn = spyOn(console, "warn").mockImplementation(() => {});
+  await Bun.write(root + "/private.png", Bun.file(import.meta.dir + "/fixture.png"));
   for (const server of [development, production]) {
-    const invalid = await fetch(new URL("/?private", server.url));
-    expect(invalid.status).toBe(500);
-    expect(invalid.headers.get("cache-control")).toContain("no-store");
-    const valid = await fetch(server.url);
-    expect(valid.headers.get("cache-control")).toContain("private");
-    expect(await valid.text()).toContain("Personal");
+    for (const [path, text] of [
+      ["/", "Personal"],
+      ["/?picture=./private.png", 'src="./private.png"'],
+    ] as const) {
+      const answer = await fetch(new URL(path, server.url));
+      expect(answer.status).toBe(200);
+      expect(answer.headers.get("cache-control")).toContain("private");
+      expect(await answer.text()).toContain(text);
+    }
+    const address = `/_bloodjet/private-${hash(await Bun.file(root + "/private.png").bytes())}.png`;
+    expect((await fetch(new URL(address, server.url))).status).toBe(404);
   }
+  expect(warn.mock.lastCall?.[0]).toContain("./private.png");
+});
+
+test("every build says that an address doesn't work, also when it broke before", async () => {
+  using warn = spyOn(console, "warn").mockImplementation(() => {});
+  const told = () => warn.mock.calls.flat().filter((line) => String(line).includes("./gone.png")).length;
+  const page = (body: string) =>
+    write(
+      "site.tsx",
+      `const gone = ["./gone.png"]; export default { pages: [{ path: "/", body: <main>${body}</main> }] }`,
+    );
+  await page('<img alt="" src={gone[0]}/>');
+  await publish(root);
+  await publish(root);
+  expect(told()).toBe(2);
+
+  using server = dev(root, 0);
+  const show = async (text: string) => {
+    for (let i = 0; i < 100 && !(await (await fetch(server.url)).text()).includes(text); i++) await Bun.sleep(30);
+  };
+  await show("./gone.png");
+  expect(told()).toBe(3);
+  await page("Fixed");
+  await show("Fixed");
+  expect(told()).toBe(3);
+  await page('<img alt="" src={gone[0]}/>');
+  await show("./gone.png");
+  expect(told()).toBe(4);
 });
 
 test("liveReload patches body/title in-place without reload and falls back when head, islands, or errors change", async () => {
@@ -234,6 +270,7 @@ test("liveReload patches body/title in-place without reload and falls back when 
     tagName: string;
     attrs = new Map<string, string>();
     childNodes: MiniNode[] = [];
+    ownerDocument = {};
     style = { cssText: "" };
     role = "";
     onload: (() => void) | null = null;
@@ -477,7 +514,7 @@ test("liveReload patches body/title in-place without reload and falls back when 
     const fakePerformance = {
       getEntriesByType: () => [{ serverTiming: [{ name: "bloodjet", description: initialBuild }] }],
     };
-    const fakeFetch = async () => ({ ok: true, text: async () => fetchHtml() });
+    const fakeFetch = async () => new Response(fetchHtml(), { headers: { "X-Bloodjet-Page": "1" } });
 
     const run = new Function(
       "document",
@@ -486,7 +523,7 @@ test("liveReload patches body/title in-place without reload and falls back when 
       "DOMParser",
       "WebSocket",
       "fetch",
-      `(${liveReload})();`,
+      `(${liveReload})(() => location.reload());`,
     );
     run(doc, fakeLocation, fakePerformance, FakeDOMParser, FakeWebSocket, fakeFetch);
     return {
@@ -575,6 +612,7 @@ test("dev logs a one-line rebuild summary with changed file and duration when lo
 
 test("dev liveReload initializes from parsed DOM without an only-if-cached fetch", () => {
   let fetchCalls = 0;
+  let sockets = 0;
   const fakeDoc = {
     documentElement: {
       dataset: {},
@@ -587,12 +625,23 @@ test("dev liveReload initializes from parsed DOM without an only-if-cached fetch
   const fakeWs = class {
     onmessage: unknown = null;
     onclose: unknown = null;
+    constructor() {
+      sockets++;
+    }
   };
   const fakeFetch = async () => {
     fetchCalls++;
-    return { ok: true, text: async () => "<html></html>" };
+    return new Response("<html></html>");
   };
-  new Function("document", "location", "performance", "DOMParser", "WebSocket", "fetch", `(${liveReload})();`)(
+  new Function(
+    "document",
+    "location",
+    "performance",
+    "DOMParser",
+    "WebSocket",
+    "fetch",
+    `(${liveReload})(() => location.reload());`,
+  )(
     fakeDoc,
     { href: "http://127.0.0.1:4381/live/", reload() {} },
     fakePerf,
@@ -604,7 +653,28 @@ test("dev liveReload initializes from parsed DOM without an only-if-cached fetch
     fakeWs,
     fakeFetch,
   );
+  expect(sockets).toBe(1);
   expect(fetchCalls).toBe(0);
+});
+
+test("dev counts one save once, however many events it brings and whichever scan sees them", async () => {
+  await write("app.ts", "before");
+  const file = root + "/app.ts";
+  const watch = createFileWatch(root);
+  watch.changes();
+  writeFileSync(file, "second");
+  watch.hint(file);
+  expect([...watch.changes()]).toEqual([file]);
+  watch.hint(file);
+  expect(watch.sweep()).toBe(false);
+  expect(watch.changes().size).toBe(0);
+
+  writeFileSync(file, "third!");
+  watch.hint(file);
+  expect(watch.sweep()).toBe(true);
+  expect([...watch.changes()]).toEqual([file]);
+  watch.hint(root + "/new.ts");
+  expect(watch.sweep()).toBe(true);
 });
 
 test("dev watcher follows linked folders and ignores links that loop", () => {
@@ -628,4 +698,47 @@ test("dev watcher follows linked folders and ignores links that loop", () => {
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test.skipIf(process.platform !== "linux")("dev knows which files the system won't report edits of", () => {
+  const root = mkdtempSync(join(tmpdir(), "bj-watch-"));
+  try {
+    writeFileSync(join(root, "local.ts"), "1");
+    const watch = createFileWatch(root);
+    watch.changes();
+    expect(watch.hasSilentFiles).toBe(false);
+    // Like a folder mounted from the host of a container, /proc is a file system of its own inside a normal one.
+    watch.watch(["/proc/version"]);
+    expect(watch.hasSilentFiles).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dev says once that a component writes to its props, and says nothing of one that does not", async () => {
+  await write(
+    "site.tsx",
+    `const Greets = (props) => { props.name = "Ann"; return <b>{props.name}</b>; };
+    const Sorts = async ({ children }) => { await 0; children.reverse(); return <ul>{children}</ul>; };
+    const Reads = ({ name, children }) => <i title={name}>{[...children].reverse()}</i>;
+    const body = <main><Greets /><Greets name="Bob" /><Sorts><li>1</li><li>2</li></Sorts><Reads name="Cy">a<b>b</b></Reads></main>;
+    export default { visitor: null, pages: [{ path: "/", meta: { title: "Home" }, render: () => body }] };`,
+  );
+  const lines: string[] = [];
+  const warn = spyOn(console, "warn").mockImplementation((line) => void lines.push(String(line)));
+  try {
+    using server = dev(root, 0);
+    for (const _visit of [1, 2]) {
+      expect(await (await fetch(server.url)).text()).toContain("<ul><li>2</li><li>1</li></ul>");
+    }
+  } finally {
+    warn.mockRestore();
+  }
+  const told = lines
+    .filter((line) => line.includes("changes its prop"))
+    .map((line) => line.slice(0, line.indexOf(".")));
+  expect(told).toEqual([
+    '[bloodjet] <Greets> changes its prop "name"',
+    '[bloodjet] <Sorts> changes its prop "children"',
+  ]);
 });

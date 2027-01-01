@@ -1,10 +1,24 @@
-import { type BigIntStats, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { type BigIntStats, readdirSync, readFileSync, realpathSync, statfsSync, statSync } from "node:fs";
+import { dirname, resolve, sep } from "node:path";
+import { trimEndSlashes } from "../core/slashes";
 
 export const DB_FILE_RE = /(?:\.(?:sqlite3?|db3?)|-(?:wal|shm|journal))$/i;
 const DB_SIDECAR_RE = /-(?:wal|shm|journal)$/i;
-const IGNORED_SEGMENTS = new Set(["node_modules", ".git", ".DS_Store", ".uploads"]);
+const IGNORED_SEGMENTS = new Set(["node_modules", ".git", ".DS_Store"]);
 const RACY_WINDOW_NS = 2_000_000_000n;
+/** File systems known to report every edit. On Linux: ext, btrfs, xfs, tmpfs, overlay, zfs, f2fs and bcachefs. On macOS: APFS. */
+const REPORTING_FILESYSTEMS: Partial<Record<NodeJS.Platform, readonly number[]>> = {
+  linux: [0xef53, 0x9123683e, 0x58465342, 0x01021994, 0x794c7630, 0x2fc12fc1, 0xf2f52010, 0xca451a4e],
+  darwin: [26],
+};
+const reportsEdits = (path: string) => {
+  const reporting = REPORTING_FILESYSTEMS[process.platform];
+  try {
+    return !reporting || reporting.includes(statfsSync(path).type);
+  } catch {
+    return false;
+  }
+};
 const trimRel = (p: string) => p.replaceAll("\\", "/").replace(/^(?:\.\/)+|^\/+|\/+$/g, "");
 
 export function isIgnoredDevPath(
@@ -21,6 +35,7 @@ export function isIgnoredDevPath(
   const rootSeg = parts[0]!;
   if (
     rootSeg === ".bloodjet" ||
+    rootSeg === ".data" ||
     rootSeg.startsWith(".bloodjet-") ||
     rootSeg === ".vercel" ||
     rootSeg === "bloodjet-env.d.ts"
@@ -43,10 +58,14 @@ type WatchEntry = {
 
 export interface FileWatch {
   changes(): Set<string>;
-  hint(path: string): void;
+  hint(path: string): boolean;
   watch(paths: Iterable<string>): void;
   sweep(): boolean;
+  /** Hands taken changes back, so the next changes() returns them again. */
+  putBack(paths: Iterable<string>): void;
   readonly treeVersion: number;
+  /** The system won't report every edit: a link leads out of the site, or a folder is shared from another system. */
+  readonly hasSilentFiles: boolean;
   readonly hasPending: boolean;
 }
 
@@ -80,7 +99,7 @@ export function createFileWatch(
   isImported?: (relPath: string) => boolean,
 ): FileWatch {
   const isWin = process.platform === "win32";
-  const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+  const normRoot = trimEndSlashes(root.replaceAll("\\", "/"));
   const rootPrefix = normRoot + "/";
   const toRel = (p: string) => {
     const n = p.replaceAll("\\", "/");
@@ -100,6 +119,15 @@ export function createFileWatch(
   let recheckPaths: Set<string> | null = null;
   let initialized = false;
   let treeVersion = 1;
+  let hasSilentFiles = false;
+  const devices = new Set<bigint>();
+
+  /** A mounted folder has a device of its own, wherever it is in the site. */
+  const checkDevice = (path: string, stat: BigIntStats) => {
+    if (devices.has(stat.dev)) return;
+    devices.add(stat.dev);
+    if (!reportsEdits(path)) hasSilentFiles = true;
+  };
 
   const remove = (path: string) => {
     treeVersion++;
@@ -108,7 +136,6 @@ export function createFileWatch(
     pending.add(path);
   };
 
-  /** Follow linked folders, except links back into a folder already being walked. */
   const linkKind = (link: string) => {
     try {
       const real = realpathSync(link);
@@ -119,6 +146,14 @@ export function createFileWatch(
       return statSync(real).isDirectory() ? "dir" : "file";
     } catch (error) {
       return (error as NodeJS.ErrnoException).code === "ELOOP" ? "loop" : "file";
+    }
+  };
+
+  const leadsOutside = (link: string) => {
+    try {
+      return !realpathSync(link).startsWith(realpathSync(root) + sep);
+    } catch {
+      return false;
     }
   };
 
@@ -141,7 +176,7 @@ export function createFileWatch(
       const h = fileHash(path, current, false);
       if (h !== undefined && h === entry.hash) {
         if (!isWin && current.mtimeNs < racyCutoffNs) entry.racy = false;
-        return fromHint && !isWin;
+        return false;
       }
       entry.hash = h === undefined ? undefined : fileHash(path, current, true);
       entry.racy = isWin || current.mtimeNs >= racyCutoffNs;
@@ -149,8 +184,7 @@ export function createFileWatch(
     }
     entry.stat = current;
     if (current) {
-      const racy =
-        isWin || ((old !== undefined || current.mtimeNs % 1_000_000_000n === 0n) && current.mtimeNs >= racyCutoffNs);
+      const racy = isWin || current.mtimeNs >= racyCutoffNs;
       entry.racy = racy;
       entry.hash = racy ? fileHash(path, current, true) : undefined;
     } else {
@@ -163,15 +197,22 @@ export function createFileWatch(
   const fullScan = () => {
     recheckPaths = null;
     initialized = true;
-    for (const p of hinted) pending.add(p);
+    // One save can bring several events. A known file only counts when it differs from what was last seen.
+    const hintedFiles = new Set<string>();
+    for (const p of hinted) {
+      const known = inputs.get(p);
+      if (known && !known.children) hintedFiles.add(p);
+      else pending.add(p);
+    }
     hinted.clear();
     const distRel = currentDist();
     const racyCutoffNs = BigInt(Date.now()) * 1_000_000n - RACY_WINDOW_NS;
     for (const [path, entry] of inputs) {
       const current = statSync(path, { bigint: true, throwIfNoEntry: false });
+      if (current) checkDevice(path, current);
       const isDir = Boolean(current?.isDirectory());
       if (!entry.children && !isDir) {
-        if (checkFile(path, entry, current, racyCutoffNs, false)) pending.add(path);
+        if (checkFile(path, entry, current, racyCutoffNs, hintedFiles.has(path))) pending.add(path);
         continue;
       }
       if (sameStat(entry.stat, current) && !isWin) continue;
@@ -198,6 +239,7 @@ export function createFileWatch(
           if (link === "loop") continue;
           const isChildDir = dirent.isDirectory() || link === "dir";
           if (isIgnoredDevPath(rel, distRel, isChildDir, isImported)) continue;
+          if (link && leadsOutside(child)) hasSilentFiles = true;
           next.add(child);
           if (entry.children.delete(child)) {
             if (isChildDir === Boolean(inputs.get(child)?.children)) continue;
@@ -256,12 +298,29 @@ export function createFileWatch(
       }
       return fullScan();
     },
-    hint(path: string) {
-      const rel = toRel(path);
-      const key = rel ? root + "/" + rel : path;
-      if (path === root || inputs.get(path)?.children || inputs.get(key)?.children) return;
-      if (isIgnoredDevPath(rel, currentDist(), false, isImported)) return;
+    hint(path: string): boolean {
+      const resolved = resolve(root, path).replaceAll("\\", "/");
+      if (resolved === normRoot) return false;
+      if (!resolved.startsWith(rootPrefix)) {
+        if (inputs.has(resolved) && !inputs.get(resolved)?.children) {
+          hinted.add(resolved);
+          return true;
+        }
+        try {
+          const real = realpathSync(resolved).replaceAll("\\", "/");
+          if (inputs.has(real) && !inputs.get(real)?.children) {
+            hinted.add(real);
+            return true;
+          }
+        } catch {}
+        return false;
+      }
+      const rel = resolved.slice(rootPrefix.length);
+      const key = root + "/" + rel;
+      if (inputs.get(path)?.children || inputs.get(key)?.children || inputs.get(resolved)?.children) return false;
+      if (isIgnoredDevPath(rel, currentDist(), false, isImported)) return false;
       hinted.add(key);
+      return true;
     },
     watch(paths: Iterable<string>) {
       const next = new Set(paths);
@@ -277,7 +336,10 @@ export function createFileWatch(
         if (!inputs.has(p)) {
           const entry: WatchEntry = {};
           const stat = statSync(p, { bigint: true, throwIfNoEntry: false });
-          if (stat) checkFile(p, entry, stat, racyCutoffNs, false);
+          if (stat) {
+            checkDevice(p, stat);
+            checkFile(p, entry, stat, racyCutoffNs, false);
+          }
           inputs.set(p, entry);
         }
       }
@@ -287,8 +349,14 @@ export function createFileWatch(
       for (const p of missed) pending.add(p);
       return pending.size > 0;
     },
+    putBack(paths: Iterable<string>) {
+      for (const p of paths) pending.add(p);
+    },
     get treeVersion() {
       return treeVersion;
+    },
+    get hasSilentFiles() {
+      return hasSilentFiles;
     },
     get hasPending() {
       return hinted.size > 0 || pending.size > 0;

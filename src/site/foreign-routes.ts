@@ -20,7 +20,6 @@ const FOREIGN_ROUTE_DIRS = [
   ["src/pages", "**/*.{tsx,jsx}"],
 ] as const;
 
-/** Page files left in Next.js-style folders, with the routes/ path each should move to. */
 export function scanForeignRouteFiles(root: string): { dir: string; f: string; abs: string; target: string }[] {
   const found: { dir: string; f: string; abs: string; target: string }[] = [];
   for (const [dir, glob] of FOREIGN_ROUTE_DIRS) {

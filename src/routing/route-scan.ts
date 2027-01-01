@@ -1,10 +1,13 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { CONTROL_CHARS } from "../core/http-utils";
 import type { Mode } from "../core/internal";
-import { projectState } from "../core/project-state";
+import { isBloodjetInternalPath, transpilerForPath } from "../core/client-boundary";
+import { importUserModule, projectState } from "../core/project-state";
 import { validateSpecialRouteName, validateUnusedRouteFiles, type CandidateRouteFile } from "../site/validate";
 import { createRouteClaimer, RESERVED_ERROR_NAMES } from "./route-claims";
 import { normalizeNfc, parseRouteSegment, type RouteSegment } from "./route-match";
+import { trimEndSlashes } from "../core/slashes";
 
 export interface RouteTreeScan {
   root: string;
@@ -50,37 +53,62 @@ export const STATUS_FILES = [
   ["forbidden", "403", "Forbidden", "forbidden"],
 ] as const;
 
-const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const ROUTE_GROUP_RE = /^\(([a-zA-Z0-9_-]+)\)$/;
 const INTERCEPT_RE = /^(?:\(\.\)|\(\.\.\)\(\.\.\)|\(\.\.\)|\(\.\.\.\))/;
 
-let importScanner: Bun.Transpiler | undefined;
-
-function getImportScanner(): Bun.Transpiler {
-  return (importScanner ??= new Bun.Transpiler({ loader: "tsx" }));
+/** The files in a client component's own bundle: everything it imports, but not what it loads later with import(). */
+export function collectStaticImports(entryFile: string, importsOf: Map<string, string[]>): Set<string> {
+  const files = new Set<string>();
+  const queue = [resolve(entryFile)];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    if (files.has(file)) continue;
+    files.add(file);
+    if (file.includes(`${sep}node_modules${sep}`)) continue;
+    queue.push(...importsOf.getOrInsertComputed(file, () => resolveStaticImports(file)));
+  }
+  return files;
 }
 
-/** Follow local imports from `entryFiles` to find all islands registered in `islandRegistry`. */
-export function discoverIslands(
+function resolveStaticImports(file: string): string[] {
+  const resolved: string[] = [];
+  for (const { kind, path } of transpilerForPath(file).scanImports(readFileSync(file, "utf8"))) {
+    if (kind === "dynamic-import" || path.startsWith("node:") || path.startsWith("bun:")) continue;
+    try {
+      const target = Bun.resolveSync(path, dirname(file));
+      if (/\.[cm]?[jt]sx?$/.test(target)) resolved.push(target);
+    } catch {
+      // A virtual or external specifier: not a file of the site.
+    }
+  }
+  return resolved;
+}
+
+/**
+ * Files, packages and imported data, such as JSON or a picture, that server code reaches from `entryFiles`. The walk stops at each "use client" file: what it imports
+ * renders inside that island, so a client file only other client files import is never an island of its own. With `intoClientFiles` it goes on, because
+ * the server renders those files too. The files in `stopAt` are left out, with what only they import.
+ */
+export function collectReachable(
   entryFiles: readonly string[],
-  root: string,
   scanCache: Map<string, string[]> = new Map(),
-): { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }[] {
-  const { islandRegistry } = projectState();
-  if (islandRegistry.size === 0 || entryFiles.length === 0) return [];
-  const absRoot = resolve(root);
-  const visited = new Set<string>();
-  const found = new Map<string, { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }>();
-  const queue = [...entryFiles];
+  { intoClientFiles = false, stopAt }: { intoClientFiles?: boolean; stopAt?: ReadonlySet<string> } = {},
+): { files: Set<string>; packages: Set<string>; data: Set<string> } {
+  const { clientModules } = projectState();
+  const files = new Set<string>();
+  const packages = new Set<string>();
+  const data = new Set<string>();
+  const queue = entryFiles.map((f) => resolve(f));
 
   while (queue.length > 0) {
     const file = queue.pop()!;
-    if (visited.has(file)) continue;
-    visited.add(file);
-
-    const registered = islandRegistry.get(file);
-    if (registered) {
-      for (const item of registered) found.set(`${item.mode}:${item.path}${item.suffix ?? ""}`, item);
+    if (files.has(file) || stopAt?.has(file)) continue;
+    files.add(file);
+    if (file.includes(`${sep}node_modules${sep}`)) continue;
+    const passedOn = clientModules.get(file);
+    if (passedOn && !intoClientFiles) {
+      queue.push(...passedOn);
+      continue;
     }
 
     let imports = scanCache.get(file);
@@ -89,13 +117,15 @@ export function discoverIslands(
       try {
         const source = readFileSync(file, "utf8");
         const dir = dirname(file);
-        for (const imp of getImportScanner().scanImports(source)) {
-          if (imp.kind !== "import-statement" && imp.kind !== "dynamic-import") continue;
+        for (const imp of transpilerForPath(file).scanImports(source)) {
+          if (!/^(?:import-statement|dynamic-import|require-call)$/.test(imp.kind)) continue;
           if (imp.path.startsWith("node:") || imp.path.startsWith("bun:")) continue;
+          if (!imp.path.startsWith(".") && !imp.path.startsWith("/")) imports.push("pkg:" + imp.path);
           try {
             const resolved = Bun.resolveSync(imp.path, dir);
-            if (!resolved.startsWith(absRoot + sep) || resolved.includes(`${sep}node_modules${sep}`)) continue;
+            if (isBloodjetInternalPath(resolved)) continue;
             if (/\.[cm]?[jt]sx?$/.test(resolved)) imports.push(resolved);
+            else imports.push("data:" + resolved);
           } catch {
             // Unresolved external or virtual specifier; ignore.
           }
@@ -107,15 +137,34 @@ export function discoverIslands(
     }
 
     for (const dep of imports) {
-      if (!visited.has(dep)) queue.push(dep);
+      if (dep.startsWith("pkg:")) {
+        packages.add(dep.slice(4));
+      } else if (dep.startsWith("data:")) {
+        data.add(dep.slice(5));
+      } else if (!files.has(dep)) {
+        queue.push(dep);
+      }
+    }
+  }
+  return { files, packages, data };
+}
+
+export function discoverIslands(
+  entryFiles: readonly string[],
+  scanCache: Map<string, string[]> = new Map(),
+): { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }[] {
+  const { islandRegistry } = projectState();
+  if (islandRegistry.size === 0 || entryFiles.length === 0) return [];
+  const { files } = collectReachable(entryFiles, scanCache);
+  const found = new Map<string, { path: string; mode: Mode; ref?: unknown; name?: string; suffix?: string }>();
+  for (const file of files) {
+    const registered = islandRegistry.get(file);
+    if (registered) {
+      for (const item of registered) found.set(`${item.mode}:${item.path}${item.suffix ?? ""}`, item);
     }
   }
   return [...found.values()];
 }
-
-// ---------------------------------------------------------------------------
-// Filesystem Discovery, Symlink / Casing / Unicode Guards
-// ---------------------------------------------------------------------------
 
 function resolveSafeSymlink(fullPath: string, realRoot: string): { isDir: boolean; realPath: string } {
   let realPath: string;
@@ -137,7 +186,6 @@ function checkDirectory(candidate: string, realRoot: string): string | undefined
   return isDir ? candidate : undefined;
 }
 
-/** Locate `routes/` or `src/routes/` under `root`. Throws if both exist or a symlink escapes `root`. */
 export function findRoutesDir(root: string): { dir: string; srcDir: string } | undefined {
   const absRoot = resolve(root);
   if (!lstatSync(absRoot, { throwIfNoEntry: false })) return undefined;
@@ -153,25 +201,65 @@ export function findRoutesDir(root: string): { dir: string; srcDir: string } | u
   return undefined;
 }
 
-/** Fast check for colocated `route.{ts,tsx,js,jsx}` files without importing user modules. */
-export function hasFileEndpoints(root: string): boolean {
-  const found = findRoutesDir(root);
-  if (!found) return false;
-  for (const raw of new Bun.Glob("**/route.{ts,tsx,js,jsx}").scanSync({ cwd: found.dir })) {
-    if (
-      !raw
-        .replaceAll("\\", "/")
-        .split("/")
-        .some((segment) => segment[0] === "." || segment[0] === "_")
-    )
-      return true;
+interface RouteDirEntry {
+  name: string;
+  isDir: boolean;
+  realPath: string;
+}
+
+/** Where route files come from: the project folder, or the modules a bundled server imported. */
+export interface RouteSource {
+  dir: string;
+  realDir: string;
+  list: (absDir: string, realDir: string) => RouteDirEntry[];
+  load: <T>(absFile: string) => Promise<T>;
+}
+
+export function diskRouteSource(absRoot: string, routesDir: string): RouteSource {
+  const realRoot = realpathSync(absRoot);
+  return {
+    dir: routesDir,
+    realDir: realpathSync(routesDir),
+    list: (absDir, realDir) =>
+      readdirSync(absDir, { withFileTypes: true }).map((entry) => {
+        if (entry.isSymbolicLink()) {
+          return { name: entry.name, ...resolveSafeSymlink(join(absDir, entry.name), realRoot) };
+        }
+        return { name: entry.name, isDir: entry.isDirectory(), realPath: join(realDir, entry.name) };
+      }),
+    load: importUserModule,
+  };
+}
+
+/** `modules` maps project-relative route files ("routes/blog/page.tsx") to their imported module. */
+export function moduleRouteSource(absRoot: string, modules: Readonly<Record<string, unknown>>): RouteSource {
+  const byFile = new Map(Object.entries(modules).map(([rel, mod]) => [join(absRoot, rel), mod]));
+  const byDir = new Map<string, Map<string, RouteDirEntry>>();
+  for (const rel of Object.keys(modules)) {
+    const parts = rel.split("/");
+    for (let i = 0; i < parts.length; i++) {
+      const dir = join(absRoot, ...parts.slice(0, i));
+      const name = parts[i]!;
+      let entries = byDir.get(dir);
+      if (!entries) byDir.set(dir, (entries = new Map()));
+      entries.set(name, { name, isDir: i < parts.length - 1, realPath: join(dir, name) });
+    }
   }
-  return false;
+  const dir = join(absRoot, byDir.get(absRoot)?.has("routes") ? "routes" : "src/routes");
+  return {
+    dir,
+    realDir: dir,
+    list: (absDir) => [...(byDir.get(absDir)?.values() ?? [])],
+    load: async <T>(absFile: string) => {
+      if (!byFile.has(absFile))
+        throw new Error(`Route file "${relPath(absRoot, absFile)}" is not in this server bundle`);
+      return byFile.get(absFile) as T;
+    },
+  };
 }
 
 interface ScanAccumulator {
-  routesDir: string;
-  realRoot: string;
+  source: RouteSource;
   ancestors: Set<string>;
   candidates: CandidateRouteFile[];
   specials: string[];
@@ -183,12 +271,13 @@ function classifyRouteFile(absPath: string, name: string, node: DirectoryNode, a
   const { allFiles, specials, candidates } = acc;
   const fullPath = join(absPath, name);
   const ext = extname(name);
-  if (allFiles && /^\.[tj]sx?$/i.test(ext)) allFiles.push(fullPath);
+  if (allFiles && /^\.(?:[tj]sx?|mdx?)$/i.test(ext)) allFiles.push(fullPath);
   const stem = basename(name, ext);
   const lowStem = stem.toLowerCase();
   const lowExt = ext.toLowerCase();
   const isEndpoint = lowStem === "route" && /^\.[tj]sx?$/.test(lowExt);
-  const isUiFile = UI_SPECIAL_NAMES.has(lowStem) && /^\.[tj]sx$/.test(lowExt);
+  const isUiFile =
+    (UI_SPECIAL_NAMES.has(lowStem) && /^\.[tj]sx$/.test(lowExt)) || (lowStem === "page" && /^\.mdx?$/.test(lowExt));
   if (isEndpoint || isUiFile) {
     if (stem !== lowStem || ext !== lowExt) {
       throw new Error(`Invalid casing "${name}" in ${absPath}: rename to "${name.toLowerCase()}"`);
@@ -211,25 +300,21 @@ function scanDirectory(
   segments: RouteSegment[],
   acc: ScanAccumulator,
 ): DirectoryNode {
-  const { ancestors, realRoot, routesDir } = acc;
+  const { ancestors, source } = acc;
   if (ancestors.has(realPath)) throw new Error(`Symlink cycle detected at "${absPath}"`);
   ancestors.add(realPath);
-  const node: DirectoryNode = { absPath, isRoot: absPath === routesDir, segments, files: {}, children: [] };
+  const node: DirectoryNode = { absPath, isRoot: absPath === source.dir, segments, files: {}, children: [] };
   try {
-    const entries = readdirSync(absPath, { withFileTypes: true }).sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
+    const entries = source.list(absPath, realPath).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const lastSeg = segments.at(-1);
     const seenDirsLower = new Map<string, string>();
-    for (const entry of entries) {
-      const name = entry.name;
+    for (const { name, isDir, realPath: childReal } of entries) {
       if (name === ".DS_Store") continue;
       if (!name || CONTROL_CHARS.test(name) || name[0] === ".") {
         throw new Error(`Invalid or hidden entry "${name}" in ${absPath}`);
       }
       const fullPath = join(absPath, name);
-      const symlinkInfo = entry.isSymbolicLink() ? resolveSafeSymlink(fullPath, realRoot) : null;
-      if (!(symlinkInfo ? symlinkInfo.isDir : entry.isDirectory())) {
+      if (!isDir) {
         classifyRouteFile(absPath, name, node, acc);
         continue;
       }
@@ -253,7 +338,6 @@ function scanDirectory(
       if (lastSeg && (lastSeg.kind === "catchAll" || lastSeg.kind === "optionalCatchAll")) {
         throw new Error(`Cannot nest "${name}" inside catch-all "${lastSeg.raw}" (${absPath})`);
       }
-      const childReal = symlinkInfo ? symlinkInfo.realPath : join(realPath, name);
       if (name[0] === "(" || name.endsWith(")")) {
         if (!ROUTE_GROUP_RE.test(name)) throw new Error(`Invalid route group "${name}" in ${absPath}`);
         node.children.push(scanDirectory(fullPath, childReal, segments, acc));
@@ -271,10 +355,6 @@ function scanDirectory(
   }
   return node;
 }
-
-// ---------------------------------------------------------------------------
-// Compilation Helpers
-// ---------------------------------------------------------------------------
 
 export function formatRoutePath(segments: readonly RouteSegment[], trailingSlash: boolean, isEndpoint = false): string {
   if (segments.length === 0) return "/";
@@ -309,7 +389,7 @@ export function indexScannedNodes(
       if (!dynamicNodes.includes(node)) dynamicNodes.push(node);
       return;
     }
-    const normKey = normalizeNfc(key).replace(/\/+$/, "") || "/";
+    const normKey = trimEndSlashes(normalizeNfc(key)) || "/";
     let list = staticNodes.get(normKey);
     if (!list) staticNodes.set(normKey, (list = []));
     if (!list.includes(node)) list.push(node);
@@ -352,10 +432,9 @@ export function indexScannedNodes(
   return { discoveredPaths, discoveredEndpoints, staticNodes, dynamicNodes, pendingTemplate };
 }
 
-/** Single filesystem scan shared by both lazy and full route compilation. */
 export function scanRouteTree(
   absRoot: string,
-  routesDir: string,
+  source: RouteSource,
   opts: { trailingSlash: boolean; basePath: string; treeVersion?: number; cachedScan?: RouteTreeScan },
 ): RouteTreeScan {
   const { trailingSlash, basePath, treeVersion, cachedScan } = opts;
@@ -364,7 +443,7 @@ export function scanRouteTree(
     treeVersion !== undefined &&
     cachedScan.treeVersion === treeVersion &&
     cachedScan.root === absRoot &&
-    cachedScan.routesDir === routesDir &&
+    cachedScan.routesDir === source.dir &&
     cachedScan.trailingSlash === trailingSlash &&
     cachedScan.basePath === basePath
   ) {
@@ -377,9 +456,8 @@ export function scanRouteTree(
   const allFiles: string[] = [];
   const candidates: CandidateRouteFile[] = [];
   const specials: string[] = [];
-  const rootNode = scanDirectory(routesDir, realpathSync(routesDir), [], {
-    routesDir,
-    realRoot: realpathSync(absRoot),
+  const rootNode = scanDirectory(source.dir, source.realDir, [], {
+    source,
     ancestors: new Set(),
     candidates,
     specials,
@@ -398,7 +476,7 @@ export function scanRouteTree(
 
   return {
     root: absRoot,
-    routesDir,
+    routesDir: source.dir,
     trailingSlash,
     basePath,
     treeVersion: treeVersion ?? -1,

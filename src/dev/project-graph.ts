@@ -2,10 +2,8 @@ import type { ObservabilityRuntime } from "../batteries/observability";
 import { compile } from "../build/build";
 import type { Files } from "../core/constants";
 import { serverRoutes, type Route } from "../server/live";
-import { loadSite } from "../site/load";
+import { type LoadedSite, loadSite } from "../site/load";
 import { ensureFrameworkSharing } from "./framework-sharing";
-
-type LoadedSite = Awaited<ReturnType<typeof loadSite>>;
 
 export interface ProjectGraph {
   readonly graph: Bun.ModuleGraph;
@@ -16,7 +14,6 @@ export interface ProjectGraph {
   dispose(): void;
 }
 
-/** Create a fresh user-project ModuleGraph that reuses the already-loaded host framework modules. */
 export async function createProjectGraph(session: Bun.ModuleGraph, root: string): Promise<ProjectGraph> {
   const runtime = ensureFrameworkSharing();
   const graph = session.run(() => new Bun.ModuleGraph());
@@ -26,7 +23,7 @@ export async function createProjectGraph(session: Bun.ModuleGraph, root: string)
     run: (fn) => graph.run(fn),
     compile: (options) => graph.run(compile, root, options),
     loadSite: () => graph.run(loadSite, root),
-    serverRoutes: (files, obs, loaded) => graph.run(serverRoutes, root, files, true, undefined, obs, loaded),
+    serverRoutes: (files, obs, loaded) => graph.run(serverRoutes, root, { files, dev: true, obs, loaded }),
     dispose: () => graph.dispose(),
   };
 }

@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { cp, realpath, rm, symlink } from "node:fs/promises";
+import { dirname } from "node:path";
 import { compile, publish } from "../src/build/build";
 import { checkIncompatiblePackage } from "../src/site/compat";
 import { renderToReadableStream, renderToString } from "../src/render/compat-server";
 import { precompileJsx } from "../src/core/jsx-precompile";
+import { launchChrome, openPage } from "./_chrome";
+import { skipIfNoChromium } from "./_platform";
+import { waitUntilReady } from "./security/helpers";
 
 let tmpDir: string;
 beforeEach(() => {
@@ -11,14 +15,17 @@ beforeEach(() => {
 });
 afterEach(() => rm(tmpDir, { force: true, recursive: true }));
 
-test("React islands (default, named, and inside Personal) work with zero setup across build, start, and dev", async () => {
+test("React islands (default, named, and inside a personal part) work with zero setup across build, start, and dev", async () => {
   await Bun.write(
     tmpDir + "/react-widget.tsx",
     `/** @jsxImportSource react */
+"use client";
 import React, { cloneElement, createContext, forwardRef, useContext, useId, useState, useSyncExternalStore } from "react";
+
 import { createPortal } from "react-dom";
+
 import { c } from "react/compiler-runtime";
-import { island } from "../../src/index.tsx";
+
 
 const Theme = createContext("ink");
 const listeners = new Set<() => void>();
@@ -59,18 +66,19 @@ function Widget({ initial = 1 }: { initial?: number }) {
   );
 }
 
-export const NamedWidget = island(import.meta, Widget);
-export default island(import.meta, Widget);
+export const NamedWidget = Widget;
+export default Widget;
 `,
   );
   await Bun.write(
     tmpDir + "/site.tsx",
-    `import { Personal, type Site } from "../../src/index.tsx";
+    `import { personal, type Site } from "../../src/index.tsx";
 import Widget, { NamedWidget } from "./react-widget";
+const Mine = personal("react-mine", async (_props, { cookies }) => <NamedWidget initial={Number(cookies.get("n") ?? "7")} />);
 export default {
   markdown: false,
   llms: false,
-  pages: [
+  visitor: null, pages: [
     { path: "/", meta: { title: "React Compat" }, body: <main><Widget initial={5} /></main> },
     {
       path: "/personal/",
@@ -79,9 +87,7 @@ export default {
       body: <main><NamedWidget initial={0} /></main>,
       render: () => (
         <main>
-          <Personal fallback={<p>Loading</p>}>
-            {async (_req, { cookies }) => <NamedWidget initial={Number(cookies.get("n") ?? "7")} />}
-          </Personal>
+          <Mine fallback={<p>Loading</p>} />
         </main>
       ),
     },
@@ -111,7 +117,7 @@ export default {
       }
       const pHtml = await (await fetch(new URL("/personal/", server.url), { headers: { cookie: "n=9" } })).text();
       if (!pHtml.includes('data-count="9"') || !pHtml.includes('aria-haspopup="dialog"')) {
-        throw new Error(mode + " Personal missing rendered named React island: " + pHtml);
+        throw new Error(mode + " personal part is missing the named React island: " + pHtml);
       }
       const staticHtml = await (await fetch(new URL("/static/", server.url))).text();
       if (mode === "start" && staticHtml.includes('<script type="module"')) throw new Error("static page shipped script");
@@ -164,13 +170,10 @@ test("jsx-precompile preserves real VNodes for islands, cloneElement, asChild, a
   expect(reactPage!).toContain("__bj_t(");
 
   expect(
-    precompileJsx(
-      `import { island } from "bloodjet";\nfunction C() { return <button>Hi</button>; }\nexport default island(import.meta, C);`,
-      true,
-    ),
+    precompileJsx(`"use client";\nfunction C() { return <button>Hi</button>; }\nexport default C;`, true),
   ).toBeNull();
   expect(
-    precompileJsx(`import { cloneElement } from "react";\nexport const x = (c: any) => cloneElement(c, {});`, true),
+    precompileJsx(`import { cloneElement } from "react";\nexport const x = cloneElement(<b>Hi</b>, {});`, true),
   ).toBeNull();
 
   const helper = precompileJsx(
@@ -195,13 +198,14 @@ test("jsx-precompile preserves real VNodes for islands, cloneElement, asChild, a
 test("pure Preact sites pay zero client JS overhead and never load preact/compat", async () => {
   await Bun.write(
     tmpDir + "/counter.tsx",
-    `import { useState } from "preact/hooks";
-import { island } from "../../src/index.tsx";
+    `"use client";
+import { useState } from "preact/hooks";
+
 function Counter() {
   const [n, setN] = useState(0);
   return <button onClick={() => setN(n + 1)}>{n}</button>;
 }
-export default island(import.meta, Counter, "load");
+export const hydrate = "load"; export default Counter;
 `,
   );
   await Bun.write(
@@ -224,8 +228,8 @@ export default {
   const jsEntries = [...files.entries()].filter(([k]) => k.endsWith(".js"));
   expect(jsEntries.length).toBe(1);
   const js = await jsEntries[0][1].text();
-  expect(js).not.toContain("createPortal");
-  expect(jsEntries[0][1].size).toBeLessThan(14600);
+  expect(js).not.toContain("isReactComponent");
+  expect(jsEntries[0][1].size).toBeLessThan(17_550);
   expect(await files.get("/about/index.html")!.text()).not.toContain('<script type="module"');
 });
 
@@ -242,7 +246,7 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
       `import type { Site } from "bloodjet";
       export default {
         origin: "https://precompile.test",
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <main>Home</main> },
           {
             path: "/site-check/",
@@ -250,7 +254,7 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
             render: () => {
               const mk = () => <section class="ok"><span>from-site</span></section>;
               const vnode = mk();
-              const precompiled = Array.isArray((vnode as { _s?: unknown })._s) && vnode.type === "section";
+              const precompiled = Boolean((vnode as { _t?: unknown })._t) && vnode.type === "section";
               return <main data-site-precompiled={String(precompiled)}>{vnode}</main>;
             },
           },
@@ -264,7 +268,7 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
       export default function Page() {
         const mk = () => <article class="ok"><h2>from-route</h2></article>;
         const vnode = mk();
-        const precompiled = Array.isArray((vnode as { _s?: unknown })._s) && vnode.type === "article";
+        const precompiled = Boolean((vnode as { _t?: unknown })._t) && vnode.type === "article";
         return <main data-route-precompiled={String(precompiled)}>{vnode}</main>;
       }`,
     );
@@ -282,19 +286,7 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
       stderr: "pipe",
     });
     try {
-      let ready = false;
-      for (let i = 0; i < 120; i++) {
-        if (proc.exitCode !== null) break;
-        try {
-          const r = await fetch(`http://127.0.0.1:${port}/`);
-          if (r.status === 200) {
-            ready = true;
-            break;
-          }
-        } catch {}
-        await Bun.sleep(25);
-      }
-      expect(ready).toBe(true);
+      expect((await waitUntilReady(proc, port, "/")).status).toBe(200);
 
       const siteHtml = await (await fetch(`http://127.0.0.1:${port}/site-check/`)).text();
       expect(siteHtml).toContain('data-site-precompiled="true"');
@@ -318,3 +310,77 @@ test("real CLI bloodjet start precompiles both site.tsx and routes/ TSX files (a
     rmSync(root, { recursive: true, force: true });
   }
 }, 25_000);
+
+test.skipIf(skipIfNoChromium("linked-package"))(
+  "a linked package that has its own Preact uses the site's, on the server and in the browser",
+  async () => {
+    const preact = await realpath(dirname(Bun.resolveSync("preact/package.json", import.meta.dir)));
+    await cp(preact, tmpDir + "/ui/node_modules/preact", { recursive: true });
+    await Bun.write(tmpDir + "/ui/package.json", `{ "name": "ui", "type": "module", "exports": "./index.tsx" }`);
+    await Bun.write(
+      tmpDir + "/ui/index.tsx",
+      `import { createContext } from "preact";
+import { useContext, useState } from "preact/hooks";
+export const Color = createContext("none");
+export const useCount = () => useState(0);
+export const Shown = () => <b>{useContext(Color)}</b>;
+`,
+    );
+    const site = tmpDir + "/site";
+    await Bun.write(
+      site + "/counter.tsx",
+      `"use client";
+import { useState } from "preact/hooks";
+import { Color, Shown, useCount } from "ui";
+export const hydrate = "load";
+export default function Counter() {
+  const [color] = useState("red");
+  const [count, setCount] = useCount();
+  const [step] = useState(5);
+  return <Color.Provider value={color}><button onClick={() => setCount(count + step)}>{count}<Shown /></button></Color.Provider>;
+}
+`,
+    );
+    await Bun.write(
+      site + "/site.tsx",
+      `import Counter from "./counter";
+export default {
+  visitor: null, pages: [
+    { path: "/", meta: { title: "Static" }, body: <Counter /> },
+    { path: "/live/", meta: { title: "Live" }, render: () => <Counter /> },
+  ],
+};
+`,
+    );
+    await Bun.write(site + "/node_modules/.keep", "");
+    await symlink(tmpDir + "/ui", site + "/node_modules/ui");
+
+    const bun = (script: string) =>
+      Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
+    const build = bun(`await (await import("../src/build/build")).publish(${JSON.stringify(site)}, { json: true });`);
+    expect([await build.exited, await new Response(build.stderr).text()]).toEqual([0, ""]);
+    await using server = bun(
+      `console.log((await (await import("../src/server/serve")).start(${JSON.stringify(site)}, 0)).url.href);`,
+    );
+    let url = "";
+    for await (const chunk of server.stdout) {
+      url = /http:\S+/.exec(new TextDecoder().decode(chunk))?.[0] ?? "";
+      if (url) break;
+    }
+    const chrome = await launchChrome();
+    try {
+      using page = await openPage(chrome);
+      const button = `document.querySelector("button")`;
+      for (const path of ["", "live/"]) {
+        await page.open(url + path);
+        await page.waitFor(`${button}?.textContent === "0red"`);
+        // A press counts from the moment the island runs.
+        await page.waitFor(`(${button}.click(), Number.parseInt(${button}.textContent) > 0)`);
+        expect(await page.run<string>(`${button}.textContent`)).toMatch(/^\d*[05]red$/);
+      }
+    } finally {
+      await chrome.close();
+    }
+  },
+  30_000,
+);

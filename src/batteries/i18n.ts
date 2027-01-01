@@ -1,5 +1,20 @@
-import { h } from "preact";
-import type { Metadata, Middleware, Page, RewriteRule } from "../index";
+import { h, isValidElement } from "preact";
+import { GUARDS_NOTHING, KNOWS_ALL_FORMS, MIDDLEWARE_GUARDS, setMark } from "../core/constants";
+import { hasCookieHeader, readCookie, setCookie } from "../core/cookies";
+import { stopsAtMistakes } from "../core/development";
+import { CONTROL_CHARS, inferTextDir, isPrefetchRequest, parseExactOrigin } from "../core/http-utils";
+import { queryOf } from "../core/query";
+import { NO_SITE, safeHref } from "../core/redirect";
+import type { Address, Context, Metadata, Middleware, Page, RewriteRule, SharedContext, SharedPage } from "../index";
+import { admitPathname, isValidHost, plainHost } from "../routing/admit";
+import { encodePathSegment, href as buildHref, validateParamSegment } from "../routing/route-match";
+import { trimEndSlashes } from "../core/slashes";
+
+type ActiveScope = { trailingSlash?: boolean; client?: { proto?: string } };
+const getActiveScope = () =>
+  (globalThis as Record<symbol, (() => ActiveScope | undefined) | undefined>)[
+    Symbol.for("bloodjet.getRequestScope")
+  ]?.();
 
 export type PluralCategory = "zero" | "one" | "two" | "few" | "many" | "other";
 
@@ -92,7 +107,7 @@ export interface I18nConfig<L extends string, M extends Catalog = Catalog> {
 export interface LocalizedPage<L extends string, M extends Catalog = Catalog> {
   path: string;
   locales?: readonly L[];
-  page: (locale: L, t: Translator<L, M>) => Omit<Page, "path">;
+  page: (locale: L, t: Translator<L, M>) => WithoutPath<Page>;
 }
 
 export interface ResolvedLocale<L extends string> {
@@ -104,14 +119,13 @@ export interface ResolvedLocale<L extends string> {
   vary?: boolean;
 }
 
-export type PublicMiddleware = Middleware & { public: true };
+type WithoutPath<P> = P extends Page ? Omit<P, "path"> : never;
 
 type MaxTag = readonly [raw: string, lang: string, script: string, region: string];
 type RawHit = readonly [value: MessageValue, sourceTag: string, fromFallback: boolean];
 type DomainEntry<L extends string> = readonly [host: string, locale: L, origin: string];
 
 const PLURAL_KEY_RE = /^(?:zero|one|two|few|many|other|type|locale|=-?\d+(?:\.\d+)?)$/;
-const RTL_SCRIPT_RE = /^(?:Arab|Hebr|Syrc|Thaa|Nkoo|Adlm|Rohg)$/i;
 const EN_US_RE = /^(?:US|CA|AS|GU|MP|PR|UM|VI|PH)$/;
 const CLOSE_PAIR_RE = /^(?:bs:hr|bs:sr|hr:sr|id:ms|nb:nn)$/;
 const ACCEPT_RE =
@@ -119,18 +133,7 @@ const ACCEPT_RE =
 const UNSAFE_RE = /[\x00-\x1f\x7f\\]|%0[ad0]/i;
 const EXTERNAL_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const FILE_EXT_RE = /\/[^/]+\.[a-z0-9]{1,10}$/i;
-const PREFETCH_RE = /\b(?:prefetch|prerender)\b/i;
-function isPrefetchRequest(request: Request): boolean {
-  const h = request.headers;
-  return (
-    h.get("x-bloodjet-prefetch") === "1" ||
-    PREFETCH_RE.test(h.get("sec-purpose") ?? "") ||
-    /\bprefetch\b/i.test(h.get("purpose") ?? "") ||
-    (h.get("x-moz") ?? "").toLowerCase() === "prefetch"
-  );
-}
 const SKIP_RE = /^\/(?:_bloodjet|api)\/|\/[^/]+\.[a-z0-9]{1,10}$/i;
-const PRIVATE_NO_STORE = "private, no-store";
 const BAD_HOST_RE = /[\s\x00-\x1f\x7f@/\\?#,;'"<>]/;
 
 const fmtCache = new Map<string, unknown>();
@@ -155,16 +158,8 @@ function maximizeTag(tag: string): MaxTag | null {
   }
 }
 
-const RTL_LANG_RE = /^(?:ar|he|iw|fa|ur|dv|ckb|ps|yi|syr|nqo|sd|ug|ks)$/i;
-
 /** Detect writing direction ("ltr" or "rtl") from the locale's maximized CLDR script. */
-export function localeDir(locale: string): "ltr" | "rtl" {
-  const max = maximizeTag(locale);
-  if (!max) return "ltr";
-  return RTL_SCRIPT_RE.test(max[2]) || (!max[2] && RTL_LANG_RE.test(max[1])) || RTL_LANG_RE.test(max[1])
-    ? "rtl"
-    : "ltr";
-}
+export const localeDir = (locale: string): "ltr" | "rtl" => inferTextDir(locale) ?? "ltr";
 
 function lookupMessage(catalog: Catalog | undefined, key: string): MessageValue | undefined {
   if (!catalog) return undefined;
@@ -206,7 +201,6 @@ function formatPlural(message: PluralMessage, sourceTag: string, vars?: Record<s
   return interpolate(template, vars, () => getFmt(Intl.NumberFormat, pluralTag).format(count));
 }
 
-/** Create a typed, browser-safe translator bound to one locale and message catalog (or island pick). */
 export function createTranslator<L extends string, M extends Catalog>(
   locale: L,
   messages: M,
@@ -218,14 +212,14 @@ export function createTranslator<L extends string, M extends Catalog>(
   function resolveRaw(key: string): RawHit | undefined {
     const direct = lookupMessage(messages, key);
     if (direct) return [direct, tag, false];
-    const dev = globalThis.process?.env?.NODE_ENV !== "production";
+    const isStrict = stopsAtMistakes();
     const fallback = lookupMessage(options?.fallback, key);
     if (fallback) {
-      if (dev) console.warn(`[bloodjet/i18n] Missing "${key}" in "${locale}"`);
+      if (isStrict) console.warn(`[bloodjet/i18n] Missing "${key}" in "${locale}"`);
       return [fallback, fallbackTag, true];
     }
     if (direct === "") return ["", tag, false];
-    if (dev) throw new Error(`Missing "${key}" in "${locale}"`);
+    if (isStrict) throw new Error(`Missing "${key}" in "${locale}"`);
   }
 
   const translate = ((key: string, vars?: Record<string, string | number>) => {
@@ -343,7 +337,6 @@ function cleanPath(pathname: string): string {
   return (pathname.startsWith("/") ? pathname : "/" + pathname).replace(/\/{2,}/g, "/");
 }
 
-/** Extract a leading locale path segment (e.g. "/ar/about/" -> { locale: "ar", pathname: "/about/" }). */
 export function extractLocale<L extends string>(
   pathname: string,
   locales: readonly L[],
@@ -357,7 +350,7 @@ export function extractLocale<L extends string>(
 function normalizePath(pathname: string, trailingSlash: boolean): string {
   const clean = cleanPath(pathname);
   if (clean === "/") return "/";
-  return trailingSlash && !FILE_EXT_RE.test(clean) ? clean.replace(/\/?$/, "/") : clean.replace(/\/+$/, "");
+  return trailingSlash && !FILE_EXT_RE.test(clean) ? clean.replace(/\/?$/, "/") : trimEndSlashes(clean);
 }
 
 function stripBasePath(pathname: string, basePath: string): string | null {
@@ -427,12 +420,14 @@ export interface I18nInstance<L extends string, M extends Catalog = Catalog> {
   meta(locale: L, path: string, extra?: Metadata, subset?: readonly L[]): Metadata;
   t(locale: L): Translator<L, M>;
   load(locale: L): Promise<Translator<L, M>>;
-  resolve(request: Request, options?: { detect?: "all" | "root" | false }): ResolvedLocale<L>;
-  middleware(options?: { detect?: "root" | "all" | false }): PublicMiddleware;
+  resolve(request: Request, options?: { detect?: "all" | "root" | false; trailingSlash?: boolean }): ResolvedLocale<L>;
+  middleware(options?: { detect?: "root" | "all" | false; trailingSlash?: boolean }): {
+    match: (address: Address) => boolean;
+    handle: Middleware;
+  };
   pages(specs: LocalizedPage<L, M>[]): Page[];
   rewrites(paths: readonly string[]): RewriteRule[];
 }
-/** Configure path or domain i18n, typed messages, RTL, SEO alternates, and crawler-safe middleware. */
 export function createI18n<const L extends string, const D extends L, const Ms extends Partial<Record<L, Catalog>>>(
   config: Omit<I18nConfig<L, Catalog>, "defaultLocale" | "messages"> & {
     defaultLocale: D;
@@ -443,8 +438,11 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(config
 export function createI18n<L extends string, M extends Catalog = Catalog>(
   config: I18nConfig<L, M>,
 ): I18nInstance<L, M> {
-  const { locales, defaultLocale, prefix = "as-needed", trailingSlash = true } = config;
-  const basePath = (config.basePath ?? "").replace(/\/+$/, "");
+  const { locales, defaultLocale, prefix = "as-needed" } = config;
+  const explicitTrailingSlash = config.trailingSlash;
+  const activeSlash = (override?: boolean) =>
+    explicitTrailingSlash ?? override ?? getActiveScope()?.trailingSlash ?? true;
+  const basePath = trimEndSlashes(config.basePath ?? "");
   const cookieName = config.cookie === false ? null : (config.cookie ?? "bj_locale");
   if (!locales.length || !locales.includes(defaultLocale)) throw new Error("Invalid defaultLocale");
   const tagOf = (loc: L) => new Intl.Locale(loc).baseName;
@@ -454,56 +452,101 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
 
   const domains: DomainEntry<L>[] = [];
   for (const [loc, raw] of Object.entries(config.domains ?? {}) as [L, string][]) {
+    if (raw.includes("\\") || CONTROL_CHARS.test(raw)) throw new Error("Invalid domain");
     const parsed = locales.includes(loc) ? URL.parse(raw.includes("://") ? raw : "https://" + raw) : null;
-    if (!parsed?.hostname || domains.some((e) => e[0] === parsed.hostname)) throw new Error("Invalid domain");
-    domains.push([parsed.hostname, loc, parsed.origin]);
+    if (
+      !parsed?.hostname ||
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password ||
+      !isValidHost(parsed.host) ||
+      domains.some((e) => e[0] === plainHost(parsed.hostname))
+    ) {
+      throw new Error("Invalid domain");
+    }
+    domains.push([plainHost(parsed.hostname), loc, parsed.origin]);
   }
 
   const { t, load } = createCatalogStore(defaultLocale, config.timeZone, config.messages);
   const domainFor = (loc: L) => domains.find((entry) => entry[1] === loc)?.[2];
-  const withBase = (p: string) => (!basePath ? p : basePath + (p === "/" && !trailingSlash ? "" : p));
+  const withBase = (p: string, slash = activeSlash()) => (!basePath ? p : basePath + (p === "/" && !slash ? "" : p));
 
-  function localize(locale: L, clean: string, forcePrefix = false): string {
+  function localize(locale: L, clean: string, forcePrefix = false, slash = activeSlash()): string {
     if (!forcePrefix && prefix === "as-needed" && locale === defaultLocale) return clean;
-    return `/${locale.toLowerCase()}${clean === "/" && !trailingSlash ? "" : clean}`;
+    return `/${locale.toLowerCase()}${clean === "/" && !slash ? "" : clean}`;
+  }
+
+  function encodeHrefPath(rawPath: string, slash: boolean): string {
+    const clean = normalizePath(extractLocale(rawPath, locales).pathname, slash);
+    if (clean === "/") return "/";
+    const admitted = admitPathname(clean);
+    if (admitted === null) throw new Error(`Invalid path "${rawPath}" in i18n.href()`);
+    const trailing = admitted.endsWith("/");
+    const parts = (trailing ? admitted.slice(1, -1) : admitted.slice(1)).split("/");
+    const encoded = parts.map((part) => encodePathSegment(validateParamSegment(part, `i18n.href("${rawPath}")`, true)));
+    return "/" + encoded.join("/") + (trailing ? "/" : "");
   }
 
   function href(locale: L, input = "/", options?: { origin?: string; switch?: boolean }): string {
-    if (EXTERNAL_RE.test(input) || input.startsWith("#")) return input;
+    if (EXTERNAL_RE.test(input) || !safeHref(input, NO_SITE)) {
+      throw new Error(`i18n.href() takes site-relative paths only (got "${input}")`);
+    }
+    if (input.startsWith("#")) return input;
+    let originPrefix = domainFor(locale) ?? "";
+    if (!originPrefix && options?.origin !== undefined) {
+      const normalizedOrigin = trimEndSlashes(options.origin);
+      const parsedOrigin = parseExactOrigin(normalizedOrigin);
+      if (!parsedOrigin || normalizedOrigin.includes("\\") || !isValidHost(new URL(parsedOrigin).host)) {
+        throw new Error(`Invalid origin "${options.origin}" in i18n.href()`);
+      }
+      originPrefix = parsedOrigin;
+    }
     const sep = input.search(/[?#]/);
     const [rawPath, suffix] = sep === -1 ? [input, ""] : [input.slice(0, sep) || "/", input.slice(sep)];
     const hashIdx = suffix.indexOf("#");
     let query = hashIdx === -1 ? suffix : suffix.slice(0, hashIdx);
     const hash = hashIdx === -1 ? "" : suffix.slice(hashIdx);
-    const clean = normalizePath(extractLocale(rawPath, locales).pathname, trailingSlash);
+    const slash = activeSlash();
+    const clean = encodeHrefPath(rawPath, slash);
     const domain = domainFor(locale);
     const useDefaultPrefix = Boolean(
       options?.switch && cookieName && !domain && prefix === "as-needed" && locale === defaultLocale,
     );
-    const path = domain ? clean : localize(locale, clean, useDefaultPrefix);
+    const path = domain ? clean : localize(locale, clean, useDefaultPrefix, slash);
     if (options?.switch && cookieName && !useDefaultPrefix) {
-      const params = new URLSearchParams(query.startsWith("?") ? query.slice(1) : "");
+      const params = queryOf(query);
       params.set(cookieName, locale);
       query = "?" + params.toString();
     }
-    return (domain ?? options?.origin?.replace(/\/+$/, "") ?? "") + withBase(path) + query + hash;
+    return originPrefix + withBase(path, slash) + query + hash;
   }
 
   function meta(locale: L, path: string, extra?: Metadata, subset: readonly L[] = locales): Metadata {
-    const languages: Record<string, string> = {};
-    for (const loc of subset) languages[tagOf(loc)] = href(loc, path);
-    languages["x-default"] = href(subset.includes(defaultLocale) ? defaultLocale : subset[0], path);
+    const isDynamic = path.includes("[");
+    let languages: Record<string, string> | undefined = extra?.alternates?.languages;
+    if (!isDynamic) {
+      const auto: Record<string, string> = {};
+      for (const loc of subset) auto[tagOf(loc)] = href(loc, path);
+      auto["x-default"] = href(subset.includes(defaultLocale) ? defaultLocale : subset[0], path);
+      languages = { ...auto, ...languages };
+    }
+    const alternates =
+      extra?.alternates || languages ? { ...extra?.alternates, ...(languages ? { languages } : {}) } : undefined;
     const out: Metadata = {
       ...extra,
       lang: extra?.lang ?? tagOf(locale),
       dir: extra?.dir ?? localeDir(locale),
-      alternates: { ...extra?.alternates, languages: { ...languages, ...extra?.alternates?.languages } },
+      ...(alternates ? { alternates } : {}),
     };
-    if (domainFor(locale) && extra?.canonical === undefined) out.canonical = href(locale, path);
+    if (!isDynamic && domainFor(locale) && extra?.canonical === undefined) out.canonical = href(locale, path);
     return out;
   }
 
-  function resolve(request: Request, options?: { detect?: "root" | "all" | false }): ResolvedLocale<L> {
+  function resolve(
+    request: Request,
+    options?: { detect?: "root" | "all" | false; trailingSlash?: boolean },
+  ): ResolvedLocale<L> {
+    const slash = activeSlash(options?.trailingSlash);
     const url = new URL(request.url);
     const stripped = stripBasePath(url.pathname, basePath);
     if (stripped === null) return { locale: defaultLocale, pathname: url.pathname };
@@ -516,13 +559,13 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
     let domainMatch: DomainEntry<L> | undefined;
     if (domains.length) {
       const rawHost = request.headers.get("host") ?? url.host;
-      const host =
-        rawHost.length <= 260 && !BAD_HOST_RE.test(rawHost) ? URL.parse("http://" + rawHost)?.hostname : null;
+      const parsed = rawHost.length <= 260 && !BAD_HOST_RE.test(rawHost) ? URL.parse("http://" + rawHost) : null;
+      const host = parsed && plainHost(parsed.hostname);
       domainMatch = host ? domains.find((entry) => entry[0] === host) : undefined;
     }
 
     const { locale: pathLoc, pathname: rest } = extractLocale(pathname, locales);
-    const safeNorm = (raw: string) => (UNSAFE_RE.test(raw) ? "/" : normalizePath(raw, trailingSlash));
+    const safeNorm = (raw: string) => (UNSAFE_RE.test(raw) ? "/" : normalizePath(raw, slash));
     if (cookieName && url.searchParams.has(cookieName)) {
       const rawSwitch = url.searchParams.get(cookieName) ?? "";
       const switchLoc = locales.find((loc) => loc.toLowerCase() === rawSwitch.toLowerCase());
@@ -533,11 +576,11 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
         cleanParams.delete(cookieName);
         const cleanQuery = cleanParams.size ? "?" + cleanParams.toString() : "";
         const safeQuery = UNSAFE_RE.test(cleanQuery) ? "" : cleanQuery;
-        const target = domainMatch ? subPath : localize(switchLoc, subPath);
+        const target = domainMatch ? subPath : localize(switchLoc, subPath, false, slash);
         return {
           locale: switchLoc,
           pathname: subPath,
-          redirect: withBase(target) + safeQuery,
+          redirect: withBase(target, slash) + safeQuery,
           status: 307,
           setCookie: true,
         };
@@ -547,8 +590,6 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
     if (domainMatch) return { locale: domainMatch[1], pathname };
 
     const search = UNSAFE_RE.test(url.search) ? "" : url.search;
-    const rawCk = cookieName && new Bun.CookieMap(request.headers.get("cookie") ?? "").get(cookieName);
-    const cookieLocale = rawCk ? locales.find((loc) => loc.toLowerCase() === rawCk.toLowerCase()) : undefined;
     const redir = (
       locale: L,
       target: string,
@@ -556,7 +597,14 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
       status: 307 | 308,
       setCookie?: boolean,
       vary?: boolean,
-    ): ResolvedLocale<L> => ({ locale, pathname: target, redirect: withBase(to) + search, status, setCookie, vary });
+    ): ResolvedLocale<L> => ({
+      locale,
+      pathname: target,
+      redirect: withBase(to, slash) + search,
+      status,
+      setCookie,
+      vary,
+    });
 
     if (pathLoc) {
       const subPath = safeNorm(rest);
@@ -566,7 +614,7 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
           : redir(pathLoc, subPath, subPath, 307, true);
       }
       if (pathname.split("/")[1] !== pathLoc.toLowerCase()) {
-        return redir(pathLoc, subPath, localize(pathLoc, subPath), 308);
+        return redir(pathLoc, subPath, localize(pathLoc, subPath, false, slash), 308);
       }
       return { locale: pathLoc, pathname: subPath };
     }
@@ -577,55 +625,60 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
     if (!choosesLocale || (accept && !/html|\*\//.test(accept))) return { locale: defaultLocale, pathname };
 
     // Without detection only a saved choice moves a visitor, never the browser's languages.
+    const rawCk = cookieName && hasCookieHeader(request) ? readCookie(request, cookieName) : null;
+    const cookieLocale = rawCk ? locales.find((loc) => loc.toLowerCase() === rawCk.toLowerCase()) : undefined;
     const acceptLang = detect !== false && request.headers.get("accept-language");
     const picked = cookieLocale ?? (acceptLang ? negotiateLocale(acceptLang, locales, defaultLocale) : defaultLocale);
     const targetPath = safeNorm(pathname);
     if (prefix === "always" || picked !== defaultLocale) {
-      return redir(picked, targetPath, localize(picked, targetPath), 307, !prefetch && cookieLocale !== picked, true);
+      return redir(
+        picked,
+        targetPath,
+        localize(picked, targetPath, false, slash),
+        307,
+        !prefetch && cookieLocale !== picked,
+        true,
+      );
     }
     return { locale: defaultLocale, pathname: targetPath, vary: true };
   }
 
-  function middleware(options?: { detect?: "root" | "all" | false }): PublicMiddleware {
-    const varyHeader = [options?.detect !== false && "Accept-Language", cookieName && "Cookie"]
-      .filter(Boolean)
-      .join(", ");
+  /** The addresses from which `resolve` can send somebody to another one. The page is the same for everybody elsewhere. */
+  function mayRedirect({ path, searchParams }: Address, detect: "root" | "all" | false): boolean {
+    if (SKIP_RE.test(path)) return false;
+    if (cookieName && searchParams[cookieName] !== undefined) return true;
+    const { locale } = extractLocale(path, locales);
+    if (locale)
+      return (prefix === "as-needed" && locale === defaultLocale) || path.split("/")[1] !== locale.toLowerCase();
+    if (prefix === "always" || detect === "all") return true;
+    return path === "/" && (detect !== false || Boolean(cookieName));
+  }
+
+  function middleware(options?: { detect?: "root" | "all" | false; trailingSlash?: boolean }): {
+    match: (address: Address) => boolean;
+    handle: Middleware;
+  } {
     const handle: Middleware = async (request, ctx, next) => {
       if (!/^(?:GET|HEAD)$/.test(request.method)) return next();
       const resolved = resolve(request, options);
       if (SKIP_RE.test(resolved.pathname)) return next();
 
       ctx.locals.locale = resolved.locale;
-      if (resolved.status === 204 || resolved.status === 425) {
-        return new Response(null, {
-          status: resolved.status,
-          headers: { "Cache-Control": PRIVATE_NO_STORE, Vary: "Sec-Purpose, Purpose, X-Bloodjet-Prefetch" },
-        });
-      }
+      if (resolved.status === 204 || resolved.status === 425) return new Response(null, { status: resolved.status });
       if (resolved.setCookie && cookieName) {
-        ctx.cookies.set(cookieName, resolved.locale, {
+        setCookie(ctx.cookies, cookieName, resolved.locale, {
+          httpOnly: false,
           path: "/",
           maxAge: 31_536_000,
           sameSite: "lax",
-          secure: request.url.startsWith("https:"),
         });
       }
-      if (resolved.redirect) {
-        const hdrs: Record<string, string> = { Location: resolved.redirect, "Cache-Control": PRIVATE_NO_STORE };
-        if (resolved.vary && varyHeader) hdrs.Vary = varyHeader;
-        return new Response(null, { status: resolved.status, headers: hdrs });
-      }
-      const response = await next();
-      const headers = new Headers(response.headers);
-      headers.set("Content-Language", tagOf(resolved.locale));
-      const cur = headers.get("Vary");
-      if (resolved.vary && varyHeader && !/\*|accept-language/i.test(cur ?? "")) {
-        headers.set("Vary", cur ? `${cur}, ${varyHeader}` : varyHeader);
-      }
-      if (resolved.setCookie) headers.set("Cache-Control", PRIVATE_NO_STORE);
-      return new Response(response.body, { status: response.status, headers });
+      if (!resolved.redirect) return next();
+      return new Response(null, { status: resolved.status, headers: { Location: resolved.redirect } });
     };
-    return Object.assign(handle, { public: true as const });
+    const detect = options?.detect ?? "root";
+    const match = (address: Address) => mayRedirect(address, detect);
+    return { match: setMark(match, KNOWS_ALL_FORMS, true), handle: setMark(handle, MIDDLEWARE_GUARDS, GUARDS_NOTHING) };
   }
 
   function rewrites(paths: readonly string[]): RewriteRule[] {
@@ -633,7 +686,7 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
       prefix === "as-needed" && loc === defaultLocale
         ? []
         : paths.map((raw) => {
-            const from = normalizePath(raw, trailingSlash)
+            const from = normalizePath(raw, activeSlash())
               .replace(/\[\[?\.\.\.(\w+)\]?\]/g, "*$1")
               .replace(/\[(\w+)\]/g, ":$1");
             return { from, to: localize(loc, from.replace("*", ":")), when: { host } };
@@ -641,13 +694,54 @@ export function createI18n<L extends string, M extends Catalog = Catalog>(
     );
   }
 
+  function wrapDynamicRender(
+    loc: L,
+    path: string,
+    orig: NonNullable<Page["render"]>,
+    subset: readonly L[],
+  ): NonNullable<Page["render"]> {
+    type RenderResult = Awaited<ReturnType<NonNullable<Page["render"]>>>;
+    return (ctx: Context) => {
+      const apply = (out: unknown): RenderResult => {
+        if (!out || typeof out === "symbol" || out instanceof Response) return out as RenderResult;
+        const actualPath = buildHref(path, ctx.params);
+        const isView = typeof out === "object" && !Array.isArray(out) && !isValidElement(out) && "body" in out;
+        const viewMeta = isView ? (out as { meta?: Metadata }).meta : undefined;
+        const dyn = meta(loc, actualPath, viewMeta, subset);
+        const nextMeta: Metadata = {
+          ...viewMeta,
+          alternates: dyn.alternates,
+          ...(dyn.canonical !== undefined && viewMeta?.canonical === undefined ? { canonical: dyn.canonical } : {}),
+        };
+        return (
+          isView ? { ...(out as Record<string, unknown>), meta: nextMeta } : { body: out, meta: nextMeta }
+        ) as RenderResult;
+      };
+      const res = orig(ctx);
+      return res && typeof (res as PromiseLike<unknown>).then === "function"
+        ? (res as Promise<unknown>).then(apply)
+        : apply(res);
+    };
+  }
+
   function pages(defs: readonly LocalizedPage<L, M>[]): Page[] {
     const out: Page[] = defs.flatMap((def) => {
       const subset = def.locales ?? locales;
-      const clean = normalizePath(def.path, trailingSlash);
+      const clean = normalizePath(def.path, activeSlash());
+      const isDynamic = def.path.includes("[");
       return subset.map((loc) => {
         const built = def.page(loc, t(loc));
-        return { ...built, path: localize(loc, clean), meta: meta(loc, def.path, built.meta, subset) };
+        const render = isDynamic && built.render ? wrapDynamicRender(loc, clean, built.render, subset) : built.render;
+        const pageMeta: SharedPage["meta"] =
+          typeof built.meta === "function"
+            ? (ctx: SharedContext) => {
+                const res = (built.meta as (c: typeof ctx) => Metadata | Promise<Metadata>)(ctx);
+                return res && typeof (res as Promise<Metadata>).then === "function"
+                  ? (res as Promise<Metadata>).then((m) => meta(loc, def.path, m, subset))
+                  : meta(loc, def.path, res as Metadata, subset);
+              }
+            : meta(loc, def.path, built.meta, subset);
+        return { ...built, render, path: localize(loc, clean), meta: pageMeta } as Page;
       });
     });
     if (prefix === "always" && defs.some((def) => def.path === "/")) {

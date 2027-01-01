@@ -1,19 +1,25 @@
 import type { ObservabilityRuntime } from "../batteries/observability";
-import { secretGuard } from "../core/internal";
-import { formatDevError } from "./errors";
+import { showOwnFiles } from "../core/constants";
+import { logError } from "../core/log-error";
+import { fromElsewhere } from "../core/elsewhere";
+import { version } from "../../package.json";
+import type { DevErrorReport, DevProblem } from "../core/dev-error";
+import { describeDevError, printDevProblem } from "../core/site-errors";
 import type { DevCacheEvent, DevErrorEntry, DevMcpState, DevRequestLog, LastDevPage } from "./mcp";
 import type { Snapshot } from "./snapshot";
 
+/** The code around a mistake is for this computer only. The page can be open on another one. */
+export type LoggedError = { here: DevErrorReport; elsewhere: DevErrorReport };
+
 export interface DevState {
   readonly mcp: DevMcpState;
-  readonly recentRequests: DevRequestLog[];
   readonly panelHidden: boolean;
   readonly runtimeErrorCount: number;
   setPort(port: number): void;
   clearBuildError(buildId?: string): void;
-  log(error: unknown, kind?: "build" | "runtime"): string;
+  log(error: unknown, kind?: "build" | "runtime"): LoggedError;
   recordBrowserError(message: string): void;
-  recordRequest(method: string, path: string, status: number, durationMs: number, contentType: string): void;
+  recordRequest(entry: DevRequestLog): void;
   recordPage(path: string, response: Response, cacheEvents: DevCacheEvent[], runtimeErrorStart: number): void;
 }
 
@@ -32,29 +38,49 @@ export function createDevState(
   const recentRequests: DevRequestLog[] = [];
   const lastPages = new Map<string, LastDevPage>();
 
-  const recordError = (kind: "build" | "runtime", error: unknown) => {
-    const rawMsg = formatDevError(error, root);
-    const message = secretGuard()?.redact(rawMsg) ?? rawMsg;
-    const match = message.match(/(?:at\s+.*?\(?|^\s*)((?:[A-Za-z]:)?[^\s():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/m);
+  const recordRuntimeError = (entry: DevErrorEntry) => {
+    if (!fromElsewhere.getStore() && runtimeErrors.push(entry) > 25) runtimeErrors.shift();
+  };
+
+  const recordError = (kind: "build" | "runtime", error: unknown): LoggedError => {
+    const problems = describeDevError(error, root, kind);
+    const reportOf = (shown: DevProblem[]): DevErrorReport => ({
+      ...shown[0]!,
+      kind,
+      text: shown.map(printDevProblem).join("\n\n"),
+      versions: `Bloodjet ${version}, Bun ${Bun.version}`,
+    });
+    const here = reportOf(problems);
+    const { files, source, fix } = here;
+    const meta = getObs()?.devErrMeta(error);
     const entry: DevErrorEntry = {
       kind,
       ts: new Date().toISOString(),
-      message,
-      file: match?.[1],
-      line: match ? Number(match[2]) : undefined,
-      column: match?.[3] ? Number(match[3]) : undefined,
-      ...getObs()?.devErrMeta(error),
+      message: here.text,
+      file: files[0],
+      line: source?.line,
+      column: source?.column,
+      ...(fix && { fix }),
+      ...meta,
     };
     if (kind === "build") lastBuildError = entry;
-    else if (runtimeErrors.push(entry) > 25) runtimeErrors.shift();
-    return message;
+    else recordRuntimeError(entry);
+    return { here, elsewhere: reportOf(problems.map(({ source, ...rest }) => rest)) };
+  };
+
+  const logOnce = (text: string) => {
+    if (fromElsewhere.getStore()) return logError(text);
+    if (text !== logged) logError(text);
+    logged = text;
   };
 
   const log = (error: unknown, kind: "build" | "runtime" = "build") => {
-    const message = recordError(kind, error);
-    if (message !== logged) console.error(message);
-    logged = message;
-    return message;
+    const report = recordError(kind, error);
+    const { text } = report.here;
+    if (kind === "runtime") logOnce(text);
+    // The code of the site is this computer's own, whoever asks for a page of it.
+    else fromElsewhere.exit(() => logOnce(text));
+    return report;
   };
 
   const mcp: DevMcpState = {
@@ -84,7 +110,6 @@ export function createDevState(
 
   return {
     mcp,
-    recentRequests,
     get panelHidden() {
       return panelHidden;
     },
@@ -102,31 +127,16 @@ export function createDevState(
       }
     },
     log,
-    recordBrowserError(message: string) {
-      const text = "[browser] " + message.slice(0, 800);
-      if (runtimeErrors.push({ kind: "runtime", ts: new Date().toISOString(), message: text }) > 25) {
-        runtimeErrors.shift();
-      }
-      if (text !== logged) {
-        console.error(text);
-        logged = text;
-      }
+    recordBrowserError(message) {
+      const text = "[browser] " + showOwnFiles(message).slice(0, 800);
+      recordRuntimeError({ kind: "runtime", ts: new Date().toISOString(), message: text });
+      logOnce(text);
     },
-    recordRequest(method, path, status, durationMs, contentType) {
-      if (
-        recentRequests.push({
-          ts: new Date().toISOString(),
-          method,
-          path,
-          status,
-          durationMs: Number(durationMs.toFixed(2)),
-          contentType,
-        }) > 50
-      ) {
-        recentRequests.shift();
-      }
+    recordRequest(entry) {
+      if (!fromElsewhere.getStore() && recentRequests.push(entry) > 50) recentRequests.shift();
     },
     recordPage(path, response, cacheEvents, runtimeErrorStart) {
+      if (fromElsewhere.getStore()) return;
       lastPages.delete(path);
       lastPages.set(path, {
         s: response.status,

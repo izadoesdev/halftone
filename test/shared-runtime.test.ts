@@ -32,22 +32,24 @@ async function writeFixture(dir: string, img: Uint8Array) {
     Bun.write(resolve(dir, "pixel.png"), img),
     Bun.write(
       resolve(dir, "counter.tsx"),
-      `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
-export default island(import.meta, function Counter({ start }: { start: number }) {
+      `"use client";
+import { useState } from "preact/hooks";
+
+export default function Counter({ start }: { start: number }) {
   const [n, setN] = useState(start);
   return <button onClick={() => setN(n + 1)}>{n}</button>;
-});
+}
 `,
     ),
     Bun.write(
       resolve(dir, "toggle.tsx"),
-      `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
-export default island(import.meta, function Toggle({ label }: { label: string }) {
+      `"use client";
+import { useState } from "preact/hooks";
+
+export default function Toggle({ label }: { label: string }) {
   const [on, setOn] = useState(false);
   return <button onClick={() => setOn(!on)}>{label}:{on ? "1" : "0"}</button>;
-});
+}
 `,
     ),
     Bun.write(
@@ -55,15 +57,16 @@ export default island(import.meta, function Toggle({ label }: { label: string })
       `import { Image, type Site } from "bloodjet";
 import Counter from "./counter";
 import Toggle from "./toggle";
+import pixel from "./pixel.png";
 export default {
   navigation: true,
   style: "styles.css",
   inlineStyles: false,
-  pages: [
+  visitor: null, pages: [
     {
       path: "/",
       meta: { title: "Home" },
-      body: <main><h1>Hi</h1><Counter start={3} /><Toggle label="a" /><Image src="./pixel.png" alt="dot" width={8} height={8} /></main>,
+      body: <main><h1>Hi</h1><Counter start={3} /><Toggle label="a" /><Image src={pixel} alt="dot" width={8} height={8} /></main>,
     },
     { path: "/live", meta: { title: "Live" }, render: () => <main><Counter start={7} /></main> },
   ],
@@ -101,35 +104,39 @@ test("page with both normal and late island downloads one runtime chunk and star
     await Promise.all([
       Bun.write(
         resolve(dir, "normal.tsx"),
-        `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
-export default island(import.meta, function Normal({ start }: { start: number }) {
+        `"use client";
+import { useState } from "preact/hooks";
+
+export const hydrate = "visible";
+export default function Normal({ start }: { start: number }) {
   const [n, setN] = useState(start);
   return <button id="normal-btn" type="button" onClick={() => setN(n + 1)}>normal:{n}</button>;
-}, "visible");
+}
 `,
       ),
       Bun.write(
         resolve(dir, "late.tsx"),
-        `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
-export default island(import.meta, function Late({ start }: { start: number }) {
+        `"use client";
+import { useState } from "preact/hooks";
+
+export default function Late({ start }: { start: number }) {
   const [n, setN] = useState(start);
   return <button id="late-btn" type="button" onClick={() => setN(n + 1)}>late:{n}</button>;
-});
+}
 `,
       ),
       Bun.write(
         resolve(dir, "site.tsx"),
-        `import { Personal, type Site } from "bloodjet";
+        `import { personal, type Site } from "bloodjet";
 import Normal from "./normal";
 import Late from "./late";
+const Own = personal("shared-runtime-own", () => <Late start={10} />);
 export default {
-  pages: [
+  visitor: null, pages: [
     {
       path: "/",
       meta: { title: "Combo" },
-      body: <main><Normal start={1} /><Personal fallback={<i>loading</i>}>{() => <Late start={10} />}</Personal></main>,
+      body: <main><Normal start={1} /><Own fallback={<i>loading</i>} /></main>,
     },
   ],
 } satisfies Site;

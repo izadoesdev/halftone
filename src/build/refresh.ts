@@ -1,10 +1,30 @@
 import { probeModuleExports } from "../core/project-state";
 import { dirname, relative, resolve } from "node:path";
-import { checkIncompatiblePackage, INCOMPATIBLE_SPECIFIER, REACT_COMPAT_MAP, REACT_SPECIFIER } from "../site/compat";
-import { assetPrefix, type Bundle, type Client } from "../core/constants";
+import {
+  checkIncompatiblePackage,
+  INCOMPATIBLE_SPECIFIER,
+  REACT_COMPAT_MAP,
+  REACT_SPECIFIER,
+  resolveBrowserPreact,
+} from "../site/compat";
+import { assetPrefix, type Bundle, type Client, type ClientDep } from "../core/constants";
+import { IS_DIST, fwPath, resolveDevBloodjetExport } from "../core/fw-path";
+
 import { hash } from "../core/cache";
-import { serverOnlyPlugin } from "../site/server-only";
-import { scanNonPunct } from "../core/jsx-precompile";
+import { clientLoaderFor, importTypesIn } from "../core/client-boundary";
+import { collectReachable } from "../routing/route-scan";
+import { serverOnlyPlugin } from "../site/client-files";
+import {
+  addImporters,
+  heldImports,
+  isShared,
+  loadHeldModule,
+  printForPatch,
+  slash,
+  type DevModules,
+  type LoadedSource,
+  type PatchedModule,
+} from "./dev-modules";
 
 // Every edit produces a new bundle. State only survives if all of them share one copy of Preact.
 const baseShared = [
@@ -31,7 +51,6 @@ function resolvedShared(root: string) {
   return list;
 }
 
-/** One dev file with Preact (and signals if installed) plus the code that swaps components in place. */
 export async function refreshRuntime(root: string) {
   const shared = resolvedShared(root);
   const entry = root + "/.bloodjet-refresh.js";
@@ -40,7 +59,7 @@ export async function refreshRuntime(root: string) {
   const { outputs } = await Bun.build({
     entrypoints: [entry],
     files: {
-      [entry]: `${imports}import start from ${JSON.stringify(resolve(import.meta.dir, "../client/refresh.client.ts"))};start({${modules}});`,
+      [entry]: `${imports}import start from ${JSON.stringify(fwPath(import.meta.dir, "../client/refresh.client.ts"))};start({${modules}});`,
     },
     target: "browser",
     minify: true,
@@ -49,9 +68,7 @@ export async function refreshRuntime(root: string) {
       {
         name: "one-preact",
         setup(build) {
-          build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) => ({
-            path: Bun.resolveSync(path, root),
-          }));
+          resolveBrowserPreact(build, (specifier) => Bun.resolveSync(specifier, root));
         },
       },
     ],
@@ -59,7 +76,6 @@ export async function refreshRuntime(root: string) {
   return { url: assetPrefix + outputs[0].path.slice(2), file: outputs[0] as Blob, shared };
 }
 
-/** Hash an enhance client's reachable source files so unchanged enhance modules stay mounted. */
 async function enhanceVersions(clients: Client[], metafile: Bun.BuildMetafile, assets: Record<string, string>) {
   const byResolved = new Map<string, string[]>();
   for (const [key, info] of Object.entries(metafile.inputs)) {
@@ -100,151 +116,62 @@ async function enhanceVersions(clients: Client[], metafile: Bun.BuildMetafile, a
   );
 }
 
-const refreshTranspilers = new Map<string, Bun.Transpiler>();
-function getRefreshTranspiler(loader: "tsx" | "jsx" | "ts" | "js") {
-  let t = refreshTranspilers.get(loader);
-  if (!t) {
-    t = new Bun.Transpiler({
-      loader,
-      target: "browser",
-      ...(loader === "tsx" || loader === "jsx"
-        ? { tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "__bj_h", jsxFragmentFactory: "__bj_f" } } }
-        : {}),
-    });
-    refreshTranspilers.set(loader, t);
-  }
-  return t;
-}
+export type RefreshRuntime = { url: string; shared: string[] };
+type RefreshBuild = {
+  root: string;
+  entry: string;
+  source: string;
+  assets: Record<string, string>;
+  runtime: RefreshRuntime;
+  define?: Record<string, string>;
+  plugins?: Bun.BunPlugin[];
+  load: (path: string, raw: string) => LoadedSource | undefined;
+};
 
-/** Rewrite a top-level `export default [async] function Name` on transpiled JS (no JSX or TS syntax left). */
-function rewriteDefaultFunction(source: string) {
-  let brace = 0,
-    paren = 0,
-    prevTok = "";
-  for (let i = 0; i < source.length; ) {
-    const ch = source[i];
-    if (brace === 0 && paren === 0 && ch === "e" && (i === 0 || prevTok === ";" || prevTok === "}" || prevTok === "")) {
-      const m = /^export\s+default\s+((?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*))/.exec(source.slice(i));
-      if (m) return source.slice(0, i) + m[1] + source.slice(i + m[0].length) + `\nexport { ${m[2]} as default };`;
-    }
-    const step = scanNonPunct(source, i, source.length, prevTok);
-    if (step) {
-      [i, prevTok] = step;
-      continue;
-    }
-    if (ch === "{") brace++;
-    else if (ch === "}" && brace > 0) brace--;
-    else if (ch === "(") paren++;
-    else if (ch === ")" && paren > 0) paren--;
-    prevTok = source[i++];
-  }
-  return source;
-}
-
-/** Bundle islands so edits can replace their code. No URLs means the page has to reload instead. */
-function rewriteCreateContext(source: string, relPath: string): string {
-  if (!source.includes("createContext")) return source;
-  let out = "";
-  let last = 0;
-  let count = 0;
-  let prevTok = "";
-  const tplDepth: number[] = [];
-  const skipPrev = new Set(["function", "import", "export", "const", "let", "var", "class", "type", "interface"]);
-
-  for (let i = 0; i < source.length; ) {
-    const step = scanNonPunct(source, i, source.length, prevTok);
-    if (step) {
-      const [nextI, nextTok] = step;
-      if (!tplDepth.length && nextTok === "createContext" && !skipPrev.has(prevTok)) {
-        // Check if followed by `(` or TS generic `<...>(`, not `:` (property key) or `=` (declaration)
-        let after = nextI;
-        while (after < source.length && /\s/.test(source[after])) after++;
-        const nextCh = source[after];
-        if (nextCh === "(" || nextCh === "<") {
-          let calleeStart = i;
-          // Include `React.` or `ns.` receiver if preceded by `.`
-          if (prevTok === ".") {
-            let k = i - 1;
-            while (k > 0 && /\s/.test(source[k])) k--;
-            if (source[k] === ".") {
-              k--;
-              while (k >= 0 && /\s/.test(source[k])) k--;
-              const endIdent = k + 1;
-              while (k >= 0 && /[\w$]/.test(source[k])) k--;
-              if (endIdent > k + 1) calleeStart = k + 1;
-            }
-          }
-          const callee = source.slice(calleeStart, nextI);
-          const ctxKey = JSON.stringify(`${relPath}#${count++}`);
-          out += source.slice(last, calleeStart) + `__bjCtx(${ctxKey}, ${callee})`;
-          last = nextI;
-        }
-      }
-      i = nextI;
-      prevTok = nextTok;
-      continue;
-    }
-    prevTok = source[i++];
-  }
-  if (!count) return source;
-  const helper = "const __bjCtx = (k, fn) => (v) => globalThis.$bloodjet.ctx(k, v, fn);\n";
-  return helper + out + source.slice(last);
-}
-
-export async function refreshBundle(
-  root: string,
-  entry: string,
-  assets: Record<string, string>,
-  clients: Client[],
-  runtime: { url: string; shared: string[] },
-  define?: Record<string, string>,
-  plugins?: Bun.BunPlugin[],
-): Promise<Bundle> {
-  const none: Bundle = { urls: [], files: new Map(), inputs: new Set() };
-  const eager = clients.map(({ path, mode, exportName }, id) => {
-    if (mode !== "load" && mode !== "only" && mode !== "enhance") return "";
-    return exportName && exportName !== "default"
-      ? `import {${exportName} as C${id}} from ${JSON.stringify(path)};`
-      : `import C${id} from ${JSON.stringify(path)};`;
-  });
-  const versionsPlaceholder = "__BLOODJET_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
-  const list = clients.map(({ path, mode, exportName }, id) => {
-    const load = eager[id]
-      ? `C${id}`
-      : `import(${JSON.stringify(path)}).then(m => m[${JSON.stringify(exportName ?? "default")}])`;
-    const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
-    const key = mode === "enhance" ? "" : `, key: ${JSON.stringify(`${path}:${exportName ?? "default"}`)}`;
-    return `{ mode: "${mode}"${ver}${key}, load: async () => ${load} }`;
-  });
-  const slash = (s: string) => s.replaceAll("\\", "/");
+/**
+ * Every bundle the refresh runtime loads goes through here, so an edit and a full build follow the same rules.
+ * With `isCheck` it holds only what is used, as in production, to see whether that has code of the server.
+ */
+export async function runRefreshBuild(build: RefreshBuild, isCheck = false): Promise<Bun.BuildOutput> {
+  const { root, entry, source, assets, runtime, define, plugins, load } = build;
   const entryNorm = slash(entry);
   const name = "[hash].[ext]";
-  const { outputs, metafile } = await Bun.build({
+  let isUnsure = false;
+  const output = await Bun.build({
     entrypoints: [entry],
     files: {
       ...assets,
-      [entry]:
-        `import "${runtime.url}";${eager.join("")}` +
-        `const $p=(r=document)=>globalThis.$bloodjet.page([${list}],r);` +
-        `if(!globalThis.$bjSoft)$p();export default $p;`,
+      [entry]: source,
     },
     metafile: true,
     target: "browser",
-    reactFastRefresh: true,
+    reactFastRefresh: !isCheck,
+    minify: isCheck,
     jsx: { development: true, importSource: "preact" },
     // Bun 1.5 requires this for reactFastRefresh.
     env: "disable",
-    define: { ...define, "process.env.NODE_ENV": '"development"' },
+    define: {
+      "process.env": "{}",
+      ...define,
+      "process.env.NODE_ENV": '"development"',
+      "process.env.BLOODJET_DEV": '"true"',
+    },
     splitting: true,
     external: [runtime.url],
     publicPath: assetPrefix,
     naming: { entry: name, asset: name, chunk: name },
     plugins: [
       ...(plugins ?? []),
-      serverOnlyPlugin(root),
+      serverOnlyPlugin(root, isCheck ? undefined : () => (isUnsure = true)),
       {
         name: "refresh",
         setup(build) {
+          if (!IS_DIST) {
+            build.onResolve({ filter: /^bloodjet(?:\/.*)?$/ }, ({ path }) => {
+              const devTarget = resolveDevBloodjetExport(path);
+              return devTarget ? { path: devTarget } : undefined;
+            });
+          }
           build.onResolve({ filter: /^\/_bloodjet\/refresh-/ }, ({ path }) => ({ path, external: true }));
           build.onResolve({ filter: /^(?:preact|@preact\/signals(?:-core)?)(\/|$)/ }, ({ path }) => {
             const mapped =
@@ -292,38 +219,89 @@ export async function refreshBundle(
               contents: `import "${runtime.url}";const m = globalThis.$bloodjet.modules[${JSON.stringify(path)}];${lines.join("")}`,
             };
           });
-          // Bun 1.4 and 1.5 declare a default-exported function with hooks twice.
           build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async ({ path }) => {
             const p = slash(path);
             if (p === entryNorm || p.includes("/node_modules/")) return;
-            const raw = assets[path] ?? assets[p] ?? (await Bun.file(path).text());
-            const isJsx = /\.[jt]sx$/.test(path);
-            const isTs = /\.m?tsx?$|\.cts$/.test(path);
-            const maybeDefault = isJsx && raw.includes("export");
-            const maybeCtx = raw.includes("createContext");
-            if (!maybeDefault && !maybeCtx) return;
-            const srcLoader = isJsx ? (isTs ? "tsx" : "jsx") : isTs ? "ts" : "js";
-            const tr = getRefreshTranspiler(srcLoader);
-            const hasDefault = maybeDefault && tr.scan(raw).exports.includes("default");
-            if (!hasDefault && !maybeCtx) return;
-            const lowered = tr.transformSync(raw);
-            let contents = hasDefault ? rewriteDefaultFunction(lowered) : lowered;
-            if (maybeCtx) contents = rewriteCreateContext(contents, slash(relative(root, path)));
-            if (contents === lowered) return;
-            if (isJsx && (contents.includes("__bj_h(") || contents.includes("__bj_f"))) {
-              contents += `${contents.endsWith("\n") ? "" : "\n"}import { h as __bj_h, Fragment as __bj_f } from "preact";\n`;
-            }
-            return { contents, loader: isJsx ? "tsx" : "js" };
+            const text = assets[path] ?? assets[p] ?? (await Bun.file(path).text());
+            return isCheck ? { contents: text, loader: clientLoaderFor(p) } : load(p, text);
           });
         },
       },
     ],
+  });
+  if (isUnsure) await runRefreshBuild(build, true);
+  return output;
+}
+
+export async function refreshBundle(
+  root: string,
+  entry: string,
+  assets: Record<string, string>,
+  clients: Client[],
+  runtime: RefreshRuntime,
+  define?: Record<string, string>,
+  plugins?: Bun.BunPlugin[],
+  allRefs: readonly ClientDep[] = [],
+): Promise<Bundle> {
+  const none: Bundle = { urls: [], files: new Map(), inputs: new Set() };
+  const modules: DevModules = new Map();
+  const eager = clients.map(({ path, mode, exportName }, id) => {
+    if (mode !== "load" && mode !== "only" && mode !== "enhance") return "";
+    return exportName && exportName !== "default"
+      ? `import {${exportName} as C${id}} from ${JSON.stringify(path)};`
+      : `import C${id} from ${JSON.stringify(path)};`;
+  });
+  const versionsPlaceholder = "__BLOODJET_ENHANCE_" + Bun.randomUUIDv7().replaceAll("-", "_") + "__";
+  const hasAnyVNodes = clients.some((c) => c.deps !== undefined);
+  const mergedRefs = new Map<string, ClientDep>();
+  if (hasAnyVNodes || allRefs.length) {
+    for (const r of allRefs) mergedRefs.set(r.key, r);
+    for (const c of clients) for (const d of c.deps ?? []) mergedRefs.set(d.key, d);
+  }
+  const eagerBySpec = new Map<string, number>();
+  clients.forEach((c, id) => {
+    if (eager[id]) eagerBySpec.set(c.path + "#" + (c.exportName || "default"), id);
+  });
+  const refsExpr = mergedRefs.size
+    ? `{${[...mergedRefs.values()]
+        .map((r) => {
+          const eid = eagerBySpec.get(r.path + "#" + (r.exportName || "default"));
+          return eid !== undefined
+            ? `${JSON.stringify(r.key)}:()=>Promise.resolve(C${eid})`
+            : `${JSON.stringify(r.key)}:()=>import(${JSON.stringify(r.path)}).then(m=>m[${JSON.stringify(r.exportName || "default")}])`;
+        })
+        .join(",")}}`
+    : "undefined";
+  const list = clients.map(({ path, mode, exportName }, id) => {
+    const load = eager[id]
+      ? `C${id}`
+      : `import(${JSON.stringify(path)}).then(m => m[${JSON.stringify(exportName ?? "default")}])`;
+    const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
+    const key = JSON.stringify(`${slash(relative(root, path))}:${exportName ?? "default"}`);
+    return `{ mode: "${mode}"${ver}, key: ${key}, load: async () => ${load} }`;
+  });
+  const entries = [...clients, ...mergedRefs.values()].map(({ path }) => path);
+  const types = await importTypesIn(collectReachable(entries, undefined, { intoClientFiles: true }).files);
+  const { outputs, metafile } = await runRefreshBuild({
+    root,
+    entry,
+    source:
+      `import "${runtime.url}";${eager.join("")}` +
+      `const $refs=${refsExpr};` +
+      `const $p=(r=Reflect.get(Document.prototype,"documentElement",document))=>globalThis.$bloodjet.page([${list}],r,$refs);` +
+      `if(!Object.hasOwn(globalThis,"$bjSoft")||!$bjSoft)$p();export default $p;`,
+    assets,
+    runtime,
+    define,
+    plugins,
+    load: (path, raw) => loadHeldModule(root, path, raw, types.get(path), runtime.url, modules),
   });
   if (!metafile) return none;
   const inputs = new Set(Object.keys(metafile.inputs).map((name) => slash(resolve(name))));
   const versions = clients.some((c) => c.mode === "enhance")
     ? await enhanceVersions(clients, metafile, assets)
     : undefined;
+  addImporters(modules, metafile);
   const files: Bundle["files"] = new Map();
   const url = (path: string) => assetPrefix + path.slice(2);
   const main = outputs.find((output) => output.kind === "entry-point")!;
@@ -338,5 +316,79 @@ export async function refreshBundle(
     }
     files.set(url(output.path), file);
   }
-  return { urls: [...(css ? [url(css)] : []), url(main.path)], files, inputs };
+  return { urls: [...(css ? [url(css)] : []), url(main.path)], files, inputs, modules };
+}
+
+const MAX_PATCHED_FILES = 40;
+
+/**
+ * Builds only the edited files, plus the files that use them when an edit reaches past components.
+ * Undefined when the browser needs the whole bundle: a new import, or code that must start again from the island.
+ */
+export async function buildPatch(
+  root: string,
+  changed: readonly string[],
+  island: { modules: DevModules; clients: Client[]; assets: Record<string, string> },
+  runtime: RefreshRuntime,
+  define?: Record<string, string>,
+  plugins?: Bun.BunPlugin[],
+): Promise<{ url: string; file: Blob; ids: string[]; accept: () => void } | undefined> {
+  const { modules, assets } = island;
+  const entry = root + "/.bloodjet-patch.js";
+  const patched = new Map<string, PatchedModule>();
+  let queue = [...changed];
+  while (true) {
+    for (const path of queue) {
+      if (!modules.has(path) || patched.size >= MAX_PATCHED_FILES) return undefined;
+      const module = printForPatch(root, path, assets[path] ?? (await Bun.file(path).text()));
+      if (module.fixed) return undefined;
+      patched.set(path, module);
+    }
+    const isPatched = (path: string) => (specifier: string) => {
+      try {
+        return patched.has(slash(Bun.resolveSync(specifier, dirname(path))));
+      } catch {
+        return false;
+      }
+    };
+    for (const [path, module] of patched) {
+      const held = modules.get(path)!.imports;
+      for (const [specifier, names] of module.imports) {
+        if (isShared(specifier) || isPatched(path)(specifier)) continue;
+        const heldNames = held.get(specifier);
+        if (!heldNames || [...names.keys()].some((name) => !heldNames.has(name))) return undefined;
+      }
+    }
+    const { outputs } = await runRefreshBuild({
+      root,
+      entry,
+      // Exported because Bun drops a bare import when the site's package.json says "sideEffects": false.
+      source: [...patched.keys()].map((path, i) => `export * as m${i} from ${JSON.stringify(path)};`).join(""),
+      assets,
+      runtime,
+      define,
+      plugins: [heldImports, ...(plugins ?? [])],
+      load: (path) => patched.get(path)?.load(isPatched(path), runtime.url),
+    });
+    const file = outputs[0]!;
+    const code = await file.text();
+    queue = [];
+    for (const [path, module] of patched) {
+      if (module.registersEveryExport(code)) continue;
+      for (const importer of modules.get(path)!.importers) if (!patched.has(importer)) queue.push(importer);
+    }
+    queue = [...new Set(queue)];
+    if (queue.length) continue;
+    // An enhance() client is a plain function that has to be attached to its element again.
+    if (outputs.length > 1 || island.clients.some((c) => c.mode === "enhance" && patched.has(slash(resolve(c.path)))))
+      return undefined;
+    return {
+      url: assetPrefix + file.path.slice(2),
+      file,
+      ids: [...patched.values()].map(({ id }) => id),
+      accept() {
+        for (const [path, module] of patched) modules.get(path)!.imports = module.imports;
+      },
+    };
+  }
 }

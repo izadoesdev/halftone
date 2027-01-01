@@ -1,31 +1,126 @@
 /** @jsxImportSource preact */
-import type { ComponentChildren, VNode } from "preact";
+import type { ComponentChildren } from "preact";
 import type { Parts } from "../http/delivery";
+import type { OptimizedAsset } from "../core/constants";
+import { answerInTime } from "../core/http-utils";
 import { PageContext } from "../core/page-context";
-import type { Context } from "../index";
+import { takesParts } from "../core/page-mark";
+import { projectState } from "../core/project-state";
 import {
+  getNonce,
+  getRequestScope,
+  lastPart,
+  personalFailed,
+  runInPart,
+  sessionReaders,
+  TOO_LATE,
+} from "../core/request-scope";
+import type { Context, PersonalContext } from "../index";
+import { hasPictures, localizeHtml } from "./document-assets";
+import { createIslandScopes } from "./document-defer";
+import type { RenderContext } from "./document";
+import { markSentForm, type Refused } from "./field-errors";
+import { withoutAgentOnly } from "./finish-page";
+import { ForeignHtml, latePart, PlacedParts } from "./foreign-html";
+import { deferredTail } from "./head";
+import { isControlFlow, renderServer } from "./ssr";
+import { isVisitorUnclear } from "../core/visitor";
+import {
+  errorForView,
   IdScope,
   Islands,
   noAssets,
   propsTag,
   reorderPropsBag,
-  type IslandRegister,
   type LatePart,
-  type PersonalSlot,
+  lateSlotStart,
+  unguessable,
 } from "../core/internal";
 
-class PersonalPageContext extends PageContext {
-  #visitor: Context;
-  #cookies?: Bun.CookieMap;
+/** A `personal()` part on a page. `fallback` is the HTML that shows until it arrives. */
+export type PersonalPlace = { name: string; props: object; fallback?: string };
 
-  constructor(request: Request, visitor: Context) {
+/** A page without its personal parts. It has nothing of a visitor and no code, so any process can keep and send it. */
+export type CutPage = {
+  /** The HTML before the first part, between two parts, and after the last. */
+  shared: string[];
+  parts: PersonalPlace[];
+  /** What follows when every part is there. */
+  end: string;
+  /** The files that the page already names. */
+  urls: string[];
+  /** The scripts that start its islands. They come after the page if a part can arrive late. */
+  entries: string[];
+};
+
+/** Cuts a page at the comments that its parts left. Nobody can write such a comment, because `token` is random. */
+export function cutPage(page: string, token: string, places: readonly PersonalPlace[]) {
+  const [first = "", ...rest] = page.split(`<!--${token}:`);
+  const shared = [first];
+  const parts: PersonalPlace[] = [];
+  for (const piece of rest) {
+    const nameEnd = piece.indexOf("-->");
+    const id = piece.slice(0, nameEnd);
+    if (id.endsWith("/")) parts.at(-1)!.fallback = shared.pop();
+    else parts.push({ ...places[Number(id)]! });
+    shared.push(piece.slice(nameEnd + 3));
+  }
+  return { shared, parts };
+}
+
+const boxOf = (id: string, html: string) => `${lateSlotStart(id)}${html}</div>`;
+
+/** What there is of the page without a visitor. */
+export const withoutParts = ({ shared, parts }: Pick<CutPage, "shared" | "parts">): string =>
+  parts.reduce(
+    (html, { fallback }, i) => html + (fallback === undefined ? "" : boxOf(`p${i}`, fallback)) + shared[i + 1]!,
+    shared[0]!,
+  );
+
+/** The page with what the site did not write, to be kept. Nothing may search or change it after this. */
+export function restoreCut(cut: CutPage, foreign: ForeignHtml): CutPage {
+  const restore = (html: string) => foreign.restore(html);
+  const parts = cut.parts.map((part) =>
+    part.fallback === undefined ? part : { ...part, fallback: restore(part.fallback) },
+  );
+  return { ...cut, shared: cut.shared.map(restore), parts };
+}
+
+const isTexts = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((one) => typeof one === "string");
+
+/** Whether this process can send what a store holds. Another version of the site can have other parts. */
+export function isCutPage(value: unknown): value is CutPage {
+  const { shared, parts, end, urls, entries } = (value ?? {}) as CutPage;
+  return (
+    isTexts(shared) &&
+    isTexts(urls) &&
+    isTexts(entries) &&
+    typeof end === "string" &&
+    Array.isArray(parts) &&
+    parts.length + 1 === shared.length &&
+    parts.every(
+      (part) => projectState().personalParts.has(part?.name) && !!part.props && typeof part.props === "object",
+    )
+  );
+}
+
+/** In the list of parts that are still to come: those of `<Defer>`. */
+const OTHERS = -1;
+
+class PartContext extends PageContext implements PersonalContext {
+  readonly signal: AbortSignal;
+  readonly #visitor: Context;
+
+  constructor(request: Request, visitor: Context, signal: AbortSignal) {
     super({ request, params: visitor.params, searchParams: visitor.searchParams, result: visitor.result });
     if (visitor.draft !== undefined) this.draft = visitor.draft;
     this.#visitor = visitor;
+    this.signal = signal;
   }
 
   override get cookies(): Bun.CookieMap {
-    return (this.#cookies ??= createReadOnlyCookies(this.#visitor.cookies));
+    return this.#visitor.cookies;
   }
 
   override get locals(): Record<string, unknown> {
@@ -41,302 +136,220 @@ class PersonalPageContext extends PageContext {
   }
 }
 
-export type PersonalRenderer = (
-  request: Request,
-  context: Context,
-) => { html: string; parts?: Parts } | Promise<{ html: string; parts?: Parts }>;
+type FilledPage = { html: string; parts?: Parts };
 
-export interface PersonalScope {
-  register: IslandRegister;
-  propsBag: string[];
-  takeAssets: (nonce?: string) => string;
-}
+export type FillOptions = {
+  request: Request;
+  context: Context;
+  /** What the site did not write, if the page still has the stand-ins for it. */
+  foreign?: ForeignHtml;
+  /** The parts of `<Defer>`, which arrive between those of the visitor. */
+  deferred?: Parts;
+  /** For the answer to a form with wrong fields: how it went, the parts of `<Defer>`, and the forms around all parts. */
+  refused?: Refused;
+  placed?: PlacedParts;
+  formTokens?: ReadonlySet<string>;
+  /** In dev: throws if the HTML of a part has what nobody may see. */
+  check?: (page: { html: string }) => void;
+};
 
-export interface PersonalShellOptions {
-  headBefore: string;
-  headTagsHtml: string;
-  shellAfterTags: string;
-  personalSlots: PersonalSlot[];
-  deferredTail: (nonce?: string) => string;
-  createScope: (scope: string, seenUrls: Set<string>) => PersonalScope;
-  shellUrls: readonly string[];
-  renderNode: (vnode: VNode, context?: object) => string | Promise<string>;
-  localize: (snippet: string, extraTags: string[]) => Promise<string>;
-  stampFrameworkTags: (tagsHtml: string, nonce?: string) => string;
-  extraParts?: Parts;
-}
-
-function createReadOnlyCookies(cookies: Bun.CookieMap): Bun.CookieMap {
-  return new Proxy(cookies, {
-    get(target, prop) {
-      if (prop === "set" || prop === "delete") {
-        return () => {
-          throw new Error(
-            "Personal cannot modify cookies while streaming; set cookies in middleware, action, or an API route",
-          );
-        };
-      }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+/** A part can't renew the session it reads, because the cookie has to go out before it. */
+function renewSessions(gone: AbortSignal): Promise<void> | undefined {
+  const scope = getRequestScope();
+  const cookies = sessionReaders.size && scope?.cookies;
+  if (!cookies || isVisitorUnclear(scope)) return undefined;
+  const readers = [...sessionReaders.values()].filter(({ keyOf }) => keyOf(cookies));
+  if (!readers.length) return undefined;
+  const left = new AbortController();
+  const renewed = Promise.all(readers.map(({ renew }) => renew(cookies, left.signal)));
+  // Without its store the page still goes out, and a part that needs the session waits or fails on its own.
+  return answerInTime(renewed, "The session store", ", so no session was renewed").then(
+    () => {},
+    (error) => {
+      left.abort();
+      personalFailed(error, gone);
     },
-  });
+  );
 }
 
-function splitShellByPosition(
-  preTail: string,
-  inOrderSlots: PersonalSlot[],
-): { orderedSlots: PersonalSlot[]; segments: string[] } {
-  // Match in-order slots by actual HTML byte offset so async components that register late never drop output.
-  const positioned = inOrderSlots
-    .map((slot) => {
-      const marker = `<!--${slot.marker}-->`;
-      return { slot, marker, pos: preTail.indexOf(marker) };
-    })
-    .filter((entry) => entry.pos !== -1)
-    .sort((a, b) => a.pos - b.pos);
-
-  const orderedSlots: PersonalSlot[] = [];
-  const segments: string[] = [];
-  let cursor = 0;
-  for (const { slot, marker, pos } of positioned) {
-    segments.push(preTail.slice(cursor, pos));
-    cursor = pos + marker.length;
-    orderedSlots.push(slot);
-  }
-  segments.push(preTail.slice(cursor));
-  return { orderedSlots, segments };
+/** Runs the parts of a page for one visitor and puts them in. */
+export function fillPage(ctx: RenderContext, cut: CutPage, options: FillOptions): FilledPage | Promise<FilledPage> {
+  const renewed = cut.parts.length ? renewSessions(options.request.signal) : undefined;
+  return renewed ? renewed.then(() => putParts(ctx, cut, options)) : putParts(ctx, cut, options);
 }
 
-function splicePlaceholder(html: string, deferId: string, content: string): string {
-  const open = `<div data-defer="${deferId}" style="display:contents">`;
-  const start = html.indexOf(open);
-  if (start === -1) return html;
-  let depth = 1;
-  let pos = start + open.length;
-  while (depth > 0 && pos < html.length) {
-    const nextOpen = html.indexOf("<div", pos);
-    const nextClose = html.indexOf("</div>", pos);
-    if (nextClose === -1) return html;
-    if (nextOpen !== -1 && nextOpen < nextClose) {
-      depth++;
-      pos = nextOpen + 4;
-    } else {
-      depth--;
-      if (depth === 0) {
-        return html.slice(0, start) + `<div style="display:contents">${content}</div>` + html.slice(nextClose + 6);
-      }
-      pos = nextClose + 6;
-    }
-  }
-  return html;
-}
+function putParts(ctx: RenderContext, cut: CutPage, options: FillOptions): FilledPage | Promise<FilledPage> {
+  const { request, context, deferred, refused, placed } = options;
+  const gone = new AbortController();
+  if (request.signal.aborted) gone.abort();
+  else request.signal.addEventListener("abort", () => gone.abort(), { once: true });
+  const { signal } = gone;
 
-/** Build a per-visitor renderer around a cached public shell for in-order/out-of-order Personal and Defer slots. */
-export function makePersonalRenderer(options: PersonalShellOptions): PersonalRenderer {
-  const {
-    headBefore,
-    headTagsHtml,
-    shellAfterTags,
-    personalSlots,
-    deferredTail,
-    createScope,
-    shellUrls,
-    renderNode,
-    localize,
-    stampFrameworkTags,
-  } = options;
-  const extraParts = options.extraParts;
-  const inOrderRaw = personalSlots.filter((slot) => !slot.hasFallback);
-  const outOfOrderSlots = personalSlots.filter((slot) => slot.hasFallback);
-  const hasTail = outOfOrderSlots.length > 0 || Boolean(extraParts);
+  const nonce = getNonce();
+  const scope = getRequestScope();
+  const foreign = new ForeignHtml(options.foreign ?? ctx.config.publicAssetPrefix);
+  const token = deferred?.mark ?? unguessable();
+  const hasTail =
+    deferred !== undefined || placed !== undefined || cut.parts.some(({ fallback }) => fallback !== undefined);
+  const mark = hasTail && takesParts(request) ? token : undefined;
+  const sentUrls = new Set(cut.urls);
+  const scopes = createIslandScopes(ctx, [], { violation: null });
+  const partContext = new PartContext(request, context, signal);
+  const refs = new Map<string, OptimizedAsset>();
+  const localize = (html: string, tags: string[]) =>
+    hasPictures(html, ctx.config) ? localizeHtml(ctx, html, tags, refs) : html;
 
-  const bodyEnd = shellAfterTags.lastIndexOf("</body>");
-  const preTail = hasTail ? shellAfterTags.slice(0, bodyEnd) : shellAfterTags;
-  const endTag = hasTail ? shellAfterTags.slice(bodyEnd) : "";
-  const { orderedSlots, segments } = splitShellByPosition(preTail, inOrderRaw);
-
-  return (request: Request, visitorCtx: Context) => {
-    const abortController = new AbortController();
-    if (request.signal.aborted) {
-      abortController.abort();
-    } else {
-      request.signal.addEventListener("abort", () => abortController.abort(), { once: true });
-    }
-    const rawNonce = visitorCtx.locals?.nonce;
-    const visitorNonce = typeof rawNonce === "string" ? rawNonce : undefined;
-    const na = visitorNonce ? ` nonce="${visitorNonce}"` : "";
-    const isSoftNav = request.headers.get("x-bloodjet-nav") === "1";
-    const visitorSeen = new Set<string>(shellUrls);
-
-    const safeContext: Context = new PersonalPageContext(request, visitorCtx);
-
-    const runSlot = (slot: PersonalSlot): LatePart | Promise<LatePart> => {
-      const bagId = `P${slot.id}`;
-      const idPrefix = `PS${slot.id}`;
-      const renderTree = (body: ComponentChildren): LatePart | Promise<LatePart> => {
-        const scope = createScope(bagId, visitorSeen);
-        const rendered = renderNode(
-          <Islands.Provider value={scope.register}>
-            <IdScope prefix={idPrefix}>{body}</IdScope>
-          </Islands.Provider>,
-          slot.context,
-        );
-        if (typeof rendered === "string") {
-          return { html: rendered + propsTag(bagId, scope.propsBag), assets: () => scope.takeAssets(visitorNonce) };
-        }
-        return rendered.then((html) => ({
-          html: reorderPropsBag(html, bagId, scope.propsBag) + propsTag(bagId, scope.propsBag),
-          assets: () => scope.takeAssets(visitorNonce),
-        }));
+  const runPart = ({ name, props }: PersonalPlace, i: number): LatePart | Promise<LatePart> => {
+    const { load, error } = projectState().personalParts.get(name)!;
+    const bagId = `P${i}_${token}`;
+    const render = (body: ComponentChildren): LatePart | Promise<LatePart> => {
+      if (isControlFlow(body)) throw body;
+      const { register, propsBag, takeAssets } = scopes.createScope(
+        `P${i}`,
+        { bagId, propsBag: [] },
+        [],
+        sentUrls,
+        new Set(),
+      );
+      const rendered = renderServer(
+        <Islands.Provider value={register}>
+          <IdScope prefix={`PS${i}`}>{body}</IdScope>
+        </Islands.Provider>,
+        undefined,
+        false,
+        foreign,
+      );
+      const finish = (own: string) => {
+        const html = withoutAgentOnly(own) + propsTag(bagId, propsBag);
+        options.check?.({ html: foreign.restore(html) });
+        return { html, assets: () => takeAssets(nonce) };
       };
-
-      const handleFailure = (cause: unknown): LatePart | Promise<LatePart> => {
-        console.error(cause);
-        try {
-          const error = cause instanceof Error ? cause : new Error(String(cause));
-          const fallback = typeof slot.error === "function" ? slot.error(error) : (slot.error ?? null);
-          return renderTree(fallback);
-        } catch (fallbackError) {
-          console.error(fallbackError);
-          return { html: "", assets: noAssets };
-        }
-      };
-
+      return typeof rendered === "string"
+        ? finish(rendered)
+        : rendered.then((html) => finish(reorderPropsBag(html, bagId, propsBag)));
+    };
+    const fail = (thrown: unknown): LatePart | Promise<LatePart> => {
+      const cause = isControlFlow(thrown)
+        ? new Error(`The personal part "${name}" can't redirect or answer with a status. ${TOO_LATE}`)
+        : thrown;
+      personalFailed(cause, signal);
       try {
-        const result = slot.load(request, safeContext, abortController.signal);
-        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-          return (result as Promise<ComponentChildren>).then(renderTree).catch(handleFailure);
-        }
-        const rendered = renderTree(result);
-        return "then" in rendered ? rendered.catch(handleFailure) : rendered;
-      } catch (cause) {
-        return handleFailure(cause);
+        return render(typeof error === "function" ? error(errorForView(cause)) : error);
+      } catch (failedToo) {
+        return giveUp(failedToo);
       }
     };
-
-    // Start all personal slots concurrently for this visitor.
-    const inOrderRuns = orderedSlots.map(runSlot);
-    const outOfOrderRuns = outOfOrderSlots.map((slot) => ({ id: slot.id, result: runSlot(slot) }));
-
-    const headPrefix = headBefore + stampFrameworkTags(headTagsHtml, visitorNonce);
-    const tailScript = hasTail ? deferredTail(visitorNonce) : "";
-
-    // Soft-navigation path: resolve all Personal slots inline so navigation.client.ts never sees $defer scripts.
-    if (isSoftNav && !extraParts) {
-      return (async () => {
-        const resolvedIn = await Promise.all(inOrderRuns);
-        const resolvedOut = await Promise.all(
-          outOfOrderRuns.map(async ({ id, result }) => ({ id, res: await result })),
-        );
-        let html = headPrefix + segments[0];
-        let lateAssets = "";
-        for (let i = 0; i < resolvedIn.length; i++) {
-          lateAssets += resolvedIn[i].assets();
-          html += resolvedIn[i].html + segments[i + 1];
-        }
-        for (const { id, res } of resolvedOut) {
-          lateAssets += res.assets();
-          html = splicePlaceholder(html, `p${id}`, res.html);
-        }
-        const shellEntries = tailScript.replace(/<script\b[^>]*>function \$defer[\s\S]*?<\/script>/, "");
-        html += shellEntries + lateAssets + endTag;
-        if (html.includes("./")) html = await localize(html, []);
-        return { html };
-      })();
-    }
-
-    // Fast path: all slots are in-order, synchronous, and no Defer parts -> no ReadableStream, 0 B extra JS.
-    if (!hasTail && inOrderRuns.every((run) => !("then" in run))) {
-      let html = headPrefix + segments[0];
-      for (let i = 0; i < inOrderRuns.length; i++) {
-        const res = inOrderRuns[i] as LatePart;
-        html += res.assets() + res.html + segments[i + 1];
-      }
-      if (!html.includes("./")) return { html };
-      return localize(html, []).then((localized) => ({ html: localized }));
-    }
-
-    const headSegment = headPrefix + segments[0];
-    const aborted = new Promise<null>((resolve) => {
-      if (abortController.signal.aborted) {
-        resolve(null);
-      } else {
-        abortController.signal.addEventListener("abort", () => resolve(null), { once: true });
-      }
-    });
-
-    async function* streamParts(): AsyncGenerator<string> {
-      for (let i = 0; i < inOrderRuns.length; i++) {
-        if (abortController.signal.aborted) return;
-        const run = inOrderRuns[i];
-        const res = !("then" in run) ? run : await Promise.race([aborted, run]);
-        if (res === null) return;
-        const partHtml = res.html.includes("./") ? await localize(res.html, []) : res.html;
-        yield res.assets() + partHtml + segments[i + 1];
-      }
-
-      if (hasTail && !abortController.signal.aborted) {
-        if (inOrderRuns.length > 0 && tailScript) yield tailScript;
-
-        type StreamEvent =
-          { kind: "personal"; id: number; res: LatePart } | { kind: "defer"; done: boolean; value?: string };
-
-        const waiting = new Map<string, Promise<StreamEvent>>();
-        for (const { id, result } of outOfOrderRuns) {
-          waiting.set(
-            `p${id}`,
-            Promise.resolve(result).then((res) => ({ kind: "personal" as const, id, res })),
-          );
-        }
-        const deferIter = extraParts?.[Symbol.asyncIterator]();
-        const pollDefer = () => {
-          if (!deferIter) return;
-          waiting.set(
-            "defer",
-            deferIter.next().then(
-              (r) => ({ kind: "defer" as const, done: !!r.done, value: r.value }),
-              () => ({ kind: "defer" as const, done: true }),
-            ),
-          );
-        };
-        pollDefer();
-
-        while (waiting.size > 0 && !abortController.signal.aborted) {
-          const next = await Promise.race([aborted, ...waiting.values()]);
-          if (!next) return;
-          if (next.kind === "defer") {
-            waiting.delete("defer");
-            if (!next.done) {
-              if (next.value) yield next.value;
-              pollDefer();
-            }
-            continue;
-          }
-          const { id, res } = next;
-          waiting.delete(`p${id}`);
-          if (!res.html.includes("./")) {
-            yield `${res.assets()}<template data-defer="p${id}">${res.html}</template>` +
-              `<script${na}>$defer("p${id}")</script>`;
-          } else {
-            const preloads: string[] = [];
-            const localized = await localize(res.html, preloads);
-            yield `${res.assets()}${preloads.join("")}<template data-defer="p${id}">${localized}</template>` +
-              `<script${na}>$defer("p${id}")</script>`;
-          }
-        }
-        if (!abortController.signal.aborted) yield endTag;
-      }
-    }
-
-    const firstChunk = inOrderRuns.length === 0 && hasTail ? headSegment + tailScript : headSegment;
-    return {
-      html: firstChunk,
-      parts: Object.assign(streamParts(), {
-        cancel: () => {
-          abortController.abort();
-          extraParts?.cancel?.();
-        },
-      }),
+    const giveUp = (cause: unknown): LatePart => {
+      personalFailed(cause, signal);
+      return { html: "", assets: noAssets };
     };
+    try {
+      const body = load(props as never, partContext);
+      const part = body instanceof Promise ? body.then(render) : render(body);
+      return "then" in part ? part.catch(fail).catch(giveUp) : part;
+    } catch (cause) {
+      const instead = fail(cause);
+      return "then" in instead ? instead.catch(giveUp) : instead;
+    }
+  };
+  const runs = runInPart(() => cut.parts.map(runPart));
+
+  const placeOf = (i: number) => `p${i}_${token}`;
+  const sent = { nonceAttr: nonce ? ` nonce="${nonce}"` : "", hasStrictDynamic: scope?.hasStrictDynamic, mark };
+  const send = async (id: string, { html, assets, leadsTo }: LatePart) => {
+    const preloads: string[] = [];
+    const part = foreign.restore(await localize(html, preloads));
+    return latePart(id, part, { ...sent, leadsTo, tags: assets() + preloads.join("") });
+  };
+  const tail = hasTail ? deferredTail(cut.entries, nonce, mark) : cut.end;
+  const cancel = () => {
+    gone.abort();
+    deferred?.cancel?.();
+  };
+
+  /** The form that was sent can be in a part or around them, so its fields are marked before any of them goes out. */
+  const answerForm = async (form: Refused): Promise<FilledPage> => {
+    const inPage = placed ?? new PlacedParts();
+    let whole = cut.shared[0]!;
+    for (const [i, part] of (await Promise.all(runs)).entries()) {
+      const { fallback } = cut.parts[i]!;
+      if (fallback === undefined) whole += part.assets() + (await localize(part.html, []));
+      else whole += boxOf(placeOf(i), inPage.put(placeOf(i), part, fallback));
+      whole += cut.shared[i + 1]!;
+    }
+    const tokens = new Set([...(options.formTokens ?? []), ...(scope?.formTokens ?? [])]);
+    const { page, parts } = inPage.takeOut(markSentForm(whole, form, tokens));
+    const html = foreign.restore(page + tail);
+    if (!hasTail) return { html };
+    async function* sendAll() {
+      for (const [id, part] of parts) yield await send(id, part);
+      yield mark ? lastPart(scope) : cut.end;
+    }
+    return { html, parts: Object.assign(sendAll(), { mark, cancel }) };
+  };
+  if (refused) return answerForm(refused);
+
+  /** What the page waits for, and the HTML before each of them and after the last. */
+  const waited: (LatePart | Promise<LatePart>)[] = [];
+  const pieces = [cut.shared[0]!];
+  const late = new Map<number, Promise<LatePart>>();
+  for (const [i, { fallback }] of cut.parts.entries()) {
+    const after = cut.shared[i + 1]!;
+    if (fallback === undefined) {
+      waited.push(runs[i]!);
+      pieces.push(after);
+    } else {
+      late.set(i, Promise.resolve(runs[i]!));
+      pieces.push(pieces.pop()! + boxOf(placeOf(i), fallback) + after);
+    }
+  }
+  pieces.push(pieces.pop()! + tail);
+
+  if (!hasTail && !waited.some((run) => "then" in run || hasPictures(run.html, ctx.config))) {
+    let html = pieces[0]!;
+    for (const [i, run] of (waited as LatePart[]).entries()) html += run.assets() + run.html + pieces[i + 1]!;
+    return { html: foreign.restore(html) };
+  }
+
+  const aborted = new Promise<null>((resolve) => {
+    if (signal.aborted) resolve(null);
+    else signal.addEventListener("abort", () => resolve(null), { once: true });
+  });
+
+  async function* stream(): AsyncGenerator<string> {
+    for (const [i, run] of waited.entries()) {
+      const part = await Promise.race([aborted, run]);
+      if (!part || signal.aborted) return;
+      const html = await localize(part.html, []);
+      yield foreign.restore(part.assets() + html + pieces[i + 1]!);
+    }
+    if (!hasTail) return;
+
+    type Arrived = { from: number; part?: string; isDone: boolean };
+    const waiting = new Map<number, Promise<Arrived>>();
+    for (const [from, run] of late) {
+      const arrive = async (): Promise<Arrived> => ({ from, part: await send(placeOf(from), await run), isDone: true });
+      waiting.set(from, arrive());
+    }
+    const others = deferred?.[Symbol.asyncIterator]();
+    const nextOther = () =>
+      others!.next().then(
+        ({ value, done }) => ({ from: OTHERS, part: value, isDone: Boolean(done) }),
+        () => ({ from: OTHERS, isDone: true }),
+      );
+    if (others) waiting.set(OTHERS, nextOther());
+    while (waiting.size) {
+      const arrived = await Promise.race([aborted, ...waiting.values()]);
+      if (!arrived || signal.aborted) return;
+      if (arrived.isDone) waiting.delete(arrived.from);
+      else waiting.set(OTHERS, nextOther());
+      if (arrived.part) yield arrived.part;
+    }
+    yield mark ? lastPart(scope) : cut.end;
+  }
+
+  return {
+    html: foreign.restore(pieces[0]!),
+    parts: Object.assign(stream(), { mark, cancel }),
   };
 }

@@ -1,7 +1,8 @@
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
-import { contentCache, hash } from "../core/cache";
-import type { Files } from "../core/constants";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { contentCache, hash, hashContent } from "../core/cache";
+import { assetPrefix, type Files } from "../core/constants";
+import { fileAt } from "../core/site-files";
 
 export type ImageFormat = "webp" | "avif" | "png" | "jpeg";
 export type RasterFormat = ImageFormat | "gif";
@@ -9,6 +10,15 @@ export type ImageLayout = "constrained" | "full-width" | "fixed";
 export type ProbedImage = { format: RasterFormat; width: number; height: number; animated: boolean };
 type Sources = { src: string; srcset?: string };
 export type Media = Sources & { width?: number; height?: number; avif?: Sources; blur?: string };
+/** What the attributes of an image ask for. Without a width the file is published as it is. */
+export type LocalImageOptions = {
+  width?: number;
+  widths?: readonly number[];
+  picture?: boolean;
+  layout?: ImageLayout;
+  blur?: boolean;
+  quality?: number;
+};
 export type EncodeOptions = {
   width?: number;
   height?: number;
@@ -19,6 +29,8 @@ export type EncodeOptions = {
 };
 
 export const DEFAULT_MAX_PIXELS = 25_000_000;
+export const MAX_DIMENSION = 8192;
+export const MAX_QUALITY = 100;
 const QUALITY = { webp: 74, avif: 50, jpeg: 80, png: 9 } as const;
 const RESPONSIVE_WIDTHS = [480, 768, 1280, 1920];
 
@@ -103,7 +115,6 @@ const loadSharp = () =>
     () => null,
   ));
 
-/** Sniff web raster format, EXIF-oriented dimensions, and animation strictly from magic bytes. */
 export function probeImage(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): ProbedImage | undefined {
   const len = bytes.byteLength;
   if (len < 10) return;
@@ -221,54 +232,62 @@ export function probeImage(bytes: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS): P
   }
 }
 
-/** Read a Blob or file path (64 KiB first, the rest only if needed) and return oriented raster or SVG dimensions. */
-export async function probeImageFile(
-  file: Blob | string,
-  ext?: string,
-): Promise<{ width: number; height: number; format: RasterFormat | "svg" } | undefined> {
+type ImageSize = { width: number; height: number; format: RasterFormat | "svg" };
+
+function probeSize(bytes: Uint8Array, ext?: string): ImageSize | undefined {
+  if (ext === "svg") {
+    const svg = probeSvgSize(bytes);
+    return svg ? { ...svg, format: "svg" } : undefined;
+  }
+  const probed = probeImage(bytes, Number.MAX_SAFE_INTEGER);
+  if (!probed || (ext && probed.format !== (ext === "jpg" ? "jpeg" : ext))) return;
+  return { width: probed.width, height: probed.height, format: probed.format };
+}
+
+const extensionOf = (file: string) => file.slice(file.lastIndexOf(".") + 1).toLowerCase();
+
+export async function probeImageFile(file: Blob | string, ext?: string): Promise<ImageSize | undefined> {
   try {
     const blob = typeof file === "string" ? Bun.file(file) : file;
-    const inferred =
-      ext ?? (typeof file === "string" ? file.slice(file.lastIndexOf(".") + 1).toLowerCase() : undefined);
-    let bytes = new Uint8Array(await blob.slice(0, 65_536).arrayBuffer());
-    if (inferred === "svg") {
-      const svg = probeSvgSize(bytes);
-      return svg ? { ...svg, format: "svg" } : undefined;
-    }
-    let probed = probeImage(bytes, Number.MAX_SAFE_INTEGER);
+    const inferred = ext ?? (typeof file === "string" ? extensionOf(file) : undefined);
+    const start = await blob.slice(0, 65_536).bytes();
     // Large EXIF, thumbnail or color data can push the size past the first read.
-    if (!probed && blob.size > bytes.length) {
-      bytes = new Uint8Array(await blob.arrayBuffer());
-      probed = probeImage(bytes, Number.MAX_SAFE_INTEGER);
-    }
-    if (!probed || (inferred && probed.format !== (inferred === "jpg" ? "jpeg" : inferred))) return;
-    return { width: probed.width, height: probed.height, format: probed.format };
+    return (
+      probeSize(start, inferred) ?? (blob.size > start.length ? probeSize(await blob.bytes(), inferred) : undefined)
+    );
   } catch {
     // Missing, unreadable, or corrupt file: skip auto-dimensions rather than failing the build.
     return;
   }
 }
 
-export function probeImageSize(input: Uint8Array, ext?: string): { width: number; height: number } | undefined {
-  try {
-    const probed = probeImage(input, Number.MAX_SAFE_INTEGER);
-    if (probed && (!ext || probed.format === (ext === "jpg" ? "jpeg" : ext))) {
-      return { width: probed.width, height: probed.height };
-    }
-  } catch {
-    // Corrupt dimensions exceeding MAX_SAFE_INTEGER pixels: treat as unprobeable.
-  }
+/** The size of a picture, empty for a drawing that names none. Undefined for a file that is no picture. */
+export function readPicture(file: string): { width?: number; height?: number } | undefined {
+  const bytes = readFileSync(file);
+  const ext = extensionOf(file);
+  if (!isImage(bytes, ext)) return undefined;
+  const size = probeSize(bytes, ext);
+  return size ? { width: size.width, height: size.height } : {};
 }
 
 function probeSvgSize(input: Uint8Array) {
-  const tag = /<svg\b[^>]*>/i.exec(new TextDecoder().decode(input.subarray(0, 2048)))?.[0];
-  if (!tag) return;
-  const width = Math.round(Number(/\bwidth\s*=\s*["']([\d.]+)/i.exec(tag)?.[1] ?? 0));
-  const height = Math.round(Number(/\bheight\s*=\s*["']([\d.]+)/i.exec(tag)?.[1] ?? 0));
+  let width = 0;
+  let height = 0;
+  let viewBox: string | null = null;
+  new HTMLRewriter()
+    .on("svg", {
+      element(el) {
+        if (width || viewBox) return;
+        width = Math.round(Number(/^\s*([\d.]+)(?:px)?\s*$/i.exec(el.getAttribute("width") ?? "")?.[1] ?? 0));
+        height = Math.round(Number(/^\s*([\d.]+)(?:px)?\s*$/i.exec(el.getAttribute("height") ?? "")?.[1] ?? 0));
+        viewBox = el.getAttribute("viewBox");
+      },
+    })
+    .transform(new TextDecoder().decode(input.subarray(0, 16_384)));
   if (width > 0 && height > 0) return { width, height };
-  const viewBox = /\bviewBox\s*=\s*["']\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(tag);
-  if (viewBox && Number(viewBox[1]) > 0 && Number(viewBox[2]) > 0) {
-    return { width: Math.round(Number(viewBox[1])), height: Math.round(Number(viewBox[2])) };
+  const vb = /^\s*[\d.-]+[\s,]+[\d.-]+[\s,]+([\d.]+)[\s,]+([\d.]+)/.exec(viewBox ?? "");
+  if (vb && Number(vb[1]) > 0 && Number(vb[2]) > 0) {
+    return { width: Math.round(Number(vb[1])), height: Math.round(Number(vb[2])) };
   }
 }
 
@@ -305,9 +324,12 @@ export function encodeImage(input: Uint8Array, options: EncodeOptions = {}): Pro
   });
 }
 
+/** None for an image that is see-through somewhere, because the placeholder stays behind it after it has loaded. */
 export async function blurPlaceholder(input: Uint8Array, maxPixels = DEFAULT_MAX_PIXELS) {
   const bytes = await encodeImage(input, { width: 16, format: "webp", quality: 20, maxPixels }).catch(() => null);
-  return bytes ? `data:image/webp;base64,${Buffer.from(bytes).toString("base64")}` : undefined;
+  // WebP only uses this plain kind of file when every pixel is opaque.
+  const isOpaque = bytes && Buffer.from(bytes.subarray(12, 16)).toString() === "VP8 ";
+  return isOpaque ? `data:image/webp;base64,${Buffer.from(bytes).toString("base64")}` : undefined;
 }
 
 export function createImageCache() {
@@ -320,9 +342,42 @@ type EncodeCached = (
   run: () => Promise<Uint8Array | null>,
 ) => Promise<Uint8Array | null>;
 
+/** In a list a comma at the end of an address begins the next one. Spaces are encoded already. */
+const addressInList = (address: string): string => (address.endsWith(",") ? address.replaceAll(",", "%2C") : address);
+
+/** The value of `srcset` and `imagesrcset`, from the address for each width. */
+export const srcsetOf = (candidates: Iterable<readonly [width: number, address: string]>): string =>
+  Array.from(candidates, ([width, address]) => `${addressInList(address)} ${width}w`).join(",");
+
 function toSources(candidates: Map<number, string>): Sources {
   const src = candidates.values().next().value!;
-  return candidates.size === 1 ? { src } : { src, srcset: [...candidates].map(([w, url]) => `${url} ${w}w`).join(",") };
+  return candidates.size === 1 ? { src } : { src, srcset: srcsetOf(candidates) };
+}
+
+const isFrom1To =
+  (max: number) =>
+  (n = 0) =>
+    Number.isSafeInteger(n) && n >= 1 && n <= max;
+export const isWidth = isFrom1To(MAX_DIMENSION);
+export const isQuality = isFrom1To(MAX_QUALITY);
+
+/** Takes what an `<Image>` asks for off its element. Data can hold any number, so what no picture can have is left out. */
+export function takeAskedSizes(el: HTMLRewriterTypes.Element, name: string) {
+  const layout = (el.getAttribute("data-layout") ?? undefined) as ImageLayout | undefined;
+  const widths = el.getAttribute("data-widths")?.split(/\s+/).filter(Boolean).map(Number) ?? [];
+  const quality = el.hasAttribute("data-quality") ? Number(el.getAttribute("data-quality")) : undefined;
+  const asked = {
+    layout,
+    blur: el.getAttribute("data-placeholder") === "blur",
+    widths: widths.filter(isWidth),
+    quality: isQuality(quality) ? quality : undefined,
+  };
+  for (const attr of ["data-widths", "data-layout", "data-placeholder", "data-quality"]) el.removeAttribute(attr);
+  const isLeftOut = asked.widths.length < widths.length || asked.quality !== quality;
+  const problem =
+    isLeftOut &&
+    `<Image src="${name}"> has widths or a quality that no picture can have, so they are left out. Widths go from 1 to ${MAX_DIMENSION}, quality from 1 to ${MAX_QUALITY}.`;
+  return { asked, problem };
 }
 
 function selectCandidates(display: number, width: number | undefined, layout: ImageLayout | undefined): number[] {
@@ -333,36 +388,28 @@ function selectCandidates(display: number, width: number | undefined, layout: Im
   return [display, ...RESPONSIVE_WIDTHS];
 }
 
-function resolveLocalAsset(src: string, root: string, srcDir: string): string {
-  const relative = src.slice(2);
-  if (!relative.split("/").some((part) => !part || part.startsWith("."))) {
-    for (const base of srcDir !== root ? [srcDir, root] : [root]) {
-      try {
-        const realBase = realpathSync(base);
-        const expected = resolve(realBase, relative);
-        if (Bun.resolveSync(src, realBase) === expected) return expected;
-      } catch {
-        // File may live under root rather than srcDir; continue to next base and throw below if neither resolves.
-      }
-    }
+/** Whether the bytes are what the name says. */
+function isImage(bytes: Uint8Array, ext: string): boolean {
+  if (ext === "svg") {
+    let found = false;
+    new HTMLRewriter().on("svg", { element: () => void (found = true) }).transform(new TextDecoder().decode(bytes));
+    return found;
   }
-  throw new Error(`Expected a non-hidden file inside the site: ${src}`);
+  const isIcon = ext === "ico" && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0;
+  return isIcon || probeImage(bytes, Number.MAX_SAFE_INTEGER) !== undefined;
 }
 
 async function buildAsset(
   input: Uint8Array,
   ext: string,
-  width: number | undefined,
-  extra: string,
-  picture: boolean,
-  layout: ImageLayout | undefined,
-  blur: boolean,
+  name: string,
+  { width, widths: extra = [], picture, layout, blur, quality }: LocalImageOptions,
   prefix: string,
   outputs: Files,
   encodeCached: EncodeCached,
 ): Promise<Media> {
   const emit = (bytes: Uint8Array, extension: string) => {
-    const url = `${prefix}${hash(bytes)}.${extension}`;
+    const url = prefix + (bytes === input ? name : `${hash(bytes)}.${extension}`);
     outputs.set(url, new Blob([bytes.slice()]));
     return url;
   };
@@ -374,7 +421,6 @@ async function buildAsset(
     return { src: emit(input, ext), width: display, height };
   }
   if (width === undefined || !/^(png|jpe?g|webp|avif|gif)$/.test(ext)) return { src: emit(input, ext) };
-  if (width < 0 || !Number.isSafeInteger(width)) throw new Error("Invalid image width");
 
   const info = probeImage(input);
   if (!info) throw new Error(`Invalid or corrupt image (.${ext})`);
@@ -382,25 +428,19 @@ async function buildAsset(
   const height = Math.max(1, Math.round((display * info.height) / info.width));
   if (info.animated) return { src: emit(input, ext), width: display, height };
 
-  const candidates = selectCandidates(display, width, layout);
-  if (extra) {
-    for (const w of extra.trim().split(/\s+/).map(Number)) {
-      if (!Number.isSafeInteger(w) || w < 1) throw new Error(`Invalid image widths: ${extra}`);
-      candidates.push(w);
-    }
-  }
+  const candidates = [...selectCandidates(display, width, layout), ...extra];
   const widths = [...new Set(candidates.map((w) => Math.min(info.width, w)))];
-  const sourceKey = `${hash(input)}:bun:${Bun.version}`;
+  const sourceKey = `${hashContent(input)}:bun:${Bun.version}`;
   const [rows, lqip] = await Promise.all([
     Promise.all(
       widths.map(async (w) => {
         const scaledHeight = Math.max(1, Math.min(info.height, Math.round(height * (w / display))));
         const h = w === info.width ? info.height : scaledHeight;
         const encode = (format: "webp" | "avif") =>
-          w === info.width && info.format === format
+          w === info.width && info.format === format && quality === undefined
             ? Promise.resolve(input)
-            : encodeCached(hash(`${sourceKey}:${w}x${h}:${format}:${QUALITY[format]}`), format, () =>
-                encodeImage(input, { width: w, height: h, format, fit: "fill" }),
+            : encodeCached(hash(`${sourceKey}:${w}x${h}:${format}:${quality ?? QUALITY[format]}`), format, () =>
+                encodeImage(input, { width: w, height: h, format, fit: "fill", quality }),
               );
         const [webp, avif] = await Promise.all([encode("webp"), picture ? encode("avif") : undefined]);
         const useWebp = webp && (webp.length < input.length || (picture && info.format === "avif"));
@@ -430,13 +470,17 @@ async function buildAsset(
   };
 }
 
+/** The same name for the same file with the same options. */
+export const imageKey = (src: string, { width, widths, picture, layout, blur, quality }: LocalImageOptions): string =>
+  hash(JSON.stringify([src, width, widths ?? [], Boolean(picture), layout, Boolean(blur), quality]));
+
 export function media(
   root: string,
   prefix: string,
   files: Files,
+  publicFile: (path: string) => Blob | undefined,
   previous?: BuildCache,
   next?: BuildCache,
-  srcDir = root,
 ) {
   const pending = new Map<string, ReturnType<typeof optimize>>();
   const cache = contentCache(root, "images", "*.{avif,webp}");
@@ -451,42 +495,32 @@ export function media(
       return bytes;
     });
 
-  async function optimize(
-    src: string,
-    width: number | undefined,
-    extra: string,
-    picture: boolean,
-    layout?: ImageLayout,
-    blur = false,
-  ) {
-    const resolvedPath = resolveLocalAsset(src, root, srcDir);
-    const ext = src.slice(src.lastIndexOf(".") + 1).toLowerCase();
-    if (!/^[a-z0-9]+$/.test(ext)) throw new Error(`Invalid file extension: ${src}`);
-    const input = await Bun.file(resolvedPath).bytes();
-    const key = previous && `${hash(input)}:${ext}:${width}:${extra}:${picture}:${layout ?? ""}:${blur}`;
+  /** Undefined when no file of the project and none in public/ has this address. */
+  async function optimize(src: string, options: LocalImageOptions) {
+    const file = fileAt(src);
+    const source = file ? Bun.file(file) : publicFile(src);
+    if (!source) return undefined;
+    const ext = extensionOf(src);
+    if (!/^(?:png|jpe?g|webp|avif|gif|ico|svg)$/.test(ext)) throw new Error("It is no picture.");
+    const input = await source.bytes();
+    if (!isImage(input, ext)) throw new Error("It is no picture.");
+    // A picture that is shown as it is keeps its address, so it is published once.
+    const name = file ? src.slice(assetPrefix.length) : `${hash(input)}.${ext}`;
+    const key = previous && imageKey(name, options);
     let result = key ? previous.get(key) : undefined;
     if (!result) {
       const outputs: Files = new Map();
-      const asset = await buildAsset(input, ext, width, extra, picture, layout, blur, prefix, outputs, encodeCached);
+      const asset = await buildAsset(input, ext, name, options, prefix, outputs, encodeCached);
       result = { asset, files: outputs };
     }
     for (const [path, blob] of result.files) files.set(path, blob);
     if (key) next?.set(key, result);
-    return { ...result, key, path: resolvedPath };
+    return { ...result, key, path: file ?? join(root, "public", src) };
   }
 
   return {
     prune: cache.prune,
-    optimize(
-      src: string,
-      width: number | undefined,
-      extra: string,
-      picture: boolean,
-      layout?: ImageLayout,
-      blur = false,
-    ) {
-      const cacheKey = `${src}:${width}:${extra}:${picture}:${layout ?? ""}:${blur}`;
-      return pending.getOrInsertComputed(cacheKey, () => optimize(src, width, extra, picture, layout, blur));
-    },
+    optimize: (src: string, options: LocalImageOptions) =>
+      pending.getOrInsertComputed(imageKey(src, options), () => optimize(src, options)),
   };
 }

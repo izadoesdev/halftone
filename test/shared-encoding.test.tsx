@@ -61,7 +61,7 @@ test("revalidate fast path negotiates Accept-Encoding identically to delivery.ts
     `import type { Site } from "bloodjet";
     export default {
       origin: "https://example.com",
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: <main>Home</main> },
         {
           path: "/reval/",

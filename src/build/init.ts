@@ -1,10 +1,14 @@
+import { constants } from "node:fs";
+import { mkdir, open, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { mkdir, readdir } from "node:fs/promises";
 import { version } from "../../package.json";
+import { sanitizeTerminalLine, writeJson, writeOut } from "../core/terminal";
 
 const TEMPLATES_DIR = resolve(import.meta.dir, "../../templates");
+const PKG_DIR = basename(resolve(import.meta.dir, "..")) === "dist" ? "dist" : "src";
 const STARTER_FILES = ["site.tsx", "boost.ts", "engine.svg", "style.css", "mark.png"] as const;
-const GITIGNORE = "node_modules/\ndist/\n.bloodjet-cache/\n.bloodjet-*/\n.env\n.env.*\n!.env.example\n";
+const GITIGNORE =
+  "node_modules/\ndist/\n.bloodjet/\n.bloodjet-*/\n.data/\ndist-binary/\n.vercel/\n.env\n.env.*\n!.env.example\n";
 const TSCONFIG =
   JSON.stringify(
     {
@@ -20,10 +24,11 @@ const TSCONFIG =
         skipLibCheck: true,
         types: ["bun"],
         paths: {
-          react: ["./node_modules/preact/compat/"],
+          react: [`./node_modules/bloodjet/${PKG_DIR}/react-compat.d.ts`],
           "react-dom": ["./node_modules/preact/compat/"],
           "react-dom/*": ["./node_modules/preact/compat/*"],
-          "react/jsx-runtime": ["./node_modules/preact/jsx-runtime/"],
+          "react/jsx-runtime": [`./node_modules/bloodjet/${PKG_DIR}/jsx-runtime.d.ts`],
+          "preact/jsx-runtime": [`./node_modules/bloodjet/${PKG_DIR}/jsx-runtime.d.ts`],
         },
       },
     },
@@ -36,33 +41,43 @@ async function writeAgentFiles(root: string) {
   const agents = template.replace("{{VERSION}}", version);
   const created: string[] = [];
   const skipped: string[] = [];
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
   for (const [name, content] of [
     ["AGENTS.md", agents],
     ["CLAUDE.md", "@AGENTS.md\n"],
   ] as const) {
     const target = join(root, name);
-    if (await Bun.file(target).exists()) {
-      skipped.push(name);
-    } else {
-      await Bun.write(target, content);
+    try {
+      const fh = await open(target, flags, 0o666);
+      try {
+        await fh.writeFile(content, "utf8");
+      } finally {
+        await fh.close();
+      }
       created.push(name);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST" || code === "ELOOP") {
+        skipped.push(name);
+      } else {
+        throw err;
+      }
     }
   }
   return { created, skipped };
 }
 
-/** Scaffold a new Bloodjet site in an empty or new directory, or add AGENTS.md/CLAUDE.md safely with `agentsOnly`. */
 export async function init(directory: string, options?: { agentsOnly?: boolean; json?: boolean }) {
   const root = resolve(directory);
   if (options?.agentsOnly) {
     await mkdir(root, { recursive: true });
     const { created, skipped } = await writeAgentFiles(root);
     if (options.json) {
-      console.log(JSON.stringify({ ok: true, root, created, skipped }));
+      writeJson({ ok: true, root, created, skipped });
     } else {
       const made = created.join(", ") || "none";
       const kept = skipped.join(", ") || "none";
-      console.log(`Bloodjet agent files in ${root}: created [${made}], kept existing [${kept}]`);
+      writeOut(`Bloodjet agent files in ${sanitizeTerminalLine(root)}: created [${made}], kept existing [${kept}]`);
     }
     return;
   }
@@ -101,10 +116,11 @@ export async function init(directory: string, options?: { agentsOnly?: boolean; 
 
   const agentFiles = await writeAgentFiles(root);
   if (options?.json) {
-    console.log(JSON.stringify({ ok: true, root, version, agentFiles }));
+    writeJson({ ok: true, root, version, agentFiles });
     return;
   }
-  const quoted = /[^\w./@-]/.test(directory) ? `'${directory.replaceAll("'", "'\\''")}'` : directory;
+  const safeDir = sanitizeTerminalLine(directory);
+  const quoted = /[^\w./@-]/.test(safeDir) ? `'${safeDir.replaceAll("'", "'\\''")}'` : safeDir;
   const cdLine = directory === "." ? "" : `  cd ${quoted}\n`;
-  console.log(`Created Bloodjet site in ${root}\n\n${cdLine}  bun install\n  bun run dev`);
+  writeOut(`Created Bloodjet site in ${sanitizeTerminalLine(root)}\n\n${cdLine}  bun install\n  bun run dev`);
 }

@@ -1,10 +1,7 @@
-/** Shared Web Crypto signing/encryption, base64url, and secure Bun.CookieMap helpers. */
-import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
-
+/** Loaded at the first use: it takes 2 ms of a start, and many sites seal nothing. */
+const nodeCrypto = () => process.getBuiltinModule("node:crypto");
 const enc = new TextEncoder();
-const dec = new TextDecoder();
 const MIN_SECRET = 32;
-const keyCache = new Map<string, Promise<CryptoKey>>();
 
 export const toBase64Url = (b: Uint8Array) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("base64url");
 export function fromBase64Url(s: string): Uint8Array {
@@ -14,10 +11,44 @@ export function fromBase64Url(s: string): Uint8Array {
 export const randomBytes = (n = 32) => crypto.getRandomValues(new Uint8Array(n));
 export const randomId = (n = 32) => toBase64Url(randomBytes(n));
 
+/**
+ * The key of the build, so that every process that serves it signs alike. The dev server and a test have no such key and
+ * use one of their own.
+ */
+const signing = ((globalThis as Record<symbol, unknown>)[Symbol.for("bloodjet.buildKey")] ??= {
+  key: randomId(),
+}) as { key: string };
+
+export function setBuildKey(key: string | undefined): void {
+  if (key) signing.key = key;
+}
+
+/** `purpose` is another word for each use, so that a text signed for one never counts for another. */
+export const signForBuild = (purpose: string, parts: readonly unknown[]): string =>
+  new Bun.CryptoHasher("sha256", signing.key).update(JSON.stringify([purpose, ...parts])).digest("base64url");
+
+/** Under what the store of a `createSession()` keeps the session with this token, or null when it can't be one. */
+export function sessionKeyOf(token: string): string | null {
+  const bytes = Buffer.from(token, "base64url");
+  if (bytes.byteLength !== 32 || toBase64Url(bytes) !== token) return null;
+  return new Bun.CryptoHasher("sha256").update(token).digest("base64url");
+}
+
+const MAX_KEY_LENGTH = 128;
+
+/**
+ * For keys that visitors choose, such as an email or a search: a long one becomes its digest. The first character says
+ * which it is, so that nobody can bring a key that looks like the digest of another one.
+ */
+export function boundedKey(key: string): string {
+  if (key.length <= MAX_KEY_LENGTH) return `:${key}`;
+  return `#${new Bun.CryptoHasher("sha256").update(key).digest("base64url")}`;
+}
+
 export function timingSafeEqual(a: Uint8Array | string, b: Uint8Array | string): boolean {
   const ba = typeof a === "string" ? enc.encode(a) : a;
   const bb = typeof b === "string" ? enc.encode(b) : b;
-  return ba.byteLength === bb.byteLength && nodeTimingSafeEqual(ba, bb);
+  return ba.byteLength === bb.byteLength && crypto.timingSafeEqual(ba, bb);
 }
 
 export function validateSecrets(secrets: readonly string[], label = "secrets"): readonly string[] {
@@ -31,59 +62,28 @@ export function validateSecrets(secrets: readonly string[], label = "secrets"): 
   return secrets;
 }
 
-export function deriveKey(secret: string, purpose: string, usage: "encrypt" | "sign"): Promise<CryptoKey> {
-  const id = `${usage}:${purpose}:${Bun.hash(secret).toString(36)}`;
-  const hit = keyCache.get(id);
-  if (hit) return hit;
-  const p = crypto.subtle
-    .importKey("raw", enc.encode(secret), "HKDF", false, ["deriveKey"])
-    .then((base) =>
-      crypto.subtle.deriveKey(
-        { name: "HKDF", hash: "SHA-256", salt: enc.encode("bloodjet:v1:" + purpose), info: enc.encode(purpose) },
-        base,
-        usage === "encrypt" ? { name: "AES-GCM", length: 256 } : { name: "HMAC", hash: "SHA-256", length: 256 },
-        false,
-        usage === "encrypt" ? ["encrypt", "decrypt"] : ["sign", "verify"],
-      ),
-    );
-  if (keyCache.size >= 64) keyCache.delete(keyCache.keys().next().value!);
-  keyCache.set(id, p);
-  return p;
+const SEALED_WITH = "aes-256-gcm";
+const TAG_BYTES = 16;
+
+const keyOf = (secret: string, purpose: string): Uint8Array =>
+  new Uint8Array(nodeCrypto().hkdfSync("sha256", secret, `bloodjet:v1:${purpose}`, purpose, 32));
+
+const signatureOf = (secret: string, purpose: string, body: string): string =>
+  new Bun.CryptoHasher("sha256", secret).update(JSON.stringify([purpose, body])).digest("base64url");
+
+/** A text that everybody can read and only the site can make. `purpose` is another word for each use of a secret. */
+export function signValue(payload: string, secrets: readonly string[], purpose: string): string {
+  validateSecrets(secrets);
+  const body = Buffer.from(payload).toString("base64url");
+  return `${body}.${signatureOf(secrets[0]!, purpose, body)}`;
 }
 
-export async function signValue(payload: string, secrets: readonly string[], purpose: string): Promise<string> {
+/** What was signed with one of the secrets, or null. */
+export function verifyValue(token: string, secrets: readonly string[], purpose: string): string | null {
   validateSecrets(secrets);
-  const body = toBase64Url(enc.encode(payload));
-  const key = await deriveKey(secrets[0], purpose, "sign");
-  return `${body}.${toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(body))))}`;
-}
-
-export async function verifyValue(
-  token: string,
-  secrets: readonly string[],
-  purpose: string,
-): Promise<{ value: string; rotated: boolean } | null> {
-  validateSecrets(secrets);
-  const dot = token.indexOf(".");
-  if (dot <= 0 || token.indexOf(".", dot + 1) !== -1) return null;
-  const body = token.slice(0, dot);
-  let sig: Uint8Array;
-  try {
-    sig = fromBase64Url(token.slice(dot + 1));
-  } catch {
-    return null;
-  }
-  const msg = enc.encode(body);
-  for (let i = 0; i < secrets.length; i++) {
-    if (await crypto.subtle.verify("HMAC", await deriveKey(secrets[i], purpose, "sign"), sig as BufferSource, msg)) {
-      try {
-        return { value: dec.decode(fromBase64Url(body)), rotated: i > 0 };
-      } catch {
-        return null;
-      }
-    }
-  }
-  return null;
+  const [body = "", signature = "", ...more] = token.split(".");
+  const isOurs = secrets.some((secret) => timingSafeEqual(signature, signatureOf(secret, purpose, body)));
+  return isOurs && !more.length ? Buffer.from(body, "base64url").toString() : null;
 }
 
 export interface SealOptions {
@@ -92,98 +92,46 @@ export interface SealOptions {
   maxAgeSeconds?: number;
 }
 
-export async function sealJson<T>(data: T, secrets: readonly string[], opts: SealOptions): Promise<string> {
+/** Not with `crypto.subtle`: in Bun 1.5 a key and one text take 160 µs there, and 4 µs here. */
+export function sealJson<T>(data: T, secrets: readonly string[], opts: SealOptions): string {
   validateSecrets(secrets);
   const iv = randomBytes(12);
   const exp = opts.maxAgeSeconds ? Math.floor(Date.now() / 1000) + opts.maxAgeSeconds : undefined;
-  const plain = enc.encode(JSON.stringify(exp !== undefined ? { d: data, exp } : { d: data }));
-  const key = await deriveKey(secrets[0], opts.purpose, "encrypt");
-  const params: AesGcmParams = opts.aad
-    ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: enc.encode(opts.aad) }
-    : { name: "AES-GCM", iv: iv as BufferSource };
-  return `${toBase64Url(iv)}.${toBase64Url(new Uint8Array(await crypto.subtle.encrypt(params, key, plain)))}`;
+  const cipher = nodeCrypto().createCipheriv(SEALED_WITH, keyOf(secrets[0]!, opts.purpose), iv);
+  if (opts.aad) cipher.setAAD(enc.encode(opts.aad));
+  const sealed = Buffer.concat([cipher.update(JSON.stringify({ d: data, exp }), "utf8"), cipher.final()]);
+  return `${toBase64Url(iv)}.${toBase64Url(Buffer.concat([sealed, cipher.getAuthTag()]))}`;
 }
 
-export async function openJson<T>(
+export function openJson<T>(
   token: string,
   secrets: readonly string[],
   opts: { purpose: string; aad?: string },
-): Promise<{ data: T; exp?: number; rotated: boolean } | null> {
+): { data: T; exp?: number; rotated: boolean } | null {
   validateSecrets(secrets);
-  const dot = token.indexOf(".");
-  if (dot <= 0 || token.indexOf(".", dot + 1) !== -1) return null;
-  let iv: Uint8Array, ct: Uint8Array;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  let iv: Uint8Array, sealed: Uint8Array;
   try {
-    iv = fromBase64Url(token.slice(0, dot));
-    ct = fromBase64Url(token.slice(dot + 1));
+    [iv, sealed] = parts.map(fromBase64Url) as [Uint8Array, Uint8Array];
   } catch {
     return null;
   }
-  if (iv.byteLength !== 12 || ct.byteLength < 16) return null;
-  const aad = opts.aad ? enc.encode(opts.aad) : undefined;
-  for (let i = 0; i < secrets.length; i++) {
+  if (iv.byteLength !== 12 || sealed.byteLength < TAG_BYTES) return null;
+  for (const [i, secret] of secrets.entries()) {
     try {
-      const key = await deriveKey(secrets[i], opts.purpose, "encrypt");
-      const params: AesGcmParams = aad
-        ? { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad }
-        : { name: "AES-GCM", iv: iv as BufferSource };
-      const parsed = JSON.parse(dec.decode(await crypto.subtle.decrypt(params, key, ct as BufferSource))) as {
-        d: T;
-        exp?: number;
-      };
-      if (parsed.exp !== undefined && Math.floor(Date.now() / 1000) >= parsed.exp) return null;
-      return { data: parsed.d, exp: parsed.exp, rotated: i > 0 };
+      const cipher = nodeCrypto().createDecipheriv(SEALED_WITH, keyOf(secret, opts.purpose), iv, {
+        authTagLength: TAG_BYTES,
+      });
+      if (opts.aad) cipher.setAAD(enc.encode(opts.aad));
+      cipher.setAuthTag(sealed.subarray(-TAG_BYTES));
+      const text = Buffer.concat([cipher.update(sealed.subarray(0, -TAG_BYTES)), cipher.final()]).toString();
+      const { d, exp } = JSON.parse(text) as { d: T; exp?: number };
+      if (exp !== undefined && Math.floor(Date.now() / 1000) >= exp) return null;
+      return { data: d, exp, rotated: i > 0 };
     } catch {
-      // Try next rotated key when AES-GCM authentication or JSON parsing fails.
+      // Sealed with another of the secrets, or changed on the way.
     }
   }
   return null;
 }
-
-export interface CookieOptions {
-  path?: string;
-  maxAge?: number;
-  sameSite?: "lax" | "strict" | "none";
-  httpOnly?: boolean;
-  secure?: boolean;
-  domain?: string;
-}
-
-export function isLocalHttp(request?: Request): boolean {
-  const u = request ? URL.parse(request.url) : null;
-  return (
-    !!u &&
-    u.protocol === "http:" &&
-    (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]")
-  );
-}
-
-export function secureCookieOptions(name: string, request?: Request, opts: CookieOptions = {}): Bun.CookieInit {
-  const host = name.startsWith("__Host-");
-  const secure = opts.secure ?? (host ? true : !isLocalHttp(request));
-  const path = opts.path ?? "/";
-  if (host && (!secure || path !== "/" || opts.domain)) {
-    throw new Error(`Cookie "${name}" uses __Host- prefix and requires secure: true, path: "/", and no domain.`);
-  }
-  return {
-    name,
-    value: "",
-    httpOnly: opts.httpOnly ?? true,
-    sameSite: opts.sameSite ?? "lax",
-    path,
-    secure,
-    ...(opts.maxAge !== undefined ? { maxAge: opts.maxAge } : {}),
-    ...(opts.domain ? { domain: opts.domain } : {}),
-  };
-}
-
-export const setSecureCookie = (
-  cookies: Bun.CookieMap,
-  name: string,
-  value: string,
-  request?: Request,
-  opts?: CookieOptions,
-) => cookies.set({ ...secureCookieOptions(name, request, opts), value });
-
-export const clearSecureCookie = (cookies: Bun.CookieMap, name: string, request?: Request, opts?: CookieOptions) =>
-  cookies.set({ ...secureCookieOptions(name, request, { ...opts, maxAge: 0 }), value: "" });

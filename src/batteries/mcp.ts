@@ -1,39 +1,44 @@
 import { timingSafeEqual } from "../core/crypto";
+import { parseSafeJson, readBoundedBody, validateStandardSchema, type StandardSchemaV1 } from "../core/http-body";
+import { NO_STORE, requirePositiveInt } from "../core/http-utils";
+import { logError } from "../core/log-error";
 import { resolve } from "node:path";
 import { toMarkdownPath } from "../routing/negotiate";
 import { checkOrigin, OWN_ORIGIN_CHECK } from "../routing/origin";
+import { normalizeNfc } from "../routing/route-match";
 import { getRequestScope } from "../core/request-scope";
 
+export { parseSafeJson, type StandardSchemaV1 };
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
 export const MCP_SUPPORTED_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18"] as const;
 export type McpProtocolVersion = (typeof MCP_SUPPORTED_VERSIONS)[number];
 const SUPPORTED_SET = new Set<string>(MCP_SUPPORTED_VERSIONS);
 
-export type JsonSchema = {
-  type?: "object" | "string" | "number" | "integer" | "boolean" | "array";
-  description?: string;
-  properties?: Record<string, JsonSchema>;
-  required?: readonly string[];
-  additionalProperties?: boolean;
-  enum?: readonly (string | number | boolean)[];
-  minLength?: number;
-  maxLength?: number;
-  minimum?: number;
-  maximum?: number;
-  items?: JsonSchema;
+/** Says what a tool takes and checks it: Zod 4.2, ArkType, Valibot with `toStandardJsonSchema()`. */
+type ToolSchema<Input> = StandardSchemaV1<unknown, Input> & {
+  readonly "~standard": { readonly jsonSchema: { input: (options: { target: string }) => Record<string, unknown> } };
 };
+/** What a tool does, so that an agent knows which calls need no confirmation. Without it, clients assume the worst. */
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
 export interface McpTool<Input = Record<string, unknown>, Auth = unknown> {
   name: string;
   description: string;
-  inputSchema: JsonSchema;
-  validate?: (input: unknown) => { ok: true; value: Input } | { ok: false; error: string };
+  /** Without it the tool takes no arguments, and the handler gets none. */
+  inputSchema?: ToolSchema<Input>;
+  annotations?: McpToolAnnotations;
   handler: (input: Input, context: { request: Request; auth: Auth }) => unknown | Promise<unknown>;
 }
 type AnyMcpTool<Auth = unknown> = {
   name: string;
   description: string;
-  inputSchema: JsonSchema;
-  validate?: (input: unknown) => { ok: true; value: unknown } | { ok: false; error: string };
+  inputSchema?: ToolSchema<unknown>;
+  annotations?: McpToolAnnotations;
   handler: (input: never, context: { request: Request; auth: Auth }) => unknown | Promise<unknown>;
 };
 export interface McpResource<Auth = unknown> {
@@ -46,22 +51,20 @@ export interface McpResource<Auth = unknown> {
 export interface McpServerConfig<Auth = unknown> {
   name: string;
   version: string;
-  /** Static Bearer token (e.g. `token: Bun.env.MCP_TOKEN`). Throws at startup if missing/empty; compared in constant time. */
   token?: string;
   auth?:
     | "public"
     | ((
         request: Request,
       ) => Auth | Response | false | null | undefined | Promise<Auth | Response | false | null | undefined>);
+  origin?: string;
   allowedOrigins?: readonly string[];
   maxBodyBytes?: number;
   tools?: readonly AnyMcpTool<Auth>[];
   resources?: readonly McpResource<Auth>[];
-  exposeErrors?: boolean;
 }
 
 const TOOL_NAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
-const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 
 export function defineTool<Input = Record<string, unknown>, Auth = unknown>(
   tool: McpTool<Input, Auth>,
@@ -83,7 +86,7 @@ export function pageResources(options: {
 }): McpResource[] {
   const dir = resolve(options.distDir);
   return options.pages.map((p) => {
-    const cleanPath = p.path === "/" ? "/" : p.path.startsWith("/") ? p.path : "/" + p.path;
+    const cleanPath = normalizeNfc(p.path.startsWith("/") ? p.path : "/" + p.path);
     const twinPath = toMarkdownPath(cleanPath);
     if (twinPath.includes("..") || twinPath.includes("\\")) throw new Error(`Unsafe page path: "${p.path}"`);
     const filePath = resolve(dir, "." + twinPath);
@@ -103,53 +106,29 @@ export function pageResources(options: {
   });
 }
 
-export function validateJsonSchema(schema: JsonSchema, value: unknown, path = "$"): string | null {
-  if (schema.enum && !schema.enum.includes(value as string | number | boolean))
-    return `${path} must be one of ${JSON.stringify(schema.enum)}`;
-  if (!schema.type) return null;
-  if (schema.type === "string") {
-    if (typeof value !== "string") return `${path} must be a string`;
-    if (schema.minLength !== undefined && value.length < schema.minLength)
-      return `${path} length must be >= ${schema.minLength}`;
-    if (schema.maxLength !== undefined && value.length > schema.maxLength)
-      return `${path} length must be <= ${schema.maxLength}`;
-    return null;
+const NO_ARGUMENTS = { type: "object", additionalProperties: false };
+
+/** What `tools/list` shows. A schema that can only show or only check is refused at the start, not when an agent calls. */
+function describeInput({ name, inputSchema }: AnyMcpTool<never>): Record<string, unknown> {
+  if (inputSchema === undefined) return NO_ARGUMENTS;
+  const standard = (inputSchema as Partial<ToolSchema<unknown>> | null)?.["~standard"];
+  if (typeof standard?.validate !== "function" || typeof standard.jsonSchema?.input !== "function") {
+    throw new Error(
+      `MCP tool "${name}": inputSchema must be a schema that checks the arguments and says what they are, such as z.object({ … }) of Zod 4.2 or later. Plain JSON Schema checks nothing.`,
+    );
   }
-  if (schema.type === "number" || schema.type === "integer") {
-    if (typeof value !== "number" || !Number.isFinite(value)) return `${path} must be a number`;
-    if (schema.type === "integer" && !Number.isInteger(value)) return `${path} must be an integer`;
-    if (schema.minimum !== undefined && value < schema.minimum) return `${path} must be >= ${schema.minimum}`;
-    if (schema.maximum !== undefined && value > schema.maximum) return `${path} must be <= ${schema.maximum}`;
-    return null;
-  }
-  if (schema.type === "boolean") return typeof value === "boolean" ? null : `${path} must be a boolean`;
-  if (schema.type === "array") {
-    if (!Array.isArray(value)) return `${path} must be an array`;
-    if (schema.items)
-      for (let i = 0; i < value.length; i++) {
-        const err = validateJsonSchema(schema.items, value[i], `${path}[${i}]`);
-        if (err) return err;
-      }
-    return null;
-  }
-  if (schema.type === "object") {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return `${path} must be an object`;
-    const obj = value as Record<string, unknown>;
-    for (const k of Object.keys(obj)) {
-      if (k === "__proto__" || k === "constructor" || k === "prototype") return `${path} contains forbidden key "${k}"`;
-      if (schema.additionalProperties === false && (!schema.properties || !Object.hasOwn(schema.properties, k)))
-        return `${path} contains unexpected property "${k}"`;
-    }
-    for (const req of schema.required ?? [])
-      if (!Object.hasOwn(obj, req) || obj[req] === undefined) return `${path}.${req} is required`;
-    for (const [k, propSchema] of Object.entries(schema.properties ?? {}))
-      if (Object.hasOwn(obj, k) && obj[k] !== undefined) {
-        const err = validateJsonSchema(propSchema, obj[k], `${path}.${k}`);
-        if (err) return err;
-      }
-  }
-  return null;
+  const described = standard.jsonSchema.input({ target: "draft-2020-12" });
+  if ((described.type ?? "object") !== "object") throw new Error(`MCP tool "${name}": inputSchema must be an object`);
+  return { type: "object", ...described };
 }
+
+const formatSchemaIssues = (res: { errors: Record<string, string[]>; formErrors: string[] }): string => {
+  const parts: string[] = [...res.formErrors];
+  for (const [key, msgs] of Object.entries(res.errors)) {
+    for (const msg of msgs) parts.push(`${key}: ${msg}`);
+  }
+  return parts.join("; ") || "Validation failed";
+};
 
 const rpcRes = (status: number, body: Record<string, unknown>, version: string = MCP_PROTOCOL_VERSION) =>
   new Response(JSON.stringify(body), {
@@ -170,35 +149,6 @@ const rpcErr = (
     { jsonrpc: "2.0", id: id ?? null, error: data !== undefined ? { code, message, data } : { code, message } },
     version,
   );
-
-async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array | null> {
-  const cl = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(cl) && cl > maxBytes) return null;
-  if (!request.body) return new Uint8Array(0);
-  const reader = request.body.getReader(),
-    chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(total);
-  for (let i = 0, off = 0; i < chunks.length; i++) {
-    out.set(chunks[i], off);
-    off += chunks[i].byteLength;
-  }
-  return out;
-}
 
 const decodeMcpHeader = (raw: string | null): string | null => {
   if (raw === null) return null;
@@ -233,13 +183,20 @@ export function createMcpHandler<Auth = unknown>(
       'bloodjet/mcp requires "token", an explicit auth function, or auth: "public". Nothing is exposed by default.',
     );
   }
-  const maxBodyBytes = config.maxBodyBytes ?? 1_048_576;
+  if ("exposeErrors" in config) {
+    throw new Error(
+      'bloodjet/mcp: "exposeErrors" is gone. Catch the error in the handler of the tool and return the text that the agent may read.',
+    );
+  }
+  const maxBodyBytes = requirePositiveInt(config.maxBodyBytes ?? 1_048_576, "maxBodyBytes");
   const toolMap = new Map<string, AnyMcpTool<Auth>>(),
+    inputs = new Map<string, Record<string, unknown>>(),
     resourceMap = new Map<string, McpResource<Auth>>();
   for (const t of config.tools ?? []) {
     if (!TOOL_NAME_RE.test(t.name)) throw new Error(`Invalid MCP tool name: "${t.name}"`);
     if (toolMap.has(t.name)) throw new Error(`Duplicate MCP tool: "${t.name}"`);
     toolMap.set(t.name, t);
+    inputs.set(t.name, describeInput(t));
   }
   for (const r of config.resources ?? []) {
     defineResource(r);
@@ -251,7 +208,14 @@ export function createMcpHandler<Auth = unknown>(
     if (request.method !== "POST") {
       return new Response(null, { status: 405, headers: { ...NO_STORE, Allow: "POST" } });
     }
-    if (!checkOrigin(request, { allowedOrigins: config.allowedOrigins, client: getRequestScope()?.client })) {
+    const scope = getRequestScope();
+    if (
+      !checkOrigin(request, {
+        origin: config.origin ?? scope?.siteOrigin ?? undefined,
+        allowedOrigins: config.allowedOrigins,
+        dev: scope?.dev,
+      })
+    ) {
       return rpcErr(403, null, -32000, "Forbidden origin");
     }
     let authVal: Auth = undefined as Auth;
@@ -271,13 +235,23 @@ export function createMcpHandler<Auth = unknown>(
     if ((request.headers.get("content-type") ?? "").split(";", 1)[0]!.trim().toLowerCase() !== "application/json")
       return rpcErr(415, null, -32600, "Content-Type must be application/json");
 
-    const rawBytes = await readBoundedBody(request, maxBodyBytes);
-    if (!rawBytes) return rpcErr(413, null, -32600, `Request body exceeds ${maxBodyBytes} bytes`);
-
+    const bodyResult = await readBoundedBody(request, maxBodyBytes, {
+      setting: "maxBodyBytes of createMcpHandler()",
+      by: "reader",
+    });
+    if ("status" in bodyResult) {
+      return rpcErr(
+        bodyResult.status,
+        null,
+        -32600,
+        bodyResult.status === 413 ? `Request body exceeds ${maxBodyBytes} bytes` : "Failed to read request body",
+      );
+    }
     let msg: { jsonrpc?: unknown; id?: string | number | null; method?: unknown; params?: Record<string, unknown> };
     try {
-      msg = JSON.parse(new TextDecoder().decode(rawBytes));
-    } catch {
+      msg = parseSafeJson(new TextDecoder().decode(bodyResult.bytes), 32) as typeof msg;
+    } catch (err) {
+      if (err instanceof RangeError) return rpcErr(400, null, -32602, err.message);
       return rpcErr(400, null, -32700, "Parse error");
     }
     if (
@@ -346,7 +320,8 @@ export function createMcpHandler<Auth = unknown>(
           tools: [...toolMap.values()].map((t) => ({
             name: t.name,
             description: t.description,
-            inputSchema: t.inputSchema,
+            inputSchema: inputs.get(t.name),
+            annotations: t.annotations,
           })),
         },
         ver,
@@ -354,43 +329,27 @@ export function createMcpHandler<Auth = unknown>(
     if (method === "tools/call") {
       const tool = toolMap.get(String(params.name));
       if (!tool) return rpcErr(isModern ? 404 : 200, id, -32602, `Unknown tool: ${String(params.name)}`, ver);
-      const args = params.arguments ?? {};
-      const schemaErr = validateJsonSchema(tool.inputSchema, args);
-      if (schemaErr) return rpcErr(isModern ? 400 : 200, id, -32602, `Invalid tool arguments: ${schemaErr}`, ver);
-      let parsedArgs: unknown = args;
-      if (tool.validate) {
-        const res = tool.validate(args);
-        if (res.ok === false)
-          return rpcErr(isModern ? 400 : 200, id, -32602, `Invalid tool arguments: ${res.error}`, ver);
-        parsedArgs = res.value;
+      const rawArgs = params.arguments ?? {};
+      if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+        return rpcErr(isModern ? 400 : 200, id, -32602, "Invalid tool arguments: must be an object", ver);
       }
+      const answer = (text: string, isError: boolean) => rpcOk(id, { content: [{ type: "text", text }], isError }, ver);
       try {
+        let parsedArgs: unknown = {};
+        if (tool.inputSchema) {
+          const res = await validateStandardSchema(tool.inputSchema, rawArgs);
+          // Not a protocol error, because agents show their model only this one, which can then try again.
+          if (!res.ok) return answer(`Invalid arguments: ${formatSchemaIssues(res)}`, true);
+          parsedArgs = res.value;
+        }
         const out = await (tool.handler as (input: unknown, ctx: { request: Request; auth: Auth }) => unknown)(
           parsedArgs,
           { request, auth: authVal },
         );
-        return rpcOk(
-          id,
-          {
-            content: [{ type: "text", text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }],
-            isError: false,
-          },
-          ver,
-        );
+        return answer(typeof out === "string" ? out : JSON.stringify(out, null, 2), false);
       } catch (err) {
-        return rpcOk(
-          id,
-          {
-            content: [
-              {
-                type: "text",
-                text: config.exposeErrors && err instanceof Error ? err.message : "Tool execution failed",
-              },
-            ],
-            isError: true,
-          },
-          ver,
-        );
+        logError(err, `[bloodjet] MCP tool "${tool.name}" failed`);
+        return answer("Tool execution failed", true);
       }
     }
     if (method === "resources/list")

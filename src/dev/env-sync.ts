@@ -28,7 +28,6 @@ function hasAnyDotEnv(root: string): boolean {
   return ENV_FILES.some((name) => statSync(join(root, name), { throwIfNoEntry: false })?.isFile());
 }
 
-/** Load .env* in root using Bun's own exact parser/precedence/expansion, without running project preload. */
 function probeBunEnv(root: string, baseEnv: Record<string, string>): Record<string, string> | undefined {
   try {
     const proc = Bun.spawnSync(

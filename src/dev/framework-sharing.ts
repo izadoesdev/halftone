@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { options as preactOptions } from "preact";
+import { IS_DIST, resolveDevBloodjetExport } from "../core/fw-path";
 import {
   configureProjectRuntime,
   createProjectState,
@@ -13,7 +14,6 @@ import {
 type HostModule = Record<string, unknown>;
 const FRAMEWORK_NAMESPACE = "bj-fw";
 
-/** Build a separator-safe (POSIX + Windows backslash & drive case) regex matching paths inside packageDir or relative. */
 export function buildPackagePathFilter(packageDir: string, isWindows = process.platform === "win32"): RegExp {
   const normalized = packageDir.replaceAll("\\", "/").replace(/\/?$/, "/");
   const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("/", "[\\\\/]");
@@ -25,7 +25,6 @@ function isResolveMiss(error: unknown): boolean {
   return code === "ERR_MODULE_NOT_FOUND" || code === "ENOENT" || code === "ENOTDIR";
 }
 
-/** Install the framework-sharing Bun plugin once and return the single shared ProjectRuntime record. */
 export function ensureFrameworkSharing(): ProjectRuntime {
   const existing = getProjectRuntime();
   if (existing) return existing;
@@ -164,15 +163,35 @@ export function ensureFrameworkSharing(): ProjectRuntime {
         if (!importer || importer === resolveDir || isFrameworkPath(importer)) return undefined;
         let realPath = resolvedBareCache.get(path);
         if (realPath === undefined) {
-          realPath = resolveFrameworkPath(path, import.meta.dir, path);
+          if (!IS_DIST && (path === "bloodjet" || path.startsWith("bloodjet/"))) {
+            const devTarget = resolveDevBloodjetExport(path);
+            if (devTarget) {
+              realPath = toRealPath(devTarget);
+              if (!bareSpecifierByAbsPath.has(realPath)) bareSpecifierByAbsPath.set(realPath, devTarget);
+            } else {
+              realPath = null;
+            }
+          } else {
+            realPath = resolveFrameworkPath(path, import.meta.dir, path);
+          }
           resolvedBareCache.set(path, realPath);
         }
         return realPath ? { path: realPath, namespace: FRAMEWORK_NAMESPACE } : undefined;
       });
 
-      build.onResolve({ filter: packagePathFilter }, ({ path, importer, resolveDir }) => {
+      const resolvePackagePath = ({
+        path,
+        importer,
+        resolveDir,
+      }: {
+        path: string;
+        importer: string;
+        resolveDir?: string;
+      }) => {
         if (importer && importer === resolveDir) return undefined;
-        const fromFile = importer ?? "";
+        const fromFile = importer?.startsWith("bj-client-proxy:")
+          ? importer.slice("bj-client-proxy:".length)
+          : (importer ?? "");
         if (
           (path.startsWith(".") && !normalizePath(fromFile).startsWith(frameworkPackageNorm)) ||
           (fromFile && isFrameworkPath(fromFile))
@@ -181,7 +200,9 @@ export function ensureFrameworkSharing(): ProjectRuntime {
         }
         const realPath = resolveFrameworkPath(path, fromFile ? dirname(fromFile) : import.meta.dir);
         return realPath ? { path: realPath, namespace: FRAMEWORK_NAMESPACE } : undefined;
-      });
+      };
+      build.onResolve({ filter: packagePathFilter }, resolvePackagePath);
+      build.onResolve({ filter: packagePathFilter, namespace: "bj-client-proxy" }, resolvePackagePath);
 
       build.onLoad({ filter: /.*/, namespace: FRAMEWORK_NAMESPACE }, ({ path }) => {
         const mod = loadHostModule(path);

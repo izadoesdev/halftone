@@ -1,15 +1,44 @@
-import { isIP } from "node:net";
-import { isValidHost } from "./proxy";
-export { isValidHost, stripHopByHop } from "./proxy";
-import { isAbsolute, resolve, sep } from "node:path";
+import { writeWarn } from "../core/terminal";
+import { logError } from "../core/log-error";
+import { parseSearchParams } from "../core/page-context";
+import { isPromise } from "../core/visitor";
+import { isIP } from "../core/is-ip";
+import { assetPrefix, KNOWS_ALL_FORMS, mdPagePath, MIDDLEWARE_GUARDS, setMark } from "../core/constants";
+import { appendSetCookies, cookieWritesSoFar, putBeforeJar, readCookie } from "../core/cookies";
+import { CONTROL_CHARS as CTRL, isCacheHeaderName, keepMarks } from "../core/http-utils";
+import type { REPLACED_FOLDERS } from "../core/project-folders";
+import { safeLocation } from "../core/redirect";
+import { type ClientInfo, getRequestScope, type RequestScope } from "../core/request-scope";
 import { mergeVary } from "../http/delivery";
-import type { Middleware, Site } from "../index";
-import type { ClientInfo } from "../core/request-scope";
+import type { Address, Middleware, MiddlewareConfig, MiddlewareMatch, Site } from "../index";
+import { admitPathname, isValidHost, plainHost } from "./admit";
+import {
+  isClientAddressHeader,
+  compileTrustProxy,
+  type ProxyRewriteOptions,
+  proxyRewrite,
+  resolveClient,
+  stripHopByHop,
+  type TrustProxyConfig,
+} from "./proxy";
+import { trimEndSlashes } from "../core/slashes";
+import { canonicalMarkdownRedirect } from "./negotiate";
+import { normalizeNfc } from "./route-match";
+
+type MaybePromise<T> = T | Promise<T>;
+
+export { assetPrefix, isValidHost, proxyRewrite, stripHopByHop };
+export type { ProxyRewriteOptions, TrustProxyConfig };
+export { OWN_ORIGIN_CHECK } from "./origin";
 
 export interface RuleCondition {
+  /** Compared with the whole header. One that was sent twice is one value with a comma in it. */
   headers?: Record<string, string>;
+  /** Compared with what `cookies.get(name)` gives. */
   cookies?: Record<string, string>;
+  /** A request that sends one of these names twice, with this value and with another one, gets a 400. */
   query?: Record<string, string>;
+  /** Without a port it is for every port. With one it is for that port, and `:80` and `:443` also for a host without one. */
   host?: string;
 }
 
@@ -24,9 +53,7 @@ export interface RewriteRule {
   from: string;
   to: string;
   when?: RuleCondition;
-  /** Allow proxying to private/loopback addresses (static-host targets only). */
-  allowPrivate?: boolean;
-  /** Drop visitor Cookie headers before forwarding to the upstream proxy target. */
+  /** For a server you don't trust with your visitors: it gets no cookies and no password that browsers send by themselves. */
   stripCookies?: boolean;
 }
 
@@ -35,15 +62,6 @@ export interface HeaderRule {
   set: Record<string, string>;
   when?: RuleCondition;
 }
-
-export type MiddlewareConfig = Middleware | { match?: readonly string[]; handle: Middleware };
-
-export type TrustProxyConfig =
-  | false
-  | number
-  | string
-  | readonly string[]
-  | { cidrs?: readonly string[]; hops?: number; header?: string; host?: boolean };
 
 export interface ResolvedConfig {
   basePath: string;
@@ -56,13 +74,6 @@ export interface ResolvedConfig {
   trustProxy?: TrustProxyConfig;
 }
 
-import { assetPrefix } from "../core/constants";
-export { assetPrefix };
-/** Internal marker for handlers (e.g. createMcpHandler) that run the shared origin check themselves. */
-export const OWN_ORIGIN_CHECK = Symbol.for("bloodjet.ownOriginCheck");
-
-const CTRL = /[\x00-\x1f\x7f]/;
-const ENCODED_CTRL = /%0[0ad]/i;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 const BASE_PATH_RE = /^\/(?:[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)$/;
@@ -70,23 +81,16 @@ const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HTTP_RE = /^https?:\/\//i;
 const PARAM_RE = /:([a-zA-Z_]\w*)/g;
 const IDENT_RE = /^[a-zA-Z_]\w*$/;
-const HOST_NAME_RE = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i;
-const PORT_RE = /^[1-9]\d{0,4}$/;
-const NO_STORE = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-const FWD_HEADERS = [
-  "forwarded",
-  "x-forwarded-for",
-  "x-forwarded-proto",
-  "x-forwarded-host",
-  "cf-connecting-ip",
-  "fly-client-ip",
-];
+const MW_FORBIDDEN_RE = /[*:\[\]?#]|%[\da-f]{2}/i;
+const MW_EXT_RE = /[^/]\.[a-zA-Z0-9]+$/;
+
+/** A proxy adds its headers to every request, so one request of so many is enough to notice it. */
+const REQUESTS_PER_PROXY_CHECK = 64;
 
 const hasDot = (path: string) => path.split("/").some((s) => s === "." || s === "..");
-
 const withSlash = (s: string) => (s.endsWith("/") ? s : s + "/");
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const badReq = (msg: string, status = 400) => new Response(msg, { status, headers: NO_STORE });
+const badReq = (msg: string, status = 400) => new Response(msg, { status });
 
 function boolOpt(v: unknown, def: boolean, name: string): boolean {
   const out = v ?? def;
@@ -100,73 +104,32 @@ function posInt(v: unknown, name: string): void {
   }
 }
 
-/** Validate HTTP Host header (allows underscores and WHATWG empty port; rejects /, ?, #, @, \, spaces, bad ports). */
-
-let cachedHost = "";
-let cachedOriginPrefix = "";
-
-/**
- * Validate Host and normalize hostless HTTP/1.0 requests onto a safe absolute origin.
- * Returns the (possibly normalized) Request, or a 400 Response on malformed Host headers.
- */
-export function normalizeHostRequest(req: Request, fallbackOrigin?: string): Request | Response {
-  const url = req.url;
-  const host = req.headers.get("host");
-  if (host !== null && host === cachedHost && cachedOriginPrefix && url.startsWith(cachedOriginPrefix)) return req;
-  if (host === null) {
-    if (!url.startsWith("/") || url.startsWith("//") || CTRL.test(url)) return badReq("Invalid Host header");
-    const parsedOrigin = fallbackOrigin ? URL.parse(fallbackOrigin) : null;
-    const base = parsedOrigin && /^https?:$/.test(parsedOrigin.protocol) ? parsedOrigin.origin : "http://localhost";
-    const hasBody = req.method !== "GET" && req.method !== "HEAD";
-    return new Request(base + url, {
-      method: req.method,
-      headers: req.headers,
-      body: hasBody ? req.body : undefined,
-    });
-  }
-  if (url.charCodeAt(0) === 47 || !isValidHost(host)) return badReq("Invalid Host header");
-  const prefix = (url.startsWith("https://") ? "https://" : "http://") + host + "/";
-  if (url.startsWith(prefix)) {
-    cachedHost = host;
-    cachedOriginPrefix = prefix;
-  }
-  return req;
-}
-
 let warnedUnconfiguredProxy = false;
+let requestsSinceProxyCheck = 0;
 export function resetProxyWarning() {
   warnedUnconfiguredProxy = false;
+  requestsSinceProxyCheck = 0;
 }
 
-export function directClientInfo(req: Request, peerIp?: string): ClientInfo {
-  if (!warnedUnconfiguredProxy && FWD_HEADERS.some((h) => req.headers.has(h))) {
+export function directClientInfo(req: Request, peerIp?: string, siteOrigin?: string): ClientInfo {
+  const isChecked = !warnedUnconfiguredProxy && requestsSinceProxyCheck++ % REQUESTS_PER_PROXY_CHECK === 0;
+  if (isChecked && [...req.headers.keys()].some(isClientAddressHeader)) {
     warnedUnconfiguredProxy = true;
-    console.warn(
+    writeWarn(
       "[bloodjet] Received proxy forwarding headers while Site.trustProxy is off; ignoring them. " +
-        'Set Site.trustProxy (e.g. 1, "fly-client-ip", or proxy CIDRs) if behind a reverse proxy.',
+        "Set Site.trustProxy (e.g. 1) if behind a reverse proxy.",
     );
   }
-  const proto: "http" | "https" = req.url.startsWith("https://") ? "https" : "http";
-  const rawHost = req.headers.get("host");
-  const host = isValidHost(rawHost) ? rawHost! : (URL.parse(req.url)?.host ?? "localhost");
-  return { ip: peerIp || "127.0.0.1", proto, host, origin: `${proto}://${host}` };
+  return resolveClient(req, peerIp, 0, siteOrigin);
 }
 
 export async function loadClientResolver(
   cfg?: TrustProxyConfig,
+  siteOrigin?: string,
 ): Promise<(req: Request, peerIp?: string) => ClientInfo> {
-  if (!cfg || (Array.isArray(cfg) && !cfg.length)) return directClientInfo;
-  const { compileTrustProxy, resolveClient } = await import("./proxy");
   const compiled = compileTrustProxy(cfg);
-  return compiled ? (req, peer) => resolveClient(req, peer, compiled) : directClientInfo;
-}
-
-/** Percent-encode non-ASCII characters so HTTP Location headers never throw TypeError. */
-export function encodeLocation(loc: string): string {
-  if (!/[^\x21-\x7e]/.test(loc)) return loc;
-  if (HTTP_RE.test(loc)) return new URL(loc).href;
-  const parsed = new URL(loc, "http://bloodjet.invalid");
-  return parsed.pathname + parsed.search + parsed.hash;
+  if (compiled !== null) return (req, peer) => resolveClient(req, peer, compiled, siteOrigin);
+  return siteOrigin ? (req, peer) => directClientInfo(req, peer, siteOrigin) : directClientInfo;
 }
 
 export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfig {
@@ -179,7 +142,7 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
   let localAssetPrefix = assetPrefix;
   if (site.assetPrefix !== undefined) {
     const raw = site.assetPrefix;
-    if (typeof raw !== "string" || !raw || CTRL.test(raw) || /[?#\\]/.test(raw)) {
+    if (typeof raw !== "string" || !raw || CTRL.test(raw) || /[\s?#\\]/.test(raw)) {
       throw new Error(`Invalid assetPrefix: "${raw}"`);
     }
     if (HTTP_RE.test(raw)) {
@@ -190,30 +153,11 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
       publicAssetPrefix = withSlash(u.href);
       const pathname = withSlash(u.pathname);
       localAssetPrefix = pathname === "/" ? assetPrefix : pathname;
-    } else if (raw.startsWith("/") && !raw.startsWith("//") && !hasDot(raw)) {
-      publicAssetPrefix = localAssetPrefix = withSlash(raw);
+    } else if (raw.startsWith("/") && !raw.startsWith("//") && !hasDot(raw) && trimEndSlashes(raw) !== "") {
+      localAssetPrefix = withSlash(raw);
+      publicAssetPrefix = basePath + localAssetPrefix;
     } else {
       throw new Error(`Invalid assetPrefix: "${raw}"`);
-    }
-  }
-
-  const rawDist = site.distDir ?? "dist";
-  const cleanDist = typeof rawDist === "string" ? rawDist.replace(/\/+$/, "") : "";
-  if (
-    typeof rawDist !== "string" ||
-    !cleanDist ||
-    /[\0\\]/.test(rawDist) ||
-    isAbsolute(rawDist) ||
-    rawDist.startsWith("/") ||
-    cleanDist.split("/").some((s) => !s || s === "." || s === "..")
-  ) {
-    throw new Error(`Invalid distDir: "${rawDist}". Must be a safe relative directory inside the project root.`);
-  }
-  if (root) {
-    const resolvedRoot = resolve(root);
-    const resolvedDist = resolve(resolvedRoot, cleanDist);
-    if (resolvedDist === resolvedRoot || !resolvedDist.startsWith(resolvedRoot + sep)) {
-      throw new Error(`Invalid distDir: "${rawDist}". Must stay inside the project root.`);
     }
   }
 
@@ -227,17 +171,13 @@ export function resolveConfig(site: Partial<Site>, root?: string): ResolvedConfi
     throw new Error("allowedOrigins must be an array of strings");
   }
   posInt(maxRequestBodySize, "limits.body");
-  if ((trustProxy as unknown) === true) {
-    throw new Error(
-      "Site.trustProxy cannot be true (allows IP spoofing). Use a hop count, header name, or proxy CIDRs.",
-    );
-  }
+  compileTrustProxy(trustProxy);
 
   return {
     basePath,
     publicAssetPrefix,
     localAssetPrefix,
-    distDir: cleanDist,
+    distDir: "dist" satisfies typeof REPLACED_FOLDERS.dist,
     trailingSlash: boolOpt(site.trailingSlash, true, "trailingSlash"),
     allowedOrigins,
     maxRequestBodySize,
@@ -251,6 +191,15 @@ const isLoopbackHostname = (hostname: string) =>
   hostname.endsWith(".localhost") ||
   hostname === "[::1]" ||
   hostname === "::1";
+
+export function isStrictLocalDevHost(rawHost: string | null, boundPort: number): boolean {
+  if (!rawHost) return false;
+  const parsed = URL.parse("http://" + rawHost);
+  if (!parsed) return false;
+  if (!isLoopbackHostname(parsed.hostname.toLowerCase())) return false;
+  const port = parsed.port ? Number(parsed.port) : 80;
+  return port === boundPort;
+}
 
 function matchesAllowedEntry(parsed: URL, entry: string): boolean {
   const trimmed = entry.trim();
@@ -268,7 +217,6 @@ function matchesAllowedEntry(parsed: URL, entry: string): boolean {
   return parsed.host.toLowerCase() === lower || parsed.hostname.toLowerCase() === lower;
 }
 
-/** Allow loopback, *.localhost, LAN IPs/*.local on wildcard --host, Site.origin, and Site.allowedOrigins in dev. */
 export function isAllowedDevHost(
   rawHost: string | null,
   opts?: { allowedOrigins?: readonly string[]; origin?: string; bindHost?: string },
@@ -306,7 +254,7 @@ export function isAllowedDevOrigin(
 ) {
   const parsed = URL.parse(originHeader ?? "");
   if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return false;
-  if (parsed.host.toLowerCase() === host.toLowerCase()) {
+  if (plainHost(parsed.host) === plainHost(host)) {
     return isAllowedDevHost(host, { allowedOrigins, origin: siteOrigin, bindHost });
   }
   if (siteOrigin && URL.parse(siteOrigin)?.origin === parsed.origin) return true;
@@ -329,13 +277,13 @@ function compilePattern(pattern: string, caseInsensitive = false): CompiledPatte
   if (typeof pattern !== "string" || !pattern.startsWith("/") || CTRL.test(pattern))
     throw new Error(`Invalid rule pattern: "${pattern}" (start with "/")`);
   if (pattern === "/") return { regex: /^\/$/, params: [] };
-  const segments = pattern.split("/");
+  const segments = normalizeNfc(pattern).split("/");
   const params: ParamSpec[] = [];
   const seen = new Set<string>();
   const parts: string[] = [];
 
   for (let i = 1; i < segments.length; i++) {
-    const seg = segments[i];
+    const seg = segments[i]!;
     const beforeTrail = i === segments.length - 2 && segments[segments.length - 1] === "";
     if (seg.startsWith("*") || seg.startsWith(":")) {
       const wild = seg.startsWith("*");
@@ -359,67 +307,43 @@ function compilePattern(pattern: string, caseInsensitive = false): CompiledPatte
   return { regex: new RegExp("^/" + parts.join("/") + "$", caseInsensitive ? "i" : ""), params };
 }
 
-/** Reject control chars, backslashes, and single/multi-encoded "." or ".." segments (Nitro CVE-2026-44373). */
 function isUnsafeCapture(raw: string, wild: boolean): boolean {
-  if (CTRL.test(raw) || ENCODED_CTRL.test(raw) || hasDot(raw)) return true;
-  let cur = raw;
-  for (let i = 0; i < 5; i++) {
-    let next: string;
-    try {
-      next = decodeURIComponent(cur);
-    } catch {
-      return true;
-    }
-    if (CTRL.test(next) || next.includes("\\") || hasDot(next) || (!wild && next.includes("/"))) return true;
-    if (next === cur) return false;
-    cur = next;
-  }
-  try {
-    return decodeURIComponent(cur) !== cur;
-  } catch {
-    return true;
-  }
+  return CTRL.test(raw) || raw.includes("\\") || hasDot(raw) || (!wild && raw.includes("/"));
 }
 
+/** The captures come back percent-encoded, because a visitor writes them and a rule puts them into something else. */
 function matchPattern(compiled: CompiledPattern, pathname: string) {
   const m = compiled.regex.exec(pathname);
   if (!m) return null;
-  const params: Record<string, string> = {};
+  const encoded: Record<string, string> = {};
   let unsafe = false;
   for (let i = 0; i < compiled.params.length; i++) {
-    const { name, wild } = compiled.params[i];
+    const { name, wild } = compiled.params[i]!;
     const raw = m[i + 1] ?? "";
     if (isUnsafeCapture(raw, wild)) unsafe = true;
-    if (name) params[name] = raw;
+    if (name) encoded[name] = wild ? raw.split("/").map(encodeURIComponent).join("/") : encodeURIComponent(raw);
   }
-  return { params, unsafe };
+  return { encoded, unsafe };
 }
 
-const interpolate = (tpl: string, params: Record<string, string>) =>
-  tpl.replace(PARAM_RE, (full, name: string) => (Object.hasOwn(params, name) ? params[name] : full));
+const interpolate = (tpl: string, encoded: Record<string, string>) =>
+  tpl.replace(PARAM_RE, (full, name: string) => (Object.hasOwn(encoded, name) ? encoded[name]! : full));
 
-export function validateRedirectLocation(loc: string): boolean {
-  if (typeof loc !== "string" || !loc || CTRL.test(loc) || ENCODED_CTRL.test(loc)) return false;
-  if (loc.startsWith("//") || loc.startsWith("/\\") || loc.startsWith("\\")) return false;
-  if (HTTP_RE.test(loc)) {
-    const u = URL.parse(loc);
-    return !!u && /^https?:$/.test(u.protocol) && !u.username && !u.password;
-  }
-  if (SCHEME_RE.test(loc) || !loc.startsWith("/")) return false;
-  const pathPart = loc.split(/[?#]/, 1)[0];
-  if (pathPart.includes("\\")) return false;
-  try {
-    const dec = decodeURIComponent(pathPart);
-    if (CTRL.test(dec) || dec.startsWith("//") || dec.includes("\\")) return false;
-  } catch {
-    return false;
-  }
-  return URL.parse(loc, "http://bloodjet.invalid")?.origin === "http://bloodjet.invalid";
+/**
+ * In a header a capture must stay one plain word: no `;` that starts a new cookie attribute, no `,` or `>` that starts a
+ * new link. `encodeURIComponent` leaves these five as they are, and a CSP reads `'unsafe-inline'` and `*` as orders.
+ */
+function interpolateHeader(tpl: string, encoded: Record<string, string>): string {
+  const words = Object.entries(encoded).map(([name, value]) => [
+    name,
+    value.replace(/[!'()*]/g, (char) => "%" + char.charCodeAt(0).toString(16).toUpperCase()),
+  ]);
+  return interpolate(tpl, Object.fromEntries(words));
 }
 
-function validateCondition(when?: RuleCondition): void {
-  if (!when) return;
-  if (when.host !== undefined && (typeof when.host !== "string" || CTRL.test(when.host))) {
+function compileCondition(when?: RuleCondition): RuleCondition | undefined {
+  if (!when) return undefined;
+  if (when.host !== undefined && (typeof when.host !== "string" || !isValidHost(when.host))) {
     throw new Error(`Invalid rule condition host: "${String(when.host)}"`);
   }
   for (const field of ["headers", "cookies", "query"] as const) {
@@ -429,45 +353,94 @@ function validateCondition(when?: RuleCondition): void {
       throw new Error(`Invalid rule condition ${field}`);
     }
   }
+  return when.host === undefined ? when : { ...when, host: plainHost(when.host) };
 }
 
-function matchesCondition(when: RuleCondition | undefined, req: Request, url: URL, clientHost?: string): boolean {
-  if (!when) return true;
+function hostFits(wanted: string, actual: string): boolean {
+  if (wanted === actual) return true;
+  const hasPort = /:\d+$/.test(actual);
+  // Browsers never send these two ports, so a rule that names one of them would miss every visitor.
+  return hasPort ? wanted === actual.slice(0, actual.lastIndexOf(":")) : plainHost(wanted, ["80", "443"]) === actual;
+}
+
+/** Whether a rule is for a request, or the name in the query on whose two values that depends. */
+type Fit = "yes" | "no" | { unclear: string };
+/** A rule that may or may not be for a request. `reason` is for whoever wrote the rule. */
+export type UnclearRule = { kind: "unclear"; reason: string };
+
+/**
+ * In `?format=csv&format=raw` some code reads the first value and some the last. A rule that keeps visitors away from
+ * "raw" has to count both, and one that lets them in must count neither, so nobody gets an answer to such a request.
+ */
+function queryFit(wanted: Record<string, string>, sent: URLSearchParams): Fit {
+  let fit: Fit = "yes";
+  for (const [name, value] of Object.entries(wanted)) {
+    const values = sent.getAll(name);
+    if (!values.includes(value)) return "no";
+    if (values.some((other) => other !== value)) fit = { unclear: name };
+  }
+  return fit;
+}
+
+/** Says nothing that the visitor sent, so there is one text for each rule. */
+function unclearRule(rule: string, name: string, when?: RuleCondition): UnclearRule {
+  const wanted = `${name}=${when?.query?.[name]}`;
+  return {
+    kind: "unclear",
+    reason:
+      `"${name}" is in the address more than once, and only one value is that of the ${rule} (when.query: "${wanted}"). ` +
+      "Nobody can tell which one the page reads, so it is unclear if the rule applies. " +
+      "Give the rule a name that comes only once, or decide in the page.",
+  };
+}
+
+/** Without a request, as in the build, a header or a cookie may come or not, and so may a host that isn't given. */
+function conditionFit(
+  when: RuleCondition | undefined,
+  req: Request | undefined,
+  askedUrl: () => URL,
+  clientHost?: string,
+  onPrivate?: () => void,
+): Fit {
+  if (!when) return "yes";
+  // Evaluating any `when` condition (host, headers, cookies, or query) makes the response private.
+  onPrivate?.();
+  let unknown: string | undefined;
   if (when.host !== undefined) {
-    const actual = (clientHost ?? req.headers.get("host") ?? url.host).toLowerCase();
-    const expected = when.host.toLowerCase();
-    if (actual !== expected) {
-      if (expected.includes(":")) return false;
-      const hostname = actual.startsWith("[") ? actual.slice(0, actual.indexOf("]") + 1) : actual.split(":", 1)[0];
-      if (hostname !== expected) return false;
-    }
+    const actual = clientHost ?? (req && (req.headers.get("host") ?? askedUrl().host));
+    if (actual === undefined) unknown = "host";
+    else if (!hostFits(when.host, actual)) return "no";
   }
-  if (when.headers) {
-    for (const [k, v] of Object.entries(when.headers)) if (req.headers.get(k) !== v) return false;
+  if (!req) unknown ??= Object.keys({ ...when.headers, ...when.cookies })[0];
+  else {
+    for (const [k, v] of Object.entries(when.headers ?? {})) if (req.headers.get(k) !== v) return "no";
+    for (const [k, v] of Object.entries(when.cookies ?? {})) if (readCookie(req, k) !== v) return "no";
   }
-  if (when.query) {
-    for (const [k, v] of Object.entries(when.query)) if (url.searchParams.get(k) !== v) return false;
-  }
-  if (when.cookies) {
-    const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
-    for (const [k, v] of Object.entries(when.cookies)) if (cookies.get(k) !== v) return false;
-  }
-  return true;
+  const fit = when.query ? queryFit(when.query, askedUrl().searchParams) : "yes";
+  return fit === "yes" && unknown ? { unclear: unknown } : fit;
 }
 
 type CompiledTargetRule = {
+  from: string;
   pattern: CompiledPattern;
-  exact: boolean;
+  /** A redirect for `/old/` is also for `/old`, and the other way round. `*rest` takes a slash at the end by itself. */
+  eitherSlash: boolean;
   to: string;
   external: boolean;
   expectedOrigin: string | null;
-  allowPrivate: boolean;
   stripCookies: boolean;
   when?: RuleCondition;
 };
 
 type CompiledRedirect = CompiledTargetRule & { status: 301 | 302 | 303 | 307 | 308 };
-type CompiledHeader = { pattern: CompiledPattern; entries: [string, string][]; when?: RuleCondition };
+type CompiledHeader = {
+  match: string;
+  pattern: CompiledPattern;
+  entries: [string, string][];
+  /** One of its headers makes an answer private. */
+  isForOne: boolean;
+  when?: RuleCondition;
+};
 
 export interface CompiledRules {
   redirects: CompiledRedirect[];
@@ -476,20 +449,33 @@ export interface CompiledRules {
   hasAny: boolean;
 }
 
+function missingRuleError(
+  kind: string,
+  missing: readonly string[],
+  rec: Record<string, unknown>,
+  aliases: readonly string[],
+  shape: string,
+): Error {
+  const found = aliases.filter((k) => k in rec);
+  const hint = found.length
+    ? ` (found ${found.map((k) => `"${k}"`).join(" and ")} — Bloodjet uses ${shape})`
+    : ` (expected ${shape})`;
+  return new Error(`Invalid ${kind} rule: missing ${missing.map((k) => `"${k}"`).join(" and ")}${hint}`);
+}
+
 function compileTargetRule(
-  rule: { from: string; to: string; when?: RuleCondition; allowPrivate?: boolean; stripCookies?: boolean },
+  rule: { from: string; to: string; when?: RuleCondition; stripCookies?: boolean },
   kind: "redirect" | "rewrite",
 ): CompiledTargetRule {
   if (!isObj(rule)) throw new Error(`Invalid ${kind} rule: expected { from, to }`);
   const rec = rule as Record<string, unknown>;
-  const missing = (["from", "to"] as const).filter((k) => typeof rec[k] !== "string" || !rec[k]);
-  if (missing.length) {
-    const found = (["source", "destination"] as const).filter((k) => k in rec);
-    const hint = found.length
-      ? ` (found ${found.map((k) => `"${k}"`).join(" and ")} — Bloodjet uses { from, to })`
-      : " (expected { from, to })";
-    throw new Error(`Invalid ${kind} rule: missing ${missing.map((k) => `"${k}"`).join(" and ")}${hint}`);
+  if (kind === "rewrite" && "allowPrivate" in rec && rec.allowPrivate !== undefined) {
+    throw new Error(
+      "RewriteRule.allowPrivate is not supported; list exact http(s)://host[:port] proxy origins directly.",
+    );
   }
+  const missing = (["from", "to"] as const).filter((k) => typeof rec[k] !== "string" || !rec[k]);
+  if (missing.length) throw missingRuleError(kind, missing, rec, ["source", "destination"], "{ from, to }");
   const tpl = rule.to;
   if (typeof tpl !== "string" || !tpl || CTRL.test(tpl)) {
     throw new Error(`Invalid ${kind} target: "${tpl}"`);
@@ -497,47 +483,66 @@ function compileTargetRule(
   if (tpl.startsWith("//") || tpl.startsWith("/\\") || tpl.startsWith("\\")) {
     throw new Error(`Unsafe ${kind} target: "${tpl}"`);
   }
-  if (tpl.split(/[?#]/, 1)[0].includes("*")) {
-    throw new Error(
-      `Invalid ${kind} target "${tpl}": "*" is not interpolated in "to". ` +
-        `Name the wildcard in "from" and interpolate it in "to" (e.g. from: "/pa/*rest", to: ".../:rest").`,
-    );
-  }
-
   const external = HTTP_RE.test(tpl);
   let expectedOrigin: string | null = null;
   if (external) {
-    const parsed = URL.parse(tpl.replace(PARAM_RE, "placeholder"));
-    if (!parsed || !/^https?:$/.test(parsed.protocol)) throw new Error(`Invalid ${kind} URL: "${tpl}"`);
     const schemeEnd = tpl.indexOf("://") + 3;
-    const pathStart = tpl.indexOf("/", schemeEnd);
-    const authority = pathStart === -1 ? tpl.slice(schemeEnd) : tpl.slice(schemeEnd, pathStart);
+    const authEnd = (() => {
+      let end = tpl.length;
+      for (const sepCh of ["/", "?", "#"]) {
+        const idx = tpl.indexOf(sepCh, schemeEnd);
+        if (idx !== -1 && idx < end) end = idx;
+      }
+      return end;
+    })();
+    const authority = tpl.slice(schemeEnd, authEnd);
     PARAM_RE.lastIndex = 0;
-    expectedOrigin = PARAM_RE.test(authority) ? null : parsed.origin;
+    const dynamicAuthority = PARAM_RE.test(authority);
+    if (dynamicAuthority || authority.includes("*") || authority.includes("@")) {
+      throw new Error(
+        `Invalid ${kind} target "${tpl}": ${kind}s require an exact static literal http(s)://host[:port] origin (no wildcards, parameters, or userinfo in host).`,
+      );
+    }
+    const parsed = URL.parse(tpl.replace(PARAM_RE, "placeholder"));
+    if (!parsed || !/^https?:$/.test(parsed.protocol) || parsed.origin === "null") {
+      throw new Error(
+        `Invalid ${kind} target "${tpl}": ${kind}s require an exact static literal http(s)://host[:port] origin.`,
+      );
+    }
+    expectedOrigin = parsed.origin;
   } else {
     if (SCHEME_RE.test(tpl)) throw new Error(`Unsupported protocol in ${kind} target: "${tpl}"`);
     if (kind === "rewrite" && !tpl.startsWith("/")) {
       throw new Error(`Rewrite target must start with "/" or http(s)://: "${tpl}"`);
     }
   }
-
-  validateCondition(rule.when);
-  const allowPrivate = boolOpt(rule.allowPrivate, false, "RewriteRule.allowPrivate");
-  const stripCookies = boolOpt(rule.stripCookies, false, "RewriteRule.stripCookies");
-  if (allowPrivate && external && expectedOrigin === null) {
-    throw new Error(`Unsafe rewrite "${rule.from}": allowPrivate requires a static host.`);
+  if (tpl.split(/[?#]/, 1)[0]!.includes("*")) {
+    throw new Error(
+      `Invalid ${kind} target "${tpl}": "*" is not interpolated in "to". ` +
+        `Name the wildcard in "from" and interpolate it in "to" (e.g. from: "/pa/*rest", to: ".../:rest").`,
+    );
   }
+
+  const when = compileCondition(rule.when);
+  const stripCookies = boolOpt(rule.stripCookies, false, "RewriteRule.stripCookies");
   const pattern = compilePattern(rule.from);
   return {
     pattern,
-    exact: !pattern.params.some((p) => p.wild) && rule.from !== "/",
-    to: tpl,
+    eitherSlash: rule.from !== "/" && (rule.from.endsWith("/") || !pattern.params.some((p) => p.wild)),
+    to: external ? tpl : normalizeNfc(tpl),
     external,
     expectedOrigin,
-    allowPrivate,
     stripCookies,
-    when: rule.when,
+    from: rule.from,
+    when,
   };
+}
+
+/** A header that would make an answer for everybody one for some. A cache keeps it once and gives it to all. */
+export function whySomeOnly(name: string, value: string): string | undefined {
+  if (/^set-cookie$/i.test(name)) return "everybody would get the same cookie. Set it in middleware.";
+  if (!/^vary$/i.test(name) || /^\s*accept-encoding\s*$/i.test(value)) return undefined;
+  return "a page that others get too can't depend on who asks. Decide in middleware, whose answers are private.";
 }
 
 export function compileRules(site: Pick<Site, "redirects" | "rewrites" | "headers">): CompiledRules {
@@ -551,25 +556,31 @@ export function compileRules(site: Pick<Site, "redirects" | "rewrites" | "header
     if (!isObj(rule)) throw new Error("Invalid header rule: expected { match, set }");
     const rec = rule as Record<string, unknown>;
     if (typeof rec.match !== "string" || !isObj(rec.set)) {
-      const missing = [typeof rec.match !== "string" && "match", !isObj(rec.set) && "set"].filter(Boolean);
-      const found = (["source", "headers"] as const).filter((k) => k in rec);
-      if (found.length || typeof rec.match !== "string") {
-        const hint = found.length
-          ? ` (found ${found.map((k) => `"${k}"`).join(" and ")} — Bloodjet uses { match, set })`
-          : " (expected { match, set })";
-        throw new Error(`Invalid header rule: missing ${missing.map((k) => `"${k}"`).join(" and ")}${hint}`);
+      const missing = [typeof rec.match !== "string" && "match", !isObj(rec.set) && "set"].filter(Boolean) as string[];
+      if (typeof rec.match !== "string" || "source" in rec || "headers" in rec) {
+        throw missingRuleError("header", missing, rec, ["source", "headers"], "{ match, set }");
       }
       throw new Error("HeaderRule.set must be an object");
     }
-    validateCondition(rule.when);
+    const when = compileCondition(rule.when);
+    // What an endpoint answers is private, as is an answer that a condition was asked for.
+    const isPrivate = Boolean(when) || rule.match.startsWith("/api/");
+    let isForOne = false;
     const entries: [string, string][] = Object.entries(rule.set).map(([name, value]) => {
       if (!HEADER_NAME.test(name)) throw new Error(`Invalid header name: "${name}"`);
+      if (isCacheHeaderName(name)) {
+        throw new Error(`Site.headers cannot set "${name}": caching headers are owned by the framework.`);
+      }
+      const forOne = whySomeOnly(name, String(value));
+      if (forOne && !isPrivate)
+        throw new Error(`Site.headers for "${rule.match}" cannot set "${name}: ${value}": ${forOne}`);
+      isForOne ||= Boolean(forOne);
       if (typeof value !== "string" || CTRL.test(value)) {
         throw new Error(`Invalid header value for "${name}"`);
       }
       return [name, value];
     });
-    return { pattern: compilePattern(rule.match), entries, when: rule.when };
+    return { match: rule.match, pattern: compilePattern(rule.match), entries, isForOne, when };
   });
   return {
     redirects,
@@ -581,34 +592,54 @@ export function compileRules(site: Pick<Site, "redirects" | "rewrites" | "header
 
 function mergeSearch(target: URL, url: URL): void {
   if (!url.search) return;
-  if (!target.search) target.search = url.search;
-  else for (const [k, v] of url.searchParams) if (!target.searchParams.has(k)) target.searchParams.append(k, v);
+  if (!target.search) {
+    target.search = url.search;
+    return;
+  }
+  const own = new Set(target.searchParams.keys());
+  for (const [name, value] of url.searchParams) if (!own.has(name)) target.searchParams.append(name, value);
 }
+
+/** As it is written, because the URL parser takes the dots out. */
+const rawPathOf = (url: string): string => /:\/\/[^/?#]*([^?#]*)/.exec(url)?.[1] ?? "";
 
 function matchTargetRule<T extends CompiledTargetRule>(
   rules: T[],
-  req: Request,
-  url: URL,
+  req: Request | undefined,
+  askedUrl: () => URL,
   path: string,
   clientHost?: string,
   alt?: string | null,
+  trailingSlash?: boolean,
+  onPrivate?: () => void,
 ) {
   for (const rule of rules) {
-    const m = matchPattern(rule.pattern, path) ?? (alt && rule.exact ? matchPattern(rule.pattern, alt) : null);
-    if (!m || !matchesCondition(rule.when, req, url, clientHost)) continue;
+    const m = matchPattern(rule.pattern, path) ?? (alt && rule.eitherSlash ? matchPattern(rule.pattern, alt) : null);
+    const fit = m ? conditionFit(rule.when, req, askedUrl, clientHost, onPrivate) : "no";
+    if (!m || fit === "no") continue;
+    if (fit !== "yes") return { rule, resolved: null, unclear: fit.unclear };
     if (m.unsafe) return { rule, resolved: null };
-    const resolved = interpolate(rule.to, m.params);
-    let ok = validateRedirectLocation(resolved);
-    if (ok && rule.external) {
-      const p = URL.parse(resolved);
-      ok =
-        !!p && (rule.expectedOrigin === null || p.origin === rule.expectedOrigin) && !isUnsafeCapture(p.pathname, true);
-    } else if (ok) ok = !isUnsafeCapture(resolved.split(/[?#]/, 1)[0], true);
+    const written = interpolate(rule.to, m.encoded);
+    const resolved = safeLocation(written);
+    if (!resolved) return { rule, resolved: null };
+    let ok: boolean;
+    if (rule.external) {
+      const rawPath = rawPathOf(written);
+      const p = !hasDot(rawPath) ? URL.parse(resolved) : null;
+      ok = !!p && p.origin === rule.expectedOrigin && !isUnsafeCapture(p.pathname, true);
+    } else {
+      ok = !isUnsafeCapture(written.split(/[?#]/, 1)[0]!, true);
+    }
     if (!ok) return { rule, resolved: null };
     if (alt !== undefined) {
       const t = new URL(resolved, rule.external ? undefined : "http://b.i");
+      const url = askedUrl();
       mergeSearch(t, url);
-      if (!rule.external && t.pathname === path && t.search === url.search) continue;
+      if (!rule.external && t.search === url.search) {
+        const decPath = admitPathname(t.pathname);
+        if (decPath === path) continue;
+        if (trailingSlash !== undefined && alt && decPath === alt && path.endsWith("/") === trailingSlash) continue;
+      }
       return { rule, resolved: rule.external ? t.href : t.pathname + t.search + t.hash };
     }
     return { rule, resolved };
@@ -619,76 +650,109 @@ function matchTargetRule<T extends CompiledTargetRule>(
 export function evaluateRedirects(
   rules: CompiledRules,
   req: Request,
-  url: URL,
+  askedUrl: () => URL,
   internalPath: string,
   basePath: string,
   clientHost?: string,
-): Response | null {
-  const alt = internalPath === "/" ? null : internalPath.endsWith("/") ? internalPath.slice(0, -1) : internalPath + "/";
-  const hit = matchTargetRule(rules.redirects, req, url, internalPath, clientHost, alt);
+  trailingSlash?: boolean,
+  onPrivate?: () => void,
+): Response | UnclearRule | null {
+  const [, alt = null] = slashForms(internalPath);
+  const hit = matchTargetRule(rules.redirects, req, askedUrl, internalPath, clientHost, alt, trailingSlash, onPrivate);
   if (!hit) return null;
+  if (hit.unclear) return unclearRule(`redirect from "${hit.rule.from}"`, hit.unclear, hit.rule.when);
   if (hit.resolved === null) return badReq("Invalid redirect target");
-  const loc = hit.rule.external ? hit.resolved : basePath + hit.resolved;
   return new Response(null, {
     status: hit.rule.status,
-    headers: { ...NO_STORE, Location: encodeLocation(loc), "Referrer-Policy": "strict-origin-when-cross-origin" },
+    headers: {
+      Location: (hit.rule.external ? "" : basePath) + hit.resolved,
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+    },
   });
 }
 
 export type RewriteResult =
-  | { kind: "internal"; pathname: string; search: string }
-  | { kind: "proxy"; url: URL; allowPrivate: boolean; stripCookies?: boolean }
-  | { kind: "invalid" };
+  /** `isForSome`: only visitors who sent the right header, cookie or query get here. */
+  | { kind: "internal"; pathname: string; search: string; isForSome: boolean }
+  | { kind: "proxy"; url: URL; from: string; stripCookies?: boolean }
+  | { kind: "invalid" }
+  | UnclearRule;
 
 export function evaluateRewrites(
-  rules: CompiledRules,
-  req: Request,
-  url: URL,
+  rules: Pick<CompiledRules, "rewrites">,
+  req: Request | undefined,
+  askedUrl: () => URL,
   internalPath: string,
   clientHost?: string,
+  onPrivate?: () => void,
 ): RewriteResult | null {
-  const hit = matchTargetRule(rules.rewrites, req, url, internalPath, clientHost);
+  const hit = matchTargetRule(rules.rewrites, req, askedUrl, internalPath, clientHost, undefined, undefined, onPrivate);
   if (!hit) return null;
+  if (hit.unclear) return unclearRule(`rewrite from "${hit.rule.from}"`, hit.unclear, hit.rule.when);
   if (hit.resolved === null) return { kind: "invalid" };
   const target = new URL(hit.resolved, hit.rule.external ? undefined : "http://b.i");
-  mergeSearch(target, url);
-  return hit.rule.external
-    ? {
-        kind: "proxy",
-        url: target,
-        allowPrivate: hit.rule.allowPrivate,
-        ...(hit.rule.stripCookies ? { stripCookies: true } : {}),
-      }
-    : { kind: "internal", pathname: target.pathname, search: target.search };
+  mergeSearch(target, askedUrl());
+  if (hit.rule.external) {
+    if (hit.rule.expectedOrigin && target.origin !== hit.rule.expectedOrigin) return { kind: "invalid" };
+    return {
+      kind: "proxy",
+      url: target,
+      from: hit.rule.from,
+      ...(hit.rule.stripCookies ? { stripCookies: true } : {}),
+    };
+  }
+  const admitted = admitPathname(target.pathname);
+  if (admitted === null) return { kind: "invalid" };
+  const { headers, cookies, query } = hit.rule.when ?? {};
+  return {
+    kind: "internal",
+    pathname: admitted,
+    search: target.search,
+    isForSome: Boolean(headers || cookies || query),
+  };
 }
 
-export const proxyRewrite = async (
+const matchHeaderRule = ({ pattern }: CompiledHeader, originalPath: string, effectivePath?: string) =>
+  matchPattern(pattern, originalPath) ??
+  (effectivePath && effectivePath !== originalPath ? matchPattern(pattern, effectivePath) : null);
+
+/** Asked before the page runs, because a page that is made can't be refused any more. */
+export function findUnclearHeaderRule(
+  { headers }: CompiledRules,
   req: Request,
-  targetUrl: URL,
-  allowPrivate = false,
-  options?: { stripCookies?: boolean },
-): Promise<Response> => (await import("./proxy")).proxyRewrite(req, targetUrl, allowPrivate, options);
+  askedUrl: () => URL,
+  originalPath: string,
+  effectivePath: string,
+  clientHost: string | undefined,
+  onPrivate: () => void,
+): UnclearRule | undefined {
+  for (const rule of headers) {
+    if (!rule.when?.query || !matchHeaderRule(rule, originalPath, effectivePath)) continue;
+    const fit = conditionFit(rule.when, req, askedUrl, clientHost, onPrivate);
+    if (typeof fit === "object") return unclearRule(`header rule for "${rule.match}"`, fit.unclear, rule.when);
+  }
+  return undefined;
+}
 
 export function applyHeaders(
   response: Response,
   rules: CompiledRules,
   req: Request,
-  url: URL,
+  askedUrl: () => URL,
   originalPath: string,
   effectivePath?: string,
   clientHost?: string,
+  onPrivate?: () => void,
 ): Response {
   if (!rules.headers.length) return response;
-  const canonical = originalPath.includes("%") || originalPath.includes("//") ? canonicalizePath(originalPath) : null;
   const toApply: [string, string][] = [];
   for (const rule of rules.headers) {
-    const matched =
-      matchPattern(rule.pattern, originalPath) ??
-      (effectivePath && effectivePath !== originalPath ? matchPattern(rule.pattern, effectivePath) : null) ??
-      (canonical && canonical !== originalPath ? matchPattern(rule.pattern, canonical) : null);
-    if (!matched || !matchesCondition(rule.when, req, url, clientHost)) continue;
+    const matched = matchHeaderRule(rule, originalPath, effectivePath);
+    if (!matched || conditionFit(rule.when, req, askedUrl, clientHost, onPrivate) !== "yes") continue;
+    // A rewrite can lead from /api/ to a page for everybody.
+    if (rule.isForOne) onPrivate?.();
     for (const [name, tpl] of rule.entries) {
-      const value = matched.unsafe ? tpl : interpolate(tpl, matched.params);
+      const value = matched.unsafe ? tpl : interpolateHeader(tpl, matched.encoded);
       if (!CTRL.test(value) && !/[^\x00-\xff]/.test(value)) toApply.push([name, value]);
     }
   }
@@ -697,162 +761,359 @@ export function applyHeaders(
   for (const [name, value] of toApply) {
     const lower = name.toLowerCase();
     if (value === "") headers.delete(name);
-    else if (lower === "set-cookie") headers.append(name, value);
+    else if (lower === "set-cookie") appendSetCookies(headers, [value]);
     else if (lower === "vary") headers.set("Vary", mergeVary(headers.get("Vary"), value)!);
     else headers.set(name, value);
   }
-  return new Response(response.body, {
+  const out = new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
   });
+  return keepMarks(response, out);
 }
 
-export function canonicalizePath(
-  rawPath: string,
-  opts?: { stripMd?: boolean; trailingSlash?: boolean },
-): string | null {
-  if (CTRL.test(rawPath) || ENCODED_CTRL.test(rawPath)) return null;
-  let path = rawPath;
-  for (let i = 0; i < 5; i++) {
-    let next: string;
-    try {
-      next = decodeURIComponent(path);
-    } catch {
-      return null;
-    }
-    if (next === path) break;
-    path = next;
-    if (i === 4) {
-      try {
-        if (decodeURIComponent(path) !== path) return null;
-      } catch {
-        return null;
-      }
-    }
-  }
-  if (CTRL.test(path) || path.includes("\\")) return null;
-  const collapsed = path.replace(/\/{2,}/g, "/");
-  const segments: string[] = [];
-  for (const seg of collapsed.split("/")) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") segments.pop();
-    else segments.push(seg);
-  }
-  path = segments.length ? "/" + segments.join("/") + (collapsed.endsWith("/") ? "/" : "") : "/";
-  if (opts?.stripMd && /\.md$/i.test(path)) {
-    const lower = path.toLowerCase();
-    const slash = opts.trailingSlash ? "/" : "";
-    if (lower === "/index.md" || lower === "/.md") path = "/";
-    else if (lower.endsWith("/index.md")) path = path.slice(0, -9) + slash;
-    else if (lower.endsWith("/.md")) path = path.slice(0, -4) + slash;
-    else path = path.slice(0, -3) + slash;
-  }
-  return path || "/";
-}
+export type MiddlewareMatcher = (address: Address) => boolean;
 
-export function canonicalMiddlewareRequest(req: Request, config: ResolvedConfig): Request | null {
-  const u = new URL(req.url);
-  let raw = u.pathname;
-  if (config.basePath && raw.startsWith(config.basePath + "/")) raw = raw.slice(config.basePath.length);
-  else if (config.basePath && raw === config.basePath) raw = "/";
-  const target = canonicalizePath(raw, { stripMd: true, trailingSlash: config.trailingSlash });
-  if (target === null) return null;
-  const nextPath = config.basePath
-    ? target === "/"
-      ? config.trailingSlash
-        ? config.basePath + "/"
-        : config.basePath
-      : config.basePath + target
-    : target;
-  if (nextPath === u.pathname) return req;
-  u.pathname = nextPath;
-  const hasBody = req.method !== "GET" && req.method !== "HEAD";
-  return new Request(u.href, {
-    method: req.method,
-    headers: req.headers,
-    body: hasBody ? req.body : undefined,
-  });
-}
-
-export type MiddlewareMatcher = (pathname: string) => boolean;
-
-export function createMiddlewareMatcher(patterns?: readonly string[]): MiddlewareMatcher {
-  if (!patterns?.length) return () => true;
-  const compiled = patterns.map((raw) => {
-    const clean = raw.trim();
-    if (!clean.startsWith("/")) {
-      throw new Error(`Invalid middlewareMatch pattern "${raw}": must start with "/"`);
-    }
-    if (clean.endsWith("/*")) {
-      const prefix = (clean.slice(0, -2) || "/").toLowerCase();
-      return (p: string) => {
-        const lower = p.toLowerCase();
-        return prefix === "/" || lower === prefix || lower === prefix + "/" || lower.startsWith(prefix + "/");
-      };
-    }
-    const pat = compilePattern(clean, true);
-    const alt = clean !== "/" ? compilePattern(clean.endsWith("/") ? clean.slice(0, -1) : clean + "/", true) : null;
-    return (p: string) => !!matchPattern(pat, p) || (!!alt && !!matchPattern(alt, p));
-  });
-  return (rawPath: string) => {
-    const p = canonicalizePath(rawPath, { stripMd: true, trailingSlash: true });
-    return p === null ? true : compiled.some((fn) => fn(p));
-  };
-}
-
-export function resolveMiddleware(
-  mw?: MiddlewareConfig,
-): { handle: Middleware; matches: MiddlewareMatcher; hasMatch: boolean } | undefined {
-  if (!mw) return undefined;
-  if (typeof mw === "function") return { handle: mw, matches: createMiddlewareMatcher(), hasMatch: false };
-  return { handle: mw.handle, matches: createMiddlewareMatcher(mw.match), hasMatch: !!mw.match?.length };
-}
-
-/** True only when the site outermost middleware explicitly marks itself public. */
-export function isPublicMiddleware(mw?: MiddlewareConfig): boolean {
-  const handle = typeof mw === "function" ? mw : mw?.handle;
-  return handle?.public === true;
-}
-
-const PRIVATE_CC_RE = /\b(?:no-store|private)\b/i;
-
-/** True when an incoming request carries visitor Cookie or Authorization credentials. */
-export const hasRequestCredentials = (req: Request): boolean =>
-  Boolean(req.headers.get("cookie") || req.headers.get("authorization"));
-
-/** Enforce default-private cacheability on middleware replies while preserving Vary. */
-export function finalizeMiddlewareResponse(
-  res: Response,
-  method: string,
-  setCookies: readonly string[],
-  allowPublic: boolean,
-  hasCredentials: boolean,
-  cookiesTouched: boolean,
-): { response: Response; isPublic: boolean } {
-  if (!res) throw new Error("Site.middleware returned nothing. Return a Response or `await next()`.");
-  const headers = new Headers(res.headers);
-  if (!headers.has("x-content-type-options")) headers.set("X-Content-Type-Options", "nosniff");
-  for (const c of setCookies) headers.append("Set-Cookie", c);
-  const hasSetCookie = setCookies.length > 0 || headers.getSetCookie().length > 0;
-  const cc = headers.get("cache-control") ?? "";
-  const keepPublic = allowPublic && !hasCredentials && !cookiesTouched && !hasSetCookie && !PRIVATE_CC_RE.test(cc);
-  if (!keepPublic) {
-    if (!(res.status >= 400 && /\bno-store\b/i.test(cc))) {
-      headers.set("Cache-Control", "private, no-store");
-    }
-    headers.delete("ETag");
-    headers.delete("Last-Modified");
-    headers.delete("CDN-Cache-Control");
-    headers.delete("Cache-Tag");
-    headers.delete("Vercel-Cache-Tag");
-  }
+/** `url` has the query. Most middleware never asks for it. */
+export function addressOf(path: string, url: string): Address {
+  let searchParams: Address["searchParams"] | undefined;
   return {
-    response: new Response(method === "HEAD" ? null : res.body, {
-      status: res.status,
-      statusText: res.statusText,
-      headers,
-    }),
-    isPublic: keepPublic,
+    path,
+    get searchParams() {
+      return (searchParams ??= Object.freeze(parseSearchParams(url)));
+    },
   };
 }
+
+/** So many calls of a `match` one address may cost. Nobody has a page that needs more. */
+const MOST_READINGS = 32;
+
+/**
+ * The other ways to read a query. Of `?tag=a&tag=b` some code takes the first value, some the last and some all of them, and
+ * nobody knows what the page does. Undefined if there are too many.
+ */
+function otherReadings(sent: Address["searchParams"]): Address["searchParams"][] | undefined {
+  let readings = [sent];
+  for (const [name, values] of Object.entries(sent)) {
+    if (!Array.isArray(values)) continue;
+    const ways = [values, ...new Set(values)];
+    if (readings.length * ways.length > MOST_READINGS) return undefined;
+    readings = readings.flatMap((reading) =>
+      ways.map((value) => Object.assign(Object.create(null), reading, { [name]: value })),
+    );
+  }
+  return readings.slice(1);
+}
+
+/** So many rewrites are followed. One from `/*rest` to `/en/:rest` fits its own target for ever. */
+const MOST_STEPS = 8;
+
+/** What is known about whoever asks. In the build that is nothing, and the host is that of `Site.origin`. */
+type Asker = { req?: Request; host?: string; onPrivate?: () => void };
+
+/**
+ * Everything middleware has to be asked about for the page at `path`, whatever led to it: the page itself, and where its
+ * own rewrites lead, one after the other. A rule that may or may not be for this visitor counts, and so does the next one.
+ */
+export function addressesOfPage(
+  { rewrites }: Pick<CompiledRules, "rewrites">,
+  path: string,
+  url = "",
+  { req, host, onPrivate }: Asker = {},
+): Address[] {
+  if (!rewrites.length) return [addressOf(path, url)];
+  const found = new Map<string, Address>();
+  const add = (page: string, sent: string, step: number): void => {
+    if (step > MOST_STEPS || found.has(page + sent)) return;
+    found.set(page + sent, addressOf(page, sent));
+    if (page.endsWith(".md")) add(mdPagePath(canonicalMarkdownRedirect(page) ?? page, true), sent, step);
+    const askedUrl = () => new URL(sent, "http://b.i");
+    for (const from of slashForms(page))
+      for (const rule of rewrites) {
+        const fit = rule.pattern.regex.test(from) ? conditionFit(rule.when, req, askedUrl, host, onPrivate) : "no";
+        if (fit === "no") continue;
+        const target = evaluateRewrites({ rewrites: [{ ...rule, when: undefined }] }, undefined, askedUrl, from);
+        if (target?.kind === "internal") add(target.pathname, target.search, step + 1);
+        if (fit === "yes") break;
+      }
+  };
+  add(path, url, 0);
+  return [...found.values()];
+}
+
+/** A page answers with and without the last slash, and its `match` was written with one of the two in mind. */
+const slashForms = (path: string): string[] =>
+  path === "/" ? [path] : [path, path.endsWith("/") ? trimEndSlashes(path) || "/" : `${path}/`];
+
+/**
+ * Asks about every form of an address, and one yes is enough. What `match` can't decide is guarded too, since middleware that
+ * didn't run can't refuse anybody.
+ */
+function askAboutAddress(match: MiddlewareMatcher): MiddlewareMatcher {
+  let hasFailed = false;
+  const ask = (address: Address): boolean => {
+    let problem: unknown;
+    try {
+      const answer: unknown = match(address);
+      if (typeof answer === "boolean") return answer;
+      problem = new Error(`It gave ${isPromise(answer) ? "a promise" : typeof answer} and not true or false.`);
+    } catch (error) {
+      problem = error;
+    }
+    if (!hasFailed)
+      logError(
+        new Error(`Site.middleware.match failed for ${address.path}, so the page is private.`, { cause: problem }),
+      );
+    hasFailed = true;
+    return true;
+  };
+  if (KNOWS_ALL_FORMS in match) return ask;
+  return (address) =>
+    slashForms(address.path).some((path) => {
+      let readsQuery = false;
+      const isCovered = ask({
+        path,
+        get searchParams() {
+          readsQuery = true;
+          return address.searchParams;
+        },
+      });
+      if (isCovered || !readsQuery) return isCovered;
+      const others = otherReadings(address.searchParams);
+      return !others || others.some((searchParams) => ask({ path, searchParams }));
+    });
+}
+
+/**
+ * The pages that a `match` seems to leave out in one form only, as `path !== "/login/"` does: it gives true for "/login" and
+ * for most other addresses. A guess for a message, which has no say in what is covered.
+ */
+function halfLeftOut(match: MiddlewareMatcher, pages: readonly string[]): string[] {
+  const covers = (path: string): boolean => {
+    try {
+      return match(addressOf(path, "")) === true;
+    } catch {
+      return false;
+    }
+  };
+  return pages.filter((page) => {
+    const [one, other = one] = slashForms(page).map(covers);
+    const folder = page.slice(0, trimEndSlashes(page).lastIndexOf("/") + 1);
+    return one !== other && slashForms(`${folder}no-page-has-this-name`).some(covers);
+  });
+}
+
+/** What to tell whoever wrote a `match` that covers pages it looks like leaving out. */
+export function noteOnLeftOut(mw: MiddlewareConfig | undefined, pages: readonly string[]): string | undefined {
+  const found = resolveMiddleware(mw)?.halfLeftOut?.(pages);
+  if (!found?.length) return undefined;
+  const more = found.length > 3 ? ` and ${found.length - 3} more` : "";
+  const forms = slashForms(found[0]!).toSorted();
+  return (
+    `Note: Site.middleware also runs for ${found.slice(0, 3).join(", ")}${more}. Its match gives false for one form of the address, ` +
+    "with or without the last slash, and true for the other, and one true is enough. If it sends visitors to such a page, they never get there. " +
+    `To leave a page out, name both forms: match: ({ path }) => !${JSON.stringify(forms).replace(",", ", ")}.includes(path).`
+  );
+}
+
+export function createMiddlewareMatcher(patterns?: string | readonly string[]): (pathname: string) => boolean {
+  if (patterns === undefined) return () => true;
+  const list = typeof patterns === "string" ? [patterns] : patterns;
+  if (!Array.isArray(list)) {
+    const found = (patterns as unknown) instanceof RegExp ? `the regular expression ${patterns}` : `${patterns}`;
+    throw new Error(
+      `Invalid Site.middleware.match: expected a path prefix, a list of them or a function, got ${found}. For anything but prefixes use a function: match: ({ path }) => path.startsWith("/admin").`,
+    );
+  }
+  if (!list.length) return () => true;
+  const prefixes = list.map((raw) => {
+    if (typeof raw !== "string") {
+      throw new Error("Invalid Site.middleware.match: expected a path prefix string or array of prefix strings.");
+    }
+    const clean = raw.trim();
+    if (!clean.startsWith("/") || CTRL.test(clean) || clean.includes("\\") || clean.includes("//") || hasDot(clean)) {
+      throw new Error(
+        `Invalid Site.middleware.match "${raw}": must be a clean plain path prefix starting with "/" (no "//", "\\", or "."/"..").`,
+      );
+    }
+    if (MW_FORBIDDEN_RE.test(clean)) {
+      throw new Error(
+        `Invalid Site.middleware.match "${raw}": plain path prefixes only (no "*", ":", "[", "?", "#", or an encoded letter such as "%C3%A9"); use e.g. "/admin" instead of "/admin/*".`,
+      );
+    }
+    const stripped = clean === "/" ? "/" : trimEndSlashes(clean);
+    if (stripped !== "/" && MW_EXT_RE.test(stripped)) {
+      throw new Error(
+        `Invalid Site.middleware.match "${raw}": plain path prefixes only (no file extensions); match the section prefix (e.g. "/admin").`,
+      );
+    }
+    return normalizeNfc(stripped).toLowerCase();
+  });
+  if (prefixes.includes("/")) return () => true;
+  return (pathname: string) => {
+    // Every path already has this form. A guard must not depend on that.
+    const lower = normalizeNfc(pathname).toLowerCase();
+    for (let i = 0; i < prefixes.length; i++) {
+      const prefix = prefixes[i]!;
+      if (lower === prefix || lower.startsWith(prefix + "/") || lower.startsWith(prefix + ".")) return true;
+    }
+    return false;
+  };
+}
+
+interface ResolvedMiddleware {
+  handle: Middleware;
+  matches: MiddlewareMatcher;
+  /** Whether it may refuse somebody the page there. The build doesn't list such a page anywhere. Missing if it refuses nobody. */
+  guards?: (address: Address) => boolean;
+  /** The addresses under these are guarded, or may be. */
+  prefixes: string[];
+  coversAll: boolean;
+  halfLeftOut?: (pages: readonly string[]) => string[];
+}
+
+type Guards = Pick<ResolvedMiddleware, "guards" | "prefixes" | "halfLeftOut">;
+
+export function resolveMiddleware(mw?: MiddlewareConfig): ResolvedMiddleware | undefined {
+  if (!mw) return undefined;
+  if (Array.isArray(mw)) {
+    throw new Error(
+      'Invalid Site.middleware: expected a function or { match?, handle }, got an array. Combine multiple middlewares with composeMiddleware(...) from "bloodjet/server".',
+    );
+  }
+  const { match, handle } = typeof mw === "function" ? { handle: mw } : mw;
+  if (typeof handle !== "function") {
+    throw new Error("Invalid Site.middleware: expected a function or { match?, handle: Middleware }.");
+  }
+  const startsWithOne = typeof match === "function" ? undefined : createMiddlewareMatcher(match);
+  const matches = startsWithOne
+    ? ({ path }: Address) => startsWithOne(path)
+    : askAboutAddress(match as MiddlewareMatcher);
+  const isFunction = typeof match === "function";
+  const prefixes = isFunction ? [] : [match ?? []].flat().map((p) => trimEndSlashes(p.trim()) || "/");
+  return {
+    handle,
+    matches,
+    guards: matches,
+    // Only the function itself knows what it guards, and that can be anywhere.
+    prefixes: prefixes.length ? prefixes : ["/"],
+    coversAll: !isFunction && (!prefixes.length || prefixes.includes("/")),
+    halfLeftOut:
+      typeof match === "function" && !(KNOWS_ALL_FORMS in match) ? (pages) => halfLeftOut(match, pages) : undefined,
+    ...(handle as { [MIDDLEWARE_GUARDS]?: Guards })[MIDDLEWARE_GUARDS],
+  };
+}
+
+/** Whether it may refuse somebody what is at one of these addresses, which it all runs for. */
+export function mayRefuseAt(handle: Middleware, addresses: readonly Address[]): boolean {
+  const made = (handle as { [MIDDLEWARE_GUARDS]?: Guards })[MIDDLEWARE_GUARDS];
+  return !made || addresses.some((address) => made.guards?.(address));
+}
+
+/**
+ * Runs one middleware. What its answer sets itself comes after everything that was written until `next()` was done, and
+ * before what this middleware writes with `cookies` after that: nothing tells which of those two was first.
+ */
+export function runInCookieOrder<T>(
+  scope: RequestScope,
+  next: () => MaybePromise<Response>,
+  run: (next: () => Promise<Response>) => MaybePromise<T>,
+): MaybePromise<T> {
+  let since: number | undefined;
+  const note = (answer: Response) => {
+    if (answer instanceof Response) scope.orderedCookies = answer.headers.getSetCookie();
+    since = cookieWritesSoFar();
+    return answer;
+  };
+  const order = (answer: T): T => {
+    if (!(answer instanceof Response)) return answer;
+    const added = answer.headers.getSetCookie();
+    for (const line of scope.orderedCookies ?? []) if (added.includes(line)) added.splice(added.indexOf(line), 1);
+    putBeforeJar(scope, added, since);
+    return note(answer) as T;
+  };
+  const answer = run(() => Promise.resolve(next()).then(note));
+  return isPromise(answer) ? answer.then(order) : order(answer);
+}
+
+/** Runs each one for its own `match`, the first one outermost. */
+export function composeMiddleware(...middlewares: readonly MiddlewareConfig[]): {
+  match: MiddlewareMatch;
+  handle: Middleware;
+} {
+  const all = middlewares.map((mw, index) => {
+    const one = resolveMiddleware(mw);
+    if (one) return one;
+    throw new Error(
+      `composeMiddleware(...) got ${mw} as number ${index + 1}. Leave out what a site doesn't have: composeMiddleware(...[first, second].filter(Boolean)).`,
+    );
+  });
+  const resolve = (val: unknown): Response =>
+    val instanceof Response ? val : (getRequestScope()?.resolveStatus?.(val) ?? (val as Response));
+  const onErr = (err: unknown): Response => {
+    const answer = getRequestScope()?.replyToError?.(err);
+    if (answer) return answer;
+    throw err;
+  };
+  const handle: Middleware = (request, context, finalNext) => {
+    const scope = getRequestScope();
+    const addresses = scope?.addresses;
+    const chosen = addresses ? all.filter(({ matches }) => addresses.some(matches)) : all;
+    let index = -1;
+    const dispatch = (i: number): ReturnType<Middleware> => {
+      if (i <= index) throw new Error("next() called multiple times in middleware");
+      index = i;
+      const fn = chosen[i]?.handle;
+      if (!fn) return finalNext();
+      const run = (next: () => Promise<Response>) => {
+        try {
+          const res = fn(request, context, next);
+          return isPromise(res) ? res.then(resolve, onErr) : resolve(res);
+        } catch (err) {
+          return onErr(err);
+        }
+      };
+      const inside = () => dispatch(i + 1) as MaybePromise<Response>;
+      return scope ? runInCookieOrder(scope, inside, run) : run(async () => inside());
+    };
+    return dispatch(0);
+  };
+  const guarding = all.filter(({ guards }) => guards);
+  const made: Guards = {
+    guards: guarding.length ? (address) => guarding.some(({ guards }) => guards!(address)) : undefined,
+    prefixes: guarding.flatMap(({ prefixes }) => prefixes),
+    halfLeftOut: (pages) => [...new Set(all.flatMap((mw) => mw.halfLeftOut?.(pages) ?? []))],
+  };
+  const match = (address: Address) => all.some(({ matches }) => matches(address));
+  return {
+    match: all.some(({ coversAll }) => coversAll) ? "/" : setMark(match, KNOWS_ALL_FORMS, true),
+    handle: setMark(handle, MIDDLEWARE_GUARDS, made),
+  };
+}
+
+const compiledRewrites = new WeakMap<object, CompiledRules>();
+
+/**
+ * Which pages everybody may see, and so may be told about. That is up to the page's own address alone, with the query in
+ * `url` for a page that shows something else for it. `asked` are the others by which somebody got there.
+ */
+export function publicPageTest({
+  middleware,
+  rewrites = [],
+  origin,
+}: Pick<Site, "middleware" | "rewrites" | "origin">): (
+  path: string,
+  url?: string,
+  asked?: readonly Address[],
+) => boolean {
+  const { guards } = resolveMiddleware(middleware) ?? {};
+  if (!guards) return () => true;
+  const rules = compiledRewrites.getOrInsertComputed(rewrites, () => compileRules({ rewrites }));
+  const host = (origin && URL.parse(origin)?.host) || undefined;
+  return (path, url, asked = []) => ![...addressesOfPage(rules, path, url, { host }), ...asked].some(guards);
+}
+
+/** Whether a `Content-Security-Policy` can come with the pages, which may stop styles in the HTML. */
+export const mayLimitStyles = (site: Pick<Site, "csp" | "middleware" | "headers">): boolean =>
+  Boolean(site.csp || site.middleware || site.headers?.length);

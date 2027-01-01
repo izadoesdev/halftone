@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const pkgJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as {
+  bin: { bloodjet: string };
   exports: Record<string, string>;
 };
 const tmp = mkdtempSync(join(tmpdir(), "bj-e2e-smoke-"));
@@ -19,7 +20,7 @@ const appDir = join(tmp, "app");
 mkdirSync(packDir, { recursive: true });
 mkdirSync(toolDir, { recursive: true });
 
-const installedCli = (dir: string) => [process.execPath, join(dir, "node_modules", "bloodjet", "src", "cli.ts")];
+const installedCli = (dir: string) => [process.execPath, join(dir, "node_modules/bloodjet", pkgJson.bin.bloodjet)];
 
 function runCli(dir: string, args: string[]) {
   return Bun.spawnSync([...installedCli(dir), ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
@@ -113,7 +114,7 @@ try {
   // 1c. Build the untouched starter first (exercises real Counter island, CSS, and default site.tsx)
   const realAppDir = realpathSync.native(appDir);
   console.log(
-    `Smoke paths: raw=${appDir} real=${realAppDir} preactRaw=${Bun.resolveSync("preact", appDir)} preactReal=${Bun.resolveSync("preact", realAppDir)} preactFw=${Bun.resolveSync("preact", join(appDir, "node_modules", "bloodjet", "src"))}`,
+    `Smoke paths: raw=${appDir} real=${realAppDir} preactRaw=${Bun.resolveSync("preact", appDir)} preactReal=${Bun.resolveSync("preact", realAppDir)} preactFw=${Bun.resolveSync("preact", join(appDir, "node_modules/bloodjet/dist"))}`,
   );
   const starterBuild = runCli(appDir, ["build"]);
   if (starterBuild.exitCode !== 0) {
@@ -130,6 +131,7 @@ try {
   );
   const makeSite = (banner: string) => `import type { Site } from "bloodjet";
 export default {
+  visitor: null,
   origin: "https://smoke.example",
   pages: [
     { path: "/", meta: { title: "Smoke" }, body: <main><h1>${banner}</h1></main> },

@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
 import { auditSiteBrowser } from "../src/check/check-browser";
 import { dev } from "../src/dev/server";
 import { findChrome } from "./_chrome";
-import { IS_LINUX_CI, rmSafe } from "./_platform";
+import { rmSafe, skipIfNoChromium } from "./_platform";
 
-const HAS_CHROME = Boolean(findChrome()) || IS_LINUX_CI;
+// The check itself also finds Chrome where macOS and Windows keep it.
+const HAS_CHROME = Boolean(findChrome()) || !skipIfNoChromium("bloodjet check in a browser");
 const BJ = JSON.stringify(join(import.meta.dir, "../src/index.tsx"));
 
 let root: string;
@@ -84,9 +86,9 @@ test.skipIf(!HAS_CHROME)(
     );
     await write(
       "mismatch.tsx",
-      `import { island } from ${BJ};
+      `"use client";
       function Mismatch() { return <span id="mm">{typeof window !== "undefined" ? "BrowserOnly" : "ServerOnly"}</span>; }
-      export default island(import.meta, Mismatch);`,
+      export default Mismatch;`,
     );
     await write(
       "p2.client.ts",
@@ -195,7 +197,7 @@ test.skipIf(!HAS_CHROME)(
           <img id="big-img" src="/big.png" alt="Oversized" style={{ width: "120px", height: "90px" }} />
           <img id="unsized-img" src="/med.png" alt="Unsized" />
           <p id="below-img">Content below unsized image</p>
-          <div dangerouslySetInnerHTML={{ __html: '<template data-e="999"></template><div id="stuck-enh">Stuck</div>' }} />
+          <div dangerouslySetInnerHTML={{ __html: '<script type="bj" data-e="999"></script><div id="stuck-enh">Stuck</div>' }} />
           <section id="js-only-box"><p>Important article text hidden completely when JavaScript is disabled on this page.</p></section>
           <script src="https://external.invalid/blocked.js" />
         </main>
@@ -241,7 +243,7 @@ test.skipIf(!HAS_CHROME)(
             <div id="content">{children}</div>
           </>
         ),
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home", description: "Home" }, body: <main><h1>Planted Home</h1><a href="/items/alpha/">Alpha Item</a></main> },
           { path: "/p2/", meta: { title: "P2", description: "P2", dir: "rtl", lang: "ar" }, body: <P2 /> },
           { path: "/p3/", meta: { title: "P3", description: "P3" }, render: () => (<><P3 /><Mismatch /><Defer fallback={<div style={{ height: "10px" }}>...</div>}>{async () => { await Bun.sleep(20); return <div style={{ height: "220px" }}>Loaded Defer Content</div>; }}</Defer></>) },
@@ -348,13 +350,14 @@ test.skipIf(!HAS_CHROME)(
     );
     await write(
       "counter.tsx",
-      `import { useState } from "preact/hooks";
-      import { island } from ${BJ};
+      `"use client";
+import { useState } from "preact/hooks";
+      
       function Counter() {
         const [n, setN] = useState(0);
         return <button type="button" onClick={() => setN(n + 1)}>Count {n}</button>;
       }
-      export default island(import.meta, Counter);`,
+      export default Counter;`,
     );
     await write(
       "clean.client.ts",
@@ -485,7 +488,7 @@ test.skipIf(!HAS_CHROME)(
             <footer><a href="/">Home</a><a href="/about/">About</a><a href="/about/">Docs</a></footer>
           </>
         ),
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Clean Home", description: "Clean twin home" }, render: () => (<><Home /><div class="card"><Counter /></div><Defer fallback={<div style={{ height: "40px" }}>Loading...</div>}>{async () => { await Bun.sleep(15); return <div style={{ height: "40px" }}>Ready</div>; }}</Defer></>) },
           { path: "/about/", meta: { title: "About", description: "Clean twin about" }, body: <main class="card"><h1>About</h1><p>Clean static page.</p><a href="/">Back</a></main> },
           { path: "/404", meta: { title: "Not Found" }, body: <main><h1>Not Found</h1><a href="/">Home</a></main> },
@@ -514,7 +517,7 @@ test.skipIf(!HAS_CHROME)(
 );
 
 test.skipIf(!HAS_CHROME)(
-  "dev MCP exposes run_browser_check for a single page in shared CheckReport format",
+  "dev MCP looks at a single page in the browser with run_check",
   async () => {
     await write(
       "site.tsx",
@@ -541,14 +544,27 @@ test.skipIf(!HAS_CHROME)(
         });
         return res.json() as Promise<any>;
       };
-      const tools = await rpc("tools/list");
-      expect(tools.result.tools.some((t: any) => t.name === "run_browser_check")).toBe(true);
-      const out = await rpc("tools/call", { name: "run_browser_check", arguments: { page: "/" } });
-      const parsed = JSON.parse(out.result.content[0].text);
+      const check = async (page: string) => {
+        const out = await rpc("tools/call", { name: "run_check", arguments: { browser: true, page } });
+        return JSON.parse(out.result.content[0].text);
+      };
+      const project = () =>
+        [...new Bun.Glob("**/*").scanSync({ cwd: root, dot: true })]
+          .filter((file) => !/^(?:node_modules|\.bloodjet-cache)\//.test(file))
+          .map((file) => `${file} ${statSync(join(root, file)).mtimeMs}`)
+          .sort();
+      await fetch(base);
+      const before = project();
+      const parsed = await check("/");
       expect(parsed.schema).toBe(1);
       expect(parsed.tool).toBe("bloodjet-check");
       expect(parsed.browser.pages["/"]).toBeDefined();
       expect(parsed.issues.some((i: any) => i.kind === "low-contrast")).toBe(true);
+      // It tells agents that it only reads, so its screenshots go to the cache folder.
+      expect(existsSync(join(root, parsed.browser.shotsDir))).toBe(true);
+      expect(project()).toEqual(before);
+      for (const other of ["--shots-dir", "//example.com/", "https://example.com/", "/../x", "/\\example.com"])
+        expect(await check(other)).toMatchObject({ error: expect.stringContaining("is not a page of this site") });
     } finally {
       await srv.stop(true);
     }
@@ -670,7 +686,7 @@ test.skipIf(!HAS_CHROME)(
           origin: "https://x.test",
           style: "./style.css",
           meta: { title: "Field notes", description: "Notes about rivers and sand from the field.", openGraph: { images: ["/og.png"] } },
-          pages: [
+          visitor: null, pages: [
             { path: "/", meta: { title: "Field notes home", description: "The start page of the field notes about rivers." }, body: <L><main><h1>Field notes</h1><p>{words(1, 60)}</p><ul>{Array.from({ length: 40 }, (_, i) => <li><a href={"/a" + i + "/"}>Article number {i}</a></li>)}</ul></main></L> },
             ...Array.from({ length: 40 }, (_, i) => ({
               path: "/a" + i + "/",
@@ -800,7 +816,7 @@ test.skipIf(!HAS_CHROME)(
             {children}
           </>
         ),
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Anim Clean", description: "Clean animated page" }, body: <AnimClean /> },
           { path: "/with-bug/", meta: { title: "Anim Bug", description: "Animated page with hover jump" }, body: <AnimWithHoverBug /> },
           { path: "/boom/", meta: { title: "Boom", description: "Server 500" }, render: () => <main><h1>{loadUpstream()}</h1></main> },
@@ -832,6 +848,56 @@ test.skipIf(!HAS_CHROME)(
     expect(boom!.sourceFile).toBe("boom.ts");
     expect(boom!.line).toBeGreaterThanOrEqual(1);
     expect(boom!.fix).toContain("upstream");
+  },
+  45_000,
+);
+
+test.skipIf(!HAS_CHROME)(
+  "browser check: the text of a banner that always moves is not blamed on loading, while a part that loading pushes down is",
+  async () => {
+    // The check waits for fonts. The slow one here gives the banner time for its step, and nothing moves while it looks.
+    await write("api/font.ts", "export async function GET() { await Bun.sleep(1500); return new Response(); }");
+    await write(
+      "late.client.ts",
+      `export default function mount(root: HTMLElement) {
+        const font = new FontFace("Late", "url(/api/font)");
+        document.fonts.add(font);
+        font.load().catch(() => {});
+        if (root.id === "pushed") setTimeout(() => root.querySelector("i")?.removeAttribute("hidden"), 600);
+      }`,
+    );
+    await write(
+      "style.css",
+      `body { margin: 0; font: 16px/1.5 sans-serif; }
+      main { animation: glow 4s linear infinite; }
+      i { display: block; height: 120px; }
+      i[hidden] { display: none; }
+      .banner { display: flex; gap: 12px; animation: step 10s linear infinite; }
+      @keyframes glow { to { background: #eef; } }
+      @keyframes step { 0%, 10% { transform: none; } 12%, 100% { transform: translateX(-80px); } }`,
+    );
+    await write(
+      "site.tsx",
+      `import { enhance, type Site } from ${BJ};
+      const Page = enhance(import.meta, ({ id }: { id: string }) => (
+        <main id={id}><h1>News</h1><i hidden /><p>First text</p>
+          <div class="banner"><span>Offer A</span><b>Offer B</b></div></main>
+      ), "./late.client.ts");
+      export default {
+        style: "style.css",
+        pages: ["/", "/pushed/"].map((path) => ({
+          path, meta: { title: path, description: path }, body: <Page id={path === "/" ? "still" : "pushed"} />,
+        })),
+      } satisfies Site;`,
+    );
+    await publish(root, { json: true });
+    const { issues } = await auditSiteBrowser(root);
+    const moved = issues.filter(({ kind }) => kind === "unexpected-movement" || kind === "text-overlap");
+    expect(moved.filter(({ page }) => page === "/")).toEqual([]);
+    expect(moved.map(({ page, element }) => [page, element])).toContainEqual([
+      "/pushed/",
+      expect.stringMatching(/>p$/),
+    ]);
   },
   45_000,
 );
@@ -906,6 +972,53 @@ test.skipIf(!HAS_CHROME)(
 );
 
 test.skipIf(!HAS_CHROME)(
+  "a site without an icon gets a warning, and any missing file that a page asks for is an error",
+  async () => {
+    const check = async (icons: string, script = "") => {
+      const page = `{ path: "/", meta: { title: "Home", description: "Home" }, body: <main><h1>Home</h1>${script}</main> }`;
+      await write("site.tsx", `export default { meta: { icons: ${icons} }, pages: [${page}] };`);
+      await publish(root, { json: true });
+      const { issues } = await auditSite(root, { browser: true });
+      return issues.map(({ severity, detail }) => `${severity}: ${detail}`);
+    };
+    expect(await check("undefined")).toEqual(["warning: Missing /favicon.ico (HTTP 404)"]);
+    expect(await check('{ icon: "/favicon.ico" }')).toContainEqual(expect.stringMatching(/^error: .*favicon\.ico/));
+    const script = `<script dangerouslySetInnerHTML={{ __html: 'fetch("/list.json")' }} />`;
+    expect(await check("undefined", script)).toContainEqual(expect.stringMatching(/^error: .*list\.json/));
+  },
+  45_000,
+);
+
+test.skipIf(!HAS_CHROME)(
+  "browser check: colors that fade back from dark mode are no animation that ignores reduced motion",
+  async () => {
+    await write(
+      "style.css",
+      `:root { color-scheme: light dark; }
+    a { color: light-dark(#024, #def); }
+    @media (prefers-reduced-motion: no-preference) { a { transition: color 5s; } i { animation: turn 9s infinite; } }
+    .always { animation: turn 9s infinite !important; }
+    @keyframes turn { to { transform: rotate(1turn); } }`,
+    );
+    // Somebody who reads a style all the time makes the browser start each change at once, not with the next frame.
+    const script = `const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { getComputedStyle(document.links[0]).color; port2.postMessage(0); }; port2.postMessage(0);`;
+    const ignored = async (className: string) => {
+      const body = `<main><h1>Colors</h1><a href="/">Home</a><i class="${className}">x</i><script dangerouslySetInnerHTML={{ __html: ${JSON.stringify(script)} }} /></main>`;
+      await write(
+        "site.tsx",
+        `export default { style: "style.css", pages: [{ path: "/", meta: { title: "Colors", description: "Two sets" }, body: ${body} }] };`,
+      );
+      await publish(root);
+      const { issues } = await auditSite(root, { browser: true });
+      return issues.filter(({ kind }) => kind === "reduced-motion-ignored").map(({ detail }) => detail);
+    };
+    expect(await ignored("")).toEqual([]);
+    expect(await ignored("always")).toEqual(["1 animation(s) run under reduced motion"]);
+  },
+  45_000,
+);
+
+test.skipIf(!HAS_CHROME)(
   "browser check: GET search form navigating on submit never crashes diffFromMark on null markedSnapshot",
   async () => {
     await write("public/favicon.ico", new Uint8Array([0, 0, 1, 0]));
@@ -914,7 +1027,7 @@ test.skipIf(!HAS_CHROME)(
       `import type { Site } from ${BJ};
       export default {
         meta: { title: "Shop", description: "Catalog search" },
-        pages: [{
+        visitor: null, pages: [{
           path: "/",
           meta: { title: "Catalog", description: "Shop catalog" },
           render: ({ searchParams }) => (
@@ -934,6 +1047,64 @@ test.skipIf(!HAS_CHROME)(
     await publish(root);
     const report = await auditSite(root, { browser: true });
     expect(report.errors).toBe(0);
+  },
+  45_000,
+);
+
+test.skipIf(!HAS_CHROME)(
+  "what a page shows from elsewhere never reaches another program on this computer",
+  async () => {
+    const asked: string[] = [];
+    await using other = Bun.serve({
+      port: 0,
+      fetch(request) {
+        asked.push(new URL(request.url).pathname);
+        return new Response("Not for a page");
+      },
+    });
+    const [port, elsewhere] = [other.port, "https://cdn.invalid/own.png"];
+    await write(
+      "site.tsx",
+      `const meta = { title: "Comments", description: "What others wrote" };
+    export default { pages: [{ path: "/", meta, body: <main>
+      <h1>Comments</h1>
+      <img src="http://127.0.0.1:${port}/image" alt="One" width="40" height="40" />
+      <img src="http://localhost:${port}/other-name" alt="Two" width="40" height="40" />
+      <img src="${elsewhere}" alt="Three" width="40" height="40" />
+      <iframe src="http://127.0.0.1:${port}/frame" title="Four" width="40" height="40" />
+      <img src="/missing.png" alt="Five" width="40" height="40" />
+    </main> }] };`,
+    );
+    const report = await auditSiteBrowser(root);
+    expect(report.browser!.pages["/"]!.visited.length).toBeGreaterThan(1);
+    expect(asked).toEqual([]);
+    // The check never loaded the others, so it can't say that they are broken.
+    const broken = report.issues.filter(({ kind }) => kind === "broken-image");
+    expect(broken.map(({ detail }) => detail)).toEqual(['Image "/missing.png" failed to load']);
+  },
+);
+
+test.skipIf(!HAS_CHROME)(
+  "browser check says which forms and links of a page it left out",
+  async () => {
+    await write(
+      "site.tsx",
+      `const meta = { title: "Forms", description: "More than one look can take" };
+    const Send = ({ id }) => <form id={id} method="post" action="/"><button style={{ width: 60, height: 60 }}>{id}</button></form>;
+    const page = (path, forms) => ({ path, meta, body: <>
+      <main><h1>Forms</h1>{Array.from({ length: forms }, (_, i) => <Send id={"f" + i} />)}</main>
+      <nav><a href="/">Home</a> <a href="/b/">B</a> <a href="/b/#top">Top of B</a> <a href="/b/">Again B</a> <a href="/c/">C</a></nav>
+    </> });
+    export default { pages: [page("/", 8), page("/b/", 2), page("/c/", 6)] };`,
+    );
+    const { browser } = await auditSiteBrowser(root, { pages: ["/", "/b/"] });
+    const leftOut = (path: string) =>
+      browser!.pages[path]!.unreached.filter(({ state }) => state === "form" || state === "navigation");
+    expect(leftOut("/")).toEqual([
+      { state: "form", reason: "2 form(s) beyond cap" },
+      { state: "navigation", reason: "1 other internal link(s) not followed" },
+    ]);
+    expect(leftOut("/b/")).toEqual([{ state: "navigation", reason: "links are followed on the first page only" }]);
   },
   45_000,
 );

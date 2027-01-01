@@ -1,15 +1,22 @@
+import { ownGlobal } from "../core/own-global";
 import "@prefresh/core";
-import { Component, type ComponentChildren, type ComponentType, h, hydrate, render } from "preact";
+import { Component, type ComponentChildren, type ComponentType, h, hydrate, options, render } from "preact";
 import type { Mode } from "../core/internal";
-import { decodeProps } from "../core/props";
+import { collectVNodeRefKeys, decodeProps, reviveProps } from "../core/props";
+import { repeatEarlyInput } from "./early-replay";
+import { runEffectsAfterUpdate } from "./effects";
+import { type Island, islandsIn, propsTexts, takeProps } from "./islands";
+
+runEffectsAfterUpdate();
 
 type Cleanup = (() => void) | void;
 type Enhance = (el: HTMLElement, props: unknown) => Cleanup;
 type Mount = Enhance | ComponentType<object>;
+type RefLoaders = Record<string, () => Promise<unknown>>;
 type Client = {
   mode: Mode;
   version?: string;
-  key?: string;
+  key: string;
   load: () => Promise<Mount>;
 };
 type Signature = { key?: string; forceReset?: boolean };
@@ -22,26 +29,19 @@ type Refresh = {
   flush(): void;
   replaceComponent(before: unknown, after: unknown, reset: boolean): void;
 };
-type IslandMarker = {
-  start: Comment;
-  end: Comment;
-  propIndex: number;
-  scope: string;
-  bagId: string;
-};
 type DevProviderBridge = {
   p: Map<string, { host: unknown; wrap: (c: ComponentChildren) => ComponentChildren }>;
   s: Set<{ el: unknown; update: () => void }>;
 };
 type HostProps = {
   p: string;
-  id: number;
+  client: Client;
   e?: unknown;
   Comp: ComponentType<Record<string, unknown>>;
   props: Record<string, unknown>;
-  roots: Map<number, Set<IdScope>>;
+  roots: Map<Client, Set<IdScope>>;
 };
-type EnhancedMap = Map<number, Map<HTMLElement, { cleanup: (() => void) | null; props: unknown }>>;
+type EnhancedMap = Map<Client, Map<HTMLElement, { cleanup: (() => void) | null; props: unknown }>>;
 
 class IdScope extends Component<HostProps, { gen: number }> {
   __m?: [string, number];
@@ -54,19 +54,17 @@ class IdScope extends Component<HostProps, { gen: number }> {
     this.state = { gen: 0 };
   }
   componentDidMount() {
-    let set = this.props.roots.get(this.props.id);
-    if (!set) this.props.roots.set(this.props.id, (set = new Set()));
-    set.add(this);
-    const b = (globalThis as { __bjP?: DevProviderBridge }).__bjP;
+    this.props.roots.getOrInsertComputed(this.props.client, () => new Set()).add(this);
+    const b = ownGlobal<DevProviderBridge>("__bjP");
     if (b) {
       this._sub = { el: this.props.e, update: () => this.forceUpdate() };
       b.s.add(this._sub);
     }
   }
   componentWillUnmount() {
-    this.props.roots.get(this.props.id)?.delete(this);
+    this.props.roots.get(this.props.client)?.delete(this);
     if (this._sub) {
-      (globalThis as { __bjP?: DevProviderBridge }).__bjP?.s.delete(this._sub);
+      ownGlobal<DevProviderBridge>("__bjP")?.s.delete(this._sub);
       this._sub = null;
     }
   }
@@ -77,7 +75,7 @@ class IdScope extends Component<HostProps, { gen: number }> {
   render() {
     this.__m ??= [this.props.p, 0];
     let c: ComponentChildren = h(this.comp, { ...this.props.props, key: this.state.gen });
-    const b = (globalThis as { __bjP?: DevProviderBridge }).__bjP;
+    const b = ownGlobal<DevProviderBridge>("__bjP");
     if (b) {
       for (const v of b.p.values()) {
         if (v.host !== this.props.e) c = v.wrap(c);
@@ -125,42 +123,15 @@ function findEnhanceElement(start: Comment, end: Comment): HTMLElement {
   return start.parentElement!;
 }
 
-function findIslandMarkers(root: ParentNode): Map<number, IslandMarker[]> {
-  const map = new Map<number, IslandMarker[]>();
-  const stack: { start: Comment; meta: string[] }[] = [];
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_COMMENT);
-  let node: Node | null;
-  while ((node = walker.nextNode())) {
-    const text = (node as Comment).data;
-    if (text.startsWith("$i:")) {
-      stack.push({ start: node as Comment, meta: text.slice(3).split(":") });
-    } else if (text === "/$i" && stack.length > 0) {
-      const item = stack.pop()!;
-      const id = Number(item.meta[0]);
-      let list = map.get(id);
-      if (!list) map.set(id, (list = []));
-      list.push({
-        start: item.start,
-        end: node as Comment,
-        propIndex: Number(item.meta[1]),
-        scope: item.meta[2] || "",
-        bagId: item.meta[3] || "",
-      });
-    }
-  }
-  return map;
-}
-
 function attachEnhanceInstance(
   enhanced: EnhancedMap,
-  id: number,
+  client: Client,
   el: HTMLElement,
   fn: Enhance,
   props: Record<string, unknown>,
 ) {
   const cleanup = fn(el, props);
-  let instances = enhanced.get(id);
-  if (!instances) enhanced.set(id, (instances = new Map()));
+  const instances = enhanced.getOrInsertComputed(client, () => new Map());
   const cleanFn = typeof cleanup === "function" ? cleanup : null;
   instances.set(el, { cleanup: cleanFn, props });
   if (cleanFn) {
@@ -168,15 +139,21 @@ function attachEnhanceInstance(
     const host = el as HTMLElement & { _bjUnmount?: () => void };
     host._bjUnmount = () => {
       host._bjUnmount = undefined;
-      instances!.delete(el);
+      instances.delete(el);
       cleanFn();
     };
   }
 }
 
-function observeVisibleMarker(marker: IslandMarker, mountOne: () => void) {
+function onIdle(run: () => void) {
+  const idle = ownGlobal<typeof requestIdleCallback>("requestIdleCallback");
+  if (idle) idle(run, { timeout: 1500 });
+  else setTimeout(run);
+}
+
+function observeVisibleMarker([start, end]: Island, mountOne: () => void) {
   const targets: Element[] = [];
-  for (let node = marker.start.nextSibling; node && node !== marker.end; node = node.nextSibling) {
+  for (let node = start.nextSibling; node && node !== end; node = node.nextSibling) {
     if (node.nodeType === 1) targets.push(node as Element);
   }
   if (
@@ -185,9 +162,7 @@ function observeVisibleMarker(marker: IslandMarker, mountOne: () => void) {
       return r.width > 0 || r.height > 0;
     })
   ) {
-    if ("requestIdleCallback" in window) requestIdleCallback(mountOne, { timeout: 1500 });
-    else setTimeout(mountOne);
-    return;
+    return onIdle(mountOne);
   }
   const observer = new IntersectionObserver(
     (entries) => {
@@ -207,10 +182,22 @@ function unwrapComponent(fn: unknown): unknown {
   return fn;
 }
 
+/** Files keep the components they imported, so a replaced one is looked up each time it renders. */
+const latest = new WeakMap<object, unknown>();
+function newestType(type: unknown) {
+  while (typeof type === "function" && latest.has(type)) type = latest.get(type);
+  return type;
+}
+const { vnode: previousVnodeHook } = options;
+options.vnode = (vnode) => {
+  vnode.type = newestType(vnode.type) as typeof vnode.type;
+  previousVnodeHook?.(vnode);
+};
+
 function applyPrefreshUpdates(
   refresh: Refresh,
-  roots: Map<number, Set<IdScope>>,
-  loadedRoots: [number, ComponentType<Record<string, unknown>>][],
+  roots: Map<Client, Set<IdScope>>,
+  loadedRoots: [Client, ComponentType<Record<string, unknown>>][],
 ) {
   const sigKey = (type: unknown) => {
     const s = refresh.getSignature(type);
@@ -242,8 +229,8 @@ function applyPrefreshUpdates(
     }
   }
 
-  for (const [id, Loaded] of loadedRoots) {
-    for (const host of roots.get(id) ?? []) {
+  for (const [client, Loaded] of loadedRoots) {
+    for (const host of roots.get(client) ?? []) {
       const prev = host.comp;
       if (prev === Loaded) continue;
       if (replaced.has(prev)) {
@@ -272,75 +259,113 @@ function applyPrefreshUpdates(
   }
 }
 
-/** Runs in the browser on dev pages with islands. */
+let imported = 0;
+/** Undoing an edit brings back an earlier URL, and a browser runs each URL only once. */
+const once = (url: string) => `${url}?${++imported}`;
+
 export default function start(modules: Record<string, unknown>) {
   const { __PREFRESH__: refresh } = globalThis as unknown as { __PREFRESH__: Refresh };
-  const mounted = new Set<number>();
+  const mounted = new Set<Client>();
   const mountedMarkers = new WeakSet<Node>();
-  const roots = new Map<number, Set<IdScope>>();
+  const roots = new Map<Client, Set<IdScope>>();
   const contexts = new Map<string, unknown>();
-  const propsBags: Record<string, unknown[]> = ((globalThis as unknown as Record<string, unknown>).$bjP ??=
-    {}) as Record<string, unknown[]>;
+  const held = new Map<string, Record<string, Record<string, unknown>>>();
   const enhanced: EnhancedMap = new Map();
+  /** The components of the page on screen. Each page numbers its own, and this is their order there. */
   let clients: Client[] = [];
+  /** Every component met so far. An island of a layout stays when the page changes, and it has to keep to its own. */
+  const known = new Map<string, Client>();
+  let refLoaders: RefLoaders = {};
   let updating = false;
   let pending: Promise<string | null> = Promise.resolve("no refresh update ran");
   let queue: Promise<string | null> = Promise.resolve(null);
 
-  async function loadLatest(id: number): Promise<[Client, Mount]> {
-    let current = clients[id];
-    mounted.add(id);
-    let loaded = await current.load();
-    while (clients[id] !== current) {
-      current = clients[id];
-      loaded = await current.load();
-    }
-    return [current, loaded];
+  async function loadLatest(client: Client): Promise<Mount> {
+    mounted.add(client);
+    let load: Client["load"];
+    let loaded: Mount;
+    do {
+      load = client.load;
+      loaded = await load();
+    } while (client.load !== load);
+    return loaded;
   }
 
-  function loadPropsBags(root: ParentNode) {
-    for (const el of root.querySelectorAll<HTMLTemplateElement>("template[data-bj-p]")) {
-      propsBags[el.dataset.bjP || ""] = decodeProps(el.dataset.props || "[]") as unknown as unknown[];
-      el.remove();
-    }
+  /** Props of an island, read from its marker because soft navigation points the marker at the next page's props. */
+  async function readProps(marker: Comment): Promise<Record<string, unknown>> {
+    const place = marker.data;
+    const [, , index, , bagId = ""] = place.split(":");
+    const text = propsTexts[bagId];
+    const raw = (JSON.parse(text ?? "[]") as unknown[])[Number(index)] ?? {};
+    const keys = collectVNodeRefKeys(raw);
+    if (!keys.size) return reviveProps(raw, undefined);
+    const components: Record<string, unknown> = {};
+    await Promise.all(
+      [...keys].map(async (key) => {
+        const loader = refLoaders[key];
+        if (loader) components[key] = await loader();
+      }),
+    );
+    // The visitor may be on another page by now, whose props count instead.
+    if (marker.data !== place || propsTexts[bagId] !== text) return readProps(marker);
+    return reviveProps(raw, components);
   }
 
-  async function mount(id: number, marker: IslandMarker, soft = false) {
-    if (mountedMarkers.has(marker.start)) return;
-    mountedMarkers.add(marker.start);
+  async function mount(client: Client, [start, end, , scope]: Island) {
+    if (mountedMarkers.has(start)) return;
+    mountedMarkers.add(start);
     try {
-      const bag = propsBags[marker.bagId];
-      const props = (bag ? bag[marker.propIndex] : {}) as Record<string, unknown>;
-      const [current, Loaded] = await loadLatest(id);
-      if (current.mode === "enhance") {
-        attachEnhanceInstance(enhanced, id, findEnhanceElement(marker.start, marker.end), Loaded as Enhance, props);
+      const Loaded = await loadLatest(client);
+      const props = await readProps(start);
+      if (!start.isConnected) return;
+      if (client.mode === "enhance") {
+        attachEnhanceInstance(enhanced, client, findEnhanceElement(start, end), Loaded as Enhance, props);
         return;
       }
-      const vnode = h(IdScope, {
-        e: marker.start,
-        p: marker.scope || `I${id}`,
-        id,
-        Comp: Loaded as ComponentType<Record<string, unknown>>,
-        props,
-        roots,
-      });
-      const container = createIslandRoot(marker.start, marker.end);
-      const g = globalThis as { __bjCur?: unknown };
-      const prevCur = g.__bjCur;
-      g.__bjCur = marker.start;
-      try {
-        if (current.mode === "only" || soft) {
-          while (marker.start.nextSibling && marker.start.nextSibling !== marker.end) marker.start.nextSibling.remove();
-          render(vnode, container);
-        } else {
-          hydrate(vnode, container);
+      const container = createIslandRoot(start, end);
+      const draw = (Comp: Mount, nextProps: Record<string, unknown>, put: (vnode: ComponentChildren) => void) => {
+        const g = globalThis as { __bjCur?: unknown };
+        const previous = ownGlobal("__bjCur");
+        g.__bjCur = start;
+        try {
+          put(
+            h(IdScope, {
+              e: start,
+              p: scope,
+              client,
+              Comp: Comp as ComponentType<Record<string, unknown>>,
+              props: nextProps,
+              roots,
+            }),
+          );
+        } finally {
+          g.__bjCur = previous;
         }
-      } finally {
-        g.__bjCur = prevCur;
-      }
-      const host = marker.start as Comment & { _bjUnmount?: () => void };
+      };
+      const isStale = (start as Comment & { _bjStale?: boolean })._bjStale;
+      draw(Loaded, props, (vnode) => {
+        if (client.mode !== "only" && !isStale) return hydrate(vnode, container);
+        while (start.nextSibling && start.nextSibling !== end) start.nextSibling.remove();
+        render(vnode, container);
+      });
+      const host = start as Comment & {
+        _bjUnmount?: () => void;
+        _bjUpdate?: () => Promise<void>;
+        _bjRestore?: (() => void) | 0;
+      };
+      repeatEarlyInput(host);
+      host._bjUpdate = async () => {
+        const NextComp = await loadLatest(client);
+        const nextProps = await readProps(start);
+        if (!host._bjUpdate || !start.isConnected) return;
+        draw(NextComp, nextProps, (vnode) => {
+          if (host._bjRestore) host._bjRestore();
+          render(vnode, container);
+        });
+      };
       host._bjUnmount = () => {
         host._bjUnmount = undefined;
+        host._bjUpdate = undefined;
         render(null, container);
       };
     } catch (error) {
@@ -348,7 +373,7 @@ export default function start(modules: Record<string, unknown>) {
     }
   }
 
-  async function mountEnhance(id: number, tpl: HTMLTemplateElement) {
+  async function mountEnhance(client: Client, tpl: HTMLElement) {
     const el = (tpl.nextElementSibling as HTMLElement | null) ?? tpl.parentElement;
     const rawProps = tpl.dataset.props || "{}";
     tpl.remove();
@@ -356,31 +381,30 @@ export default function start(modules: Record<string, unknown>) {
     mountedMarkers.add(el);
     try {
       const props = decodeProps(rawProps) as Record<string, unknown>;
-      const [, Loaded] = await loadLatest(id);
-      attachEnhanceInstance(enhanced, id, el, Loaded as Enhance, props);
+      const Loaded = await loadLatest(client);
+      attachEnhanceInstance(enhanced, client, el, Loaded as Enhance, props);
     } catch (error) {
       console.error(error);
     }
   }
 
   function mountAll(root: ParentNode) {
-    loadPropsBags(root);
-    const markers = findIslandMarkers(root);
-    for (const [id, { mode }] of clients.entries()) {
+    const islands = islandsIn(root, mountedMarkers);
+    for (const [id, client] of clients.entries()) {
+      const { mode } = client;
       if (mode === "enhance") {
-        for (const tpl of root.querySelectorAll<HTMLTemplateElement>(`template[data-e="${id}"]`)) {
-          void mountEnhance(id, tpl);
+        for (const tpl of root.querySelectorAll<HTMLElement>(`script[data-e="${id}"]`)) {
+          void mountEnhance(client, tpl);
         }
         continue;
       }
-      const list = markers.get(id);
+      const list = islands[id];
       if (!list?.length) continue;
-      const soft = root !== document;
-      const all = () => list.forEach((marker) => void mount(id, marker, soft));
+      const all = () => list.forEach((marker) => void mount(client, marker));
       if (mode === "visible" && "IntersectionObserver" in window) {
-        for (const marker of list) observeVisibleMarker(marker, () => void mount(id, marker, soft));
-      } else if (mode === "idle" && "requestIdleCallback" in window) {
-        requestIdleCallback(all, { timeout: 1500 });
+        for (const marker of list) observeVisibleMarker(marker, () => void mount(client, marker));
+      } else if (mode === "idle") {
+        onIdle(all);
       } else if (mode.startsWith("media:")) {
         const mq = matchMedia(mode.slice(6));
         if (mq.matches) all();
@@ -391,6 +415,12 @@ export default function start(modules: Record<string, unknown>) {
             all();
           };
           mq.addEventListener("change", onChange);
+          const host = list[0]![0] as Comment & { _bjUnmount?: () => void };
+          host._bjUnmount?.();
+          host._bjUnmount = () => {
+            host._bjUnmount = undefined;
+            mq.removeEventListener("change", onChange);
+          };
         }
       } else {
         all();
@@ -398,21 +428,26 @@ export default function start(modules: Record<string, unknown>) {
     }
   }
 
-  /** Load new code for mounted islands. Returns null on clean HMR, or a reload reason string. */
   async function replace(next: Client[]): Promise<string | null> {
-    const previous = clients;
-    if (next.length !== previous.length) return "island count changed";
-    clients = next;
-    const loadedRoots: [number, ComponentType<Record<string, unknown>>][] = [];
-    for (const [id, { mode, version, key: regKey, load }] of next.entries()) {
-      if (mode !== previous[id]?.mode) return `island mode changed (${previous[id]?.mode} -> ${mode})`;
-      if (regKey && previous[id]?.key && regKey !== previous[id]?.key) return "island component changed";
-      if (mode === "enhance") {
-        if (version && version === previous[id]?.version) continue;
-        const instances = enhanced.get(id);
+    if (next.length !== clients.length) return "island count changed";
+    for (const [id, { key, mode }] of next.entries()) {
+      const client = clients[id]!;
+      if (key !== client.key) return "island component changed";
+      if (mode !== client.mode) return `island mode changed (${client.mode} -> ${mode})`;
+    }
+    const changed = clients.filter((client, id) => {
+      const { version } = next[id]!;
+      const isSame = !!version && version === client.version;
+      Object.assign(client, next[id]);
+      return !isSame;
+    });
+    const loadedRoots: [Client, ComponentType<Record<string, unknown>>][] = [];
+    for (const client of changed) {
+      if (client.mode === "enhance") {
+        const instances = enhanced.get(client);
         if (!instances?.size) continue;
         if ([...instances.values()].some((entry) => !entry.cleanup)) return "enhance module has no cleanup function";
-        const attach = (await load()) as Enhance;
+        const attach = (await client.load()) as Enhance;
         for (const [el, entry] of instances) {
           entry.cleanup!();
           const nextCleanup = attach(el, entry.props);
@@ -420,16 +455,16 @@ export default function start(modules: Record<string, unknown>) {
         }
         continue;
       }
-      if (!mounted.has(id) || (version && version === previous[id]?.version)) continue;
-      const fn = (await load()) as ComponentType<Record<string, unknown>>;
+      if (!mounted.has(client)) continue;
+      const fn = (await client.load()) as ComponentType<Record<string, unknown>>;
       if (typeof fn !== "function" && (typeof fn !== "object" || fn === null)) return "invalid island export";
-      loadedRoots.push([id, fn]);
+      loadedRoots.push([client, fn]);
     }
     applyPrefreshUpdates(refresh, roots, loadedRoots);
     return null;
   }
 
-  const prevMount = (globalThis as { $mount?: (root: ParentNode) => void }).$mount;
+  const prevMount = ownGlobal<(root: ParentNode) => void>("$mount");
   Object.assign(globalThis, {
     $RefreshReg$: refresh.register,
     $RefreshSig$() {
@@ -457,19 +492,43 @@ export default function start(modules: Record<string, unknown>) {
         }
         return hit;
       },
-      page(next: Client[], root: ParentNode = document) {
+      page(next: Client[], root: ParentNode, refs?: RefLoaders) {
+        takeProps(root);
+        if (refs) refLoaders = { ...refLoaders, ...refs };
         if (updating) pending = replace(next);
         else {
-          clients = next;
+          clients = next.map((client) =>
+            Object.assign(known.getOrInsert(`${client.mode} ${client.key}`, client), client),
+          );
           mountAll(root);
         }
+      },
+      /** Each file hands over what it imports, so a later patch of that file can use the same copies. */
+      hold(id: string, imports: Record<string, Record<string, unknown>>) {
+        held.set(id, { ...held.get(id), ...imports });
+      },
+      held: (id: string, specifier: string) => held.get(id)![specifier]!,
+      holds: (ids: string[]) => ids.every((id) => held.has(id)),
+      patch(url: string): Promise<string | null> {
+        const run = async (): Promise<string | null> => {
+          try {
+            await import(once(url));
+            for (const [before, after] of refresh.getPendingUpdates()) latest.set(before as object, after);
+            applyPrefreshUpdates(refresh, roots, []);
+            return null;
+          } catch (error) {
+            console.error(error);
+            return `HMR error: ${error instanceof Error ? error.message : String(error)}`;
+          }
+        };
+        return (queue = queue.then(run, run));
       },
       update(url: string): Promise<string | null> {
         const run = async (): Promise<string | null> => {
           updating = true;
           pending = Promise.resolve("refresh bundle did not call page()");
           try {
-            await import(url);
+            await import(once(url));
             return await pending;
           } catch (error) {
             console.error(error);

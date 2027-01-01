@@ -7,7 +7,8 @@ import {
   type RouteManifestEntry,
   type RouteSegment,
 } from "./route-match";
-import type { DirectoryNode, RouteTreeScan } from "./route-scan";
+import type { DirectoryNode, RouteSource, RouteTreeScan } from "./route-scan";
+import { trimEndSlashes } from "../core/slashes";
 
 export const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] as const;
 export type HttpMethod = (typeof HTTP_METHODS)[number];
@@ -39,6 +40,7 @@ export interface CompileBuckets {
   claims: { order: number; sub: number; path: string; file: string }[];
   rootErrors: Page[];
   claimer: RouteClaimer;
+  load: RouteSource["load"];
 }
 
 export function rankSegments(segments: readonly RouteSegment[]): string {
@@ -181,12 +183,7 @@ export function matchScanNodes(
   if (basePath && (clean === basePath || clean.startsWith(basePath + "/"))) {
     clean = clean.slice(basePath.length) || "/";
   }
-  try {
-    clean = decodeURIComponent(clean);
-  } catch {
-    // Malformed percent-encoding stays raw so the route matcher can decide 404/400.
-  }
-  const normKey = normalizeNfc(clean).replace(/\/+$/, "") || "/";
+  const normKey = trimEndSlashes(normalizeNfc(clean)) || "/";
   const hit: DirectoryNode[] = [];
   let matched = false;
   const staticHits = staticNodes.get(normKey);

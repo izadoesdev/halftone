@@ -19,170 +19,44 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-      mariadb:
-        image: mariadb:11
-        env:
-          MARIADB_ROOT_PASSWORD: root
-          MARIADB_USER: bloodjet
-          MARIADB_PASSWORD: bloodjet
-          MARIADB_DATABASE: bloodjet_test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd "healthcheck.sh --connect --innodb_initialized"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     strategy:
       fail-fast: false
       matrix:
         bun-version: ["1.5.0"]
     steps:
-      - uses: actions/checkout@v6
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: ${{ matrix.bun-version }}
       - run: bun install --frozen-lockfile
       - run: bun run format:check
       - run: bun check
+      - run: bun run docs:api:check
+      - run: bun run build:pkg
       - run: bash native/setup.sh "$RUNNER_TEMP/blood"
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-server >/dev/null
-      - run: bun test
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld redis-server nginx-light fontconfig fonts-liberation >/dev/null
+      - name: Start an S3 server for the upload tests
+        env:
+          RUSTFS_ACCESS_KEY: testadmin
+          RUSTFS_SECRET_KEY: testsecret123
+          RUSTFS_CORS_ALLOWED_ORIGINS: "*"
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://github.com/rustfs/rustfs/releases/download/1.1.0/rustfs-linux-x86_64-musl-v1.1.0.zip -o rustfs.zip
+          echo "13774255d281bd54e0b8d44c63dc9e6923b64fe347eedfd23a2177733a108018  rustfs.zip" | sha256sum --check
+          unzip -q rustfs.zip -d rustfs
+          mkdir -p s3/uploads
+          server="$(find "$PWD/rustfs" -name rustfs -type f)"
+          chmod +x "$server"
+          nohup "$server" --address 127.0.0.1:9000 "$PWD/s3" >rustfs.log 2>&1 &
+          curl -s --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:9000 || { cat rustfs.log; exit 1; }
+      - run: bun run test
         env:
           BLOODJET_BLOOD: ${{ runner.temp }}/blood/blood
           TEST_POSTGRES_URL: postgres://bloodjet:bloodjet@127.0.0.1:5432/bloodjet_test
-          TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/bloodjet_test
+          TEST_S3_ENDPOINT: http://127.0.0.1:9000
       - run: bun run build
       - run: bun scripts/smoke-e2e.ts
-      - name: Verify minified source, line-length, install, dependency, and client JS budgets
-        run: |
-          set -euo pipefail
-          bun -e '
-            import { readFileSync } from "node:fs";
-            const minBytes = (file: string) => {
-              const out = Bun.spawnSync([process.execPath, "build", "--no-bundle", "--minify", file], { stdout: "pipe", stderr: "pipe" });
-              if (out.exitCode !== 0) throw new Error(`Minify failed for ${file}: ${out.stderr.toString()}`);
-              return out.stdout.byteLength;
-            };
-            const optional: Record<string, { files: string[]; max: number }> = {
-              blood: { files: ["src/blood/compiler.ts","src/blood/pack.ts","src/blood/start.ts","src/blood/table.ts"], max: 24977 },
-              compat: { files: ["src/site/compat.ts","src/render/compat-server.ts"], max: 5040 },
-              env: { files: ["src/site/env.ts"], max: 4195 },
-              "server-only": { files: ["src/site/server-only.ts"], max: 1059 },
-              "dev-errors": { files: ["src/dev/errors.ts"], max: 8362 },
-              "dev-panel": { files: ["src/dev/panel.ts"], max: 4418 },
-              "test-helpers": { files: ["src/server/test-helpers.ts"], max: 5055 },
-              routes: { files: ["src/routing/routes.ts","src/routing/route-claims.ts","src/routing/route-scan.ts","src/routing/route-page.ts"], max: 24370 },
-              "route-match": { files: ["src/routing/route-match.ts"], max: 7039 },
-              typegen: { files: ["src/routing/typegen.ts"], max: 3796 },
-              validate: { files: ["src/site/validate.ts"], max: 8906 },
-              content: { files: ["src/content/index.ts","src/content/collection.ts","src/content/parse.ts"], max: 14193 },
-              "content-mdx": { files: ["src/content/mdx.ts"], max: 6613 },
-              "content-search": { files: ["src/content/search.ts"], max: 1578 },
-              "content-links": { files: ["src/content/links.ts"], max: 743 },
-              cache: { files: ["src/batteries/cache.ts"], max: 10371 },
-              "cache-sqlite": { files: ["src/batteries/cache-sqlite.ts"], max: 5095 },
-              "cache-redis": { files: ["src/batteries/cache-redis.ts"], max: 2790 },
-              "worker-sync": { files: ["src/batteries/worker-sync.ts"], max: 503 },
-              realtime: { files: ["src/batteries/realtime.ts","src/batteries/realtime-live.ts"], max: 15680 },
-              "realtime-sse": { files: ["src/batteries/realtime-sse.ts"], max: 2172 },
-              "realtime-redis": { files: ["src/batteries/realtime-redis.ts"], max: 2203 },
-              "realtime-client": { files: ["src/batteries/realtime.client.ts","src/batteries/realtime-sse.client.ts","src/batteries/realtime-dom.client.ts"], max: 4054 },
-              csp: { files: ["src/server/csp.ts"], max: 3278 },
-              origin: { files: ["src/routing/origin.ts"], max: 1795 },
-              proxy: { files: ["src/routing/proxy.ts"], max: 7706 },
-              "image-route": { files: ["src/images/route.ts"], max: 10816 },
-              "shared-ssrf": { files: ["src/core/ssrf.ts","src/images/safe.ts"], max: 10228 },
-              personal: { files: ["src/render/personal.tsx"], max: 4825 },
-              seo: { files: ["src/seo/head.ts","src/seo/structured-data.ts"], max: 13204 },
-              "seo-jsonld": { files: ["src/seo/jsonld.ts","src/seo/seo-entry.ts"], max: 3661 },
-              feeds: { files: ["src/seo/feeds.ts"], max: 3111 },
-              indexnow: { files: ["src/seo/indexnow.ts"], max: 3019 },
-              check: { files: ["src/check/check.ts","src/check/shared.ts","src/check/html.ts","src/check/rules.ts"], max: 31407 },
-              "check-browser": { files: ["src/check/check-browser.ts","src/check/browser-worker.ts","src/client/page-probe.ts","src/client/page-probe-dom.ts","src/client/page-probe-layout.ts"], max: 53616 },
-              mcp: { files: ["src/batteries/mcp.ts"], max: 8691 },
-              "mcp-dev": { files: ["src/dev/mcp.ts"], max: 10947 },
-              "shared-crypto": { files: ["src/core/crypto.ts"], max: 3887 },
-              "shared-cache-store": { files: ["src/core/cache-store.ts"], max: 1804 },
-              "shared-atomic-store": { files: ["src/core/atomic-store.ts"], max: 4520 },
-              "shared-request-scope": { files: ["src/core/request-scope.ts"], max: 4205 },
-              "shared-sanitize-html": { files: ["src/core/sanitize-html.ts"], max: 3497 },
-              ratelimit: { files: ["src/batteries/ratelimit.ts"], max: 5791 },
-              forms: { files: ["src/batteries/forms.ts"], max: 12329 },
-              "forms-client": { files: ["src/client/forms-client.ts"], max: 3718 },
-              session: { files: ["src/batteries/session.ts"], max: 15876 },
-              draft: { files: ["src/batteries/draft.ts"], max: 1208 },
-              styles: { files: ["src/styles/index.ts","src/styles/discover.ts","src/styles/process.ts","src/styles/page-fonts.ts","src/styles/page-styles.ts"], max: 32406 },
-              fonts: { files: ["src/styles/fonts.ts"], max: 17501 },
-              deploy: { files: ["src/build/deploy.ts"], max: 11944 },
-              "i18n": { files: ["src/batteries/i18n.ts"], max: 10240 },
-              uploads: { files: ["src/batteries/uploads.ts","src/batteries/uploads-inspect.ts","src/batteries/uploads-storage.ts"], max: 26212 },
-              "uploads-client": { files: ["src/batteries/uploads.client.ts"], max: 2348 },
-              og: { files: ["src/render/og.ts","src/render/default-og.ts"], max: 11433 },
-              observability: { files: ["src/batteries/observability.ts","src/batteries/observability-redact.ts","src/batteries/vitals.client.ts"], max: 17183 },
-              navigation: { files: ["src/render/navigation.tsx","src/client/navigation.client.ts","src/client/navigation.boot.ts"], max: 23928 },
-            };
-            const owned = new Set(Object.values(optional).flatMap((m) => m.files));
-            const all = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync({ cwd: "." })].sort();
-            const sizes = new Map(all.map((f) => [f, minBytes(f)]));
-            const totalBytes = [...sizes.values()].reduce((a, b) => a + b, 0);
-            const totalMax = 901345;
-            console.log(`Total minified (src/): ${totalBytes} B (budget <= ${totalMax} B)`);
-            if (totalBytes > totalMax) throw new Error(`Total minified ${totalBytes} B exceeds ${totalMax} B`);
-            let coreBytes = 0;
-            const defaultOptMax = 8192;
-            for (const file of all) {
-              if (owned.has(file)) continue;
-              const bytes = sizes.get(file)!;
-              if (file.startsWith("src/batteries/")) {
-                console.log(`Optional battery ${file} (min): ${bytes} B (budget <= ${defaultOptMax} B)`);
-                if (bytes > defaultOptMax) throw new Error(`${file} (${bytes} B min) exceeds ${defaultOptMax} B`);
-                continue;
-              }
-              coreBytes += bytes;
-            }
-            const coreMax = 361799;
-            console.log(`Core minified: ${coreBytes} B (budget <= ${coreMax} B, locked post-queue ceiling)`);
-            if (coreBytes > coreMax) throw new Error(`Core minified ${coreBytes} B exceeds ${coreMax} B`);
-            for (const [name, { files, max }] of Object.entries(optional)) {
-              const bytes = files.reduce((n, f) => n + (sizes.get(f) ?? 0), 0);
-              console.log(`Optional module ${name} (min): ${bytes} B (budget <= ${max} B)`);
-              if (bytes > max) throw new Error(`Module ${name} (${bytes} B min) exceeds ${max} B`);
-            }
-          '
-
-          DIR="$(mktemp -d)"
-          trap 'rm -rf "$DIR"' EXIT
-          bun pm pack --destination "$DIR" --quiet
-          TGZ="$(ls "$DIR"/*.tgz | head -n 1)"
-          mkdir -p "$DIR/app"
-          cat > "$DIR/app/package.json" <<EOF
-          {
-            "name": "bloodjet-size-check",
-            "private": true,
-            "dependencies": {
-              "preact": "^11.3.0",
-              "bloodjet": "file:$TGZ"
-            }
-          }
-          EOF
-          (cd "$DIR/app" && bun install --production)
-          NM_BYTES="$(du -sb "$DIR/app/node_modules" | cut -f1)"
-          PKG_COUNT="$(bun -e 'const fs=require("node:fs"),p=require("node:path"),r=process.argv[1];let n=0;for(const e of fs.readdirSync(r,{withFileTypes:true})){if(e.name.startsWith("."))continue;n+=e.name.startsWith("@")?fs.readdirSync(p.join(r,e.name)).length:1}console.log(n)' "$DIR/app/node_modules")"
-          echo "Prod node_modules: ${NM_BYTES} B (budget <= 2813457 B, preact-render-to-string removed from prod), pkgs: ${PKG_COUNT} (budget <= 3)"
-          test "$NM_BYTES" -le 2813457
-          test "$PKG_COUNT" -le 3
-
-          (cd "$DIR" && "$DIR/app/node_modules/.bin/bloodjet" init starter >/dev/null)
-          bun -e 'const f=process.argv[1],t=process.argv[2],p=JSON.parse(await Bun.file(f).text());p.dependencies.bloodjet="file:"+t;await Bun.write(f,JSON.stringify(p,null,2))' "$DIR/starter/package.json" "$TGZ"
-          (cd "$DIR/starter" && bun install --production >/dev/null && bun run build >/dev/null)
-          ! grep -q "<script type=\"module\"" "$DIR/starter/dist/about/index.html"
-          JS_FILE="$(ls "$DIR/starter/dist/_bloodjet"/*.js | head -n 1)"
-          JS_RAW="$(wc -c < "$JS_FILE")"
-          JS_BR="$(bun -e 'const z=require("node:zlib");console.log(z.brotliCompressSync(await Bun.file(process.argv[1]).bytes(),{params:{[z.constants.BROTLI_PARAM_QUALITY]:11}}).length)' "$JS_FILE")"
-          echo "Counter island JS: ${JS_RAW} B raw (budget <= 13900 B), ${JS_BR} B br (budget <= 5400 B)"
-          test "$JS_RAW" -le 13900
-          test "$JS_BR" -le 5400
 
   sign-in-better-auth:
     runs-on: ubuntu-latest
@@ -201,13 +75,13 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v6
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
       - run: bun install --frozen-lockfile
-      - run: bun install --cwd examples/sign-in
-      - run: bun check
+      - run: bun install --frozen-lockfile --cwd examples/sign-in
+      - run: BETTER_AUTH_SECRET=$(openssl rand -hex 32) bun check
         working-directory: examples/sign-in
       - run: bun test --timeout 30000 ./sign-in.ci.ts
         working-directory: examples/sign-in

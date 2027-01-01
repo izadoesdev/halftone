@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { publish } from "../src/build/build";
@@ -107,7 +107,7 @@ function writeFullRoutesRepro(dir: string, extraSite = "") {
 
   writeFileSync(
     join(dir, "site.tsx"),
-    `export default { origin: "https://route-css.test", meta: { title: "RC", description: "d" }${extraSite} };\n`,
+    `export default { visitor: null, origin: "https://route-css.test", meta: { title: "RC", description: "d" }${extraSite} };\n`,
   );
 
   // Shared component used by both static /a/ and live /items/[id]/
@@ -130,10 +130,10 @@ export function SharedCard({ extra = "", label = "Shared" }: { extra?: string; l
   );
   writeFileSync(
     join(dir, "ui/counter.tsx"),
-    `import { island } from "bloodjet";
+    `"use client";
 import s from "./counter.module.css";
 function Counter() { return <button id="isl-btn" class={s.btn}>Count</button>; }
-export default island(import.meta, Counter);\n`,
+export default Counter;\n`,
   );
 
   // Root layout with ./l.module.css
@@ -372,7 +372,7 @@ export default {
     const routesDir = makeDir("bj-rc-routes-alias-");
     setupCommon(routesDir);
     mkdirSync(join(routesDir, "routes/feat"), { recursive: true });
-    writeFileSync(join(routesDir, "site.tsx"), `export default { origin: "https://alias.test" };\n`);
+    writeFileSync(join(routesDir, "site.tsx"), `export default { visitor: null, origin: "https://alias.test" };\n`);
     writeFileSync(join(routesDir, "routes/page.tsx"), `export default () => <p>Home</p>;\n`);
     writeFileSync(join(routesDir, "ui/dyn2.module.css"), `.dyn2 { color: rgb(88, 99, 110); }\n`);
     writeFileSync(
@@ -408,7 +408,7 @@ export default async function Feat() {
   test("dev mode handles add, edit, composes from another file, and delete on routes/ CSS modules", async () => {
     const dir = makeDir("bj-rc-dev-");
     mkdirSync(join(dir, "routes/a"), { recursive: true });
-    writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://dev-rc.test" };\n`);
+    writeFileSync(join(dir, "site.tsx"), `export default { visitor: null, origin: "https://dev-rc.test" };\n`);
     writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1>Home</h1>;\n`);
     writeFileSync(join(dir, "routes/a/page.tsx"), `export default () => <p id="box">Initial</p>;\n`);
 
@@ -470,7 +470,7 @@ export default async function Feat() {
   });
 
   test("safety net allows deliberately empty classes and composes-only wrappers, and fails naming the .module.css file when a non-empty rule is missing", async () => {
-    const dir = makeDir("bj-rc-safety-");
+    const dir = realpathSync(makeDir("bj-rc-safety-"));
     mkdirSync(join(dir, "routes"), { recursive: true });
     writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://safety.test" };\n`);
     writeFileSync(join(dir, "routes/base.module.css"), `.base { padding: 6px; }\n`);
@@ -503,9 +503,10 @@ export default () => (
     expect(hasColor(css, 25, 175, 75)).toBe(true);
     expect(css).toContain("6px");
 
-    // 2. Direct safety-net verification: missing non-empty rule MUST fail naming routes/test.module.css,
-    //    while missing CSS for deliberately empty class MUST NOT fail
+    // 2. Direct safety-net verification: a missing non-empty rule gives a warning that names routes/test.module.css,
+    //    while missing CSS for a deliberately empty class gives none
     const mod = (await import(join(dir, "routes/test.module.css"))).default as Record<string, string>;
+    const files = new Map<string, Blob>();
     const ps = await createPageStyles({
       root: dir,
       srcDir: dir,
@@ -514,17 +515,55 @@ export default () => (
       assets: {},
       config: { publicAssetPrefix: "/_bloodjet/", localAssetPrefix: "/_bloodjet/" },
       toLocalKey: (u) => u,
-      files: new Map(),
+      files,
       resolveStyle: (s) => s,
-      link: async () => [],
+      link: async (path) => {
+        const built = await Bun.build({ entrypoints: [path], minify: true });
+        files.set("/built.css", built.outputs.find((output) => output.path.endsWith(".css"))!);
+        return ["/built.css"];
+      },
       getCache: () => createStyleCache(),
     });
-    // Deliberately empty class with no CSS output -> NO false alarm!
-    await expect(ps.verifyPageCss("/", `<div class="${mod.empty}">ok</div>`, [])).resolves.toBeUndefined();
-    // Non-empty class missing from CSS output -> MUST throw naming the .module.css file!
-    await expect(ps.verifyPageCss("/a/", `<div class="${mod.styled}">bad</div>`, [])).rejects.toThrow(
-      /routes\/test\.module\.css/,
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await ps.verifyPageCss("/", `<div class="${mod.empty}">ok</div>`, []);
+      expect(warn).not.toHaveBeenCalled();
+      await ps.verifyPageCss("/a/", `<div class="${mod.styled}">bad</div>`, []);
+      expect(warn.mock.lastCall?.[0]).toMatch(/Page \/a\/: .*routes\/test\.module\.css/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("a class name in content or data that only an island elsewhere has the styles for stops no build", async () => {
+    const dir = makeDir();
+    writeFileSync(join(dir, "card.module.css"), ".card { color: red; }\n");
+    writeFileSync(
+      join(dir, "card.tsx"),
+      `"use client"; import s from "./card.module.css"; export default () => <b class={s.card}>x</b>;`,
     );
+    const pages = (content: string, name: string) => `
+      import Card from "./card";
+      export default { pages: [
+        { path: "/", meta: { title: "Comments" }, body: <main dangerouslySetInnerHTML={{ __html: ${JSON.stringify(content)} }} /> },
+        { path: "/row/", meta: { title: "Row" }, body: <main class="${name}">Row</main> },
+        { path: "/card/", meta: { title: "Card" }, body: <main><Card /></main> },
+      ] };`;
+    writeFileSync(join(dir, "site.tsx"), pages("<p>hi</p>", "row"));
+    await publish(dir);
+    const name = /<b class="([^"]+)"/.exec(readFileSync(join(dir, "dist/card/index.html"), "utf8"))![1]!;
+
+    writeFileSync(join(dir, "site.tsx"), pages(`<p class="${name}">hi</p>`, name));
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await publish(dir);
+      const told = warn.mock.calls.map(([line]) => String(line)).filter((line) => line.includes(name));
+      expect(told).toHaveLength(1);
+      expect(told[0]).toMatch(/Page \/row\/: .*card\.module\.css/);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(readFileSync(join(dir, "dist/index.html"), "utf8")).toContain(`<p class="${name}">hi</p>`);
   });
 
   test("routes-only project with no site.tsx and nested layouts emits CSS modules in outer-to-inner layout then page order", async () => {
@@ -677,7 +716,10 @@ export default () => <article class={s.post}>Post</article>;\n`,
     mkdirSync(join(dir, "ui"), { recursive: true });
     mkdirSync(join(dir, "node_modules/kit"), { recursive: true });
 
-    writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://iso.test", meta: { title: "Iso" } };\n`);
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `export default { visitor: null, origin: "https://iso.test", meta: { title: "Iso" } };\n`,
+    );
     writeFileSync(join(dir, "routes/l.module.css"), ".k { margin: 1.125px; }\n");
     writeFileSync(
       join(dir, "routes/layout.tsx"),
@@ -780,7 +822,7 @@ export default ({ params }: any) => <h1 class={s.k}>{params.id}</h1>;\n`,
     );
     writeFileSync(
       join(dir, "site.tsx"),
-      `export default { origin: "https://plain.test", basePath: "/bp", style: "globals.css", meta: { title: "Plain" } };\n`,
+      `export default { visitor: null, origin: "https://plain.test", basePath: "/bp", style: "globals.css", meta: { title: "Plain" } };\n`,
     );
 
     // Root layout ALSO imports ../globals.css (deduped with Site.style) + ./root-plain.css
@@ -880,31 +922,26 @@ export default { origin: "https://sp.test", pages: [{ path: "/", meta: { title: 
     const sCss = readPageCss(join(sDir, "dist"), readFileSync(join(sDir, "dist/index.html"), "utf8")).css;
     expect(sCss).toContain("26.125px");
 
-    // 5. Tailwind v4 via import "./globals.css" in routes/layout.tsx (when tailwindcss is installed)
-    const REAL_TAILWIND = [resolve(REPO, "node_modules/tailwindcss"), "/tmp/bench-deps/node_modules/tailwindcss"].find(
-      (c) => existsSync(c),
+    // 5. Tailwind v4 via import "./globals.css" in routes/layout.tsx
+    const twDir = makeDir("bj-rc-tw-");
+    linkDirSync(resolve(REPO, "node_modules/tailwindcss"), join(twDir, "node_modules/tailwindcss"));
+    mkdirSync(join(twDir, "routes"), { recursive: true });
+    writeFileSync(join(twDir, "site.tsx"), `export default { origin: "https://tw.test" };\n`);
+    writeFileSync(join(twDir, "routes/globals.css"), `@import "tailwindcss";\n`);
+    writeFileSync(
+      join(twDir, "routes/layout.tsx"),
+      `import "./globals.css"; export default ({ children }: any) => <main>{children}</main>;\n`,
     );
-    if (REAL_TAILWIND) {
-      const twDir = makeDir("bj-rc-tw-");
-      linkDirSync(REAL_TAILWIND, join(twDir, "node_modules/tailwindcss"));
-      mkdirSync(join(twDir, "routes"), { recursive: true });
-      writeFileSync(join(twDir, "site.tsx"), `export default { origin: "https://tw.test" };\n`);
-      writeFileSync(join(twDir, "routes/globals.css"), `@import "tailwindcss";\n`);
-      writeFileSync(
-        join(twDir, "routes/layout.tsx"),
-        `import "./globals.css"; export default ({ children }: any) => <main>{children}</main>;\n`,
-      );
-      writeFileSync(join(twDir, "routes/page.tsx"), `export default () => <div class="text-[#123456]">TW</div>;\n`);
-      await publish(twDir);
-      const twCss = readPageCss(join(twDir, "dist"), readFileSync(join(twDir, "dist/index.html"), "utf8")).css;
-      expect(twCss.toLowerCase()).toContain("#123456");
-    }
+    writeFileSync(join(twDir, "routes/page.tsx"), `export default () => <div class="text-[#123456]">TW</div>;\n`);
+    await publish(twDir);
+    const twCss = readPageCss(join(twDir, "dist"), readFileSync(join(twDir, "dist/index.html"), "utf8")).css;
+    expect(twCss.toLowerCase()).toContain("#123456");
   });
 
   test("dev mode handles add, edit, and delete of plain import './x.css' in routes/", async () => {
     const dir = makeDir("bj-rc-dev-plain-");
     mkdirSync(join(dir, "routes/d"), { recursive: true });
-    writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://dev-plain.test" };\n`);
+    writeFileSync(join(dir, "site.tsx"), `export default { visitor: null, origin: "https://dev-plain.test" };\n`);
     writeFileSync(join(dir, "routes/page.tsx"), `export default () => <h1>Home</h1>;\n`);
     writeFileSync(join(dir, "routes/d/page.tsx"), `export default () => <p class="plainbox">Init</p>;\n`);
 
@@ -947,7 +984,10 @@ export default { origin: "https://sp.test", pages: [{ path: "/", meta: { title: 
       mkdirSync(join(dir, "node_modules/pkgui"), { recursive: true });
 
       writeFileSync(join(dir, "globals.css"), ".casc { color: rgb(1, 2, 3); padding-left: 10px; }\n");
-      writeFileSync(join(dir, "site.tsx"), `export default { origin: "https://e2e2.test", style: "globals.css" };\n`);
+      writeFileSync(
+        join(dir, "site.tsx"),
+        `export default { visitor: null, origin: "https://e2e2.test", style: "globals.css" };\n`,
+      );
       writeFileSync(join(dir, "routes/root.css"), ".casc { color: rgb(20, 30, 40); padding-top: 14px; }\n");
       writeFileSync(
         join(dir, "routes/layout.tsx"),
@@ -1045,4 +1085,104 @@ export default { origin: "https://sp.test", pages: [{ path: "/", meta: { title: 
     },
     30_000,
   );
+});
+
+test("a live page still gets the stylesheet of an island whose static pages inline it", async () => {
+  const dir = makeDir();
+  writeFileSync(join(dir, "box.css"), ".box{color:rgb(1,2,3)}");
+  writeFileSync(
+    join(dir, "Box.tsx"),
+    `"use client";
+import { useState } from "preact/hooks";
+import "./box.css";
+export default function Box() { const [n, setN] = useState(0); return <button class="box" onClick={() => setN(n + 1)}>{n}</button>; }
+`,
+  );
+  writeFileSync(
+    join(dir, "site.tsx"),
+    `import Box from "./Box";
+export default { visitor: null, pages: [
+  { path: "/", meta: { title: "Static" }, body: <Box /> },
+  { path: "/live", meta: { title: "Live" }, render: () => <Box /> },
+] };
+`,
+  );
+  await publish(dir, { json: true });
+  using server = await start(dir, 0);
+  for (const path of ["/", "/live"]) {
+    expect((await fetchPageCss(server.url.origin, path)).css, path).toContain(".box{");
+  }
+});
+
+test("pages wait for few stylesheets: ones the same pages link in a row are one file, with every rule in order", async () => {
+  const dir = makeDir("bj-rc-joined-");
+  const names = ["base", "nav", "card", "list", "only-b"];
+  for (const name of names) {
+    writeFileSync(join(dir, `${name}.css`), `.box { color: red; --from: ${name}; }\n.${name} { margin: 1px; }\n`);
+  }
+  // An @import counts only at the top of a file, so this one can't come after another.
+  writeFileSync(join(dir, "card.css"), `@import url("https://fonts.test/a.css");\n.box { --from: card; }\n`);
+  const shared = `"base.css", "nav.css", "card.css", "list.css"`;
+  writeFileSync(
+    join(dir, "site.tsx"),
+    `export default {
+  inlineStyles: false,
+  visitor: null, pages: [
+    { path: "/", meta: { title: "A" }, style: [${shared}], body: <p class="box">a</p> },
+    { path: "/b/", meta: { title: "B" }, style: [${shared}, "only-b.css"], body: <p class="box">b</p> },
+    { path: "/live/[id]/", meta: { title: "L" }, style: [${shared}], body: null, render: () => <p class="box">live</p> },
+  ],
+};\n`,
+  );
+  await publish(dir);
+  await using server = await start(dir, 0);
+  const origin = String(server.url).replace(/\/$/, "");
+  const linked = new Set<string>();
+  const sources = async (path: string) => {
+    const { html, css } = await fetchPageCss(origin, path);
+    const links = [...html.matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((match) => match[1]!);
+    for (const link of links) linked.add(link);
+    return { links, order: [...css.matchAll(/--from:\s*([\w-]+)/g)].map((match) => match[1]!) };
+  };
+  const home = await sources("/");
+  const other = await sources("/b/");
+  const live = await sources("/live/1/");
+  expect(home.order).toEqual(["base", "nav", "card", "list"]);
+  expect(live.order).toEqual(home.order);
+  expect(other.order).toEqual([...home.order, "only-b"]);
+  // base + nav, card + list, and the one that only /b/ has. A visitor going from page to page downloads nothing twice.
+  expect(home.links).toHaveLength(2);
+  expect(live.links).toEqual(home.links);
+  expect(other.links.slice(0, 2)).toEqual(home.links);
+  expect(other.links).toHaveLength(3);
+  const joined = readFileSync(join(dir, "dist", home.links[1]!), "utf8");
+  expect(joined.trimStart()).toStartWith("@import");
+  // The files they were made from are gone.
+  const built = [...new Bun.Glob("_bloodjet/*.css").scanSync({ cwd: join(dir, "dist") })].map((name) => `/${name}`);
+  expect(built.sort()).toEqual([...linked].sort());
+});
+
+test("the error pages a site doesn't write keep the root layout and its stylesheets", async () => {
+  const dir = makeDir("bj-rc-default-errors-");
+  mkdirSync(join(dir, "routes"));
+  writeFileSync(join(dir, "routes/shell.module.css"), ".shell { color: rgb(11, 22, 33); }\n");
+  writeFileSync(join(dir, "routes/plain.css"), ".site-name { color: rgb(44, 55, 66); }\n");
+  writeFileSync(
+    join(dir, "routes/layout.tsx"),
+    `import s from "./shell.module.css";
+import "./plain.css";
+export default ({ children }: any) => <div class={s.shell}><b class="site-name">Shop</b>{children}</div>;\n`,
+  );
+  writeFileSync(
+    join(dir, "routes/page.tsx"),
+    `export const meta = { title: "Home" };\nexport default () => <h1>Home</h1>;\n`,
+  );
+  await publish(dir);
+  for (const code of [401, 403, 404]) {
+    const html = readFileSync(join(dir, `dist/${code}.html`), "utf8");
+    const { css } = readPageCss(join(dir, "dist"), html);
+    expect(html).toContain('<b class="site-name">Shop</b>');
+    expect(hasColor(css, 11, 22, 33)).toBe(true);
+    expect(hasColor(css, 44, 55, 66)).toBe(true);
+  }
 });

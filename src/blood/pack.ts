@@ -1,6 +1,8 @@
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { crc32 } from "node:zlib";
+import { dockerIgnore, localFileDepCopies } from "../core/data-folder";
+import { writeErr } from "../core/terminal";
 import type { ResolvedConfig } from "../routing/rules";
 import { bloodVersion, resolveBloodBinary } from "./compiler";
 import { buildBloodTable, buildTrailer, TABLE_FOOTER_LEN } from "./table";
@@ -12,7 +14,6 @@ function throwIncomplete(kind: "binary" | "docker", reasons: readonly string[]):
   );
 }
 
-/** Pack a complete static Bloodjet site into one self-serving native executable. */
 export async function packBloodSite(
   rootDir: string,
   outPath: string,
@@ -25,7 +26,7 @@ export async function packBloodSite(
   const binary = await resolveBloodBinary(root, {
     staticLink: options?.staticLink,
     onCompile: () => {
-      if (!options?.json) console.error(`Compiling Blood ${bloodVersion} native engine (cached for future runs)...`);
+      if (!options?.json) writeErr(`Compiling Blood ${bloodVersion} native engine (cached for future runs)...`);
     },
   });
   const [stubBytes, tableFile] = await Promise.all([Bun.file(binary).bytes(), Bun.file(table.tablePath).bytes()]);
@@ -56,24 +57,23 @@ export async function packBloodSite(
   };
 }
 
-/** Emit a FROM scratch Dockerfile (and statically-linked server binary on Linux) for a complete static site. */
 export async function buildBloodDocker(
   rootDir: string,
   config: ResolvedConfig,
-  options?: { json?: boolean; port?: number; outDir?: string; baseImage?: string },
+  options?: { json?: boolean; port?: number },
 ) {
   const root = resolve(rootDir);
   const table = await buildBloodTable(root);
   if (!table.complete) throwIncomplete("docker", table.bunReasons);
 
-  const outDir = resolve(root, options?.outDir ?? ".bloodjet/docker");
-  const img = options?.baseImage ?? "oven/bun:1.5-slim";
+  const outDir = resolve(root, ".bloodjet/docker");
   const port = options?.port ?? 4381;
   const healthPath = `${config.basePath || ""}/_bloodjet/health`;
   const df = resolve(outDir, "Dockerfile");
   const di = resolve(outDir, "Dockerfile.dockerignore");
   const files = [df, di];
 
+  const fileDepCopies = await localFileDepCopies(root);
   await mkdir(outDir, { recursive: true });
   if (process.platform === "linux") {
     const packed = await packBloodSite(root, resolve(outDir, "server"), { json: options?.json, staticLink: true });
@@ -84,10 +84,11 @@ export async function buildBloodDocker(
       df,
       [
         `# syntax=docker/dockerfile:1`,
-        `FROM ${img} AS build`,
+        `FROM oven/bun:1.5-slim AS build`,
         `WORKDIR /app`,
         `RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git clang lld && rm -rf /var/lib/apt/lists/*`,
         `COPY package.json bun.lock* ./`,
+        ...fileDepCopies,
         `RUN bun install --frozen-lockfile`,
         `RUN bash node_modules/bloodjet/native/setup.sh /tmp/blood`,
         `COPY . .`,
@@ -103,10 +104,7 @@ export async function buildBloodDocker(
         ``,
       ].join("\n"),
     ),
-    Bun.write(
-      di,
-      `node_modules\n.git\n.DS_Store\n.env\n.env.*\n*.log\n.bloodjet*\n.vercel\ndist-binary\ntest\n${config.distDir}\n`,
-    ),
+    Bun.write(di, dockerIgnore(root, config.distDir)),
   ]);
   return { target: "docker" as const, outDir, files };
 }

@@ -1,23 +1,18 @@
-import { safeLocalPath } from "../core/ssrf";
+import type { FindPicture } from "../images/safe";
 import type { Site } from "../index";
-import { asList, inferTextDir } from "../seo/head";
+import { asList, inferTextDir } from "../core/http-utils";
+import { isOwnPath } from "../core/redirect";
 import type { OgContext } from "./og";
 
-function iconPath(root: string, icons: Site["meta"]) {
+function iconPath(find: FindPicture, icons: Site["meta"]) {
   for (const icon of [...asList(icons?.icons?.icon), ...asList(icons?.icons?.apple)]) {
     const url = typeof icon === "string" ? icon : icon.url;
-    if (!/^(?:\.\/|\/(?!\/)).+\.(?:png|jpe?g|webp)$/i.test(url)) continue;
-    const path = url.startsWith("/") ? "./public" + url : url;
-    try {
-      safeLocalPath(path, root);
-      return path;
-    } catch {
-      // A public URL can point to an asset supplied only at deploy time.
-    }
+    // A public URL can point to an asset supplied only at deploy time.
+    if (isOwnPath(url) && /\.(?:png|jpe?g|webp)$/i.test(url) && find(url)) return url;
   }
 }
 
-export function defaultOg(ctx: OgContext, site: Site, root: string, width: number, height: number) {
+export function defaultOg(ctx: OgContext, site: Site, find: FindPicture, width: number, height: number) {
   const { meta } = ctx;
   const og = meta.openGraph || {};
   const siteTitle = site.meta?.title;
@@ -34,7 +29,7 @@ export function defaultOg(ctx: OgContext, site: Site, root: string, width: numbe
     if (title.startsWith(before) && title.endsWith(after))
       title = title.slice(before.length, title.length - after.length) || title;
   }
-  const icon = iconPath(root, meta);
+  const icon = iconPath(find, meta);
   const rtl = (meta.dir ?? inferTextDir(meta.lang)) === "rtl";
   const unit = Math.min(width / 1200, height / 630);
   const px = (n: number) => Math.max(1, Math.round(n * unit)) + "px";

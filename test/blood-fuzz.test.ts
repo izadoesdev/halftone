@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import net from "node:net";
-import { bloodVersion } from "../src/blood/compiler";
 import { startBlood } from "../src/blood/start";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
+import { hasPinnedBlood } from "./_platform";
 
 let root: string;
 const write = (name: string, body: string) => Bun.write(`${root}/${name}`, body);
@@ -15,15 +15,6 @@ beforeEach(async () => {
   await mkdir(root, { recursive: true });
 });
 afterEach(() => rm(root, { force: true, recursive: true }));
-
-function hasPinnedBlood() {
-  const prebuilt = Bun.env.BLOODJET_BLOOD_BIN;
-  if (prebuilt && existsSync(prebuilt)) return true;
-  const bin = Bun.env.BLOODJET_BLOOD ?? Bun.which("blood");
-  if (!bin) return false;
-  const out = Bun.spawnSync([bin, "--version"], { stdout: "pipe", stderr: "pipe" });
-  return out.exitCode === 0 && out.stdout.toString().includes(`blood ${bloodVersion} `);
-}
 
 interface RawResp {
   status: number;
@@ -115,7 +106,7 @@ export const POST = async (req: Request) => Response.json({ m: "POST", body: awa
     await write(
       "site.tsx",
       `export default {
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: "<main><h1>Home</h1><p>${"alpha beta ".repeat(40)}</p></main>" },
           { path: "/work/", meta: { title: "Work" }, body: "<main><h1>Work</h1></main>" },
           { path: "/live/", meta: { title: "Live" }, render: () => "<main><h1>LiveOK</h1></main>" },
@@ -540,4 +531,325 @@ export const POST = async (req: Request) => Response.json({ m: "POST", body: awa
     });
   },
   90_000,
+);
+
+const PAGES = `[
+  { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1><p>{"alpha beta ".repeat(300)}</p></main> },
+  { path: "/work/", meta: { title: "Work" }, body: <main><h1>Work</h1><p>{"gamma delta ".repeat(100)}</p></main> },
+  { path: "/work/small/", meta: { title: "Small" }, body: <main>Small</main> },
+]`;
+
+/** Everything a request can bring that the two servers could read differently. Most requests get a few of them. */
+function randomRequests(seed: number, count: number, paths: string[], tags: string[], modified: string): string[] {
+  let state = seed;
+  const below = (limit: number) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor((state / 2 ** 32) * limit);
+  };
+  const pick = <T>(list: readonly T[]): T => list[below(list.length)]!;
+  const otherPaths = [
+    "/missing",
+    "/missing/",
+    "/%77ork/",
+    "/work/%2e/",
+    "/%ZZ",
+    "/a%2Fb",
+    "//work/",
+    "/work//",
+    "/caf%C3%A9/",
+    "/a%20b",
+    "/a%00",
+    "/a%2541",
+    "/a%zz",
+    "/a|b",
+    "/[a]",
+    "/a\\b",
+  ];
+  const encodings = [
+    "br",
+    "gzip",
+    "identity",
+    "gzip, deflate, br, zstd",
+    "gzip, br",
+    "br;q=0.3, gzip;q=0.8",
+    "*",
+    "*;q=0",
+    "BR",
+  ];
+  const oddEncodings = [
+    "identity;q=0",
+    "br;q=0, gzip;q=0, identity;q=0",
+    "deflate",
+    "",
+    ",",
+    "gzip;q=2",
+    "br ; q=0",
+    "br;q=0",
+  ];
+  const accepts = [
+    "*/*",
+    "text/html",
+    "text/markdown",
+    "text/markdown, text/html;q=0.9",
+    "text/html, text/markdown;q=0.5",
+  ];
+  const otherAccepts = [
+    "application/json",
+    "text/plain",
+    "text/*;q=0.5",
+    "image/png",
+    "text/html;q=0",
+    "text/markdown;q=x",
+    "",
+  ];
+  const hosts = [
+    "localhost",
+    "localhost",
+    "localhost:3000",
+    "a_b.example",
+    "EXAMPLE.com.",
+    "-a",
+    "a:",
+    "xn--caf-dma.fr:443",
+  ];
+  const badHosts = [
+    "a..b",
+    "foo:080",
+    "a".repeat(256),
+    "[::1]",
+    "[::1]:80",
+    "a b",
+    "",
+    ":80",
+    "a:b:c",
+    "a:99999",
+    "a/b",
+    "a@b",
+  ];
+  const dates = [modified, "Thu, 01 Jan 1970 00:00:00 GMT", "Fri, 31 Dec 2100 23:59:59 GMT", "yesterday", "0", ""];
+  const tagLists = () =>
+    pick([pick(tags), `W/${pick(tags)}`, `"x", ${pick(tags)}`, "*", '"x"', "x", "", `${pick(tags)}, "x"`]);
+  const ranges = [
+    "bytes=0-0",
+    "bytes=-5",
+    "bytes=3-",
+    "bytes=9-5",
+    "bytes=9999999-",
+    "bytes=-0",
+    "bytes=0-1,3-4",
+    "items=0-1",
+    "x",
+  ];
+  const headers: [name: string, value: () => string][] = [
+    ["Accept-Encoding", () => pick(encodings)],
+    ["Accept-Encoding", () => pick(below(2) ? encodings : oddEncodings)],
+    ["Accept", () => pick(below(2) ? accepts : otherAccepts)],
+    ["If-None-Match", tagLists],
+    ["If-Match", tagLists],
+    ["If-Modified-Since", () => pick(dates)],
+    ["If-Unmodified-Since", () => pick(dates)],
+    ["Range", () => pick(ranges)],
+    ["If-Range", () => pick([...tags, ...dates])],
+    ["X-Bloodjet-Build", () => "an-older-one"],
+    ["X-Bloodjet-Nav", () => "1"],
+    ["Sec-Purpose", () => "prefetch"],
+    ["Content-Length", () => "0"],
+  ];
+  return Array.from({ length: count }, () => {
+    const method = below(4) ? "GET" : pick(["HEAD", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]);
+    const path =
+      pick(below(8) ? paths : otherPaths) + pick(["", "", "", "?", "?a=1", "?a=%ZZ", "?b=/../", "?a=it's|{b}^[`100%"]);
+    const version = pick(["1.1", "1.1", "1.1", "1.0"]);
+    const lines = [`${method} ${path} HTTP/${version}`];
+    if (version === "1.1" || below(2)) lines.push(`Host: ${pick(below(10) ? hosts : badHosts)}`);
+    for (let left = below(4); left > 0; left--) {
+      const [name, value] = pick(headers);
+      lines.push(`${name}: ${value()}`);
+    }
+    return [...lines, "Connection: close", "", ""].join("\r\n");
+  });
+}
+
+test.skipIf(!hasPinnedBlood()).each([
+  ["files only", false, `csp: true, pages: ${PAGES}`, ""],
+  ["files under a base path", false, `basePath: "/app", pages: ${PAGES}`, "/app"],
+  [
+    "files without a slash at the end, and a page for 404",
+    false,
+    `trailingSlash: false, pages: [...${PAGES}, { path: "/404", meta: { title: "Lost" }, body: <main>Lost</main> }]`,
+    "",
+  ],
+  ["with Bun behind it", true, `csp: true, navigation: true, pages: ${PAGES}`, ""],
+])(
+  "Blood and Bun answer random requests the same: %s",
+  async (_name, needsBun, site, base) => {
+    await write("site.tsx", `export default { ${site} };`);
+    await write("public/data.txt", "0123456789abcdefghij");
+    await publish(root, { json: true });
+    using blood = await startBlood(root, 0);
+    using bun = await start(root, 0);
+
+    const pages = [
+      "/",
+      "",
+      "/work/",
+      "/work",
+      "/work/small/",
+      "/work/small",
+      "/work.md",
+      "/work/index.md",
+      "/index.md",
+    ];
+    const files = [
+      "/data.txt",
+      "/data.txt/",
+      "/404.html",
+      "/llms.txt",
+      "/robots.txt",
+      "/_bloodjet/health",
+      "/index.html",
+    ];
+    const paths = [...pages, ...files].map((path) => base + path || "/");
+    const tags = new Set<string>();
+    let modified = "";
+    for (const path of paths) {
+      for (const encoding of ["identity", "br", "gzip"]) {
+        const { headers } = await fetch(new URL(path, bun.url), { headers: { "Accept-Encoding": encoding } });
+        if (headers.has("etag")) tags.add(headers.get("etag")!);
+        modified = headers.get("last-modified") ?? modified;
+      }
+    }
+    const differences: string[] = [];
+    const policies = new Set<string>();
+    const compare = async (request: string) => {
+      const [ours, theirs] = await Promise.all(
+        [blood.url.port, bun.url.port].map((port) =>
+          sendRaw(Number(port), [Buffer.from(request, "latin1")], 0, 10_000),
+        ),
+      );
+      // The differences that docs/deploy.md names.
+      const path = request.split(/[ ?]/)[1]!;
+      const host = /^Host: (.*)\r$/m.exec(request)?.[1] ?? "";
+      const isRefused =
+        path.includes("/%2e") || path.includes("\\") || (host.startsWith("[") && !needsBun) || host.endsWith(":");
+      if (isRefused && ours!.status === 400) return;
+      const isPrefetch = request.includes("Sec-Purpose: prefetch");
+      if (isPrefetch && !needsBun && ours!.status >= 400 && theirs!.status === 425) return;
+      const conditions = Array.from(request.matchAll(/^If-[\w-]+/gm), ([name]) => name);
+      if (new Set(conditions).size < conditions.length && ours!.status === 200 && theirs!.status === 304) return;
+      // The page for a refused method there has no style, because it is made before the request has a CSP nonce.
+      if (path.endsWith("/_bloodjet/health") && ours!.status === 405 && theirs!.status === 405) return;
+      const policy = ours!.headers["content-security-policy"];
+      if (policy) policies.add(policy);
+      if (!needsBun) expect(policy ?? "").not.toContain("nonce-");
+      // Bun gives the page for a refused method a new nonce each time, and Blood allows its style by a hash.
+      const hasNonce = theirs!.headers["content-security-policy"]?.includes("nonce-");
+      for (const answer of hasNonce ? [ours!, theirs!] : []) {
+        delete answer.headers["content-security-policy"];
+        answer.body = Buffer.from(answer.body.toString("latin1").replace(/ nonce="[^"]*"/, ""), "latin1");
+      }
+      const parts = ({ status, headers, body }: RawResp) => {
+        // The answer to a HEAD request may leave the length out.
+        const { "content-length": length, ...others } = headers;
+        const isHead = request.startsWith("HEAD") && !theirs!.headers["content-length"];
+        return {
+          status: String(status),
+          body: body.toString("latin1"),
+          length: isHead || hasNonce ? "" : length,
+          ...others,
+        };
+      };
+      const [a, b] = [parts(ours!), parts(theirs!)] as Record<string, string | undefined>[];
+      const names = Object.keys({ ...a, ...b }).filter((name) => a![name] !== b![name]);
+      if (!names.length) return;
+      const lines = names.map((name) => `  ${name}: Blood ${a![name]?.slice(0, 300)} | Bun ${b![name]?.slice(0, 300)}`);
+      differences.push([request.trim().replace("\r\nConnection: close", ""), ...lines].join("\n"));
+    };
+    const requests = randomRequests(20_261_230, 1500, paths, [...tags], modified);
+    for (let at = 0; at < requests.length; at += 32) await Promise.all(requests.slice(at, at + 32).map(compare));
+    expect(differences.slice(0, 20).join("\n\n"), `${differences.length} of ${requests.length} differ`).toBe("");
+    expect(policies.size > 0).toBe(site.startsWith("csp: true"));
+  },
+  60_000,
+);
+
+/** The status of every answer in one connection, and the address that the site saw for each request. */
+const answersIn = ({ status, body }: RawResp) => {
+  const text = body.toString("latin1");
+  return {
+    // Bun says 505 to a first line that Blood calls malformed.
+    statuses: [
+      status === 505 ? 400 : status,
+      ...Array.from(text.matchAll(/HTTP\/1\.1 (\d{3}) /g), ([, code]) => Number(code)),
+    ],
+    addresses: Array.from(text.matchAll(/"address":("[^"]*")/g), ([, address]) => JSON.parse(address!) as string),
+  };
+};
+
+test.skipIf(!hasPinnedBlood())(
+  "an address with characters that browsers don't escape ends in the same place for Blood and Bun",
+  async () => {
+    await write("site.tsx", `export default { pages: ${PAGES} };`);
+    await write(
+      "api/echo.ts",
+      `const echo = ({ url }: Request) => Response.json({ address: url.slice(url.indexOf("/api")) });
+      export const GET = echo;
+      export const POST = async (req: Request) => (await req.text(), echo(req));`,
+    );
+    await publish(root, { json: true });
+    using blood = await startBlood(root, 0);
+    using bun = await start(root, 0);
+    const next = "GET /api/echo?next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    const head = "Host: localhost\r\n";
+    const odd = "a|b{c}^d`e[f]\\g%zz%4";
+    for (const [name, request, addresses] of [
+      ["in the query", `GET /api/echo?q=${odd} HTTP/1.1\r\n${head}\r\n`, [`/api/echo?q=${odd}`, "/api/echo?next"]],
+      ["at the very end", `GET /api/echo?q=100% HTTP/1.1\r\n${head}\r\n`, ["/api/echo?q=100%", "/api/echo?next"]],
+      ["of a page", `GET /work/?q=${odd} HTTP/1.1\r\n${head}\r\n`, ["/api/echo?next"]],
+      ["in the path", `GET /x|y HTTP/1.1\r\n${head}\r\n`, ["/api/echo?next"]],
+      [
+        "before a body that looks like a request",
+        `POST /api/echo?q=${odd} HTTP/1.1\r\n${head}Content-Length: ${next.length}\r\n\r\n${next}`,
+        [`/api/echo?q=${odd}`, "/api/echo?next"],
+      ],
+      ["with a second version", `GET /api/echo?q=| HTTP/1.1 HTTP/1.1\r\n${head}\r\n`, []],
+      ["with two lengths", `POST /api/echo?q=| HTTP/1.1\r\n${head}Content-Length: 0\r\nContent-Length: 9\r\n\r\n`, []],
+      ["with a bare line feed", `GET /api/echo?q=|\nX: y HTTP/1.1\r\n${head}\r\n`, []],
+    ] as const) {
+      const [ours, theirs] = await Promise.all(
+        [blood, bun].map(async ({ url }) => answersIn(await sendRaw(Number(url.port), [Buffer.from(request + next)]))),
+      );
+      expect(ours!.addresses, name).toEqual([...addresses]);
+      expect(ours, name).toEqual(theirs!);
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!hasPinnedBlood()).each([
+  ["files only", `pages: ${PAGES}`],
+  ["with Bun behind it", `navigation: true, pages: ${PAGES}`],
+])(
+  "what Blood's own parser refuses ends the connection and repeats nothing: %s",
+  async (_name, site) => {
+    await write("site.tsx", `export default { ${site} };`);
+    await publish(root, { json: true });
+    using blood = await startBlood(root, 0);
+    const next = "GET /work/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    for (const [address, host] of [
+      ['/?q="marker"', "localhost"],
+      ["/?q=<marker>", "localhost"],
+      ["/marker#marker", "localhost"],
+      ["/marker\u00e9|", "localhost"],
+      ["/marker x|", "localhost"],
+      ["/work/", "marker:"],
+    ]) {
+      const request = `GET ${address} HTTP/1.1\r\nHost: ${host}\r\n\r\n${next}`;
+      const refused = await sendRaw(Number(blood.url.port), [Buffer.from(request, "latin1")]);
+      expect([refused.status, refused.body.length, refused.timedOut], address).toEqual([400, 0, false]);
+      expect(Object.keys(refused.headers), address).not.toBeEmpty();
+      expect(JSON.stringify(refused.headers), address).not.toContain("marker");
+    }
+  },
+  30_000,
 );

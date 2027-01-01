@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { freePort, waitUntilReady } from "./security/helpers";
 import { publish } from "../src/build/build";
 import { isDraining, onShutdown } from "../src/server/public-server";
 import { start } from "../src/server/serve";
@@ -80,6 +82,26 @@ test.skipIf(skipIfNoUnixSignals("SIGTERM drain"))(
       return new Response(isDraining() ? "draining" : "ok", { status: isDraining() ? 503 : 200 });
     }`,
     );
+    await write(
+      "api/item.ts",
+      `import { onShutdown } from "bloodjet/server";
+    const closeDatabase = async () => {
+      const prev = await Bun.file("${root}/order.txt").text().catch(() => "");
+      await Bun.write("${root}/order.txt", prev + "opened-by-a-request\\n");
+    };
+    export function GET() {
+      onShutdown(closeDatabase);
+      return new Response("item");
+    }`,
+    );
+    await write(
+      "api/leak.ts",
+      `import { onShutdown } from "bloodjet/server";
+    export function GET() {
+      onShutdown(() => {});
+      return new Response("leak");
+    }`,
+    );
     await publish(root);
 
     const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
@@ -89,6 +111,8 @@ test.skipIf(skipIfNoUnixSignals("SIGTERM drain"))(
     });
     const base = await waitForUrl(proc);
     expect((await fetch(base + "/api/readyz")).status).toBe(200);
+    for (let i = 0; i < 150; i++) expect(await (await fetch(base + "/api/item")).text()).toBe("item");
+    for (let i = 0; i < 250; i++) await fetch(base + "/api/leak");
 
     const { curl, firstChunk } = await openExternalStream(base + "/api/stream");
     expect(firstChunk).toContain("data: hello");
@@ -102,7 +126,104 @@ test.skipIf(skipIfNoUnixSignals("SIGTERM drain"))(
     expect(code).toBe(0);
     expect(elapsed).toBeGreaterThanOrEqual(300);
     expect(elapsed).toBeLessThan(3000);
-    expect((await Bun.file(root + "/order.txt").text()).trim().split("\n")).toEqual(["hook-2", "hook-1", "site-hook"]);
+    expect((await Bun.file(root + "/order.txt").text()).trim().split("\n")).toEqual([
+      "opened-by-a-request",
+      "hook-2",
+      "hook-1",
+      "site-hook",
+    ]);
+    const warnings = (await Bun.readableStreamToText(proc.stderr)).match(/onShutdown\(\) holds/g);
+    expect(warnings).toHaveLength(1);
+  },
+  25_000,
+);
+
+test.skipIf(skipIfNoUnixSignals("SIGTERM with after()"))(
+  "SIGTERM waits for after() as long as SHUTDOWN_TIMEOUT_MS says, then logs how many functions it cut off",
+  async () => {
+    await write("site.tsx", 'export default { pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }] };');
+    await write(
+      "api/work.ts",
+      `import { after } from "bloodjet/server";
+    export function GET() {
+      after(async () => { await Bun.sleep(5500); await Bun.write("${root}/finished.txt", "yes"); });
+      after(() => Bun.sleep(60_000));
+      after(() => Bun.sleep(60_000));
+      after(() => {});
+      return new Response("accepted");
+    }`,
+    );
+    await publish(root);
+    const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
+      env: { ...process.env, SHUTDOWN_TIMEOUT_MS: "7000" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const base = await waitForUrl(proc);
+    expect(await (await fetch(base + "/api/work")).text()).toBe("accepted");
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(0);
+    expect(await Bun.file(root + "/finished.txt").exists()).toBe(true);
+    const log = await Bun.readableStreamToText(proc.stderr);
+    expect(log).toContain("2 after() function(s) had not finished");
+    expect(log).toContain("SHUTDOWN_TIMEOUT_MS");
+  },
+  25_000,
+);
+
+test.skipIf(skipIfNoUnixSignals("SIGTERM with visitors who left"))(
+  "SIGTERM waits for an action, a handler and their after() when the visitor has left, and logs what it cut off",
+  async () => {
+    const work = (name: string) => `
+      await Bun.write("${root}/${name}-began", "");
+      after(() => Bun.write("${root}/${name}-after", ""));
+      await Bun.sleep(1500);
+      await Bun.write("${root}/${name}-done", "");`;
+    await write(
+      "site.tsx",
+      `import { after } from "bloodjet/server";
+      export default { visitor: null, pages: [
+        { path: "/", render: () => <h1>H</h1>, action: async () => { ${work("action")} return { ok: true }; } },
+        { path: "/slow/", render: async () => { ${work("page")} return <h1>Slow</h1>; } },
+      ] };`,
+    );
+    await write(
+      "api/work.ts",
+      `import { after } from "bloodjet/server";\nexport async function PUT() { ${work("handler")} return new Response("ok"); }`,
+    );
+    await write(
+      "api/stuck.ts",
+      `export async function GET() { await Bun.write("${root}/stuck-began", ""); await new Promise(() => {}); }`,
+    );
+    await publish(root);
+    const stopWith = async (paths: Record<string, [string, RequestInit]>) => {
+      const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root, "--port", "0"], {
+        env: { ...process.env, SHUTDOWN_TIMEOUT_MS: "3000" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const base = await waitForUrl(proc);
+      const left = new AbortController();
+      for (const [name, [path, init]] of Object.entries(paths)) {
+        const headers = { Origin: base, "Sec-Fetch-Site": "same-origin" };
+        fetch(base + path, { ...init, headers, signal: left.signal }).catch(() => {});
+        while (!existsSync(`${root}/${name}-began`)) await Bun.sleep(5);
+      }
+      left.abort();
+      await Bun.sleep(50);
+      proc.kill("SIGTERM");
+      expect(await proc.exited).toBe(0);
+      return Bun.readableStreamToText(proc.stderr);
+    };
+    const log = await stopWith({
+      action: ["/", { method: "POST", body: new URLSearchParams({ a: "1" }) }],
+      page: ["/slow/", {}],
+      handler: ["/api/work", { method: "PUT" }],
+    });
+    for (const name of ["action", "page", "handler"])
+      for (const step of ["done", "after"]) expect(existsSync(`${root}/${name}-${step}`), `${name} ${step}`).toBeTrue();
+    expect(log).not.toContain("had not finished");
+    expect(await stopWith({ stuck: ["/api/stuck", {}] })).toContain("1 request(s) had not finished 3 s after");
   },
   25_000,
 );
@@ -163,7 +284,7 @@ test.skipIf(skipIfNoUnixSignals("SIGINT double-signal"))(
   25_000,
 );
 
-test("server.stop() followed by server.stop(true) escalates immediately and runs hooks once; two servers stay isolated", async () => {
+test("server.stop() followed by server.stop(true) escalates immediately and runs hooks once; two servers stay isolated and the last one closes what both use", async () => {
   const rootA = root + "/a";
   const rootB = root + "/b";
   for (const r of [rootA, rootB]) {
@@ -196,6 +317,9 @@ test("server.stop() followed by server.stop(true) escalates immediately and runs
   onShutdown(() => {
     ran.push("s2-a");
   }, s2);
+  onShutdown(() => {
+    ran.push("used by both");
+  });
 
   expect(isDraining(s1)).toBe(false);
   expect(isDraining(s2)).toBe(false);
@@ -220,7 +344,7 @@ test("server.stop() followed by server.stop(true) escalates immediately and runs
 
   await s2.stop(true);
   expect(isDraining(s2)).toBe(true);
-  expect(ran).toEqual(["s1-b", "s1-a", "s2-a"]);
+  expect(ran).toEqual(["s1-b", "s1-a", "used by both", "s2-a"]);
 });
 
 test.skipIf(skipIfNoUnixSignals("WORKERS SIGTERM drain"))(
@@ -278,6 +402,32 @@ test.skipIf(skipIfNoUnixSignals("WORKERS SIGTERM drain"))(
   25_000,
 );
 
+test.skipIf(process.platform !== "linux")(
+  "a stop signal while workers still start leaves none of them behind",
+  async () => {
+    await write(
+      "site.tsx",
+      `import { mkdirSync } from "node:fs";
+    // The first worker makes the folder. The other one finds it and takes its time.
+    try { mkdirSync(${JSON.stringify(root + "/first")}); } catch { await Bun.sleep(3000); }
+    export default { pages: [{ path: "/", meta: { title: "W" }, body: "ok" }] };`,
+    );
+    await publish(root);
+    await rmSafe(root + "/first");
+    const port = freePort();
+    const proc = Bun.spawn([process.execPath, import.meta.dir + "/../src/cli.ts", "start", root], {
+      env: { ...process.env, WORKERS: "2", PORT: String(port) },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    await waitUntilReady(proc, port, "/");
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(0);
+    await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
+  },
+  20_000,
+);
+
 test("WORKERS exits 1 when the port is taken or the site cannot start", async () => {
   await write(
     "site.tsx",
@@ -330,6 +480,99 @@ test.skipIf(skipIfNoUnixSignals("WORKERS main process killed"))(
         () => false,
       );
     while (await answers()) await Bun.sleep(20);
+  },
+  20_000,
+);
+
+test.each(["dev", "start"])(
+  "%s: an error from after(), the cache, realtime, uploads or a report is printed and can't control the terminal",
+  async (command) => {
+    // The server is given one of these by whoever wrote the message: a visitor, a database, a storage service.
+    const hostile = "\\x1b]0;owned\\x07\\x1b[2J postgres://root:hun\\x1b[0mter2@db/x";
+    using storage = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(
+          `<Error><Code>Broken</Code><Message>uploads ${JSON.parse(`"${hostile.replaceAll("\\x", "\\u00")}"`)}</Message></Error>`,
+          {
+            status: 500,
+          },
+        ),
+    });
+    await write(
+      "site.tsx",
+      `import { rt } from "./realtime";
+      export default { realtime: rt, pages: [{ path: "/", meta: { title: "H" }, body: <h1>H</h1> }] };`,
+    );
+    await write(
+      "realtime.ts",
+      `import { createRealtime } from "bloodjet/realtime";
+      export const fail = (where) => {
+        throw new Error(where + " ${hostile}", { cause: new Error("cause of " + where + " ${hostile}") });
+      };
+      const client = {
+        connect: async () => {},
+        subscribe: async () => {},
+        unsubscribe: async () => {},
+        send: async (command) => (command === "EVAL" ? "server 1-0" : []),
+        publish: async () => fail("redis"),
+        expire: async () => 1,
+        close() {},
+      };
+      const redis = { duplicate: async () => client };
+      export const rt = createRealtime();
+      rt.channel("room", { public: true, onJoin: () => fail("realtime") });
+      export const viaRedis = createRealtime({ redis }).channel("room", { public: true, history: 5 });`,
+    );
+    await write(
+      "api/fail.ts",
+      `import { after, cached } from "bloodjet/server";
+      import { reportError } from "bloodjet/observability";
+      import { s3Storage } from "bloodjet/uploads";
+      import { fail, viaRedis } from "../realtime";
+      const store = (broken) => ({ get() {}, set() {}, delete() {}, deleteByTag() {}, ...broken });
+      const read = cached("read", () => 1, { store: store({ get: () => fail("read") }) });
+      const save = cached("save", () => 1, { store: store({ set: () => fail("save") }) });
+      const tagged = cached("tagged", () => 1, { tags: ["a"], store: store({ getTagGens: () => fail("tagged") }) });
+      let loads = 0;
+      const refresh = cached("refresh", () => (loads++ ? fail("refresh") : 1), { ttl: 0.001, swr: 60 });
+      const uploads = s3Storage({ endpoint: "${storage.url}", bucket: "b", accessKeyId: "a", secretAccessKey: "s" });
+      export async function GET() {
+        after(() => fail("after"));
+        for (const load of [read, save, tagged, refresh]) await load();
+        await Bun.sleep(20);
+        await refresh();
+        await uploads.delete("photo.png");
+        await viaRedis.revoke({ userId: "ann" }).catch((error) => reportError(error));
+        try { fail("report"); } catch (error) { reportError(error); }
+        return new Response("done");
+      }`,
+    );
+    if (command === "start") await publish(root);
+    const port = await freePort();
+    const args = [import.meta.dir + "/../src/cli.ts", command, root, "--port", String(port)];
+    await using server = Bun.spawn([process.execPath, ...args], { stdout: "pipe", stderr: "pipe" });
+    const base = await waitForUrl(server);
+    expect(await (await fetch(base + "/api/fail")).text()).toBe("done");
+    const visitor = new WebSocket(base.replace("http", "ws") + "/_bloodjet/rt", {
+      headers: { origin: base },
+    } as unknown as string[]);
+    visitor.onopen = () => visitor.send(JSON.stringify({ t: "j", c: "room" }));
+
+    const sources = ["after", "read", "save", "tagged", "refresh", "uploads", "redis", "report", "realtime"];
+    const missing = () => sources.filter((source) => !log.includes(`${source}  postgres://root:hunter2@db/x`));
+    let log = "";
+    const decoder = new TextDecoder();
+    const giveUp = setTimeout(() => server.kill(), 8_000);
+    for await (const chunk of server.stderr) {
+      log += decoder.decode(chunk, { stream: true });
+      if (!missing().length) break;
+    }
+    clearTimeout(giveUp);
+    visitor.close();
+    expect(missing()).toEqual([]);
+    expect(log).toContain("Caused by: Error: cause of after  postgres://root:hunter2@db/x");
+    expect(log).not.toMatch(/[\x07\x1b]/);
   },
   20_000,
 );

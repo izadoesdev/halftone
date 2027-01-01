@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 /// <reference path="./assets.d.ts" />
+import { isOwnPath, safeLocation } from "./core/redirect";
 import { projectState } from "./core/project-state";
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
@@ -8,16 +9,26 @@ import type { DefinedEnv } from "./site/env";
 import {
   Deferred,
   IdScope,
+  LATE_PARTS_MARK,
   ISLAND_OUTSIDE_PAGE_ERROR,
   Islands,
+  outletsHeldBy,
+  PERSONAL_OUTSIDE_PAGE_ERROR,
   PersonalCtx,
   type DeferError,
+  type IslandExtra,
   type Mode,
-  type PersonalLoad,
+  LateSlot,
+  commentMark,
 } from "./core/internal";
-import { encodeProps } from "./core/props";
+import { encodeProps, type ClientRefResolver } from "./core/props";
+import type { ClientDep, IsLatePart } from "./core/constants";
 import type { ClientInfo } from "./core/request-scope";
-import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition, TrustProxyConfig } from "./routing/rules";
+import type { OnceStore } from "./core/atomic-store";
+import type { VisitorSource } from "./core/visitor";
+import type { TrustProxyConfig } from "./routing/proxy";
+import type { HeaderRule, RedirectRule, RewriteRule, RuleCondition } from "./routing/rules";
+import type { CspOptions } from "./site/load";
 
 import type { FeedItem, SiteFeedsConfig } from "./seo/feeds";
 import type { LlmsConfig } from "./seo/llms";
@@ -30,9 +41,9 @@ import type { DarkModeOption } from "./styles";
 import type { CacheStore } from "./core/cache-store";
 import type { ImageLayout } from "./images/optimize";
 import type { ImageLoader, ImageRouteOptions } from "./images/route";
-import type { RemotePattern } from "./core/ssrf";
 export type {
   ClientInfo,
+  CspOptions,
   HeaderRule,
   ImageLayout,
   ImageLoader,
@@ -41,7 +52,6 @@ export type {
   Metadata,
   PageSitemapConfig,
   RedirectRule,
-  RemotePattern,
   RewriteRule,
   RobotsConfig,
   RuleCondition,
@@ -51,7 +61,9 @@ export type {
   UserAgentDetectionConfig,
   WebManifest,
 };
-export { withMeta } from "./seo/head";
+export function withMeta<L extends Function>(layout: L, meta: Metadata): L & { meta: Metadata } {
+  return Object.assign(layout, { meta });
+}
 export type StyleInput = string | readonly string[];
 export function withStyle<L extends Function>(layout: L, style: StyleInput): L & { style: StyleInput } {
   return Object.assign(layout, { style });
@@ -64,6 +76,7 @@ export type {
   RouteSegment,
   SegmentKind,
 } from "./routing/route-match";
+export type { EndpointExports, LayoutExports, PageExports } from "./routing/route-types";
 
 declare global {
   /** Augmented automatically by `.bloodjet/routes.d.ts` when routes are generated. */
@@ -116,11 +129,16 @@ export interface Context<
 > {
   /** The incoming HTTP Request. */
   request: Request;
+  /** Original public request URL before any internal rewrite. */
+  publicUrl?: string;
   /** Decoded values for the [name], [[name]], [...name], and [[...name]] segments of the path. */
   params: ContextParams<Params>;
   /** Query string parameters as a plain object (repeated keys as string[]). */
   searchParams: Record<string, string | string[] | undefined>;
-  /** Changes are sent with the response. */
+  /**
+   * Changes are sent with the response. `set()` and `delete()` default to `HttpOnly`, `Secure` (except on a plain-http
+   * dev server), `SameSite=Lax` and `Path=/`. Pass `httpOnly: false` for a cookie that page scripts must read.
+   */
   cookies: Bun.CookieMap;
   /** Per-request values set by site middleware. */
   locals: Locals;
@@ -132,6 +150,16 @@ export interface Context<
   /** True when this request carries a verified draft preview cookie. */
   draft?: boolean;
 }
+
+/** What a `personal()` part knows of its visitor. Cookies can only be read, because the answer has started. */
+export interface PersonalContext extends Context {
+  /** Aborts when the visitor leaves. */
+  signal: AbortSignal;
+}
+
+/** What a page with `revalidate` knows. It is made once for all visitors, so there is no request. */
+export interface SharedContext<Params extends string | Record<string, unknown> = string, Result = unknown>
+  extends Pick<Context<Params, Result>, "params" | "searchParams" | "log" | "result"> {}
 
 /** Shared wrapper around a page's body. */
 export type Layout = ComponentType<{
@@ -165,14 +193,26 @@ export type Handler<
 > = (request: Request, context: Context<Params, unknown, Locals>) => Response | Promise<Response>;
 
 /** Runs around live pages and API endpoints. */
-export type Middleware = ((
+export type Middleware = (
   request: Request,
   context: { cookies: Bun.CookieMap; locals: Record<string, unknown>; client?: ClientInfo; log?: RequestLogger },
   next: () => Promise<Response>,
-) => Response | StatusSymbol | Promise<Response | StatusSymbol>) & { public?: boolean };
+) => Response | StatusSymbol | Promise<Response | StatusSymbol>;
 
 export type BodyAttrs = Record<string, string | boolean | undefined>;
-export type MiddlewareConfig = Middleware | { match?: readonly string[]; handle: Middleware };
+/** An address of the site, without anything of who asks. */
+export interface Address {
+  /** Without `basePath`, and decoded. */
+  path: string;
+  searchParams: Record<string, string | string[] | undefined>;
+}
+
+/**
+ * For which addresses middleware runs: those that start with one of these paths, or for which the function gives true.
+ * Every answer there is private. The function has to give the same for the same address each time.
+ */
+export type MiddlewareMatch = string | readonly string[] | ((address: Address) => boolean);
+export type MiddlewareConfig = Middleware | { match?: MiddlewareMatch; handle: Middleware };
 
 /** A live page that also sets its own metadata, status or headers. */
 export interface View {
@@ -185,40 +225,15 @@ export interface View {
 }
 
 /** Send the browser elsewhere. The default turns a form post into a GET. */
-function isSafeRedirect(loc: string): boolean {
-  if (typeof loc !== "string" || !loc || /[\x00-\x1f\x7f]|%0[0ad]/i.test(loc)) return false;
-  if (/^(?:\/\/|\/?\\)/.test(loc)) return false;
-  if (/^https?:\/\//i.test(loc)) {
-    const u = URL.parse(loc);
-    return !!u && /^https?:$/.test(u.protocol) && !u.username && !u.password;
-  }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(loc) || !loc.startsWith("/")) return false;
-  const path = loc.split(/[?#]/, 1)[0];
-  if (path.includes("\\")) return false;
-  try {
-    const dec = decodeURIComponent(path);
-    return !/[\x00-\x1f\x7f]|\\/.test(dec) && !dec.startsWith("//");
-  } catch {
-    return false;
-  }
-}
-
 export function redirect<const T extends string>(
   location: CheckedHref<T>,
   status: 301 | 302 | 303 | 307 | 308 = 303,
   headers?: HeadersInit,
 ) {
-  if (!isSafeRedirect(location)) throw new Error(`Unsafe redirect location: "${location}"`);
-  let loc: string = location;
-  if (/[^\x21-\x7e]/.test(loc)) {
-    if (/^https?:\/\//i.test(loc)) loc = new URL(loc).href;
-    else {
-      const u = new URL(loc, "http://bloodjet.invalid");
-      loc = u.pathname + u.search + u.hash;
-    }
-  }
+  const target = safeLocation(location);
+  if (!target) throw new Error(`Unsafe redirect location: "${location}"`);
   const out = new Headers(headers);
-  out.set("Location", loc);
+  out.set("Location", target);
   if (!out.has("Cache-Control")) out.set("Cache-Control", "no-store");
   if (!out.has("X-Content-Type-Options")) out.set("X-Content-Type-Options", "nosniff");
   if (!out.has("Referrer-Policy")) out.set("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -227,10 +242,10 @@ export function redirect<const T extends string>(
 
 type Reply = ComponentChildren | View | Response | StatusSymbol;
 
-export interface Page {
+/** Everything about a page but what knows who asks for it. */
+export interface PageBase {
   /** Use [name] for a dynamic segment, [...name] for a catch-all, or [[...name]] for an optional catch-all. */
   path: string;
-  meta?: Metadata;
   sitemap?: false | PageSitemapConfig;
   /** Loaded after site, layout, and component styles, only on this route. */
   style?: StyleInput;
@@ -243,12 +258,8 @@ export interface Page {
   layout?: Layout | readonly Layout[] | false;
   /** Static HTML, also the fallback for a live route (optional on live pages). */
   body?: ComponentChildren;
-  /** Server rendering on Bun, private to each request unless revalidate is set. */
-  render?(context: Context): Reply | Promise<Reply>;
   /** Handle a form posted to this page. Return data to render it, or nothing to reload the page. */
   action?(request: Request, context: Context): unknown;
-  /** Share one rendered page between visitors and refresh it in the background after this many seconds. */
-  revalidate?: number;
   /** Extra stale-while-revalidate window in seconds after revalidate (default max(revalidate, 86400)). */
   swr?: number;
   /** Cache tags attached to this shared page for revalidateTag() and CDN Cache-Tag. */
@@ -271,12 +282,41 @@ export interface Page {
   og?: false | OgRenderer | OgPageConfig;
 }
 
+/** A static page, or one that is rendered on Bun for each request. */
+export interface PrivatePage extends PageBase {
+  meta?: Metadata | ((context: Context) => Metadata | Promise<Metadata>);
+  render?(context: Context): Reply | Promise<Reply>;
+  revalidate?: undefined;
+}
+
+/** Fits a page that names its parameters, such as `SharedContext<"/shop/[id]/">`. */
+type AnySharedContext = Omit<SharedContext, "params" | "result"> & { params: any; result?: any };
+
+/** One rendered page for all visitors. */
+export interface SharedPage extends PageBase {
+  meta?: Metadata | ((context: AnySharedContext) => Metadata | Promise<Metadata>);
+  /** Not a method: TypeScript would let a method ask for a whole `Context`, with a request that isn't there. */
+  render: (context: AnySharedContext) => Reply | Promise<Reply>;
+  /** Refresh the page in the background after this many seconds. */
+  revalidate: number;
+}
+
+export type Page = PrivatePage | SharedPage;
+
 /** Opt-in realtime hub returned by createRealtime() from "bloodjet/realtime". */
 export interface RealtimeServer {
   readonly path: string;
+  /** Set when `auth` or an `authorize` decides who may join. */
+  readonly asksWho?: boolean;
+  /** Used where the site names none. */
+  readonly allowedOrigins?: readonly string[];
   attach(server: Bun.Server<unknown>): void;
   detach?(server: Bun.Server<unknown>): void;
-  handle(request: Request, server: Bun.Server<unknown>): Response | undefined | Promise<Response | undefined>;
+  handle(
+    request: Request,
+    server: Bun.Server<unknown>,
+    originCtx?: { origin?: string; allowedOrigins?: readonly string[]; dev?: boolean },
+  ): Response | undefined | Promise<Response | undefined>;
   owns?(ws: Bun.ServerWebSocket<any>): boolean;
   websocket: Bun.WebSocketHandler<any>;
 }
@@ -317,7 +357,7 @@ export interface Site {
   inlineStyles?: boolean | number;
   /** Zero-flash dark mode (`true`, `"class"`, `"attribute"`, or config object). */
   darkMode?: DarkModeOption;
-  /** Byte budgets for initial page JS, Brotli initial transfer, and HTTP request bodies. */
+  /** Byte budgets for initial page JS, Brotli initial transfer, and HTTP request bodies (10 MB if you set none). */
   limits?: { js?: number; transfer?: number; body?: number };
   /** Generated file contents keyed by site-relative import path. */
   assets?: Record<string, string>;
@@ -333,14 +373,20 @@ export interface Site {
   layout?: Layout;
   /** Runs around pages (static and live), their .md twins, llms.txt, and API endpoints. Pass { match, handle } to scope to specific paths. */
   middleware?: MiddlewareConfig;
+  /**
+   * Who a visitor is: a `createSession()`, or a function that returns the same text for the same person, another one for
+   * anybody else, and null when nobody is signed in. `null` for a site where nobody signs in. It only tells visitors
+   * apart, so that no page or form of one reaches the next. It never lets anybody in.
+   */
+  visitor?: VisitorSource;
+  /** Content Security Policy applied to every response, with per-page hashes for static pages and nonces for live inline tags. Pass true for strict defaults or customize directives. */
+  csp?: boolean | CspOptions;
   /** Optional native observability (evlog, onError, health probes, client vitals). */
   observability?: boolean | ObservabilityConfig;
   /** Mount path prefix starting with "/" and without a trailing slash (e.g. "/app"). */
   basePath?: string;
   /** Prefix or absolute CDN origin for built assets (default "/_bloodjet/"). */
   assetPrefix?: string;
-  /** Build output directory relative to the project root (default "dist"). */
-  distDir?: string;
   /** Whether page routes end with a trailing slash (default true). */
   trailingSlash?: boolean;
   /** Additional origins trusted for cross-site mutations and the dev live-reload WebSocket. */
@@ -355,9 +401,14 @@ export interface Site {
   env?: DefinedEnv;
   /** Shared cache store for both revalidate pages and cached() data (defaults to bounded in-memory LRU). */
   cache?: CacheStore;
+  /**
+   * Where servers tell each other which forms ran, such as `redisAtomicStore(url)`. Only for more than one server:
+   * `WORKERS` shares that by itself.
+   */
+  forms?: { store: OnceStore };
   /** Opt-in realtime hub created with createRealtime() from "bloodjet/realtime". */
   realtime?: RealtimeServer;
-  /** Reverse proxy trust policy (off by default): hop count, header name, CIDRs, or { cidrs, header }. */
+  /** Reverse proxy trust policy (off by default): false or non-negative integer hop count (e.g. 1). */
   trustProxy?: TrustProxyConfig;
   /** On-demand remote image optimization (/_bloodjet/image) or external CDN loader. */
   images?: ImageRouteOptions;
@@ -377,7 +428,7 @@ type BaseImageProps = JSX.IntrinsicElements["img"] & {
   quality?: number;
 };
 type ImageProps =
-  | (BaseImageProps & { src: `./${string}` | `/${string}` })
+  | (BaseImageProps & { src: `/${string}` })
   | (BaseImageProps & {
       src: `http://${string}` | `https://${string}` | `//${string}`;
       width: number | string;
@@ -387,21 +438,33 @@ type ImageProps =
 /** Responsive image (local build-time or remote on-demand/CDN). Use priority for the LCP image. */
 export function Image({ src, alt, priority, widths, layout, placeholder, quality, ...props }: ImageProps) {
   if ((props as any).fill !== undefined) throw new Error('<Image>: use layout="full-width"');
-  const resolved: string = src[0] === "/" && src[1] !== "/" ? `./public${src}` : src;
-  const remote = !resolved.startsWith("./");
-  const attributes = {
+  const attributes: Record<string, unknown> = {
     ...props,
-    src: resolved,
+    src,
     alt,
     loading: priority ? "eager" : (props.loading ?? "lazy"),
     fetchpriority: priority ? "high" : props.fetchpriority,
-    "data-avif": remote ? undefined : "",
-    "data-remote": remote ? "" : undefined,
-    "data-widths": widths?.join(" "),
-    "data-layout": layout,
-    "data-placeholder": placeholder,
-    "data-quality": quality,
   };
+  // The bundler knows the first one, and leaves the other branch out of the browser files.
+  if ((process as { browser?: boolean }).browser || typeof window !== "undefined") {
+    attributes.decoding = props.decoding ?? (priority ? "auto" : "async");
+  } else {
+    let insideIsland = false;
+    try {
+      insideIsland = useContext(Islands) === "nested";
+    } catch {
+      // Allow direct Image(...) calls outside a Preact render context.
+    }
+    const remote = !isOwnPath(src.replace(/^\.(?=\/)/, ""));
+    Object.assign(attributes, {
+      "data-avif": remote || insideIsland ? undefined : "",
+      "data-remote": remote ? "" : undefined,
+      "data-widths": widths?.join(" "),
+      "data-layout": layout,
+      "data-placeholder": placeholder,
+      "data-quality": quality,
+    });
+  }
   return <img {...(attributes as JSX.IntrinsicElements["img"])} />;
 }
 
@@ -411,7 +474,8 @@ export function ImagePreload({
   width,
   widths,
   sizes,
-}: Pick<BaseImageProps & { src: `./${string}` }, "src" | "width" | "widths" | "sizes">) {
+}: Pick<BaseImageProps & { src: `/${string}` }, "src" | "width" | "widths" | "sizes">) {
+  if (!isOwnPath(src)) return null;
   return (
     <link
       rel="preload"
@@ -473,44 +537,67 @@ export function Defer(
   const start = useContext(Deferred);
   const islands = useContext(Islands);
   if (!start || typeof islands !== "function") throw new Error("Use Defer inside a page and outside islands");
-  return (
-    <div data-defer={start(children, error, context)} style="display:contents">
-      {start.streams ? fallback : null}
-    </div>
+  return <LateSlot id={start(children, error, context)}>{start.streams ? fallback : null}</LateSlot>;
+}
+
+const isAnswering = () =>
+  ["bloodjet.requestScopeStorage", "bloodjet.sharedWorkStorage", "bloodjet.sharedRenderStorage"].some((name) =>
+    (globalThis as Record<symbol, { getStore(): unknown } | undefined>)[Symbol.for(name)]?.getStore(),
   );
+
+/** The props of a part are kept with the page, so they have to come out of JSON as they went in. */
+function plainProps(name: string, props: object): object {
+  const kept: Record<string, unknown> = {};
+  for (const [prop, value] of Object.entries(props)) {
+    if (value === undefined) continue;
+    let copy: unknown;
+    try {
+      copy = JSON.parse(JSON.stringify(value));
+    } catch {}
+    if (!Bun.deepEquals(value, copy, true))
+      throw new TypeError(
+        `The personal part "${name}" got something else than plain JSON as "${prop}". Give it an id or other plain values, and load the rest in the part.`,
+      );
+    kept[prop] = copy;
+  }
+  return kept;
 }
 
 /**
- * Render visitor-specific content inside a cached (static or revalidate) or live page.
- * Never runs during static builds, shared cache refreshes, Markdown twins, or llms.txt generation.
- * Without fallback: streams in-order in the same response (0 B browser JS, 0 CLS, works without JS).
- * With fallback: flushes the cached shell + fallback immediately and streams the personal part in the same response.
+ * A part of a page that each visitor gets for themselves, also on a page that is the same for everybody. Call it at the
+ * top of a file: `const Cart = personal("cart", async ({ currency }, { cookies }) => …)`, and write `<Cart currency="EUR" />`
+ * in the page. The page is kept without the part. Each answer has it, and is private.
+ *
+ * Without `fallback` the page waits where the part goes, which needs no JavaScript. With one, the rest of the page and the
+ * fallback are there right away. The part never runs in a build, for Markdown or for llms.txt.
  */
-export function Personal(
-  {
-    children,
-    fallback,
-    error,
-  }: {
-    children: PersonalLoad;
-    fallback?: ComponentChildren;
-    error?: DeferError;
-  },
-  context: object = {},
-) {
-  const start = useContext(PersonalCtx);
-  const islands = useContext(Islands);
-  if (!start || typeof islands !== "function") {
-    throw new Error("Use Personal inside a page and outside islands");
-  }
-  const hasFallback = fallback !== undefined;
-  const [id, marker] = start(children, error, context, hasFallback);
-  if (!hasFallback) return h(Fragment, { key: marker, UNSTABLE_comment: marker } as never);
-  return (
-    <div data-defer={`p${id}`} style="display:contents">
-      {fallback}
-    </div>
-  );
+export function personal<Props extends object = {}>(
+  name: string,
+  load: (props: Props, context: PersonalContext) => ComponentChildren | Promise<ComponentChildren>,
+  { error }: { error?: DeferError } = {},
+): (props: Props & { fallback?: ComponentChildren }) => JSX.Element {
+  if (!name || typeof name !== "string" || typeof load !== "function")
+    throw new TypeError(
+      'personal() needs a name and a function: const Cart = personal("cart", async (props, context) => …)',
+    );
+  if (isAnswering())
+    throw new Error(`personal("${name}") must be at the top of a file, because every page that has the part needs it.`);
+  const { personalParts } = projectState();
+  if (personalParts.has(name)) throw new Error(`Two personal parts have the name "${name}". Each needs its own.`);
+  personalParts.set(name, { load, error });
+  return function PersonalPart({ fallback, ...props }) {
+    const start = useContext(PersonalCtx);
+    if (!start || typeof useContext(Islands) !== "function") throw new Error(PERSONAL_OUTSIDE_PAGE_ERROR);
+    const mark = start(name, plainProps(name, props));
+    if (fallback === undefined) return commentMark(mark);
+    return (
+      <>
+        {commentMark(mark)}
+        <PersonalCtx.Provider value={null}>{fallback}</PersonalCtx.Provider>
+        {commentMark(`${mark}/`)}
+      </>
+    );
+  };
 }
 
 function claimAsyncScope(component: unknown): string | undefined {
@@ -524,41 +611,135 @@ function claimAsyncScope(component: unknown): string | undefined {
   return undefined;
 }
 
+type ClientMeta = {
+  path: string;
+  exportName: string;
+  raw: ComponentType<Record<string, unknown>>;
+};
+const clientMetas = new WeakMap<Function, ClientMeta>();
+const enhanceWrappers = new WeakSet<Function>();
+
+function copyStaticProps(target: Function, source: Function) {
+  for (const key of Object.keys(source)) {
+    if (!(key in target)) {
+      try {
+        (target as unknown as Record<string, unknown>)[key] = (source as unknown as Record<string, unknown>)[key];
+      } catch {}
+    }
+  }
+  const dn = (source as { displayName?: string }).displayName;
+  if (dn) (target as { displayName?: string }).displayName = dn;
+}
+
 function interactive<P extends object>(
   Component: ComponentType<P>,
   path: string,
   mode: Mode,
   fallback?: ComponentChildren,
   owner?: string,
+  exportName?: string,
 ): ComponentType<P> {
-  if (typeof path !== "string") throw new TypeError("island() needs import.meta");
+  if (typeof path !== "string") throw new TypeError("Client module is missing its file path");
   if (!/^(?:load|visible|idle|only|enhance|media:.+)$/.test(String(mode)))
-    throw new TypeError(`Unknown hydration mode "${mode}" in ${path}`);
+    throw new TypeError(
+      `Invalid export const hydrate = ${JSON.stringify(mode)} in ${path}. Use "visible", "load", "idle", "only", or "media:(...)".`,
+    );
   if (mode !== "enhance" && Component.constructor?.name === "AsyncFunction") {
     const name = Component.name || "anonymous";
     throw new TypeError(
       `Async component "${name}" in ${path} cannot be an island. ` +
-        `Load async data in a server component, <Defer>, or <Personal> and pass serializable props.`,
+        `Load async data in a server component, <Defer>, or personal() and pass serializable props.`,
     );
   }
   const state = projectState();
   const slot = mode === "enhance" ? 0 : (state.ordinals.get(path) ?? 0);
   if (mode !== "enhance") state.ordinals.set(path, slot + 1);
-  const suffix = slot ? "#" + slot : "";
+  const suffix = exportName ? "#" + exportName : slot ? "#" + slot : "";
+  const depKey = mode + ":" + path + suffix;
   function Island(this: unknown, props: P) {
     const register = useContext(Islands);
     if (register === "nested" && mode !== "enhance") return <Component {...props} />;
     if (typeof register !== "function") throw new Error(ISLAND_OUTSIDE_PAGE_ERROR);
-    const { data, typed, value } = encodeProps(props, path);
-    const asyncScope = claimAsyncScope(this);
-    const [id, mask, propIdx, bagId] = register(path, mode, typed, Island, Component.name, suffix, data, asyncScope);
+    const depsFor = (register as { __bjDeps?: (k: string) => ClientDep[] }).__bjDeps;
+    const regRefKey = (register as { __bjRefKey?: (p: string, e: string) => string }).__bjRefKey;
+    const isLate = (register as { __bjLate?: IsLatePart }).__bjLate;
+    const eager = mode === "load" || mode === "only";
+    const deps = mode === "enhance" ? undefined : depsFor ? depsFor(depKey) : [];
+    const rawDeps: Record<string, unknown> = {};
+    const lateKeys = new Set<string>();
+    const resolveRef: ClientRefResolver | undefined =
+      mode === "enhance"
+        ? undefined
+        : (type) => {
+            const meta = clientMetas.get(type);
+            if (!meta) return null;
+            const refKey = regRefKey
+              ? regRefKey(meta.path, meta.exportName)
+              : Bun.hash(meta.path.replaceAll("\\", "/") + "#" + (meta.exportName || "default")).toString(36);
+            const list = deps!;
+            const late = !eager && Boolean(isLate?.(path, meta.path, meta.exportName));
+            if (!list.some((d) => d.key === refKey)) {
+              list.push({ key: refKey, path: meta.path, exportName: meta.exportName, ...(late ? { late } : {}) });
+            }
+            rawDeps[refKey] = meta.raw;
+            if (!late) return [refKey];
+            lateKeys.add(refKey);
+            return [refKey, 1];
+          };
+    const selfComp = this as { __v?: Record<string, unknown>; __n?: Record<string, unknown> } | undefined;
     const isEnhance = mode === "enhance";
+    const propsToEncode =
+      isEnhance && "children" in props
+        ? (() => {
+            const { children: _ch, ...rest } = props as Record<string, unknown>;
+            return rest;
+          })()
+        : props;
+    const [{ data, typed, hasVNodes, value }, outlets] = outletsHeldBy(() =>
+      encodeProps(
+        propsToEncode,
+        Component.name ? `<${Component.name}> (${path})` : path,
+        resolveRef,
+        { vnode: selfComp?.__v, context: selfComp?.__n },
+        rawDeps,
+      ),
+    );
+    const asyncScope = claimAsyncScope(this);
+    const place = (register as { __bjPlace?: string }).__bjPlace;
+    const key = selfComp?.__v?.key;
+    const extra: IslandExtra = {
+      ...(exportName ? { exportName } : {}),
+      ...(hasVNodes ? { deps: deps ?? [] } : {}),
+      ...(place ? { place } : {}),
+      ...(outlets.length ? { outlets } : {}),
+      ...(key != null ? { key } : {}),
+    };
+    const [id, mask, propIdx, bagId] = register(
+      path,
+      mode,
+      typed,
+      Island,
+      Component.name || exportName,
+      suffix,
+      data,
+      asyncScope,
+      extra,
+    );
     const isOnly = mode === "only";
-    const inner = isOnly ? (fallback ?? null) : <Component {...(value as P)} />;
+    const ssrProps = isEnhance ? props : (value as P);
+    const inner = isOnly ? (
+      typeof fallback === "function" ? (
+        h(fallback as ComponentType<P>, value as P)
+      ) : (
+        (fallback ?? null)
+      )
+    ) : (
+      <Component {...ssrProps} />
+    );
     if (isEnhance) {
       return (
         <Fragment>
-          <template data-e={id} data-props={data === "{}" ? undefined : data} />
+          <script type="bj" data-e={id} data-props={data === "{}" ? undefined : data} />
           <Islands.Provider
             value={{ __bjGuard: (register as { __bjGuard?: unknown }).__bjGuard, __bjEnhance: 1 } as never}
           >
@@ -571,16 +752,25 @@ function interactive<P extends object>(
     const startMarker = `$i:${id}:${propIdx}:${scope}:${bagId}`;
     return (
       <Fragment>
-        {h(Fragment, { key: "s", UNSTABLE_comment: startMarker } as never)}
+        {lateKeys.size > 0 && commentMark(LATE_PARTS_MARK + [...lateKeys].join(), "l")}
+        {commentMark(startMarker, "s")}
         <Islands.Provider value={isOnly ? null : "nested"}>
           {isOnly ? inner : <IdScope mask={mask}>{inner}</IdScope>}
         </Islands.Provider>
-        {h(Fragment, { key: "e", UNSTABLE_comment: "/$i" } as never)}
+        {commentMark("/$i", "e")}
       </Fragment>
     );
   }
   if (!process.browser) {
-    const entry = { path, mode, suffix, ref: Island, name: Component.name || undefined, ...(owner ? { owner } : {}) };
+    const entry = {
+      path,
+      mode,
+      suffix,
+      ref: Island,
+      name: Component.name || exportName || undefined,
+      ...(exportName ? { exportName } : {}),
+      ...(owner ? { owner } : {}),
+    };
     state.registeredClients.set(mode + ":" + path + suffix, entry);
     const list = state.islandRegistry.get(path) ?? [];
     const key = mode + ":" + suffix;
@@ -588,18 +778,117 @@ function interactive<P extends object>(
     if (prev >= 0) list[prev] = entry;
     else list.push(entry);
     state.islandRegistry.set(path, list);
+    clientMetas.set(Island, {
+      path,
+      exportName: exportName ?? "default",
+      raw: Component as ComponentType<Record<string, unknown>>,
+    });
   }
+  copyStaticProps(Island, Component);
   return Island;
 }
 
-/** Wrap an exported component (default or named) to hydrate just this component in the browser. */
-export function island<P extends object>(
-  meta: ImportMeta,
-  Component: ComponentType<P>,
-  when?: Hydration,
-  fallback?: ComponentChildren,
-) {
-  return process.browser ? Component : interactive(Component, meta?.path, when ?? "visible", fallback);
+const HYDRATE_RE = /^(?:load|visible|idle|only|media:.+)$/;
+
+/** @internal Auto-wrap component exports from "use client" files and statically-detected hook-calling npm packages. */
+export function __clientIsland<T>(
+  val: T,
+  path: string,
+  exportName: string,
+  hydrateMode?: unknown,
+  fallback?: unknown,
+): T {
+  if (hydrateMode !== undefined && (typeof hydrateMode !== "string" || !HYDRATE_RE.test(hydrateMode))) {
+    throw new TypeError(
+      `Invalid export const hydrate = ${JSON.stringify(hydrateMode)} in ${path}. Use "visible", "load", "idle", "only", or "media:(...)".`,
+    );
+  }
+  if (exportName === "hydrate" || process.browser || typeof val !== "function" || enhanceWrappers.has(val)) return val;
+  const fn = val as unknown as ComponentType<Record<string, unknown>> & { name?: string };
+  // Leave lowercase helpers, hooks, and factory functions (e.g. formatPrice, buttonVariants, createLucideIcon) untouched.
+  if (exportName !== "default") {
+    if (!/^[A-Z]/.test(exportName)) return val;
+  } else {
+    const comp = fn as Function & {
+      displayName?: string;
+      _forwarded?: boolean;
+      prototype?: { isReactComponent?: unknown };
+    };
+    const isCompatComp =
+      Boolean(comp._forwarded || comp.prototype?.isReactComponent) ||
+      (typeof comp.displayName === "string" && /^[A-Z]/.test(comp.displayName));
+    if (!isCompatComp && fn.name && fn.name !== "default" && !/^[A-Z]/.test(fn.name)) {
+      return val;
+    }
+  }
+  if (fn.constructor?.name === "AsyncFunction") {
+    const name = fn.name || exportName || "anonymous";
+    throw new TypeError(
+      `Async component "${name}" in ${path} cannot be an island. ` +
+        `Load async data in a server component, <Defer>, or personal() and pass serializable props.`,
+    );
+  }
+  const mode = (hydrateMode as Mode | undefined) ?? "visible";
+  const existing = clientMetas.get(fn);
+  const raw = existing ? existing.raw : fn;
+  return interactive(raw, path, mode, fallback as ComponentChildren, undefined, exportName) as unknown as T;
+}
+
+/** @internal Wrap a component that reaches a "use client" file through `export * from`. One that is already an island keeps its own file and hydrate mode. */
+export function __clientStar<T>(
+  val: T,
+  path: string,
+  exportName: string,
+  hydrateMode?: unknown,
+  fallback?: unknown,
+): T {
+  const isIsland = typeof val === "function" && clientMetas.has(val);
+  return isIsland ? val : __clientIsland(val, path, exportName, hydrateMode, fallback);
+}
+
+/** Island files among an exported value's own properties, such as `Card.Root` or `{ Root, Title }`. */
+function islandPathsIn(exported: unknown): string[] {
+  if (exported === null || (typeof exported !== "function" && typeof exported !== "object")) return [];
+  const paths: string[] = [];
+  for (const candidate of Object.values(exported)) {
+    const meta = typeof candidate === "function" ? clientMetas.get(candidate) : undefined;
+    if (meta) paths.push(meta.path);
+  }
+  return paths;
+}
+
+/** @internal Record a "use client" file, and fail loudly if its `export * from` re-exports components we couldn't name. */
+export function __clientModule(
+  rawMod: Record<string, unknown>,
+  path: string,
+  ownNames: readonly string[],
+  starNames: readonly string[],
+): void {
+  if (process.browser) return;
+  const { clientModules } = projectState();
+  const passedOn = new Set<string>();
+  clientModules.set(path, passedOn);
+  const own = new Set(ownNames);
+  const seen = new Set([...ownNames, ...starNames]);
+  const bad: string[] = [];
+  for (const key of Object.keys(rawMod)) {
+    const val = rawMod[key];
+    // __clientIsland makes this file's own named components islands of this file; any other island keeps its own file.
+    const becomesOwnIsland = own.has(key) && (key === "default" || /^[A-Z]/.test(key));
+    const meta = typeof val === "function" && !becomesOwnIsland ? clientMetas.get(val) : undefined;
+    if (meta) passedOn.add(meta.path);
+    for (const islandPath of islandPathsIn(val)) passedOn.add(islandPath);
+    if (seen.has(key) || key === "default" || !/^[A-Z]/.test(key)) continue;
+    if (typeof val !== "function") continue;
+    if (clientMetas.has(val) || enhanceWrappers.has(val)) continue;
+    bad.push(key);
+  }
+  if (bad.length) {
+    throw new Error(
+      `"${path}" re-exports component(s) ${bad.join(", ")} via \`export * from\` without wrapping them as client islands. ` +
+        `Use explicit \`export { ${bad.join(", ")} } from "./..."\` or add "use client" to the source file.`,
+    );
+  }
 }
 
 /** Render with Preact, then attach a default-exported (element, props) function without shipping Preact. */
@@ -608,5 +897,7 @@ export function enhance<P extends object>(meta: ImportMeta, Component: Component
   // Bundled servers (docker, binary, vercel) carry their client files' ids; the files themselves aren't shipped.
   const bundled = (meta as ImportMeta & { clients?: Record<string, string> }).clients?.[client];
   const target = bundled ?? (client.startsWith("/") ? client : Bun.resolveSync(client, meta.dir));
-  return interactive(Component, target, "enhance", undefined, meta.path);
+  const wrapped = interactive(Component, target, "enhance", undefined, meta.path);
+  enhanceWrappers.add(wrapped);
+  return wrapped;
 }

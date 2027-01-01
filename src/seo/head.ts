@@ -1,4 +1,7 @@
-import { hasDotTraversal } from "../routing/route-match";
+import { valueOrWarning } from "../core/value-warning";
+import { asList, inferTextDir } from "../core/http-utils";
+import { isOwnPath, safeLocation } from "../core/redirect";
+import { hasDotTraversal, normalizeNfc } from "../routing/route-match";
 import type { ResolvedConfig } from "../routing/rules";
 import {
   breadcrumbsFromPath,
@@ -8,6 +11,7 @@ import {
   type BreadcrumbsFromPathOptions,
   type JsonLdNode,
 } from "./structured-data";
+import { trimEndSlashes } from "../core/slashes";
 
 export type TitleConfig = string | { default?: string; template?: string; absolute?: string };
 export type RobotsDirectives = {
@@ -114,32 +118,16 @@ export interface ResolvedMetadata {
   themeColor?: ThemeColorEntry[];
   verification?: VerificationMeta;
   jsonLd?: JsonLdNode[];
+  /** Whoever the site itself says it is by: the organization or person in `Site.meta`. */
+  publisher?: JsonLdNode;
   breadcrumbs: boolean | BreadcrumbsFromPathOptions;
 }
 
-export const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
-const RTL_LANG_RE = /^(?:ar|he|iw|fa|ur|dv|ckb|ps|yi|syr|nqo|sd|ug|ks)(?:[-_]|$)/i;
-const RTL_SCRIPT_RE = /^(?:Arab|Hebr|Syrc|Thaa|Nkoo|Adlm|Rohg)$/i;
-const SCRIPT_TAG_RE = /[-_][a-z]{4}(?:[-_]|$)/i;
-
-/** Infer "rtl" for RTL languages and scripts (e.g. "ar", "he-IL", "az-Arab"), otherwise undefined. */
-export function inferTextDir(lang: string): "rtl" | undefined {
-  if (!lang) return undefined;
-  if (!SCRIPT_TAG_RE.test(lang) && RTL_LANG_RE.test(lang)) return "rtl";
-  try {
-    const script = new Intl.Locale(lang.replaceAll("_", "-")).maximize().script;
-    if (script && RTL_SCRIPT_RE.test(script)) return "rtl";
-  } catch {
-    // Invalid BCP-47 tag: leave direction unset.
-  }
-  return undefined;
-}
-
-export const asList = <T>(v: T | readonly T[] | undefined): T[] =>
-  v === undefined ? [] : Array.isArray(v) ? [...v] : [v as T];
+export const CHARSET = '<meta charset="utf-8"/>';
 const esc = (v: string) => (v ? Bun.escapeHTML(v) : "");
-const metaUrl = (raw: string, field: string, origin?: string, allowLocal?: boolean) =>
-  resolveMetaUrl(raw, origin, { allowLocal, field });
+const metaUrl = (raw: string, field: string, origin?: string) => resolveMetaUrl(raw, origin, field);
+/** The address in a tag, or undefined and a warning for one from data that can't be used. */
+type TagUrl = (raw: string, field: string) => string | undefined;
 const linkTag = (rel: string, href: string, extra = "") => `<link rel="${rel}"${extra} href="${esc(href)}"/>`;
 const mTag = (attr: "name" | "property", key: string, val: string) =>
   `<meta ${attr}="${esc(key)}" content="${esc(val)}"/>`;
@@ -159,21 +147,14 @@ export function isPreviewDeployment(site: { preview?: boolean }): boolean {
   );
 }
 
-export function resolveMetaUrl(raw: string, origin?: string, opts?: { allowLocal?: boolean; field?: string }): string {
-  const v = raw.trim();
-  const fail = (msg: string): never => {
-    throw new Error(`${msg}${opts?.field ? ` (${opts.field})` : ""}: "${raw}"`);
-  };
-  if (!v || CONTROL_CHARS.test(v)) fail("Invalid metadata URL");
-  if (v.startsWith("./")) return opts?.allowLocal ? v : fail('Local "./" path not allowed in metadata');
-  if (v.startsWith("//") || v.startsWith("/\\") || v.startsWith("\\")) fail("Unsafe protocol-relative URL in metadata");
-  if (v.startsWith("/")) {
-    if (!origin) return v;
-    const u = URL.parse(v, origin);
-    return u && /^https?:$/.test(u.protocol) ? u.href : fail("Invalid metadata URL");
-  }
-  const u = URL.parse(v);
-  return u && /^https?:$/.test(u.protocol) ? u.href : fail("Metadata URL must use http(s)");
+export function resolveMetaUrl(raw: string, origin?: string, field?: string): string {
+  const address = String(raw ?? "").trim();
+  const path = address.startsWith("/") ? address.split(/[?#]/, 1)[0]! : "";
+  const url = safeLocation(normalizeNfc(path) + address.slice(path.length), origin);
+  if (url) return url;
+  const where = field ? ` (${field})` : "";
+  const advice = address.startsWith("./") ? ". Import the file and use what you imported" : "";
+  throw new Error(`An address in metadata starts with "/", http:// or https://${where}, not: "${raw}"${advice}`);
 }
 
 function formatRobots(d: Omit<RobotsDirectives, "googleBot">): string | undefined {
@@ -187,6 +168,22 @@ function formatRobots(d: Omit<RobotsDirectives, "googleBot">): string | undefine
   if (d.maxVideoPreview !== undefined) t.push(`max-video-preview:${Math.trunc(d.maxVideoPreview)}`);
   if (d.unavailableAfter) t.push(`unavailable_after:${d.unavailableAfter}`);
   return t.length ? t.join(", ") : undefined;
+}
+
+const PUBLISHER_TYPES = ["Organization", "LocalBusiness", "Person"];
+const PUBLISHED_TYPES = ["WebSite", "Article", "BlogPosting", "NewsArticle", "TechArticle"];
+
+const isLdType = (node: JsonLdNode, types: readonly string[]) => types.some((type) => hasLdType([node], type));
+
+/** Separate items on a page only belong together for a search engine when one names the `@id` of the other. */
+function linkPublisher(nodes: JsonLdNode[], publisher: JsonLdNode, homeUrl: string): JsonLdNode[] {
+  // A page can replace the site's own item by giving another one the same `@id`.
+  if (!nodes.includes(publisher)) return nodes;
+  const id = publisher["@id"] ?? `${homeUrl}#publisher`;
+  return nodes.map((node) => {
+    if (node === publisher) return { ...node, "@id": id };
+    return isLdType(node, PUBLISHED_TYPES) && !node.publisher ? { ...node, publisher: { "@id": id } } : node;
+  });
 }
 
 function mergeJsonLd(cur: JsonLdNode[] | undefined, incoming: JsonLdNode | readonly JsonLdNode[]): JsonLdNode[] {
@@ -283,7 +280,7 @@ export function resolveMetadata(opts: {
   }
 
   const title =
-    absTitle ?? (expTitle !== undefined ? (tpl ? tpl.replace("%s", expTitle) : expTitle) : (defTitle ?? ""));
+    absTitle ?? (expTitle !== undefined ? (tpl ? tpl.replace("%s", () => expTitle) : expTitle) : (defTitle ?? ""));
   const normRobots = (v?: string | Omit<RobotsDirectives, "googleBot">) =>
     typeof v === "string" ? v : v ? formatRobots(v) : undefined;
   const robots = normRobots(robotsRaw);
@@ -306,6 +303,7 @@ export function resolveMetadata(opts: {
     themeColor,
     verification,
     jsonLd,
+    publisher: flattenLd(opts.layers[0]?.jsonLd).find((node) => isLdType(node, PUBLISHER_TYPES)),
     breadcrumbs: breadcrumbsOpt,
   };
 }
@@ -325,8 +323,8 @@ export function buildCanonicalUrl(pagePath: string, origin: string, config: Reso
             ? pagePath.endsWith("/")
               ? pagePath
               : pagePath + "/"
-            : pagePath.replace(/\/+$/, ""));
-  return new URL(full, origin).href;
+            : trimEndSlashes(pagePath));
+  return new URL(normalizeNfc(full), origin).href;
 }
 
 export const isNoindex = (r: ResolvedMetadata, errorPage: boolean, preview: boolean): boolean =>
@@ -347,13 +345,14 @@ export async function pickDefaultSocialImage(
   ) => Promise<{ url?: string; width: number; height: number } | undefined>,
 ): Promise<{ url: string; alt?: string } | undefined> {
   if (!bodyHtml.includes("<img")) return;
-  for (const m of bodyHtml.matchAll(/<img\b([^>]*)>/gi)) {
+  // The last ">" is optional, or each of many tags that nobody closed would be read to the end of the page.
+  for (const m of bodyHtml.matchAll(/<img\b([^>]*)>?/gi)) {
     const a: Record<string, string> = {};
-    for (const [, k, q1, q2, q3] of m[1].matchAll(/([a-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    for (const [, k, q1, q2, q3] of m[1].matchAll(/(?<![a-z-])([a-z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
       a[k.toLowerCase()] = q1 ?? q2 ?? q3 ?? "";
     }
     const raw = (a.src ?? "").trim();
-    if (!raw || raw.startsWith("//") || (!raw.startsWith("./") && !raw.startsWith("/"))) continue;
+    if (!isOwnPath(raw)) continue;
     let clean: string;
     try {
       clean = decodeURIComponent(raw.split(/[?#]/, 1)[0]);
@@ -361,7 +360,7 @@ export async function pickDefaultSocialImage(
       // Malformed percent-encoding in img src: skip candidate.
       continue;
     }
-    if (/[\\\0]/.test(clean) || hasDotTraversal(clean.replace(/^\.\//, "")) || !RASTER_EXT_RE.test(clean)) continue;
+    if (/[\\\0]/.test(clean) || hasDotTraversal(clean) || !RASTER_EXT_RE.test(clean)) continue;
     if (
       a["aria-hidden"] === "true" ||
       /^(?:presentation|none)$/.test(a.role ?? "") ||
@@ -391,6 +390,7 @@ function appendHeadLinks(
   r: ResolvedMetadata,
   canonicalHref: string | undefined,
   origin: string | undefined,
+  tagUrl: TagUrl,
   markdownAlternate: string | undefined,
   errorPage: boolean,
   preview: boolean,
@@ -410,8 +410,10 @@ function appendHeadLinks(
     ["hreflang", "languages", r.alternates?.languages],
     ["type", "types", r.alternates?.types],
   ] as const)
-    for (const [k, raw] of Object.entries(map ?? {}))
-      out.push(linkTag("alternate", metaUrl(raw, `alternates.${field}.${k}`, origin), ` ${attr}="${esc(k)}"`));
+    for (const [k, raw] of Object.entries(map ?? {})) {
+      const href = tagUrl(raw, `alternates.${field}.${k}`);
+      if (href) out.push(linkTag("alternate", href, ` ${attr}="${esc(k)}"`));
+    }
   if (r.icons) {
     for (const [entries, defRel] of [
       [r.icons.icon, "icon"],
@@ -422,7 +424,7 @@ function appendHeadLinks(
         const o = typeof e === "string" ? { url: e } : e;
         const attrs = [
           `rel="${esc(o.rel ?? defRel)}"`,
-          `href="${esc(metaUrl(o.url, "icons", undefined, true))}"`,
+          `href="${esc(metaUrl(o.url, "icons"))}"`,
           o.type && `type="${esc(o.type)}"`,
           o.sizes && `sizes="${esc(o.sizes)}"`,
           o.media && `media="${esc(o.media)}"`,
@@ -446,18 +448,25 @@ function appendSocialMeta(
   out: string[],
   r: ResolvedMetadata,
   canonicalHref: string | undefined,
-  origin: string | undefined,
+  tagUrl: TagUrl,
   defaultSocialImage: SocialImage | undefined,
 ) {
-  const ogImgs: SocialImage[] = [];
+  const usable = (images: OpenGraphMeta["images"], field: string) =>
+    asList(images).flatMap((image) => {
+      const { url: raw, ...rest } = typeof image === "string" ? { url: image } : (image ?? {});
+      // A row without a picture has null here.
+      const url = raw == null ? undefined : tagUrl(raw, field);
+      return url ? [{ ...rest, url }] : [];
+    });
+  let ogImgs: Exclude<SocialImage, string>[] = [];
   if (r.openGraph !== false) {
     const og = r.openGraph,
       ogTitle = og.title ?? r.title,
       ogDesc = og.description ?? r.description;
-    const ogUrl = og.url ? metaUrl(og.url, "openGraph.url", origin) : canonicalHref;
+    const ogUrl = og.url ? tagUrl(og.url, "openGraph.url") : canonicalHref;
     const ogType = og.type ?? "website";
-    ogImgs.push(...asList(og.images));
-    if (!ogImgs.length && defaultSocialImage) ogImgs.push(defaultSocialImage);
+    // An empty list says that the page has no picture.
+    ogImgs = usable(og.images === undefined ? defaultSocialImage : og.images, "openGraph.images");
     if (ogTitle || ogDesc || ogUrl || ogImgs.length || og.siteName) {
       pushMetaTags(out, "property", [
         ["og:title", ogTitle],
@@ -468,10 +477,9 @@ function appendSocialMeta(
         ["og:locale", og.locale],
         ["og:locale:alternate", og.alternateLocale],
       ]);
-      for (const img of ogImgs) {
-        const o = typeof img === "string" ? { url: img } : img;
+      for (const o of ogImgs) {
         pushMetaTags(out, "property", [
-          ["og:image", metaUrl(o.url, "openGraph.images", origin, true)],
+          ["og:image", o.url],
           ["og:image:width", o.width ? String(o.width) : undefined],
           ["og:image:height", o.height ? String(o.height) : undefined],
           ["og:image:alt", o.alt],
@@ -491,7 +499,7 @@ function appendSocialMeta(
   }
   if (r.twitter !== false && (r.twitter !== undefined || ogImgs.length > 0)) {
     const tw = r.twitter ?? {},
-      twImgs = asList(tw.images),
+      twImgs = usable(tw.images, "twitter.images"),
       og = r.openGraph || undefined;
     pushMetaTags(out, "name", [
       ["twitter:card", tw.card ?? (twImgs.length || ogImgs.length ? "summary_large_image" : "summary")],
@@ -500,10 +508,9 @@ function appendSocialMeta(
       ["twitter:site", tw.site],
       ["twitter:creator", tw.creator],
     ]);
-    for (const img of twImgs) {
-      const o = typeof img === "string" ? { url: img } : img;
+    for (const o of twImgs) {
       pushMetaTags(out, "name", [
-        ["twitter:image", metaUrl(o.url, "twitter.images", origin, true)],
+        ["twitter:image", o.url],
         ["twitter:image:alt", o.alt],
       ]);
     }
@@ -550,7 +557,9 @@ function appendAutoJsonLd(
         ),
       );
   }
-  const body = nodes.length ? serializeJsonLd(nodes) : "";
+  const linked =
+    r.publisher && origin ? linkPublisher(nodes, r.publisher, buildCanonicalUrl("/", origin, config)) : nodes;
+  const body = linked.length ? serializeJsonLd(linked) : "";
   if (body) out.push(`<script type="application/ld+json">${body}</script>`);
 }
 
@@ -579,7 +588,7 @@ export function renderSeoHead(opts: {
     exactSlash,
   } = opts;
   const dirAttr = r.dir === "ltr" || r.dir === "rtl" || r.dir === "auto" ? ` dir="${r.dir}"` : "";
-  const out = [`<!doctype html><html lang="${esc(r.lang)}"${dirAttr}><head><meta charset="utf-8"/>`];
+  const out = [`<!doctype html><html lang="${esc(r.lang)}"${dirAttr}><head>${CHARSET}`];
 
   if (r.viewport !== false) out.push(mTag("name", "viewport", r.viewport));
   out.push(`<title>${esc(r.title)}</title>`);
@@ -589,17 +598,19 @@ export function renderSeoHead(opts: {
     ["robots", robots],
     ["googlebot", !preview ? r.googleBot : undefined],
   ]);
+  const tagUrl: TagUrl = (raw, field) =>
+    valueOrWarning(`Page ${pagePath}`, () => metaUrl(raw, field, origin), "The tag is left out.");
   const canonicalHref =
     !errorPage && r.canonical !== false
       ? typeof r.canonical === "string"
-        ? metaUrl(r.canonical, "canonical", origin)
+        ? tagUrl(r.canonical, "canonical")
         : origin
           ? buildCanonicalUrl(pagePath, origin, config, exactSlash)
           : undefined
       : undefined;
 
-  appendHeadLinks(out, r, canonicalHref, origin, markdownAlternate, errorPage, preview);
-  if (!errorPage) appendSocialMeta(out, r, canonicalHref, origin, defaultSocialImage);
+  appendHeadLinks(out, r, canonicalHref, origin, tagUrl, markdownAlternate, errorPage, preview);
+  if (!errorPage) appendSocialMeta(out, r, canonicalHref, tagUrl, defaultSocialImage);
   appendAutoJsonLd(out, r, pagePath, canonicalHref, origin, config, errorPage, hasPagePath);
   return out.join("");
 }

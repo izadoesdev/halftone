@@ -1,4 +1,13 @@
-import { apply, compareIds, refreshEl } from "./realtime-dom.client";
+import {
+  fitsLive,
+  isFromBefore,
+  keepForOneVisitor,
+  liveAddress,
+  loadAfterRevoke,
+  visitorChanged,
+} from "../client/visitor";
+import { documentMark } from "../core/document-mark";
+import { compareIds, type LiveProps, showText } from "./realtime-text.client";
 
 export type ConnectionStatus = "connecting" | "open" | "reconnecting" | "closed";
 
@@ -30,32 +39,20 @@ type Subscription = {
   handlers: JoinHandlers<never>[];
   lastId?: string;
   rewind?: number;
-};
-
-type MountProps = {
-  u: string;
-  c: string;
-  m: string;
-  n?: number;
-  w?: number;
-  l: string;
+  /** How often in a row the server couldn't say whether this visitor may join. */
+  failures?: number;
 };
 
 type ServerFrame = {
   t?: string;
   hb?: number;
+  /** For whom the server let this connection in, unless everybody may come. */
+  v?: string;
   c?: string;
   id?: string;
   d?: unknown;
-  r?: boolean;
+  r?: number;
   code?: string;
-};
-
-type BrowserGlobal = {
-  location?: Location;
-  document?: Document;
-  addEventListener?: (type: string, fn: () => void) => void;
-  removeEventListener?: (type: string, fn: () => void) => void;
 };
 
 function emit(
@@ -65,29 +62,45 @@ function emit(
   arg2?: unknown,
 ) {
   for (const handler of sub.handlers) {
-    (handler[key] as ((a?: unknown, b?: unknown) => void) | undefined)?.(arg1, arg2);
+    try {
+      (handler[key] as ((a?: unknown, b?: unknown) => void) | undefined)?.(arg1, arg2);
+    } catch (error) {
+      // What one part of the page can't read must not keep it from the others.
+      reportError(error);
+    }
   }
 }
 
-const now = () => performance.now();
+let hasExplained = false;
+/** Only in dev, and once. */
+function explainNotSent({ handlers }: Subscription) {
+  if (hasExplained || handlers.some((handler) => handler.onError)) return;
+  hasExplained = true;
+  console.warn(
+    '[bloodjet/realtime] A message was not sent, because the connection wasn\'t open, or because the channel doesn\'t let whoever wrote it in. Send your first message when `onStatus` of connect() says "open", and pass `onError` to join() to hear "not_sent" yourself.',
+  );
+}
 
-/** Connect to Bloodjet realtime with replay, rewind, jittered reconnect, status, and sleep probe. */
+function fail(sub: Subscription, code?: string) {
+  emit(sub, "onError", code);
+  if (process.env.BLOODJET_DEV === "true" && code === "not_sent") explainNotSent(sub);
+}
+
 export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeClient {
   const fixedHeartbeat = opts?.heartbeatMs;
   const maxDelay = opts?.maxDelayMs ?? 30_000;
   const onStatus = opts?.onStatus;
   const subscriptions: Record<string, Subscription> = Object.create(null);
-  const queue: string[] = [];
-  const globalObj = globalThis as unknown as BrowserGlobal;
+  let isGreeted = false;
 
   let heartbeatMs = fixedHeartbeat ?? 25_000;
   let socket: WebSocket | undefined;
   let closed = false;
   let attempts = 0;
-  let lastSeen = now();
-  let heartbeatTimer: ReturnType<typeof setInterval> | 0 = 0;
+  let lastSeen = Date.now();
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let pongTimer: ReturnType<typeof setTimeout> | 0 = 0;
-  let reconnectTimer: ReturnType<typeof setTimeout> | 0 = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
   const isOpen = () => socket?.readyState === 1;
   const sendJson = (frame: unknown) => {
@@ -101,54 +114,52 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
       w: sub.lastId ? undefined : sub.rewind,
     });
   };
+  /** Longer after each failure, so that a server with trouble gets fewer questions, and not all of them at once. */
+  const randomWait = (failures: number) => Math.random() * Math.min(maxDelay, 500 << Math.min(failures, 6));
   const clearTimers = () => {
     clearTimeout(heartbeatTimer);
     clearTimeout(pongTimer);
     clearTimeout(reconnectTimer);
-    heartbeatTimer = 0;
     pongTimer = 0;
-    reconnectTimer = 0;
   };
   const armHeartbeat = () => {
     clearTimeout(heartbeatTimer);
     heartbeatTimer = setInterval(probe, heartbeatMs);
   };
   const probe = () => {
-    if (closed) return;
-    if (!socket || socket.readyState > 1) {
+    const { readyState } = socket!;
+    if (readyState > 1) {
       attempts = 0;
+      // Nobody listens to the end of the old connection any more once there is a new one.
+      if (readyState === 2) onStatus?.("reconnecting");
       open();
-    } else if (isOpen() && !pongTimer) {
-      socket.send("p");
+    } else if (readyState && !pongTimer) {
+      socket!.send("p");
       pongTimer = setTimeout(() => socket?.close(), 3_000);
     }
   };
 
   function open() {
     if (closed) return;
-    clearTimeout(reconnectTimer);
+    clearTimers();
+    isGreeted = false;
     if (!attempts) onStatus?.("connecting");
 
-    const wsUrl = globalObj.location
-      ? new URL(url, globalObj.location as unknown as string).href.replace(/^http/, "ws")
-      : url;
-    const current = (socket = new WebSocket(wsUrl));
+    const askedFor = documentMark();
+    const { href } = new URL(liveAddress(url), globalThis.location?.href);
+    const current = (socket = new WebSocket(href.replace(/^http/, "ws")));
 
     current.onopen = () => {
       attempts = 0;
-      lastSeen = now();
-      onStatus?.("open");
+      lastSeen = Date.now();
       for (const channel in subscriptions) {
         sendJoin(channel, subscriptions[channel]!);
-      }
-      while (queue.length && isOpen()) {
-        current.send(queue.shift()!);
       }
       armHeartbeat();
     };
 
     current.onmessage = ({ data }) => {
-      lastSeen = now();
+      lastSeen = Date.now();
       if (data === "q") {
         clearTimeout(pongTimer);
         pongTimer = 0;
@@ -168,22 +179,35 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
           heartbeatMs = message.hb!;
           armHeartbeat();
         }
+        if (isFromBefore(askedFor, message.v)) {
+          current.close();
+          return open();
+        }
+        if (!fitsLive(message.v)) return end();
+        isGreeted = true;
+        onStatus?.("open");
         return;
       }
 
+      // Too many messages at once: the server doesn't say of which channel.
+      if (message.t === "e" && !message.c)
+        for (const channel in subscriptions) emit(subscriptions[channel]!, "onError", message.code);
       const sub = subscriptions[message.c!];
       if (!sub) return;
 
       if (message.t === "m") {
+        // It is for whoever was here. The next connection says whether they still are, and brings what was missed.
+        if (visitorChanged()) return current.close();
         if (message.id) {
           if (sub.lastId && compareIds(message.id, sub.lastId) <= 0) return;
           sub.lastId = message.id;
         }
         emit(sub, "onMessage", message.d, message.id);
       } else if (message.t === "ok") {
+        sub.failures = 0;
         if (message.r) {
           sub.lastId = message.id;
-          emit(sub, "onResync");
+          setTimeout(emit, message.r, sub, "onResync");
         } else if (message.id && (!sub.lastId || compareIds(message.id, sub.lastId) > 0)) {
           sub.lastId = message.id;
         }
@@ -191,40 +215,50 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
         delete subscriptions[message.c!];
         emit(sub, "onRevoked");
       } else if (message.t === "e") {
-        emit(sub, "onError", message.code);
+        // Unless a new connection has asked already.
+        if (message.code === "join_failed")
+          setTimeout(
+            () => socket === current && subscriptions[message.c!] === sub && sendJoin(message.c!, sub),
+            randomWait((sub.failures = (sub.failures ?? 0) + 1)),
+          );
+        fail(sub, message.code);
       }
     };
 
     current.onclose = ({ code }) => {
+      if (socket !== current) return;
       clearTimers();
-      if (closed || socket !== current) return;
+      if (closed) return;
       if (code >= 4000 && code < 4100) {
-        closed = true;
-        onStatus?.("closed");
+        end();
         for (const channel in subscriptions) {
           emit(subscriptions[channel]!, "onRevoked");
         }
-        return;
+        return loadAfterRevoke();
       }
+      if (code === 4102) return fitsLive("") || end();
       onStatus?.("reconnecting");
-      const delay = Math.random() * Math.min(maxDelay, 500 << Math.min(attempts++, 6));
-      reconnectTimer = setTimeout(open, delay);
+      reconnectTimer = setTimeout(open, randomWait(attempts++));
     };
   }
 
-  const onVisible = () => {
-    if (!document.hidden) probe();
-  };
-  const onPageHide = () => client.close();
-  const bindListeners = (active: boolean) => {
-    const method = ((active ? "add" : "remove") + "EventListener") as "addEventListener" | "removeEventListener";
-    globalObj.document?.[method]("visibilitychange", onVisible);
-    globalObj[method]?.("online", probe);
-    globalObj[method]?.("pagehide", onPageHide);
-  };
-
-  bindListeners(true);
+  const watching = new AbortController();
+  const listen = (type: string, fn: () => void) => globalThis.addEventListener?.(type, fn, watching);
+  listen("visibilitychange", () => document.hidden || probe());
+  listen("online", probe);
+  // Back can show this page again as it was left. It is visible then, which opens a new connection.
+  listen("pagehide", () => socket?.close());
+  // `connect()` also runs outside of a browser.
+  if (globalThis.document) keepForOneVisitor();
   open();
+
+  function end() {
+    closed = true;
+    watching.abort();
+    clearTimers();
+    onStatus?.("closed");
+    socket?.close();
+  }
 
   const client: RealtimeClient = {
     join(channel, handlers) {
@@ -238,12 +272,10 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
       return {
         send(data) {
           const frame = JSON.stringify({ t: "m", c: channel, d: data });
-          if (isOpen() && now() - lastSeen <= heartbeatMs * 2) {
-            socket!.send(frame);
-          } else {
-            if (queue.length < 64) queue.push(frame);
-            if (isOpen()) socket!.close();
-          }
+          const isLost = Date.now() - lastSeen > heartbeatMs * 2;
+          if (isOpen() && isGreeted && !isLost && !visitorChanged()) return socket!.send(frame);
+          fail(sub, "not_sent");
+          if (isLost) socket?.close();
         },
         leave() {
           sub.handlers = sub.handlers.filter((item) => item !== entry);
@@ -254,13 +286,7 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
         },
       };
     },
-    close() {
-      closed = true;
-      clearTimers();
-      onStatus?.("closed");
-      bindListeners(false);
-      socket?.close();
-    },
+    close: end,
   };
 
   return client;
@@ -268,13 +294,10 @@ export function connect(url = "/_bloodjet/rt", opts?: ConnectOptions): RealtimeC
 
 const sharedClients: Record<string, RealtimeClient> = {};
 
-/** Auto-mounted by <Live> via Bloodjet enhance(). */
-export default function mount(el: HTMLElement, { u, c, m, n, w, l }: MountProps) {
-  const client = (sharedClients[u] ??= connect(u));
-  const handle = client.join(c, {
-    rewind: w,
-    onMessage: (data) => apply(el, m, n, data),
-    onResync: refreshEl(el, l),
-  });
+export default function mount(el: HTMLElement, props: LiveProps) {
+  // One that was closed for good never opens again, and the next page that comes in here may be let in.
+  const onStatus = (status: ConnectionStatus) => status === "closed" && delete sharedClients[props.u];
+  const client = (sharedClients[props.u] ??= connect(props.u, { onStatus }));
+  const handle = client.join(props.c, { rewind: props.w, onRevoked: loadAfterRevoke, ...showText(el, props) });
   return () => handle.leave();
 }

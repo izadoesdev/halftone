@@ -68,9 +68,12 @@ export function reportBrowser(input: string | BrowserReportOptions): () => void 
           body,
           keepalive: true,
           ...(sameOrigin && { headers: { "content-type": "application/json" } }),
-        }).catch(() => {
-          // Telemetry delivery is best-effort and must never cause unhandled rejections in the page.
-        });
+        })
+          // Unread, the answer would keep one of the few connections of the browser.
+          .then((res) => res.body?.cancel())
+          .catch(() => {
+            // Telemetry delivery is best-effort and must never cause unhandled rejections in the page.
+          });
       }
     } catch {
       // Telemetry serialization/beacon failure must never break page execution.
@@ -116,7 +119,6 @@ export function reportBrowser(input: string | BrowserReportOptions): () => void 
   }
 
   if (options.vitals !== false && typeof PerformanceObserver !== "undefined") {
-    const doc = document;
     const sent = new Set<VitalName>();
     const sessionId = `v1-${Date.now()}-${(Math.random() * 1e9) | 0}`;
     const interactions = new Map<number, number>();
@@ -125,7 +127,7 @@ export function reportBrowser(input: string | BrowserReportOptions): () => void 
     const hiddenEntry = getEntries("visibility-state").find(
       (entry) => entry.name === "hidden" && entry.startTime >= activationStart,
     );
-    let firstHiddenTime = hiddenEntry ? hiddenEntry.startTime : doc.visibilityState === "hidden" ? 0 : Infinity;
+    let firstHiddenTime = hiddenEntry ? hiddenEntry.startTime : document.visibilityState === "hidden" ? 0 : Infinity;
     let lcp = -1;
     let cls = 0;
     let clsWindow = 0;
@@ -223,10 +225,10 @@ export function reportBrowser(input: string | BrowserReportOptions): () => void 
       );
     }
     listen(
-      doc,
+      win,
       "visibilitychange",
       () => {
-        if (doc.visibilityState === "hidden") {
+        if (document.visibilityState === "hidden") {
           firstHiddenTime = Math.min(firstHiddenTime, perf.now());
           flush();
         }

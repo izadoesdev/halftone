@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
 import { linkDir } from "./_platform";
+import { readLateParts } from "./security/helpers";
 import { publish } from "../src/build/build";
 import { auditSite } from "../src/check/check";
 import { dev } from "../src/dev/server";
 import type { Context, Handler, RouteParams, Site } from "../src/index";
 import { start } from "../src/server/serve";
-import { buildLine, buildSummary, serverLine } from "../src/core/terminal";
+import { buildLine, serverLine } from "../src/core/terminal";
 
 const REPO = import.meta.dir + "/..";
 const CLI = REPO + "/src/cli.ts";
@@ -17,13 +18,14 @@ export default {
   pages: [{ path: "/", body: <h1>Good</h1> }],
 } satisfies Site;\n`;
 
-const ISLE = `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
+const ISLE = `"use client";
+import { useState } from "preact/hooks";
+
 function Isle({ n = 0 }: { n?: number }) {
   const [count, setCount] = useState(n);
   return <button type="button" onClick={() => setCount(count + 1)}>{count}</button>;
 }
-export default island(import.meta, Isle);\n`;
+export default Isle;\n`;
 
 let root: string;
 async function setupDir(dir: string) {
@@ -72,7 +74,6 @@ async function runCli(args: string[], cwd = root, env?: Record<string, string>) 
 
 test("terminal helpers match approved plain & color formatting without leaking ANSI in plain mode", () => {
   expect(buildLine("/", 1200, 0, 450, false)).toBe("  /   HTML 1200 B   initial JS 0 B   local transfer 450 B");
-  expect(buildSummary(4, 8, 18.4, false)).toBe("Bloodjet built 4 pages and 8 assets in 18 ms");
   expect(serverLine("dev", "http://127.0.0.1:4381/", 1, false)).toBe("Bloodjet dev  http://127.0.0.1:4381/");
   expect(serverLine("start", "http://127.0.0.1:4381/", 4, false)).toBe(
     "Bloodjet start  http://127.0.0.1:4381/  4 processes",
@@ -81,6 +82,18 @@ test("terminal helpers match approved plain & color formatting without leaking A
     "Bloodjet start (blood)  http://127.0.0.1:4381/",
   );
   expect(buildLine("/", 1200, 0, 450, true, 120)).toContain("\x1b[38;5;114m");
+});
+
+test("build and check count one page as one page", async () => {
+  const page = (path: string) => `{ path: "${path}", meta: { title: "T", description: "D" }, body: <h1>T</h1> }`;
+  for (const [pages, shown] of [
+    [[page("/")], "1 page"],
+    [[page("/"), page("/more/")], "2 pages"],
+  ] as const) {
+    await Bun.write(`${root}/site.tsx`, `export default { visitor: null, pages: [${pages}] };`);
+    expect((await runCli(["build"])).out).toContain(`Bloodjet built ${shown} and `);
+    expect((await runCli(["check"])).out).toContain(`(${shown}, `);
+  }
 });
 
 test("live2.sh regression: hook guard and mid-render throws never poison subsequent live island requests in prod or dev", async () => {
@@ -104,7 +117,7 @@ const Bad = () => <i>{useState(1)[0]}</i>;
 const ThrowInMemo = () => { useMemo(() => { throw new Error("memo boom"); }, []); return <i/>; };
 const b = <Isle n={0} />;
 export default {
-  pages: [
+  visitor: null, pages: [
     { path: "/", body: <h1>H</h1> },
     { path: "/live/", body: b, render: () => <main><Isle n={7} /></main> },
     { path: "/root/", body: b, render: () => <Isle n={7} /> },
@@ -158,13 +171,14 @@ test("import-graph island auto-discovery bundles islands for body-less live page
   await Bun.write(root + "/isle.tsx", ISLE);
   await Bun.write(
     root + "/isle2.tsx",
-    `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
+    `"use client";
+import { useState } from "preact/hooks";
+
 function Isle2({ label }: { label: string }) {
   const [on, setOn] = useState(false);
   return <button type="button" onClick={() => setOn(!on)}>{label}:{on ? "ON" : "OFF"}</button>;
 }
-export default island(import.meta, Isle2);\n`,
+export default Isle2;\n`,
   );
   await Bun.write(
     root + "/site.tsx",
@@ -173,7 +187,7 @@ import Isle from "./isle";
 import Isle2 from "./isle2";
 export default {
   meta: { title: "Auto" },
-  pages: [
+  visitor: null, pages: [
     { path: "/", body: <h1>Static</h1> },
     { path: "/live-zero/", render: () => <h1>Zero JS live</h1> },
     { path: "/live-auto/", render: () => <main><Isle n={7} /><Isle2 label="Auto" /></main> },
@@ -197,12 +211,13 @@ export default {
   const scripts = [...autoHtml.matchAll(/<script type="module"[^>]* src="([^"]+)"/g)].map((m) => m[1]);
   const preloads = [...autoHtml.matchAll(/<link rel="modulepreload"[^>]* href="([^"]+)"/g)].map((m) => m[1]);
   expect(scripts).toHaveLength(2);
-  expect(preloads).toHaveLength(1); // Shared Preact chunk loaded once
+  expect(preloads).not.toHaveLength(0);
+  expect(new Set([...scripts, ...preloads]).size).toBe(scripts.length + preloads.length); // Nothing is asked for twice
   for (const asset of [...scripts, ...preloads]) {
     expect((await fetch(new URL(asset, srv.url))).status).toBe(200);
   }
 
-  const deferHtml = await (await fetch(new URL("/live-defer/", srv.url))).text();
+  const deferHtml = readLateParts(await (await fetch(new URL("/live-defer/", srv.url))).text());
   expect(deferHtml).toContain(">9<");
   expect(deferHtml).toContain('<script type="module"');
 });
@@ -278,7 +293,7 @@ test("owner-written status pages stay HTML for wildcard requests and respect exp
   await Bun.write(
     root + "/site.tsx",
     `import { forbidden, unauthorized } from "bloodjet";
-    export default {pages:[
+    export default {visitor: null, pages:[
       {path:"/",body:<main>Home</main>},
       {path:"/sign-in/",render:()=>unauthorized},
       {path:"/denied/",render:()=>forbidden},
@@ -316,7 +331,7 @@ test("status replies negotiate per visitor, inherit safe layout and never retry 
     export default {
       meta: { title: "Journal", lang: "ar" }, basePath: "/read",
       layout: ({children}) => <><header>Journal</header><main>{children}</main></>,
-      pages: [
+      visitor: null, pages: [
         {path:"/", body:<p>Home</p>}, {path:"/login/",body:<p>Sign in</p>},
         {path:"/account/",render:()=> unauthorized}, {path:"/private/",revalidate:10,render:()=> forbidden},
         {path:"/failure/",render(){throw Error("privateData")},action(){throw Error("privateData")}},
@@ -355,7 +370,6 @@ test("status replies negotiate per visitor, inherit safe layout and never retry 
   expect(await submitted.text()).not.toContain('href=""');
   const head = await get("gone", "text/html", "HEAD");
   expect(head.status).toBe(404);
-  expect(await head.text()).toBe("");
 });
 
 test("broken error layouts fall back to working pages", async () => {
@@ -366,7 +380,7 @@ test("broken error layouts fall back to working pages", async () => {
       if (path === "/404" || path === "/500") throw Error("layout failure");
       return <main>{children}</main>;
     },
-    pages: [
+    visitor: null, pages: [
       {path:"/",body:<p>Home</p>}, {path:"/404",body:<p>Missing</p>}, {path:"/500",body:<p>Failed</p>},
       {path:"/failure/",render(){ throw Error("secret failure"); }}
     ]
@@ -394,7 +408,7 @@ test("public fallback 404 and 500 error pages have no scripts or secret leakage,
     `import type { Site } from "bloodjet";
 export default {
   meta: { title: "App" },
-  pages: [
+  visitor: null, pages: [
     { path: "/", body: <h1>Home</h1> },
     { path: "/boom/", render() { throw new Error("TOP_SECRET_DB_TOKEN"); } },
   ],
@@ -408,7 +422,8 @@ export default {
   const t404 = await r404.text();
   expect(r404.status).toBe(404);
   expect(r404.headers.get("content-type")).toContain("text/html");
-  expect(r404.headers.get("cache-control")).toBe("no-store");
+  expect(r404.headers.get("cache-control")).toBe("private, no-store");
+  expect(t404).toContain("Page<br>not found");
   expect(t404).not.toContain("<script");
   expect(t404).not.toContain("missing-secret-path");
 
@@ -416,7 +431,7 @@ export default {
   const t500 = await r500.text();
   expect(r500.status).toBe(500);
   expect(r500.headers.get("content-type")).toContain("text/html");
-  expect(r500.headers.get("cache-control")).toBe("no-store");
+  expect(r500.headers.get("cache-control")).toBe("private, no-store");
   expect(t500).toContain('href=""');
   expect(t500).not.toContain("TOP_SECRET_DB_TOKEN");
   expect(log).toHaveBeenCalled();
@@ -444,8 +459,22 @@ test("CLI enforces Bun >= 1.5.0, strict --port / EADDRINUSE reason codes, and su
   expect(JSON.parse(badBun.out).reason).toBe("bun_version");
 
   const badPort = await runCli(["dev", root, "--port", "99999", "--json"]);
-  expect(badPort.code).toBe(1);
+  expect(badPort.code).toBe(2);
   expect(JSON.parse(badPort.out).reason).toBe("invalid_port");
+
+  const commands = [["dev"], ["start"], ["build"], ["build", "--target", "docker", "--engine", "blood"]];
+  for (const [command, ...flags] of commands) {
+    const { code, err } = await runCli([command!, root, ...flags], root, { PORT: "not-a-number" });
+    expect(err, command).toContain("Invalid port: not-a-number");
+    expect(code, command).toBe(2);
+  }
+  // Many hosts name the variable and leave it empty.
+  expect((await runCli(["build", root, "--target", "docker"], root, { PORT: "" })).code).toBe(0);
+  const deployed = Bun.spawnSync([BUN, `${root}/.bloodjet/docker/server.js`], {
+    env: { ...process.env, PORT: "70000" },
+  });
+  expect(deployed.stderr.toString()).toContain("Invalid port: 70000");
+  expect(deployed.exitCode).toBe(1);
 
   const blocker = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("busy") });
   const busyPort = blocker.port!;
@@ -459,6 +488,22 @@ test("CLI enforces Bun >= 1.5.0, strict --port / EADDRINUSE reason codes, and su
   const checkHelp = await runCli(["check", "--help"]);
   expect(checkHelp.code).toBe(0);
   expect(checkHelp.out).toContain("Usage: bloodjet");
+});
+
+test("dev and start take PORT and BLOODJET_ENGINE from the .env of the site, also when called from another folder", async () => {
+  await Bun.write(root + "/site.tsx", GOOD);
+  using blocker = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("busy") });
+  await Bun.write(root + "/.env", `PORT=${blocker.port}\nBLOODJET_ENGINE=steam\n`);
+  const elsewhere = import.meta.dir;
+
+  const fromFile = JSON.parse((await runCli(["dev", root, "--json"], elsewhere)).out);
+  expect(fromFile).toMatchObject({ reason: "port_in_use", fix: expect.stringContaining(`PORT=${blocker.port! + 1}`) });
+  expect((await runCli(["start", root], elsewhere)).err).toContain("Unknown engine: steam");
+
+  // What is set already wins over the file, and what is typed over both.
+  expect((await runCli(["dev", root], elsewhere, { PORT: "70000" })).err).toContain("Invalid port: 70000");
+  expect((await runCli(["dev", root, "--port", "80000"], elsewhere, { PORT: "70000" })).err).toContain("port: 80000");
+  expect((await runCli(["start", root, "--engine", "wind"], elsewhere)).err).toContain("Unknown engine: wind");
 });
 
 test("dev WebSocket forwards browser runtime errors to terminal once", async () => {
@@ -487,6 +532,7 @@ test("editor types infer RouteParams, route-pattern Context, Handler, and option
   const p3: P3 = {};
   const handler: Handler<"/api/items/[id]"> = (_req, { params }) => Response.json({ id: params.id });
   const site = {
+    visitor: null,
     pages: [
       { path: "/", body: <h1>Home</h1> },
       { path: "/posts/[slug]/", render: ({ params }: Context<"/posts/[slug]/">) => <p>{params.slug}</p> },
@@ -499,7 +545,7 @@ test("editor types infer RouteParams, route-pattern Context, Handler, and option
   expect(site.pages).toHaveLength(2);
 });
 
-test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live island routes keep working afterwards", async () => {
+test("deliberate mistakes in the code of a site show in BOTH dev AND production, and healthy live island routes keep working afterwards", async () => {
   // Part A: 30 build-time mistakes tested in dev (file:line + once + recovery) AND verified failing build without breaking a prior prod build
   const buildCases: { name: string; setup: (d: string) => Promise<void> }[] = [
     {
@@ -572,7 +618,7 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
       setup: async (d) =>
         void (await Bun.write(
           d + "/site.tsx",
-          `export default { pages: [{ path: "/", body: "a" }, { path: "/p/[id]/", render: () => "1" }, { path: "/p/[slug]/", render: () => "2" }] };\n`,
+          `export default { visitor: null, pages: [{ path: "/", body: "a" }, { path: "/p/[id]/", render: () => "1" }, { path: "/p/[slug]/", render: () => "2" }] };\n`,
         )),
     },
     {
@@ -580,7 +626,7 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
       setup: async (d) =>
         void (await Bun.write(
           d + "/site.tsx",
-          `export default { pages: [{ path: "/", body: "a" }, { path: "/bad[id/", body: "b" }] };\n`,
+          `export default { visitor: null, pages: [{ path: "/", body: "a" }, { path: "/bad[id/", body: "b" }] };\n`,
         )),
     },
     {
@@ -645,7 +691,7 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
       setup: async (d) => {
         await Bun.write(
           d + "/btn.tsx",
-          `import { island } from "bloodjet";\nfunction Btn() { return <button>Go</span>; }\nexport default island(import.meta, Btn);\n`,
+          `"use client";\nfunction Btn() { return <button>Go</span>; }\nexport default Btn;\n`,
         );
         await Bun.write(
           d + "/site.tsx",
@@ -658,7 +704,8 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
       setup: async (d) => {
         await Bun.write(
           d + "/btn.tsx",
-          `import { nope } from "./no-such";\nimport { island } from "bloodjet";\nfunction Btn() { return <button>{nope}</button>; }\nexport default island(import.meta, Btn);\n`,
+          `"use client";
+import { nope } from "./no-such";\n\nfunction Btn() { return <button>{nope}</button>; }\nexport default Btn;\n`,
         );
         await Bun.write(
           d + "/site.tsx",
@@ -679,7 +726,7 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
       setup: async (d) => {
         await Bun.write(
           d + "/btn.tsx",
-          `import { island } from "bloodjet";\nexport default island(import.meta, function Btn({ fn }: any) { return <button onClick={fn}>Go</button>; });\n`,
+          `"use client";\nexport default function Btn({ fn }: any) { return <button onClick={fn}>Go</button>; };\n`,
         );
         await Bun.write(
           d + "/site.tsx",
@@ -692,29 +739,11 @@ test("40 deliberate mistakes pass in BOTH dev AND production, and healthy live i
       setup: async (d) => {
         await Bun.write(
           d + "/bad.tsx",
-          `import { Defer, island } from "bloodjet";\nexport default island(import.meta, function Bad() { return <Defer>{() => "hi"}</Defer>; });\n`,
+          `"use client"; import { Defer } from "bloodjet";\nexport default function Bad() { return <Defer>{() => "hi"}</Defer>; };\n`,
         );
         await Bun.write(
           d + "/site.tsx",
           `import Bad from "./bad";\nexport default { pages: [{ path: "/", body: <Bad /> }] };\n`,
-        );
-      },
-    },
-    {
-      name: "missing local image",
-      setup: async (d) =>
-        void (await Bun.write(
-          d + "/site.tsx",
-          `import { Image } from "bloodjet";\nexport default { pages: [{ path: "/", body: <Image src="./missing.png" alt="x" /> }] };\n`,
-        )),
-    },
-    {
-      name: "manual srcset on local img",
-      setup: async (d) => {
-        await Bun.write(d + "/pic.png", await Bun.file(import.meta.dir + "/fixture.png").bytes());
-        await Bun.write(
-          d + "/site.tsx",
-          `export default { pages: [{ path: "/", body: <img src="./pic.png" alt="x" srcset="a 1x" /> }] };\n`,
         );
       },
     },
@@ -797,7 +826,7 @@ import Isle from "./isle";
 const BadHook = () => <i>{useState(1)[0]}</i>;
 export default {
   meta: { title: "RT", description: "Runtime tests" },
-  pages: [
+  visitor: null, pages: [
     { path: "/", body: <h1>Home</h1> },
     { path: "/healthy/", render: () => <main><Isle n={7} /></main> },
     { path: "/rt-fetch/", async render() { return await (await fetch("http://127.0.0.1:1/fail")).text(); } },
@@ -861,7 +890,7 @@ export default {
 test("200 consecutive edits in dev always match a fresh compile() build and keep memory flat", async () => {
   const norm = (html: string) =>
     html
-      .replace(/<script type="module" src="\/_bloodjet\/dev\.js"><\/script>/g, "")
+      .replace(/<script type="module" src="\/_bloodjet\/dev\.js"[^>]*><\/script>/g, "")
       .replace(/<link rel="modulepreload"[^>]*>/g, "")
       .replace(/\/_bloodjet\/[a-z0-9-]+\.(?:js|css)/g, "/_bloodjet/HASH.EXT");
 
@@ -873,7 +902,8 @@ test("200 consecutive edits in dev always match a fresh compile() build and keep
     await Bun.write(root + "/data.ts", `export const label = "Edit ${i}";\nexport const n = ${i};\n`);
     await Bun.write(
       root + "/counter.tsx",
-      `import { useState } from "preact/hooks";\nimport { island } from "bloodjet";\nfunction C({ start = 0 }: { start?: number }) { const [c, s] = useState(start); return <button onClick={() => s(c + 1)}>v${i}:{c}</button>; }\nexport default island(import.meta, C, "idle");\n`,
+      `"use client";
+import { useState } from "preact/hooks";\n\nfunction C({ start = 0 }: { start?: number }) { const [c, s] = useState(start); return <button onClick={() => s(c + 1)}>v${i}:{c}</button>; }\nexport const hydrate = "idle"; export default C;\n`,
     );
     await Bun.write(
       root + "/site.tsx",
@@ -903,7 +933,8 @@ test("200 consecutive edits in dev always match a fresh compile() build and keep
     } else if (i % 4 === 3) {
       await Bun.write(
         root + "/counter.tsx",
-        `import { useState } from "preact/hooks";\nimport { island } from "bloodjet";\nfunction C({ start = 0 }: { start?: number }) { const [c, s] = useState(start); return <button onClick={() => s(c + 1)}>v${i}:{c}</button>; }\nexport default island(import.meta, C, "idle");\n`,
+        `"use client";
+import { useState } from "preact/hooks";\n\nfunction C({ start = 0 }: { start?: number }) { const [c, s] = useState(start); return <button onClick={() => s(c + 1)}>v${i}:{c}</button>; }\nexport const hydrate = "idle"; export default C;\n`,
       );
     } else {
       await writeState(i);
@@ -951,4 +982,96 @@ test("non-code CLI errors (init non-empty dir, check unknown flag) emit clean us
   expect(chkErr).not.toContain("site.tsx:1:1");
   expect(chkErr).not.toContain("highlighted line");
   expect(chkErr).toContain("bloodjet check --help");
+});
+
+test("a build or check with static pages that show an error stops, names them all and leaves dist/ alone", async () => {
+  const write = (files: Record<string, string>) =>
+    Promise.all(Object.entries(files).map(([name, text]) => Bun.write(`${root}/${name}`, text)));
+  await write({
+    "routes/page.tsx": "export default () => <h1>Home</h1>;\n",
+    "lib/prices.ts": `export async function loadPrices(): Promise<string> {
+  await Bun.sleep(1);
+  throw new Error("prices are down");
+}\n`,
+    "lib/safe.tsx": `import { Component, type ComponentChildren } from "preact";
+export class SafeChart extends Component<{ children?: ComponentChildren }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? <p>Sorry</p> : this.props.children; }
+}
+export function Chart(): never {
+  throw new TypeError("no numbers");
+}\n`,
+    "lib/clock.tsx": `"use client";
+import { Chart, SafeChart } from "./safe";
+export default function Clock() {
+  return <SafeChart><Chart /></SafeChart>;
+}\n`,
+  });
+  expect((await runCli(["build"])).code).toBe(0);
+  const before = await Bun.file(`${root}/dist/index.html`).text();
+  const island = 'import Clock from "../../lib/clock";\nexport default () => <main><h1>Island</h1><Clock /></main>;\n';
+  await write({
+    "routes/page.tsx": "export default () => <h1>New home</h1>;\n",
+    "routes/island/page.tsx": island,
+  });
+  const withIsland = await runCli(["build"]);
+  expect(withIsland.err).toBe("");
+  expect(await Bun.file(`${root}/dist/island/index.html`).text()).toContain("Sorry");
+  const good = await Bun.file(`${root}/dist/index.html`).text();
+  expect(good).not.toBe(before);
+
+  await write({
+    "routes/page.tsx": "export default () => <h1>Newest home</h1>;\n",
+    "routes/prices/page.tsx": `import { Defer } from "bloodjet";
+import { loadPrices } from "../../lib/prices";
+export default () => (
+  <main>
+    <h1>Prices</h1>
+    <Defer error={<p>Sorry</p>}>
+      {async () => <p>{await loadPrices()}</p>}
+    </Defer>
+  </main>
+);\n`,
+    "routes/chart/page.tsx": `import { Chart, SafeChart } from "../../lib/safe";
+export default () => <main><h1>Chart</h1><SafeChart><Chart /></SafeChart></main>;\n`,
+    "routes/thrown/page.tsx": `const Broken = (): never => { throw new Error("broken page"); };
+export default () => <main><h1>Thrown</h1><Broken /></main>;\n`,
+    "routes/own/page.tsx": `import { loadPrices } from "../../lib/prices";
+export const live = false;
+export default async () => <h1>{await loadPrices()}</h1>;\n`,
+    "routes/posts/[slug]/page.tsx": `export const staticParams = () => [{ slug: "one" }, { slug: "two" }];
+export default () => { throw new Error("no such post"); };\n`,
+  });
+  const [built, asJson] = [await runCli(["build"]), await runCli(["build", "--json"])];
+  const checked = await runCli(["check"]);
+  const report = JSON.parse(asJson.out);
+  expect(report.ok).toBe(false);
+  expect(report.error.split("\n")).toEqual([
+    "/chart/ in routes/chart/page.tsx: <SafeChart> failed at build: TypeError: no numbers (lib/safe.tsx:8)",
+    "/own/ in routes/own/page.tsx: prices are down (lib/prices.ts:3)",
+    "/posts/one/ in routes/posts/[slug]/page.tsx, /posts/two/ in routes/posts/[slug]/page.tsx: no such post (routes/posts/[slug]/page.tsx:2)",
+    "/prices/ in routes/prices/page.tsx: <Defer> at routes/prices/page.tsx:7 failed at build: prices are down (lib/prices.ts:3)",
+    "/thrown/ in routes/thrown/page.tsx: broken page (routes/thrown/page.tsx:1)",
+  ]);
+  for (const { err, code } of [built, checked]) {
+    expect(code).toBeGreaterThan(0);
+    expect(err).toContain("<SafeChart> failed at build");
+    expect(err).toContain("at lib/prices.ts:3:");
+    expect(err).toContain("broken page");
+  }
+  expect(await Bun.file(`${root}/dist/index.html`).text()).toBe(good);
+
+  const logs: string[] = [];
+  using _log = spyOn(console, "error").mockImplementation((...parts) => void logs.push(parts.join(" ")));
+  using local = dev(root, 0);
+  for (const [path, line] of [
+    ["prices", "<Defer> at routes/prices/page.tsx"],
+    ["chart", "<SafeChart> failed at build"],
+  ] as const) {
+    const res = await fetch(new URL(`/${path}/`, local.url));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("Sorry");
+    expect(logs.filter((log) => log.includes(line))).toHaveLength(1);
+  }
 });

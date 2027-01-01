@@ -11,9 +11,42 @@
     "skipLibCheck": true,
     "types": [
       "bun"
-    ]
+    ],
+    "paths": {
+      "bloodjet": ["./src/index.tsx"],
+      "bloodjet/build": ["./src/build/public-build.ts"],
+      "bloodjet/prefetch": ["./src/client/prefetch.ts"],
+      "bloodjet/server": ["./src/server/public-server.ts"],
+      "bloodjet/seo": ["./src/seo/seo-entry.ts"],
+      "bloodjet/mcp": ["./src/batteries/mcp.ts"],
+      "bloodjet/fonts": ["./src/styles/fonts.ts"],
+      "bloodjet/env": ["./src/site/env.ts"],
+      "bloodjet/server-only": ["./src/site/server-only.ts"],
+      "bloodjet/ratelimit": ["./src/batteries/ratelimit.ts"],
+      "bloodjet/test": ["./src/server/test-helpers.ts"],
+      "bloodjet/content": ["./src/content/index.ts"],
+      "bloodjet/content/mdx": ["./src/content/mdx.ts"],
+      "bloodjet/content/search": ["./src/content/search.ts"],
+      "bloodjet/content/links": ["./src/content/links.ts"],
+      "bloodjet/realtime": ["./src/batteries/realtime.ts"],
+      "bloodjet/realtime/client": ["./src/batteries/realtime.client.ts"],
+      "bloodjet/forms": ["./src/batteries/forms.ts"],
+      "bloodjet/forms/client": ["./src/client/forms-client.ts"],
+      "bloodjet/session": ["./src/batteries/session.ts"],
+      "bloodjet/draft": ["./src/batteries/draft.ts"],
+      "bloodjet/deploy": ["./src/build/deploy.ts"],
+      "bloodjet/i18n": ["./src/batteries/i18n.ts"],
+      "bloodjet/uploads": ["./src/batteries/uploads.ts"],
+      "bloodjet/uploads/client": ["./src/batteries/uploads.client.ts"],
+      "bloodjet/og": ["./src/render/og.ts"],
+      "bloodjet/observability": ["./src/batteries/observability.ts"],
+      "bloodjet/observability/client": ["./src/batteries/vitals.client.ts"],
+      "bloodjet/navigation": ["./src/render/navigation.tsx"],
+      "bloodjet/navigation/client": ["./src/client/navigation.client.ts"]
+    }
   },
   "exclude": [
-    "examples/sign-in"
+    "examples/sign-in",
+    "dist"
   ]
 }

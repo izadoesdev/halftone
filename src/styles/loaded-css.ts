@@ -1,7 +1,9 @@
+import { writeWarn } from "../core/terminal";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { manifestPath, type Manifest } from "../core/constants";
 import { projectState } from "../core/project-state";
+import { trimEndSlashes } from "../core/slashes";
 
 const CSS_LOG_KEY = Symbol.for("bloodjet.loadedCss");
 const CSS_PLUGIN_KEY = Symbol.for("bloodjet.cssPlugin");
@@ -19,7 +21,7 @@ export type LoadedCssLog = {
   loading: number;
 };
 
-export const normDir = (path: string) => path.replaceAll("\\", "/").replace(/\/+$/, "");
+export const normDir = (path: string) => trimEndSlashes(path.replaceAll("\\", "/"));
 
 export const getCssLog = (): LoadedCssLog => {
   const g = globalThis as Record<symbol, unknown>;
@@ -122,7 +124,7 @@ export function enableCssModuleTracking(root: string): void {
       if (isNew && !buildCtx && !log.loading && log.devRoots.has(activeNorm) && !log.warned.has(norm)) {
         log.warned.add(norm);
         const rel = norm.startsWith(activeNorm + "/") ? norm.slice(activeNorm.length + 1) : norm;
-        console.warn(
+        writeWarn(
           `[bloodjet] CSS "${rel}" was loaded by a dynamic import() during a request; ` +
             `import it at the top of the page so its styles are included.`,
         );

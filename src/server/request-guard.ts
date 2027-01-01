@@ -1,59 +1,33 @@
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
-import type { ObservabilityRuntime } from "../batteries/observability";
-import { isStaticProtected, noLog } from "../core/constants";
-import { errorPage } from "../core/error-page";
-import { type ClientInfo, runRequestScope } from "../core/request-scope";
-import type { Middleware } from "../index";
-import { canonicalMarkdownRedirect } from "../routing/negotiate";
-import {
-  applyHeaders,
-  type CompiledRules,
-  canonicalMiddlewareRequest,
-  directClientInfo,
-  encodeLocation,
-  evaluateRedirects,
-  evaluateRewrites,
-  finalizeMiddlewareResponse,
-  hasRequestCredentials,
-  type MiddlewareMatcher,
-  normalizeHostRequest,
-  proxyRewrite,
-  type ResolvedConfig,
-  validateRedirectLocation,
-} from "../routing/rules";
-import { NO_STORE, setPeer } from "./request-context";
-import { statusResponse, type StatusResponder } from "./status";
-export { buildStatusResponder } from "./status";
+import { errorContent, type ErrorLook, errorPage, type ErrorReason } from "../core/error-page";
+import type { BodyRefusal } from "../core/http-body";
+import { formatBytes, NO_STORE } from "../core/http-utils";
+import { BUILD_HEADER, markRenderedPage } from "../core/page-mark";
+import type { AdmitStaticResult } from "../core/request-scope";
+import { safeLocation } from "../core/redirect";
+import { writeWarn } from "../core/terminal";
+import { fileHeaders } from "../http/delivery";
+import { admitStatic, findHostFault, type HostFault, isKnownHost, isPlainPath } from "../routing/admit";
+import { acceptsErrorHtml, canonicalMarkdownRedirect } from "../routing/negotiate";
+import { checkOrigin, type OriginCheckOptions, originMismatchHint, warnOriginMismatchOnce } from "../routing/origin";
+import type { ResolvedConfig } from "../routing/rules";
+import { statusResponse } from "./status";
 
-export { isStaticProtected };
-
-export const hasObs = (r: string) =>
-  ["instrumentation", "src/instrumentation", "evlog.config", "src/evlog.config"].some((f) =>
-    existsSync(resolve(r, f + ".ts")),
-  );
+export { hasObs } from "../site/load";
 
 export const missing = new Response(errorPage(404), {
   status: 404,
-  headers: { "Content-Type": "text/html;charset=utf-8", ...NO_STORE },
-});
-
-export const methodError = new Response(null, {
-  status: 405,
-  headers: { Allow: "GET, HEAD", "X-Content-Type-Options": "nosniff" },
+  headers: { "Content-Type": "text/html;charset=utf-8" },
 });
 
 export const isReadMethod = (method: string) => method === "GET" || method === "HEAD";
 
 export function redirectTo(location: string): Response {
-  if (!validateRedirectLocation(location)) {
-    return new Response("Invalid redirect path", { status: 400, headers: NO_STORE });
-  }
+  const target = safeLocation(location);
+  if (!target) return new Response(null, { status: 400 });
   return new Response(null, {
     status: 308,
     headers: {
-      Location: encodeLocation(location),
-      "X-Content-Type-Options": "nosniff",
+      Location: target,
       "Referrer-Policy": "strict-origin-when-cross-origin",
     },
   });
@@ -66,6 +40,72 @@ export const redirect = (req: Request, strip = false) => {
   return redirectTo((strip ? u.pathname.slice(0, -1) : u.pathname + "/") + u.search);
 };
 
+/**
+ * A page that was open before a deploy can't use what this build answers. Nothing has run yet, so a form is sent once.
+ */
+export function refuseOtherBuild(req: Request, buildId?: string | false): Response | undefined {
+  const pageBuild = buildId && req.headers.get(BUILD_HEADER);
+  if (!pageBuild) return undefined;
+  if (pageBuild !== buildId) return refuseOldPage();
+  // Another Bloodjet site that a rewrite or a route passes this request to has its own builds.
+  req.headers.delete(BUILD_HEADER);
+  return undefined;
+}
+
+/** For what runs code of the site or reaches another server with the visitor's cookies. */
+export function refuseCrossSite(
+  req: Request,
+  { origin, allowedOrigins, dev }: Pick<OriginCheckOptions, "origin" | "allowedOrigins" | "dev">,
+): Response | undefined {
+  if (checkOrigin(req, { origin, allowedOrigins, dev })) return undefined;
+  const hint = originMismatchHint(req, { origin });
+  if (hint) warnOriginMismatchOnce(hint);
+  return new Response(`Cross-site request forbidden${dev && hint ? `. ${hint}` : ""}`, { status: 403 });
+}
+
+const HOST_ADVICE: Record<HostFault, string> = {
+  malformed: "is no valid host name.",
+  "unusual address":
+    "has an IP address in an unusual spelling, such as 127.1 or [::ffff:127.0.0.1]. Use the one that browsers send: 127.0.0.1 or [::ffff:7f00:1].",
+};
+const explainedFaults = new Set<HostFault>();
+
+/** For whoever set up a health check or a proxy. It says nothing that was sent, and only once, so nobody can fill the log. */
+export function explainHostFault(req: Request): void {
+  const fault = req.headers.has("host") && findHostFault(req.headers.get("host"));
+  if (!fault || explainedFaults.has(fault)) return;
+  explainedFaults.add(fault);
+  writeWarn(`[bloodjet] Refused a request with a 400, because its Host header ${HOST_ADVICE[fault]} (Shown once.)`);
+}
+
+/** `admitStatic` for the routes that Bun finds by itself. They skip the pipeline, and so its other checks. */
+export function admitNative(rawReq: Request, origin?: string, buildId?: string | false): AdmitStaticResult {
+  const admitted = admitStatic(rawReq, origin);
+  if (!admitted.ok) explainHostFault(rawReq);
+  const refusal = admitted.ok && refuseOtherBuild(admitted.req, buildId);
+  return refusal ? { ok: false, response: refusal } : admitted;
+}
+
+/**
+ * `admitNative` for one file. Bun only takes an address that is written exactly like `path`, and a file is the same whatever
+ * comes after the "?". So once a plain path is known to be fine, only the Host can be wrong.
+ */
+export function admitFile(path: string, origin?: string, buildId?: string | false) {
+  const admitFully = (rawReq: Request) => admitNative(rawReq, origin, buildId);
+  if (buildId || !isPlainPath(path)) return admitFully;
+  return (rawReq: Request): AdmitStaticResult =>
+    isKnownHost(rawReq) && !rawReq.url.includes("#")
+      ? { ok: true, pathname: path, req: rawReq, rawReq }
+      : admitFully(rawReq);
+}
+
+/**
+ * For a page that is older than this server. The browser then loads the address itself, or sends the form itself. It is
+ * no error, which a browser would log for each link the mouse passes.
+ */
+export const refuseOldPage = () =>
+  new Response(null, { status: 204, headers: { ...NO_STORE, [BUILD_HEADER]: "other" } });
+
 export function methodNotAllowed(req: Request, methods?: Record<string, unknown>, allow?: string) {
   const response = statusResponse(405, req);
   response.headers.set(
@@ -75,238 +115,47 @@ export function methodNotAllowed(req: Request, methods?: Record<string, unknown>
   return response;
 }
 
-export function acceptHostRequest(
-  rawReq: Request,
-  origin: string | undefined,
-  srv?: Bun.Server<unknown>,
-): Request | Response {
-  if (srv) setPeer(rawReq, srv);
-  const checked = normalizeHostRequest(rawReq, origin);
-  if (checked instanceof Response) return checked;
-  if (checked !== rawReq) setPeer(checked, rawReq);
-  return checked;
+export function refusedBody(req: Request, refusal: BodyRefusal, look?: ErrorLook, isDev = false) {
+  const { maxBytes, setting, status } = refusal;
+  const fix = isDev && status === 413 ? `To take more, set ${setting}.` : "";
+  return explainedError(req, status, status === 413 ? { limit: formatBytes(maxBytes), fix } : status, fix, look);
 }
 
-function resolveBasePath(pathname: string, search: string, { basePath, trailingSlash }: ResolvedConfig) {
+/** `fix` is what the developer has to know, or nothing in production. */
+export const invalidRequest = (req: Request, fix: string, look?: ErrorLook) =>
+  explainedError(req, 400, { status: 400, fix }, fix, look);
+
+function explainedError(req: Request, status: number, reason: ErrorReason, fix: string, look?: ErrorLook) {
+  // `Site.navigation` leaves the form where it is and only adds the reason to it.
+  const isHtml = acceptsErrorHtml(req.headers.get("accept")) && !req.headers.has("x-bloodjet-nav");
+  const headers = isHtml
+    ? fileHeaders(`/${status}.html`, undefined, "no-store")
+    : { ...NO_STORE, "Content-Type": "text/plain;charset=utf-8" };
+  const response = new Response(
+    isHtml ? errorPage(reason, look) : `${errorContent(reason, look).title}${fix && `. ${fix}`}`,
+    {
+      status,
+      headers: { ...headers, Vary: "Accept" },
+    },
+  );
+  return isHtml ? markRenderedPage(response) : response;
+}
+
+export function resolveBasePath(pathname: string, search: () => string, { basePath, trailingSlash }: ResolvedConfig) {
   if (!basePath) return { kind: "ok" as const, internalPath: pathname };
   if (pathname === basePath) {
     return trailingSlash
-      ? { kind: "redirect" as const, location: basePath + "/" + search }
+      ? { kind: "redirect" as const, location: basePath + "/" + search() }
       : { kind: "ok" as const, internalPath: "/" };
   }
   if (pathname === basePath + "/") {
     return trailingSlash
       ? { kind: "ok" as const, internalPath: "/" }
-      : { kind: "redirect" as const, location: basePath + search };
+      : { kind: "redirect" as const, location: basePath + search() };
   }
   return pathname.startsWith(basePath + "/")
     ? { kind: "ok" as const, internalPath: pathname.slice(basePath.length) }
     : { kind: "miss" as const };
-}
-
-export type PreparedRequest =
-  | { kind: "response"; response: Response }
-  | { kind: "miss" }
-  | {
-      kind: "dispatch";
-      originalPath: string;
-      effectivePath: string;
-      effectiveReq: Request;
-      effectiveUrl: URL;
-      finish: (r: Response) => Response;
-    };
-
-export async function prepareRequest(
-  req: Request,
-  url: URL,
-  config: ResolvedConfig,
-  rules: CompiledRules,
-  clientHost?: string,
-): Promise<PreparedRequest> {
-  const base = resolveBasePath(url.pathname, url.search, config);
-  if (base.kind === "miss") return base;
-  if (base.kind === "redirect") {
-    const ok = isReadMethod(req.method) || req.method === "POST";
-    return { kind: "response", response: ok ? redirectTo(base.location) : methodNotAllowed(req) };
-  }
-
-  const originalPath = base.internalPath;
-  const redirected = evaluateRedirects(rules, req, url, originalPath, config.basePath, clientHost);
-  if (redirected) {
-    return {
-      kind: "response",
-      response: applyHeaders(
-        redirected.status === 400 ? statusResponse(400, req) : redirected,
-        rules,
-        req,
-        url,
-        originalPath,
-        undefined,
-        clientHost,
-      ),
-    };
-  }
-
-  let effectivePath = originalPath;
-  let effectiveReq = req;
-  let effectiveUrl = url;
-  const rewritten = evaluateRewrites(rules, req, url, originalPath, clientHost);
-  if (rewritten) {
-    if (rewritten.kind === "invalid") {
-      return { kind: "response", response: statusResponse(400, req) };
-    }
-    if (rewritten.kind === "proxy") {
-      const proxied = await proxyRewrite(req, rewritten.url, rewritten.allowPrivate, {
-        stripCookies: rewritten.stripCookies,
-      });
-      return {
-        kind: "response",
-        response: applyHeaders(proxied, rules, req, url, originalPath, undefined, clientHost),
-      };
-    }
-    effectivePath = rewritten.pathname;
-    const nextUrl = new URL(url.href);
-    nextUrl.pathname = config.basePath + rewritten.pathname;
-    nextUrl.search = rewritten.search;
-    effectiveReq = setPeer(
-      new Request(nextUrl.href, {
-        method: req.method,
-        headers: req.headers,
-        body: isReadMethod(req.method) ? undefined : req.body,
-      }),
-      req,
-    );
-    effectiveUrl = new URL(effectiveReq.url);
-  }
-  const finish = (r: Response) =>
-    applyHeaders(r, rules, effectiveReq, effectiveUrl, originalPath, effectivePath, clientHost);
-  return { kind: "dispatch", originalPath, effectivePath, effectiveReq, effectiveUrl, finish };
-}
-
-async function runStaticMiddleware(
-  req: Request,
-  middleware: Middleware,
-  config: ResolvedConfig,
-  statusRes: StatusResponder,
-  next: () => Response | Promise<Response>,
-  client: ClientInfo,
-  obs?: ObservabilityRuntime,
-  fwTagsLen?: number,
-): Promise<Response> {
-  const mapped = canonicalMiddlewareRequest(req, config);
-  if (!mapped) return statusResponse(400, req);
-  if (mapped !== req) setPeer(mapped, req);
-  const allowPublic = middleware.public === true;
-  const hasCreds = hasRequestCredentials(req);
-  let cookiesTouched = false;
-  let cookies: Bun.CookieMap | undefined;
-  let publicSent = false;
-  const locals: Record<string, unknown> = {};
-  const ctx = {
-    get cookies() {
-      if (publicSent) throw new Error("Cannot access cookies after response headers were sent on a public reply");
-      cookiesTouched = true;
-      return (cookies ??= new Bun.CookieMap(req.headers.get("cookie") ?? ""));
-    },
-    locals,
-    client,
-    get log() {
-      return obs?.getLogger() ?? noLog;
-    },
-  };
-  return runRequestScope(
-    {
-      request: mapped,
-      locals,
-      params: {},
-      client,
-      onCookieRead: () => {
-        cookiesTouched = true;
-      },
-    },
-    async (scope) => {
-      if (fwTagsLen !== undefined) scope.fwTagsLen = fwTagsLen;
-      let reply: unknown;
-      let inNext = false;
-      try {
-        reply = await middleware(mapped, ctx, async () => {
-          inNext = true;
-          return await next();
-        });
-      } catch (e) {
-        const ctrl = statusRes(e) ?? (e instanceof Response ? e : null);
-        if (ctrl) reply = ctrl;
-        else {
-          if (obs && !inNext) obs.report(e, { source: "middleware", request: req });
-          throw e;
-        }
-      }
-      const res = statusRes(reply) ?? (reply as Response);
-      const out = finalizeMiddlewareResponse(
-        res,
-        req.method,
-        cookies ? cookies.toSetCookieHeaders() : [],
-        allowPublic,
-        hasCreds,
-        cookiesTouched,
-      );
-      if (out.isPublic) {
-        publicSent = true;
-        scope.publicSent = true;
-      }
-      return out.response;
-    },
-  );
-}
-
-export function createStaticGuard(
-  config: ResolvedConfig,
-  statusRes: StatusResponder,
-  middleware?: Middleware,
-  mwMatches?: MiddlewareMatcher | null,
-  resolveClient: (req: Request, peerIp?: string) => ClientInfo = directClientInfo,
-  obs?: ObservabilityRuntime,
-  softRedir?: (res: Response, req: Request) => Response,
-  fwLen?: Record<string, number>,
-) {
-  const hit = (p: string) =>
-    !!middleware && !!mwMatches && isStaticProtected(p, config.localAssetPrefix) && mwMatches(p);
-  const done = (r: Response | Promise<Response>, req: Request) =>
-    !softRedir ? r : r instanceof Promise ? r.then((res) => softRedir(res, req)) : softRedir(r, req);
-  const fwLenFor = (p: string) =>
-    fwLen
-      ? fwLen[
-          p === "/" ? "/index.html" : p.endsWith(".html") ? p : p.endsWith("/") ? p + "index.html" : p + "/index.html"
-        ]
-      : undefined;
-  const runMw = (p: string, req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
-    done(
-      runStaticMiddleware(req, middleware!, config, statusRes, next, ci ?? resolveClient(req), obs, fwLenFor(p)),
-      req,
-    );
-  return {
-    hit,
-    run: (p: string, req: Request, next: () => Response | Promise<Response>, ci?: ClientInfo) =>
-      hit(p) ? runMw(p, req, next, ci) : done(next(), req),
-    wrap: (p: string, handler: (req: Request) => Response | Promise<Response>) =>
-      hit(p)
-        ? (req: Request, ci?: ClientInfo) => runMw(p, req, () => handler(req), ci)
-        : softRedir
-          ? (req: Request) => done(handler(req), req)
-          : (req: Request) => handler(req),
-    native: (p: string, handler: (req: Request) => Response | Promise<Response>, fallbackOrigin?: string) =>
-      hit(p)
-        ? (rawReq: Bun.BunRequest, srv: Bun.Server<unknown>) => {
-            const checked = normalizeHostRequest(rawReq, fallbackOrigin);
-            if (checked instanceof Response) return checked;
-            const ci = resolveClient(setPeer(checked, srv), srv.requestIP(rawReq)?.address);
-            return runMw(p, checked, () => handler(checked), ci);
-          }
-        : (rawReq: Bun.BunRequest) => {
-            const checked = normalizeHostRequest(rawReq, fallbackOrigin);
-            return checked instanceof Response ? checked : done(handler(checked), checked);
-          },
-  };
 }
 
 export function slashRedirectPath(

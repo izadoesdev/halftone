@@ -1,4 +1,3 @@
-/** Typed schema.org JSON-LD builders for types actively consumed by search engines. */
 import type { JsonLdNode } from "./structured-data";
 export {
   breadcrumbs,
@@ -58,7 +57,10 @@ export function ref(target: string | { "@id"?: string }): JsonLdRef {
   return { "@id": id };
 }
 
-export const webSite = (i: {
+export const webSite = ({
+  id,
+  ...i
+}: {
   name: string;
   url: string;
   description?: string;
@@ -67,19 +69,12 @@ export const webSite = (i: {
   publisher?: JsonLdNode | JsonLdRef;
   alternateName?: string | readonly string[];
   id?: string;
-}) =>
-  ld("WebSite", {
-    "@id": i.id,
-    name: i.name,
-    url: i.url,
-    description: i.description,
-    inLanguage: i.inLanguage,
-    author: i.author && asAuthor(i.author),
-    publisher: i.publisher,
-    alternateName: i.alternateName,
-  });
+}) => ld("WebSite", { "@id": id, ...i, author: i.author && asAuthor(i.author) });
 
-export const organization = (i: {
+export const organization = ({
+  id,
+  ...i
+}: {
   name: string;
   url: string;
   logo?: string | { "@type": "ImageObject"; url: string; width?: number; height?: number };
@@ -90,21 +85,12 @@ export const organization = (i: {
   telephone?: string;
   address?: PostalAddress;
   id?: string;
-}) =>
-  ld("Organization", {
-    "@id": i.id,
-    name: i.name,
-    url: i.url,
-    logo: i.logo,
-    description: i.description,
-    alternateName: i.alternateName,
-    sameAs: i.sameAs,
-    email: i.email,
-    telephone: i.telephone,
-    address: i.address && asAddress(i.address),
-  });
+}) => ld("Organization", { "@id": id, ...i, address: i.address && asAddress(i.address) });
 
-export const person = (i: {
+export const person = ({
+  id,
+  ...i
+}: {
   name: string;
   url?: string;
   image?: string;
@@ -116,17 +102,23 @@ export const person = (i: {
   description?: string;
   disambiguatingDescription?: string;
   id?: string;
-}) => ld("Person", { ...i, id: undefined, "@id": i.id, worksFor: i.worksFor && asOrg(i.worksFor) });
+}) => ld("Person", { "@id": id, ...i, worksFor: i.worksFor && asOrg(i.worksFor) });
 
-export const profilePage = (i: {
+export const profilePage = ({
+  id,
+  ...i
+}: {
   id?: string;
   mainEntity: JsonLdNode | JsonLdRef;
   url?: string;
   dateCreated?: string;
   dateModified?: string;
-}) => ld("ProfilePage", { ...i, id: undefined, "@id": i.id });
+}) => ld("ProfilePage", { "@id": id, ...i });
 
-export const article = (i: {
+export const article = ({
+  type,
+  ...i
+}: {
   headline: string;
   description?: string;
   url?: string;
@@ -139,17 +131,11 @@ export const article = (i: {
   inLanguage?: string;
   type?: "Article" | "BlogPosting" | "NewsArticle" | "TechArticle";
 }) =>
-  ld(i.type ?? "Article", {
-    headline: i.headline,
-    description: i.description,
-    url: i.url,
-    image: i.image,
+  ld(type ?? "Article", {
+    ...i,
     author: Array.isArray(i.author) ? i.author.map(asAuthor) : asAuthor(i.author),
-    datePublished: i.datePublished,
     dateModified: i.dateModified ?? i.datePublished,
-    publisher: i.publisher,
     mainEntityOfPage: i.mainEntityOfPage ?? i.url,
-    inLanguage: i.inLanguage,
   });
 
 export const blogPosting = (i: Omit<Parameters<typeof article>[0], "type">) => article({ ...i, type: "BlogPosting" });
@@ -165,11 +151,7 @@ export const product = (i: {
   url?: string;
 }) =>
   ld("Product", {
-    name: i.name,
-    description: i.description,
-    image: i.image,
-    sku: i.sku,
-    url: i.url,
+    ...i,
     brand: typeof i.brand === "string" ? { "@type": "Brand", name: i.brand } : i.brand,
     offers: Array.isArray(i.offers) ? i.offers.map(asOffer) : i.offers && asOffer(i.offers),
     aggregateRating: i.aggregateRating && asRating(i.aggregateRating),
@@ -249,7 +231,10 @@ export const jobPosting = (i: {
     },
   });
 
-export const localBusiness = (i: {
+export const localBusiness = ({
+  type,
+  ...i
+}: {
   name: string;
   url?: string;
   image?: string | string[];
@@ -259,12 +244,8 @@ export const localBusiness = (i: {
   priceRange?: string;
   type?: string;
 }) =>
-  ld(i.type ?? "LocalBusiness", {
-    name: i.name,
-    url: i.url,
-    image: i.image,
-    telephone: i.telephone,
-    priceRange: i.priceRange,
+  ld(type ?? "LocalBusiness", {
+    ...i,
     address: asAddress(i.address),
     geo: i.geo && { "@type": "GeoCoordinates", ...i.geo },
   });

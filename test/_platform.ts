@@ -1,5 +1,8 @@
-import { existsSync, symlinkSync } from "node:fs";
+import { existsSync, statSync, symlinkSync } from "node:fs";
 import { rm, symlink } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
+import { join, resolve } from "node:path";
+import { bloodVersion } from "../src/blood/compiler";
 
 export const IS_WIN = process.platform === "win32";
 export const IS_MAC = process.platform === "darwin";
@@ -55,20 +58,36 @@ export function skipIfNoChromium(label = "Chromium E2E tests"): boolean {
   return recordSkip(`chromium:${label}`, `${label}: Chromium is not installed on ${process.platform}`);
 }
 
-/**
- * Skip Postgres/MySQL dialect tests when the service URL env var is not set.
- * Fails loudly on Linux CI if TEST_POSTGRES_URL or TEST_MYSQL_URL is missing.
- */
-export function skipIfNoDbService(kind: "postgres" | "mysql", envUrl: string | undefined): boolean {
-  if (envUrl) return false;
-  if (IS_LINUX_CI) {
-    throw new Error(`Linux CI requires TEST_${kind.toUpperCase()}_URL to be set`);
-  }
-  return recordSkip(
-    `db:${kind}`,
-    `${kind} dialect tests: TEST_${kind.toUpperCase()}_URL is not configured on ${process.platform}`,
-  );
+/** What only a service with an address or a program of its own can test. It must be there on Linux CI. */
+function skipWithout(found: unknown, label: string, needs: string): boolean {
+  if (found) return false;
+  if (IS_LINUX_CI) throw new Error(`Linux CI requires ${needs} for ${label}`);
+  return recordSkip(`${needs}:${label}`, `${label}: needs ${needs}`);
 }
+
+export const POSTGRES_URL = Bun.env.TEST_POSTGRES_URL;
+export const skipIfNoPostgres = (label: string) => skipWithout(POSTGRES_URL, label, "TEST_POSTGRES_URL");
+
+export const S3_ENDPOINT = Bun.env.TEST_S3_ENDPOINT;
+export const skipIfNoS3 = (label: string) => skipWithout(S3_ENDPOINT, label, "TEST_S3_ENDPOINT");
+
+/** This computer's address on its network. The server sees a visit to it as one from another computer. */
+export const NETWORK_ADDRESS = Object.values(networkInterfaces())
+  .flat()
+  .find((address) => address?.family === "IPv4" && !address.internal)?.address;
+export const skipIfNoNetwork = (label: string) => skipWithout(NETWORK_ADDRESS, label, "an address on a network");
+
+export const NGINX_BIN = ["/usr/sbin/nginx", "/usr/bin/nginx"].find((path) => existsSync(path));
+export const PROXY_PARAMS = "/etc/nginx/proxy_params";
+export const skipIfNoNginx = (label: string) =>
+  skipWithout(NGINX_BIN && existsSync(PROXY_PARAMS), label, `nginx with ${PROXY_PARAMS}`);
+
+/** The bold Liberation Sans of this computer, as the browser finds it. */
+export const BOLD_FONT = Bun.which("fc-match")
+  ? Bun.spawnSync(["fc-match", "-f", "%{file}", "Liberation Sans:bold"]).stdout.toString()
+  : "";
+export const skipIfNoBoldFont = (label: string) =>
+  skipWithout(BOLD_FONT.endsWith("LiberationSans-Bold.ttf"), label, "the Liberation Sans font");
 
 /** Skip tests requiring POSIX symlinks (Windows runners without Developer Mode disallow unprivileged symlinks). */
 export function skipIfNoSymlinks(label = "symlink tests"): boolean {
@@ -89,6 +108,22 @@ export function skipIfNoTcpPause(label = "raw-TCP pause backpressure test"): boo
 export const linkDir = (target: string, dest: string) => symlink(target, dest, IS_WIN ? "junction" : "dir");
 export const linkDirSync = (target: string, dest: string) => symlinkSync(target, dest, IS_WIN ? "junction" : "dir");
 
+const lastChangeIn = (folder: string) => {
+  const cwd = resolve(import.meta.dir, "..", folder);
+  return Math.max(
+    0,
+    ...[...new Bun.Glob("**/*").scanSync({ cwd })].map((name) => statSync(resolve(cwd, name)).mtimeMs),
+  );
+};
+
+/** Checks the types of a site in a test. It links this repo as its "bloodjet", whose types are the ones in dist/. */
+export function typeCheck(cwd: string, ...args: string[]) {
+  if (lastChangeIn("src") > lastChangeIn("dist")) {
+    throw new Error("dist/ is older than src/, and this test checks types against dist/. Run: bun run build:pkg");
+  }
+  return Bun.spawnSync([process.execPath, "check", "--no-pretty", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+}
+
 /** Remove a temp directory with brief retry on Windows EBUSY (e.g. SQLite WAL close lag). */
 export async function rmSafe(dir: string): Promise<void> {
   for (let i = 0; i < 6; i++) {
@@ -104,4 +139,37 @@ export async function rmSafe(dir: string): Promise<void> {
       await Bun.sleep(40 * (i + 1));
     }
   }
+}
+
+/** The Bun that a built Vercel function asks for, from npm: what only a newer Bun has must fail in our tests. */
+export async function bunOnVercel(output: string): Promise<string> {
+  const { runtime } = await Bun.file(join(output, "functions/index.func/.vc-config.json")).json();
+  const name = `@oven/bun-${IS_WIN ? "windows" : process.platform}-${process.arch === "arm64" ? "aarch64" : "x64"}`;
+  const folder = resolve(import.meta.dir, "../node_modules/.cache/vercel", runtime);
+  const bin = join(folder, "node_modules", name, IS_WIN ? "bin/bun.exe" : "bin/bun");
+  if (!existsSync(bin)) {
+    await Bun.write(join(folder, "package.json"), "{}");
+    const version = runtime.slice("bun".length);
+    const added = Bun.spawnSync([process.execPath, "add", `${name}@${version}`], { cwd: folder });
+    if (!existsSync(bin)) throw new Error(`Could not get Bun ${version} for the Vercel tests: ${added.stderr}`);
+  }
+  return bin;
+}
+
+function findPinnedBlood(): boolean {
+  const prebuilt = Bun.env.BLOODJET_BLOOD_BIN;
+  if (prebuilt && existsSync(prebuilt)) return true;
+  const bin = Bun.env.BLOODJET_BLOOD ?? Bun.which("blood");
+  if (!bin) return false;
+  const out = Bun.spawnSync([bin, "--version"], { stdout: "pipe", stderr: "pipe" });
+  return out.exitCode === 0 && out.stdout.toString().includes(`blood ${bloodVersion} `);
+}
+
+/** Whether the version of Blood that this Bloodjet needs is here. */
+export const hasPinnedBlood = () => !skipWithout(findPinnedBlood(), "Blood tests", `Blood ${bloodVersion}`);
+
+/** HTML without the random end that the name of a late part has in each answer, so that two answers can be compared. */
+export function withoutRandomNames(html: string): string {
+  for (const [, end] of html.matchAll(/data-bj-late="p?\d+_([0-9a-f]{12})"/g)) html = html.replaceAll(end!, "RANDOM");
+  return html;
 }

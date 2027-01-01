@@ -1,37 +1,37 @@
 import { EMPTY_PARAMS } from "../core/page-context";
 import type { ObservabilityRuntime } from "../batteries/observability";
-import { importUserModule } from "../core/project-state";
-import { runScope } from "../core/request-scope";
+import { accessScopedCookies } from "../core/cookies";
+import { getRequestScope, keepPrivate, runScope } from "../core/request-scope";
 import type { Context, Site } from "../index";
-import { isPrefetchRequest, softNavRedirect } from "../render/navigation";
-import { parseEndpointPath, scanEndpoints } from "../routing/endpoints";
-import { checkOrigin, isPreflightFreeContentType, OWN_ORIGIN_CHECK } from "../routing/origin";
+import { softNavRedirect } from "../render/navigation";
+import type { ProjectEndpoint } from "../routing/endpoints";
+import { markOriginChecked, OWN_ORIGIN_CHECK } from "../routing/origin";
 import type { FileEndpoint } from "../routing/route-claims";
+import { isFetchedAhead } from "./fetched-ahead";
 import {
   type ClientResolver,
   ctrlFlow,
-  DRAFT_COOKIE,
   hasDraft,
+  hasDraftCookie,
   isPromise,
   makeCtx,
-  NO_STORE,
   type Params,
   type RequestContext,
-  resolveClientNow,
   type Route,
   runInDraftScope,
 } from "./request-context";
+import { refuseCrossSite } from "./request-guard";
 import type { StatusResponder } from "./status";
 
 const NS = "X-Content-Type-Options";
 const HTTP_VERBS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+const UNSAFE_VERBS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const emptyParams: Params = EMPTY_PARAMS;
 
 type EndpointHandler = (request: Request, context: Context) => Response | Promise<Response>;
 type OriginOpt = boolean | readonly string[] | undefined;
 
 export type Endpoint = Record<string, EndpointHandler | OriginOpt> & { originCheck?: OriginOpt };
-export type PreloadedEndpoint = { name: string; routePath?: string; module: Endpoint };
 
 export type EndpointRuntime = {
   site: Site;
@@ -62,18 +62,8 @@ function finalizeEndpointResponse(
 ): Response {
   const resolved = ctrlFlow(raw, toStatus) ?? raw;
   if (!(resolved instanceof Response)) return resolved as Response;
-  let out = flush ? cur.send(resolved) : resolved;
-  if (hasNav) out = softNavRedirect(out, request);
-  if (out.status !== 101 && !out.headers.has(NS)) {
-    try {
-      out.headers.set(NS, "nosniff");
-    } catch {
-      // Immutable response headers (e.g. Response.redirect) require cloning before adding nosniff.
-      out = new Response(out.body, out);
-      out.headers.set(NS, "nosniff");
-    }
-  }
-  return out;
+  const out = flush ? cur.send(resolved) : resolved;
+  return hasNav ? softNavRedirect(out, request) : out;
 }
 
 function buildEndpointMethods(
@@ -95,41 +85,71 @@ function buildEndpointMethods(
       continue;
     }
     const ownOrigin = !!(handler as unknown as Record<symbol, unknown>)[OWN_ORIGIN_CHECK];
-    const guardOrigin = verb === "POST" && originOpt !== false && !ownOrigin;
+    const guardOrigin = UNSAFE_VERBS.has(verb) && originOpt !== false && !ownOrigin;
     const invoke = (request: Request, cur: RequestContext, flush: boolean) => {
-      const fin = (r: unknown) => finalizeEndpointResponse(r, request, cur, flush, hasNav, toStatus);
+      let handlerDone = false;
+      const fin = (r: unknown) => {
+        handlerDone = true;
+        return finalizeEndpointResponse(r, request, cur, flush, hasNav, toStatus);
+      };
       const onErr = (e: unknown) => {
+        handlerDone = true;
         const c = ctrlFlow(e, toStatus);
         if (c) return fin(c);
         throw e;
       };
+      const scope = getRequestScope();
+      const ctxVal: Context =
+        !flush && scope
+          ? new Proxy(cur.value, {
+              get(target, prop) {
+                if (prop === "cookies") return accessScopedCookies(scope, () => handlerDone);
+                return Reflect.get(target, prop, target);
+              },
+            })
+          : cur.value;
       try {
-        const res = handler(request, cur.value);
+        const res = handler(request, ctxVal);
         return isPromise<Response>(res) ? res.then(fin, onErr) : fin(res);
       } catch (e) {
         return onErr(e);
       }
     };
     methods[verb] = (request, params = emptyParams, passed, client, srv, rawReq) => {
-      if ((verb === "GET" || verb === "HEAD") && isPrefetchRequest(request)) {
-        return new Response(null, { status: 204, headers: { ...NO_STORE, Vary: "X-Bloodjet-Prefetch, Sec-Purpose" } });
+      if ((verb === "GET" || verb === "HEAD") && isFetchedAhead(request)) {
+        return new Response(null, { status: 204, headers: { Vary: "X-Bloodjet-Prefetch, Sec-Purpose" } });
       }
       let ci = client;
-      if (guardOrigin && isPreflightFreeContentType(request)) {
-        ci = resolveClientNow(request, passed, client, clientResolver, srv, rawReq);
-        if (!checkOrigin(request, { origin: site.origin, allowedOrigins: originOpt, client: ci })) {
-          return new Response("Cross-site request forbidden", { status: 403, headers: NO_STORE });
-        }
+      if (guardOrigin) {
+        const refused = refuseCrossSite(request, { origin: site.origin, allowedOrigins: originOpt, dev });
+        if (refused) return refused;
+        markOriginChecked(request);
       }
       if (obs) obs.setMeta({ route: endpointPath, render: "api" });
-      const runNormal = () => {
-        if (passed) return invoke(request, passed, false);
-        const cur = makeCtx(request, params, ci, clientResolver, srv, rawReq, obs);
-        return runScope(cur, invoke, request, cur, true);
+      const runForVisitor = (cur: RequestContext, flush: boolean) => {
+        keepPrivate();
+        return invoke(request, cur, flush);
       };
-      if (!draftOn || !request.headers.get("cookie")?.includes(DRAFT_COOKIE)) return runNormal();
+      const runNormal = () => {
+        if (passed) {
+          if (params && Object.keys(params).length) passed.value.params = params as Record<string, string>;
+          return runForVisitor(passed, false);
+        }
+        const cur = makeCtx({
+          request,
+          originalRequest: rawReq,
+          siteOrigin: site.origin ?? null,
+          dev,
+          params,
+          client: ci,
+          resolveClient: clientResolver,
+          observability: obs,
+        });
+        return runScope(cur, runForVisitor, cur, true);
+      };
+      if (!draftOn || !hasDraftCookie(request)) return runNormal();
       return runInDraftScope(request, site, dev, params, passed, ci, clientResolver, srv, rawReq, runNormal, (cur) =>
-        invoke(request, cur, !passed),
+        runForVisitor(cur, !passed),
       );
     };
   }
@@ -148,30 +168,27 @@ function makeEndpointRoute(
   return { path, methods: buildEndpointMethods(rt, handlers, allow, originOpt, path), allow };
 }
 
-export function buildEndpointRoutes(rt: EndpointRuntime, items: PreloadedEndpoint[]): Route[] {
+export async function compileApiEndpoints(rt: EndpointRuntime, found: readonly ProjectEndpoint[]): Promise<Route[]> {
+  const items = await Promise.all(
+    found.map(async ({ name, routePath, load }) => ({ name, routePath, module: (await load()) as Endpoint })),
+  );
+  let validateMod: typeof import("../site/validate") | undefined;
+  for (const { name, module: ep } of items) {
+    const hasExtraFn = Object.keys(ep).some(
+      (k) => k !== "HEAD" && !HTTP_VERBS.includes(k) && typeof ep[k] === "function",
+    );
+    if (hasExtraFn) {
+      validateMod ??= await import("../site/validate");
+      validateMod.assertEndpointMethodNames(ep as Record<string, unknown>, name);
+    }
+  }
   return items.map(({ name, routePath, module: ep }): Route => {
     const allowed = HTTP_VERBS.filter((verb) => typeof ep[verb] === "function");
     if (typeof ep.GET === "function") allowed.push("HEAD");
     const handlers: Partial<Record<string, EndpointHandler>> = {};
     for (const verb of HTTP_VERBS) if (typeof ep[verb] === "function") handlers[verb] = ep[verb] as EndpointHandler;
-    return makeEndpointRoute(
-      rt,
-      routePath ?? parseEndpointPath(name),
-      handlers,
-      allowed.join(", "),
-      ep.originCheck,
-      `/${name}`,
-    );
+    return makeEndpointRoute(rt, routePath, handlers, allowed.join(", "), ep.originCheck, `/${name}`);
   });
-}
-
-export async function loadApiEndpoints(rt: EndpointRuntime, root: string, srcDir: string): Promise<Route[]> {
-  const found = scanEndpoints(root, srcDir);
-  const modules = await Promise.all(found.map(({ dir, name }) => importUserModule<Endpoint>(`${dir}/${name}`)));
-  return buildEndpointRoutes(
-    rt,
-    found.map(({ name, routePath }, i) => ({ name, routePath, module: modules[i] })),
-  );
 }
 
 export function compileFileEndpoints(rt: EndpointRuntime, list: readonly FileEndpoint[]): Route[] {

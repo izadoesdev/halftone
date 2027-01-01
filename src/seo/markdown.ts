@@ -1,4 +1,15 @@
-/** Zero-dependency HTML -> Markdown converter with data-ai-* controls, HTML-safe text escaping, tables, code, lists, dl, forms, and islands. */
+import { decodeEntities } from "../core/entities";
+import {
+  CLOSE_BRACKET,
+  CODE_START,
+  escapeMarkdown,
+  finishLine,
+  markText,
+  OPEN_BRACKET,
+  readText,
+} from "./markdown-text";
+import { safeMarkdownUrl } from "./markdown-url";
+export { decodeEntities, escapeMarkdown };
 
 const MAX_DEPTH = 256;
 const VOID = new Set([
@@ -33,7 +44,6 @@ const DROP = new Set([
   "audio",
   "video",
   "dialog",
-  "math",
 ]);
 const BLOCK = new Set([
   "address",
@@ -76,248 +86,285 @@ const BLOCK = new Set([
   "tr",
   "ul",
 ]);
-const ENT: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " ",
-  ndash: "\u2013",
-  mdash: "\u2014",
-  lsquo: "\u2018",
-  rsquo: "\u2019",
-  ldquo: "\u201c",
-  rdquo: "\u201d",
-  hellip: "\u2026",
-  middot: "\u00b7",
-  copy: "\u00a9",
-  reg: "\u00ae",
-  trade: "\u2122",
-  bull: "\u2022",
-  rarr: "\u2192",
-  larr: "\u2190",
-  times: "\u00d7",
-  divide: "\u00f7",
-  minus: "\u2212",
-  plusmn: "\u00b1",
-};
-
 type TextNode = { kind: "text"; text: string };
 type ElemNode = {
   kind: "elem";
   tag: string;
   attrs: Record<string, string>;
   children: DomNode[];
-  start: number;
-  end: number;
+  isForeign: boolean;
 };
 type DomNode = TextNode | ElemNode;
 
-export function decodeEntities(s: string): string {
-  if (!s.includes("&")) return s;
-  return s.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z][a-zA-Z0-9]+));/g, (m, h, d, n) => {
-    const cp = h ? parseInt(h, 16) : d ? parseInt(d, 10) : 0;
-    return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : (ENT[n] ?? m);
-  });
+const RAW_ENDS = new Map(Array.from(RAW, (tag) => [tag, new RegExp(`</${tag}\\s*>`, "gi")]));
+
+/** Where the end tag of an element that has only text starts and ends. */
+function findRawEnd(html: string, tag: string, from: number): [number, number] | null {
+  const pattern = RAW_ENDS.get(tag)!;
+  pattern.lastIndex = from;
+  const found = pattern.exec(html);
+  return found && [found.index, pattern.lastIndex];
 }
 
-function findRawCloseTag(lowerHtml: string, tag: string, from: number): [number, number] | null {
-  const needle = "</" + tag;
-  let pos = from;
-  while (pos < lowerHtml.length) {
-    const idx = lowerHtml.indexOf(needle, pos);
-    if (idx === -1) return null;
-    let end = idx + needle.length;
-    while (end < lowerHtml.length && /\s/.test(lowerHtml[end])) end++;
-    if (lowerHtml[end] === ">") return [idx, end + 1];
-    pos = idx + needle.length;
+/** Behind the comment at `lt`. A browser also ends one at `--!>`, and takes `<!-->` and `<!--->` for empty ones. */
+function commentEnd(html: string, lt: number): number {
+  for (let at = lt + 2; at !== -1; at = html.indexOf("--", at + 1)) {
+    if (html[at + 2] === ">") return at + 3;
+    if (at >= lt + 4 && html.startsWith("!>", at + 2)) return at + 4;
   }
-  return null;
+  return html.length;
 }
 
-function parseHtml(html: string): ElemNode {
-  const root: ElemNode = {
-    kind: "elem",
-    tag: "#root",
-    attrs: Object.create(null),
-    children: [],
-    start: 0,
-    end: html.length,
+const EMPTY_ATTRS: Record<string, string> = Object.freeze(Object.create(null));
+const isWsCode = (c: number) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 160;
+const isLetterCode = (c: number) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+/** A tag of the head that says nothing to agents, in the one form that Bloodjet and Preact write. */
+const HEAD_TAG = /<(meta|link|script|style)(?:\s+[^\s"'<>=/]+(?:="[^"]*")?)*\s*(\/?)>/y;
+const isTagCode = (c: number) => isLetterCode(c) || (c >= 48 && c <= 57) || c === 58 || c === 45;
+/** A name and its value, in double quotes, in single ones or in none. A quote that nobody closed goes on to the end. */
+const ATTRIBUTE =
+  /([^=/>\t-\r \u00a0]*)[\t-\r \u00a0]*(?:=[\t-\r \u00a0]*(?:"([^"]*)"?|'([^']*)'?|([^>\t-\r \u00a0]*)))?/y;
+
+const decode = (text: string) => readText(decodeEntities(text));
+
+/** A piece of a page in its order: HTML of the site, or HTML that it got from somewhere, such as a comment. */
+export type HtmlSection = { own: string; foreign: string };
+const asSections = (html: string | readonly HtmlSection[]) =>
+  typeof html === "string" ? [{ own: html, foreign: "" }] : html;
+
+/** Stands in for foreign HTML, with its number and ";" behind it. Nothing that comes in keeps this character. */
+const HOLE = "\ufdef";
+const HOLES = /\ufdef(\d+);/g;
+/** Attributes that show agents something else than visitors. Only the site itself may. */
+const FOR_AGENTS = "data-ai-";
+
+/**
+ * Parses each piece of foreign HTML by itself, so that it can't end an element of the site, whatever tags it has.
+ * `step` returns whether everything is parsed.
+ */
+function createHtmlParser(sections: readonly HtmlSection[]) {
+  const pieces: string[] = [];
+  let own = "";
+  for (const section of sections) {
+    own += readText(section.own);
+    if (section.foreign) own += `${HOLE}${pieces.push(readText(section.foreign)) - 1};`;
+  }
+  const holes: { parent: ElemNode; node: ElemNode; piece: number }[] = [];
+  let tree = createTreeParser(own, false, pieces, holes);
+  let hole: (typeof holes)[number] | undefined;
+  const parents = new Set<ElemNode>();
+  const { root } = tree;
+  const step = (maxOps: number): boolean => {
+    if (!tree.step(maxOps)) return false;
+    if (hole) {
+      hole.node.children = tree.root.children;
+      parents.add(hole.parent);
+    }
+    hole = holes.pop();
+    if (hole) {
+      tree = createTreeParser(pieces[hole.piece]!, true, pieces, holes);
+      return false;
+    }
+    // Once for all pieces of a parent, which can have thousands.
+    for (const parent of parents) {
+      parent.children = parent.children.flatMap((c) => (c.kind === "elem" && c.tag === "#foreign" ? c.children : [c]));
+    }
+    return true;
   };
+  return { root, step };
+}
+
+function createTreeParser(
+  html: string,
+  isForeign: boolean,
+  pieces: readonly string[],
+  holes: { parent: ElemNode; node: ElemNode; piece: number }[],
+) {
+  const createNode = (tag: string, attrs = EMPTY_ATTRS): ElemNode => ({
+    kind: "elem",
+    tag,
+    attrs,
+    children: [],
+    isForeign,
+  });
+  const root = createNode("#root");
   const stack: ElemNode[] = [root];
   const len = html.length;
-  let lowerHtml: string | null = null;
   let i = 0;
 
   const pushText = (raw: string) => {
-    if (!raw) return;
-    const parent = stack[stack.length - 1];
-    const decoded = decodeEntities(raw);
-    const prev = parent.children.at(-1);
-    if (prev?.kind === "text") prev.text += decoded;
-    else parent.children.push({ kind: "text", text: decoded });
+    const parent = stack[stack.length - 1]!;
+    let from = 0;
+    for (let start = raw.indexOf(HOLE); start !== -1; start = raw.indexOf(HOLE, from)) {
+      const end = raw.indexOf(";", start);
+      pushPlainText(parent, raw.slice(from, start));
+      const node = createNode("#foreign");
+      parent.children.push(node);
+      holes.push({ parent, node, piece: Number(raw.slice(start + 1, end)) });
+      from = end + 1;
+    }
+    pushPlainText(parent, raw.slice(from));
   };
 
-  const closeTag = (tag: string, pos: number) => {
+  const pushPlainText = (parent: ElemNode, raw: string) => {
+    if (!raw) return;
+    const decoded = decode(raw);
+    const ch = parent.children;
+    const prev = ch.length ? ch[ch.length - 1] : undefined;
+    if (prev?.kind === "text") prev.text += decoded;
+    else ch.push({ kind: "text", text: decoded });
+  };
+
+  const closeTag = (tag: string) => {
     for (let k = stack.length - 1; k >= 1; k--) {
-      if (stack[k].tag === tag) {
-        while (stack.length > k) {
-          stack.at(-1)!.end = pos;
-          stack.pop();
-        }
+      if (stack[k]!.tag === tag) {
+        stack.length = k;
         return;
       }
     }
   };
 
-  while (i < len) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) {
-      pushText(html.slice(i));
-      break;
-    }
-    if (lt > i) pushText(html.slice(i, lt));
+  /** Not a head inside something else, such as code that shows it. A part of the page can't tell where it is. */
+  const isInPageHead = () => {
+    if (isForeign) return false;
+    const [, first, second] = stack;
+    return stack.length === 2
+      ? first!.tag === "head"
+      : stack.length === 3 && first!.tag === "html" && second!.tag === "head";
+  };
 
-    if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4);
-      i = end === -1 ? len : end + 3;
-      continue;
-    }
-    if (html[lt + 1] === "!" || html[lt + 1] === "?") {
-      const end = html.indexOf(">", lt + 2);
-      i = end === -1 ? len : end + 1;
-      continue;
-    }
-    if (html[lt + 1] === "/") {
-      const gt = html.indexOf(">", lt + 2);
-      const pos = gt === -1 ? len : gt + 1;
-      const name = html
-        .slice(lt + 2, gt === -1 ? len : gt)
-        .trim()
-        .toLowerCase();
-      if (name) closeTag(name, pos);
-      i = pos;
-      continue;
-    }
-
-    let j = lt + 1;
-    while (j < len && /[a-zA-Z0-9:-]/.test(html[j])) j++;
-    if (j === lt + 1) {
-      pushText("<");
-      i = lt + 1;
-      continue;
-    }
-
-    const tag = html.slice(lt + 1, j).toLowerCase();
-    const attrs: Record<string, string> = Object.create(null);
-    let selfClose = false;
-
-    while (j < len) {
-      while (j < len && /\s/.test(html[j])) j++;
-      if (j >= len) break;
-      if (html[j] === ">") {
-        j++;
+  function step(maxOps: number): boolean {
+    let ops = 0;
+    while (i < len) {
+      if (++ops > maxOps) return false;
+      const lt = html.indexOf("<", i);
+      if (lt === -1) {
+        pushText(html.slice(i));
+        i = len;
         break;
       }
-      if (html[j] === "/") {
-        if (html[j + 1] === ">") {
-          selfClose = true;
-          j += 2;
-          break;
-        }
-        // Stray slash inside an open tag (e.g. "<div /a>"): skip it so j always advances.
-        j++;
+      if (lt > i) pushText(html.slice(i, lt));
+
+      const nextCh = html.charCodeAt(lt + 1);
+      if (nextCh === 33 && html.startsWith("<!--", lt)) {
+        i = commentEnd(html, lt);
+        continue;
+      }
+      if (nextCh === 33 || nextCh === 63) {
+        const end = html.indexOf(">", lt + 2);
+        i = end === -1 ? len : end + 1;
+        continue;
+      }
+      if (nextCh === 47) {
+        const gt = html.indexOf(">", lt + 2);
+        const pos = gt === -1 ? len : gt + 1;
+        const name = html
+          .slice(lt + 2, gt === -1 ? len : gt)
+          .trim()
+          .toLowerCase();
+        if (name) closeTag(name);
+        i = pos;
         continue;
       }
 
-      const attrStart = j;
-      while (j < len && !/[\s=/>]/.test(html[j])) j++;
-      const attrName = html.slice(attrStart, j).toLowerCase();
-      while (j < len && /\s/.test(html[j])) j++;
+      if (!isLetterCode(nextCh)) {
+        pushText("<");
+        i = lt + 1;
+        continue;
+      }
+      if (isInPageHead()) {
+        // Of the head only the title counts, and most of a small page is head.
+        HEAD_TAG.lastIndex = lt;
+        const found = HEAD_TAG.exec(html);
+        if (found) {
+          const [, name, isClosed] = found;
+          i = HEAD_TAG.lastIndex;
+          if (RAW.has(name!) && !isClosed) i = findRawEnd(html, name!, i)?.[1] ?? len;
+          continue;
+        }
+      }
+      let j = lt + 2;
+      while (j < len && isTagCode(html.charCodeAt(j))) j++;
 
-      let attrVal = "";
-      if (html[j] === "=") {
+      const tag = html.slice(lt + 1, j).toLowerCase();
+      let attrs: Record<string, string> = EMPTY_ATTRS;
+      let selfClose = false;
+
+      if (j < len && html.charCodeAt(j) === 62) {
         j++;
-        while (j < len && /\s/.test(html[j])) j++;
-        if (html[j] === '"' || html[j] === "'") {
-          const quote = html[j++];
-          const valEnd = html.indexOf(quote, j);
-          attrVal = html.slice(j, valEnd === -1 ? len : valEnd);
-          j = valEnd === -1 ? len : valEnd + 1;
-        } else {
-          const valStart = j;
-          while (j < len && !/[\s>]/.test(html[j])) j++;
-          attrVal = html.slice(valStart, j);
-        }
-      }
-
-      if (attrName && !(attrName in attrs)) {
-        attrs[attrName] = decodeEntities(attrVal);
-      }
-      if (j === attrStart) j++;
-    }
-
-    const top = stack.at(-1)!.tag;
-    if (top === "p" && BLOCK.has(tag)) closeTag("p", lt);
-    else if ((tag === "li" && top === "li") || (tag === "option" && top === "option")) closeTag(tag, lt);
-    else if ((tag === "dt" || tag === "dd") && (top === "dt" || top === "dd")) closeTag(top, lt);
-    else if (tag === "tr" && (top === "td" || top === "th" || top === "tr")) closeTag("tr", lt);
-    else if ((tag === "td" || tag === "th") && (top === "td" || top === "th")) closeTag(top, lt);
-
-    const node: ElemNode = { kind: "elem", tag, attrs, children: [], start: lt, end: j };
-    stack.at(-1)!.children.push(node);
-
-    if (RAW.has(tag) && !selfClose) {
-      lowerHtml ??= html.toLowerCase();
-      const closed = findRawCloseTag(lowerHtml, tag, j);
-      if (closed) {
-        const [closeStart, closeEnd] = closed;
-        const inner = html.slice(j, closeStart);
-        if (inner) {
-          node.children.push({
-            kind: "text",
-            text: tag === "title" || tag === "textarea" ? decodeEntities(inner) : inner,
-          });
-        }
-        node.end = i = closeEnd;
       } else {
-        node.end = i = len;
+        while (j < len) {
+          while (j < len && isWsCode(html.charCodeAt(j))) j++;
+          if (j >= len) break;
+          const c = html.charCodeAt(j);
+          if (c === 62) {
+            j++;
+            break;
+          }
+          if (c === 47) {
+            if (html.charCodeAt(j + 1) === 62) {
+              selfClose = true;
+              j += 2;
+              break;
+            }
+            // Stray slash inside an open tag (e.g. "<div /a>"): skip it so j always advances.
+            j++;
+            continue;
+          }
+
+          ATTRIBUTE.lastIndex = j;
+          const [, name, inDouble, inSingle, bare] = ATTRIBUTE.exec(html)!;
+          j = ATTRIBUTE.lastIndex;
+          const attrName = name!.toLowerCase();
+          if (attrName && !(isForeign && attrName.startsWith(FOR_AGENTS))) {
+            if (attrs === EMPTY_ATTRS) attrs = Object.create(null);
+            if (!(attrName in attrs)) attrs[attrName] = decode(inDouble ?? inSingle ?? bare ?? "");
+          }
+        }
       }
-      continue;
+
+      const top = stack[stack.length - 1]!.tag;
+      if (top === "p" && BLOCK.has(tag)) closeTag("p");
+      else if ((tag === "li" && top === "li") || (tag === "option" && top === "option")) closeTag(tag);
+      else if ((tag === "dt" || tag === "dd") && (top === "dt" || top === "dd")) closeTag(top);
+      else if (tag === "tr" && (top === "td" || top === "th" || top === "tr")) closeTag("tr");
+      else if ((tag === "td" || tag === "th") && (top === "td" || top === "th")) closeTag(top);
+
+      const node = createNode(tag, attrs);
+      stack[stack.length - 1]!.children.push(node);
+
+      if (RAW.has(tag) && !selfClose) {
+        const closed = findRawEnd(html, tag, j);
+        if (closed) {
+          const [closeStart, closeEnd] = closed;
+          const inner = html.slice(j, closeStart).replace(HOLES, (_, piece) => pieces[piece]!);
+          if (inner) {
+            node.children.push({
+              kind: "text",
+              text: tag === "title" || tag === "textarea" ? decode(inner) : inner,
+            });
+          }
+          i = closeEnd;
+        } else {
+          i = len;
+        }
+        continue;
+      }
+
+      if (!VOID.has(tag) && !selfClose && stack.length < MAX_DEPTH) stack.push(node);
+      i = j;
     }
 
-    if (!VOID.has(tag) && !selfClose && stack.length < MAX_DEPTH) stack.push(node);
-    i = j;
+    return true;
   }
 
-  while (stack.length > 1) stack.pop()!.end = len;
-  return root;
+  return { root, step };
 }
 
-/** Idempotently strip `data-ai-only` elements from HTML served to browsers. */
-export function stripAgentOnlyHtml(html: string): string {
-  if (!html.includes("data-ai-only")) return html;
-  const ranges: [number, number][] = [];
-  const visit = (n: ElemNode) => {
-    if ("data-ai-only" in n.attrs) {
-      ranges.push([n.start, n.end]);
-      return;
-    }
-    for (const c of n.children) if (c.kind === "elem") visit(c);
-  };
-  visit(parseHtml(html));
-  if (!ranges.length) return html;
-  ranges.sort((a, b) => a[0] - b[0]);
-  let out = "",
-    cur = 0;
-  for (const [s, e] of ranges) {
-    if (s >= cur) {
-      out += html.slice(cur, s);
-      cur = e;
-    }
-  }
-  return out + html.slice(cur);
+function parseHtml(sections: readonly HtmlSection[]): ElemNode {
+  const parser = createHtmlParser(sections);
+  while (!parser.step(Infinity));
+  return parser.root;
 }
 
 export type HtmlToMarkdownOptions = {
@@ -357,23 +404,19 @@ const visibleText = (n: DomNode): string => {
     return n.tag === "svg" && n.attrs["aria-label"] ? n.attrs["aria-label"] : "";
   }
   let out = "";
+  let last = " ";
   for (const c of n.children) {
     const p = visibleText(c);
-    if (p) out += out && !/\s$/.test(out) && !/^\s/.test(p) ? " " + p : p;
+    if (!p) continue;
+    out += /\s/.test(last) || /^\s/.test(p) ? p : " " + p;
+    last = p.at(-1)!;
   }
   return out || (n.attrs["aria-label"] ?? "");
 };
 
-/** Escape raw HTML tags (`<`, `>`) and backticks in Markdown prose so `<script>` or `Array<T>` render safely. */
-export const escapeMdText = (s: string) => s.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-const escInline = (s: string, inLink = false) => {
-  const base = escapeMdText(s).replaceAll("`", "\\`");
-  return inLink ? base.replaceAll("[", "\\[").replaceAll("]", "\\]") : base;
-};
-const escPlainLinkLabel = (s: string) =>
-  escapeMdText(s).replaceAll("`", "\\`").replaceAll("[", "\\[").replaceAll("]", "\\]");
-const ws = (s: string) => s.replace(/\s+/g, " ");
-/** "Link to this heading" anchors: a same-page link whose only text is an icon, `#` or an aria-label. */
+const WS_COLLAPSE_RE = /[^\S ]|  /;
+const ws = (s: string) => (WS_COLLAPSE_RE.test(s) ? s.replace(/\s+/g, " ") : s);
+const oneLine = (s: string) => (s.includes("\n") ? s.replace(/(?<!\s)\s*\n\s*/g, " ") : s).trim();
 const isHeadingAnchor = (n: DomNode) =>
   n.kind === "elem" && n.tag === "a" && !!n.attrs.href?.startsWith("#") && /^[\s#¶§🔗]*$/u.test(rawText(n));
 const LIST = /^(?:ul|ol|menu)$/;
@@ -387,19 +430,6 @@ const isDropped = (e: ElemNode) =>
     ? OPAQUE.has(e.tag)
     : DROP.has(e.tag) || "hidden" in e.attrs || e.attrs["aria-hidden"] === "true");
 
-function safeUrl(raw: string, origin?: string, pagePath = "/", allowDataImg = false): string | null {
-  const t = raw.trim();
-  if (!t || t.startsWith("//")) return null;
-  if (allowDataImg && /^data:image\/(?:png|jpe?g|gif|webp|avif);/i.test(t)) return t;
-  if (t.startsWith("#") || /^(?:mailto|tel):/i.test(t)) return t;
-  const enc = (u: string) => u.replaceAll(" ", "%20").replaceAll("(", "%28").replaceAll(")", "%29");
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)) return /^https?:/i.test(t) ? enc(t) : null;
-  const base = URL.parse(pagePath, origin ?? "http://localhost");
-  const u = base ? URL.parse(t, base.href) : null;
-  if (!u || !/^https?:$/.test(u.protocol)) return null;
-  return enc(origin ? u.href : u.pathname + u.search + u.hash);
-}
-
 function codeSpan(text: string): string {
   let max = 0;
   for (const m of text.matchAll(/`+/g)) if (m[0].length > max) max = m[0].length;
@@ -411,72 +441,115 @@ function codeSpan(text: string): string {
   return `${f}${pad}${text}${pad}${f}`;
 }
 
-function formatTable(rows: string[][]): string {
-  const cols = rows.length ? Math.max(...rows.map((r) => r.length)) : 0;
-  if (!cols) return "";
-  const row = (r: string[]) =>
-    `| ${Array.from({ length: cols }, (_, c) =>
-      (r[c] ?? "")
-        .replaceAll("|", "\\|")
-        .replace(/\s*\n\s*/g, " ")
-        .trim(),
-    ).join(" | ")} |`;
-  return [row(rows[0]), `| ${Array.from({ length: cols }, () => "---").join(" | ")} |`, ...rows.slice(1).map(row)].join(
-    "\n",
-  );
+function formatTableRow(r: string[], cols: number): string {
+  let line = "| ";
+  for (let c = 0; c < cols; c++) {
+    if (c > 0) line += " | ";
+    let cell = r[c] ?? "";
+    if (cell.includes("|")) cell = cell.replaceAll("|", "\\|");
+    line += cell;
+  }
+  return line + " |";
 }
 
-/** Convert an HTML document or fragment into clean, HTML-escaped Markdown. */
-export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}): string {
-  const doc = parseHtml(html);
+function formatTable(rows: string[][]): string {
+  let cols = 0;
+  for (let i = 0; i < rows.length; i++) if (rows[i]!.length > cols) cols = rows[i]!.length;
+  if (!cols) return "";
+  const sep = "| " + "--- | ".repeat(cols - 1) + "--- |";
+  const out = new Array<string>(rows.length + 1);
+  out[0] = formatTableRow(rows[0]!, cols);
+  out[1] = sep;
+  for (let i = 1; i < rows.length; i++) out[i + 1] = formatTableRow(rows[i]!, cols);
+  return out.join("\n");
+}
+
+const NO_SPACE_AFTER = new RegExp(`[\\s([{–—${OPEN_BRACKET}-]$`);
+const NO_SPACE_BEFORE = new RegExp(`^[\\s.,;:!?)\\]}–—${CLOSE_BRACKET}-]`);
+
+export function htmlToMarkdown(html: string | readonly HtmlSection[], options: HtmlToMarkdownOptions = {}): string {
+  return renderDocument(parseHtml(asSections(html)), options);
+}
+
+const ASYNC_MD_MIN_CHARS = 32_768;
+const ASYNC_MD_SLICE_MS = 1.5;
+const yieldMacrotask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+export async function htmlToMarkdownAsync(
+  html: string | readonly HtmlSection[],
+  options: HtmlToMarkdownOptions = {},
+): Promise<string> {
+  const sections = asSections(html);
+  const length = sections.reduce((sum, { own, foreign }) => sum + own.length + foreign.length, 0);
+  if (length < ASYNC_MD_MIN_CHARS) return htmlToMarkdown(sections, options);
+  const parser = createHtmlParser(sections);
+  let deadline = performance.now() + ASYNC_MD_SLICE_MS;
+  while (!parser.step(1024)) {
+    if (performance.now() >= deadline) {
+      await yieldMacrotask();
+      deadline = performance.now() + ASYNC_MD_SLICE_MS;
+    }
+  }
+  if (performance.now() >= deadline) await yieldMacrotask();
+  return renderDocumentAsync(parser.root, options);
+}
+
+function createDocumentRenderer(doc: ElemNode, options: HtmlToMarkdownOptions = {}) {
   const { origin, pagePath = "/" } = options;
-  const root =
-    findFirst(doc, (e) => e.tag === "main") ??
-    findFirst(doc, (e) => e.tag === "article") ??
-    findFirst(doc, (e) => e.tag === "body") ??
-    doc;
-  const docTitle = findFirst(doc, (e) => e.tag === "title");
-  const docH1 = findFirst(doc, (e) => e.tag === "h1");
+  const findOwn = (tag: string) => findFirst(doc, (e) => e.tag === tag && !e.isForeign);
+  const root = findOwn("main") ?? findOwn("article") ?? findOwn("body") ?? doc;
+  const docTitle = findOwn("title");
+  const docH1 = findOwn("h1");
   const rootHasH1 = !!findFirst(root, (e) => e.tag === "h1" && !isDropped(e));
 
+  // A label of somebody else never names a field of the site.
+  const labelKey = (e: ElemNode, id: string) => `${e.isForeign} ${id}`;
   const labelsById = new Map<string, string>();
   for (const l of collectAll(root, (e) => e.tag === "label" && !!e.attrs.for)) {
     const t = ws(visibleText(l)).trim();
-    if (t) labelsById.set(l.attrs.for, t);
+    if (t) labelsById.set(labelKey(l, l.attrs.for), t);
   }
 
+  // Only the last character of the line counts. Searching all of it for each piece takes seconds for a long paragraph.
   const joinInline = (out: string, piece: string) =>
     !piece
       ? out
-      : out && !/[\s([{–—-]$/.test(out) && !/^[\s.,;:!?)\]}–—-]/.test(piece)
+      : out && !NO_SPACE_AFTER.test(out.slice(-1)) && !NO_SPACE_BEFORE.test(piece)
         ? out + " " + piece
         : out + piece;
 
+  let isInCell = false;
+  // In a table, "|" in code needs a backslash. With one of its own before that, the cell would end there.
+  const renderCode = (code: string, inLink: boolean) =>
+    isInCell && code.includes("\\|") ? markText(code, inLink) : CODE_START + codeSpan(code);
+
+  /** Text in the result is still marked: every line of it has to go through `finishLine`. */
   function renderInline(nodes: DomNode[], inLink = false): string {
     let out = "";
     for (const n of nodes) {
       if (n.kind === "text") {
-        out += escInline(ws(n.text), inLink);
+        out += markText(n.text, inLink);
         continue;
       }
       if ("data-ai-content" in n.attrs) {
-        out = joinInline(out, n.attrs["data-ai-content"]);
+        out = joinInline(out, markText(n.attrs["data-ai-content"], inLink));
         continue;
       }
       if (isDropped(n)) continue;
       let piece = "";
       switch (n.tag) {
         case "svg":
-          piece = n.attrs["aria-label"] ? escInline(n.attrs["aria-label"].trim(), inLink) : "";
+          piece = markText(n.attrs["aria-label"] ?? "", inLink);
           break;
         case "br":
           out += "\n";
           continue;
         case "code":
+        case "pre":
         case "kbd":
         case "samp": {
           const t = ws(rawText(n)).trim();
-          if (t) piece = codeSpan(t);
+          if (t) piece = renderCode(t, inLink);
           break;
         }
         case "strong":
@@ -499,10 +572,10 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
           break;
         }
         case "img": {
-          const alt = (n.attrs.alt ?? "").trim();
+          const alt = ws(n.attrs.alt ?? "").trim();
           if (alt) {
-            const src = safeUrl(n.attrs.src ?? "", origin, pagePath, true);
-            piece = src ? `![${escPlainLinkLabel(alt)}](${src})` : escapeMdText(alt);
+            const src = safeMarkdownUrl(n.attrs.src ?? "", origin, pagePath, true);
+            piece = src ? `![${markText(alt, true)}](${src})` : markText(alt, inLink);
           }
           break;
         }
@@ -512,9 +585,9 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
           break;
         }
         case "a": {
-          const text = renderInline(n.children, true).trim() || escPlainLinkLabel((n.attrs["aria-label"] ?? "").trim());
+          const text = renderInline(n.children, true).trim() || markText(n.attrs["aria-label"] ?? "", true).trim();
           if (text) {
-            const href = safeUrl(n.attrs.href ?? "", origin, pagePath);
+            const href = safeMarkdownUrl(n.attrs.href ?? "", origin, pagePath);
             piece = href ? `[${text}](${href})` : text;
           }
           break;
@@ -522,7 +595,15 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         case "button":
           if ("data-ai-only" in n.attrs) piece = renderInline(n.children, inLink).trim();
           break;
+        case "math": {
+          const formula = /<annotation encoding="application\/x-tex">([^<]+)/.exec(rawText(n))?.[1];
+          if (formula) piece = renderCode(ws(decode(formula)).trim(), inLink);
+          break;
+        }
         case "input":
+          // The state of an item in a list of tasks.
+          if (n.attrs.type === "checkbox" && "disabled" in n.attrs) piece = "checked" in n.attrs ? "[x] " : "[ ] ";
+          break;
         case "select":
         case "textarea":
           break;
@@ -534,9 +615,17 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
     return out;
   }
 
+  const renderText = (nodes: DomNode[]) => finishLine(renderInline(nodes).trim());
+  const renderCell = (nodes: DomNode[]) => {
+    isInCell = true;
+    const cell = finishLine(oneLine(renderInline(nodes)), "inline");
+    isInCell = false;
+    return cell;
+  };
+
   function renderForm(form: ElemNode): string {
-    const method = (form.attrs.method ?? "GET").toUpperCase();
-    const action = form.attrs.action ? safeUrl(form.attrs.action, origin, pagePath) : null;
+    const method = /^(?:post|dialog)$/i.test(form.attrs.method ?? "") ? form.attrs.method!.toUpperCase() : "GET";
+    const action = form.attrs.action ? safeMarkdownUrl(form.attrs.action, origin, pagePath) : null;
     const fields: string[] = [];
     let submitLabel: string | undefined;
     const walk = (el: ElemNode, encLabel?: string) => {
@@ -556,42 +645,44 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         const type = el.tag === "input" ? (el.attrs.type ?? "text").toLowerCase() : el.tag;
         if (type === "hidden") return;
         if (type === "submit") {
-          submitLabel = el.attrs.value || "Submit";
+          submitLabel = ws(el.attrs.value ?? "").trim() || "Submit";
           return;
         }
         const name = el.attrs.name ?? el.attrs.id ?? "";
-        const label = escapeMdText(
+        const label = ws(
           encLabel ||
-            (el.attrs.id && labelsById.get(el.attrs.id)) ||
+            (el.attrs.id && labelsById.get(labelKey(el, el.attrs.id))) ||
             el.attrs["aria-label"] ||
             el.attrs.placeholder ||
             name ||
             type,
-        );
-        const meta = [name && `\`${name}\``, type, "required" in el.attrs && "required"].filter(Boolean).join(", ");
+        ).trim();
+        const meta = [name && codeSpan(ws(name)), markText(type), "required" in el.attrs && "required"]
+          .filter(Boolean)
+          .join(", ");
         const opts =
           el.tag === "select"
             ? collectAll(el, (c) => c.tag === "option")
-                .map((o) => escapeMdText(ws(rawText(o)).trim()))
+                .map((o) => markText(rawText(o)).trim())
                 .filter(Boolean)
             : [];
-        fields.push(`- **${label}**${meta ? ` (${meta})` : ""}${opts.length ? `: ${opts.join(", ")}` : ""}`);
+        const field = `**${markText(label)}**${meta ? ` (${meta})` : ""}${opts.length ? `: ${opts.join(", ")}` : ""}`;
+        fields.push(`- ${finishLine(field, "inline")}`);
         return;
       }
       if (el.tag === "button" && (el.attrs.type ?? "submit").toLowerCase() === "submit") {
         const txt = ws(visibleText(el)).trim();
-        if (txt) submitLabel = escapeMdText(txt);
+        if (txt) submitLabel = txt;
         return;
       }
       for (const c of el.children) if (c.kind === "elem") walk(c, encLabel);
     };
     walk(form);
     if (!fields.length) return "";
-    if (submitLabel) fields.push(`- Submit: **${submitLabel}**`);
-    return `Form (${method}${action ? ` \`${action}\`` : ""}):\n${fields.join("\n")}`;
+    if (submitLabel) fields.push(`- Submit: ${finishLine(`**${markText(submitLabel)}**`, "inline")}`);
+    return `Form (${method}${action ? ` ${codeSpan(action)}` : ""}):\n${fields.join("\n")}`;
   }
 
-  /** Render an item's blocks on their own, then indent them under the marker (`1. ` needs three spaces, `- ` two). */
   function renderList(el: ElemNode): string {
     const items: string[] = [];
     let num = parseInt(el.attrs.start ?? "1", 10) || 1;
@@ -607,11 +698,14 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
   function renderItem(li: ElemNode): string {
     let out = "";
     let buf: DomNode[] = [];
+    let endsWithHeading = false;
     const push = (text: string, tight: boolean) => {
-      if (text) out += (out && (tight || /(?:^|\n)#{1,6} [^\n]*$/.test(out) ? "\n" : out && "\n\n")) + text;
+      if (!text) return;
+      out += (out && (tight || endsWithHeading ? "\n" : "\n\n")) + text;
+      endsWithHeading = /^#{1,6} /.test(text.slice(text.lastIndexOf("\n") + 1));
     };
     const flush = () => {
-      push(renderInline(buf).trim(), false);
+      push(renderText(buf), false);
       buf = [];
     };
     const walk = (nodes: DomNode[]) => {
@@ -619,7 +713,9 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         if (n.kind === "elem" && isDropped(n)) continue;
         if (n.kind === "elem" && ITEM_BLOCK.test(n.tag)) {
           flush();
-          push(renderBlock(n), LIST.test(n.tag));
+          const block = renderBlock(n);
+          // Right after text, a list with numbers has to start at 1 to be a list.
+          push(block, LIST.test(n.tag) && !/^(?!1\.)\d/.test(block));
         } else if (n.kind === "elem" && !INLINE_WRAPPER.test(n.tag) && hasItemBlock(n)) {
           flush();
           walk(n.children);
@@ -643,13 +739,13 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
           continue;
         }
         if (n.tag === "dt") {
-          const t = renderInline(n.children).trim();
+          const t = oneLine(renderInline(n.children));
           if (t) {
             if (!cur || cur.d.length) groups.push((cur = { t: [t], d: [] }));
             else cur.t.push(t);
           }
         } else if (n.tag === "dd") {
-          const d = renderBlocks(n.children).replace(/\n+/g, " ").trim();
+          const d = oneLine(renderInline(n.children));
           if (d) {
             if (!cur) groups.push((cur = { t: [], d: [d] }));
             else cur.d.push(d);
@@ -659,11 +755,10 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
     };
     walk(dl.children);
     return groups
-      .map((g) =>
-        g.t.length && g.d.length
-          ? `- **${g.t.join(", ")}**: ${g.d.join("; ")}`
-          : `- ${g.t.length ? `**${g.t.join(", ")}**` : g.d.join("; ")}`,
-      )
+      .map((g) => {
+        const terms = g.t.length ? `**${g.t.join(", ")}**` : "";
+        return `- ${finishLine([terms, g.d.join("; ")].filter(Boolean).join(": "))}`;
+      })
       .join("\n");
   }
 
@@ -673,31 +768,33 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
       for (const c of n.children) {
         if (c.kind !== "elem" || isDropped(c) || c.tag === "table") continue;
         if (c.tag === "tr") {
-          const cells = c.children
-            .filter((x): x is ElemNode => x.kind === "elem" && (x.tag === "th" || x.tag === "td") && !isDropped(x))
-            .map((x) => renderInline(x.children).trim());
+          const cells: string[] = [];
+          for (const x of c.children) {
+            if (x.kind === "elem" && (x.tag === "th" || x.tag === "td") && !isDropped(x)) {
+              cells.push(renderCell(x.children));
+            }
+          }
           if (cells.length) rows.push(cells);
-        } else if (/^(thead|tbody|tfoot)$/.test(c.tag)) walk(c);
+        } else if (c.tag === "thead" || c.tag === "tbody" || c.tag === "tfoot") walk(c);
       }
     };
     walk(table);
     return formatTable(rows);
   }
 
-  /** Custom elements and inline tags wrapped around blocks (`<my-app><h2>`) act as blocks themselves. */
   const wrapsBlock = (e: ElemNode): boolean =>
     e.tag !== "a" && e.children.some((c) => c.kind === "elem" && !isDropped(c) && (BLOCK.has(c.tag) || wrapsBlock(c)));
   const isCardLink = (a: ElemNode) => a.children.some((c) => c.kind === "elem" && BLOCK.has(c.tag));
 
   function renderBlock(el: ElemNode): string {
-    if ("data-ai-content" in el.attrs) return el.attrs["data-ai-content"];
+    if ("data-ai-content" in el.attrs) return escapeMarkdown(el.attrs["data-ai-content"]);
     if (isDropped(el)) return "";
     if (el.tag !== "table" && (el.attrs.role === "table" || el.attrs.role === "grid")) {
       const isAriaTable = (c: ElemNode) => c.attrs.role === "table" || c.attrs.role === "grid";
       const rows = collectAll(el, (c) => c.attrs.role === "row", isAriaTable)
         .map((r) =>
           collectAll(r, (c) => /^(cell|gridcell|columnheader|rowheader)$/.test(c.attrs.role ?? ""), isAriaTable).map(
-            (c) => renderInline(c.children).trim(),
+            (c) => renderCell(c.children),
           ),
         )
         .filter((r) => r.length);
@@ -715,22 +812,22 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
           .filter((n) => !isHeadingAnchor(n))
           .flatMap((n) => (n.kind === "elem" && n.tag === "a" && n.attrs.href?.startsWith("#") ? n.children : [n]));
         const t =
-          renderInline(nodes)
-            .replace(/\s*\n\s*/g, " ")
-            .trim() || escapeMdText((el.attrs["aria-label"] ?? "").trim());
+          finishLine(oneLine(renderInline(nodes)), "heading") ||
+          escapeMarkdown(el.attrs["aria-label"] ?? "", "heading");
         return t ? `${"#".repeat(Number(el.tag[1]))} ${t}` : "";
       }
       case "p":
-        return renderInline(el.children).trim();
+        return renderText(el.children);
       case "hr":
-        return "---";
+        // "---" is the border between two pages in llms-full.txt.
+        return "***";
       case "pre": {
         const codeEl = el.children.find((c): c is ElemNode => c.kind === "elem" && c.tag === "code") ?? el;
+        const named = codeEl.attrs["data-language"] ?? el.attrs["data-language"];
         const lang =
-          codeEl.attrs["data-language"] ??
-          el.attrs["data-language"] ??
-          (codeEl.attrs.class ?? el.attrs.class ?? "").match(/\b(?:language|lang)-([a-zA-Z0-9_+#.-]+)/)?.[1] ??
-          "";
+          (named === undefined
+            ? /\b(?:language|lang)-([\w+#.-]+)/.exec(codeEl.attrs.class ?? el.attrs.class ?? "")
+            : /^([\w+#.-]+)$/.exec(named))?.[1] ?? "";
         let code = rawText(codeEl);
         if (!code.includes("\n")) {
           const lines = collectAll(
@@ -758,7 +855,8 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
         const lbl = el.attrs["aria-label"]?.trim(),
           inner = renderBlocks(el.children);
         if (!lbl) return inner;
-        const body = inner.startsWith(`**${lbl}**`) ? inner : `**${escapeMdText(lbl)}**\n\n${inner}`;
+        const label = finishLine(`**${markText(lbl)}**`);
+        const body = inner.startsWith(label) ? inner : `${label}\n\n${inner}`;
         return body
           .split("\n")
           .map((l) => (l ? `> ${l}` : ">"))
@@ -775,37 +873,40 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
       case "form":
         return renderForm(el);
       case "details": {
-        const blocks = renderBlocks(el.children);
-        const summary = el.children.find((c): c is ElemNode => c.kind === "elem" && c.tag === "summary");
-        return summary && blocks === renderBlock(summary) ? "" : blocks;
+        const at = el.children.findIndex((c) => c.kind === "elem" && c.tag === "summary");
+        if (at === -1) return renderBlocks(el.children);
+        const before = renderBlocks(el.children.slice(0, at));
+        const after = renderBlocks(el.children.slice(at + 1));
+        if (!before && !after) return "";
+        return [before, renderBlock(el.children[at] as ElemNode), after].filter(Boolean).join("\n\n");
       }
       case "summary": {
         if (wrapsBlock(el)) return renderBlocks(el.children);
         const t = renderInline(el.children).trim();
-        return t ? `**${t}**` : "";
+        return t ? finishLine(`**${t}**`) : "";
       }
       case "figcaption": {
         const t = renderInline(el.children).trim();
-        return t ? (t.includes("_") ? `*${t}*` : `_${t}_`) : "";
+        return t ? finishLine(t.includes("_") ? `*${t}*` : `_${t}_`) : "";
       }
       case "a": {
-        if (!isCardLink(el)) return renderInline([el]).trim();
-        const href = safeUrl(el.attrs.href ?? "", origin, pagePath);
+        if (!isCardLink(el)) return renderText([el]);
+        const href = safeMarkdownUrl(el.attrs.href ?? "", origin, pagePath);
         const h = findFirst(el, (c) => /^h[1-6]$/.test(c.tag));
         if (h) {
-          const ht = renderInline(h.children, true).trim();
+          const ht = oneLine(renderInline(h.children, true));
           const rest = el.children
             .filter((c) => c !== h)
-            .map((c) => (c.kind === "text" ? escInline(ws(c.text)).trim() : renderBlock(c)))
+            .map((c) => (c.kind === "text" ? escapeMarkdown(c.text) : renderBlock(c)))
             .filter(Boolean);
-          const head = `${"#".repeat(Number(h.tag[1]))} ${href ? `[${ht}](${href})` : ht}`;
+          const head = `${"#".repeat(Number(h.tag[1]))} ${finishLine(href ? `[${ht}](${href})` : ht, "heading")}`;
           return rest.length ? `${head}\n\n${rest.join("\n\n")}` : head;
         }
-        const t = renderInline(el.children, true).replace(/\n+/g, " ").trim();
-        return t ? (href ? `[${t}](${href})` : t) : "";
+        const t = oneLine(renderInline(el.children, true));
+        return t ? finishLine(href ? `[${t}](${href})` : t) : "";
       }
       case "button":
-        return "data-ai-only" in el.attrs ? renderInline(el.children).trim() : "";
+        return "data-ai-only" in el.attrs ? renderText(el.children) : "";
       default:
         return renderBlocks(el.children);
     }
@@ -816,7 +917,7 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
     let buf: DomNode[] = [];
     const flush = () => {
       if (buf.length) {
-        const t = renderInline(buf).trim();
+        const t = renderText(buf);
         buf = [];
         if (t) out.push(t);
       }
@@ -828,7 +929,7 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
       }
       if ("data-ai-content" in n.attrs) {
         flush();
-        const c = n.attrs["data-ai-content"].trim();
+        const c = escapeMarkdown(n.attrs["data-ai-content"]);
         if (c) out.push(c);
         continue;
       }
@@ -849,28 +950,149 @@ export function htmlToMarkdown(html: string, options: HtmlToMarkdownOptions = {}
     return out.join("\n\n");
   }
 
-  let md = renderBlocks(root.children)
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  if (!rootHasH1 && options.title !== false) {
-    const fb =
-      (typeof options.title === "string" && options.title.trim()) ||
-      (docH1 ? ws(visibleText(docH1)).trim() : "") ||
-      (docTitle ? ws(rawText(docTitle)).trim() : "");
-    if (fb) md = md ? `# ${escapeMdText(fb)}\n\n${md}` : `# ${escapeMdText(fb)}`;
+  function finishMd(rawMd: string): string {
+    let md = rawMd.replace(/\n{3,}/g, "\n\n").trim();
+    if (!rootHasH1 && options.title !== false) {
+      const fb =
+        (typeof options.title === "string" && options.title.trim()) ||
+        (docH1 ? ws(visibleText(docH1)).trim() : "") ||
+        (docTitle ? ws(rawText(docTitle)).trim() : "");
+      if (fb) md = `# ${escapeMarkdown(fb, "heading")}${md && `\n\n${md}`}`;
+    }
+    if (options.frontmatter) {
+      const fm = ["---"];
+      const t =
+        (typeof options.title === "string" && options.title.trim()) || (docTitle ? ws(rawText(docTitle)).trim() : "");
+      if (t) fm.push(`title: ${JSON.stringify(t)}`);
+      if (options.description) fm.push(`description: ${JSON.stringify(options.description)}`);
+      if (options.canonicalUrl) fm.push(`url: ${JSON.stringify(options.canonicalUrl)}`);
+      fm.push("---");
+      md = fm.join("\n") + "\n\n" + md;
+    }
+    return md ? md + "\n" : "";
   }
-  if (options.frontmatter) {
-    const fm = ["---"];
-    const t =
-      (typeof options.title === "string" && options.title.trim()) || (docTitle ? ws(rawText(docTitle)).trim() : "");
-    if (t) fm.push(`title: ${JSON.stringify(t)}`);
-    if (options.description) fm.push(`description: ${JSON.stringify(options.description)}`);
-    if (options.canonicalUrl) fm.push(`url: ${JSON.stringify(options.canonicalUrl)}`);
-    fm.push("---");
-    md = fm.join("\n") + "\n\n" + md;
+
+  async function renderAsync(): Promise<string> {
+    let deadline = performance.now() + ASYNC_MD_SLICE_MS;
+    const maybeYield = async () => {
+      if (performance.now() >= deadline) {
+        await yieldMacrotask();
+        deadline = performance.now() + ASYNC_MD_SLICE_MS;
+      }
+    };
+    const renderTableAsync = async (table: ElemNode): Promise<string> => {
+      const trs: ElemNode[] = [];
+      const collect = (n: ElemNode) => {
+        for (const c of n.children) {
+          if (c.kind !== "elem" || isDropped(c) || c.tag === "table") continue;
+          if (c.tag === "tr") trs.push(c);
+          else if (c.tag === "thead" || c.tag === "tbody" || c.tag === "tfoot") collect(c);
+        }
+      };
+      collect(table);
+      const rows: string[][] = [];
+      let cols = 0;
+      for (let i = 0; i < trs.length; i++) {
+        const cells: string[] = [];
+        for (const x of trs[i]!.children) {
+          if (x.kind === "elem" && (x.tag === "th" || x.tag === "td") && !isDropped(x)) {
+            cells.push(renderCell(x.children));
+          }
+        }
+        if (cells.length) {
+          rows.push(cells);
+          if (cells.length > cols) cols = cells.length;
+        }
+        if ((i & 255) === 255) await maybeYield();
+      }
+      if (!cols) return "";
+      const out = new Array<string>(rows.length + 1);
+      out[0] = formatTableRow(rows[0]!, cols);
+      out[1] = "| " + "--- | ".repeat(cols - 1) + "--- |";
+      for (let i = 1; i < rows.length; i++) {
+        out[i + 1] = formatTableRow(rows[i]!, cols);
+        if ((i & 511) === 511) await maybeYield();
+      }
+      return out.join("\n");
+    };
+    const renderListAsync = async (el: ElemNode): Promise<string> => {
+      const items: string[] = [];
+      let num = parseInt(el.attrs.start ?? "1", 10) || 1;
+      for (let i = 0; i < el.children.length; i++) {
+        const item = el.children[i]!;
+        if (item.kind !== "elem" || item.tag !== "li" || isDropped(item)) continue;
+        const marker = el.tag === "ol" ? `${num++}. ` : "- ";
+        const text = renderItem(item);
+        if (text) items.push(marker + text.replace(/\n(?=[^\n])/g, "\n" + " ".repeat(marker.length)));
+        if ((i & 127) === 127) await maybeYield();
+      }
+      return items.join("\n");
+    };
+    const renderBlocksAsync = async (nodes: DomNode[]): Promise<string> => {
+      const out: string[] = [];
+      let buf: DomNode[] = [];
+      const flush = () => {
+        if (buf.length) {
+          const t = renderText(buf);
+          buf = [];
+          if (t) out.push(t);
+        }
+      };
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i]!;
+        if (n.kind === "text") {
+          if (n.text.trim() || buf.length) buf.push(n);
+          continue;
+        }
+        if ("data-ai-content" in n.attrs) {
+          flush();
+          const c = escapeMarkdown(n.attrs["data-ai-content"]);
+          if (c) out.push(c);
+          continue;
+        }
+        if (isDropped(n)) continue;
+        if (
+          BLOCK.has(n.tag) ||
+          n.attrs.role === "table" ||
+          n.attrs.role === "grid" ||
+          (n.tag === "a" && isCardLink(n)) ||
+          wrapsBlock(n)
+        ) {
+          flush();
+          let b: string;
+          if (n.tag === "table") b = await renderTableAsync(n);
+          else if (n.tag === "ul" || n.tag === "ol" || n.tag === "menu") b = await renderListAsync(n);
+          else if (
+            (n.tag === "div" || n.tag === "section" || n.tag === "article" || n.tag === "main") &&
+            n.attrs.role !== "table" &&
+            n.attrs.role !== "grid"
+          ) {
+            b = await renderBlocksAsync(n.children);
+          } else {
+            b = renderBlock(n);
+          }
+          if (b) out.push(b);
+          if ((i & 63) === 63) await maybeYield();
+        } else buf.push(n);
+      }
+      flush();
+      return out.join("\n\n");
+    };
+    return finishMd(await renderBlocksAsync(root.children));
   }
-  return md ? md + "\n" : "";
+
+  return {
+    renderSync: () => finishMd(renderBlocks(root.children)),
+    renderAsync,
+  };
 }
 
-/** Close to o200k for prose and code: about four characters per token. */
+function renderDocument(doc: ElemNode, options: HtmlToMarkdownOptions = {}): string {
+  return createDocumentRenderer(doc, options).renderSync();
+}
+
+function renderDocumentAsync(doc: ElemNode, options: HtmlToMarkdownOptions = {}): Promise<string> {
+  return createDocumentRenderer(doc, options).renderAsync();
+}
+
 export const estimateTokens = (md: string): number => Math.ceil(md.length / 4);

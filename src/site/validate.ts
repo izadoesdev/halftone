@@ -1,32 +1,41 @@
+import { writeWarn } from "../core/terminal";
 import { importUserModule } from "../core/project-state";
 import { readFileSync, statSync } from "node:fs";
+import { transpilerForPath } from "../core/client-boundary";
 import { dirname, join, resolve } from "node:path";
 import type { Page, Site } from "../index";
+import { compileAllowedOrigins } from "../core/outbound";
+import { HTTP_VERB_SET } from "../routing/endpoints";
+import { compileTrustProxy } from "../routing/proxy";
 import { scanForeignRouteFiles, SKIP_NON_ROUTE, suggestedRoutePath } from "./foreign-routes";
 
-export function nearestName(input: string, candidates: Iterable<string>, maxDist = 2): string | undefined {
-  const a = input.toLowerCase();
-  let best: string | undefined,
-    bestD = maxDist + 1;
-  for (const cand of candidates) {
-    const b = cand.toLowerCase();
-    if (Math.abs(a.length - b.length) >= bestD) continue;
-    const dp = Array.from({ length: b.length + 1 }, (_, j) => j);
-    for (let i = 1; i <= a.length; i++) {
-      let prev = dp[0];
-      dp[0] = i;
-      for (let j = 1; j <= b.length; j++) {
-        const s = dp[j];
-        dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
-        prev = s;
-      }
+/** How many typos apart two names are. Two neighbouring letters in the wrong order count as one. */
+function typoDistance(a: string, b: string): number {
+  let beforeLast: number[] = [];
+  let last = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const isSame = a[i - 1] === b[j - 1];
+      row[j] = Math.min(last[j - 1]! + (isSame ? 0 : 1), last[j]! + 1, row[j - 1]! + 1);
+      const isSwap = i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1];
+      if (isSwap) row[j] = Math.min(row[j]!, beforeLast[j - 2]! + 1);
     }
-    if (dp[b.length] < bestD) {
-      bestD = dp[b.length];
-      best = cand;
-    }
+    [beforeLast, last] = [last, row];
   }
-  return best;
+  return last[b.length]!;
+}
+
+export function nearestName(input: string, candidates: Iterable<string>, maxDistance = 2): string | undefined {
+  let nearest: string | undefined;
+  let nearestDistance = maxDistance + 1;
+  for (const candidate of candidates) {
+    const distance = typoDistance(input.toLowerCase(), candidate.toLowerCase());
+    if (distance >= nearestDistance) continue;
+    nearestDistance = distance;
+    nearest = candidate;
+  }
+  return nearest;
 }
 
 const SITE_KEYS = new Set(
@@ -56,10 +65,10 @@ const SITE_KEYS = new Set(
     navigation: 1,
     layout: 1,
     middleware: 1,
+    csp: 1,
     observability: 1,
     basePath: 1,
     assetPrefix: 1,
-    distDir: 1,
     trailingSlash: 1,
     allowedOrigins: 1,
     redirects: 1,
@@ -67,7 +76,9 @@ const SITE_KEYS = new Set(
     headers: 1,
     env: 1,
     cache: 1,
+    forms: 1,
     realtime: 1,
+    visitor: 1,
     trustProxy: 1,
     images: 1,
     onShutdown: 1,
@@ -121,7 +132,7 @@ const HOOK_RENAMES: Record<string, string> = {
   generateStaticParams: "staticParams",
   dynamic: "live = true",
   loader: "default(ctx) or render",
-  clientLoader: "island()",
+  clientLoader: '"use client"',
   clientAction: "action",
   getServerSideProps: "default(ctx) or render",
   getStaticProps: "default()",
@@ -160,17 +171,27 @@ export function validateSiteKeys(site: unknown, entry: string, allowOmittedPages
       throw new Error(`Unknown Page option "${k}" on "${p.path}" in ${entry}${h ? `. Use "${h}".` : "."}`);
     }
     if (typeof p.render === "function") validatePageFnSignature(p.render, "Page render", `${entry} (${p.path})`);
-    if (typeof p.action === "function") validateActionFnSignature(p.action, `${entry} (${p.path})`);
   }
   const siteLayout = (site as Site).layout;
   if (typeof siteLayout === "function") validatePageFnSignature(siteLayout, "Site layout", entry);
+  const s = site as Site & { images?: Record<string, unknown> };
+  if (s.trustProxy !== undefined) compileTrustProxy(s.trustProxy);
+  if (s.images) {
+    if (s.images.remotePatterns !== undefined) {
+      throw new Error(
+        "Site.images.remotePatterns is not supported; use remoteOrigins: string[] with exact http(s)://host[:port] origins.",
+      );
+    }
+    if (s.images.remoteOrigins !== undefined) {
+      compileAllowedOrigins(s.images.remoteOrigins as readonly unknown[], "Site.images.remoteOrigins");
+    }
+  }
 }
 
 export function collectReachable(
   entryFiles: readonly string[],
   root: string,
 ): { seen: Set<string>; unresolved: boolean } {
-  const tp = new Bun.Transpiler({ loader: "tsx" });
   const seen = new Set<string>();
   const q = entryFiles.map((f) => resolve(f));
   const normR = resolve(root);
@@ -185,8 +206,15 @@ export function collectReachable(
     } catch {
       continue;
     }
+    let imports: { path: string }[];
+    try {
+      imports = transpilerForPath(f).scanImports(src);
+    } catch {
+      unresolved = true;
+      continue;
+    }
     const dir = dirname(f);
-    for (const imp of tp.scanImports(src)) {
+    for (const imp of imports) {
       if (imp.path.startsWith("node:") || imp.path.startsWith("bun:")) continue;
       try {
         const res = Bun.resolveSync(imp.path, dir);
@@ -220,7 +248,7 @@ export function validateProjectLayout(root: string, site: Site, entryFiles: read
         `Found route file "${dir}/${f}" — Bloodjet reads file routes from routes/. Move it to "${target}".`,
       );
     }
-    console.warn(
+    writeWarn(
       `[bloodjet] Unused file "${dir}/${f}" — Bloodjet reads file routes from routes/. Move it to "${target}" if it is meant to be a route.`,
     );
   }
@@ -246,14 +274,12 @@ export function validateSpecialRouteName(fullPath: string, lowStem: string, lowE
 
 export type CandidateRouteFile = { fullPath: string; stem: string; lowExt: string };
 
-/** Report only unimported route-dir files that also default-export a component (never breaks kebab-case helpers). */
 export function validateUnusedRouteFiles(
   candidates: readonly CandidateRouteFile[],
   entryFiles: readonly string[],
   root: string,
 ): void {
   if (!candidates.length) return;
-  const tp = new Bun.Transpiler({ loader: "tsx" });
   const { seen, unresolved } = collectReachable(entryFiles, root);
   if (unresolved) return;
   for (const c of candidates) {
@@ -264,18 +290,23 @@ export function validateUnusedRouteFiles(
     } catch {
       continue;
     }
-    if (tp.scan(src).exports.includes("default")) {
+    let exports: string[];
+    try {
+      exports = transpilerForPath(c.fullPath).scan(src).exports;
+    } catch {
+      continue;
+    }
+    if (exports.includes("default")) {
       throw new Error(`Unexpected route file "${c.fullPath}". Move it to "${c.stem}/page${c.lowExt}" (or prefix "_").`);
     }
   }
 }
 
-/** Another framework's hook is certainly wrong. A near miss may be the author's own helper, so it only warns. */
 function checkExportName(name: string, rel: string, kind: "page" | "layout", known: Set<string>): void {
   const renamed = Object.hasOwn(HOOK_RENAMES, name) ? HOOK_RENAMES[name] : undefined;
   if (renamed) throw new Error(`Unknown ${kind} export "${name}" in "${rel}". Use "${renamed}".`);
   const near = nearestName(name, known, name.length < 5 ? 0 : name.length < 8 ? 1 : 2);
-  if (near) console.warn(`[bloodjet] "${rel}" exports "${name}". Did you mean "${near}"?`);
+  if (near) writeWarn(`[bloodjet] "${rel}" exports "${name}". Did you mean "${near}"?`);
 }
 
 export function validatePageExports(mod: Record<string, unknown>, rel: string, httpMethods: readonly string[]): void {
@@ -293,7 +324,7 @@ export function validateLayoutExports(mod: Record<string, unknown>, rel: string,
   for (const k of Object.keys(mod)) {
     if (LAYOUT_EXPORTS.has(k)) continue;
     if (PAGE_EXPORTS.has(k)) {
-      console.warn(`[bloodjet] Layout "${rel}" exports "${k}", which only works in page.tsx. It is ignored here.`);
+      writeWarn(`[bloodjet] Layout "${rel}" exports "${k}", which only works in page.tsx. It is ignored here.`);
       continue;
     }
     if (httpMethods.includes(k)) {
@@ -306,62 +337,68 @@ export function validateLayoutExports(mod: Record<string, unknown>, rel: string,
 
 export function checkNestedDocTags(bodyHtml: string, pagePath: string): void {
   if (!/<(?:html|head|body|title)[\s>]/i.test(bodyHtml)) return;
-  const bad = /<(html|head|body|title)(?=[\s>])/i.exec(
-    bodyHtml.replace(/<!--[^]*?-->|<(svg|script|style|template)\b[^]*?<\/\1>/gi, ""),
-  );
-  if (!bad) return;
-  const tag = bad[1].toLowerCase();
+  let badTag: string | undefined;
+  let skipDepth = 0;
+  new HTMLRewriter()
+    .on("svg,script,style,template", {
+      element(el) {
+        if (!el.canHaveContent || el.selfClosing) return;
+        skipDepth++;
+        el.onEndTag(() => {
+          skipDepth--;
+        });
+      },
+    })
+    .on("html,head,body,title", {
+      element(el) {
+        if (!skipDepth && !badTag) badTag = el.tagName;
+      },
+    })
+    .transform(bodyHtml);
+  if (!badTag) return;
   throw new Error(
-    tag === "title"
+    badTag === "title"
       ? `Page "${pagePath}" rendered <title> inside body. Set titles via meta: { title }.`
-      : `Page "${pagePath}" rendered <${tag}> inside layout or body. Bloodjet renders <html>, <head>, and <body>.`,
+      : `Page "${pagePath}" rendered <${badTag}> inside layout or body. Bloodjet renders <html>, <head>, and <body>.`,
   );
 }
 
-const HTTP_VERB_SET = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
-const TYPO_VERBS: Record<string, string> = {
-  DEL: "DELETE",
-  DELET: "DELETE",
-  DELTE: "DELETE",
-  DELEET: "DELETE",
-  PACH: "PATCH",
-  PTACH: "PATCH",
-  OPTION: "OPTIONS",
-  OPTONS: "OPTIONS",
-  OPTINS: "OPTIONS",
-  POTS: "POST",
-  POSTS: "POST",
-  GEET: "GET",
-  GETS: "GET",
-  PUTS: "PUT",
-};
+function methodExportError(name: string, file: string): string | undefined {
+  if (HTTP_VERB_SET.has(name) || name === "HEAD") return undefined;
+  const upper = name.toUpperCase();
+  if (HTTP_VERB_SET.has(upper) || upper === "HEAD") {
+    return `Invalid HTTP method export "${name}" in "${file}": use uppercase "${upper}"`;
+  }
+  // A lower-case name of three letters is more likely a helper than a method.
+  const mayBeMethod = name.length >= 4 || /^[A-Z]{3}$/.test(name);
+  const suggestion = upper === "DEL" ? "DELETE" : mayBeMethod ? nearestName(name, HTTP_VERB_SET, 1) : undefined;
+  if (suggestion) {
+    return `Misspelled HTTP method export "${name}" in "${file}": did you mean "${suggestion}"?`;
+  }
+  return undefined;
+}
 
-/** Reject misspelled, lowercase, or default-only HTTP method exports in api/** and routes/** at build time. */
-export function assertEndpointMethodNames(exportedNames: Iterable<string>, file: string, defaultFnOnly = false): void {
-  const names = [...exportedNames];
-  if (defaultFnOnly && names.length === 1 && names[0] === "default") {
+export function hasSuspectEndpointExport(exportedNames: Iterable<string>): boolean {
+  for (const name of exportedNames) {
+    if (methodExportError(name, "")) return true;
+  }
+  return false;
+}
+
+export function assertEndpointMethodNames(mod: Record<string, unknown>, file: string, defaultFnOnly = false): void {
+  const names = Object.keys(mod);
+  if (defaultFnOnly && names.length === 1 && names[0] === "default" && typeof mod.default === "function") {
     throw new Error(
       `API route "${file}" exports only default. Export named HTTP methods instead (GET, POST, PUT, PATCH, DELETE, OPTIONS).`,
     );
   }
   for (const name of names) {
-    if (HTTP_VERB_SET.has(name) || name === "HEAD") continue;
-    const upper = name.toUpperCase();
-    if (HTTP_VERB_SET.has(upper) || upper === "HEAD") {
-      throw new Error(`Invalid HTTP method export "${name}" in "${file}": use uppercase "${upper}"`);
-    }
-    if (/^[A-Z]{3,}$/.test(name)) {
-      const direct = TYPO_VERBS[name] ?? nearestName(name, HTTP_VERB_SET, 1);
-      if (direct) {
-        throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${direct}"?`);
-      }
-    } else if (TYPO_VERBS[upper] && name.length >= 4) {
-      throw new Error(`Misspelled HTTP method export "${name}" in "${file}": did you mean "${TYPO_VERBS[upper]}"?`);
-    }
+    if (typeof mod[name] !== "function") continue;
+    const err = methodExportError(name, file);
+    if (err) throw new Error(err);
   }
 }
 
-/** Reject unimported api/*.ts files whose sole export is a default function (certainly meant as a handler). */
 export async function validateDefaultOnlyApiFiles(
   candidates: readonly { abs: string; name: string }[],
   entryFiles: readonly string[],
@@ -386,22 +423,9 @@ export async function validateDefaultOnlyApiFiles(
   }
 }
 
-const PAGE_CTX_ONLY_KEYS = /\b(?:request|req|params|searchParams|cookies|locals|result)\b/;
-const ACTION_DESTRUCTURE_RE =
-  /^(?:async\s+)?(?:(?:function\s*\*?\s*)?[A-Za-z_$][\w$]*\s*|function\s*\*?\s*)?\(\s*\{([^}]+)\}/;
-
 export function validatePageFnSignature(fn: unknown, label: string, where: string): void {
   if (typeof fn !== "function" || fn.length < 2) return;
   throw new Error(
     `${label} in "${where}" takes ${fn.length} arguments — Bloodjet pages, layouts, and meta take one object ({ params, searchParams, request, cookies, locals, result }).`,
-  );
-}
-
-export function validateActionFnSignature(fn: unknown, where: string): void {
-  if (typeof fn !== "function" || fn.length > 1) return;
-  const match = ACTION_DESTRUCTURE_RE.exec(Function.prototype.toString.call(fn).trim());
-  if (!match || !PAGE_CTX_ONLY_KEYS.test(match[1]!)) return;
-  throw new Error(
-    `Page action in "${where}" destructures a page context object ({${match[1]}}). Bloodjet actions take (request, ctx).`,
   );
 }

@@ -1,9 +1,10 @@
+import { logError } from "../core/log-error";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { chmodSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { serverLine } from "../core/terminal";
+import { serverLine, writeOut, writeStyled } from "../core/terminal";
 import { getShutdown } from "../server/shutdown";
 import { checkPortAvailable, parseWorkerCount, supervise } from "../server/workers";
 import { BloodUnavailableError, bloodVersion, resolveBloodBinary } from "./compiler";
@@ -21,7 +22,6 @@ export type BloodServer = {
   url: URL;
   workers: number;
   beginDrain(): void;
-  installSignals(): void;
   stop(force?: boolean): Promise<void>;
   [Symbol.dispose](): void;
 };
@@ -67,7 +67,7 @@ async function bootBlood(root: string, port: number): Promise<BootedBlood> {
   const [{ tablePath, hybrid }, binary] = await Promise.all([
     buildBloodTable(root),
     resolveBloodBinary(root, {
-      onCompile: () => console.log(`Compiling Blood ${bloodVersion} native engine (cached for future starts)...`),
+      onCompile: () => writeOut(`Compiling Blood ${bloodVersion} native engine (cached for future starts)...`),
     }),
   ]);
   const listenPort = port || freePort(host);
@@ -129,9 +129,10 @@ async function startBloodFromBoot(
       port: explicitPort ? listenPort : 0,
       onDrain: hybrid ? beginDrain : undefined,
       onStop: stopUpstream,
+      handlesSignals: onFatalExit !== undefined,
       onFatal: onFatalExit
         ? (error) => {
-            console.error(error);
+            logError(error instanceof Error ? error.message : error);
             void group?.stop(true).finally(onFatalExit);
           }
         : undefined,
@@ -147,7 +148,8 @@ async function startBloodFromBoot(
             BLOODJET_INDEX: tablePath,
             BLOODJET_REUSEPORT: count > 1 ? "1" : "0",
             BLOODJET_WATCH_PARENT: "1",
-            ...(upstreamAddr ? { BLOODJET_UPSTREAM: upstreamAddr } : {}),
+            // This process waits itself before it stops Blood.
+            ...(upstreamAddr ? { BLOODJET_UPSTREAM: upstreamAddr, SHUTDOWN_DRAIN_DELAY_MS: "0" } : {}),
           },
           // Keep stdin pipe open so the kernel closes it on parent SIGKILL and Blood exits immediately.
           stdio: ["pipe", "inherit", "pipe"],
@@ -162,11 +164,13 @@ async function startBloodFromBoot(
         const ready = (async () => {
           for (let attempt = 0; attempt < 500 && !exited; attempt++) {
             try {
-              if ((await fetch(url, { method: "HEAD" })).status < 500) return;
+              // Whatever it says: a site may answer 503 at "/" on purpose.
+              await fetch(url, { method: "HEAD", redirect: "manual" });
+              return;
             } catch {}
             await Bun.sleep(5);
           }
-          await stderrDone;
+          if (exited) await stderrDone;
           throw new Error(`Blood server failed to start${stderrText ? `:\n${stderrText}` : ""}`);
         })();
         return { child, ready };
@@ -181,7 +185,6 @@ async function startBloodFromBoot(
     url,
     workers: count,
     beginDrain,
-    installSignals: () => group.installSignals(),
     stop: (force = false) => group.stop(force),
     [Symbol.dispose]() {
       void group.stop(true);
@@ -211,8 +214,7 @@ export async function execBlood(root: string, port: number): Promise<never | voi
   const booted = await bootBlood(root, port);
   if (booted.hybrid) {
     const server = await startBloodFromBoot(root, booted, "1", () => process.exit(1));
-    console.log(serverLine("start (blood)", server.url));
-    server.installSignals();
+    writeStyled(serverLine("start (blood)", server.url));
     await new Promise(() => {});
   }
   const { host, tablePath, binary, listenPort, explicitPort, url } = booted;
@@ -244,7 +246,7 @@ export async function execBlood(root: string, port: number): Promise<never | voi
     envPtrs = ptrArr(envBufs);
   _execPins = [binBuf, rootBuf, argvBufs, envBufs, argvPtrs, envPtrs];
   try {
-    console.log(serverLine("start (blood)", url));
+    writeStyled(serverLine("start (blood)", url));
     if (libc.symbols.chdir(ptr(rootBuf)) !== 0) return;
     libc.symbols.execve(ptr(binBuf), ptr(argvPtrs), ptr(envPtrs));
     try {

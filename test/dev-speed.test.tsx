@@ -15,6 +15,7 @@ import { devSite } from "../src/dev/site";
 import { liveReload } from "../src/client/live-reload";
 import { dev } from "../src/dev/server";
 import { launchChrome } from "./_chrome";
+import { CHROMIUM_BIN, skipIfNoChromium } from "./_platform";
 import { createDashboardFixture } from "./fixtures/dashboard-200";
 
 const tmpDirs: string[] = [];
@@ -29,18 +30,11 @@ afterEach(() => {
   while (tmpDirs.length) rmSync(tmpDirs.pop()!, { recursive: true, force: true });
 });
 
-function findChromium(): string | null {
-  const bins = [process.env.CHROME_PATH, "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"];
-  for (const bin of bins) {
-    if (bin && existsSync(bin)) return bin;
-  }
-  return null;
-}
+const hasNoChromium = () => skipIfNoChromium("the dev server in a browser");
 
 async function openCdp(url: string) {
-  const bin = findChromium();
-  if (!bin) return null;
-  const chrome = await launchChrome({ bin });
+  if (hasNoChromium()) return null;
+  const chrome = await launchChrome({ bin: CHROMIUM_BIN });
   const ws = new WebSocket(await chrome.firstPageWsUrl());
   await new Promise((r) => (ws.onopen = r));
   let seq = 1;
@@ -102,7 +96,7 @@ async function assertSnapshotMatchesFreshBuild(root: string, devFiles: Map<strin
   const fresh = await freshCompileFiles(root);
   const stripDevScript = (html: string) =>
     html
-      .replace(/<script type="module" src="\/_bloodjet\/dev\.js"><\/script>/g, "")
+      .replace(/<script type="module" src="\/_bloodjet\/dev\.js"[^>]*><\/script>/g, "")
       .replace(/src="\/_bloodjet\/[a-z0-9-]+\.js"/g, 'src="/_bloodjet/ENTRY.js"')
       .replace(/<link rel="modulepreload" href="\/_bloodjet\/[^"]+"\/?>/g, "");
 
@@ -137,19 +131,21 @@ test("incremental isolation: CSS edits skip SSR, island edits isolate bundles, a
   writeFileSync(
     resolve(dir, "IslandA.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       "function IslandA() { const [n] = useState(1); return <button>A:{n}</button>; }",
-      'export default island(import.meta, IslandA, "load");',
+      'export const hydrate = "load"; export default IslandA;',
     ].join("\n"),
   );
   writeFileSync(
     resolve(dir, "IslandB.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       "function IslandB() { const [n] = useState(2); return <button>B:{n}</button>; }",
-      'export default island(import.meta, IslandB, "load");',
+      'export const hydrate = "load"; export default IslandB;',
     ].join("\n"),
   );
   writeFileSync(
@@ -201,10 +197,11 @@ test("incremental isolation: CSS edits skip SSR, island edits isolate bundles, a
     writeFileSync(
       resolve(dir, "IslandA.tsx"),
       [
+        '"use client";',
         'import { useState } from "preact/hooks";',
-        'import { island } from "bloodjet";',
+
         "function IslandA() { const [n] = useState(1); return <button>A-v2:{n}</button>; }",
-        'export default island(import.meta, IslandA, "load");',
+        'export const hydrate = "load"; export default IslandA;',
       ].join("\n"),
     );
     const snapIsl = await site.check();
@@ -225,7 +222,7 @@ test("incremental isolation: CSS edits skip SSR, island edits isolate bundles, a
 });
 
 test("Chromium: 200-component React-compat dashboard keeps state across nested/memo/fwdRef/ctx/root", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const dir = makeTmp("dash200");
   const fx = createDashboardFixture(dir);
   const server = await dev(dir, 0);
@@ -277,8 +274,8 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
     });
 
     // 1. Nested useState component edit (KpiWidget1)
-    writeFileSync(fx.kpi1, readFileSync(fx.kpi1, "utf8").replace("KPI Metric 1", "KPI Metric 1 [E1]"));
-    await cdp.waitFor('document.querySelector(\'[data-testid="kpi-title-1"]\')?.textContent?.includes("[E1]")');
+    writeFileSync(fx.kpi1, readFileSync(fx.kpi1, "utf8").replace("KPI Metric 1", "KPI Metric 1 [Edit1]"));
+    await cdp.waitFor('document.querySelector(\'[data-testid="kpi-title-1"]\')?.textContent?.includes("[Edit1]")');
     expect(await readState()).toEqual({
       alive: "dash-session",
       filter: "svc",
@@ -288,8 +285,8 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
     });
 
     // 2. Nested React.memo component edit (ChartPanel3)
-    writeFileSync(fx.chart3, readFileSync(fx.chart3, "utf8").replace("Chart Series 3", "Chart Series 3 [E2]"));
-    await cdp.waitFor('document.querySelector(\'[data-testid="chart-title-3"]\')?.textContent?.includes("[E2]")');
+    writeFileSync(fx.chart3, readFileSync(fx.chart3, "utf8").replace("Chart Series 3", "Chart Series 3 [Edit2]"));
+    await cdp.waitFor('document.querySelector(\'[data-testid="chart-title-3"]\')?.textContent?.includes("[Edit2]")');
     expect(await readState()).toEqual({
       alive: "dash-session",
       filter: "svc",
@@ -299,8 +296,8 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
     });
 
     // 3. Nested React.forwardRef component edit (DialogBody1)
-    writeFileSync(fx.dialog1, readFileSync(fx.dialog1, "utf8").replace('"Dialog 1"', '"Dialog 1 [E3]"'));
-    await cdp.waitFor('document.querySelector(\'[data-testid="dlg-title-1"]\')?.textContent?.includes("[E3]")');
+    writeFileSync(fx.dialog1, readFileSync(fx.dialog1, "utf8").replace('"Dialog 1"', '"Dialog 1 [Edit3]"'));
+    await cdp.waitFor('document.querySelector(\'[data-testid="dlg-title-1"]\')?.textContent?.includes("[Edit3]")');
     expect(await readState()).toEqual({
       alive: "dash-session",
       filter: "svc",
@@ -310,8 +307,8 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
     });
 
     // 4. Shared React createContext provider edit (src/context.tsx) — must NOT unmount subtree!
-    writeFileSync(fx.context, readFileSync(fx.context, "utf8").replace("Ops Telemetry", "Ops Telemetry [E4]"));
-    await cdp.waitFor('document.querySelector(\'[data-testid="provider-title"]\')?.textContent?.includes("[E4]")');
+    writeFileSync(fx.context, readFileSync(fx.context, "utf8").replace("Ops Telemetry", "Ops Telemetry [Edit4]"));
+    await cdp.waitFor('document.querySelector(\'[data-testid="provider-title"]\')?.textContent?.includes("[Edit4]")');
     expect(await readState()).toEqual({
       alive: "dash-session",
       filter: "svc",
@@ -323,9 +320,9 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
     // 5. Hook-free anonymous arrow root island edit (src/DashboardApp.tsx)
     writeFileSync(
       fx.dashboardApp,
-      readFileSync(fx.dashboardApp, "utf8").replace("Synthetic 200-Component Dashboard", "Synthetic Dashboard [E5]"),
+      readFileSync(fx.dashboardApp, "utf8").replace("Synthetic 200-Component Dashboard", "Synthetic Dashboard [Edit5]"),
     );
-    await cdp.waitFor('document.querySelector(\'[data-testid="root-banner"]\')?.textContent?.includes("[E5]")');
+    await cdp.waitFor('document.querySelector(\'[data-testid="root-banner"]\')?.textContent?.includes("[Edit5]")');
     expect(await readState()).toEqual({
       alive: "dash-session",
       filter: "svc",
@@ -340,13 +337,14 @@ test("Chromium: 200-component React-compat dashboard keeps state across nested/m
 }, 30_000);
 
 test("Chromium: live SSR route with dynamic UUID data-props preserves island state on island edit", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const dir = makeTmp("live-uuid");
   writeFileSync(
     resolve(dir, "Counter.tsx"),
     [
+      '"use client";',
       'import { useEffect, useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       "function Counter({ reqId }: { reqId: string }) {",
       "  const [count, setCount] = useState(0);",
       "  const [ready, setReady] = useState(false);",
@@ -358,7 +356,7 @@ test("Chromium: live SSR route with dynamic UUID data-props preserves island sta
       "    </div>",
       "  );",
       "}",
-      'export default island(import.meta, Counter, "load");',
+      'export const hydrate = "load"; export default Counter;',
     ].join("\n"),
   );
   writeFileSync(
@@ -366,7 +364,7 @@ test("Chromium: live SSR route with dynamic UUID data-props preserves island sta
     [
       'import Counter from "./Counter";',
       "export default {",
-      "  pages: [",
+      "  visitor: null, pages: [",
       "    {",
       '      path: "/",',
       '      meta: { title: "Live UUID" },',
@@ -441,6 +439,7 @@ test("every genuine reload reason emits reloadReason over WebSocket and logs in 
     tagName: string;
     attrs = new Map<string, string>();
     childNodes: MNode[] = [];
+    ownerDocument = {};
     style = { cssText: "" };
     role = "";
     onload: (() => void) | null = null;
@@ -632,11 +631,8 @@ test("every genuine reload reason emits reloadReason over WebSocket and logs in 
         if (p.reloadReason) reasons.push(p.reloadReason);
       }
     }
-    const fakeFetch = async () => ({
-      ok: (opts?.status ?? 200) < 400,
-      status: opts?.status ?? 200,
-      text: async () => nextHtml,
-    });
+    const fakeFetch = async () =>
+      new Response(nextHtml, { status: opts?.status ?? 200, headers: { "X-Bloodjet-Page": "1" } });
     const prevBj = (globalThis as { $bloodjet?: unknown }).$bloodjet;
     if (opts?.hmrReason) {
       (globalThis as { $bloodjet?: unknown }).$bloodjet = { update: async () => opts.hmrReason };
@@ -649,7 +645,7 @@ test("every genuine reload reason emits reloadReason over WebSocket and logs in 
         "DOMParser",
         "WebSocket",
         "fetch",
-        `(${liveReload})();`,
+        `(${liveReload})(() => location.reload());`,
       );
       fn(
         doc,
@@ -758,21 +754,23 @@ test("200 mixed edits match fresh build, live open page & flat memory", async ()
   writeFileSync(
     resolve(dir, "IslandOne.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       'import { LABEL } from "./shared";',
       'function IslandOne() { const [n] = useState(0); return <button id="i1">{LABEL}:{n}</button>; }',
-      'export default island(import.meta, IslandOne, "load");',
+      'export const hydrate = "load"; export default IslandOne;',
     ].join("\n"),
   );
   writeFileSync(
     resolve(dir, "IslandTwo.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       'import { LABEL } from "./shared";',
       'function IslandTwo() { const [n] = useState(1); return <span id="i2">{LABEL}:{n}</span>; }',
-      'export default island(import.meta, IslandTwo, "load");',
+      'export const hydrate = "load"; export default IslandTwo;',
     ].join("\n"),
   );
   writeFileSync(resolve(dir, "article.ts"), 'export const ARTICLE = "Article v0";\n');
@@ -832,11 +830,12 @@ test("200 mixed edits match fresh build, live open page & flat memory", async ()
         writeFileSync(
           resolve(dir, "IslandOne.tsx"),
           [
+            '"use client";',
             'import { useState } from "preact/hooks";',
-            'import { island } from "bloodjet";',
+
             'import { LABEL } from "./shared";',
             `function IslandOne() { const [n] = useState(0); return <button id="i1">v${i}:{LABEL}:{n}</button>; }`,
-            'export default island(import.meta, IslandOne, "load");',
+            'export const hydrate = "load"; export default IslandOne;',
           ].join("\n"),
         );
         await site.check();
@@ -943,7 +942,7 @@ test("200 mixed edits match fresh build, live open page & flat memory", async ()
 }, 90_000);
 
 test("Chromium: all island forms update in-place (state kept on match, remount on hook change)", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const dir = makeTmp("all-island-forms");
   const sibling = resolve(dir, "Sibling.tsx");
   const f1 = resolve(dir, "InlineNamed.tsx");
@@ -957,73 +956,81 @@ test("Chromium: all island forms update in-place (state kept on match, remount o
   writeFileSync(
     sibling,
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       "function Sibling() {",
       "  const [n, setN] = useState(0);",
       '  return <button id="sib" onClick={() => setN((v) => v + 1)}>sib {n}</button>;',
       "}",
-      'export default island(import.meta, Sibling, "load");',
+      'export const hydrate = "load"; export default Sibling;',
     ].join("\n"),
   );
   const src1 = [
+    '"use client";',
     'import { useState } from "preact/hooks";',
-    'import { island } from "bloodjet";',
-    "export default island(import.meta, function InlineNamed() {",
+
+    "export const hydrate = 'load'; export default function InlineNamed() {",
     "  const [n, setN] = useState(0);",
     '  return <button id="f1" onClick={() => setN((v) => v + 1)}>f1-v1 {n}</button>;',
-    '}, "load");',
+    "}",
   ].join("\n");
   const src2 = [
+    '"use client";',
     'import { useState } from "preact/hooks";',
-    'import { island } from "bloodjet";',
-    "export default island(import.meta, () => {",
+
+    "export default () => {",
     "  const [n, setN] = useState(0);",
     '  return <button id="f2" onClick={() => setN((v) => v + 1)}>f2-v1 {n}</button>;',
-    '}, "load");',
+    "}",
   ].join("\n");
   const src3 = [
+    '"use client";',
     'import { useState } from "preact/hooks";',
-    'import { island } from "bloodjet";',
+
     "function SeparateFn() {",
     "  const [n, setN] = useState(0);",
     '  return <button id="f3" onClick={() => setN((v) => v + 1)}>f3-v1 {n}</button>;',
     "}",
-    'export default island(import.meta, SeparateFn, "load");',
+    'export const hydrate = "load"; export default SeparateFn;',
   ].join("\n");
   const src4 = [
+    '"use client";',
     'import { useState } from "preact/hooks";',
-    'import { island } from "bloodjet";',
-    "export const NamedBtn = island(import.meta, function NamedBtn() {",
+
+    "export const hydrate = 'load'; export function NamedBtn() {",
     "  const [n, setN] = useState(0);",
     '  return <button id="f4" onClick={() => setN((v) => v + 1)}>f4-v1 {n}</button>;',
-    '}, "load");',
+    "}",
   ].join("\n");
   const src5 = [
+    '"use client";',
     'import { memo, useState } from "preact/compat";',
-    'import { island } from "bloodjet";',
+
     "const MemoRoot = memo(function MemoRootInner() {",
     "  const [n, setN] = useState(0);",
     '  return <button id="f5" onClick={() => setN((v) => v + 1)}>f5-v1 {n}</button>;',
     "});",
-    'export default island(import.meta, MemoRoot, "load");',
+    'export const hydrate = "load"; export default MemoRoot;',
   ].join("\n");
   const src6 = [
+    '"use client";',
     'import { forwardRef, useState } from "preact/compat";',
-    'import { island } from "bloodjet";',
+
     "const FwdRoot = forwardRef<HTMLButtonElement, Record<string, unknown>>(function FwdRootInner(_p, ref) {",
     "  const [n, setN] = useState(0);",
     '  return <button ref={ref} id="f6" onClick={() => setN((v) => v + 1)}>f6-v1 {n}</button>;',
     "});",
-    'export default island(import.meta, FwdRoot, "load");',
+    'export const hydrate = "load"; export default FwdRoot;',
   ].join("\n");
   const src7 = [
+    '"use client";',
     'import { useState } from "preact/compat";',
-    'import { island } from "bloodjet";',
-    "export default island(import.meta, function CompatRoot() {",
+
+    "export const hydrate = 'load'; export default function CompatRoot() {",
     "  const [n, setN] = useState(0);",
     '  return <button id="f7" onClick={() => setN((v) => v + 1)}>f7-v1 {n}</button>;',
-    '}, "load");',
+    "}",
   ].join("\n");
 
   writeFileSync(f1, src1);
@@ -1108,7 +1115,7 @@ test("Chromium: all island forms update in-place (state kept on match, remount o
 }, 45_000);
 
 test("Chromium: shared lib updates both sides, error recovery keeps state, rapid edits & zero leak", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const { options } = await import("preact");
   const vnodeBefore = options.vnode;
   const dir = makeTmp("shared-and-recover");
@@ -1121,11 +1128,11 @@ test("Chromium: shared lib updates both sides, error recovery keeps state, rapid
     "export function Child() { const [n, s] = useState(0); " +
     'return <button id="c" onClick={() => s(n + 1)}>child1 {word} {n}</button>; }\n';
   const isleSrc =
+    '"use client";\n' +
     'import { useState } from "preact/hooks";\n' +
-    'import { island } from "bloodjet";\n' +
     'import { Child } from "./child";\n' +
-    "export default island(import.meta, function Isle() { const [n, s] = useState(0); " +
-    'return <div><button id="b" onClick={() => s((v) => v + 1)}>isle1 {n}</button><Child /></div>; }, "load");\n';
+    "export const hydrate = 'load'; export default function Isle() { const [n, s] = useState(0); " +
+    'return <div><button id="b" onClick={() => s((v) => v + 1)}>isle1 {n}</button><Child /></div>; }\n';
   writeFileSync(resolve(dir, "child.tsx"), childSrc);
   writeFileSync(resolve(dir, "isle.tsx"), isleSrc);
   writeFileSync(
@@ -1212,19 +1219,78 @@ test("Chromium: shared lib updates both sides, error recovery keeps state, rapid
   }
 }, 30_000);
 
+test("Chromium: an open page keeps running through broken saves, in client and server files", async () => {
+  if (hasNoChromium()) return;
+  const dir = makeTmp("broken-saves");
+  const counter = (name: string, label: string, tag = "button") =>
+    '"use client";\nimport { useState } from "preact/hooks";\n' +
+    `export default function ${name}() { const [n, set] = useState(0); ` +
+    `return <${tag} id="${name}" onClick={() => set(n + 1)}>${label} {n}</button>; }\n`;
+  const files = { left: resolve(dir, "Left.tsx"), right: resolve(dir, "Right.tsx"), text: resolve(dir, "text.tsx") };
+  const text = (label: string) => `export const Text = () => <p id="Text">${label}</p>;\n`;
+  writeFileSync(files.left, counter("Left", "left1"));
+  writeFileSync(files.right, counter("Right", "right1"));
+  writeFileSync(files.text, text("text1"));
+  // The page changes its own <html>, so taking the new HTML would mean a reload.
+  writeFileSync(
+    resolve(dir, "site.tsx"),
+    `import Left from "./Left";
+import Right from "./Right";
+import { Text } from "./text";
+const body = <main><script dangerouslySetInnerHTML={{ __html: "document.documentElement.dataset.ready = '1'" }} />
+  <Text /><Left /><Right /></main>;
+export default { pages: [{ path: "/", og: false, meta: { title: "Broken saves" }, body }] };`,
+  );
+
+  const server = await dev(dir, 0);
+  const url = `http://127.0.0.1:${server.port}/`;
+  const cdp = (await openCdp(url))!;
+  const hasError = '!!document.getElementById("bloodjet-error")';
+  const shows = (id: string, label: string) => `document.getElementById("${id}")?.textContent === "${label}"`;
+  try {
+    await cdp.waitFor('!!document.querySelector("#Right")?.__e');
+    await Bun.sleep(150);
+    await cdp.evalJs('window.__alive = true; document.querySelector("#Left").click()');
+    await cdp.waitFor(shows("Left", "left1 1"));
+
+    // One good and one broken save. Neither shows until both build, and then neither is missing.
+    writeFileSync(files.left, counter("Left", "left2"));
+    writeFileSync(files.right, counter("Right", "right2", "<"));
+    await cdp.waitFor(hasError);
+    const whileBroken = await fetch(url);
+    expect(whileBroken.status).toBe(500);
+    expect(await whileBroken.text()).toContain("Right.tsx");
+    writeFileSync(files.right, counter("Right", "right3"));
+    await cdp.waitFor(`!(${hasError}) && ${shows("Left", "left2 1")} && ${shows("Right", "right3 0")}`);
+    expect(await cdp.evalJs("window.__alive")).toBe(true);
+
+    writeFileSync(files.text, text("text2").replace("</p>", "</q>"));
+    await cdp.waitFor(hasError);
+    expect(await cdp.evalJs("window.__alive")).toBe(true);
+    writeFileSync(files.text, text("text3"));
+    await cdp.waitFor(`!(${hasError})`);
+    const fixed = await (await fetch(url)).text();
+    for (const label of ["text3", "left2", "right3"]) expect(fixed).toContain(label);
+  } finally {
+    await cdp.close();
+    await server.stop(true);
+  }
+}, 30_000);
+
 test("Chromium: open page matches fresh load across mixed CSS/static/island/shared/error edits", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const dir = makeTmp("open-page-parity");
   writeFileSync(resolve(dir, "style.css"), "h1 { color: rgb(10, 20, 30); }\n");
   writeFileSync(resolve(dir, "shared.ts"), 'export const VER = "v0";\n');
   writeFileSync(
     resolve(dir, "Widget.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       'import { VER } from "./shared";',
-      "export default island(import.meta, function Widget() { const [n, s] = useState(0); " +
-        'return <button id="w" onClick={() => s(n + 1)}>w:{VER}:{n}</button>; }, "load");',
+      "export const hydrate = 'load'; export default function Widget() { const [n, s] = useState(0); " +
+        'return <button id="w" onClick={() => s(n + 1)}>w:{VER}:{n}</button>; }',
     ].join("\n"),
   );
   writeFileSync(
@@ -1267,11 +1333,12 @@ test("Chromium: open page matches fresh load across mixed CSS/static/island/shar
         writeFileSync(
           resolve(dir, "Widget.tsx"),
           [
+            '"use client";',
             'import { useState } from "preact/hooks";',
-            'import { island } from "bloodjet";',
+
             'import { VER } from "./shared";',
-            "export default island(import.meta, function Widget() { const [n, s] = useState(0); " +
-              `return <button id="w" onClick={() => s(n + 1)}>w${i}:{VER}:{n}</button>; }, "load");`,
+            "export const hydrate = 'load'; export default function Widget() { const [n, s] = useState(0); " +
+              `return <button id="w" onClick={() => s(n + 1)}>w${i}:{VER}:{n}</button>; }`,
           ].join("\n"),
         );
         await cdp.waitFor(`document.querySelector("#w")?.textContent?.startsWith("w${i}:")`);
@@ -1299,18 +1366,19 @@ test("Chromium: open page matches fresh load across mixed CSS/static/island/shar
 }, 45_000);
 
 test("Chromium: static edit morph preserves focus, selection, open details/dialog & static inputs", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const dir = makeTmp("morph-state");
   writeFileSync(
     resolve(dir, "FormIsle.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
-      "export default island(import.meta, function FormIsle() {",
+
+      "export const hydrate = 'load'; export default function FormIsle() {",
       '  const [v, s] = useState("");',
       '  return <label>f <input id="in" value={v} ' +
         "onInput={(e) => s((e.currentTarget as HTMLInputElement).value)} /></label>;",
-      '}, "load");',
+      "}",
     ].join("\n"),
   );
   const makeSite = (stat: string, wrap = "div") =>
@@ -1445,29 +1513,31 @@ test("Chromium: static edit morph preserves focus, selection, open details/dialo
 }, 30_000);
 
 test("Chromium: Site.navigation keeps 0 reloads & state on edits after soft nav", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const dir = makeTmp("nav-hmr");
   writeFileSync(resolve(dir, "style.css"), "h1 { color: rgb(10, 20, 30); }\n");
   writeFileSync(resolve(dir, "shared.ts"), 'export const TAG = "tagA";\n');
   writeFileSync(
     resolve(dir, "ShellIsle.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
-      "export default island(import.meta, function ShellIsle() {",
+
+      "export const hydrate = 'load'; export default function ShellIsle() {",
       "  const [n, s] = useState(0);",
       '  return <button id="sh" onClick={() => s((v) => v + 1)}>sh1 {n}</button>;',
-      '}, "load");',
+      "}",
     ].join("\n"),
   );
   const pageBIsleSrc = [
+    '"use client";',
     'import { useState } from "preact/hooks";',
-    'import { island } from "bloodjet";',
+
     'import { TAG } from "./shared";',
-    "export default island(import.meta, function PageBIsle() {",
+    "export const hydrate = 'load'; export default function PageBIsle() {",
     "  const [n, s] = useState(0);",
     '  return <button id="pb" onClick={() => s((v) => v + 1)}>pb1 {TAG} {n}</button>;',
-    '}, "load");',
+    "}",
   ].join("\n");
   writeFileSync(resolve(dir, "PageBIsle.tsx"), pageBIsleSrc);
   const makeSite = (statB: string) =>
@@ -1562,20 +1632,22 @@ test("Chromium: Site.navigation keeps 0 reloads & state on edits after soft nav"
   }
 }, 35_000);
 
-test("500 consecutive dev edits keep server memory flat and output fresh", async () => {
+test("the second 500 dev edits in a row take no more memory, and the output stays fresh", async () => {
   const dir = makeTmp("mem500");
   writeFileSync(resolve(dir, "style.css"), "body { color: rgb(1, 2, 3); }\n");
-  writeFileSync(
-    resolve(dir, "Counter.tsx"),
-    [
-      'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
-      "export default island(import.meta, function Counter() {",
-      "  const [n, s] = useState(0);",
-      "  return <button onClick={() => s((v) => v + 1)}>c0 {n}</button>;",
-      '}, "load");',
-    ].join("\n"),
-  );
+  const writeCounter = (label: string) =>
+    writeFileSync(
+      resolve(dir, "Counter.tsx"),
+      [
+        '"use client";',
+        'import { useState } from "preact/hooks";',
+        "export const hydrate = 'load'; export default function Counter() {",
+        "  const [n, s] = useState(0);",
+        `  return <button onClick={() => s((v) => v + 1)}>${label} {n}</button>;`,
+        "}",
+      ].join("\n"),
+    );
+  writeCounter("c0");
   writeFileSync(
     resolve(dir, "site.tsx"),
     [
@@ -1588,52 +1660,25 @@ test("500 consecutive dev edits keep server memory flat and output fresh", async
   );
 
   const site = devSite(dir);
+  const editUntil = async (first: number, last: number) => {
+    for (let i = first; i <= last; i++) {
+      if (i % 5 === 0) writeFileSync(resolve(dir, "style.css"), `body { color: rgb(1, ${i % 250}, 3); }\n`);
+      else writeCounter(`r${i}`);
+      await site.check();
+    }
+    Bun.gc(true);
+    return process.memoryUsage();
+  };
   try {
     await site.load();
-    // Warm up 20 edits before baseline memory sample
-    for (let i = 1; i <= 20; i++) {
-      writeFileSync(
-        resolve(dir, "Counter.tsx"),
-        [
-          'import { useState } from "preact/hooks";',
-          'import { island } from "bloodjet";',
-          "export default island(import.meta, function Counter() {",
-          "  const [n, s] = useState(0);",
-          `  return <button onClick={() => s((v) => v + 1)}>w${i} {n}</button>;`,
-          '}, "load");',
-        ].join("\n"),
-      );
-      await site.check();
-    }
-    Bun.gc(true);
-    const heap0 = process.memoryUsage().heapUsed;
-    const rss0 = process.memoryUsage().rss;
-
-    for (let i = 1; i <= 500; i++) {
-      if (i % 5 === 0) {
-        writeFileSync(resolve(dir, "style.css"), `body { color: rgb(1, ${i % 250}, 3); }\n`);
-      } else {
-        writeFileSync(
-          resolve(dir, "Counter.tsx"),
-          [
-            'import { useState } from "preact/hooks";',
-            'import { island } from "bloodjet";',
-            "export default island(import.meta, function Counter() {",
-            "  const [n, s] = useState(0);",
-            `  return <button onClick={() => s((v) => v + 1)}>r${i} {n}</button>;`,
-            '}, "load");',
-          ].join("\n"),
-        );
-      }
-      await site.check();
-    }
+    // Memory still grows during the first edits, and by how much depends on the tests before this one.
+    const before = await editUntil(1, 500);
+    const after = await editUntil(501, 1000);
     const snap = await site.load();
-    expect(await snap.files.get("/index.html")!.text()).toContain("r499");
-    Bun.gc(true);
-    const heapDeltaMb = (process.memoryUsage().heapUsed - heap0) / (1024 * 1024);
-    const rssDeltaMb = (process.memoryUsage().rss - rss0) / (1024 * 1024);
-    expect(heapDeltaMb, `heap grew ${heapDeltaMb.toFixed(1)} MB over 500 edits`).toBeLessThan(40);
-    expect(rssDeltaMb, `rss grew ${rssDeltaMb.toFixed(1)} MB over 500 edits`).toBeLessThan(60);
+    expect(await snap.files.get("/index.html")!.text()).toContain("r999");
+    const grown = (key: "heapUsed" | "rss") => (after[key] - before[key]) / (1024 * 1024);
+    expect(grown("heapUsed"), "MB of heap that edits 501 to 1000 added").toBeLessThan(20);
+    expect(grown("rss"), "MB of memory that edits 501 to 1000 added").toBeLessThan(40);
   } finally {
     site.close();
   }
@@ -1653,17 +1698,19 @@ test("dev createContext rewrite emits plain JS for .mjs files and linked workspa
   symlinkSync(pkgDir, resolve(dir, "linked-pkg"), process.platform === "win32" ? "junction" : "dir");
   const makeIsle = (tag: string) =>
     [
+      '"use client";',
       'import { createContext } from "preact";',
+
       'import { useContext, useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
+
       'import { LocalCtx } from "./ctx.mjs";',
       'import { PkgCtx } from "./linked-pkg/index.mjs";',
       'const TsCtx = createContext<string>("ts-ctx");',
-      "export default island(import.meta, function CtxIsle() {",
+      "export const hydrate = 'load'; export default function CtxIsle() {",
       "  const [n, setN] = useState(0);",
       "  const a = useContext(LocalCtx), b = useContext(PkgCtx), c = useContext(TsCtx);",
       `  return <button id="ctx-btn" type="button" onClick={() => setN(n + 1)}>${tag}:{a}:{b}:{c}:{n}</button>;`,
-      '}, "load");',
+      "}",
     ].join("\n");
   writeFileSync(resolve(dir, "CtxIsle.tsx"), makeIsle("v1"));
   writeFileSync(
@@ -1680,7 +1727,7 @@ test("dev createContext rewrite emits plain JS for .mjs files and linked workspa
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("v1:mjs-ctx:pkg-ctx:ts-ctx:0");
 
-    if (findChromium()) {
+    if (!hasNoChromium()) {
       const cdp = await openCdp(`http://127.0.0.1:${server.port}/`);
       if (cdp) {
         try {
@@ -1706,7 +1753,7 @@ test("dev createContext rewrite emits plain JS for .mjs files and linked workspa
 });
 
 test("Chromium: enhance() page text edits apply without reload and keep form, scroll & enhanced state", async () => {
-  if (!findChromium()) return;
+  if (hasNoChromium()) return;
   const dir = makeTmp("enhance-morph");
   writeFileSync(
     resolve(dir, "copy.client.ts"),
@@ -1737,12 +1784,13 @@ test("Chromium: enhance() page text edits apply without reload and keep form, sc
   writeFileSync(
     resolve(dir, "counter.tsx"),
     [
+      '"use client";',
       'import { useState } from "preact/hooks";',
-      'import { island } from "bloodjet";',
-      "export default island(import.meta, function Counter() {",
+
+      "export const hydrate = 'load'; export default function Counter() {",
       "  const [n, setN] = useState(0);",
       '  return <button id="isle-btn" type="button" onClick={() => setN(n + 1)}>isle:{n}</button>;',
-      '}, "load");',
+      "}",
     ].join("\n"),
   );
   const makeSite = (label: string) =>
@@ -1825,5 +1873,436 @@ test("Chromium: enhance() page text edits apply without reload and keep form, sc
     }
   } finally {
     await server.stop(true);
+  }
+});
+
+test("CSS fast path runs while lazy background build is pending and flushes all pages on next load", async () => {
+  const dir = makeTmp("css-lazy");
+  writeFileSync(resolve(dir, "style.css"), `:root { --accent: #1a56db; } a { color: var(--accent); }\n`);
+  writeFileSync(
+    resolve(dir, "site.tsx"),
+    `export default {
+      style: "./style.css",
+      pages: [
+        { path: "/", og: false, meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        ...Array.from({ length: 30 }, (_, i) => ({
+          path: \`/p-\${i}/\`,
+          og: false,
+          meta: { title: \`Page \${i}\` },
+          body: <main><h1>Page {i}</h1></main>,
+        })),
+      ],
+    };`,
+  );
+  const s = devSite(dir);
+  try {
+    const snap0 = await s.load(new Set(["/"]));
+    expect(snap0.complete).toBeDefined();
+
+    writeFileSync(resolve(dir, "style.css"), `:root { --accent: #e11d48; } a { color: var(--accent); }\n`);
+    s.touch("style.css");
+    const snap1 = await s.check(new Set(["/"]));
+    expect(snap1.css?.length).toBe(1);
+    expect(snap1.css![0]![2]).toContain("#e11d48");
+
+    writeFileSync(resolve(dir, "style.css"), `:root { --accent: #059669; } a { color: var(--accent); }\n`);
+    s.touch("style.css");
+    const snap2 = await s.check(new Set(["/"]));
+    expect(snap2.css?.length).toBe(1);
+    expect(snap2.css![0]![2]).toContain("#059669");
+
+    const snap3 = await s.load(new Set(["/p-10/"]));
+    if (snap3.complete) await snap3.complete();
+    const p10Html = await snap3.files.get("/p-10/index.html")!.text();
+    expect(p10Html).toContain("#059669");
+  } finally {
+    s.close();
+  }
+});
+
+test("island fast path runs while lazy background build is pending and subsequent load of unbuilt page reflects edit", async () => {
+  const dir = makeTmp("island-lazy");
+  const makeCounter = (label: string) =>
+    `"use client";
+import { useState } from "preact/hooks";
+export default function Counter() {
+  const [n, setN] = useState(0);
+  return <button onClick={() => setN(n + 1)}>${label}:{n}</button>;
+}
+`;
+  const makeSite = (v: string) =>
+    `import Counter from "./Counter";
+export default {
+  pages: [
+    { path: "/", og: false, meta: { title: "Home ${v}" }, body: <main><h1>Home ${v}</h1><Counter /></main> },
+    ...Array.from({ length: 30 }, (_, i) => ({
+      path: \`/p-\${i}/\`,
+      og: false,
+      meta: { title: \`Page \${i} ${v}\` },
+      body: <main><h1>Page {i} ${v}</h1><Counter /></main>,
+    })),
+  ],
+};`;
+  writeFileSync(resolve(dir, "Counter.tsx"), makeCounter("ctr-v1"));
+  writeFileSync(resolve(dir, "site.tsx"), makeSite("v1"));
+  const s = devSite(dir);
+  try {
+    // Finish initial build once so cache.pageInputs is populated.
+    const init = await s.load(new Set(["/"]));
+    if (init.complete) await init.complete();
+
+    // Edit site.tsx to trigger a fresh incomplete lazy build (current.complete pending for 30 pages).
+    writeFileSync(resolve(dir, "site.tsx"), makeSite("v2"));
+    s.touch("site.tsx");
+    const lazySnap = await s.check(new Set(["/"]));
+    expect(lazySnap.complete).toBeDefined();
+
+    // Edit Counter.tsx while lazySnap.complete is still pending: must take island fast path!
+    writeFileSync(resolve(dir, "Counter.tsx"), makeCounter("ctr-v2"));
+    s.touch("Counter.tsx");
+    const fastSnap = await s.check(new Set(["/"]));
+    expect(fastSnap.hmr?.length).toBe(1);
+    expect(fastSnap.complete).toBeUndefined();
+
+    // Load an unbuilt page (/p-15/) next: must flush SSR cleanly and reflect both site v2 and Counter v2!
+    const nextSnap = await s.load(new Set(["/p-15/"]));
+    if (nextSnap.complete) await nextSnap.complete();
+    const p15Html = await nextSnap.files.get("/p-15/index.html")!.text();
+    expect(p15Html).toContain("Page 15 v2");
+    expect(p15Html).toContain("ctr-v2");
+  } finally {
+    s.close();
+  }
+});
+
+test("Chromium: an edit replaces only the files it reaches, and everything else keeps running", async () => {
+  if (hasNoChromium()) return;
+  const dir = makeTmp("one-file-edit");
+  const write = (name: string, text: string) => writeFileSync(resolve(dir, name), text);
+  mkdirSync(resolve(dir, "node_modules/tally"), { recursive: true });
+  write("node_modules/tally/package.json", JSON.stringify({ name: "tally", main: "index.js", type: "module" }));
+  write(
+    "node_modules/tally/index.js",
+    "globalThis.tallyStarts = (globalThis.tallyStarts ?? 0) + 1;\nexport let total = 0;\nexport const count = () => { total++; };",
+  );
+  const card = (label: string, extra = "") => `import { useState } from "react";
+import { count, total } from "tally";
+import * as words from "./words";
+import { shout } from "./format";
+${extra}
+export type CardProps = { id: string };
+const loadNote = () => import("./note");
+function Card({ id }: CardProps) {
+  const [n, setN] = useState(0);
+  const [note, setNote] = useState("");
+  return <section id={id}>
+    <button class="add" onClick={() => { count(); setN(n + 1); }}>{n}</button><i>{total}</i>
+    <button class="note" onClick={() => loadNote().then((m) => setNote(m.text))}>{note || "none"}</button>
+    <p>{shout("${label}")} {words.greeting}</p>
+  </section>;
+}
+export default Card;
+`;
+  const dialog = (label: string) => `export function Dialog() { return <b class="dialog">${label}</b>; }`;
+  const format = (mark: string) => `export const shout = (text: string) => text + "${mark}";`;
+  write("card.tsx", card("one"));
+  write("dialog.tsx", dialog("closed"));
+  write("words.ts", 'export const greeting = "hello";');
+  write("note.ts", 'export const text = "loaded";');
+  write("format.ts", format("!"));
+  write(
+    "app.tsx",
+    `"use client";
+import { useState } from "react";
+import Card from "./card";
+import { Dialog } from "./dialog";
+globalThis.appStarts = (globalThis.appStarts ?? 0) + 1;
+export default function App() {
+  const [open, setOpen] = useState(false);
+  return <main><Card id="card" /><button class="open" onClick={() => setOpen(true)}>open</button>{open && <Dialog />}</main>;
+}`,
+  );
+  write(
+    "site.tsx",
+    `import App from "./app";
+export default {
+  visitor: null, pages: [{ path: "/", meta: { title: "One" }, body: <App />, render: () => ({ body: <App key={crypto.randomUUID()} /> }) }],
+};`,
+  );
+  const server = await dev(dir, 0);
+  const cdp = await openCdp(`http://127.0.0.1:${server.port}/`);
+  if (!cdp) {
+    await server.stop(true);
+    return;
+  }
+  const text = (selector: string) => `document.querySelector(${JSON.stringify(selector)})?.textContent`;
+  const click = (selector: string) => cdp.evalJs(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const starts = () => cdp.evalJs("[globalThis.tallyStarts, globalThis.appStarts].join()");
+  try {
+    await cdp.waitFor("globalThis.appStarts === 1 && !!globalThis.$bloodjet");
+    await Bun.sleep(300);
+    await click(".add");
+    await cdp.waitFor(`${text(".add")} === "1"`);
+    await cdp.evalJs("window.__alive = true");
+
+    write("card.tsx", card("two"));
+    await cdp.waitFor(`${text("#card p")} === "two! hello"`);
+    expect(await starts()).toBe("1,1");
+
+    // The edited file still sees a package's own value change.
+    await click(".add");
+    await cdp.waitFor(`${text(".add")} === "2" && ${text("#card i")} === "2"`);
+
+    // Undoing the edit gives the browser a script it has already run.
+    write("card.tsx", card("one"));
+    await cdp.waitFor(`${text("#card p")} === "one! hello"`);
+    write("card.tsx", card("two"));
+    await cdp.waitFor(`${text("#card p")} === "two! hello"`);
+
+    // A helper is not a component, so the components using it run again. The app above them doesn't.
+    write("format.ts", format("?"));
+    await cdp.waitFor(`${text("#card p")} === "two? hello"`);
+    write("card.tsx", card("three"));
+    await cdp.waitFor(`${text("#card p")} === "three? hello"`);
+    expect(await starts()).toBe("1,1");
+
+    // A component edited before it is first shown must not appear in its old form.
+    write("dialog.tsx", dialog("edited"));
+    await Bun.sleep(1500);
+    await click(".open");
+    await cdp.waitFor(`${text(".dialog")} === "edited"`);
+
+    // Later rebuilds must not take away the parts an open page loads on demand.
+    await (await fetch(`http://127.0.0.1:${server.port}/`)).text();
+    write("dialog.tsx", dialog("again"));
+    await cdp.waitFor(`${text(".dialog")} === "again"`);
+    await (await fetch(`http://127.0.0.1:${server.port}/`)).text();
+    await click(".note");
+    await cdp.waitFor(`${text(".note")} === "loaded"`);
+
+    // A tab that missed an edit must not apply the next one on top of the old code.
+    await cdp.evalJs(`{
+      const parse = JSON.parse;
+      JSON.parse = (text) => {
+        const value = parse(text);
+        if (!value?.hmr) return value;
+        JSON.parse = parse;
+        throw new Error("lost");
+      };
+    }`);
+    write("words.ts", 'export const greeting = "missed";');
+    await Bun.sleep(500);
+    expect(await cdp.evalJs(text("#card p"))).toBe("three? hello");
+    write("dialog.tsx", dialog("later"));
+    await cdp.waitFor(`${text("#card p")} === "three? missed"`);
+
+    // An import the page doesn't have yet needs the whole bundle, and still keeps the page.
+    write("extra.ts", 'export const extra = "new";');
+    write("card.tsx", card("four", 'import { extra } from "./extra";').replace("{words.greeting}", "{extra}"));
+    await cdp.waitFor(`${text("#card p")} === "four? new"`);
+    expect(await cdp.evalJs(text(".add"))).toBe("2");
+    expect(await cdp.evalJs("window.__alive")).toBe(true);
+
+    const fresh = await (await fetch(`http://127.0.0.1:${server.port}/`)).text();
+    expect(fresh.replaceAll("<!-- -->", "")).toContain("four? new");
+  } finally {
+    await cdp.close();
+    await server.stop(true);
+  }
+}, 40_000);
+
+// Like the real compiler, build() keeps every class it was ever given.
+function installFakeTailwind(dir: string) {
+  mkdirSync(resolve(dir, "node_modules/tailwindcss"), { recursive: true });
+  writeFileSync(
+    resolve(dir, "node_modules/tailwindcss/package.json"),
+    JSON.stringify({ name: "tailwindcss", main: "index.js" }),
+  );
+  writeFileSync(resolve(dir, "node_modules/tailwindcss/index.css"), "/* tw-base */\n");
+  writeFileSync(
+    resolve(dir, "node_modules/tailwindcss/index.js"),
+    `export async function compile(css) {
+      const clean = css.replace(/@import\\s+["']tailwindcss["'];?/g, "");
+      const classes = new Set();
+      return {
+        root: null,
+        sources: [],
+        build(candidates) {
+          for (const c of candidates) if (/^(?:bg-|text-|tracking-)[a-z0-9-]+$/.test(c)) classes.add(c);
+          return clean + [...classes].sort().map((c) => "." + c + "{--tw:" + c + "}").join("");
+        },
+      };
+    }`,
+  );
+}
+
+test("saving a client component changes the open page once, with its new Tailwind classes, and never loses a save", async () => {
+  const dir = makeTmp("island-save");
+  installFakeTailwind(dir);
+  const card = resolve(dir, "Card.tsx");
+  const makeCard = (label: string, cls = "text-xl") =>
+    `"use client";\nexport default function Card() { return <p class="${cls}">${label}</p>; }\n`;
+  writeFileSync(card, makeCard("one"));
+  writeFileSync(resolve(dir, "style.css"), '@import "tailwindcss";\n');
+  writeFileSync(
+    resolve(dir, "site.tsx"),
+    `import Card from "./Card";
+export default {
+  style: "./style.css",
+  pages: [{ path: "/", og: false, meta: { title: "Cards" }, body: <main><Card /></main> }],
+};`,
+  );
+  const s = devSite(dir);
+  const save = (text: string) => {
+    writeFileSync(card, text);
+    s.touch("Card.tsx");
+  };
+  const script = async (snap: Awaited<ReturnType<typeof s.check>>) => {
+    expect(snap.hmr).toHaveLength(1);
+    const scripts = [...snap.files].filter(([url]) => url.endsWith(".js")).map(([, blob]) => blob.text());
+    return (await Promise.all(scripts)).join("\n");
+  };
+  try {
+    await s.load();
+
+    save(makeCard("two", "text-xl bg-rose-500"));
+    const edited = await s.check();
+    expect(await script(edited)).toContain("two");
+    expect(edited.css).toHaveLength(1);
+    expect(edited.css![0]![2]).toContain(".bg-rose-500");
+    expect(edited.css![0]![2]).toContain(".text-xl");
+
+    // Rendering the server's copy is not a new build for the page that already shows the edit.
+    const loading = s.load();
+    save(makeCard("three"));
+    const rendered = await loading;
+    expect(rendered.id).toBe(edited.id);
+    expect(await rendered.files.get("/index.html")!.text()).toContain(".bg-rose-500");
+
+    const during = await s.check();
+    expect(during.id).not.toBe(edited.id);
+    expect(await script(during)).toContain("three");
+
+    const checking = (save(makeCard("four")), s.check());
+    save(makeCard("five"));
+    await checking;
+    await s.check();
+    const html = await (await s.load()).files.get("/index.html")!.text();
+    expect(html).toContain("five");
+
+    // A request that finds the edit first must not turn it into a new build that reloads the open page.
+    save(makeCard("six"));
+    const requested = await s.load();
+    expect(await requested.files.get("/index.html")!.text()).toContain("six");
+    const announced = await s.check();
+    expect(announced.id).toBe(requested.id);
+    expect(await script(announced)).toContain("six");
+
+    save(makeCard("seven", "text-xl tracking-wide"));
+    const styledAgain = await s.check();
+    expect(await script(styledAgain)).toContain("seven");
+    expect(styledAgain.css).toHaveLength(1);
+    expect(styledAgain.css![0]![2]).toContain(".tracking-wide");
+  } finally {
+    s.close();
+  }
+});
+
+test("Chromium: a page with a large stylesheet keeps it when a CSS file or a component's classes change", async () => {
+  if (hasNoChromium()) return;
+  const dir = makeTmp("large-css");
+  installFakeTailwind(dir);
+  const write = (name: string, text: string) => writeFileSync(resolve(dir, name), text);
+  const filler = Array.from({ length: 3000 }, (_, i) => `.filler-${i} { margin: ${i}px }`).join("\n");
+  const css = (color: string) => `@import "tailwindcss";\nmain { color: ${color} }\n${filler}`;
+  const card = (label: string, cls: string) =>
+    `"use client";\nexport default function Card() { return <p class="${cls}">${label}</p>; }\n`;
+  write("style.css", css("rgb(1, 2, 3)"));
+  write("card.tsx", card("one", "text-xl"));
+  write(
+    "site.tsx",
+    `import Card from "./card";
+export default {
+  style: "./style.css",
+  pages: [{ path: "/", og: false, meta: { title: "Large" }, body: <main><Card /></main> }],
+};`,
+  );
+  const server = await dev(dir, 0);
+  const cdp = await openCdp(`http://127.0.0.1:${server.port}/`);
+  if (!cdp) {
+    await server.stop(true);
+    return;
+  }
+  const color = 'getComputedStyle(document.querySelector("main")).color';
+  const label = 'document.querySelector("p")?.textContent';
+  try {
+    await cdp.waitFor(`${color} === "rgb(1, 2, 3)" && !!globalThis.$bloodjet`);
+    await Bun.sleep(300);
+
+    write("card.tsx", card("two", "text-xl tracking-wide"));
+    await cdp.waitFor(`${label} === "two"`);
+    // The new class is styled by the time the edit shows.
+    expect(await cdp.evalJs('getComputedStyle(document.querySelector("p")).getPropertyValue("--tw")')).toBe(
+      "tracking-wide",
+    );
+    expect(await cdp.evalJs(color)).toBe("rgb(1, 2, 3)");
+
+    write("style.css", css("rgb(4, 5, 6)"));
+    await cdp.waitFor(`${color} === "rgb(4, 5, 6)"`);
+  } finally {
+    await cdp.close();
+    await server.stop(true);
+  }
+}, 40_000);
+
+test("Tailwind CSS fast path retains new utility class added in .tsx right before .css edit, and subsequent .tsx edits still re-scan", async () => {
+  const dir = makeTmp("tw-fast-order");
+  installFakeTailwind(dir);
+  const makeSite = (cls: string) =>
+    `export default {
+      style: "./style.css",
+      pages: [
+        { path: "/", og: false, meta: { title: "TW" }, body: <main><h1 class="${cls}">Hi</h1></main> },
+        ...Array.from({ length: 10 }, (_, i) => ({
+          path: \`/p-\${i}/\`,
+          og: false,
+          meta: { title: \`P\${i}\` },
+          body: <main><p>Page {i}</p></main>,
+        })),
+      ],
+    };`;
+  writeFileSync(resolve(dir, "style.css"), '@import "tailwindcss";\n.custom { color: #111; }\n');
+  writeFileSync(resolve(dir, "site.tsx"), makeSite("text-xl"));
+  const s = devSite(dir);
+  try {
+    const snap0 = await s.load(new Set(["/"]));
+    if (snap0.complete) await snap0.complete();
+    expect(await snap0.files.get("/index.html")!.text()).toContain(".text-xl");
+
+    // 1. Add a new utility class in site.tsx (full/lazy rebuild, leaving snap1.complete pending).
+    writeFileSync(resolve(dir, "site.tsx"), makeSite("text-xl bg-rose-500"));
+    s.touch("site.tsx");
+    const snap1 = await s.check(new Set(["/"]));
+    expect(await snap1.files.get("/index.html")!.text()).toContain(".bg-rose-500");
+
+    // 2. Edit style.css straight after: takes CSS fast path AND keeps .bg-rose-500!
+    writeFileSync(resolve(dir, "style.css"), '@import "tailwindcss";\n.custom { color: #222; }\n');
+    s.touch("style.css");
+    const snap2 = await s.check(new Set(["/"]));
+    expect(snap2.css?.length).toBe(1);
+    const fastCssText = snap2.css![0]![2]!;
+    expect(fastCssText).toContain(".bg-rose-500");
+    expect(fastCssText).toContain("#222");
+
+    // 3. Add another new utility class in site.tsx after the CSS fast path: staleTailwind must still fire!
+    writeFileSync(resolve(dir, "site.tsx"), makeSite("text-xl bg-rose-500 tracking-widest"));
+    s.touch("site.tsx");
+    const snap3 = await s.check(new Set(["/"]));
+    const html3 = await snap3.files.get("/index.html")!.text();
+    expect(html3).toContain(".tracking-widest");
+    expect(html3).toContain(".bg-rose-500");
+    expect(html3).toContain("#222");
+  } finally {
+    s.close();
   }
 });

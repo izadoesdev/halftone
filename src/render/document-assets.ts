@@ -1,53 +1,116 @@
-import { hash } from "../core/cache";
-import type { OptimizedAsset } from "../core/constants";
-import { probeImageFile, type ImageLayout } from "../images/optimize";
+import type { Manifest, OptimizedAsset } from "../core/constants";
+import { markImageLayout } from "../core/image-layout";
+import { hasAddressesToMove, isFileAddress, moveAddresses } from "../core/site-files";
+import {
+  imageKey,
+  isWidth,
+  probeImageFile,
+  takeAskedSizes,
+  type LocalImageOptions,
+  type Media,
+} from "../images/optimize";
 import type { ResolvedConfig } from "../routing/rules";
+import { decodeEntities } from "../core/entities";
+import { isOwnPath } from "../core/redirect";
+import { warnAboutValue } from "../core/value-warning";
 import type { RenderContext } from "./document";
 
-export const hasLocalRefs = (s: string) => s.includes("./") || s.includes("data-remote");
+/**
+ * Whether `text` stands in the page right after `before`. The search is for `text` alone, and it is quick only if its first
+ * and last letters are rare in a page. `src="` is made of common ones, and a "/" is in every closing tag.
+ */
+function hasAfter(html: string, before: string, text: string): boolean {
+  for (let at = html.indexOf(text); at !== -1; at = html.indexOf(text, at + text.length))
+    if (html.startsWith(before, at - before.length)) return true;
+  return false;
+}
 
-const LOCAL_SELECTOR =
-  'img[src^="./"],link[rel="icon"][href^="./"],link[rel="shortcut icon"][href^="./"],link[rel="apple-touch-icon"][href^="./"],meta[property="og:image"][content^="./"],meta[name="twitter:image"][content^="./"],a[download][href^="./"],link[as="image"][data-avif][href^="./"]';
+/** Whether a page made for one request has a picture to look up, or an address to move. */
+export const hasPictures = (html: string, { publicAssetPrefix }: ResolvedConfig): boolean =>
+  html.includes("data-avif") ||
+  html.includes("data-remote") ||
+  hasAfter(html, 'src="/', "_bloodjet/") ||
+  hasAfter(html, 'src="', "./") ||
+  hasAddressesToMove(html, publicAssetPrefix);
 
-async function rewriteLocalAsset(
+/**
+ * Data of a site can hold any address, so one that doesn't work stays as it is, and the build goes on. The next
+ * build looks again, because it may find the picture.
+ */
+function reportValue(ctx: RenderContext, reason: string): void {
+  ctx.hasUnresolved = true;
+  warnAboutValue(`Page ${ctx.page.path}: ${reason}`);
+}
+
+/** Says the same for a picture that isn't there and one that may not be shown, because a visitor can have written it. */
+function warnMissingPicture(ctx: RenderContext, address: string): void {
+  const advice = address.startsWith("./")
+    ? `A path in the code names no picture. Write import picture from "${address}" and use src={picture}, or move it to public/.`
+    : "It isn't a picture that this site has published. A draft's pictures are published once it isn't one.";
+  reportValue(ctx, `"${address}" stays as it is. ${advice}`);
+}
+
+export function recordManifestAsset(manifest: Manifest, key: string, src: string | undefined, asset: Media): void {
+  manifest.assets[key] = asset;
+  if (src) {
+    const srcKey = "src:" + src;
+    const prev = manifest.assets[srcKey];
+    if (!prev || (asset.width ?? 0) >= (prev.width ?? 0)) manifest.assets[srcKey] = asset;
+  }
+}
+
+const PICTURES = 'img[data-avif],img[src^="/_bloodjet/"],img[src^="./"],link[as="image"][data-avif]';
+
+/** The build doesn't know what size a page asks for at request time. The files are the same ones for every size. */
+function resizeAsset(asset: Media | undefined, width = 0): Media | undefined {
+  if (!width || !asset?.width || !asset.height) return asset;
+  return { ...asset, width, height: Math.max(1, Math.round((width * asset.height) / asset.width)) };
+}
+
+async function rewritePicture(
   ctx: RenderContext,
   el: HTMLRewriterTypes.Element,
   refs: Map<string, OptimizedAsset>,
   extraTags: string[],
 ) {
-  const { page, site, manifest, build } = ctx;
-  const attr = el.tagName === "img" ? "src" : el.tagName === "meta" ? "content" : "href";
-  const src = el.getAttribute(attr)!;
-  if (src.startsWith("./public/")) build?.publicPaths?.delete(src.slice(8));
-  if (el.hasAttribute("srcset")) {
-    throw new Error(`Remove srcset from ${src}. Bloodjet generates it from width and sizes.`);
-  }
-  const hint = el.tagName === "link" && el.getAttribute("as") === "image";
-  const width = hint || attr === "src" ? Number(el.getAttribute(hint ? "data-width" : "width")) : undefined;
-  const extra = el.getAttribute("data-widths") ?? "";
-  const picture = el.hasAttribute("data-avif");
-  const layout = (el.getAttribute("data-layout") ?? undefined) as ImageLayout | undefined;
-  const blur = el.getAttribute("data-placeholder") === "blur";
-  for (const a of ["data-widths", "data-avif", "data-layout", "data-placeholder", "data-quality"])
-    el.removeAttribute(a);
+  const { manifest, build } = ctx;
+  const hint = el.tagName === "link";
+  const attr = hint ? "href" : "src";
+  const src = decodeEntities(el.getAttribute(attr) ?? "");
+  // Such as an address of the server that makes pictures smaller.
+  if (!el.hasAttribute("data-avif") && !src.startsWith("./") && !isFileAddress(src)) return;
+  build?.publicPaths?.delete(src);
+  if (el.hasAttribute("srcset"))
+    return reportValue(ctx, `"${src}" stays as it is. Remove its srcset: Bloodjet makes one from width and sizes.`);
+  const askedWidth = Number(el.getAttribute(hint ? "data-width" : "width"));
+  // With 0 the picture has the width of its file.
+  const width = isWidth(askedWidth) ? askedWidth : 0;
+  const { asked, problem } = takeAskedSizes(el, src);
+  if (problem) reportValue(ctx, problem);
+  const { layout } = asked;
+  const options: LocalImageOptions = { ...asked, width, picture: el.hasAttribute("data-avif") };
+  el.removeAttribute("data-avif");
 
-  const key = hash(`${src}:${width}:${extra}:${picture}:${layout ?? ""}:${blur}`);
+  const key = imageKey(src, options);
   let optimized: OptimizedAsset | undefined;
   try {
-    optimized = build && (await build.optimize(src, width, extra, picture, layout, blur));
-  } catch (err) {
-    throw new Error(
-      `Page ${page.path}: failed to load local asset "${src}" (${err instanceof Error ? err.message : String(err)})`,
-    );
+    optimized = await build?.optimize(src, options);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return reportValue(ctx, `"${src}" stays as it is. ${reason}`);
   }
-  if (optimized && build?.next) refs.set(key, optimized);
-  const asset = optimized?.asset ?? manifest.assets[key];
-  if (!asset) throw new Error("Include local images and downloads in the static page body");
-  if (page.render && build) manifest.assets[key] = asset;
+  if (optimized) {
+    optimized.src = src;
+    if (build?.next) refs.set(key, optimized);
+  }
+  const known = optimized?.asset ?? manifest.assets[key] ?? manifest.assets["src:" + src];
+  const asset = resizeAsset(known, width);
+  if (!known || !asset) return warnMissingPicture(ctx, src);
+  if (build) recordManifestAsset(manifest, key, src, known);
   if (!hint) {
-    el.setAttribute(attr, el.tagName === "meta" && site.origin ? new URL(asset.src, site.origin).href : asset.src);
+    el.setAttribute(attr, asset.src);
+    markImageLayout(el, layout);
   }
-  if (attr !== "src" && !hint) return;
   const high = el.getAttribute("fetchpriority") === "high";
   if (high && el.getAttribute("loading") === "lazy") el.setAttribute("loading", "eager");
   const auto = el.getAttribute("loading") === "lazy" ? "auto, " : "";
@@ -98,7 +161,7 @@ async function fillPublicImageDims(
   config: ResolvedConfig,
 ) {
   const rawSrc = el.getAttribute("src") ?? "";
-  if (rawSrc.startsWith("//") || rawSrc.startsWith(config.localAssetPrefix) || rawSrc.startsWith("/_bloodjet/")) return;
+  if (!isOwnPath(rawSrc) || rawSrc.startsWith(config.localAssetPrefix) || rawSrc.startsWith("/_bloodjet/")) return;
   const hasW = el.hasAttribute("width");
   const hasH = el.hasAttribute("height");
   if (hasW && hasH) return;
@@ -136,15 +199,11 @@ export async function localizeHtml(
   snippet: string,
   extraTags: string[],
   refs: Map<string, OptimizedAsset>,
-  addInlineBytes: (n: number) => void,
 ): Promise<string> {
   const { site, config, build } = ctx;
-  if (!hasLocalRefs(snippet) && (!build || (!/<script/i.test(snippet) && !/<img\b/i.test(snippet)))) {
-    return snippet;
-  }
-  const rewriter = new HTMLRewriter().on(LOCAL_SELECTOR, {
-    element: (el) => rewriteLocalAsset(ctx, el, refs, extraTags),
-  });
+  if (!hasPictures(snippet, config) && (!build || !/<img\b/i.test(snippet))) return snippet;
+  const rewriter = new HTMLRewriter();
+  rewriter.on(PICTURES, { element: (el) => rewritePicture(ctx, el, refs, extraTags) });
   if (build?.publicFile && /<img\b/i.test(snippet)) {
     const publicFile = build.publicFile;
     rewriter.on('img[src^="/"]', { element: (el) => fillPublicImageDims(el, publicFile, config) });
@@ -152,20 +211,30 @@ export async function localizeHtml(
   if (snippet.includes("data-remote")) {
     const { rewriteRemoteImage } = await import("../images/route");
     rewriter.on("img[data-remote]", {
-      element: (el) => rewriteRemoteImage(el, site.images, config.basePath, extraTags),
+      element(el) {
+        const problem = rewriteRemoteImage(el, site.images, config.basePath, extraTags);
+        if (problem) reportValue(ctx, problem);
+      },
     });
   }
-  if (build) {
-    let executable = false;
-    rewriter.on("script:not([src])", {
+  const html = await rewriter.transform(new Response(snippet)).text();
+  return moveAddresses(html, config.publicAssetPrefix, site.origin);
+}
+
+/** How much inline JavaScript a page has, for the report of the build. */
+export function countInlineScript(html: string): number {
+  let bytes = 0;
+  let isExecutable = false;
+  new HTMLRewriter()
+    .on("script:not([src])", {
       element(el) {
         const type = el.getAttribute("type")?.trim().toLowerCase();
-        executable = !type || type === "module" || /^(?:application|text)\/(?:x-)?(?:java|ecma)script$/.test(type);
+        isExecutable = !type || type === "module" || /^(?:application|text)\/(?:x-)?(?:java|ecma)script$/.test(type);
       },
       text(chunk) {
-        if (executable) addInlineBytes(Buffer.byteLength(chunk.text));
+        if (isExecutable) bytes += Buffer.byteLength(chunk.text);
       },
-    });
-  }
-  return rewriter.transform(new Response(snippet)).text();
+    })
+    .transform(html);
+  return bytes;
 }

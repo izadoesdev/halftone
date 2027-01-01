@@ -1,5 +1,6 @@
-import { EMPTY_PARAMS } from "../core/page-context";
-import { errorPages } from "../core/constants";
+import { EMPTY_PARAMS, errorPages } from "../core/constants";
+import { CONTROL_CHARS } from "../core/http-utils";
+import { trimEndSlashes } from "../core/slashes";
 export type SegmentKind = "static" | "dynamic" | "optional" | "catchAll" | "optionalCatchAll";
 export type RouteParamValue = string | string[];
 export type RouteParamsRecord = Record<string, RouteParamValue>;
@@ -43,39 +44,40 @@ export interface RouteMatcher<T> {
   match(pathname: string): MatchResult<T> | undefined;
 }
 
-const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const NON_ASCII = /[^\x00-\x7f]/;
 const UNSAFE_STATIC = /[\x00-\x1f\x7f/?#\\[\]()%*:<>|"']/;
 const BRACKET_SEGMENT = /^(?:\[\[(\.\.\.)?([a-zA-Z]\w*)\]\]|\[(\.\.\.)?([a-zA-Z]\w*)\])$/;
 // RFC 3986 §3.3 pchar characters kept literal in path segments (React Router PR #15310).
 const PCHAR_OVERESCAPED = /%(?:24|26|2B|2C|3A|3B|3D|40)/gi;
 
+/**
+ * The one form of an address. "é" can also be written as "e" with an accent after it, as macOS does in file names, and a
+ * request only gets in with the short form. What a site writes takes this form where it comes in, so that nothing after
+ * that has two spellings to compare.
+ */
 export function normalizeNfc(value: string): string {
   return NON_ASCII.test(value) ? value.normalize("NFC") : value;
 }
 
-function encodePathSegment(value: string): string {
+export function encodePathSegment(value: string): string {
   return encodeURIComponent(value).replace(PCHAR_OVERESCAPED, decodeURIComponent);
 }
 
-/** True when `decoded` is "." or ".." or contains a "." / ".." traversal segment. */
 export function hasDotTraversal(decoded: string): boolean {
   if (decoded === "." || decoded === "..") return true;
   if (!decoded.includes("/")) return false;
   return decoded.split("/").some((part) => part === "." || part === "..");
 }
 
-/** Validate a static route segment (shared by site.tsx pages and routes/ directories). */
 export function isValidStaticSegment(name: string): boolean {
   const normalized = normalizeNfc(name);
   if (!normalized || normalized === "." || normalized === "..") return false;
   if (normalized[0] === "." || normalized[0] === "_") return false;
-  if (UNSAFE_STATIC.test(normalized)) return false;
+  if (UNSAFE_STATIC.test(normalized) || !normalized.isWellFormed()) return false;
   const lower = normalized.toLowerCase();
   return !lower.endsWith(".html") && !lower.endsWith(".md");
 }
 
-/** Validate a concrete param segment for href() and staticParams(): refuse "", ".", "..", and control chars. */
 export function validateParamSegment(value: string, label: string, rejectSlash = false): string {
   if (!value || CONTROL_CHARS.test(value) || hasDotTraversal(value)) {
     throw new Error(`Invalid route parameter "${value}" for ${label}`);
@@ -98,7 +100,6 @@ export function parseRouteSegment(raw: string): RouteSegment | null {
   return isValidStaticSegment(normalized) ? { kind: "static", raw: normalized, value: normalized } : null;
 }
 
-/** Validate a Bloodjet route pattern (shared by site.tsx and routes/). */
 export function isValidRoutePath(path: string): boolean {
   if (path === "/") return true;
   if (!path.startsWith("/") || path.startsWith("/api/")) return false;
@@ -121,7 +122,8 @@ export function isValidRoutePath(path: string): boolean {
 }
 
 export function routeShape(path: string): string {
-  const trimmed = path === "/" ? "/" : path.replace(/\/+$/, "");
+  const trimmed = path === "/" ? "/" : trimEndSlashes(path);
+  if (!trimmed.includes("[")) return trimmed;
   return trimmed
     .replace(/\[\[\.\.\.\w+\]\]/g, "[[...]]")
     .replace(/\[\.\.\.\w+\]/g, "[...]")
@@ -129,52 +131,6 @@ export function routeShape(path: string): string {
     .replace(/\[\w+\]/g, "[]");
 }
 
-export interface DecodedPath {
-  segments: string[];
-  trailing: boolean;
-  normalized: string;
-  hasSlash: boolean;
-}
-
-/** Split raw pathname on "/", decode each segment once, reject control chars, double slashes, and dot traversal. */
-export function decodePathname(pathname: string): DecodedPath | null {
-  if (!pathname.startsWith("/") || CONTROL_CHARS.test(pathname)) return null;
-  if (pathname === "/") {
-    return { segments: [], trailing: false, normalized: "/", hasSlash: false };
-  }
-  const trailing = pathname.endsWith("/");
-  const end = trailing ? pathname.length - 1 : pathname.length;
-  if (end <= 1) return null;
-
-  const segments: string[] = [];
-  const normalizedParts: string[] = [];
-  let hasSlash = false;
-  let pos = 1;
-  while (pos < end) {
-    const nextSlash = pathname.indexOf("/", pos);
-    const sliceEnd = nextSlash === -1 || nextSlash > end ? end : nextSlash;
-    if (sliceEnd === pos) return null; // Empty segment ("//")
-    const rawPart = pathname.slice(pos, sliceEnd);
-    let decoded = rawPart;
-    if (rawPart.includes("%")) {
-      try {
-        decoded = decodeURIComponent(rawPart);
-      } catch {
-        return null;
-      }
-      if (CONTROL_CHARS.test(decoded)) return null;
-      if (decoded.includes("/")) hasSlash = true;
-    }
-    if (hasDotTraversal(decoded)) return null;
-    segments.push(decoded);
-    normalizedParts.push(normalizeNfc(decoded));
-    pos = sliceEnd + 1;
-  }
-  const normalized = "/" + normalizedParts.join("/") + (trailing ? "/" : "");
-  return { segments, trailing, normalized, hasSlash };
-}
-
-/** Build a percent-encoded URL from a route pattern and typed params (RFC 3986 §3.3). */
 export function href(pattern: string, params?: Record<string, string | readonly string[] | undefined>): string {
   if (pattern === "/") return "/";
   const trailing = pattern.endsWith("/");
@@ -189,7 +145,7 @@ export function href(pattern: string, params?: Record<string, string | readonly 
     const raw = params?.[seg.value];
     if (seg.kind === "dynamic" || seg.kind === "optional") {
       if (typeof raw === "string" && raw) {
-        const clean = validateParamSegment(raw, `"${seg.value}" in "${pattern}"`);
+        const clean = validateParamSegment(raw, `"${seg.value}" in "${pattern}"`, true);
         out.push(encodePathSegment(clean));
       } else if (seg.kind === "dynamic") {
         throw new Error(`Missing required param "${seg.value}" for "${pattern}"`);
@@ -201,16 +157,12 @@ export function href(pattern: string, params?: Record<string, string | readonly 
       throw new Error(`Missing required catch-all "${seg.value}" for "${pattern}"`);
     }
     for (const item of list) {
-      const clean = validateParamSegment(item, `"${seg.value}" in "${pattern}"`);
+      const clean = validateParamSegment(item, `"${seg.value}" in "${pattern}"`, true);
       out.push(encodePathSegment(clean));
     }
   }
   return out.length ? "/" + out.join("/") + (trailing ? "/" : "") : "/";
 }
-
-// ---------------------------------------------------------------------------
-// Fast O(1) Static Map + O(depth) Radix Trie Route Matcher
-// ---------------------------------------------------------------------------
 
 interface Leaf<T> {
   value: T;
@@ -248,6 +200,9 @@ function buildMatch<T>(leaf: Leaf<T>, captured: readonly string[], tailValue?: R
   }
   return { value: leaf.value, params };
 }
+
+/** `[name]`, `:name` and `*name`. */
+const STARTS_PARAM = /[[:*]/;
 
 function parseMatcherSegment(raw: string): MatcherSegment {
   const hasMd = raw.endsWith(".md") && (raw[0] === ":" || raw[0] === "*" || raw[0] === "[");
@@ -326,7 +281,6 @@ function walkTrie<T>(
   return undefined;
 }
 
-/** Build an O(1) static + O(depth) radix trie matcher with strict left-to-right precedence. */
 export function createRouteMatcher<T>(entries: readonly { path: string; value: T }[]): RouteMatcher<T> {
   const staticMap = new Map<string, T>();
   const root: TrieNode<T> = {};
@@ -380,6 +334,12 @@ export function createRouteMatcher<T>(entries: readonly { path: string; value: T
       if (!staticMap.has("/")) staticMap.set("/", value);
       continue;
     }
+    // Most sites have far more fixed addresses than patterns, and the dev server lists them all at each save.
+    if (path.startsWith("/") && !STARTS_PARAM.test(path)) {
+      const fixed = normalizeNfc(path);
+      if (!staticMap.has(fixed)) staticMap.set(fixed, value);
+      continue;
+    }
     const slashSlot: 0 | 1 = path.endsWith("/") ? 1 : 0;
     const body = slashSlot ? path.slice(1, -1) : path.slice(1);
     const segments = body.split("/").map(parseMatcherSegment);
@@ -409,23 +369,20 @@ export function createRouteMatcher<T>(entries: readonly { path: string; value: T
 
   return {
     match(pathname: string): MatchResult<T> | undefined {
-      if (!pathname.includes("%")) {
-        let exact = staticMap.get(pathname);
-        if (exact !== undefined) return { value: exact, params: EMPTY_PARAMS };
-        if (NON_ASCII.test(pathname)) {
-          exact = staticMap.get(pathname.normalize("NFC"));
-          if (exact !== undefined) return { value: exact, params: EMPTY_PARAMS };
-        }
-        if (!hasDynamic) return undefined;
-      }
-      const decoded = decodePathname(pathname);
-      if (!decoded) return undefined;
-      if (!decoded.hasSlash) {
-        const exact = staticMap.get(decoded.normalized);
-        if (exact !== undefined) return { value: exact, params: EMPTY_PARAMS };
-      }
+      const exact = staticMap.get(pathname);
+      if (exact !== undefined) return { value: exact, params: EMPTY_PARAMS };
       if (!hasDynamic) return undefined;
-      return walkTrie(root, decoded.segments, 0, decoded.trailing ? 1 : 0, []);
+      if (!pathname.startsWith("/") || pathname.includes("//")) return undefined;
+      if (pathname === "/") return walkTrie(root, [], 0, 0, []);
+      const trailing = pathname.endsWith("/");
+      const body = trailing ? pathname.slice(1, -1) : pathname.slice(1);
+      if (!body) return undefined;
+      const segments = body.split("/");
+      for (let i = 0; i < segments.length; i++) {
+        const s = segments[i]!;
+        if (!s || s === "." || s === "..") return undefined;
+      }
+      return walkTrie(root, segments, 0, trailing ? 1 : 0, []);
     },
   };
 }

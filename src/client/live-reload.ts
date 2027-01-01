@@ -1,11 +1,25 @@
-export function liveReload(devUrl = "/_bloodjet/dev.js") {
+import type { DevErrorReport } from "../core/dev-error";
+
+/** A script in the page itself. Bloodjet's own markers are scripts the browser doesn't run. */
+const BODY_SCRIPT = 'script:not([type="bj"])';
+
+/** The server sends this function as text, so what it needs comes as an argument. */
+export function liveReload(reloadPage: () => void, devUrl = "/_bloodjet/dev.js") {
   const page = document.documentElement;
   const failed = page.dataset.bloodjetError;
   const assetBase = devUrl.slice(0, -6);
   const [visit] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
   let current = failed ?? (visit?.serverTiming?.find(({ name }) => name === "bloodjet")?.description || undefined);
   const domParser = typeof DOMParser === "function" ? new DOMParser() : null;
-  const parse = (html: string) => (domParser ?? new DOMParser()).parseFromString(html, "text/html").documentElement;
+  const parse = (html: string) => {
+    const root = (domParser ?? new DOMParser()).parseFromString(html, "text/html").documentElement;
+    // The script that adds those of the page has their tags in its text, see `sealScripts`.
+    const adding = root.querySelector<HTMLScriptElement>("head [data-bj-scripts]");
+    if (adding) adding.outerHTML = JSON.parse(adding.text.slice(adding.text.lastIndexOf('("') + 1, -1));
+    return root;
+  };
+  const visitorOf = ({ ownerDocument: { firstChild } }: HTMLElement) =>
+    firstChild?.nodeType === 8 && firstChild.nodeValue;
   const activeTheme = (globalThis as { __bloodjetTheme?: { attr?: string } }).__bloodjetTheme;
   const snapshotPage = () => {
     const copy = page.cloneNode(true) as HTMLElement;
@@ -22,22 +36,32 @@ export function liveReload(devUrl = "/_bloodjet/dev.js") {
   let sourcePath = location.pathname;
   type EnhEntry = { sig: string; tpl: HTMLElement; host: HTMLElement | null };
   const captureEnh = () =>
-    [...document.body.querySelectorAll<HTMLElement>("template[data-e]")].map((tpl) => {
+    [...document.body.querySelectorAll<HTMLElement>("script[data-e]")].map((tpl) => {
       const host = tpl.nextElementSibling as HTMLElement | null;
       if (host) host.setAttribute("data-bj-eh", "");
       return { sig: islandSig(tpl), tpl, host };
     });
 
-  function styleError(box: HTMLElement) {
-    const raw = (box.textContent ?? "").trimEnd();
+  /** The error for an issue or an AI. All of it comes from files and requests, so nothing in it may end the block. */
+  function errorAsMarkdown({ kind, text, versions }: DevErrorReport) {
+    const facts = `Page: ${location.pathname}\n\n${text}`;
+    let fence = "```";
+    while (facts.includes(fence)) fence += "`";
+    return `${kind === "build" ? "Build" : "Runtime"} error in development (${versions})\n\n${fence}text\n${facts}\n${fence}\n`;
+  }
+
+  function styleError(box: HTMLElement, report: DevErrorReport) {
+    const { title, files, source, fix = "", text } = report;
     const host = document.createElement("div");
     if (!host.attachShadow) return;
     const root = host.attachShadow({ mode: "open" });
     box.replaceChildren(host);
     box.style.cssText =
-      "all:initial;position:fixed;inset:0;z-index:2147483647;overflow:auto;overscroll-behavior:contain";
+      "all:initial;color-scheme:light dark;position:fixed;inset:0;z-index:2147483647;overflow:auto;overscroll-behavior:contain";
     box.role = "alert";
-    root.innerHTML = `<style>
+    const sheet = new CSSStyleSheet();
+    // A <style> would need the permission of Site.csp.
+    sheet.replaceSync(`
 :host{all:initial;display:block;box-sizing:border-box;min-height:100%;padding:0 6vw 64px;overflow-wrap:anywhere;
 color-scheme:light dark;background:light-dark(#edf1f1,#0d1114);color:light-dark(#141d23,#f3f4f1);
 --accent:light-dark(#971329,#bf122b);--rule:1px solid light-dark(#bfc9cc,#394347);--muted:light-dark(#48565d,#bcc6cc);
@@ -50,10 +74,10 @@ strong{font-size:21px;letter-spacing:-.04em}
 svg{color:var(--accent)}
 button{display:inline-flex;align-items:center;gap:.65em;font:600 15px system-ui;cursor:pointer;color:inherit;border:none;border-radius:7px;padding:12px 0;background:none}
 header button{background:light-dark(#1c272d,#edf1f1);color:light-dark(white,#12181b);padding:12px 18px}
-button:hover{opacity:.8}button:focus-visible,pre:focus-visible{outline:2px solid;outline-offset:4px}
+button:hover{opacity:.8}button:focus-visible,[tabindex]:focus-visible{outline:2px solid;outline-offset:4px}
 h1{font-size:clamp(31px,4.4vw,72px);line-height:1.07;letter-spacing:-.04em;font-weight:550;margin:clamp(32px,7vh,84px) 0 clamp(32px,6vh,76px);text-wrap:balance}
 h1.long{font-size:clamp(24px,2.6vw,42px);line-height:1.21;text-wrap:pretty}
-code{font:600 clamp(14px,1.25vw,19px)/1.6 var(--mono)}
+code{white-space:pre-line;font:600 clamp(14px,1.25vw,19px)/1.6 var(--mono)}
 pre{font:clamp(13px,1.35vw,21px)/1.85 var(--mono);tab-size:2;margin:14px 0 0;border-block:var(--rule);padding:20px 0;overflow:auto;background:light-dark(#f8faf9,#171d21)}
 section{width:max-content;min-width:100%}
 section>span{display:block;padding-inline-end:1.4em}
@@ -67,46 +91,38 @@ p{font-size:clamp(16px,1.35vw,21px);margin:0;text-wrap:pretty}
 footer button{flex-shrink:0}
 footer button:before{content:"+";font:20px var(--mono)}
 footer [aria-expanded=true]:before{content:"−"}
-#trace{white-space:pre-wrap;font:14px/1.75 var(--mono);color:var(--muted)}
-@media(max-width:650px){footer{align-items:start;flex-direction:column}header button{font-size:14px;padding:11px 13px}i{padding:0 1em}pre{margin-inline:-6vw}strong{gap:7px;font-size:18px}}
-@media(prefers-reduced-motion:no-preference){button{transition:opacity .2s}}
-</style><main>
+#trace{white-space:pre;overflow:auto;padding-bottom:12px;font:14px/1.75 var(--mono);color:var(--muted)}
+@media(max-width:650px){footer{align-items:start;flex-direction:column}header button{font-size:14px;padding:11px 13px}i{padding:0 1em}pre{margin-inline:-6vw}#trace{margin-inline-end:-6vw}strong{gap:7px;font-size:18px}}
+@media(prefers-reduced-motion:no-preference){button{transition:opacity .2s}}`);
+    root.adoptedStyleSheets = [sheet];
+    root.innerHTML = `<main>
 <header><strong><svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="9" stroke="currentColor" stroke-width="13" stroke-dasharray="1.5 .86" fill="none"/></svg>Bloodjet</strong><button>Copy error</button></header>
 <h1></h1><code></code><pre tabindex="0" aria-label="Source code"><section></section></pre>
 <footer><p></p><button aria-controls="trace" aria-expanded="false">Full error</button></footer>
-<div id="trace" hidden></div></main>`;
+<div id="trace" tabindex="0" hidden></div></main>`;
 
-    const lines = raw.split(/\n\s*\n/)[0].split("\n");
-    const title = root.querySelector("h1")!;
-    const message = lines.find((line) => /^\s*\w*Error:/i.test(line)) ?? lines[0];
-    title.textContent = message.replace(/^(?:Error: )?(?:(?:Build|Resolve)Message: )?/, "");
-    if (message.length > 96) title.className = "long";
-    root.querySelector("code")!.textContent =
-      lines
-        .find((line) => /^\s+at /.test(line))
-        ?.trim()
-        .slice(3) ?? "";
-    root.querySelector("p")!.textContent = lines.find((line) => /^Fix: /.test(line))?.slice(5) ?? "";
+    const heading = root.querySelector("h1")!;
+    heading.textContent = title.replace(/^Error: /, "");
+    if (title.length > 96) heading.className = "long";
+    const [file, ...others] = files;
+    const place = source ? `${file}:${source.line}:${source.column}` : file;
+    root.querySelector("code")!.textContent = [place, ...others].join("\n");
+    root.querySelector("p")!.textContent = fix;
 
     const block = root.querySelector("pre")!;
     const section = root.querySelector("section")!;
-    const indent = Math.min(
-      ...lines.flatMap((line) => {
-        const match = /^(?:>| ) +\d+ \| (\s*)\S/.exec(line);
-        return match ? [match[1].length] : [];
-      }),
-    );
+    const lines = source?.code.split("\n") ?? [];
+    const indent = Math.min(...lines.filter((line) => line.trim()).map((line) => line.search(/\S/)));
     for (const [index, line] of lines.entries()) {
-      const match = /^([> ]) ( *\d+) \| (.*)$/.exec(line);
-      if (!match) continue;
+      const lineNumber = source!.firstLine + index;
       const row = document.createElement("span");
       const number = document.createElement("i");
-      number.textContent = match[2];
+      number.textContent = String(lineNumber);
       row.append(number);
-      const marked = match[1] === ">";
+      const marked = lineNumber === source!.line;
       if (marked) row.className = "mark";
-      const caret = marked ? lines[index + 1]?.indexOf("^") - (line.length - match[3].length) - indent : -1;
-      const tokens = match[3]
+      const caret = marked ? source!.column - 1 - indent : -1;
+      const tokens = line
         .slice(indent)
         .split(
           /("[^"]*"|'[^']*'|\b(?:async|await|const|export|default|from|function|import|let|new|return|throw|type)\b|<\/?[\w.]+)/g,
@@ -118,8 +134,10 @@ footer [aria-expanded=true]:before{content:"−"}
         const pos = caret - offset;
         if (pos >= 0 && pos < token.length) {
           const at = document.createElement("u");
-          at.textContent = token[pos];
-          node.append(token.slice(0, pos), at, token.slice(pos + 1));
+          const word = /^\w*/.exec(token.slice(pos))![0];
+          const end = pos + Math.max(source!.length, word.length);
+          at.textContent = token.slice(pos, end);
+          node.append(token.slice(0, pos), at, token.slice(end));
         } else node.textContent = token;
         offset += token.length;
         row.append(node);
@@ -134,14 +152,14 @@ footer [aria-expanded=true]:before{content:"−"}
     });
     const [copy, toggle] = root.querySelectorAll("button");
     const trace = root.getElementById("trace")!;
-    trace.textContent = raw;
+    trace.textContent = text;
     toggle.onclick = () => {
       trace.hidden = !trace.hidden;
       toggle.ariaExpanded = String(!trace.hidden);
     };
     copy.onclick = async () => {
       try {
-        await navigator.clipboard.writeText(raw);
+        await navigator.clipboard.writeText(errorAsMarkdown(report));
         copy.textContent = "Copied";
       } catch {
         trace.hidden = false;
@@ -155,7 +173,7 @@ footer [aria-expanded=true]:before{content:"−"}
     };
   }
 
-  function overlay(error?: string) {
+  function overlay(error?: DevErrorReport) {
     if (!error && failed !== undefined) return;
     document.getElementById("bloodjet-error")?.remove();
     const inspector = document.getElementById("bloodjet-dev-panel");
@@ -163,11 +181,12 @@ footer [aria-expanded=true]:before{content:"−"}
     if (!error) return;
     const box = document.createElement("pre");
     box.id = "bloodjet-error";
-    box.textContent = error;
-    styleError(box);
+    box.textContent = error.text;
+    styleError(box, error);
     document.body.append(box);
   }
-  if (failed !== undefined) styleError(document.querySelector("pre")!);
+  const failure = failed === undefined ? null : document.querySelector<HTMLElement>("#bloodjet-error[data-report]");
+  if (failure) styleError(failure, JSON.parse(failure.dataset.report!) as DevErrorReport);
 
   const styleHref = (el: Element) =>
     el.getAttribute("href") ?? el.getAttribute("data-bloodjet-live-css") ?? el.getAttribute("data-bloodjet-css") ?? "";
@@ -207,7 +226,7 @@ footer [aria-expanded=true]:before{content:"−"}
     ["data-island", "data-e", "data-scope", "data-props"].map((attr) => element.getAttribute(attr) ?? "").join("\0");
   let liveEnh: EnhEntry[] = document.body ? captureEnh() : [];
   const propsBagsSig = (root: Element) =>
-    [...root.querySelectorAll("template[data-bj-p]")]
+    [...root.querySelectorAll("script[data-bj-p]")]
       .map((el) => `${el.getAttribute("data-bj-p") ?? ""}=${el.getAttribute("data-props") ?? ""}`)
       .sort()
       .join("\0");
@@ -299,7 +318,7 @@ footer [aria-expanded=true]:before{content:"−"}
       el.remove();
     }
     if (hasEnh) {
-      for (const tpl of copy.querySelectorAll("template[data-e]")) {
+      for (const tpl of copy.querySelectorAll("script[data-e]")) {
         if (tpl.nextElementSibling) clearElementContentAndAttrs(tpl.nextElementSibling);
         tpl.remove();
       }
@@ -316,40 +335,52 @@ footer [aria-expanded=true]:before{content:"−"}
       const currentStyle = liveStyles[i];
       const nextStyle = nextStyles[i];
       if (isInlinedStyle(currentStyle) && isInlinedStyle(nextStyle)) {
-        if (currentStyle.textContent !== nextStyle.textContent) currentStyle.textContent = nextStyle.textContent;
-        currentStyle.setAttribute("data-bloodjet-css", nextStyle.getAttribute("data-bloodjet-css") || "");
+        void swapInlined(currentStyle, styleHref(nextStyle), nextStyle.textContent!);
       } else if (isInlinedStyle(currentStyle) !== isInlinedStyle(nextStyle)) {
         return "stylesheet delivery mode changed";
       } else {
-        swapLink(currentStyle, styleHref(nextStyle));
+        void swapLink(currentStyle, styleHref(nextStyle));
       }
     }
     return null;
   }
 
-  function swapLink(link: HTMLElement, href: string, inlineCss?: string) {
+  /** Site.csp allows the styles that came with the page by their hash, so new ones may need a file. */
+  async function swapInlined(style: HTMLElement, href: string, css: string) {
+    if (style.textContent !== css) {
+      style.textContent = css;
+      if (style.isConnected && href && !(style as HTMLStyleElement).sheet) return swapLink(style, href);
+    }
+    style.setAttribute("data-bloodjet-css", href);
+  }
+
+  /** Resolves once the new stylesheet applies. */
+  async function swapLink(link: HTMLElement, href: string, inlineCss?: string) {
     if (styleHref(link) === href) return;
     const nonce = link.getAttribute("nonce") || page.querySelector("[nonce]")?.getAttribute("nonce") || "";
-    const hasMetaCsp = !!page.querySelector('meta[http-equiv="Content-Security-Policy"]');
-    if (inlineCss !== undefined && (nonce || !hasMetaCsp)) {
+    if (inlineCss !== undefined) {
       const style = document.createElement("style");
       style.setAttribute("data-bloodjet-live-css", href);
       if (nonce) style.setAttribute("nonce", nonce);
       style.textContent = inlineCss;
       link.after(style);
-      link.remove();
-      return;
+      if (style.sheet) return void link.remove();
+      // Site.csp doesn't allow it.
+      style.remove();
     }
     const fresh = document.createElement("link") as HTMLLinkElement;
     fresh.setAttribute("rel", "stylesheet");
     if (nonce) fresh.setAttribute("nonce", nonce);
-    fresh.onload = () => link.remove();
-    fresh.onerror = () => fresh.remove();
-    fresh.setAttribute("href", href);
-    link.after(fresh);
+    await new Promise<void>((done) => {
+      fresh.onload = () => (link.remove(), done());
+      fresh.onerror = () => (fresh.remove(), done());
+      // A navigation can remove the link before it loads, and later edits still have to show.
+      setTimeout(done, 1000);
+      fresh.setAttribute("href", href);
+      link.after(fresh);
+    });
   }
 
-  /** Patch static body HTML in place, preserving hydrated [data-island] and comment-marker islands. */
   function patchBody(before: HTMLElement, after: HTMLElement): string | null {
     const nextBody = after.querySelector("body");
     if (!nextBody || !document.body) return "document body changed";
@@ -359,11 +390,10 @@ footer [aria-expanded=true]:before{content:"−"}
       return "html attributes changed";
     if (cachedSignature(before, "headOutline", headOutline) !== cachedSignature(after, "headOutline", headOutline))
       return "head elements changed";
-    if (document.body.querySelector("script") || nextBody.querySelector("script")) {
+    if (document.body.querySelector(BODY_SCRIPT) || nextBody.querySelector(BODY_SCRIPT)) {
       return "inline body script changed";
     }
 
-    // 1. Match legacy [data-island] wrappers and enhance() template[data-e] markers (+ preserved host elements).
     const liveIslands = [...document.body.querySelectorAll<HTMLElement>("[data-island]")];
     const nextIslands = [...nextBody.querySelectorAll<HTMLElement>("[data-island]")];
     if (liveIslands.length !== nextIslands.length) return "island count changed";
@@ -384,7 +414,7 @@ footer [aria-expanded=true]:before{content:"−"}
       if (!list?.length) return "island props or order changed";
       matchedEl.set(placeholder, list.shift()!);
     }
-    const nextEnh = [...nextBody.querySelectorAll<HTMLElement>("template[data-e]")];
+    const nextEnh = [...nextBody.querySelectorAll<HTMLElement>("script[data-e]")];
     const activeEnh = liveEnh.filter((entry) => entry.tpl.isConnected || entry.host?.isConnected);
     if (activeEnh.length !== nextEnh.length) return "island count changed";
     const enhBuckets = bucketize(activeEnh, (entry) => entry.sig);
@@ -399,7 +429,6 @@ footer [aria-expanded=true]:before{content:"−"}
       if (nextHost && match.host) matchedEl.set(nextHost, match.host);
     }
 
-    // 2. Match wrapperless comment-marker islands (<!--$i:...-->...<!--/$i-->) & props bags.
     if (cachedSignature(before, "propsBags", propsBagsSig) !== cachedSignature(after, "propsBags", propsBagsSig)) {
       return "island props or order changed";
     }
@@ -450,7 +479,6 @@ footer [aria-expanded=true]:before{content:"−"}
     };
     syncAttrs(document.body, nextBody);
 
-    // Snapshot live comment-marker slices before morphing.
     const liveSlices = new Map<Comment, Node[]>();
     const liveSliceStartSet = new Set<Node>();
     for (const { live } of matchedRange.values()) {
@@ -464,7 +492,6 @@ footer [aria-expanded=true]:before{content:"−"}
     }
     const matchedLiveEls = new Set<HTMLElement>(matchedEl.values());
 
-    // Capture focus, selection, open details/dialog, uncontrolled static form values, and scroll for replaced nodes.
     const canMorph = typeof document.body.insertBefore === "function";
     type ActiveSnap = { el: HTMLElement; id: string; start?: number | null; end?: number | null; dir?: string | null };
     const rawActive = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
@@ -653,7 +680,6 @@ footer [aria-expanded=true]:before{content:"−"}
           continue;
         }
 
-        // Regular static node
         if (liveUnit?.kind === "node") {
           if (
             liveUnit.node.nodeType === nextUnit.node.nodeType &&
@@ -699,7 +725,6 @@ footer [aria-expanded=true]:before{content:"−"}
 
     if (canMorph) {
       morphChildren(document.body, nextBody);
-      // Restore state if any keyed element was replaced during morph.
       for (const [id, savedState] of savedById) {
         const element = document.getElementById(id);
         if (!element) continue;
@@ -765,19 +790,27 @@ footer [aria-expanded=true]:before{content:"−"}
   let lastPub: number | undefined;
   let activeSocket: WebSocket | undefined;
   let pendingPush: { path: string; html: string } | null = null;
-  type BloodjetGlobal = { $bloodjet?: { update(url: string): Promise<string | null> } };
+  type ScriptSwap = [string, string, string[]?];
+  type BloodjetGlobal = {
+    $bloodjet?: {
+      update(url: string): Promise<string | null>;
+      holds(ids: string[]): boolean;
+      patch(url: string): Promise<string | null>;
+    };
+  };
 
   const sendSocketMessage = (payload: Record<string, string>) => {
     if (activeSocket?.readyState === 1) activeSocket.send(JSON.stringify(payload));
   };
   function notifyAndReload(reason: string) {
     if (reason) sendSocketMessage({ reloadReason: reason });
-    location.reload();
+    reloadPage();
   }
   function forwardClientError(text: string) {
     if (text) sendSocketMessage({ clientError: text.slice(0, 800) });
   }
   const notifyDevUpdate = () => {
+    (globalThis as { __bloodjetNav?: { invalidate?: () => void } }).__bloodjetNav?.invalidate?.();
     if (typeof dispatchEvent === "function") dispatchEvent(new Event("bloodjet:dev-update"));
   };
   if (typeof addEventListener === "function") {
@@ -800,16 +833,16 @@ footer [aria-expanded=true]:before{content:"−"}
 
   async function applyFastCss(pairs: [string, string, string?][]) {
     const replacements = new Map(pairs.map(([oldHref, nextHref, inlineCss]) => [oldHref, { nextHref, inlineCss }]));
+    const loading: Promise<void>[] = [];
     const applyToRoot = (root: HTMLElement, isLiveDocument: boolean) => {
       let swappedAny = false;
       for (const link of styles(root)) {
         const replacement = replacements.get(styleHref(link));
         if (!replacement) continue;
         if (isInlinedStyle(link) && replacement.inlineCss !== undefined) {
-          link.textContent = replacement.inlineCss;
-          link.setAttribute("data-bloodjet-css", replacement.nextHref);
+          loading.push(swapInlined(link, replacement.nextHref, replacement.inlineCss));
         } else if (isLiveDocument) {
-          swapLink(link, replacement.nextHref, replacement.inlineCss);
+          loading.push(swapLink(link, replacement.nextHref, replacement.inlineCss));
         } else {
           link.setAttribute("href", replacement.nextHref);
         }
@@ -821,21 +854,36 @@ footer [aria-expanded=true]:before{content:"−"}
     if (swapped) {
       applyToRoot(sourceElement, false);
       signatureCache.delete(sourceElement);
+      await Promise.all(loading);
       notifyDevUpdate();
     }
     return swapped;
   }
 
-  async function applyFastHmr(pairs: [string, string][], cssPairs?: [string, string, string?][]) {
+  async function applyFastHmr(pairs: ScriptSwap[], cssPairs?: [string, string, string?][]) {
     if (cssPairs?.length) await applyFastCss(cssPairs);
     const prev = sourceElement;
     const scriptNode = entryEl(page);
     const currentUrl = scriptNode?.getAttribute("src") ?? entry(prev);
     if (!currentUrl) return true;
-    const nextUrl = new Map(pairs).get(currentUrl);
-    if (!nextUrl) return false;
+    const swap = pairs.find(([oldUrl]) => oldUrl === currentUrl);
+    if (!swap) return false;
     const { $bloodjet } = globalThis as BloodjetGlobal;
     if (!$bloodjet) return (notifyAndReload("refresh runtime not loaded"), true);
+    let [, nextUrl] = swap;
+    if (swap[2]) {
+      if ($bloodjet.holds(swap[2])) {
+        const failed = await $bloodjet.patch(nextUrl);
+        if (failed) notifyAndReload(failed);
+        else notifyDevUpdate();
+        return true;
+      }
+      // Part of the edit is in a file this page hasn't loaded yet, so it needs the whole bundle.
+      const response = await fetch(location.href);
+      const whole = response.ok && response.headers.has("X-Bloodjet-Page") && entry(parse(await response.text()));
+      if (!whole) return false;
+      nextUrl = whole;
+    }
     const reason = await $bloodjet.update(nextUrl);
     if (reason) return (notifyAndReload(reason), true);
     scriptNode?.setAttribute("src", nextUrl);
@@ -873,14 +921,23 @@ footer [aria-expanded=true]:before{content:"−"}
         } else {
           const res = await fetch(location.href);
           if (!res.ok) return notifyAndReload(`page returned HTTP ${res.status}`);
+          // This function reaches the browser as text, so it can't share `fitsOpenPage`.
+          const isElsewhere = res.redirected && !res.url.startsWith(`${location.origin}/`);
+          if (isElsewhere || !res.headers.has("X-Bloodjet-Page"))
+            return notifyAndReload("page now answers with its own HTML");
           nextHtml = await res.text();
         }
         const after = parse(nextHtml);
+        // Somebody may have signed in or out in another tab, see `visitorComment`.
+        const visitor = visitorOf(after);
+        if (visitor && visitor !== visitorOf(page)) return notifyAndReload("page is for another visitor");
         const links = styles(page);
         const next = styles(after);
         if (next.length !== links.length) return notifyAndReload("stylesheet count changed");
         let patched = false;
-        const hasBodyScript = Boolean(document.body?.querySelector("script") || after.querySelector("body script"));
+        const hasBodyScript = Boolean(
+          document.body?.querySelector(BODY_SCRIPT) || after.querySelector("body")?.querySelector(BODY_SCRIPT),
+        );
         if (
           !hasBodyScript ||
           cachedSignature(before, "outline", outline) !== cachedSignature(after, "outline", outline)
@@ -945,18 +1002,18 @@ footer [aria-expanded=true]:before{content:"−"}
     activeSocket = socket;
     socket.onopen = sendPath;
     socket.onmessage = (event) => {
-      const { id, pub, error, css, hmr, path, html } = JSON.parse(event.data) as {
+      const { id, from, pub, error, css, hmr, path, html } = JSON.parse(event.data) as {
         id?: string;
+        from?: string;
         pub?: number;
-        error?: string;
+        error?: DevErrorReport;
         css?: [string, string, string?][];
-        hmr?: [string, string][];
+        hmr?: ScriptSwap[];
         path?: string;
         html?: string;
       };
       if (error !== undefined) {
         pendingPush = null;
-        current = "";
         overlay(error);
         return;
       }
@@ -965,9 +1022,11 @@ footer [aria-expanded=true]:before{content:"−"}
       if (pub !== undefined) lastPub = pub;
       if (pubMoved) publicChanged = true;
       if (id === current && !pubMoved) return;
+      // Each edit changes the build before it, so a tab that missed one takes the whole page instead.
+      const isNext = from === current;
       current = id;
       pendingPush = typeof html === "string" && path === location.pathname && !location.search ? { path, html } : null;
-      if (failed === undefined && !pubMoved) {
+      if (failed === undefined && !pubMoved && isNext) {
         if (hmr?.length) {
           enqueue(async () => {
             if (!(await applyFastHmr(hmr, css))) await update();

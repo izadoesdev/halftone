@@ -1,17 +1,30 @@
 import { readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { transpilerForPath } from "../core/client-boundary";
 
 const API_STATIC_SEG = /^[a-zA-Z0-9._-]+$/;
 const API_PARAM_SEG = /^(?:\[\[(\.\.\.)?([a-zA-Z]\w*)\]\]|\[(\.\.\.)?([a-zA-Z]\w*)\])$/;
 const SKIP_ROUTE_FILE = /\.(?:test|spec)\.[^./]+$|\.d\.ts$/i;
-const HTTP_VERB_SET = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
-let tsScanner: Bun.Transpiler | undefined;
-function scanFileExports(absPath: string): string[] {
+export const HTTP_VERB_SET = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
+
+function scanFileExports(absPath: string, displayPath: string): string[] {
   const code = readFileSync(absPath, "utf8");
-  const loader = absPath.endsWith(".tsx") ? "tsx" : "ts";
-  const scanner =
-    loader === "ts" ? (tsScanner ??= new Bun.Transpiler({ loader: "ts" })) : new Bun.Transpiler({ loader: "tsx" });
-  return scanner.scan(code).exports;
+  try {
+    return transpilerForPath(absPath).scan(code).exports;
+  } catch (err) {
+    const first = err instanceof AggregateError && err.errors.length ? err.errors[0] : err;
+    const pos = (first as { position?: { line?: number; column?: number } })?.position;
+    const rawMsg = first instanceof Error ? first.message : String(first);
+    const loc = pos?.line ? `${displayPath}:${pos.line}` : displayPath;
+    let jsxHint = "";
+    try {
+      transpilerForPath("api.tsx").scan(code);
+      jsxHint = " (contains JSX in a .ts file — use routes/.../route.tsx or Preact h() in api/*.ts)";
+    } catch {
+      // Real syntax error even in TSX; keep original parser message.
+    }
+    throw new SyntaxError(`${loc}: ${rawMsg}${jsxHint}`);
+  }
 }
 
 export function parseEndpointPath(name: string): string {
@@ -63,6 +76,13 @@ const sameDir = (a: string, b: string) => {
   }
 };
 
+/** An api/ file and how to get its module: imported from disk, or already inside a server bundle. */
+export interface ProjectEndpoint {
+  name: string;
+  routePath: string;
+  load: () => Promise<Record<string, unknown>>;
+}
+
 export function scanEndpoints(
   root: string,
   srcDir: string,
@@ -76,7 +96,8 @@ export function scanEndpoints(
       const name = rawName.replaceAll("\\", "/");
       if (SKIP_ROUTE_FILE.test(name)) continue;
       const abs = join(dir, name);
-      const exported = scanFileExports(abs);
+      const displayPath = relative(root, abs).replaceAll("\\", "/") || name;
+      const exported = scanFileExports(abs, displayPath);
       validateExports?.(exported, name, abs);
       if (!exported.some((e) => HTTP_VERB_SET.has(e))) continue;
       const routePath = parseEndpointPath(name);

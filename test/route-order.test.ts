@@ -32,7 +32,7 @@ test("routes/ production builds are 100% byte-identical across 10 consecutive bu
     writeFileSync(join(dir, "tsconfig.json"), `{"compilerOptions":{"jsx":"react-jsx","jsxImportSource":"preact"}}`);
     writeFileSync(
       join(dir, "site.tsx"),
-      `export default { origin: "https://det.test", meta: { title: "Det", description: "Deterministic" }, sitemap: true };\n`,
+      `export default { visitor: null, origin: "https://det.test", meta: { title: "Det", description: "Deterministic" }, sitemap: true };\n`,
     );
     writeFileSync(
       join(dir, "routes/layout.tsx"),
@@ -93,13 +93,14 @@ test("51 routes/ pages keep browser state across 20 edits plus adding and deleti
     );
     writeFileSync(
       join(dir, "islands/Counter.tsx"),
-      `import { useState } from "preact/hooks";
-import { island } from "../../../src/index";
+      `"use client";
+import { useState } from "preact/hooks";
+
 function Counter() {
   const [n, setN] = useState(0);
   return <button type="button" data-counter="1" onClick={() => setN((v) => v + 1)}>Count:{n}</button>;
 }
-export default island(import.meta, Counter, "load");\n`,
+export const hydrate = "load"; export default Counter;\n`,
     );
     writeFileSync(
       join(dir, "routes/layout.tsx"),
@@ -210,13 +211,18 @@ export default function A${i}() {
       await checkState();
     }
 
+    // With an endpoint among them the rules name where the pages are, and never the endpoint.
     mkdirSync(join(dir, "routes/added"), { recursive: true });
     writeFileSync(join(dir, "routes/added/route.ts"), `export const GET = () => new Response("ok");\n`);
-    await waitJs(`(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/added/")`);
+    await waitJs(
+      `(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/articles{")`,
+    );
     await checkState();
 
     rmSync(join(dir, "routes/added"), { recursive: true, force: true });
-    await waitJs(`!(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/added/")`);
+    await waitJs(
+      `!(document.querySelector('script[type="speculationrules"]')?.textContent ?? "").includes("/articles{")`,
+    );
     await checkState();
   } finally {
     try {

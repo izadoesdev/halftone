@@ -1,15 +1,26 @@
-import type { ClientInfo } from "../core/request-scope";
+import { writeWarn } from "../core/terminal";
+import { hasCookieHeader } from "../core/cookies";
+import { parseExactOrigin } from "../core/http-utils";
+import { isValidHost, plainHost } from "./admit";
+export { parseExactOrigin };
 
 export interface OriginCheckOptions {
   origin?: string;
   allowedOrigins?: readonly string[];
-  /** Verified client info from Site.trustProxy (never reads raw spoofable forwarded headers). */
-  client?: ClientInfo;
-  requireOrigin?: boolean;
+  dev?: boolean;
+  websocket?: boolean;
+  sse?: boolean;
 }
 
-const HOST_RE = /^[a-z0-9_.\-:\[\]]+$/;
-const SIMPLE_CONTENT_TYPES = new Set(["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"]);
+/** What the browser says about the page that sent this request, a redirect on the way included. */
+const fetchSiteOf = (req: Request): string => req.headers.get("sec-fetch-site")?.trim().toLowerCase() ?? "";
+
+/** Whether another origin sent the visitor here. An older browser doesn't say, and that counts as no. */
+export const comesFromElsewhere = (req: Request): boolean => ["cross-site", "same-site"].includes(fetchSiteOf(req));
+/** Whether that is another site, for which a browser keeps cookies back. */
+export const isFromAnotherSite = (req: Request): boolean => fetchSiteOf(req) === "cross-site";
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const checked = new WeakSet<Request>();
 
 export const OWN_ORIGIN_CHECK = Symbol.for("bloodjet.ownOriginCheck");
@@ -18,76 +29,93 @@ export const markOriginChecked = (req: Request) => {
 };
 export const isOriginChecked = (req: Request) => checked.has(req);
 
-export function isPreflightFreeContentType(req: Request): boolean {
-  const raw = req.headers.get("content-type");
-  if (!raw) return true;
-  const semi = raw.indexOf(";");
-  const essence = (semi === -1 ? raw : raw.slice(0, semi)).trim().toLowerCase();
-  return !essence || SIMPLE_CONTENT_TYPES.has(essence);
+function parseConfigOrigin(raw: string): string | null {
+  const url = URL.parse(raw.trim());
+  return url &&
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    !url.username &&
+    !url.password &&
+    url.origin !== "null"
+    ? url.origin
+    : null;
 }
 
-function parseHttp(raw: string, exact: boolean): URL | null {
-  if (!raw || raw === "null") return null;
-  if ((exact ? /[\s,\x00-\x1f\x7f]/ : /[\x00-\x1f\x7f]/).test(raw)) return null;
-  if (exact) {
-    const schemeEnd = raw.indexOf("://");
-    if (schemeEnd <= 0 || /[/?#@]/.test(raw.slice(schemeEnd + 3))) return null;
-  }
-  const url = URL.parse(raw);
-  return url && (url.protocol === "http:" || url.protocol === "https:") && url.origin !== "null" ? url : null;
-}
-
-/** Verify same-origin and Fetch Metadata CSRF headers with trustProxy-safe target matching. */
-export function checkOrigin(req: Request, opts?: OriginCheckOptions): boolean {
-  const rawOrigin = req.headers.get("origin");
-  const origin = rawOrigin !== null ? parseHttp(rawOrigin, true) : undefined;
-  if (rawOrigin !== null && !origin) return false;
-
-  const targets = new Set<string>();
+function requestOrigin(req: Request): string | null {
   const reqUrl = URL.parse(req.url);
-  const proto = reqUrl?.protocol === "https:" ? "https:" : "http:";
-  const addHost = (scheme: string, host?: string) => {
-    const parsed = host && HOST_RE.test(host) ? URL.parse(`${scheme}//${host}`) : null;
-    if (parsed && parsed.origin !== "null") targets.add(parsed.origin);
-  };
+  if (!reqUrl || (reqUrl.protocol !== "http:" && reqUrl.protocol !== "https:")) return null;
+  const rawHost = req.headers.get("host");
+  if (rawHost !== null) {
+    const host = rawHost.trim();
+    if (!isValidHost(host)) return null;
+    const parsed = URL.parse(`${reqUrl.protocol}//${plainHost(host)}`);
+    return parsed && parsed.origin !== "null" ? parsed.origin : null;
+  }
+  return reqUrl.origin !== "null" ? reqUrl.origin : null;
+}
 
-  const host = req.headers.get("host")?.trim().toLowerCase();
-  if (host) addHost(proto, host);
-  else if (reqUrl && (reqUrl.protocol === "http:" || reqUrl.protocol === "https:")) targets.add(reqUrl.origin);
+/**
+ * The last origin that proved to be this server's own, with the Host and the scheme of its request. Nearly every form
+ * brings the same three. Nothing else decides, so this can't go out of date, and it says nothing about a visitor.
+ */
+let lastOwn: { origin: string; host: string; scheme: string } | undefined;
+
+/** Whether a page of this server sent the request. A page at `example.com.` names itself with the dot. */
+function isOwnOrigin(origin: string, req: Request): boolean {
+  const host = req.headers.get("host");
+  if (lastOwn && origin === lastOwn.origin && host === lastOwn.host && req.url.startsWith(lastOwn.scheme)) return true;
+  const page = new URL(origin);
+  const isOwn = `${page.protocol}//${plainHost(page.host)}` === requestOrigin(req);
+  if (isOwn && host !== null) lastOwn = { origin, host, scheme: page.protocol };
+  return isOwn;
+}
+
+export function checkOrigin(req: Request, opts?: OriginCheckOptions): boolean {
+  const isWs = opts?.websocket === true;
+  const isSse = opts?.sse === true;
+  if (!isWs && !isSse && SAFE_METHODS.has(req.method.toUpperCase())) return true;
+
+  const rawOrigin = req.headers.get("origin");
+  if (isWs && rawOrigin === null && hasCookieHeader(req)) return false;
+
+  // Browsers of today say it, and then no address has to be read.
+  const fetchSite = fetchSiteOf(req);
+  if (fetchSite === "same-origin" || fetchSite === "none") return true;
+  if (rawOrigin === null) return fetchSite === "";
+
+  const origin = parseExactOrigin(rawOrigin);
+  if (!origin) return false;
+  if (opts?.allowedOrigins?.some((entry) => parseExactOrigin(entry.trim()) === origin)) return true;
+  if (fetchSite !== "") return false;
 
   if (opts?.origin) {
-    const parsed = parseHttp(opts.origin, false);
-    if (parsed) targets.add(parsed.origin);
+    const configured = parseConfigOrigin(opts.origin);
+    if (configured && origin === configured) return true;
+    return opts.dev === true && isOwnOrigin(origin, req);
   }
-  if (opts?.client) {
-    const parsed = parseHttp(opts.client.origin, true);
-    if (parsed) targets.add(parsed.origin);
-  }
-
-  const allowed = new Set<string>();
-  for (const entry of opts?.allowedOrigins ?? []) {
-    const parsed = parseHttp(entry.trim(), true);
-    if (parsed) allowed.add(parsed.origin);
-  }
-  const isAllowed = (value: string) => targets.has(value) || allowed.has(value);
-  const fetchSite = req.headers.get("sec-fetch-site")?.trim().toLowerCase();
-
-  if (fetchSite === "cross-site" || fetchSite === "same-site") {
-    return Boolean(origin && allowed.has(origin.origin));
-  }
-  if (fetchSite === "same-origin") {
-    return (
-      !origin ||
-      isAllowed(origin.origin) ||
-      (proto === "http:" && origin.protocol === "https:" && targets.has("http://" + origin.host))
-    );
-  }
-  if (origin) return isAllowed(origin.origin);
-
-  const referer = req.headers.get("referer");
-  if (referer !== null) {
-    const parsed = parseHttp(referer, false);
-    return Boolean(parsed && isAllowed(parsed.origin));
-  }
-  return !opts?.requireOrigin;
+  return isOwnOrigin(origin, req);
 }
+
+const MAX_WARNED_ORIGIN_HINTS = 64;
+const warnedOriginHints = new Set<string>();
+
+export function originMismatchHint(req: Request, opts?: { origin?: string }): string | null {
+  const rawOrigin = req.headers.get("origin");
+  const src = rawOrigin ? parseExactOrigin(rawOrigin) : null;
+  if (!src) return null;
+  return opts?.origin
+    ? `Request Origin "${src}" does not match Site.origin ("${opts.origin}"). Update Site.origin or add "${src}" to Site.allowedOrigins.`
+    : `Request Origin "${src}" does not match this server's origin. Set Site.origin or add "${src}" to Site.allowedOrigins.`;
+}
+
+export function warnOriginMismatchOnce(hint: string): void {
+  if (warnedOriginHints.has(hint) || warnedOriginHints.size >= MAX_WARNED_ORIGIN_HINTS) return;
+  warnedOriginHints.add(hint);
+  writeWarn(`[bloodjet] Blocked cross-site request: ${hint}`);
+}
+
+const FORM_TYPE = /^(?:application\/x-www-form-urlencoded|multipart\/form-data)\b/i;
+/** Whether a browser itself sends a form of this site, without a script. Curl and a webhook don't say so. */
+export const isFormNavigation = ({ headers }: Request): boolean =>
+  headers.get("sec-fetch-mode") === "navigate" &&
+  headers.get("sec-fetch-site") === "same-origin" &&
+  FORM_TYPE.test(headers.get("content-type") ?? "");

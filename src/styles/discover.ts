@@ -1,5 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { transpilerForPath, tryResolve } from "../core/client-boundary";
 import { importUserModule, listRegisteredClients } from "../core/project-state";
 import { getCssLog, normDir } from "./loaded-css";
 
@@ -15,15 +16,6 @@ export interface ScannedFileStyles {
   moduleCss: string[];
 }
 
-export function tryResolve(specifier: string, baseDir: string): string | undefined {
-  try {
-    return Bun.resolveSync(specifier, baseDir);
-  } catch {
-    // Probing candidate specifiers; callers fall back or surface a clear error.
-    return undefined;
-  }
-}
-
 export async function readTextIfExists(filePath: string, assets?: Record<string, string>): Promise<string | undefined> {
   if (assets?.[filePath] !== undefined) return assets[filePath];
   if (!statSync(filePath, { throwIfNoEntry: false })?.isFile()) return undefined;
@@ -37,11 +29,8 @@ export interface EntryStyles {
 }
 
 export interface DiscoveredStyles {
-  /** Per entry file (normalized path): its plain CSS and CSS modules in imported-first order. */
   byEntry: Map<string, EntryStyles>;
-  /** All discovered CSS modules (deterministic order) mapped to their live exported class tokens. */
   modules: Map<string, string[]>;
-  /** Unattributed CSS loaded via computed dynamic import(). */
   dynamic: { plain: string[]; modules: string[] };
 }
 
@@ -134,7 +123,6 @@ async function scanStyleImports(
   islandFiles: Set<string>,
   cssPkgDirs: Set<string>,
   cssPkgSig: string,
-  transpiler: Bun.Transpiler,
   cache?: { serverStyles: Map<string, ScannedFileStyles> },
 ): Promise<ScannedFileStyles | null> {
   const norm = filePath.replaceAll("\\", "/");
@@ -153,7 +141,7 @@ async function scanStyleImports(
   const moduleCss: string[] = [];
   let imports: { path: string }[] = [];
   try {
-    imports = transpiler.scanImports(source);
+    imports = transpilerForPath(filePath).scanImports(source);
   } catch {
     // Syntax errors in user code are surfaced by the bundler, not style discovery.
   }
@@ -201,10 +189,6 @@ async function scanStyleImports(
   return rec;
 }
 
-/**
- * Discover server-loaded .module.css and plain .css files deterministically (imported files first),
- * combining static resolution with every file actually loaded by Bun's runtime CSS tracker.
- */
 export async function discoverServerStyles(
   entry: string | readonly string[],
   assets: Record<string, string>,
@@ -215,7 +199,6 @@ export async function discoverServerStyles(
   const runtime = getRuntimeLoadedCss(root);
   const cssPkgDirs = collectCssPackageDirs(runtime);
   const cssPkgSig = [...cssPkgDirs].sort().join("|");
-  const transpiler = new Bun.Transpiler({ loader: "tsx" });
   const islandFiles = getIslandFileSet();
 
   const byEntry = new Map<string, EntryStyles>();
@@ -224,7 +207,7 @@ export async function discoverServerStyles(
   const seenPlain = new Set<string>();
   const serverFiles = new Set<string>();
   const dynamic = { plain: [] as string[], modules: [] as string[] };
-  const scan = (f: string) => scanStyleImports(f, assets, islandFiles, cssPkgDirs, cssPkgSig, transpiler, cache);
+  const scan = (f: string) => scanStyleImports(f, assets, islandFiles, cssPkgDirs, cssPkgSig, cache);
 
   const walkEntry = async (rootEntry: string, recordDynamic = false) => {
     const visited = new Set<string>();

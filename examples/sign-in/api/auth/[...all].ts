@@ -1,9 +1,4 @@
-import { getAuth } from "../../auth";
+import { getAuth, loginLimit } from "../../auth";
 
-export async function GET(request: Request) {
-  return (await getAuth()).handler(request);
-}
-
-export async function POST(request: Request) {
-  return (await getAuth()).handler(request);
-}
+export const GET = async (request: Request) => (await getAuth()).handler(request);
+export const POST = async (request: Request) => (await loginLimit(request)) ?? (await getAuth()).handler(request);

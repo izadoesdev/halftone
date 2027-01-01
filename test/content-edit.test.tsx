@@ -148,6 +148,8 @@ export default {
       expect(s4.files.has("/posts/gamma/index.html")).toBeFalse();
       expect(await s4.files.get("/posts/omega/index.html")!.text()).toContain("Omega body");
       expect(await s4.files.get("/sitemap.xml")!.text()).not.toContain("/posts/gamma/");
+      expect(s4.files.has("/posts/beta/index.html")).toBeTrue();
+      expect(await s4.files.get("/rss.xml")!.text()).toContain("Beta Title");
 
       unlinkSync(resolve(contentDir, "beta.ts"));
       writeBarrel(["alpha", "omega", "delta"]);
@@ -189,7 +191,7 @@ test("on-demand priority rendering works with cold start, Site.navigation, limit
     mkdirSync(resolve(dir, "content"), { recursive: true });
     writeFileSync(
       resolve(dir, "btn.tsx"),
-      `import { useState } from "preact/hooks";\nimport { island } from "bloodjet";\nexport default island(import.meta, function Btn() { const [n, setN] = useState(0); return <button onClick={() => setN(n + 1)}>{n}</button>; }, "load");\n`,
+      `"use client";\nimport { useState } from "preact/hooks";\nexport const hydrate = "load";\nexport default function Btn() { const [n, setN] = useState(0); return <button onClick={() => setN(n + 1)}>{n}</button>; }\n`,
     );
     writeFileSync(resolve(dir, "content/data.ts"), `export const ver = 0;\nexport const failHidden = false;\n`);
     const writeSite = (extra = "") =>
@@ -233,7 +235,8 @@ export default {
 
     const connectTab = async (tabPath: string) => {
       const ws = new WebSocket(wsUrl, { headers: { Origin: base } } as unknown as string[]);
-      const msgs: Record<string, unknown>[] = [];
+      type Message = Record<string, unknown> & { error?: { text: string } };
+      const msgs: Message[] = [];
       await new Promise<void>((res, rej) => {
         ws.onopen = () => {
           ws.send(JSON.stringify({ path: tabPath }));
@@ -242,7 +245,7 @@ export default {
         ws.onerror = rej;
       });
       ws.onmessage = (e) => msgs.push(JSON.parse(String(e.data)));
-      const waitMsg = async (pred: (m: Record<string, unknown>) => boolean, ms = 6000) => {
+      const waitMsg = async (pred: (m: Message) => boolean | undefined, ms = 6000) => {
         const t0 = Date.now();
         while (Date.now() - t0 < ms) {
           const hit = msgs.find(pred);
@@ -298,8 +301,8 @@ export default {
       // Error in an unopened page -> background pass broadcasts error over WS
       tabA.msgs.length = 0;
       writeFileSync(resolve(dir, "content/data.ts"), `export const ver = 57;\nexport const failHidden = true;\n`);
-      const errMsg = await tabA.waitMsg((m) => typeof m.error === "string" && m.error.includes("unopened-page-kaboom"));
-      expect(String(errMsg.error)).toContain("unopened-page-kaboom");
+      const errMsg = await tabA.waitMsg((m) => m.error?.text.includes("unopened-page-kaboom"));
+      expect(errMsg.error!.text).toContain("unopened-page-kaboom");
 
       // Fix -> clears cleanly!
       tabA.msgs.length = 0;
@@ -310,8 +313,8 @@ export default {
       // Defaults validation on hot edit: mistyped Site key (validateSiteKeys) -> error shown, fixing clears it!
       tabA.msgs.length = 0;
       writeSite(`basepath: "/bad",`);
-      const keyErr = await tabA.waitMsg((m) => typeof m.error === "string" && m.error.includes("basepath"));
-      expect(String(keyErr.error)).toContain("basePath");
+      const keyErr = await tabA.waitMsg((m) => m.error?.text.includes("basepath"));
+      expect(keyErr.error!.text).toContain("basePath");
       tabA.msgs.length = 0;
       writeSite();
       await tabA.waitMsg((m) => typeof m.id === "string" && m.error === undefined);
@@ -319,8 +322,8 @@ export default {
       // Defaults validation on hot edit: unused middleware.ts (validateProjectLayout) -> error shown, removing clears it!
       tabA.msgs.length = 0;
       writeFileSync(resolve(dir, "middleware.ts"), `export default () => {};\n`);
-      const layErr = await tabA.waitMsg((m) => typeof m.error === "string" && m.error.includes("middleware.ts"));
-      expect(String(layErr.error)).toContain("middleware.ts");
+      const layErr = await tabA.waitMsg((m) => m.error?.text.includes("middleware.ts"));
+      expect(layErr.error!.text).toContain("middleware.ts");
       tabA.msgs.length = 0;
       unlinkSync(resolve(dir, "middleware.ts"));
       await tabA.waitMsg((m) => typeof m.id === "string" && m.error === undefined);
@@ -328,8 +331,8 @@ export default {
       // limits.js violation on unopened page -> caught in background pass and broadcast over WS, fixing clears it!
       tabA.msgs.length = 0;
       writeSite(`limits: { js: 1 },`);
-      const limErr = await tabA.waitMsg((m) => typeof m.error === "string" && /limits\.js|exceed/i.test(m.error));
-      expect(String(limErr.error)).toMatch(/limits\.js|exceed/i);
+      const limErr = await tabA.waitMsg((m) => /limits\.js|exceed/i.test(m.error?.text ?? ""));
+      expect(limErr.error!.text).toMatch(/limits\.js|exceed/i);
       tabA.msgs.length = 0;
       writeSite();
       await tabA.waitMsg((m) => typeof m.id === "string" && m.error === undefined);
@@ -668,21 +671,28 @@ test("real CLI bloodjet dev reloads .env (change, add, remove, $VAR, quotes, .en
 };`,
     );
 
-    const port = 22000 + Math.floor(Math.random() * 15000);
     const nullCfg = process.platform === "win32" ? "NUL" : "/dev/null";
-    proc = Bun.spawn([process.execPath, `--config=${nullCfg}`, cliPath, "dev", "--port", String(port)], {
+    proc = Bun.spawn([process.execPath, `--config=${nullCfg}`, cliPath, "dev", "--port", "0"], {
       cwd: d,
       env: {
         ...process.env,
         NODE_ENV: "development",
-        PORT: String(port),
         PUBLIC_HOST_VAR: "api.example.test",
         PUBLIC_SHELL_WIN: "from-shell",
       },
-      stdout: "ignore",
-      stderr: "pipe",
+      stdout: "pipe",
+      stderr: "inherit",
     });
-    const base = `http://127.0.0.1:${port}`;
+    // A port picked here may belong to a connection of another program by now.
+    let base = "";
+    let printed = "";
+    for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
+      printed += new TextDecoder().decode(chunk);
+      if (!printed.includes("\n")) continue;
+      base = printed.split(/\s+/).find((word) => word.startsWith("http://")) ?? "";
+      break;
+    }
+    expect(base).not.toBe("");
     const waitHtml = async (want: string, ms = 6000) => {
       const end = Date.now() + ms;
       let last = "";

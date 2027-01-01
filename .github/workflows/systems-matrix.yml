@@ -21,14 +21,14 @@ jobs:
           - label: Windows x64
             os: windows-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
       - name: Cache Redis binary on macOS
         if: runner.os == 'macOS'
         id: redis-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.local/redis-bin
           key: redis-7.4.2-${{ runner.os }}-${{ runner.arch }}
@@ -39,7 +39,9 @@ jobs:
           mkdir -p "$HOME/.local/redis-bin"
           if [ ! -x "$HOME/.local/redis-bin/redis-server" ]; then
             TMP="$(mktemp -d)"
-            curl -fsSL https://github.com/redis/redis/archive/refs/tags/7.4.2.tar.gz | tar -xz -C "$TMP"
+            curl -fsSL https://download.redis.io/releases/redis-7.4.2.tar.gz -o "$TMP/redis.tar.gz"
+            echo "4ddebbf09061cbb589011786febdb34f29767dd7f89dbe712d2b68e808af6a1f  $TMP/redis.tar.gz" | shasum -a 256 --check
+            tar -xzf "$TMP/redis.tar.gz" -C "$TMP"
             make -C "$TMP/redis-7.4.2/src" -j"$(sysctl -n hw.ncpu)" MALLOC=libc BUILD_TLS=no redis-server >/dev/null
             cp "$TMP/redis-7.4.2/src/redis-server" "$HOME/.local/redis-bin/redis-server"
             rm -rf "$TMP"
@@ -50,9 +52,11 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Typecheck
         run: bun check
+      - name: Build package dist/
+        run: bun run build:pkg
       - name: Build example
         run: bun src/cli.ts build example
       - name: End-to-end smoke (init, dev + edit, build, start static/live/api, clean stop)
         run: bun scripts/smoke-e2e.ts
       - name: Run full test suite
-        run: bun test
+        run: bun run test

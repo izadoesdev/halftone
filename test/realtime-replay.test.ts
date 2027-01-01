@@ -8,21 +8,8 @@ import { connect } from "../src/batteries/realtime.client";
 import { publish } from "../src/build/build";
 import { start } from "../src/server/serve";
 import { launchChrome, type ChromeInstance } from "./_chrome";
-import { rmSafe } from "./_platform";
-
-async function hasLiveRedis(url: string): Promise<boolean> {
-  const u = new URL(url);
-  return await new Promise<boolean>((res) => {
-    const s = net.connect(Number(u.port || 6379), u.hostname || "127.0.0.1");
-    const done = (ok: boolean) => {
-      s.destroy();
-      res(ok);
-    };
-    s.setTimeout(300, () => done(false));
-    s.once("connect", () => done(true));
-    s.once("error", () => done(false));
-  });
-}
+import { rmSafe, skipIfNoRedis } from "./_platform";
+import { startOwnRedis } from "./_redis";
 
 const dirs: string[] = [];
 const makeDir = (prefix = ".site-rt-replay-") => {
@@ -97,14 +84,15 @@ async function openTab(url: string) {
       await setOffline(false);
     } catch {}
     ws.close();
-    await fetch(`${c.httpBase}/json/close/${target.id}`).catch(() => {});
+    await c.closeTab(target.id);
   };
   return { evalJs, waitFor, setOffline, close };
 }
 
 /** Real TCP proxy in front of Bloodjet server: supports total network blackout & mid-replay TCP cuts. */
 async function createFaultProxy(targetPort: number) {
-  const conns = new Set<{ client: net.Socket; upstream: net.Socket }>();
+  const conns = new Set<{ client: net.Socket; upstream: net.Socket; isLive: boolean }>();
+  const silent = new Set<unknown>();
   let offline = false;
   let wsDropAfterM = 0; // if > 0, forward N server->client WS "m" frames on next WS conn, then sever TCP
   let sseDropAfterData = 0; // if > 0, forward N SSE "data:" events containing target marker, then sever TCP
@@ -117,7 +105,7 @@ async function createFaultProxy(targetPort: number) {
       return;
     }
     const upstream = net.connect(targetPort, "127.0.0.1");
-    const pair = { client, upstream };
+    const pair = { client, upstream, isLive: false };
     conns.add(pair);
     const cleanup = () => {
       conns.delete(pair);
@@ -149,10 +137,16 @@ async function createFaultProxy(targetPort: number) {
     });
 
     upstream.on("data", (rawChunk: Buffer | string) => {
+      if (silent.has(pair)) return;
       let chunk: Buffer = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
       if (offline) {
         cleanup();
         return;
+      }
+      // The browser can use the connection of a page for a stream afterwards.
+      if (!wsMode && !sseMode && chunk.toString("latin1", 0, 9) === "HTTP/1.1 ") {
+        if (headersDone) headersDone = false;
+        headerBuf = Buffer.alloc(0);
       }
       if (!headersDone) {
         headerBuf = Buffer.concat([headerBuf, chunk]);
@@ -163,6 +157,7 @@ async function createFaultProxy(targetPort: number) {
         headersDone = true;
         wsMode = /101 Switching Protocols/i.test(headText);
         sseMode = /text\/event-stream/i.test(headText);
+        pair.isLive = wsMode || sseMode;
         if (wsMode && wsDropAfterM > 0) dropWsThisConn = true;
         if (sseMode && sseDropAfterData > 0) dropSseThisConn = true;
         client.write(headerBuf.subarray(0, sep + 4));
@@ -250,6 +245,10 @@ async function createFaultProxy(targetPort: number) {
           p.upstream.destroy();
         }
       }
+    },
+    /** The live connections stay open and nothing arrives any more, as after a change of network. */
+    goSilent() {
+      for (const pair of conns) if (pair.isLive) silent.add(pair);
     },
     dropNextWsAfterMessages(n: number) {
       wsDropAfterM = n;
@@ -349,7 +348,7 @@ const Probe = enhance(import.meta, () => <div id="probe" />, "./probe.client.ts"
 export default {
   meta: { title: "Replay E2E" },
   realtime: rt,
-  pages: [
+  visitor: null, pages: [
     {
       path: "/",
       body: null,
@@ -357,19 +356,19 @@ export default {
         <main>
           <Probe />
           <Live channel={liveBox} params={{ k: "rw" }} mode="append" rewind={2} id="live-rw" />
-          <Live channel={liveBox} params={{ k: "gap" }} mode="update" id="live-gap">
+          <Live channel={liveBox} params={{ k: "gap" }} mode="text" id="live-gap">
             <span>latest:{state.latestGap}</span>
           </Live>
         </main>
       ),
       async action(req: Request) {
-        const { ch, k, n, html } = (await req.json()) as { ch: string; k: string; n?: number; html?: string };
+        const { ch, k, n, text } = (await req.json()) as { ch: string; k: string; n?: number; text?: string };
         if (ch === "feed") await feed.publish({ k }, { n: n! });
         if (ch === "small") await small.publish({ k }, { n: n! });
         if (ch === "nohist") await noHist.publish({ k }, { n: n! });
         if (ch === "box") {
           if (k === "gap" && n !== undefined) state.latestGap = n;
-          await liveBox.publish({ k }, { html: html ?? \`<span>latest:\${n}</span>\` });
+          await liveBox.publish({ k }, { text: text ?? \`latest:\${n}\` });
         }
         return Response.json({ ok: true });
       },
@@ -394,9 +393,9 @@ export default {
     await pub({ ch: "feed", k: "rw", n: 1 });
     await pub({ ch: "feed", k: "rw", n: 2 });
     await pub({ ch: "feed", k: "rw", n: 3 });
-    await pub({ ch: "box", k: "rw", html: "<p>r1</p>" });
-    await pub({ ch: "box", k: "rw", html: "<p>r2</p>" });
-    await pub({ ch: "box", k: "rw", html: "<p>r3</p>" });
+    await pub({ ch: "box", k: "rw", text: "r1" });
+    await pub({ ch: "box", k: "rw", text: "r2" });
+    await pub({ ch: "box", k: "rw", text: "r3" });
 
     const tab = await openTab(`${proxy.origin}/`);
     try {
@@ -532,7 +531,7 @@ import { rt, sseFeed, sseGap, state } from "./channels";
 export default {
   meta: { title: "SSE Replay E2E" },
   realtime: rt,
-  pages: [
+  visitor: null, pages: [
     {
       path: "/",
       body: null,
@@ -540,17 +539,17 @@ export default {
         <main>
           <Live channel={sseFeed} params={{ k: "main" }} mode="append" rewind={1} transport="sse" id="sse-main" />
           <Live channel={sseFeed} params={{ k: "zero" }} mode="append" transport="sse" id="sse-zero" />
-          <Live channel={sseGap} params={{ k: "g" }} mode="update" transport="sse" id="sse-gap">
+          <Live channel={sseGap} params={{ k: "g" }} mode="text" transport="sse" id="sse-gap">
             <span>g:{state.gapLatest}</span>
           </Live>
         </main>
       ),
       async action(req: Request) {
         const { ch, k, text, n } = (await req.json()) as { ch: string; k: string; text?: string; n?: number };
-        if (ch === "feed") await sseFeed.publish({ k }, { html: \`<i>\${text}</i>\` });
+        if (ch === "feed") await sseFeed.publish({ k }, { text: text ?? "" });
         if (ch === "gap") {
           state.gapLatest = n!;
-          await sseGap.publish({ k }, { html: \`<span>g:\${n}</span>\` });
+          await sseGap.publish({ k }, { text: \`g:\${n}\` });
         }
         return Response.json({ ok: true });
       },
@@ -595,7 +594,7 @@ export default {
       proxy.dropNextSseAfterEvents(1, "s2");
       proxy.setOffline(false);
 
-      // EventSource retry is 3000ms, so mid-replay cut + second reconnect takes ~6-7s max
+      // Each stream comes back after 1 to 5 s, and the one that is cut comes back twice.
       await tab.waitFor(
         () => tab.evalJs<string>("document.querySelector('[data-live-id=\"sse-main\"]')?.textContent ?? ''"),
         (t) => t === "s1s2s3s4",
@@ -622,6 +621,102 @@ export default {
       await srv.stop(true);
     }
   }, 45_000);
+
+  test("real Chromium: a dead connection is noticed when the page is shown again, comes back online or returns with Back", async () => {
+    const dir = makeDir(".site-rt-shown-again-");
+    const rtMod = JSON.stringify(join(import.meta.dir, "../src/batteries/realtime.ts"));
+    writeFileSync(
+      join(dir, "channels.ts"),
+      `import { createRealtime } from ${rtMod};
+export const rt = createRealtime();
+export const feed = rt.channel("feed", { history: 10 });`,
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `import { Live } from ${rtMod};
+import { feed, rt } from "./channels";
+export default {
+  realtime: rt,
+  visitor: null, pages: [
+    { path: "/", meta: { title: "Live" }, body: <main><Live channel={feed} mode="append" id="ws" /><Live channel={feed} mode="append" transport="sse" id="sse" /></main> },
+    { path: "/other/", meta: { title: "Other" }, body: <p id="other">Other</p> },
+    { path: "/say/", meta: { title: "Say" }, render: () => null, action: async (req) => (await feed.publish({}, await req.text()), Response.json({})) },
+  ],
+};`,
+    );
+    await publish(dir, { json: true });
+    const srv = await start(dir, 0);
+    const proxy = await createFaultProxy(srv.port!);
+    const say = async (body: string) => {
+      const res = await fetch(new URL("/say/", srv.url), { method: "POST", headers: { origin: srv.url.origin }, body });
+      expect(res.status).toBe(200);
+    };
+    const tab = await openTab(`${proxy.origin}/`);
+    const texts = () =>
+      tab.evalJs<string[]>(
+        `["ws", "sse"].map((id) => document.querySelector("[data-live-id=" + id + "]")?.textContent)`,
+      );
+    const expectBoth = async (text: string) => {
+      await tab.waitFor(texts, (seen) => seen.every((other) => other === text)).catch(() => {});
+      expect(await texts()).toEqual([text, text]);
+    };
+    const endedStreams = () =>
+      tab.evalJs<number>(
+        `performance.getEntriesByType("resource").filter(({ name }) => name.includes("channel=")).length`,
+      );
+    try {
+      // Until both are connected, a message would only reach one that asks for older ones.
+      await tab.waitFor(
+        () =>
+          tab.evalJs<boolean>(`(async () => {
+        const { ok } = await fetch("/say/", { method: "POST", body: "a" });
+        return ok && ["ws", "sse"].every((id) => document.querySelector("[data-live-id=" + id + "]").textContent);
+      })()`),
+        Boolean,
+      );
+      await Bun.sleep(100);
+      let seen = "";
+      await tab.evalJs(
+        `for (const id of ["ws", "sse"]) document.querySelector("[data-live-id=" + id + "]").replaceChildren()`,
+      );
+
+      proxy.goSilent();
+      await say("b");
+      await tab.evalJs(`dispatchEvent(new Event("online"))`);
+      await expectBoth((seen += "b"));
+
+      // Just seen, so a look at another tab costs nothing. After a quiet while it may have died.
+      await tab.evalJs(`document.dispatchEvent(new Event("visibilitychange", { bubbles: true }))`);
+      await say("c");
+      await expectBoth((seen += "c"));
+      proxy.goSilent();
+      await say("d");
+      await tab.evalJs(`{
+        const { now } = Date;
+        Date.now = () => now() + 60_000;
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+        Date.now = now;
+      }`);
+      await expectBoth((seen += "d"));
+
+      await tab.evalJs(
+        `(window.isSame = true, addEventListener("pageshow", (event) => (window.isBack = event.persisted)), location.assign("/other/"), 0)`,
+      );
+      await tab.waitFor(() => tab.evalJs<boolean>(`!!document.getElementById("other")`), Boolean);
+      await say("e");
+      await tab.evalJs("setTimeout(() => history.back())");
+      await tab.waitFor(() => tab.evalJs<boolean>("window.isSame && window.isBack"), Boolean);
+      await expectBoth((seen += "e"));
+      await say("f");
+      await expectBoth((seen += "f"));
+      // One stream ended when the page came online, one after the quiet while and one when the page was left.
+      expect(await endedStreams()).toBe(3);
+    } finally {
+      await tab.close();
+      await proxy.close();
+      await srv.stop(true);
+    }
+  }, 60_000);
 
   test("in-memory: live messages arriving while WS & SSE replay is in flight arrive once, in strict order", async () => {
     let releaseAuth: (() => void) | undefined;
@@ -676,9 +771,56 @@ export default {
     }
   });
 
+  test("an event stream that missed more than its limit is told so once, and one that missed less gets all of it", async () => {
+    const rt = createRealtime();
+    const news = rt.channel<object, string>("news", { public: true, history: 5000 });
+    using server = Bun.serve({
+      port: 0,
+      websocket: rt.websocket,
+      fetch: (request, bun) => rt.handle(request, bun) ?? new Response("ok"),
+    });
+    rt.attach(server);
+    const ids: string[] = [];
+    const publishKB = async (count: number) => {
+      for (let i = 0; i < count; i++) ids.push(await news.publish({}, "x".repeat(1024)));
+    };
+    /** What a stream gets before a last message that is sent once it is open. */
+    const readStream = async (query: string, since?: string) => {
+      const headers: Record<string, string> = since ? { "Last-Event-ID": since } : {};
+      const response = await fetch(new URL(`${rt.path}?channel=news${query}`, server.url), { headers });
+      const end = crypto.randomUUID();
+      ids.push(await news.publish({}, end));
+      const seen: { event?: string; id?: string }[] = [];
+      let text = "";
+      for await (const part of response.body!.pipeThrough(new TextDecoderStream())) {
+        const frames = (text += part).split("\n\n");
+        text = frames.pop()!;
+        for (const frame of frames) {
+          if (frame.includes(end)) return seen;
+          const [event, id] = ["event", "id"].map((name) => new RegExp(`^${name}: (.*)$`, "m").exec(frame)?.[1]);
+          if (id) seen.push({ event, id });
+        }
+      }
+      throw new Error(`cut off after ${seen.length} messages`);
+    };
+    await publishKB(200);
+    expect((await readStream("", ids[0])).map(({ id }) => id)).toEqual(ids.slice(1, 200));
+    await publishKB(200);
+    const newest = ids.at(-1)!;
+    const told = await readStream("", ids[0]);
+    expect(told).toEqual([{ event: "resync", id: newest }]);
+    // It comes back with the id it was given, so it isn't told again.
+    expect((await readStream("", newest)).map(({ event }) => event)).not.toContain("resync");
+    // Whoever only asked for the last ones has missed nothing, so they get as many as fit.
+    const rewound = await readStream("&rewind=5000");
+    expect(rewound.length).toBeWithin(150, 260);
+    expect(rewound.map(({ id }) => id)).toEqual(ids.slice(0, -1).slice(-rewound.length));
+    rt.detach?.(server);
+  });
+
   test("Redis live-during-replay (WS & SSE) delivers each message strictly once, in order", async () => {
-    const redisUrl = process.env.REDIS_URL || "redis://127.0.0.1:6379";
-    if (!(await hasLiveRedis(redisUrl))) return;
+    if (skipIfNoRedis("missed messages from Redis")) return;
+    const { url: redisUrl, stop: stopRedis } = await startOwnRedis();
     const pfx = "bj:replay:" + Bun.randomUUIDv7();
     let slowAuth: Promise<void> | undefined;
     const rt = createRealtime({
@@ -777,12 +919,13 @@ export default {
     } finally {
       rt.detach?.(srv);
       srv.stop(true);
+      await stopRedis();
     }
   }, 20_000);
 
   test("Redis Streams: MAXLEN ~ overflow triggers resync (never silent truncation) and stale local ring never hides cross-node publishes", async () => {
-    const redisUrl = process.env.REDIS_URL || "redis://127.0.0.1:6379";
-    if (!(await hasLiveRedis(redisUrl))) return;
+    if (skipIfNoRedis("missed messages from Redis")) return;
+    const { url: redisUrl, stop: stopRedis } = await startOwnRedis();
     const pfx = "bj:rgap:" + Bun.randomUUIDv7();
     const mk = () => {
       const rt = createRealtime({ redis: redisUrl, redisPrefix: pfx });
@@ -843,6 +986,7 @@ export default {
       B.rt.detach?.(B.srv);
       A.srv.stop(true);
       B.srv.stop(true);
+      await stopRedis();
     }
   }, 20_000);
 });
@@ -948,9 +1092,67 @@ describe("Review regressions: maxSubscriptions burst, delayed-Redis join/leave/r
     }
   });
 
+  test("whoever was put out before this server heard of revokes gets nothing that is published after that", async () => {
+    if (skipIfNoRedis("early revokes from Redis")) return;
+    const redis = await startOwnRedis();
+    const far = await createDelayedRedisProxy(redis.url, 60);
+    const may = new Map([
+      ["ann", true],
+      ["bob", true],
+    ]);
+    const redisPrefix = `bj:early:${Bun.randomUUIDv7()}`;
+    const open = (url: string) => {
+      const rt = createRealtime<{ id: string; may?: boolean }>({
+        redis: url,
+        redisPrefix,
+        auth: (_request, cookies) => ({ id: cookies.get("u")!, may: may.get(cookies.get("u")!) }),
+      });
+      const room = rt.channel<Record<string, never>, { n: number }>("room", { authorize: ({ auth }) => !!auth?.may });
+      const server = Bun.serve({ port: 0, websocket: rt.websocket, fetch: (r, s) => rt.handle(r, s) });
+      rt.attach(server);
+      return { rt, room, server };
+    };
+    const near = open(redis.url);
+    await near.room.publish({}, { n: 0 });
+    // It has just started, and Redis is far away.
+    const { rt, server } = open(far.url);
+    try {
+      const [ann, bob] = await Promise.all(["ann", "bob"].map((name) => openRawWs(server.port!, `u=${name}`)));
+      for (const { ws } of [ann!, bob!]) ws.send(JSON.stringify({ t: "j", c: "room" }));
+      let inStream = "";
+      const isLetIn = Promise.withResolvers<void>();
+      const reading = fetch(new URL("/_bloodjet/rt?channel=room", server.url), {
+        headers: { Origin: server.url.origin, Cookie: "u=ann" },
+      }).then(async ({ body }) => {
+        for await (const bytes of body!) {
+          inStream += Buffer.from(bytes);
+          isLetIn.resolve();
+        }
+      });
+      reading.catch(() => {});
+      await isLetIn.promise;
+      may.set("ann", false);
+      await near.rt.revoke({ channel: "room", userId: "ann" });
+      await bob!.waitOk(1, 3000);
+      await near.room.publish({}, { n: 1 });
+      while (!bob!.got.includes(1)) await Bun.sleep(5);
+      expect(ann!.got).toEqual([]);
+      expect(inStream).not.toContain('"n":1');
+    } finally {
+      for (const hub of [near.server, server]) hub.stop(true);
+      for (const [hub, on] of [
+        [near.rt, near.server],
+        [rt, server],
+      ] as const)
+        hub.detach?.(on);
+      await far.close();
+      await redis.stop();
+    }
+  }, 15_000);
+
   test("points 2 & 3 (delayed Redis 5ms): second joiner, first-joiner leave/drop/revoke, and unsub-then-immediate-sub lose 0 messages", async () => {
-    const redisUrl = process.env.REDIS_URL || "redis://127.0.0.1:6379";
-    if (!(await hasLiveRedis(redisUrl))) return;
+    if (skipIfNoRedis("missed messages from Redis")) return;
+    const { url: redisUrl, stop: stopRedis } = await startOwnRedis();
 
     const px = await createDelayedRedisProxy(redisUrl, 5);
     const pfx = "bj:churn:" + Bun.randomUUIDv7();
@@ -1121,15 +1323,17 @@ describe("Review regressions: maxSubscriptions burst, delayed-Redis join/leave/r
       A.srv.stop(true);
       B.srv.stop(true);
       await px.close();
+      await stopRedis();
     }
   }, 30_000);
 
   test("point 3e: failed Redis subscribe is retryable (never cached as failed)", async () => {
     let subAttempts = 0;
-    const listeners = new Map<string, (raw: string) => void>();
-    const fakeSub = {
-      async subscribe(ch: string, cb: (raw: string) => void) {
-        if (ch.endsWith(":ctrl")) {
+    const listeners = new Map<string, (raw: string, channel: string) => void>();
+    const fakeClient = {
+      async connect() {},
+      async subscribe(ch: string, cb: (raw: string, channel: string) => void) {
+        if (!ch.includes(":m:")) {
           listeners.set(ch, cb);
           return;
         }
@@ -1140,51 +1344,89 @@ describe("Review regressions: maxSubscriptions burst, delayed-Redis join/leave/r
       async unsubscribe(ch: string) {
         listeners.delete(ch);
       },
-      close() {},
-    };
-    const fakePub: any = {
-      connected: true,
-      async duplicate() {
-        return fakeSub;
-      },
       async publish(ch: string, raw: string) {
-        listeners.get(ch)?.(raw);
+        listeners.get(ch)?.(raw, ch);
       },
-      async send() {
-        return [];
-      },
-      async expire() {},
+      send: async () => [],
       close() {},
     };
+    const fakeRedis: any = { duplicate: async () => fakeClient };
 
-    const bridge = await createRedisBridge(fakePub, "p", "nodeA", () => {});
+    const bridge = createRedisBridge(fakeRedis, "p", "nodeA", { onRevoke() {}, onMissed() {} });
     const got: string[] = [];
     // Attempt 1 fails
     await expect(bridge.sub("room:1", (_id, d) => got.push(d))).rejects.toThrow("transient redis subscribe failure");
     // Attempt 2 retries and succeeds!
     await bridge.sub("room:1", (_id, d) => got.push(d));
     expect(subAttempts).toBe(2);
-    listeners.get("p:m:room:1")?.(JSON.stringify({ o: "nodeB", id: "1-1", d: '"hello"' }));
+    listeners.get("p:m:room:1")?.(JSON.stringify({ id: "1-1", d: '"hello"' }), "p:m:room:1");
     expect(got).toEqual(['"hello"']);
     bridge.close();
   });
 
+  test("whoever joins while Redis goes hears that the history is missing, and isn't shown an empty one", async () => {
+    const lines: { onclose?: () => void; isGone?: boolean }[] = [];
+    let isAway = false;
+    const open = () => {
+      const line = {
+        onclose: undefined as (() => void) | undefined,
+        async connect() {
+          if (isAway) throw new Error("away");
+        },
+        async subscribe() {},
+        async unsubscribe() {},
+        publish: async () => 1,
+        async send(command: string, args: string[]) {
+          // One entry is what a subscription asks for, and more are for whoever joins.
+          if (command !== "XREVRANGE" || args.at(-1) === "1") return [];
+          isAway = true;
+          line.onclose?.();
+          throw new Error("Connection closed");
+        },
+        close() {},
+      };
+      lines.push(line);
+      return line;
+    };
+    const rt = createRealtime({ redis: { duplicate: async () => open() } as never });
+    rt.channel("news", { public: true, history: 5 });
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: rt.websocket,
+      fetch: (r, s) => rt.handle(r, s),
+    });
+    rt.attach(srv);
+    const missed = Promise.withResolvers<string>();
+    const client = connect(`ws://127.0.0.1:${srv.port}/_bloodjet/rt`);
+    try {
+      client.join("news", { rewind: 5, onResync: () => missed.resolve("missed") });
+      expect(await Promise.race([missed.promise, Bun.sleep(3000)])).toBe("missed");
+    } finally {
+      client.close();
+      rt.detach?.(srv);
+      await srv.stop(true);
+    }
+  });
+
   test("point 4: unknown leave frames stay bounded and failed rejoin keeps existing live subscription intact", async () => {
     let failXrangeOnce = true;
-    const fakeSub = {
-      async subscribe() {},
-      async unsubscribe() {},
-      close() {},
-    };
-    const fakePub: any = {
-      connected: true,
-      async duplicate() {
-        return fakeSub;
+    const listeners = new Map<string, (raw: string, channel: string) => void>();
+    const fakeClient = {
+      async connect() {},
+      async subscribe(channel: string, listener: (raw: string, channel: string) => void) {
+        listeners.set(channel, listener);
       },
+      async unsubscribe() {},
       async publish() {},
-      async send(cmd: string) {
-        if (cmd === "XADD") return `${Date.now()}-1`;
-        if (cmd === "XRANGE" && failXrangeOnce) {
+      async send(cmd: string, args: string[]) {
+        if (cmd === "EVAL") {
+          const [, , channel, , , d] = args;
+          const id = `${Date.now()}-1`;
+          listeners.get(channel!)!(JSON.stringify({ id, d }), channel!);
+          return id;
+        }
+        if (cmd === "XRANGE" && args[0]!.includes(":h:") && failXrangeOnce) {
           failXrangeOnce = false;
           throw new Error("transient XRANGE error");
         }
@@ -1193,8 +1435,9 @@ describe("Review regressions: maxSubscriptions burst, delayed-Redis join/leave/r
       async expire() {},
       close() {},
     };
+    const fakeRedis: any = { duplicate: async () => fakeClient };
 
-    const rt = createRealtime({ redis: fakePub, maxMessagesPerSecond: 10_000, maxSubscriptions: 3 });
+    const rt = createRealtime({ redis: fakeRedis, maxMessagesPerSecond: 10_000, maxSubscriptions: 3 });
     const ch = rt.channel<{ k: string }, { n: number }>("r:[k]", { history: 5 });
     const srv = Bun.serve({
       port: 0,
@@ -1224,8 +1467,8 @@ describe("Review regressions: maxSubscriptions burst, delayed-Redis join/leave/r
       // 4b. Rejoin same channel while XRANGE throws -> returns error frame AND restores live subscription!
       c.ws.send(JSON.stringify({ t: "j", c: "r:live", s: "1-1" }));
       const dlErr = Date.now() + 1000;
-      while (!c.errs.some((e) => e.code === "error") && Date.now() < dlErr) await Bun.sleep(10);
-      expect(c.errs.some((e) => e.code === "error" && e.c === "r:live")).toBe(true);
+      while (!c.errs.length && Date.now() < dlErr) await Bun.sleep(10);
+      expect(c.errs).toMatchObject([{ code: "join_failed", c: "r:live" }]);
       expect(ch.subscribers({ k: "live" })).toBe(1);
 
       // Subsequent live publish MUST STILL reach the connection (not stuck unsubscribed!)

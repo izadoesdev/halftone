@@ -1,5 +1,5 @@
-import { decodeEntities } from "../seo/markdown";
-import type { ContentEntry } from "./collection";
+import { decodeEntities } from "../core/entities";
+import { tagsOf, type ContentEntry } from "./collection";
 
 export type SearchDoc = {
   url: string;
@@ -24,16 +24,16 @@ export function buildSearchIndex(
   const docs: SearchDoc[] = [];
   for (const entry of entries) {
     const data = entry.data as Record<string, unknown>;
-    if (entry.draft || data.noindex || data.searchable === false) continue;
+    if (entry.draft || entry.noindex || !entry.searchable) continue;
     const str = (v: unknown) => (typeof v === "string" ? v : undefined);
     const title = str(data.title) ?? entry.slug;
     const description = str(data.description) ?? str(data.summary);
-    const tags = Array.isArray(data.tags) ? data.tags.map(String) : undefined;
+    const tags = tagsOf(data);
     const extras = (options?.extraFields ?? [])
       .flatMap((field) => data[field])
-      .filter(Boolean)
+      .filter((value) => value && (typeof value !== "object" || value instanceof Date))
       .map(String);
-    const plainText = decodeEntities(entry.html.replace(/<[^>]+>/g, " "))
+    const plainText = decodeEntities(entry.html.replace(/<[^<>]+>/g, " "))
       .replace(/\s+/g, " ")
       .trim();
     const doc: SearchDoc = {
@@ -65,8 +65,11 @@ function scoreTokens(bag: string[], term: string, weight: number): number {
   return 0;
 }
 
+/** A visitor may send any length, and each word is looked for in every page. */
+const MAX_QUERY_LENGTH = 512;
+
 export function searchContent(docs: readonly SearchDoc[], query: string, options?: { limit?: number }): SearchHit[] {
-  const terms = tokenize(query);
+  const terms = [...new Set(tokenize(query.slice(0, MAX_QUERY_LENGTH)))];
   if (!terms.length) return [];
 
   const hits: SearchHit[] = [];
@@ -101,10 +104,9 @@ export function searchContent(docs: readonly SearchDoc[], query: string, options
         headingScore +
         scoreTokens(tagTokens, term, 4) +
         scoreTokens(bodyTokens, term, 1);
-      if (termScore > 0) {
-        score += termScore;
-        matched++;
-      }
+      if (!termScore) break;
+      score += termScore;
+      matched++;
     }
 
     if (matched < terms.length) continue;

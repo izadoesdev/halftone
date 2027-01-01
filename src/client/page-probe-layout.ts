@@ -1,4 +1,3 @@
-/** Layout snapshot, CLS, idle-animation, and unexpected-movement diffing for the page probe. */
 import {
   attr,
   closest,
@@ -321,6 +320,19 @@ function summarizeShiftHit(
   };
 }
 
+/** Whether something around the element moves all the time and takes it along, such as a banner that scrolls by itself. */
+function isCarried(element: Element, from: SnapshotBox, to: SnapshotBox, { before, after }: DiffSnapshotsInput) {
+  for (let around = element.parentElement; around; around = around.parentElement) {
+    const start = before.boxes.get(around);
+    const end = after.boxes.get(around);
+    if (!idleElements.has(around) || !start || !end) continue;
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    if ((dx || dy) && Math.abs(to.x - from.x - dx) <= 1 && Math.abs(to.y - from.y - dy) <= 1) return true;
+  }
+  return false;
+}
+
 export function diffSnapshots(input: DiffSnapshotsInput): DiffResult {
   const { before, after, kind, trigger, bottom } = input;
   const hits: MoveHit[] = [];
@@ -336,6 +348,7 @@ export function diffSnapshots(input: DiffSnapshotsInput): DiffResult {
   for (const [element, afterBox] of after.boxes) {
     if (idleElements.has(element)) continue;
     const beforeBox = before.boxes.get(element);
+    if (beforeBox && isCarried(element, beforeBox, afterBox, input)) continue;
     const owned = isOwned(element);
     const checkOverlap =
       hits.length < 2 &&
@@ -533,7 +546,7 @@ export async function waitForPageSettle(): Promise<SettleResult> {
   }
   for (
     const deadline = performance.now() + 1200;
-    performance.now() < deadline && query("[data-defer],template[data-bj-p]");
+    performance.now() < deadline && query("[data-bj-late],script[data-bj-p]");
   ) {
     await sleep(40);
   }

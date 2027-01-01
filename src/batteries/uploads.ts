@@ -1,21 +1,22 @@
+import { NO_STORE, requirePositiveInt } from "../core/http-utils";
+import { keepFilesOffSite } from "../core/project-folders";
 import {
-  ACTIVE_RE,
-  bodyChunks,
-  checkZipBomb,
-  detectMime,
+  fileChunks,
+  DOWNLOAD,
+  endsLike,
+  extOf,
   fail,
-  guardText,
-  isMimeAccepted,
-  MIME_EXT,
-  MIME_PAT_RE,
-  NO_STORE,
-  normMime,
+  readAccept,
+  storedTypeOf,
+  typeOfKey,
   UploadError,
-  type DetectedMime,
-  type ZipLimits,
-} from "./uploads-inspect";
+  type StoredType,
+  type UploadedFile,
+  type UploadType,
+} from "./uploads-input";
 import {
   contentDisposition,
+  deriveTokenKey,
   keyExists,
   localStorage,
   nowSec,
@@ -25,6 +26,7 @@ import {
   s3Storage,
   sanitizeFilename,
   sealToken,
+  isValidKey,
   validateKey,
   type Acl,
   type PresignStorageOptions,
@@ -33,296 +35,260 @@ import {
 } from "./uploads-storage";
 
 export {
-  checkZipBomb,
   contentDisposition,
-  detectMime,
-  isMimeAccepted,
   localStorage,
   s3Storage,
   sanitizeFilename,
   UploadError,
   validateKey,
-  type DetectedMime,
   type PresignStorageOptions,
   type PutOptions,
   type UploadStorage,
-  type ZipLimits,
+  type UploadType,
 };
 
 export interface UploaderOptions {
   storage?: UploadStorage;
   prefix?: string;
   maxBytes: number;
-  accept: readonly string[];
+  accept: readonly UploadType[];
   fieldName?: string;
   secret?: string;
   acl?: Acl;
-  /** Allow replacing an existing object at the same key (default false). */
   overwrite?: boolean;
-  zip?: ZipLimits;
+  /** `ext` comes from the stored type. `filename` is the visitor's, cleaned and with that ending: "a.b.html" as "a_b.bin". */
   keyGenerator?: (ctx: { prefix: string; mime: string; ext: string; size: number; filename?: string }) => string;
 }
 
-const ACTIVE_EXT_RE = /\.(?:html?|xhtml|svg|xml|m?js)$/i;
-const PEEK = 4096;
-/** Files up to this size are checked in memory and written once; larger ones stream through `_pending/`. */
+type DownloadOptions = { filename?: string; disposition?: "inline" | "attachment"; cacheControl?: string };
+
+/** The files that are still on their way: `_pending/`, and those that `localStorage()` is writing. */
+const UNFINISHED_RE = /^(?:_pending\/|\.tmp-)/i;
+const withoutEnding = (filename: string) => filename.replace(/\.[^.]*$/, "");
+/** Some web servers look at every ending, and run "a.php.jpg". So this one has only the last. */
+const storedName = (filename: string, ext: string) =>
+  withoutEnding(sanitizeFilename(filename)).replaceAll(".", "_") + ext;
+/** What visitors save a file as. One that says it is a picture is called like one, or "setup.exe" would be a program. */
+const nameOf = (filename: string | undefined, type: StoredType): string | undefined =>
+  filename && type !== DOWNLOAD && typeOfKey(filename) !== type ? withoutEnding(filename) + extOf(type) : filename;
+/** With an ending too: a web server that knows no type for a file lets the browser guess, which may find HTML. */
+const pendingKey = () => `_pending/${Bun.randomUUIDv7()}.bin`;
 const IN_MEMORY = 256 << 10;
 
-/** Create a streaming, magic-byte-verified uploader with direct uploads and private downloads. */
 export function createUploader(options: UploaderOptions) {
-  if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
-    throw new RangeError("maxBytes must be a positive safe integer");
-  }
-  if (!Array.isArray(options.accept) || !options.accept.length) {
-    throw new Error("accept must be a non-empty array");
-  }
-  const accept = options.accept.map((e) => {
-    const c = typeof e === "string" ? normMime(e) : "";
-    if (!MIME_PAT_RE.test(c)) throw new Error(`Invalid accept MIME pattern: "${e}"`);
-    return c;
-  });
-  const normalizeKey = (k: string | readonly string[]) => validateKey(typeof k === "string" ? k : k.join("/"));
-  const prefix = options.prefix ? validateKey(options.prefix, true) : "";
+  requirePositiveInt(options.maxBytes, "maxBytes");
+  const accept = readAccept(options.accept);
+  // Always a folder, or the uploader for "avatars" would also give out and delete what is in "avatars-private".
+  const prefix = options.prefix ? `${validateKey(options.prefix.replace(/\/$/, ""))}/` : "";
+  /** Not what nobody has checked yet, nor what belongs to others in the same storage. Some disks ignore upper case. */
+  const isOwnKey = (key: string) => key.startsWith(prefix) && !UNFINISHED_RE.test(key);
+  if (UNFINISHED_RE.test(prefix)) throw new Error('prefix can\'t be "_pending/", where unchecked files are');
+  /** The key of a finished file of this uploader. For everybody else there is no such file. */
+  const ownKey = (given: string | readonly string[]): string => {
+    const key = typeof given === "string" ? given : given.join("/");
+    return isValidKey(key) && isOwnKey(key) ? key : fail(404, "NOT_FOUND", "File not found");
+  };
   const storage = options.storage ?? s3Storage();
+  const publicAddress = storage.url?.("file.bin");
+  if (publicAddress) keepFilesOffSite(publicAddress);
   const explicitSecret = options.secret ?? storage.secret;
   const defaultOverwrite = options.overwrite ?? false;
-  const used = new Map<string, number>();
-  const getSecret = () => resolveSigningSecret(explicitSecret);
+  const tokenScope = JSON.stringify({ storage: storage.tokenScope ?? "", prefix });
+  const getTokenKey = () => deriveTokenKey(resolveSigningSecret(explicitSecret), tokenScope);
   const tryDelete = (key: string) => storage.delete(key).catch(() => {});
 
-  const useNonce = (id: string, exp: number) => {
-    const now = nowSec();
-    if (used.size > 1000) {
-      for (const [k, v] of used) if (v <= now) used.delete(k);
-      while (used.size >= 50000) used.delete(used.keys().next().value!);
+  async function inStorage<T>(write: () => Promise<T>): Promise<T> {
+    try {
+      return await write();
+    } catch (error) {
+      if (error instanceof UploadError) throw error;
+      fail(502, "STORAGE_ERROR", "Storage write failed");
     }
-    return used.has(id) ? false : (used.set(id, exp), true);
-  };
+  }
+
+  /**
+   * Lets each signed address and token through once. The mark is in the storage, because that is what all workers and
+   * servers share, and stays there for longer than the address works. Returns its key.
+   */
+  async function useOnce(op: "put" | "complete", nonce: string): Promise<string> {
+    const mark = `_pending/used-${op}-${nonce}.bin`;
+    try {
+      await inStorage(() => storage.create(mark, new Uint8Array(), { contentType: DOWNLOAD, overwrite: false }));
+      return mark;
+    } catch (error) {
+      if (error instanceof UploadError && error.code === "KEY_EXISTS")
+        fail(409, "URL_ALREADY_USED", "This upload address or token was already used");
+      throw error;
+    }
+  }
 
   const expCheck = (n = 300) =>
     Number.isInteger(n) && n >= 1 && n <= 3600 ? n : fail(400, "INVALID_EXPIRES_IN", "expiresIn must be 1..3600");
 
   const needSign = () => storage.presign ?? fail(500, "PRESIGN_UNSUPPORTED", "Presigned URLs unsupported");
 
-  const safeMeta = (mime: string | null, reqD: "inline" | "attachment", fn?: string) => {
-    const active = !mime || ACTIVE_RE.test(normMime(mime));
-    return {
-      type: active ? "application/octet-stream" : normMime(mime!),
-      disp: contentDisposition(active ? "attachment" : reqD, fn),
-      active,
-    };
-  };
-
-  const makeKey = (mime: string, size: number, fn?: string) => {
-    const ext = MIME_EXT[mime as DetectedMime] ?? "";
-    return validateKey(
+  const makeKey = (mime: StoredType, size: number, fn?: string) => {
+    const ext = extOf(mime);
+    const key = validateKey(
       options.keyGenerator
         ? options.keyGenerator({
             prefix,
             mime,
             ext,
             size,
-            filename: fn !== undefined ? sanitizeFilename(fn) : undefined,
+            filename: fn !== undefined ? storedName(fn, ext) : undefined,
           })
         : `${prefix}${Bun.randomUUIDv7()}${ext}`,
     );
+    if (!isOwnKey(key))
+      throw new Error(`keyGenerator must return a key that starts with the prefix "${prefix}": "${key}"`);
+    // As with Laravel's `store()`: a web server in front of the folder knows only the name.
+    if (!endsLike(key, mime))
+      throw new Error(`keyGenerator must return a key that ends like the file, here with "${ext}": "${key}"`);
+    return key;
   };
 
   const resOf = (
     key: string,
-    size: number,
-    mime: DetectedMime,
-    fn?: string,
-    etag?: string,
-    url?: string,
+    { size, mime, filename, etag }: { size: number; mime: StoredType; filename?: string; etag?: string },
     meta?: Record<string, unknown>,
-  ) => ({
-    ok: true as const,
-    key,
-    size,
-    mime,
-    ...(fn ? { filename: sanitizeFilename(fn) } : {}),
-    ...(etag ? { etag } : {}),
-    ...((url ?? storage.url?.(key)) ? { url: url ?? storage.url?.(key) } : {}),
-    ...(meta ? { meta } : {}),
+  ) => {
+    const url = storage.url?.(key);
+    const name = nameOf(filename, mime);
+    return {
+      ok: true as const,
+      key,
+      size,
+      mime,
+      ...(name ? { filename: sanitizeFilename(name) } : {}),
+      ...(etag ? { etag } : {}),
+      ...(url ? { url } : {}),
+      ...(meta ? { meta } : {}),
+    };
+  };
+
+  /** All that a finished file is stored with. Nothing of it is what a visitor sent. */
+  const headersOf = (mime: StoredType, filename: string | undefined, overwrite: boolean, acl = options.acl) => ({
+    contentType: mime,
+    contentDisposition: contentDisposition("attachment", nameOf(filename, mime)),
+    overwrite,
+    acl,
   });
 
-  async function checkContent(blob: Blob, mime: DetectedMime) {
-    if (mime === "text/plain") {
-      for await (const _ of guardText(blob.stream())) {
-        // validate entire text stream
+  /** Writes to `_pending/`, where a file waits until all of it is there. */
+  async function stage(key: string, chunks: AsyncIterable<Uint8Array>) {
+    // A storage may throw an error of its own when the body fails, so the reason is kept here.
+    let refusal: unknown;
+    const kept = (async function* () {
+      try {
+        yield* chunks;
+      } catch (error) {
+        refusal = error;
+        throw error;
       }
-    }
-    if (mime === "application/zip") await checkZipBomb(blob, blob.size, options.zip);
-  }
-
-  async function promote(
-    src: string,
-    dst: string,
-    mime: DetectedMime,
-    fn: string | undefined,
-    overwrite: boolean,
-    fallbackEtag?: string,
-  ) {
-    if (src === dst || !storage.copy) return fallbackEtag;
+    })();
+    const body = (
+      ReadableStream as unknown as { from(src: AsyncIterable<Uint8Array>): ReadableStream<Uint8Array> }
+    ).from(kept);
     try {
-      const copied = await storage.copy(src, dst, {
-        contentType: mime,
-        contentDisposition: safeMeta(mime, "attachment", fn).disp,
-        acl: options.acl,
-        overwrite,
-      });
-      return copied.etag ?? fallbackEtag;
-    } finally {
-      await tryDelete(src);
+      await inStorage(() => storage.put(key, body, { contentType: DOWNLOAD }));
+    } catch (error) {
+      await tryDelete(key);
+      throw refusal ?? error;
     }
   }
 
-  /** The whole file is in memory: check it, then write it once under its final key. */
-  async function writeChecked(bytes: Uint8Array, mime: DetectedMime, fn: string | undefined, overwrite: boolean) {
-    await checkContent(new Blob([bytes as Uint8Array<ArrayBuffer>]), mime);
-    const key = makeKey(mime, bytes.length, fn);
-    try {
-      const { etag } = await storage.create!(key, bytes, {
-        contentType: mime,
-        contentDisposition: safeMeta(mime, "attachment", fn).disp,
-        acl: options.acl,
-        overwrite,
-      });
-      return resOf(key, bytes.length, mime, fn, etag);
-    } catch (e) {
-      if (e instanceof UploadError) throw e;
-      fail(502, "STORAGE_ERROR", "Storage write failed");
-    }
-  }
-
-  async function writeStream(
-    input: Request | Blob,
-    max: number,
-    opts: { stageKey?: string; expMime?: string; overwrite?: boolean; filename?: string; useField?: boolean } = {},
-  ) {
+  async function upload(input: Request | Blob, opts: { overwrite?: boolean; filename?: string } = {}) {
     if (!(input instanceof Blob) && input.method !== "POST" && input.method !== "PUT") {
-      await input.body?.cancel().catch(() => {});
+      input.body?.cancel().catch(() => {});
       fail(405, "METHOD_NOT_ALLOWED", "Method not allowed");
     }
-    const ref: { size: number; filename?: string } = { size: 0, filename: opts.filename };
-    const gen = bodyChunks(input, max, opts.useField ? options.fieldName : undefined, ref);
-    let head: Uint8Array = new Uint8Array(0);
-    let done = false;
+    const overwrite = opts.overwrite ?? defaultOverwrite;
+    const file: UploadedFile = { size: 0, filename: opts.filename };
+    const chunks = fileChunks(input, options.maxBytes, options.fieldName, file);
+    const start: Uint8Array[] = [];
+    let mime: StoredType | undefined;
+    let isWhole = false;
     try {
-      while (head.length < PEEK) {
-        const n = await gen.next();
-        if (n.done) {
-          done = true;
-          break;
-        }
-        const chunk = n.value as Uint8Array;
-        head = head.length ? Buffer.concat([head, chunk]) : chunk;
-      }
-      if (!head.length) fail(400, "EMPTY_FILE", "Upload body is empty");
-      const mime = detectMime(head.subarray(0, PEEK));
-      if (!mime || !isMimeAccepted(mime, accept) || (opts.expMime && mime !== opts.expMime)) {
-        fail(415, "UNSUPPORTED_MEDIA_TYPE", "File type not allowed");
-      }
-
-      const overwrite = opts.overwrite ?? defaultOverwrite;
-      const parts = [head];
-      if (!opts.stageKey && storage.create) {
-        for (let size = head.length; !done && size < IN_MEMORY; ) {
-          const n = await gen.next();
-          if (n.done) {
-            done = true;
-            break;
-          }
-          const chunk = n.value as Uint8Array;
-          parts.push(chunk);
-          size += chunk.length;
-        }
-        if (done) return await writeChecked(Buffer.concat(parts), mime, ref.filename, overwrite);
-      }
-      const useStaging = !opts.stageKey && Boolean(storage.copy);
-      const targetKey = opts.stageKey
-        ? validateKey(opts.stageKey)
-        : useStaging
-          ? `_pending/${Bun.randomUUIDv7()}`
-          : makeKey(mime, head.length, ref.filename);
-
-      let existed = false;
-      if (!opts.stageKey && !useStaging) {
-        existed = (await storage.stat(targetKey)) !== null;
-        if (existed && !overwrite) {
-          keyExists(targetKey);
+      while (!isWhole && file.size < IN_MEMORY) {
+        const next = await chunks.next();
+        if (next.done) isWhole = true;
+        else {
+          // Its name and type come before its first bytes, so nothing more of a refused file is read.
+          mime ??= storedTypeOf(file, accept);
+          start.push(next.value);
         }
       }
-      const owned = useStaging || Boolean(opts.stageKey) || !existed;
-
-      const chunks = (async function* () {
-        yield* parts;
-        if (!done) for await (const c of gen) yield c;
-      })();
-      const bodyStream = (
-        ReadableStream as unknown as { from(src: AsyncIterable<Uint8Array>): ReadableStream<Uint8Array> }
-      ).from(mime === "text/plain" ? guardText(chunks) : chunks);
-
-      let r: { key: string; size?: number; etag?: string; url?: string };
-      try {
-        r = await storage.put(targetKey, bodyStream, {
-          contentType: mime,
-          acl: options.acl,
-          contentDisposition: safeMeta(mime, "attachment", ref.filename).disp,
-        });
-      } catch (e) {
-        if (owned) await tryDelete(targetKey);
-        if (e instanceof UploadError) throw e;
-        fail(502, "STORAGE_ERROR", "Storage write failed");
+      if (!mime) fail(400, "EMPTY_FILE", "Upload body is empty");
+      if (isWhole) {
+        const key = makeKey(mime, file.size, file.filename);
+        const headers = headersOf(mime, file.filename, overwrite);
+        const { etag } = await inStorage(() => storage.create(key, Buffer.concat(start), headers));
+        return resOf(key, { ...file, mime, etag });
       }
-
-      const size = r.size ?? ref.size;
-      if (mime === "application/zip") {
-        try {
-          await checkZipBomb(await storage.read(targetKey), size, options.zip);
-        } catch (e) {
-          if (owned) await tryDelete(targetKey);
-          throw e;
-        }
-      }
-      if (opts.stageKey || !useStaging) {
-        return resOf(targetKey, size, mime, ref.filename, r.etag, r.url);
-      }
-      const finalKey = makeKey(mime, size, ref.filename);
-      const etag = await promote(targetKey, finalKey, mime, ref.filename, overwrite, r.etag);
-      return resOf(finalKey, size, mime, ref.filename, etag);
-    } catch (e) {
-      await gen.return?.(undefined).catch(() => {});
-      throw e;
+      const staged = pendingKey();
+      await stage(
+        staged,
+        (async function* () {
+          yield* start;
+          yield* chunks;
+        })(),
+      );
+      const { size, filename } = file;
+      const type = mime;
+      return await finish(staged, () => makeKey(type, size, filename), { mime, size, filename, overwrite });
+    } finally {
+      await chunks.return?.(undefined).catch(() => {});
     }
   }
 
-  async function download(
+  /** What the key says that the file is. Only a file that a page may show is ever shown. */
+  const shownAs = (key: string, { disposition, filename }: DownloadOptions) => {
+    const type = typeOfKey(key);
+    const isShown = disposition === "inline" && type !== DOWNLOAD;
+    return { type, disposition: contentDisposition(isShown ? "inline" : "attachment", nameOf(filename, type)) };
+  };
+
+  /** Gives a file in `_pending/` its key. Nobody can write to that one, and all of its headers are new. */
+  async function finish(
+    staged: string,
+    keyOf: () => string,
+    file: {
+      mime: StoredType;
+      size: number;
+      filename?: string;
+      overwrite: boolean;
+      acl?: Acl;
+      meta?: Record<string, unknown>;
+    },
+  ) {
+    try {
+      const key = keyOf();
+      const headers = headersOf(file.mime, file.filename, file.overwrite, file.acl);
+      const { etag } = await inStorage(() => storage.copy(staged, key, headers));
+      return resOf(key, { ...file, etag }, file.meta);
+    } finally {
+      await tryDelete(staged);
+    }
+  }
+
+  async function serveObject(
     rawKey: string | readonly string[],
     req?: Request,
-    opts: {
-      filename?: string;
-      disposition?: "inline" | "attachment";
-      mime?: string;
-      cacheControl?: string;
-    } = {},
+    opts: DownloadOptions = {},
   ): Promise<Response> {
-    const key = normalizeKey(rawKey);
+    const key = ownKey(rawKey);
     const st = await storage.stat(key);
     if (!st) return new UploadError(404, "NOT_FOUND", "File not found").toResponse();
     const blob = await storage.read(key);
-    const det = st.size ? detectMime(await blob.slice(0, Math.min(PEEK, st.size)).bytes()) : null;
-    const decl = opts.mime ? normMime(opts.mime) : null;
-    const eff = det && ACTIVE_RE.test(det) ? det : decl && ACTIVE_RE.test(decl) ? decl : det;
-    const safe = safeMeta(eff, opts.disposition ?? "attachment", opts.filename);
+    const { type, disposition } = shownAs(key, opts);
     const h: Record<string, string> = {
-      "Content-Type": safe.type,
-      "Content-Disposition": safe.disp,
+      "Content-Type": type,
+      "Content-Disposition": disposition,
       "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox",
       "Cache-Control": opts.cacheControl ?? "private, no-store",
       "Accept-Ranges": "bytes",
-      ...(safe.active ? { "Content-Security-Policy": "sandbox" } : {}),
       ...(st.etag ? { ETag: st.etag } : {}),
     };
     const isHead = req?.method === "HEAD";
@@ -348,8 +314,14 @@ export function createUploader(options: UploaderOptions) {
     return new Response(isHead ? null : blob.stream(), { status: 200, headers: h });
   }
 
-  const upload = (input: Request | Blob, opts?: { overwrite?: boolean; filename?: string }) =>
-    writeStream(input, options.maxBytes, { overwrite: opts?.overwrite, filename: opts?.filename, useField: true });
+  const download = async (rawKey: string | readonly string[], req?: Request, opts?: DownloadOptions) => {
+    try {
+      return await serveObject(rawKey, req, opts);
+    } catch (error) {
+      if (error instanceof UploadError) return error.toResponse();
+      throw error;
+    }
+  };
 
   return {
     upload,
@@ -361,9 +333,10 @@ export function createUploader(options: UploaderOptions) {
         throw e;
       }
     },
+    /** The address takes one file of exactly this size and type. */
     presignPut(o: {
       mime: string;
-      size?: number;
+      size: number;
       filename?: string;
       expiresIn?: number;
       acl?: Acl;
@@ -371,10 +344,12 @@ export function createUploader(options: UploaderOptions) {
       meta?: Record<string, unknown>;
     }) {
       const sign = needSign();
-      const secret = getSecret();
-      const mime = normMime(o.mime ?? "");
-      if (!isMimeAccepted(mime, accept)) fail(415, "UNSUPPORTED_MEDIA_TYPE", "MIME not permitted");
-      if (o.size !== undefined && (!Number.isSafeInteger(o.size) || o.size <= 0 || o.size > options.maxBytes)) {
+      const tokenKey = getTokenKey();
+      // A site may pass on what a visitor sent as JSON.
+      if ([o?.mime ?? "", o?.filename ?? ""].some((text) => typeof text !== "string") || !o)
+        fail(400, "INVALID_REQUEST", "mime and filename must be text");
+      const mime = storedTypeOf({ type: o.mime ?? "", filename: o.filename ?? undefined }, accept);
+      if (!Number.isSafeInteger(o.size) || o.size <= 0 || o.size > options.maxBytes) {
         fail(
           o.size > options.maxBytes ? 413 : 400,
           o.size > options.maxBytes ? "PAYLOAD_TOO_LARGE" : "INVALID_REQUEST",
@@ -383,98 +358,88 @@ export function createUploader(options: UploaderOptions) {
       }
       const expiresIn = expCheck(o.expiresIn);
       const overwrite = o.overwrite ?? defaultOverwrite;
-      const finalKey = makeKey(mime, o.size ?? 0, o.filename);
-      const srcKey = storage.copy ? `_pending/${Bun.randomUUIDv7()}` : finalKey;
+      const finalKey = makeKey(mime, o.size, o.filename);
+      // The visitor can write to the signed address until it expires, so it is never the one that others read.
+      const srcKey = pendingKey();
+      // Signed too, so it is only a download from the first second, also in a bucket that everybody can read.
+      const sent = { "Content-Type": DOWNLOAD, "Content-Disposition": "attachment" };
       const nonce = Bun.randomUUIDv7();
       const url = sign(srcKey, {
         method: "PUT",
         expiresIn,
-        contentType: mime,
+        contentType: sent["Content-Type"],
+        contentDisposition: sent["Content-Disposition"],
         acl: o.acl ?? options.acl,
-        maxBytes: options.maxBytes,
+        size: o.size,
         nonce,
-        filename: o.filename,
         finalKey,
         overwrite,
+        tokenKey,
       });
       const token = sealToken(
         {
+          op: "complete",
           s: srcKey,
           k: finalKey,
           m: mime,
-          max: options.maxBytes,
+          sz: o.size,
           e: nowSec() + expiresIn,
           n: nonce,
           f: o.filename ? sanitizeFilename(o.filename) : undefined,
           ow: overwrite,
+          acl: o.acl,
           meta: o.meta,
         },
-        secret,
+        tokenKey,
       );
       return {
         url,
         method: "PUT" as const,
         key: finalKey,
         mime,
-        maxBytes: options.maxBytes,
+        size: o.size,
         expiresIn,
-        headers: { "Content-Type": mime },
+        headers: sent,
         token,
       };
     },
     async complete(tokOrReq: string | Request) {
-      const secret = getSecret();
+      const tokenKey = getTokenKey();
       const tok =
         typeof tokOrReq === "string"
           ? tokOrReq
           : String(((await tokOrReq.json().catch(() => ({}))) as { token?: unknown }).token ?? "");
-      const d = openToken(tok, secret);
-      if (!useNonce(`c:${d.n}`, d.e)) fail(409, "URL_ALREADY_USED", "Token already used");
-      const src = validateKey(d.s ?? d.k);
-      const dst = validateKey(d.k);
-      const st = await storage.stat(src);
-      if (!st) fail(404, "NOT_FOUND", "Uploaded object not found");
-      const lim = d.max ?? options.maxBytes;
-      if (st.size <= 0 || st.size > lim) {
-        await tryDelete(src);
-        fail(st.size > lim ? 413 : 400, st.size > lim ? "PAYLOAD_TOO_LARGE" : "EMPTY_FILE", "Size limit exceeded");
+      const d = openToken(tok, tokenKey);
+      if (d.op !== "complete" || !d.s || !d.m || !d.sz) fail(403, "INVALID_SIGNATURE", "Invalid completion token");
+      await useOnce("complete", d.n);
+      const sent = await storage.stat(d.s);
+      if (!sent) fail(404, "NOT_FOUND", "Uploaded object not found");
+      if (sent.size !== d.sz) {
+        await tryDelete(d.s);
+        fail(400, "SIZE_MISMATCH", "Uploaded size does not match signed size");
       }
-      const blob = await storage.read(src);
-      const det = detectMime(await blob.slice(0, Math.min(PEEK, st.size)).bytes());
-      if (!det || det !== d.m || !isMimeAccepted(det, accept)) {
-        await tryDelete(src);
-        fail(415, "UNSUPPORTED_MEDIA_TYPE", "Detected file type mismatch");
-      }
-      try {
-        await checkContent(blob, det);
-      } catch (e) {
-        await tryDelete(src);
-        throw e;
-      }
-      const etag = await promote(src, dst, det, d.f, Boolean(d.ow), st.etag);
-      return resOf(dst, st.size, det, d.f, etag, undefined, d.meta);
+      return await finish(d.s, () => validateKey(d.k), {
+        mime: d.m,
+        size: d.sz,
+        filename: d.f,
+        overwrite: Boolean(d.ow),
+        acl: d.acl,
+        meta: d.meta,
+      });
     },
-    presignGet(
-      key: string,
-      o: {
-        expiresIn?: number;
-        filename?: string;
-        disposition?: "inline" | "attachment";
-        mime?: string;
-      } = {},
-    ) {
+    presignGet(key: string, o: { expiresIn?: number; filename?: string; disposition?: "inline" | "attachment" } = {}) {
       const sign = needSign();
-      if (storage.localSigned) getSecret();
-      validateKey(key);
+      const tokenKey = storage.localSigned ? getTokenKey() : undefined;
+      const { type, disposition } = shownAs(ownKey(key), o);
       const expiresIn = expCheck(o.expiresIn);
-      const active = (o.mime && ACTIVE_RE.test(normMime(o.mime))) || ACTIVE_EXT_RE.test(key);
       return {
         url: sign(key, {
           method: "GET",
           expiresIn,
-          contentDisposition: contentDisposition(active ? "attachment" : (o.disposition ?? "attachment"), o.filename),
-          contentType: active ? "application/octet-stream" : o.mime,
+          contentDisposition: disposition,
+          contentType: type,
           filename: o.filename,
+          tokenKey,
         }),
         method: "GET" as const,
         key,
@@ -484,7 +449,7 @@ export function createUploader(options: UploaderOptions) {
     download,
     async handle(req: Request) {
       try {
-        const d = openToken(new URL(req.url).searchParams.get("t") ?? "", getSecret());
+        const d = openToken(new URL(req.url).searchParams.get("t") ?? "", getTokenKey());
         const badMethod =
           (d.op === "put" && req.method !== "PUT") ||
           (d.op === "get" && req.method !== "GET" && req.method !== "HEAD") ||
@@ -492,29 +457,31 @@ export function createUploader(options: UploaderOptions) {
         if (badMethod) fail(403, "INVALID_SIGNATURE", "Signed URL method mismatch");
         validateKey(d.k);
         if (d.op === "put") {
-          if (!useNonce(`p:${d.n}`, d.e)) fail(409, "URL_ALREADY_USED", "Signed URL already used");
-          if (!d.ow && (await storage.stat(d.k)) !== null) {
-            keyExists(d.k);
+          if (!d.s || !d.sz) fail(403, "INVALID_SIGNATURE", "Signed upload token missing its size");
+          const mark = await useOnce("put", d.n);
+          try {
+            if (!d.ow && (await storage.stat(d.k)) !== null) keyExists(d.k);
+            const file: UploadedFile = { size: 0 };
+            await stage(d.s, fileChunks(req, d.sz, undefined, file));
+            if (file.size !== d.sz) {
+              await tryDelete(d.s);
+              fail(400, "SIZE_MISMATCH", "Uploaded size does not match signed size");
+            }
+            return Response.json({ ok: true, key: d.k, size: file.size }, { headers: NO_STORE });
+          } catch (err) {
+            await tryDelete(mark);
+            throw err;
           }
-          const max = Math.min(d.max || options.maxBytes, options.maxBytes);
-          const res = await writeStream(req, max, {
-            stageKey: validateKey(d.s ?? d.k),
-            expMime: d.m,
-          });
-          return Response.json(res, { headers: NO_STORE });
         }
-        return await download(d.k, req, {
-          disposition: d.d?.startsWith("inline") ? "inline" : "attachment",
-          filename: d.f,
-          mime: d.m,
-        });
+        const disposition = d.d?.startsWith("inline") ? "inline" : "attachment";
+        return await serveObject(d.k, req, { disposition, filename: d.f });
       } catch (e) {
         if (e instanceof UploadError) return e.toResponse();
         throw e;
       }
     },
-    delete: (k: string) => storage.delete(validateKey(k)),
-    exists: async (k: string) => (await storage.stat(validateKey(k))) !== null,
+    delete: async (key: string) => storage.delete(ownKey(key)),
+    exists: async (key: string) => isValidKey(key) && isOwnKey(key) && (await storage.stat(key)) !== null,
   };
 }
 export type Uploader = ReturnType<typeof createUploader>;

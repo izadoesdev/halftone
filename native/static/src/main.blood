@@ -5,18 +5,17 @@ extern service PeerLibc {
     fn setsockopt(fd: i32, level: i32, optname: i32, @ptr optval: [u8], optlen: u32) -> i32 = "setsockopt"
 }
 
-const BJTB_MAGIC: str = "BJTB0001"
+const BJTB_MAGIC: str = "BJTB0002"
 const BJTB_FOOTER_LEN: u64 = 32
 const BJTB_SCAN_WINDOW: u64 = 65_536
 const BJTB_MAX_BYTES: u64 = 536_870_912
 const BJTB_MAX_ROUTES: u64 = 250_000
 
-const FLAG_HAS_NAV: u32 = 1u32
-const FLAG_AUTHORED_404: u32 = 2u32
-const FLAG_NORMALIZE_DOTS: u32 = 4u32
+const FLAG_AUTHORED_404: u32 = 1u32
 const ENTRY_HAS_MD: u8 = 1u8
-const ENTRY_APPEND_QUERY: u8 = 2u8
-const ENTRY_POST_REDIRECT: u8 = 4u8
+/// A redirect answers GET and HEAD. With one of these it answers POST as well, or every method.
+const ENTRY_REDIRECTS_POST: u8 = 2u8
+const ENTRY_REDIRECTS_ALL: u8 = 4u8
 
 @derive(Copy)
 pub struct ByteSpan {
@@ -42,6 +41,15 @@ pub struct Asset {
     rep_count: u8 = 0u8,
     br: u8 = 0u8,
     gz: u8 = 0u8,
+    refusals: Refusals,
+}
+
+/// The headers of the answers that turn down a condition of the request. Empty when the entry knows no such answer.
+@derive(Copy)
+pub struct Refusals {
+    unacceptable: ByteSpan = ByteSpan {},
+    precondition_failed: ByteSpan = ByteSpan {},
+    unsatisfiable: ByteSpan = ByteSpan {},
 }
 
 const EMPTY_SLOT: u64 = 0xffff_ffff_ffff_ffff
@@ -50,6 +58,8 @@ const FNV_PRIME: u64 = 1099511628211
 const MAX_PROXY_HEAD: u64 = 65536
 const MAX_PROXY_HEADERS: u64 = 128
 const MAX_BUF_BYTES: u64 = 65536
+/// What one visitor may have waiting in `rx`: a whole request head and one read more.
+const MAX_WAITING_BYTES: u64 = MAX_PROXY_HEAD + 16384
 const DEFAULT_MAX_CONNS: u64 = 16384
 const LISTENER_TOKEN: u64 = 1
 const SIGNAL_TOKEN: u64 = 2
@@ -57,6 +67,16 @@ const PARENT_TOKEN: u64 = 3
 const FD_TOKEN_BASE: u64 = 16
 const MAX_IDLE_POOL: u64 = 128
 const IDLE_TIMEOUT_SECS: i64 = 8
+/// A visitor has this long to send a whole request head, however slowly the bytes come.
+const HEAD_TIMEOUT_SECS: i64 = 15
+/// So long a connection stays open when nothing comes, or when a visitor reads nothing of an answer, whatever else they send.
+const CLIENT_IDLE_SECS: i64 = 60
+/// After a signal, answers under way get this long to finish, unless SHUTDOWN_TIMEOUT_MS says otherwise.
+const DEFAULT_DRAIN_MS: u64 = 10_000
+/// In front of an address: its answer while the server stops. No request can ask for a name with this byte.
+const WHILE_STOPPING: str = "\0stopping:"
+/// Larger files are sent straight from the table. Copied, each visitor who reads slowly would hold one in memory.
+const MAX_COPIED_BODY: u64 = 16384
 
 /// Zero-allocation open-addressed hash table keyed by `ByteSpan` slices inside `Site.blob`.
 pub struct RouteTable {
@@ -113,6 +133,18 @@ fn RouteTable.build(blob: [u8], move keys: Vec<ByteSpan>, move values: Vec<Asset
     RouteTable { keys: move keys, values: move values, hashes: move hashes, slots: move slots, mask }
 }
 
+/// From now on the health check says that this server stops, so that a load balancer sends visitors elsewhere.
+fn RouteTable.answer_while_stopping(mut t: RouteTable, blob: [u8]) {
+    let prefix = WHILE_STOPPING.len()
+    for i in 0..t.keys.len() {
+        let key = t.keys[i]
+        let name = blob[key.off..key.off + key.len]
+        if key.len <= prefix || (std.bytes.to_str(name[0..prefix]) catch { _ => "" }) != WHILE_STOPPING { continue }
+        let slot = t.find(blob, name[prefix..key.len])
+        if slot != EMPTY_SLOT { t.values[slot] = t.values[i] }
+    }
+}
+
 fn RouteTable.find(t: RouteTable, blob: [u8], path: [u8]) -> u64 {
     if t.keys.is_empty() { return EMPTY_SLOT }
     let h = hash_bytes(path)
@@ -127,14 +159,17 @@ fn RouteTable.find(t: RouteTable, blob: [u8], path: [u8]) -> u64 {
 }
 
 pub struct Site {
-    has_navigation: bool = false,
     authored_404: bool = false,
-    normalize_dots: bool = false,
-    global_headers: str = "",
+    /// For a request that is refused before anybody looks at its address.
+    refusal_headers: ByteSpan,
     blob: std.bytes.Bytes,
     variants: Vec<Variant>,
     table: RouteTable,
-    errs: Vec<Asset>, // [0]=404 html, [1]=404 plain, [2]=405 html, [3]=405 plain
+    /// 404 as HTML and as text, 405 as HTML and as text, and 405 as HTML for a form.
+    errs: Vec<Asset>,
+    /// The whole site is below this path. Outside of it `not_ours` is the answer.
+    base_path: ByteSpan,
+    not_ours: Asset,
 }
 
 fn read_u16_le(b: [u8], at: u64) -> u16 {
@@ -168,6 +203,7 @@ fn status_line(code: u16) -> str {
     if code == 308u16 { return "308 Permanent Redirect" }
     if code == 404u16 { return "404 Not Found" }
     if code == 405u16 { return "405 Method Not Allowed" }
+    if code == 503u16 { return "503 Service Unavailable" }
     "$code OK"
 }
 
@@ -223,7 +259,7 @@ fn decode_error_asset(b: [u8], mut at: u64, status: u16, mut all_variants: Vec<V
     let count = b[at].to_u64()
     at = at + 1
     let (rep_start, rep_count, br, gz) = decode_variants_into(b, mut at, count, mut all_variants)?
-    Asset { status, modified: .None, location: ByteSpan {}, rep_start, rep_count, br, gz }
+    Asset { status, modified: .None, location: ByteSpan {}, rep_start, rep_count, br, gz, refusals: Refusals {} }
 }
 
 pub fn decode_table(move payload: std.bytes.Bytes, expected_crc: u32) -> Site fails { std.Malformed } {
@@ -234,12 +270,16 @@ pub fn decode_table(move payload: std.bytes.Bytes, expected_crc: u32) -> Site fa
     let route_count = read_u32_le(blob, 12).to_u64()
     if route_count > BJTB_MAX_ROUTES { fail std.Malformed { at: 12 } }
     let at: u64 = 16
-    let global_headers = read_lp_str(blob, mut at)?
+    let refusal_headers = read_lp_span(blob, mut at)?
+    let unacceptable = read_lp_span(blob, mut at)?
     let all_variants: Vec<Variant> = Vec.with_capacity(route_count * 2 + 8)
-    let errs: Vec<Asset> = Vec.with_capacity(4)
-    for st in [404u16, 404u16, 405u16, 405u16] {
+    let errs: Vec<Asset> = Vec.with_capacity(5)
+    for st in [404u16, 404u16, 405u16, 405u16, 405u16] {
         errs.push(decode_error_asset(blob, mut at, st, mut all_variants)?)
     }
+    errs[0].refusals.unacceptable = unacceptable
+    let base_path = read_lp_span(blob, mut at)?
+    let not_ours = decode_error_asset(blob, mut at, 404u16, mut all_variants)?
     let keys: Vec<ByteSpan> = Vec.with_capacity(route_count)
     let values: Vec<Asset> = Vec.with_capacity(route_count)
     let r: u64 = 0
@@ -251,6 +291,9 @@ pub fn decode_table(move payload: std.bytes.Bytes, expected_crc: u32) -> Site fa
         at = at + 3
         let modified_str = read_lp_str(blob, mut at)?
         let location = read_lp_span(blob, mut at)?
+        let unacceptable = read_lp_span(blob, mut at)?
+        let precondition_failed = read_lp_span(blob, mut at)?
+        let unsatisfiable = read_lp_span(blob, mut at)?
         if at + 1 > blob.len() { fail std.Malformed { at } }
         let vcount = blob[at].to_u64()
         at = at + 1
@@ -265,20 +308,21 @@ pub fn decode_table(move payload: std.bytes.Bytes, expected_crc: u32) -> Site fa
             rep_count,
             br,
             gz,
+            refusals: Refusals { unacceptable, precondition_failed, unsatisfiable },
         })
         r = r + 1
     }
     if at != blob.len() { fail std.Malformed { at } }
     let table = RouteTable.build(blob, move keys, move values)
     Site {
-        has_navigation: (flags & FLAG_HAS_NAV) != 0u32,
         authored_404: (flags & FLAG_AUTHORED_404) != 0u32,
-        normalize_dots: (flags & FLAG_NORMALIZE_DOTS) != 0u32,
-        global_headers,
+        refusal_headers,
         blob: move payload,
         variants: move all_variants,
         table: move table,
         errs: move errs,
+        base_path,
+        not_ours,
     }
 }
 
@@ -306,7 +350,8 @@ fn read_table_from_path(path: str, allow_none: bool) -> Option<Site> needs { std
     let got: u64 = 0
     while got < scan_len {
         let n = std.sys.Fs.read_at(fd, tail_off + got, scan_len - got, mut tail)?
-        if n == 0 { break }
+        // Somebody is replacing the file at this moment.
+        if n == 0 { fail std.Malformed { at: got } }
         got = got + n
     }
     let view = tail.view_of()
@@ -348,7 +393,10 @@ fn has_bad_segments(path: [u8]) -> bool {
         if path[s] == 47u8 && path[s - 1] == 47u8 { return true }
         let e = s
         while e < path.len() && path[e] != 47u8 { e = e + 1 }
-        let len = e - s
+        // "...md" would be the Markdown address of "..".
+        let is_md = e > s + 3 && path[e - 3] == 46u8 && path[e - 2] == 109u8 && path[e - 1] == 100u8
+        let end = if is_md { e - 3 } else { e }
+        let len = end - s
         if (len == 1 && path[s] == 46u8) || (len == 2 && path[s] == 46u8 && path[s + 1] == 46u8) { return true }
         s = if e < path.len() { e + 1 } else { e }
     }
@@ -363,58 +411,85 @@ fn is_canonical_ascii_path(path: [u8]) -> bool {
     true
 }
 
-fn decode_path_safe(raw: [u8], normalize_dots: bool) -> Option<std.bytes.Bytes> {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let i: u64 = 0
-    while i < raw.len() {
-        let b = raw[i]
-        if b < 32u8 || b == 127u8 || b == 92u8 { return .None }
-        if b == 37u8 {
-            if i + 2 >= raw.len() { return .None }
-            let hi = hex_digit_val(raw[i + 1])
-            let lo = hex_digit_val(raw[i + 2])
-            if hi < 0 || lo < 0 { return .None }
-            let dec = ((hi << 4) | lo).to_u8()
-            if dec < 32u8 || dec == 127u8 || dec == 47u8 || dec == 92u8 { return .None }
-            out.push_byte(dec)
-            i = i + 3
-        } else {
-            out.push_byte(b)
-            i = i + 1
+struct Address {
+    /// `EMPTY_SLOT` when the site has nothing there.
+    slot: u64,
+    is_ours: bool,
+}
+
+fn look_up(site: Site, name: [u8]) -> Address {
+    let blob = site.blob.view_of()
+    Address { slot: site.table.find(blob, name), is_ours: is_below(name, span_bytes(blob, site.base_path)) }
+}
+
+/// None for an address to refuse. It decodes and refuses like `admitPathname` in src/routing/admit.ts, except that an
+/// accent written as a letter of its own gets 404 instead of 400: Blood has no table to tell. No address here has one.
+fn find_address(site: Site, path: [u8]) -> Option<Address> {
+    if std.bytes.find_byte(path, 0, path.len(), '%') == path.len() {
+        return if is_canonical_ascii_path(path) { .Some(look_up(site, path)) } else { .None }
+    }
+    let decoded = std.bytes.Bytes.with_capacity(path.len())
+    decoded.push_bytes(path)
+    let len = std.enc.percent_decode_into(path, mut decoded.slice_mut(0, path.len())) catch { _ => 0 }
+    let name = decoded.view_range(0, len)
+    if has_bad_segments(name) || count_byte(name, 47u8) != count_byte(path, 47u8) || (std.bytes.to_str(name) catch { _ => "" }).len() == 0 {
+        return .None
+    }
+    for i in 0..len {
+        let b = name[i]
+        if b < 32u8 || b == 127u8 || b == 92u8 || is_escape_at(name, i) { return .None }
+        // U+0080 to U+009F are control characters too.
+        if b == 0xc2u8 && i + 1 < len && name[i + 1] < 0xa0u8 { return .None }
+    }
+    .Some(look_up(site, name))
+}
+
+fn is_below(path: [u8], base: [u8]) -> bool {
+    base.len() == 0 || (path.len() > base.len() && path[base.len()] == 47u8 && bytes_eq(path[0..base.len()], base))
+}
+
+fn count_byte(bytes: [u8], wanted: u8) -> u64 {
+    let count: u64 = 0
+    for b in bytes {
+        if b == wanted { count = count + 1 }
+    }
+    count
+}
+
+fn is_escape_at(bytes: [u8], at: u64) -> bool {
+    bytes[at] == 37u8 && at + 2 < bytes.len() && hex_digit_val(bytes[at + 1]) >= 0 && hex_digit_val(bytes[at + 2]) >= 0
+}
+
+/// Browsers send these characters of an address as they are: [ \ ] ^ ` { | } and a percent sign that escapes nothing.
+fn is_left_unescaped(rx: [u8], at: u64) -> bool {
+    let b = rx[at]
+    (b >= 91u8 && b <= 94u8) || b == 96u8 || (b >= 123u8 && b <= 125u8) || (b == 37u8 && !is_escape_at(rx, at))
+}
+
+/// The head of the next request. The parser refuses an address with one of those characters, so then it reads a copy
+/// with others in their place. The copy is only for the parser: every part is in the same place in `rx`, and that is
+/// what the table is asked for and what Bun gets.
+fn next_request(rx: [u8], mut last_scan: u64, limits: http.ConnLimits) -> http.HeadStep {
+    let step = http.next_head(rx, mut last_scan, limits)
+    if !(step is .Refused { status: 400, .. }) { return step }
+    let at: u64 = 0
+    while at < rx.len() && rx[at] > 32u8 { at = at + 1 }
+    at = at + 1
+    if at >= rx.len() || rx[at] != 47u8 { return step }
+    let copy = std.bytes.Bytes.with_capacity(rx.len())
+    copy.push_bytes(rx)
+    let is_changed = false
+    while at < rx.len() && rx[at] > 32u8 && rx[at] < 127u8 {
+        if is_left_unescaped(rx, at) {
+            copy.set(at, 95u8)
+            is_changed = true
         }
+        at = at + 1
     }
-    let v = out.view_of()
-    if !normalize_dots {
-        if has_bad_segments(v) { return .None }
-        return .Some(move out)
-    }
-    if v.len() == 0 || v[0] != 47u8 { return .None }
-    let segs: Vec<std.bytes.Bytes> = []
-    let s: u64 = 1
-    while s < v.len() {
-        if v[s] == 47u8 && v[s - 1] == 47u8 { return .None }
-        let e = s
-        while e < v.len() && v[e] != 47u8 { e = e + 1 }
-        let len = e - s
-        if len == 1 && v[s] == 46u8 {
-            // skip "."
-        } else if len == 2 && v[s] == 46u8 && v[s + 1] == 46u8 {
-            if !segs.is_empty() { let _ = segs.pop() ?? std.bytes.Bytes.new() }
-        } else if len > 0 {
-            let seg = std.bytes.Bytes.with_capacity(len)
-            seg.push_bytes(v[s..e])
-            segs.push(move seg)
-        }
-        s = if e < v.len() { e + 1 } else { e }
-    }
-    let norm = std.bytes.Bytes.with_capacity(v.len() + 1)
-    if segs.is_empty() {
-        norm.push_byte(47u8)
-    } else {
-        for seg in segs { norm.push_byte(47u8); norm.push_bytes(seg.view_of()) }
-        if v[v.len() - 1] == 47u8 { norm.push_byte(47u8) }
-    }
-    .Some(move norm)
+    if !is_changed { return step }
+    let scan: u64 = 0
+    let again = http.next_head(copy.view_of(), mut scan, limits)
+    if again is .Refused { .. } { step } else { again }
 }
 
 fn parse_ipv4(host: str) -> u32 fails { std.Malformed } {
@@ -548,7 +623,7 @@ fn weighted(part: str) -> Weighted {
 
 pub fn choose(a: Asset, header: str) -> Option<u64> {
     if header.len() == 0 || header == "identity" { return .Some(0) }
-    if header == "br, gzip" || header == "gzip, deflate, br" || header == "gzip, deflate, br, zstd" || header == "br" {
+    if header == "br, gzip" || header == "gzip, deflate, br" || header == "gzip, deflate, br, zstd" {
         if a.br > 0u8 { return .Some(a.br.to_u64()) }
         if a.gz > 0u8 { return .Some(a.gz.to_u64()) }
         return .Some(0)
@@ -573,7 +648,9 @@ pub fn choose(a: Asset, header: str) -> Option<u64> {
 
         let token = weighted(part)
         let name = token.name
-        let q = if token.q < 0 { 0 } else { token.q }
+        let q = token.q
+        // A weight that isn't one.
+        if q < 0 { continue }
         if name == "br" { br_q = q }
         else if name == "gzip" { gz_q = q }
         else if name == "identity" { id_q = q }
@@ -591,16 +668,22 @@ pub fn choose(a: Asset, header: str) -> Option<u64> {
 }
 
 struct ScannedHeaders {
+    host: ByteSpan = ByteSpan {},
+    has_host: bool = false,
     ae_off: u64 = 0,
     ae_len: u64 = 0,
     ae_multi: bool = false,
-    has_cond: bool = false,
-    range_off: u64 = 0,
-    range_len: u64 = 0,
-    if_range_off: u64 = 0,
-    if_range_len: u64 = 0,
+    none_match: ByteSpan = ByteSpan {},
+    has_none_match: bool = false,
+    has_since: bool = false,
+    has_match: bool = false,
+    range: ByteSpan = ByteSpan {},
+    has_range: bool = false,
+    if_range: ByteSpan = ByteSpan {},
+    has_if_range: bool = false,
     wants_md: bool = false,
-    is_soft_nav: bool = false,
+    /// Something that only Bloodjet itself understands, such as a visit without a full page load.
+    is_for_bun: bool = false,
 }
 
 @derive(Copy)
@@ -644,21 +727,90 @@ fn scan_headers(rx: [u8], span: std.bytes.Span) -> ScannedHeaders {
         } else if hl.nlen == 6 && eq_ci_bytes(rx, hl.lstart, 6, "accept") {
             if contains_markdown_ci(rx, hl.v0, vlen) { out.wants_md = true }
         } else if hl.nlen == 5 && eq_ci_bytes(rx, hl.lstart, 5, "range") {
-            out.range_off = hl.v0; out.range_len = vlen
+            // Two of them are a list, and nobody gets several ranges.
+            out.range = if out.has_range { ByteSpan {} } else { ByteSpan { off: hl.v0, len: vlen } }
+            out.has_range = true
         } else if hl.nlen == 8 && eq_ci_bytes(rx, hl.lstart, 8, "if-range") {
-            out.if_range_off = hl.v0; out.if_range_len = vlen
+            out.if_range = if out.has_if_range { ByteSpan {} } else { ByteSpan { off: hl.v0, len: vlen } }
+            out.has_if_range = true
+        } else if hl.nlen == 4 && eq_ci_bytes(rx, hl.lstart, 4, "host") {
+            out.host = ByteSpan { off: hl.v0, len: vlen }
+            out.has_host = true
+        } else if hl.nlen == 13 && eq_ci_bytes(rx, hl.lstart, 13, "if-none-match") {
+            // Two of them are one list, which never is the tag of the page.
+            out.none_match = if out.has_none_match { ByteSpan {} } else { ByteSpan { off: hl.v0, len: vlen } }
+            out.has_none_match = true
+        } else if hl.nlen == 17 && eq_ci_bytes(rx, hl.lstart, 17, "if-modified-since") {
+            out.has_since = true
         } else if (hl.nlen == 8 && eq_ci_bytes(rx, hl.lstart, 8, "if-match"))
-            || (hl.nlen == 13 && eq_ci_bytes(rx, hl.lstart, 13, "if-none-match"))
-            || (hl.nlen == 17 && eq_ci_bytes(rx, hl.lstart, 17, "if-modified-since"))
             || (hl.nlen == 19 && eq_ci_bytes(rx, hl.lstart, 19, "if-unmodified-since")) {
-            out.has_cond = true
-        } else if (hl.nlen == 14 && eq_ci_bytes(rx, hl.lstart, 14, "x-bloodjet-nav"))
-            || (hl.nlen == 19 && eq_ci_bytes(rx, hl.lstart, 19, "x-bloodjet-prefetch"))
-            || (hl.nlen == 11 && eq_ci_bytes(rx, hl.lstart, 11, "sec-purpose")) {
-            out.is_soft_nav = true
+            out.has_match = true
+        } else if (hl.nlen > 11 && eq_ci_bytes(rx, hl.lstart, 11, "x-bloodjet-"))
+            || (hl.nlen == 11 && eq_ci_bytes(rx, hl.lstart, 11, "sec-purpose"))
+            || (hl.nlen == 6 && eq_ci_bytes(rx, hl.lstart, 6, "expect")) {
+            out.is_for_bun = true
         }
     }
     out
+}
+
+/// Such a host is an IPv4 address for the URL parser, whatever stands before its last part.
+fn ends_in_number(rx: [u8], start: u64, end: u64) -> bool {
+    let i = end
+    while i > start && rx[i - 1] != 46u8 { i = i - 1 }
+    if end - i >= 2 && rx[i] == 48u8 && ascii_lower(rx[i + 1]) == 120u8 {
+        i = i + 2
+        while i < end && hex_digit_val(rx[i]) >= 0 { i = i + 1 }
+        return i == end
+    }
+    while i < end && rx[i] >= 48u8 && rx[i] <= 57u8 { i = i + 1 }
+    i == end
+}
+
+/// Four numbers up to 255 without a zero before them. 127.1 and 0177.0.0.1 are the same address in another spelling.
+fn is_usual_ipv4(rx: [u8], start: u64, end: u64) -> bool {
+    let parts: u64 = 1
+    let digits: u64 = 0
+    let value: u64 = 0
+    for i in start..end {
+        if rx[i] == 46u8 {
+            parts = parts + 1
+            digits = 0
+            value = 0
+            continue
+        }
+        if rx[i] < 48u8 || rx[i] > 57u8 || (digits > 0 && value == 0) { return false }
+        digits = digits + 1
+        value = value * 10 + (rx[i] - 48u8).to_u64()
+        if value > 255 { return false }
+    }
+    parts == 4
+}
+
+/// Host names as `isValidHost` in src/routing/admit.ts takes them, without an IPv6 address in brackets.
+fn is_plain_host(rx: [u8], host: ByteSpan) -> bool {
+    if host.len == 0 || host.len > 255 { return false }
+    let end = host.off + host.len
+    let i = host.off
+    let since_dot: u64 = 0
+    while i < end && rx[i] != 58u8 {
+        let b = ascii_lower(rx[i])
+        if b == 46u8 {
+            if since_dot == 0 { return false }
+            since_dot = 0
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 {
+            since_dot = since_dot + 1
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    if i == host.off { return false }
+    let name_end = if rx[i - 1] == 46u8 { i - 1 } else { i }
+    if ends_in_number(rx, host.off, name_end) && !is_usual_ipv4(rx, host.off, name_end) { return false }
+    if i >= end || i + 1 == end { return true }
+    let port = parse_u64_strict(rx, i + 1, end) ?? 0
+    rx[i + 1] != 48u8 && port > 0 && port <= 65535
 }
 
 fn collect_header(rx: [u8], span: std.bytes.Span, name: str) -> str {
@@ -680,11 +832,15 @@ fn begin(mut tx: std.bytes.Bytes, status: str, date: [u8], close: bool) {
     if close { tx.push_str("Connection: close\r\n") }
 }
 
-fn empty(mut tx: std.bytes.Bytes, status: str, headers: str, date: [u8], close: bool) {
+fn empty(mut tx: std.bytes.Bytes, status: str, headers: [u8], date: [u8], close: bool) {
     begin(mut tx, status, date, close)
-    tx.push_str(headers)
-    if !status.starts_with("304") { tx.push_str("Content-Length: 0\r\n") }
-    tx.push_str("\r\n")
+    tx.push_bytes(headers)
+    tx.push_str("Content-Length: 0\r\n\r\n")
+}
+
+/// Answers a request that the site never sees.
+fn refuse(mut tx: std.bytes.Bytes, status: str, site: Site, date: [u8], close: bool) {
+    empty(mut tx, status, span_bytes(site.blob.view_of(), site.refusal_headers), date, close)
 }
 
 // Match acceptsErrorHtml without parsing media ranges on successful asset requests.
@@ -718,6 +874,35 @@ fn error_html(header: str, authored: bool) -> bool {
     html > 0 && html >= plain && html >= md
 }
 
+/// Match negotiateAccept() in src/routing/negotiate.ts: explicit text/markdown with q > 0 and q >= html/text/wildcard.
+fn wants_markdown_accept(header: str) -> bool {
+    let md: i64 = -1
+    let html: i64 = -1
+    let text: i64 = -1
+    let wildcard: i64 = -1
+    let start: u64 = 0
+    for i in 0..=header.len() {
+        if i < header.len() && header.byte(i) != 44u8 { continue }
+        let token = weighted(header[start..i].trim())
+        start = i + 1
+        let name = token.name
+        let q = token.q
+        if q < 0 { continue }
+        if name == "text/markdown" || name == "text/x-markdown" {
+            if md != 0 && (q == 0 || q > md) { md = q }
+        } else if name == "text/html" || name == "application/xhtml+xml" {
+            if html != 0 && (q == 0 || q > html) { html = q }
+        } else if name == "text/*" {
+            if text != 0 && (q == 0 || q > text) { text = q }
+        } else if name == "*/*" {
+            if wildcard != 0 && (q == 0 || q > wildcard) { wildcard = q }
+        }
+    }
+    if md <= 0 { return false }
+    let rival = if html >= 0 { html } else if text >= 0 { text } else if wildcard >= 0 { wildcard } else { 0 }
+    md >= rival
+}
+
 fn span_str(blob: [u8], s: ByteSpan) -> str {
     if s.len == 0 { return "" }
     http.text(blob, s.off, s.off + s.len) catch { _ => "" }
@@ -728,9 +913,12 @@ fn reply_redirect(a: Asset, blob: [u8], variants: Vec<Variant>, head: http.Reque
     begin(mut tx, status_line(a.status), date, close)
     tx.push_str("Location: ")
     tx.push_bytes(blob[a.location.off..a.location.off + a.location.len])
-    if q.len() > 0 && (a.flags & ENTRY_APPEND_QUERY) != 0u8 {
+    if q.len() > 0 {
         tx.push_byte(63u8)
-        tx.push_str(q)
+        for i in 0..q.len() {
+            // As `URL` writes a query. The parser refuses everything else that would have to be encoded.
+            if q.byte(i) == 39u8 { tx.push_str("%27") } else { tx.push_byte(q.byte(i)) }
+        }
     }
     tx.push_str("\r\n")
     if a.rep_count > 0u8 {
@@ -756,71 +944,118 @@ fn push_u64_ascii(mut tx: std.bytes.Bytes, val: u64) {
     tx.push_bytes(buf[pos..20])
 }
 
-fn reply_asset(a: Asset, blob: [u8], variants: Vec<Variant>, extra_err_hdrs: str, head: http.RequestHead, scanned: ScannedHeaders, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-    if a.status >= 300u16 && a.status < 400u16 {
-        reply_redirect(a, blob, variants, head, rx, date, close, mut tx)
-        return
-    }
-    if a.rep_count == 0u8 { return }
-    let ae = if scanned.ae_multi {
-        collect_header(rx, head.headers, "accept-encoding")
-    } else if scanned.ae_len > 0 {
-        http.text(rx, scanned.ae_off, scanned.ae_off + scanned.ae_len) catch { _ => "" }
-    } else {
-        ""
-    }
-    let choice = choose(a, ae)
-    if choice is .None {
-        empty(mut tx, "406 Not Acceptable", "Vary: Accept-Encoding\r\n$extra_err_hdrs", date, close)
-        return
-    }
-    let .Some(index) = choice else { return }
-    let v = variants[a.rep_start.to_u64() + index]
-    if a.status == 200u16 {
-        if scanned.has_cond && v.tag.len > 0 {
-            let tag_str = span_str(blob, v.tag)
-            match http.check_conditions(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, a.modified, .Some(tag_str)) {
-                .NotModified => {
-                    begin(mut tx, "304 Not Modified", date, close)
-                    tx.push_bytes(blob[v.validators.off..v.validators.off + v.validators.len])
-                    tx.push_str("\r\n")
-                    return
-                },
-                .PreconditionFailed => { empty(mut tx, "412 Precondition Failed", extra_err_hdrs, date, close); return },
-                .Proceed => (),
-            }
-        }
-        if index == 0 && head.method is .Get && scanned.range_len > 0 {
-            let r = http.text(rx, scanned.range_off, scanned.range_off + scanned.range_len) catch { _ => "" }
-            let allow = scanned.if_range_len == 0
-                || bytes_eq(rx[scanned.if_range_off..scanned.if_range_off + scanned.if_range_len], blob[v.tag.off..v.tag.off + v.tag.len])
-            if r.len() > 0 && allow {
-                let size = v.body.len
-                match http.parse_byte_range(r, size) {
-                    .Satisfied(part) => {
-                        begin(mut tx, "206 Partial Content", date, close)
-                        tx.push_bytes(blob[v.headers.off..v.headers.off + v.headers.len])
-                        tx.push_str("Content-Range: bytes ${part.start}-${part.end - 1}/$size\r\nContent-Length: ${part.end - part.start}\r\n\r\n")
-                        tx.push_bytes(blob[v.body.off + part.start..v.body.off + part.end])
-                        return
-                    },
-                    .Unsatisfiable => {
-                        empty(mut tx, "416 Range Not Satisfiable", "Content-Range: bytes */$size\r\n$extra_err_hdrs", date, close)
-                        return
-                    },
-                    _ => (),
-                }
-            }
-        }
-    }
-    begin(mut tx, status_line(a.status), date, close)
-    tx.push_bytes(blob[v.headers.off..v.headers.off + v.headers.len])
+/// Adds a body to `tx`, or returns the part of the table that has to follow it.
+fn push_body(blob: [u8], body: ByteSpan, mut tx: std.bytes.Bytes) -> ByteSpan {
+    if body.len > MAX_COPIED_BODY { return body }
+    tx.push_bytes(blob[body.off..body.off + body.len])
+    ByteSpan {}
+}
+
+fn span_bytes(blob: [u8], s: ByteSpan) -> [u8] from { blob } {
+    blob[s.off..s.off + s.len]
+}
+
+/// The whole of one variant. Returns what `push_body` left out.
+fn reply_whole(status: u16, v: Variant, blob: [u8], head: http.RequestHead, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> ByteSpan {
+    begin(mut tx, status_line(status), date, close)
+    tx.push_bytes(span_bytes(blob, v.headers))
     tx.push_str("Content-Length: ")
     push_u64_ascii(mut tx, v.body.len)
     tx.push_str("\r\n\r\n")
-    if !(head.method is .Head) && v.body.len > 0 {
-        tx.push_bytes(blob[v.body.off..v.body.off + v.body.len])
+    if head.method is .Head { return ByteSpan {} }
+    push_body(blob, v.body, mut tx)
+}
+
+fn reply_not_modified(v: Variant, blob: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    begin(mut tx, "304 Not Modified", date, close)
+    tx.push_bytes(span_bytes(blob, v.validators))
+    tx.push_str("\r\n")
+}
+
+/// The variant for a request that asks for nothing Bun would have to think about, or none. Bun then answers.
+fn plain_variant(a: Asset, scanned: ScannedHeaders, rx: [u8]) -> Option<u64> {
+    if a.status != 200u16 || a.rep_count == 0u8 || !is_plain_host(rx, scanned.host) { return .None }
+    if scanned.is_for_bun || scanned.wants_md || scanned.has_match || scanned.has_range || scanned.ae_multi { return .None }
+    if scanned.has_since && !scanned.has_none_match { return .None }
+    let i = scanned.ae_off
+    while i < scanned.ae_off + scanned.ae_len {
+        // A weight or a wildcard.
+        if rx[i] == 59u8 || rx[i] == 42u8 { return .None }
+        i = i + 1
     }
+    choose(a, http.text(rx, scanned.ae_off, scanned.ae_off + scanned.ae_len) catch { _ => "" })
+}
+
+/// With Bun behind it, Blood answers only a plain hit. Returns none for everything else.
+fn reply_plain(site: Site, slot: u64, head: http.RequestHead, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> Option<ByteSpan> {
+    let a = site.table.values[slot]
+    let scanned = scan_headers(rx, head.headers)
+    let .Some(index) = plain_variant(a, scanned, rx) else { return .None }
+    let v = site.variants[a.rep_start.to_u64() + index]
+    let blob = site.blob.view_of()
+    if scanned.has_none_match {
+        if v.tag.len == 0 || !bytes_eq(span_bytes(rx, scanned.none_match), span_bytes(blob, v.tag)) { return .None }
+        reply_not_modified(v, blob, date, close, mut tx)
+        return .Some(ByteSpan {})
+    }
+    .Some(reply_whole(a.status, v, blob, head, date, close, mut tx))
+}
+
+/// Without Bun, Blood answers everything. What it says no with comes from the table too.
+fn reply_asset(a: Asset, blob: [u8], variants: Vec<Variant>, head: http.RequestHead, scanned: ScannedHeaders, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> ByteSpan {
+    if a.status >= 300u16 && a.status < 400u16 {
+        reply_redirect(a, blob, variants, head, rx, date, close, mut tx)
+        return ByteSpan {}
+    }
+    if a.rep_count == 0u8 { return ByteSpan {} }
+    let ae = if scanned.ae_multi {
+        collect_header(rx, head.headers, "accept-encoding")
+    } else {
+        http.text(rx, scanned.ae_off, scanned.ae_off + scanned.ae_len) catch { _ => "" }
+    }
+    // An answer that never says 406, such as an error page, goes out as it is.
+    let is_negotiated = a.refusals.unacceptable.len > 0 || a.rep_count > 1u8
+    let wanted: Option<u64> = if is_negotiated { choose(a, ae) } else { .Some(0) }
+    let .Some(index) = wanted else {
+        empty(mut tx, "406 Not Acceptable", span_bytes(blob, a.refusals.unacceptable), date, close)
+        return ByteSpan {}
+    }
+    let v = variants[a.rep_start.to_u64() + index]
+    if a.status == 200u16 && v.tag.len > 0 {
+        if scanned.has_match || scanned.has_since || scanned.has_none_match {
+            match http.check_conditions(http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, a.modified, .Some(span_str(blob, v.tag))) {
+                .NotModified => {
+                    reply_not_modified(v, blob, date, close, mut tx)
+                    return ByteSpan {}
+                },
+                .PreconditionFailed => {
+                    empty(mut tx, "412 Precondition Failed", span_bytes(blob, a.refusals.precondition_failed), date, close)
+                    return ByteSpan {}
+                },
+                .Proceed => (),
+            }
+        }
+        let takes_range = index == 0 && head.method is .Get && scanned.range.len > 0 && a.refusals.unsatisfiable.len > 0
+        let is_same = !scanned.has_if_range || bytes_eq(span_bytes(rx, scanned.if_range), span_bytes(blob, v.tag))
+        if takes_range && is_same {
+            let range = span_str(rx, scanned.range)
+            let size = v.body.len
+            match http.parse_byte_range(range, size) {
+                .Satisfied(part) => {
+                    begin(mut tx, "206 Partial Content", date, close)
+                    tx.push_bytes(span_bytes(blob, v.headers))
+                    tx.push_str("Content-Range: bytes ${part.start}-${part.end - 1}/$size\r\nContent-Length: ${part.end - part.start}\r\n\r\n")
+                    return push_body(blob, ByteSpan { off: v.body.off + part.start, len: part.end - part.start }, mut tx)
+                },
+                .Unsatisfiable => {
+                    empty(mut tx, "416 Range Not Satisfiable", span_bytes(blob, a.refusals.unsatisfiable), date, close)
+                    return ByteSpan {}
+                },
+                _ => (),
+            }
+        }
+    }
+    reply_whole(a.status, v, blob, head, date, close, mut tx)
 }
 
 fn find_md_twin(table: RouteTable, blob: [u8], key: [u8]) -> u64 {
@@ -852,58 +1087,54 @@ fn is_unsupported_http_version(rx: [u8]) -> bool {
     true
 }
 
-fn handle_site_head(mut h: Site, head: http.RequestHead, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+fn handle_site_head(mut h: Site, head: http.RequestHead, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> ByteSpan {
     if is_unsupported_http_version(rx) {
-        empty(mut tx, "505 HTTP Version Not Supported", "", date, true)
-        return
+        refuse(mut tx, "505 HTTP Version Not Supported", h, date, true)
+        return ByteSpan {}
     }
     let blob = h.blob.view_of()
     let path = http.path_bytes(rx, head)
-    let slot = if is_canonical_ascii_path(path) {
-        h.table.find(blob, path)
-    } else if decode_path_safe(path, h.normalize_dots) is .Some(dec) {
-        h.table.find(blob, dec.view_of())
-    } else {
-        EMPTY_SLOT
-    }
     let scanned = scan_headers(rx, head.headers)
+    // HTTP/1.0 knows no Host, and the health checks of some load balancers still speak it.
+    let has_valid_host = if scanned.has_host { is_plain_host(rx, scanned.host) } else { head.minor == 0u8 }
+    let found: Option<Address> = if has_valid_host { find_address(h, path) } else { .None }
+    let .Some(address) = found else {
+        refuse(mut tx, "400 Bad Request", h, date, close)
+        return ByteSpan {}
+    }
+    let slot = address.slot
+    if slot == EMPTY_SLOT && !address.is_ours {
+        return reply_asset(h.not_ours, blob, h.variants, head, scanned, rx, date, close, mut tx)
+    }
     if !(head.method is .Get | .Head) {
         if slot != EMPTY_SLOT {
             let a = h.table.values[slot]
-            if a.status >= 300u16 && a.status < 400u16 && (a.flags & ENTRY_POST_REDIRECT) != 0u8 {
+            let redirects = if head.method is .Post { ENTRY_REDIRECTS_POST | ENTRY_REDIRECTS_ALL } else { ENTRY_REDIRECTS_ALL }
+            if (a.flags & redirects) != 0u8 {
                 reply_redirect(a, blob, h.variants, head, rx, date, close, mut tx)
-                return
+                return ByteSpan {}
             }
         }
-        let err_idx: u64 = if error_html(collect_header(rx, head.headers, "accept"), false) { 2 } else { 3 }
-        reply_asset(h.errs[err_idx], blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
-        return
+        let is_html = error_html(collect_header(rx, head.headers, "accept"), false)
+        let err_idx: u64 = if !is_html { 3 } else if head.method is .Post { 4 } else { 2 }
+        return reply_asset(h.errs[err_idx], blob, h.variants, head, scanned, rx, date, close, mut tx)
     }
     if slot != EMPTY_SLOT {
         let a = h.table.values[slot]
-        if (a.flags & ENTRY_HAS_MD) != 0u8 && scanned.wants_md {
+        if (a.flags & ENTRY_HAS_MD) != 0u8 && scanned.wants_md && wants_markdown_accept(collect_header(rx, head.headers, "accept")) {
             let ks = h.table.keys[slot]
             let md_slot = find_md_twin(h.table, blob, blob[ks.off..ks.off + ks.len])
             if md_slot != EMPTY_SLOT {
-                reply_asset(h.table.values[md_slot], blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
-                return
+                return reply_asset(h.table.values[md_slot], blob, h.variants, head, scanned, rx, date, close, mut tx)
             }
         }
-        reply_asset(a, blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
-        return
+        return reply_asset(a, blob, h.variants, head, scanned, rx, date, close, mut tx)
     }
     let err_idx: u64 = if error_html(collect_header(rx, head.headers, "accept"), h.authored_404) { 0 } else { 1 }
-    reply_asset(h.errs[err_idx], blob, h.variants, h.global_headers, head, scanned, rx, date, close, mut tx)
+    reply_asset(h.errs[err_idx], blob, h.variants, head, scanned, rx, date, close, mut tx)
 }
 
-impl http.Handler for Site {
-    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool { true }
-    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        handle_site_head(mut h, req.head, rx, date, close, mut tx)
-    }
-}
-
-// --- Hybrid Static + Reverse Proxy Mode (enabled when BLOODJET_UPSTREAM is set) ---
+// --- Server loop. With BLOODJET_UPSTREAM set it also passes on the requests that the table can't answer. ---
 
 fn set_tcp_nodelay(fd: i32) needs { PeerLibc } {
     // IPPROTO_TCP = 6, TCP_NODELAY = 1 on both Linux and macOS (little-endian x64/arm64).
@@ -911,17 +1142,16 @@ fn set_tcp_nodelay(fd: i32) needs { PeerLibc } {
     let _ = PeerLibc.setsockopt(fd, 6i32, 1i32, one, 4u32)
 }
 
-fn peer_ip_of(fd: i32) -> str needs { PeerLibc } {
+/// None when the visitor has already gone. No other address may stand in: the site may limit or allow requests by it.
+fn peer_ip_of(fd: i32) -> Option<str> needs { PeerLibc } {
     let buf: [u8; 128] = [0u8; 128]
     let len: u32 = 128u32
     let rc = PeerLibc.getpeername(fd, mut buf, mut len)
-    if rc != 0 || len < 8 { return "127.0.0.1" }
+    if rc != 0 || len < 8 { return .None }
     // Linux: sin_family is u16 LE at bytes 0..2 (AF_INET == 2). Darwin: sin_len at 0, sin_family at 1 (AF_INET == 2).
     let is_v4 = (buf[0] == 2u8 && buf[1] == 0u8) || (buf[1] == 2u8 && buf[0] >= 16u8)
-    if is_v4 {
-        return "${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}"
-    }
-    "127.0.0.1"
+    if !is_v4 { return .None }
+    .Some("${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}")
 }
 
 fn has_ci_token(bytes: [u8], start: u64, end: u64, needle: str) -> bool {
@@ -1264,6 +1494,26 @@ fn is_websocket_upgrade(rx: [u8], head: http.RequestHead) -> bool {
     saw_ws && !saw_bad
 }
 
+/// Blood sends its own Connection header, but the visitor's may name other headers. Bloodjet doesn't pass those on to another server, so it needs the names.
+fn push_connection_names(rx: [u8], hl: HeaderLine, mut out: std.bytes.Bytes) {
+    let pos = hl.v0
+    let has_name = false
+    while pos < hl.v1 {
+        let start = pos
+        while pos < hl.v1 && rx[pos] != 44u8 { pos = pos + 1 }
+        let is_name = !has_ci_token(rx, start, pos, "close")
+            && !has_ci_token(rx, start, pos, "keep-alive")
+            && !has_ci_token(rx, start, pos, "upgrade")
+        if is_name {
+            out.push_str(if has_name { "," } else { "Connection: " })
+            out.push_bytes(rx[start..pos])
+            has_name = true
+        }
+        pos = pos + 1
+    }
+    if has_name { out.push_str("\r\n") }
+}
+
 fn rewrite_proxy_head(
     rx: [u8],
     head: http.RequestHead,
@@ -1299,9 +1549,12 @@ fn rewrite_proxy_head(
     out.push_bytes(rx[0..pos])
     let has_xff = false
     while next_header_line(rx, mut pos, h_end) is .Some(hl) {
+        if !allow_upgrade && hl.nlen == 10 && eq_ci_bytes(rx, hl.lstart, 10, "connection") {
+            push_connection_names(rx, hl, mut out)
+            continue
+        }
         if !allow_upgrade
-            && ((hl.nlen == 10 && eq_ci_bytes(rx, hl.lstart, 10, "connection"))
-                || (hl.nlen == 7 && eq_ci_bytes(rx, hl.lstart, 7, "upgrade"))
+            && ((hl.nlen == 7 && eq_ci_bytes(rx, hl.lstart, 7, "upgrade"))
                 || (hl.nlen == 14 && eq_ci_bytes(rx, hl.lstart, 14, "http2-settings"))) {
             continue
         }
@@ -1363,6 +1616,11 @@ struct ProxyConn {
     last_scan: u64 = 0,
     tx_client: std.bytes.Bytes,
     tx_client_off: u64 = 0,
+    /// The part of the table that follows `tx_client`.
+    body: ByteSpan,
+    /// Requests wait in `rx` until the answers before them are sent.
+    is_held: bool = false,
+    head_since_sec: i64 = 0,
     tx_up: std.bytes.Bytes,
     tx_up_off: u64 = 0,
     up_head: std.bytes.Bytes,
@@ -1388,6 +1646,8 @@ struct ProxyConn {
     client_eof: bool = false,
     up_eof: bool = false,
     last_active_sec: i64 = 0,
+    /// When the visitor's side last took something, or last had nothing to take.
+    last_sent_sec: i64 = 0,
 }
 
 fn reset_proxy_exchange(mut c: ProxyConn) {
@@ -1456,8 +1716,12 @@ fn compact_buf(mut b: std.bytes.Bytes, mut off: u64) {
     }
 }
 
+/// With neither, only news is reported, such as a visitor who leaves. A plain `.Readable` would come back at once for
+/// bytes that have to wait, for as long as they wait.
 fn interest_from_mask(mask: u8) -> std.sys.Interest {
-    if mask == 3u8 {
+    if mask == 0u8 {
+        std.sys.Interest.of(.Readable).with(.Edge)
+    } else if mask == 3u8 {
         std.sys.Interest.of(.Readable).with(.Writable)
     } else if mask == 2u8 {
         std.sys.Interest.of(.Writable)
@@ -1466,22 +1730,26 @@ fn interest_from_mask(mask: u8) -> std.sys.Interest {
     }
 }
 
+fn has_output(c: ProxyConn) -> bool {
+    c.tx_client_off < c.tx_client.len() || c.body.len > 0
+}
+
 fn update_interests(mut poll: std.sys.Poller, mut c: ProxyConn) needs { std.sys.Poll } {
-    let c_write = c.tx_client_off < c.tx_client.len()
+    let c_write = has_output(c) || c.is_held
     let c_read = match c.mode {
-        .HttpIdle => !c.close_after_flush && !c.client_eof && c.rx.len() < MAX_PROXY_HEAD + 16384
+        .HttpIdle => !c.close_after_flush && !c.client_eof && c.rx.len() < MAX_WAITING_BYTES
             && (c.tx_client.len() - c.tx_client_off) < MAX_BUF_BYTES,
         .ProxyConnecting => !c.client_eof && c.rx.len() < MAX_BUF_BYTES,
         .ProxyActive => if !c.req_done {
             !c.client_eof && (c.tx_up.len() - c.tx_up_off) < MAX_BUF_BYTES
         } else {
             // Keep Readable armed while waiting on upstream so client disconnects fire immediately!
-            !c.client_eof && c.rx.len() < MAX_PROXY_HEAD + 16384
+            !c.client_eof && c.rx.len() < MAX_WAITING_BYTES
         },
         .TunnelActive => !c.client_eof && (c.tx_up.len() - c.tx_up_off) < MAX_BUF_BYTES,
     }
     let want_c: u8 = (if c_read { 1u8 } else { 0u8 }) | (if c_write { 2u8 } else { 0u8 })
-    if want_c != 0u8 && want_c != c.c_interest {
+    if want_c != c.c_interest {
         std.sys.Poll.modify(mut poll, c.client_fd, std.sys.Token { raw: FD_TOKEN_BASE + c.client_fd.to_u64() }, interest_from_mask(want_c)) ?? ()
         c.c_interest = want_c
     }
@@ -1489,7 +1757,7 @@ fn update_interests(mut poll: std.sys.Poller, mut c: ProxyConn) needs { std.sys.
         let u_write = (c.mode is .ProxyConnecting) || c.tx_up_off < c.tx_up.len()
         let u_read = (c.mode is .TunnelActive | .ProxyActive) && !c.up_eof && (c.tx_client.len() - c.tx_client_off) < MAX_BUF_BYTES
         let want_u: u8 = (if u_read { 1u8 } else { 0u8 }) | (if u_write { 2u8 } else { 0u8 })
-        if want_u != 0u8 && want_u != c.u_interest {
+        if want_u != c.u_interest {
             std.sys.Poll.modify(mut poll, c.upstream_fd, std.sys.Token { raw: FD_TOKEN_BASE + c.upstream_fd.to_u64() }, interest_from_mask(want_u)) ?? ()
             c.u_interest = want_u
         }
@@ -1541,6 +1809,11 @@ fn raw_send(raw: i32, tx: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net
     let f = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move f) }
     std.sys.Net.send_from(f, tx, from)?
+}
+fn raw_send_both(raw: i32, first: [u8], second: [u8]) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.send_vectored2(f, first, second)?
 }
 fn raw_accept(raw: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     let f = std.os.from_raw(raw)
@@ -1647,14 +1920,22 @@ fn pool_sweep_expired(
     idle_pool = move kept
 }
 
-fn flush_client(mut c: ProxyConn) -> bool needs { std.sys.Net } {
-    while c.tx_client_off < c.tx_client.len() {
+fn flush_client(mut c: ProxyConn, blob: [u8]) -> bool needs { std.sys.Net } {
+    while has_output(c) {
+        let queued = c.tx_client.len() - c.tx_client_off
         let sent: Option<u64> = try {
-            .Some(raw_send(c.client_fd, c.tx_client, c.tx_client_off)?)
+            .Some(if c.body.len > 0 {
+                raw_send_both(c.client_fd, c.tx_client.view_of()[c.tx_client_off..c.tx_client.len()], blob[c.body.off..c.body.off + c.body.len])?
+            } else {
+                raw_send(c.client_fd, c.tx_client, c.tx_client_off)?
+            })
         } catch { err => if flow_is_wouldblock(err) { .None } else { return false } }
         let .Some(n) = sent else { break }
         if n == 0 { return false }
-        c.tx_client_off = c.tx_client_off + n
+        c.last_sent_sec = c.last_active_sec
+        let of_queued = if n < queued { n } else { queued }
+        c.tx_client_off = c.tx_client_off + of_queued
+        c.body = ByteSpan { off: c.body.off + (n - of_queued), len: c.body.len - (n - of_queued) }
     }
     compact_buf(mut c.tx_client, mut c.tx_client_off)
     true
@@ -1878,6 +2159,7 @@ fn dial_fresh_upstream(
     mut up_to_client: Vec<i32>,
     up_addr: std.sys.SocketAddr,
     up_unix: str,
+    site: Site,
     date_bytes: [u8],
 ) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, PeerLibc } {
     let dial: Option<(i32, bool)> = if !up_unix.is_empty() {
@@ -1908,7 +2190,7 @@ fn dial_fresh_upstream(
     }
     match dial {
         .None => {
-            empty(mut c.tx_client, "502 Bad Gateway", "", date_bytes, true)
+            refuse(mut c.tx_client, "502 Bad Gateway", site, date_bytes, true)
             c.close_after_flush = true
             false
         },
@@ -1920,7 +2202,7 @@ fn dial_fresh_upstream(
             } catch { _ => false }
             if !reg {
                 std.sys.Net.close(move std.os.from_raw(ufd)) ?? ()
-                empty(mut c.tx_client, "502 Bad Gateway", "", date_bytes, true)
+                refuse(mut c.tx_client, "502 Bad Gateway", site, date_bytes, true)
                 c.close_after_flush = true
                 return false
             }
@@ -1941,6 +2223,7 @@ fn fail_proxy_upstream(
     mut poll: std.sys.Poller,
     mut c: ProxyConn,
     mut up_to_client: Vec<i32>,
+    site: Site,
     date_bytes: [u8],
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     if c.upstream_fd >= 0 {
@@ -1954,7 +2237,7 @@ fn fail_proxy_upstream(
     if already_sent {
         return true // dead: client already received partial response headers/body
     }
-    empty(mut c.tx_client, "502 Bad Gateway", "", date_bytes, true)
+    refuse(mut c.tx_client, "502 Bad Gateway", site, date_bytes, true)
     c.mode = .HttpIdle
     c.close_after_flush = true
     false
@@ -2060,8 +2343,23 @@ fn process_idle_requests(
     wall_sec: i64,
 ) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, PeerLibc } {
     let dead = false
+    if c.is_held {
+        c.is_held = false
+        c.head_since_sec = wall_sec
+    }
     while !dead && c.mode is .HttpIdle && !c.close_after_flush && c.rx.len() > 0 {
-        match http.next_head(c.rx.view_of(), mut c.last_scan, limits) {
+        // Answers go out in order, and a visitor who doesn't read them can't make more pile up.
+        if c.body.len > 0 || c.tx_client.len() - c.tx_client_off >= MAX_BUF_BYTES {
+            if !flush_client(mut c, site.blob.view_of()) {
+                dead = true
+                break
+            }
+            if has_output(c) {
+                c.is_held = true
+                break
+            }
+        }
+        match next_request(c.rx.view_of(), mut c.last_scan, limits) {
             .More => break,
             .Refused { status, .. } => {
                 let label = if status == 414 {
@@ -2073,25 +2371,26 @@ fn process_idle_requests(
                 } else {
                     "400 Bad Request"
                 }
-                empty(mut c.tx_client, label, "", date_bytes, true)
+                refuse(mut c.tx_client, label, site, date_bytes, true)
                 c.close_after_flush = true
                 break
             },
             .Whole { head, end } => {
+                c.head_since_sec = wall_sec
                 if is_unsupported_http_version(c.rx.view_of()) {
-                    empty(mut c.tx_client, "505 HTTP Version Not Supported", "", date_bytes, true)
+                    refuse(mut c.tx_client, "505 HTTP Version Not Supported", site, date_bytes, true)
                     c.close_after_flush = true
                     break
                 }
                 if is_connect_method(c.rx.view_of()) {
-                    empty(mut c.tx_client, "405 Method Not Allowed", "", date_bytes, true)
+                    refuse(mut c.tx_client, "405 Method Not Allowed", site, date_bytes, true)
                     c.close_after_flush = true
                     break
                 }
                 let has_body = head.content_length > 0 || head.chunked
                 if up_port == 0 && up_unix.len() == 0 {
                     let close = !head.keep_alive || has_body
-                    handle_site_head(mut site, head, c.rx.view_of(), date_bytes, close, mut c.tx_client)
+                    c.body = handle_site_head(mut site, head, c.rx.view_of(), date_bytes, close, mut c.tx_client)
                     if close { c.close_after_flush = true }
                     shift_bytes(mut c.rx, end)
                     c.last_scan = 0
@@ -2104,25 +2403,14 @@ fn process_idle_requests(
                 } else {
                     EMPTY_SLOT
                 }
-                let can_static = if slot != EMPTY_SLOT {
-                    let scanned = scan_headers(c.rx.view_of(), head.headers)
-                    let entry = site.table.values[slot]
-                    let is_redir = entry.status >= 300u16 && entry.status < 400u16
-                    let has_q = http.query_text(c.rx.view_of(), head).len() > 0
-                    if (site.has_navigation && scanned.is_soft_nav)
-                        || ((entry.flags & ENTRY_HAS_MD) != 0u8 && scanned.wants_md)
-                        || (is_redir && has_q && (entry.flags & ENTRY_APPEND_QUERY) == 0u8) {
-                        false
-                    } else {
-                        let close = !head.keep_alive
-                        reply_asset(entry, site.blob.view_of(), site.variants, site.global_headers, head, scanned, c.rx.view_of(), date_bytes, close, mut c.tx_client)
-                        if close { c.close_after_flush = true }
-                        true
-                    }
+                let hit: Option<ByteSpan> = if slot != EMPTY_SLOT {
+                    reply_plain(site, slot, head, c.rx.view_of(), date_bytes, !head.keep_alive, mut c.tx_client)
                 } else {
-                    false
+                    .None
                 }
-                if can_static {
+                if hit is .Some(body) {
+                    c.body = body
+                    if !head.keep_alive { c.close_after_flush = true }
                     shift_bytes(mut c.rx, end)
                     c.last_scan = 0
                     continue
@@ -2133,7 +2421,7 @@ fn process_idle_requests(
                 let is_ws_upgrade = is_websocket_upgrade(c.rx.view_of(), head)
                 if is_ws_upgrade {
                     if !(head.method is .Get) || has_body {
-                        empty(mut c.tx_client, "400 Bad Request", "", date_bytes, true)
+                        refuse(mut c.tx_client, "400 Bad Request", site, date_bytes, true)
                         c.close_after_flush = true
                         break
                     }
@@ -2148,12 +2436,12 @@ fn process_idle_requests(
                     rewrite_proxy_head(c.rx.view_of(), head, c.peer_ip, c.peer_hdr, false, true, !up_unix.is_empty(), mut c.tx_up)
                     shift_bytes(mut c.rx, end)
                     c.last_scan = 0
-                    if !dial_fresh_upstream(mut poll, mut c, mut up_to_client, up_addr, up_unix, date_bytes) {
+                    if !dial_fresh_upstream(mut poll, mut c, mut up_to_client, up_addr, up_unix, site, date_bytes) {
                         break
                     }
                     if c.mode is .ProxyActive {
                         if !flush_upstream(mut c) {
-                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes)
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, site, date_bytes)
                             break
                         }
                     }
@@ -2182,7 +2470,7 @@ fn process_idle_requests(
                 consume_req_body_from_rx(mut c, end)
                 if c.req_bad {
                     reset_proxy_exchange(mut c)
-                    empty(mut c.tx_client, "400 Bad Request", "", date_bytes, true)
+                    refuse(mut c.tx_client, "400 Bad Request", site, date_bytes, true)
                     c.close_after_flush = true
                     break
                 }
@@ -2209,18 +2497,18 @@ fn process_idle_requests(
                         c.mode = .HttpIdle
                     } else {
                         // Partial write already entered the socket -> NEVER retry!
-                        dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes)
+                        dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, site, date_bytes)
                         break
                     }
                 }
 
                 if !used_pool {
-                    if !dial_fresh_upstream(mut poll, mut c, mut up_to_client, up_addr, up_unix, date_bytes) {
+                    if !dial_fresh_upstream(mut poll, mut c, mut up_to_client, up_addr, up_unix, site, date_bytes) {
                         break
                     }
                     if c.mode is .ProxyActive {
                         if !flush_upstream(mut c) {
-                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes)
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, site, date_bytes)
                             break
                         }
                     }
@@ -2232,7 +2520,7 @@ fn process_idle_requests(
     dead
 }
 
-fn serve_hybrid(
+fn serve_loop(
     listener_raw: i32,
     mut site: Site,
     signals: view std.sys.SignalWatcher,
@@ -2241,6 +2529,8 @@ fn serve_hybrid(
     up_unix: str,
     watch_parent: bool,
     max_conns: u64,
+    drain_delay_ms: u64,
+    drain_ms: u64,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, PeerLibc } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
@@ -2265,37 +2555,61 @@ fn serve_hybrid(
     let date_sec: i64 = -1
     let date_bytes = format_http_date_now()
     let running = true
+    // After a signal the server still takes new visitors for a moment, so that a load balancer can see the health check.
+    let accept_until: i64 = -1
+    let drain_until: i64 = -1
 
     while running {
         events.clear()
-        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000u64)) catch {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(if drain_until >= 0 || accept_until >= 0 { 20_000_000u64 } else { 500_000_000u64 })) catch {
             err => if flow_is_wouldblock(err) { 0u64 } else { fail err },
         }
-        let wall_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let now = std.sys.Clock.wall().ns
+        let wall_sec = now / 1_000_000_000i64
         if wall_sec != date_sec {
             date_sec = wall_sec
             date_bytes = format_http_date_now()
             pool_sweep_expired(mut poll, mut idle_pool, mut idle_since, wall_sec)
-            // Sweep stalled slowloris / idle keep-alive sockets (leaves active proxied streams & WS untouched).
+            // Sweep stalled slowloris / idle keep-alive sockets (proxied streams & WS may be quiet for as long as they like).
             let stale: Vec<i32> = Vec.new()
             conns.for_each { k, v =>
-                if v.mode is .HttpIdle {
-                    let limit_s: i64 = if v.rx.len() > 0 { 15 } else { 60 }
-                    if wall_sec - v.last_active_sec > limit_s {
-                        stale.push(k)
-                    }
+                let is_stale = if has_output(v) {
+                    wall_sec - v.last_sent_sec > CLIENT_IDLE_SECS
+                } else if !(v.mode is .HttpIdle) {
+                    false
+                } else if v.rx.len() > 0 {
+                    wall_sec - v.head_since_sec > HEAD_TIMEOUT_SECS
+                } else {
+                    wall_sec - v.last_active_sec > CLIENT_IDLE_SECS
                 }
+                if is_stale { stale.push(k) }
             }
             for sfd in stale {
                 close_conn(mut poll, mut conns, mut up_to_client, sfd)
             }
         }
+        if accept_until >= 0 && now >= accept_until {
+            accept_until = -1
+            drain_until = now + drain_ms.to_i64() * 1_000_000i64
+            std.sys.Poll.deregister(mut poll, listener_raw) ?? ()
+        }
+        if drain_until >= 0 {
+            let busy: u64 = 0
+            conns.for_each { _, v => if !(v.mode is .HttpIdle) || has_output(v) { busy = busy + 1 } }
+            if busy == 0 || now >= drain_until { break }
+        }
 
         for ev in events {
             let tok = ev.token.raw
-            if tok == SIGNAL_TOKEN || tok == PARENT_TOKEN {
+            if tok == PARENT_TOKEN {
                 running = false
                 break
+            }
+            if tok == SIGNAL_TOKEN {
+                accept_until = now + drain_delay_ms.to_i64() * 1_000_000i64
+                site.table.answer_while_stopping(site.blob.view_of())
+                if std.sys.Signals.poll_fd(signals) is .Some(sfd) { std.sys.Poll.deregister(mut poll, sfd.raw_fd()) ?? () }
+                continue
             }
             if tok == LISTENER_TOKEN {
                 loop {
@@ -2309,7 +2623,10 @@ fn serve_hybrid(
                     }
                     let cfd = std.os.into_raw(move cfd_owned)
                     set_tcp_nodelay(cfd)
-                    let peer = peer_ip_of(cfd)
+                    let .Some(peer) = peer_ip_of(cfd) else {
+                        std.sys.Net.close(move std.os.from_raw(cfd)) ?? ()
+                        continue
+                    }
                     let reg = try {
                         std.sys.Poll.register(mut poll, cfd, std.sys.Token { raw: FD_TOKEN_BASE + cfd.to_u64() }, std.sys.Interest.of(.Readable))?
                         true
@@ -2324,6 +2641,7 @@ fn serve_hybrid(
                         peer_hdr: "X-Bloodjet-Peer: $peer\r\n",
                         rx: std.bytes.Bytes.with_capacity(4096),
                         tx_client: std.bytes.Bytes.with_capacity(4096),
+                        body: ByteSpan {},
                         tx_up: std.bytes.Bytes.with_capacity(1024),
                         up_head: std.bytes.Bytes.with_capacity(1024),
                         req_chunk: chunk_scanner_new(),
@@ -2349,6 +2667,7 @@ fn serve_hybrid(
             if client_fd < 0 { continue }
             let .Some(c) = conns.remove(client_fd) else { continue }
             c.last_active_sec = wall_sec
+            if !has_output(c) { c.last_sent_sec = wall_sec }
             let dead = false
 
             if is_upstream {
@@ -2361,7 +2680,7 @@ fn serve_hybrid(
                         err => if flow_is_wouldblock(err) {
                             false
                         } else {
-                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, site, date_bytes.view_of())
                             false
                         }
                     }
@@ -2370,25 +2689,25 @@ fn serve_hybrid(
 
                 if !dead && c.mode is .ProxyActive {
                     if !flush_upstream(mut c) {
-                        dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
+                        dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, site, date_bytes.view_of())
                     }
                     if !dead && c.mode is .ProxyActive {
                         let read_ok = read_proxy_upstream(mut c)
                         if !read_ok {
                             // Upstream closed or errored before response completed -> NEVER retry!
-                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
+                            dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, site, date_bytes.view_of())
                         }
                     }
                     if !dead && c.mode is .TunnelActive && c.tx_up_off < c.tx_up.len() {
                         if !flush_upstream(mut c) { dead = true }
                     }
-                    if !dead && !flush_client(mut c) {
+                    if !dead && !flush_client(mut c, site.blob.view_of()) {
                         dead = true
                     }
                     if !dead && c.mode is .ProxyActive && c.resp_done {
                         finish_proxy_exchange(mut poll, mut c, mut up_to_client, mut idle_pool, mut idle_since, wall_sec)
-                        if !flush_client(mut c) { dead = true }
-                        if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                        if !flush_client(mut c, site.blob.view_of()) { dead = true }
+                        if !dead && c.close_after_flush && !has_output(c) {
                             dead = true
                         }
                         // Immediately handle any pipelined next request already sitting in c.rx!
@@ -2397,8 +2716,8 @@ fn serve_hybrid(
                                 mut poll, mut c, mut site, mut up_to_client,
                                 mut idle_pool, mut idle_since, mut probe_buf, up_addr, up_port, up_unix, limits, date_bytes.view_of(), wall_sec,
                             )
-                            if !dead && !flush_client(mut c) { dead = true }
-                            if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                            if !dead && !flush_client(mut c, site.blob.view_of()) { dead = true }
+                            if !dead && c.close_after_flush && !has_output(c) {
                                 dead = true
                             }
                         }
@@ -2415,25 +2734,27 @@ fn serve_hybrid(
                         } catch { err => if flow_is_wouldblock(err) { .None } else { c.up_eof = true; .None } }
                         if got is .Some(n) && n == 0 { c.up_eof = true }
                     }
-                    if !dead && !flush_client(mut c) { dead = true }
-                    if !dead && c.up_eof && c.tx_client_off == c.tx_client.len() {
+                    if !dead && !flush_client(mut c, site.blob.view_of()) { dead = true }
+                    if !dead && c.up_eof && !has_output(c) {
                         dead = true
                     }
                 } else if !dead && c.mode is .HttpIdle {
                     // Flushes 502 error response queued by fail_proxy_upstream
-                    if !flush_client(mut c) { dead = true }
-                    if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                    if !flush_client(mut c, site.blob.view_of()) { dead = true }
+                    if !dead && c.close_after_flush && !has_output(c) {
                         dead = true
                     }
                 }
             } else {
                 // Client socket event!
-                if !flush_client(mut c) { dead = true }
+                if c.c_interest == 0u8 && (ev.hangup || ev.error) { dead = true }
+                if !dead && !flush_client(mut c, site.blob.view_of()) { dead = true }
                 if !dead && c.mode is .HttpIdle {
-                    if c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                    if c.close_after_flush && !has_output(c) {
                         dead = true
                     }
                     if !dead && !c.close_after_flush {
+                        if c.rx.len() == 0 { c.head_since_sec = wall_sec }
                         let got: Option<u64> = try {
                             .Some(raw_recv(c.client_fd, mut c.rx, 16384)?)
                         } catch { err => if flow_is_wouldblock(err) { .None } else { dead = true; .None } }
@@ -2445,8 +2766,8 @@ fn serve_hybrid(
                             mut idle_pool, mut idle_since, mut probe_buf, up_addr, up_port, up_unix, limits, date_bytes.view_of(), wall_sec,
                         )
                     }
-                    if !dead && !flush_client(mut c) { dead = true }
-                    if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                    if !dead && !flush_client(mut c, site.blob.view_of()) { dead = true }
+                    if !dead && c.close_after_flush && !has_output(c) {
                         dead = true
                     }
                 } else if !dead && (c.mode is .ProxyConnecting | .ProxyActive) {
@@ -2496,10 +2817,10 @@ fn serve_hybrid(
                                                 if already_sent {
                                                     dead = true
                                                 } else {
-                                                    empty(mut c.tx_client, "400 Bad Request", "", date_bytes.view_of(), true)
+                                                    refuse(mut c.tx_client, "400 Bad Request", site, date_bytes.view_of(), true)
                                                     c.mode = .HttpIdle
                                                     c.close_after_flush = true
-                                                    if !flush_client(mut c) || c.tx_client_off == c.tx_client.len() {
+                                                    if !flush_client(mut c, site.blob.view_of()) || !has_output(c) {
                                                         dead = true
                                                     }
                                                 }
@@ -2512,14 +2833,14 @@ fn serve_hybrid(
                         }
                         if !dead && c.mode is .ProxyActive {
                             if !flush_upstream(mut c) {
-                                dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, date_bytes.view_of())
-                                if !dead && !flush_client(mut c) { dead = true }
-                                if !dead && c.close_after_flush && c.tx_client_off == c.tx_client.len() {
+                                dead = fail_proxy_upstream(mut poll, mut c, mut up_to_client, site, date_bytes.view_of())
+                                if !dead && !flush_client(mut c, site.blob.view_of()) { dead = true }
+                                if !dead && c.close_after_flush && !has_output(c) {
                                     dead = true
                                 }
                             }
                         }
-                    } else {
+                    } else if c.rx.len() < MAX_WAITING_BYTES {
                         // Request body already complete: check for client disconnect (or pipelined next request)
                         let got: Option<u64> = try {
                             .Some(raw_recv(c.client_fd, mut c.rx, 16384)?)
@@ -2531,7 +2852,7 @@ fn serve_hybrid(
                         }
                     }
                 } else if !dead && c.mode is .TunnelActive {
-                    if c.up_eof && c.tx_client_off == c.tx_client.len() {
+                    if c.up_eof && !has_output(c) {
                         dead = true
                     }
                     if !dead && c.mode is .TunnelActive && !c.client_eof && (c.tx_up.len() - c.tx_up_off) < MAX_BUF_BYTES {
@@ -2575,31 +2896,42 @@ fn serve_hybrid(
     }
 }
 
-fn serve_plain_site(
-    mut site: Site,
-    addr: u32,
-    port: u16,
-    reuse: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+/// Where requests go that the table can't answer: a TCP address or a Unix socket. Neither for a site with files only.
+struct Upstream {
+    ip: u32 = 0u32,
+    port: u16 = 0u16,
+    unix: str = "",
+}
+
+fn parse_upstream(spec: str) -> Upstream fails { std.Malformed } {
+    if spec.len() == 0 { return Upstream {} }
+    if spec.starts_with("unix:") { return Upstream { unix: spec[5..spec.len()].clone() } }
+    let (ip, port) = parse_host_port(spec)?
+    Upstream { ip, port }
+}
+
+fn number_setting(name: str, usual: u64) -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? return usual
+    std.num.parse_u64(raw) catch { _ => usual }
+}
+
+fn serve_site(mut site: Site, addr: u32, port: u16, up: Upstream, watch_parent: bool) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Env, PeerLibc } fails { std.sys.IoError } {
+    let reuse = (std.sys.Env.var("BLOODJET_REUSEPORT") ?? "0") == "1"
     let fd = if reuse { http.listen_reuseport_on(addr, port)? } else { http.listen_on(addr, port)? }
     defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
     let signals = std.sys.Signals.open([.Term, .Int])?
-    let options = http.ServeOptions {
-        addr,
-        config: http.Config {
-            read_progress_ms: 15000,
-            max_head: MAX_PROXY_HEAD,
-            max_headers: MAX_PROXY_HEADERS,
-        },
-        max_conns: DEFAULT_MAX_CONNS,
-        drain_ms: 5000,
-    }
-    let res = try http.serve_on_signals_handler_plain(fd, mut site, signals, options)
+    let wanted_conns = number_setting("BLOODJET_MAX_CONNS", DEFAULT_MAX_CONNS)
+    let max_conns = if wanted_conns > 0 { wanted_conns } else { DEFAULT_MAX_CONNS }
+    let drain_delay_ms = number_setting("SHUTDOWN_DRAIN_DELAY_MS", 0)
+    let drain_ms = number_setting("SHUTDOWN_TIMEOUT_MS", DEFAULT_DRAIN_MS)
+    let raw_listener = fd.borrow().raw_fd()
+    let res = try serve_loop(raw_listener, mut site, signals, up.ip, up.port, up.unix, watch_parent, max_conns, drain_delay_ms, drain_ms)
     std.sys.Signals.close(move signals)?
     res?
 }
 
-fn run_packed(mut site: Site) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+fn run_packed(mut site: Site) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, PeerLibc } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let host = std.sys.Env.var("HOST") ?? "127.0.0.1"
     let port_str = std.sys.Env.var("PORT") ?? "4381"
@@ -2623,8 +2955,7 @@ fn run_packed(mut site: Site) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.C
     let addr = parse_ipv4(host)?
     let port = std.num.parse_u64(port_str)?
     if port == 0 || port > 65535 { fail std.sys.io(.Invalid, "port") }
-    let reuse = (std.sys.Env.var("BLOODJET_REUSEPORT") ?? "0") == "1"
-    serve_plain_site(mut site, addr, port.to_u16(), reuse)?
+    serve_site(mut site, addr, port.to_u16(), Upstream {}, false)?
     0u8
 }
 
@@ -2664,7 +2995,7 @@ pub fn main() -> u8 {
         try {
             let exe = std.sys.Process.self_path()?
             if read_table_from_path(exe, true)? is .Some(packed_site) {
-                return run_packed(mut packed_site)?
+                return provide { PeerLibc } { run_packed(mut packed_site)? }
             }
             let index_path = std.sys.Env.var("BLOODJET_INDEX") ?? ".bloodjet-cache/blood/table.bjtb"
             let .Some(site) = read_table_from_path(index_path, false)? else { fail std.Malformed { at: 0 } }
@@ -2672,40 +3003,13 @@ pub fn main() -> u8 {
             let addr = parse_ipv4(host)?
             let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "4381")?
             if port == 0 || port > 65535 { fail std.sys.io(.Invalid, "port") }
-            let reuse = (std.sys.Env.var("BLOODJET_REUSEPORT") ?? "0") == "1"
+            let up = parse_upstream(std.sys.Env.var("BLOODJET_UPSTREAM") ?? "")?
             let watch_parent = (std.sys.Env.var("BLOODJET_WATCH_PARENT") ?? "0") == "1"
-            let upstream_env = std.sys.Env.var("BLOODJET_UPSTREAM") ?? ""
-            if upstream_env.len() > 0 || watch_parent {
-                let fd = if reuse { http.listen_reuseport_on(addr, port.to_u16())? } else { http.listen_on(addr, port.to_u16())? }
-                defer std.sys.Net.close_quiet(move fd)
-                let (up_ip, up_port, up_unix) = if upstream_env.len() == 0 {
-                    (0u32, 0u16, "")
-                } else if upstream_env.starts_with("unix:") {
-                    (0u32, 0u16, upstream_env[5..upstream_env.len()].clone())
-                } else {
-                    let (ip, p) = parse_host_port(upstream_env)?
-                    (ip, p, "")
-                }
-                std.sys.Net.set_nonblocking(fd, true)?
-                let signals = std.sys.Signals.open([.Term, .Int])?
-                let max_conns = match std.sys.Env.var("BLOODJET_MAX_CONNS") {
-                    .Some(raw) => {
-                        let parsed = std.num.parse_u64(raw) catch { _ => DEFAULT_MAX_CONNS }
-                        if parsed > 0 { parsed } else { DEFAULT_MAX_CONNS }
-                    },
-                    .None => DEFAULT_MAX_CONNS,
-                }
-                let raw_listener = fd.borrow().raw_fd()
-                let res = provide { PeerLibc } { try serve_hybrid(raw_listener, mut site, signals, up_ip, up_port, up_unix, watch_parent, max_conns) }
-                std.sys.Signals.close(move signals)?
-                res?
-                return 0u8
-            }
-            serve_plain_site(mut site, addr, port.to_u16(), reuse)?
+            provide { PeerLibc } { serve_site(mut site, addr, port.to_u16(), up, watch_parent)? }
             0u8
         } catch {
             std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("bloodjet-static: corrupt or invalid BJTB0001 response table (CRC/structure check failed).")
+                std.sys.Stdio.eprintln("bloodjet-static: corrupt or invalid BJTB0002 response table (CRC/structure check failed).")
                 2u8
             },
             std.sys.IoError { path, kind } => {
@@ -2721,7 +3025,7 @@ pub fn main() -> u8 {
 }
 
 test "negotiates encodings with weights and exclusions" {
-    let a = Asset { modified: .None, location: ByteSpan {}, br: 1u8, gz: 2u8 }
+    let a = Asset { modified: .None, location: ByteSpan {}, br: 1u8, gz: 2u8, refusals: Refusals {} }
     assert choose(a, "") == .Some(0)
     assert choose(a, "gzip, br") == .Some(1)
     assert choose(a, "br;q=0.3, gzip;q=0.8") == .Some(2)
@@ -2729,6 +3033,11 @@ test "negotiates encodings with weights and exclusions" {
     assert choose(a, "br;q=0, *;q=1") == .Some(2)
     assert choose(a, "identity;q=0, br;q=0, gzip;q=0") == .None
     assert choose(a, "gzip;level=5, br") == .Some(1)
+    assert choose(a, "br;q=2, gzip;q=0.1") == .Some(2)
+    assert choose(a, "br;q=2, *;q=1") == .Some(1)
+    let only_gzip = Asset { modified: .None, location: ByteSpan {}, br: 0u8, gz: 1u8, refusals: Refusals {} }
+    assert choose(only_gzip, "br") == .Some(0)
+    assert choose(only_gzip, "gzip, deflate, br") == .Some(1)
 }
 
 test "strict RFC 9110 q-values in integer thousandths" {
@@ -2748,6 +3057,15 @@ test "parses ipv4, localhost, and host:port" {
     assert parse_ipv4("0.0.0.0")? == 0
     let (ip, p) = parse_host_port("127.0.0.1:4382")?
     assert ip == 0x7f000001 && p == 4382u16
+}
+
+test "takes a host as src/routing/admit.ts does" {
+    for host in ["example.com", "Example.com.", "a_b:3000", "127.0.0.1", "127.0.0.1.:80", "0.0.0.0", "1a.example", "example.0xg", "7.example"] {
+        assert is_plain_host(std.bytes.of_str(host).view_of(), ByteSpan { off: 0, len: host.len() })
+    }
+    for host in ["", "a..b", "127.1", "0177.0.0.1", "127.0.0.01", "0x7f000001", "2130706433", "127.0.0.0x1", "256.0.0.1", "1.2.3.4.5", "a.5", "a.0x", "[::1]"] {
+        assert !is_plain_host(std.bytes.of_str(host).view_of(), ByteSpan { off: 0, len: host.len() })
+    }
 }
 
 test "chunked scanner handles multi-chunk, extensions, trailers, byte-by-byte splits, and pipelining" {

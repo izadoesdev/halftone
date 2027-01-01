@@ -1,3 +1,5 @@
+import { onceFor } from "../core/once";
+import { closestWeight } from "./font-file";
 import type { FontScript, FontSpec, ResolvedFont } from "./fonts";
 import { escapeInlineCss } from "./process";
 
@@ -47,19 +49,28 @@ function detectPageScriptAndWeights(
             : /\bfont-normal\b/.test(attrs)
               ? 400
               : undefined;
+  const seenTags = new Map<string, string>();
+  let hasCode = false;
+  new HTMLRewriter()
+    .on("h1,h2,header,strong,b", {
+      element(el) {
+        if (!seenTags.has(el.tagName)) seenTags.set(el.tagName, el.getAttribute("class") ?? "");
+      },
+    })
+    .on("code,pre,kbd", {
+      element() {
+        hasCode = true;
+      },
+    })
+    .transform(top);
   for (const tag of ["h1", "h2", "header", "strong", "b"]) {
-    const m = new RegExp(`<${tag}\\b([^>]*)>`, "i").exec(top);
-    if (!m) continue;
-    const w = twWeight(m[1] ?? "") ?? cssWeightFor(tag) ?? (tag === "header" ? undefined : 700);
+    const cls = seenTags.get(tag);
+    if (cls === undefined) continue;
+    const w = twWeight(cls) ?? cssWeightFor(tag) ?? (tag === "header" ? undefined : 700);
     if (w && Number.isFinite(w)) weights.add(w);
     if (weights.size >= 3) break;
   }
-  const hasCode = /<(?:code|pre|kbd)\b/i.test(top);
-  const sampleText = top
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .slice(0, 400);
-  return { script, weights: [...weights], hasCode, sampleText };
+  return { script, weights: [...weights], hasCode };
 }
 
 export async function resolvePageFonts(
@@ -75,24 +86,21 @@ export async function resolvePageFonts(
     cssText?: string;
   },
 ) {
-  if (!specs.length) return { headHtml: "", files: new Map<string, Blob>() };
+  if (!specs.length) return { headHtml: "", preloads: "", fontCss: "", files: new Map<string, Blob>() };
   const { resolveFont, scriptFromLang, weightMatches } = await import("./fonts");
   const seenSpecs = new Set<string>();
   const uniqueSpecs = specs.filter((spec) => !seenSpecs.has(spec.className) && !!seenSpecs.add(spec.className));
   const resolvedFonts = await Promise.all(
     uniqueSpecs.map((spec) => {
       const key = `${spec.className}:${options.publicAssetPrefix}:${options.localAssetPrefix}`;
-      let pending = options.cache.get(key);
-      if (!pending) {
-        pending = resolveFont(spec, {
+      return onceFor(options.cache, key, () =>
+        resolveFont(spec, {
           root: options.root,
           srcDir: options.srcDir,
           publicPrefix: `${options.publicAssetPrefix}fonts/`,
           localPrefix: `${options.localAssetPrefix}fonts/`,
-        });
-        options.cache.set(key, pending);
-      }
-      return pending;
+        }),
+      );
     }),
   );
 
@@ -138,8 +146,10 @@ export async function resolvePageFonts(
       }
     }
   }
-  const styleTag = cssParts.length ? `<style data-bloodjet-fonts>${escapeInlineCss(cssParts.join("\n"))}</style>` : "";
-  return { headHtml: [...preloadTags].join("") + styleTag, files };
+  const fontCss = cssParts.length ? escapeInlineCss(cssParts.join("\n")) : "";
+  const preloads = [...preloadTags].join("");
+  const styleTag = fontCss ? `<style data-bloodjet-fonts>${fontCss}</style>` : "";
+  return { headHtml: preloads + styleTag, preloads, fontCss, files };
 }
 
 type CssFace = [fam: string, url: string, ext: string, wt: string, style: string, range?: string];
@@ -165,10 +175,9 @@ function unicodeRangeHas(rng: string | undefined, code: number): boolean {
   );
 }
 
-function pickBestFace(list: CssFace[], code: number, targetW = 400): CssFace {
+function pickBestFace(list: CssFace[], code: number, targetW: number): CssFace {
   const score = ([, , , rw, st, rng]: CssFace) => {
-    const [a = 400, c = a] = /bold/i.test(rw) ? [700] : (rw.match(/\d+/g)?.map(Number) ?? []);
-    const wd = a <= targetW && targetW <= c ? 0 : Math.abs(targetW - (targetW < a ? a : c));
+    const wd = Math.abs(targetW - closestWeight(rw, targetW));
     return (unicodeRangeHas(rng, code) ? 0 : 1e4) + (/italic|oblique/i.test(st) ? 1e3 : 0) + wd;
   };
   return list.reduce((a, b) => (score(b) < score(a) ? b : a));
@@ -238,6 +247,9 @@ async function parseCssFontSheet(
     }
   }
 
+  const fileAt = (url: string) =>
+    files.get(toLocalKey(url)) ?? (basePath ? files.get(url.slice(basePath.length)) : undefined);
+
   const refGroups: CssFace[][] = [];
   const rules: [RegExp, string][] = [];
   const blocks: string[] = [];
@@ -262,10 +274,14 @@ async function parseCssFontSheet(
     for (const [sc, scList] of byScript) {
       const sample = pickBestFace(scList, SCRIPT_CODE[sc], 400);
       const cu = sample[1].split(/[?#]/, 1)[0]!;
-      const fBlob = files.get(toLocalKey(cu)) ?? (basePath ? files.get(cu.slice(basePath.length)) : undefined);
+      const fBlob = fileAt(cu);
       if (!fBlob) continue;
       const g = fm.guessSystemFallback(fam, { fallback: hits });
-      const ext = fm.extractFontMetrics(await fBlob.bytes(), g === "Arial" ? undefined : g, sc);
+      const ext = fm.extractFontMetrics(await fBlob.bytes(), {
+        system: g === "Arial" ? undefined : g,
+        script: sc,
+        weight: closestWeight(sample[3], 400),
+      });
       if (!ext) {
         if (!multiScript || sc === "latin") bad.push([fam, cu]);
         continue;
@@ -273,6 +289,13 @@ async function parseCssFontSheet(
       emitted = true;
       const ur = multiScript ? sample[5] : undefined;
       blocks.push(fm.formatFallbackFontFace(fb, ext.metrics, ext.locals, ur));
+      const bold = pickBestFace(scList, SCRIPT_CODE[sc], 700);
+      const boldUrl = bold[1].split(/[?#]/, 1)[0]!;
+      const boldFile = !multiScript && fm.isForBoldText(bold[3]) ? fileAt(boldUrl) : undefined;
+      if (boldFile) {
+        const face = { bytes: await boldFile.bytes(), weight: bold[3], isAlsoRegular: boldUrl === cu };
+        blocks.push(fm.formatBoldFallbackFontFace(fb, face, ext.system));
+      }
       if (ext.alt) {
         hasAlt = true;
         blocks.push(fm.formatFallbackFontFace(fb + " Alt", ext.alt.metrics, ext.alt.locals, ur));
@@ -300,6 +323,34 @@ async function parseCssFontSheet(
   const info: [CssFace[][], [string, string][], string] = [refGroups, bad, clean];
   cssFontCache.set(stored, info);
   return info;
+}
+
+const WHOLE_PAGE = new Set(["html", "body", ":root", "*"]);
+const CODE_TAGS = new Set(["code", "pre", "kbd", "samp"]);
+
+/**
+ * Whether a page uses a font that these CSS selectors apply. A font nobody sees yet would take bandwidth from the ones on
+ * screen. A live page has no HTML at build time (`bodyHtml` is empty); it counts on fonts for the page and its plain
+ * tags, not on a class or code sample that may never appear.
+ */
+function showsFont(rules: readonly string[], bodyHtml: string, hasCode: boolean): boolean {
+  const all = rules.flatMap((rule) => rule.split(",")).map((selector) => selector.trim());
+  if (all.some((selector) => WHOLE_PAGE.has(selector) || (hasCode && CODE_TAGS.has(selector)))) return true;
+  const selectors = all.filter((selector) => !CODE_TAGS.has(selector));
+  if (!bodyHtml) return selectors.some((selector) => !selector.includes("."));
+
+  let shown = false;
+  const page = new HTMLRewriter();
+  for (const selector of selectors) {
+    try {
+      page.on(selector, { element: () => void (shown = true) });
+    } catch {
+      // HTMLRewriter can't match states such as `:hover`. Then the font may be in use.
+      return true;
+    }
+  }
+  page.transform(bodyHtml);
+  return shown;
 }
 
 function selectCssFontPreloads(
@@ -335,10 +386,9 @@ function selectCssFontPreloads(
   for (const list of groups) {
     const fam = list[0]![0];
     const rec = famRules.get(fam.toLowerCase());
-    const onlyCode =
-      (/\b(?:mono|code)\b/i.test(fam) && (!rec || rec.sels.every((sl) => /^(?:code|pre|kbd)\b/.test(sl)))) ||
-      Boolean(rec?.sels.length && rec.sels.every((sl) => /^(?:code|pre|kbd)(?:\s*,\s*(?:code|pre|kbd))*$/.test(sl)));
-    if (onlyCode && bodyHtml && !needs.hasCode) continue;
+    // No rule names this font, so all there is to go by is its own name.
+    const unnamedCodeFont = !rec && !!bodyHtml && !needs.hasCode && /\b(?:mono|code)\b/i.test(fam);
+    if (unnamedCodeFont || (rec && !showsFont(rec.sels, bodyHtml, needs.hasCode))) continue;
 
     let famWeights = needs.weights;
     if (rec?.sels.length && bodyHtml) {
@@ -361,7 +411,6 @@ function selectCssFontPreloads(
   return links.size ? (existingFontHead ?? "") + [...links].join("") : existingFontHead;
 }
 
-/** Add OpenType fallback metrics and selective preloads (<=4) for plain CSS `@font-face` and `@fontsource*`. */
 export async function enhancePageCssFonts(
   urls: readonly string[],
   files: Map<string, Blob>,

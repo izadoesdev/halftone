@@ -1,4 +1,6 @@
-import { escapeXml } from "./sitemaps";
+import { valueOrWarning } from "../core/value-warning";
+import { safeHref } from "../core/redirect";
+import { escapeXml, XML_ILLEGAL_CTRL_RE } from "./sitemaps";
 
 export type FeedItem = {
   title: string;
@@ -17,9 +19,7 @@ export type FeedConfig = {
   path?: string;
   language?: string;
   author?: string;
-  /** Filter auto-collected Page.feed items to a segment-bounded path prefix (e.g. "/inside-rust"). */
   prefix?: string;
-  /** Filter auto-collected Page.feed items to a tag/category (case-insensitive). */
   category?: string;
   items?: readonly FeedItem[] | (() => readonly FeedItem[] | Promise<readonly FeedItem[]>);
 };
@@ -29,33 +29,46 @@ export type SiteFeedsConfig = {
   json?: FeedConfig | readonly FeedConfig[];
 };
 
-const cdata = (v: string) => v.replaceAll("]]>", "]]]]><![CDATA[>");
+const cdata = (v: string) => v.replace(XML_ILLEGAL_CTRL_RE, "").replaceAll("]]>", "]]]]><![CDATA[>");
+/** Readers show the description of an RSS item as HTML. In Atom and JSON feeds it is text. */
+const textAsHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
 const feedUrl = (raw: string, origin: string) => {
-  const u = URL.parse(raw, origin);
-  if (!u || !/^https?:$/.test(u.protocol)) throw new Error(`Invalid feed URL: "${raw}"`);
-  return u.href;
+  const url = safeHref(raw.trim(), origin);
+  if (!url?.startsWith("http")) throw new Error(`Invalid feed URL: "${raw}"`);
+  return url;
 };
 const toDate = (v: string | Date, f: string) => {
-  const d = v instanceof Date ? v : new Date(v);
+  const d = v instanceof Date ? v : new Date(v ?? Number.NaN);
   if (Number.isNaN(d.getTime())) throw new Error(`Invalid feed ${f}: "${String(v)}"`);
   return d;
 };
+
+/** The items that a feed can show. One without a usable address or date is left out, because both have to be there. */
+const usableItems = (items: readonly FeedItem[], origin: string, path: string) =>
+  items.flatMap((it) => {
+    const where = `${path}, "${it.title}"`;
+    const read = () => ({ it, link: feedUrl(it.url, origin), date: toDate(it.date, "date") });
+    const item = valueOrWarning(where, read, "The item is left out.");
+    if (!item) return [];
+    const { updated } = it;
+    const changed = updated && valueOrWarning(where, () => toDate(updated, "updated"), "The date is left out.");
+    return [{ ...item, updated: changed || undefined }];
+  });
 
 export function renderRssFeed(
   feed: Omit<FeedConfig, "items"> & { items: readonly FeedItem[] },
   origin: string,
   path = "/rss.xml",
 ): string {
-  const items = feed.items.map((it) => {
-    const link = feedUrl(it.url, origin);
+  const items = usableItems(feed.items, origin, path).map(({ it, link, date }) => {
     const guid = it.id ?? link;
     return [
       "<item>",
       `<title>${escapeXml(it.title)}</title>`,
       `<link>${escapeXml(link)}</link>`,
       `<guid isPermaLink="${guid === link}">${escapeXml(guid)}</guid>`,
-      `<pubDate>${toDate(it.date, "date").toUTCString()}</pubDate>`,
-      it.description && `<description>${escapeXml(it.description)}</description>`,
+      `<pubDate>${date.toUTCString()}</pubDate>`,
+      it.description && `<description>${escapeXml(textAsHtml(it.description))}</description>`,
       it.content && `<content:encoded><![CDATA[${cdata(it.content)}]]></content:encoded>`,
       it.author && `<author>${escapeXml(it.author)}</author>`,
       ...(it.categories ?? []).map((c) => `<category>${escapeXml(c)}</category>`),
@@ -80,17 +93,15 @@ export function renderAtomFeed(
   path = "/atom.xml",
 ): string {
   let latest: Date | undefined;
-  const entries = feed.items.map((it) => {
-    const link = feedUrl(it.url, origin);
-    const pub = toDate(it.date, "date");
-    const upd = it.updated ? toDate(it.updated, "updated") : pub;
+  const entries = usableItems(feed.items, origin, path).map(({ it, link, date, updated }) => {
+    const upd = updated ?? date;
     if (!latest || upd > latest) latest = upd;
     return [
       "<entry>",
       `<title>${escapeXml(it.title)}</title>`,
       `<id>${escapeXml(it.id ?? link)}</id>`,
       `<link href="${escapeXml(link)}"/>`,
-      `<published>${pub.toISOString()}</published>`,
+      `<published>${date.toISOString()}</published>`,
       `<updated>${upd.toISOString()}</updated>`,
       it.description && `<summary>${escapeXml(it.description)}</summary>`,
       it.content && `<content type="html"><![CDATA[${cdata(it.content)}]]></content>`,
@@ -118,19 +129,16 @@ export function renderJsonFeed(
     description: feed.description,
     ...(feed.language ? { language: feed.language } : {}),
     ...(feed.author ? { authors: [{ name: feed.author }] } : {}),
-    items: feed.items.map((it) => {
-      const url = feedUrl(it.url, origin);
-      return {
-        id: it.id ?? url,
-        url,
-        title: it.title,
-        date_published: toDate(it.date, "date").toISOString(),
-        ...(it.updated ? { date_modified: toDate(it.updated, "updated").toISOString() } : {}),
-        ...(it.description ? { summary: it.description } : {}),
-        ...(it.content ? { content_html: it.content } : {}),
-        ...(it.author ? { authors: [{ name: it.author }] } : {}),
-        ...(it.categories?.length ? { tags: [...it.categories] } : {}),
-      };
-    }),
+    items: usableItems(feed.items, origin, path).map(({ it, link, date, updated }) => ({
+      id: it.id ?? link,
+      url: link,
+      title: it.title,
+      date_published: date.toISOString(),
+      ...(updated ? { date_modified: updated.toISOString() } : {}),
+      ...(it.description ? { summary: it.description } : {}),
+      ...(it.content ? { content_html: it.content } : {}),
+      ...(it.author ? { authors: [{ name: it.author }] } : {}),
+      ...(it.categories?.length ? { tags: [...it.categories] } : {}),
+    })),
   });
 }

@@ -1,5 +1,9 @@
+import { valueOrWarning } from "../core/value-warning";
+import { join } from "node:path";
+import { asList, CONTROL_CHARS } from "../core/http-utils";
+import { href as buildRouteHref, normalizeNfc } from "../routing/route-match";
 import type { ResolvedConfig } from "../routing/rules";
-import { asList, buildCanonicalUrl, CONTROL_CHARS, resolveMetaUrl } from "./head";
+import { buildCanonicalUrl, resolveMetaUrl } from "./head";
 
 export const AI_SEARCH_BOTS = [
   "OAI-SearchBot",
@@ -63,8 +67,11 @@ export type RobotsConfig = {
 
 export const W3C_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
 
+export const XML_ILLEGAL_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g;
+
 export const escapeXml = (v: string) =>
   v
+    .replace(XML_ILLEGAL_CTRL_RE, "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -83,18 +90,7 @@ export function normalizeLastmod(value: string | Date): string {
 }
 
 export function expandRoutePattern(pattern: string, params: Record<string, string>): string {
-  const encSegs = (v: string) => v.split("/").filter(Boolean).map(encodeURIComponent).join("/");
-  return pattern
-    .replace(/\[\[\.\.\.(\w+)\]\]/g, (_, n: string) => encSegs(params[n] ?? ""))
-    .replace(/\[\.\.\.(\w+)\]/g, (_, n: string) => {
-      if (!params[n]) throw new Error(`Missing catch-all sitemap param "${n}" for ${pattern}`);
-      return encSegs(params[n]);
-    })
-    .replace(/\[(\w+)\]/g, (_, n: string) => {
-      if (!params[n]) throw new Error(`Missing sitemap param "${n}" for ${pattern}`);
-      return encodeURIComponent(params[n]);
-    })
-    .replace(/\/{2,}/g, "/");
+  return buildRouteHref(pattern, params);
 }
 
 const wrapUrlset = (xml: string[], img: boolean, xhtml: boolean) =>
@@ -117,35 +113,42 @@ export function generateSitemaps(
   if (!Number.isSafeInteger(maxUrls) || maxUrls < 1) throw new Error("sitemap.maxUrls must be a positive integer");
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 256) throw new Error("sitemap.maxBytes must be >= 256");
 
-  const excludes = opts?.exclude ?? [],
+  const withSlash = (path: string) => normalizeNfc(path.endsWith("/") ? path : path + "/");
+  const excludes = (opts?.exclude ?? []).map(withSlash),
     seenLocs = new Set<string>();
   const rendered: { xml: string; bytes: number; img: boolean; xhtml: boolean; lastmod?: string }[] = [];
 
   for (const e of entries) {
-    if (excludes.some((p) => e.path === p || e.path.startsWith(p.endsWith("/") ? p : p + "/"))) continue;
-    const loc = /^https?:\/\//i.test(e.path)
-      ? resolveMetaUrl(e.path, origin, { field: "sitemap.path" })
-      : buildCanonicalUrl(e.path, origin, config, e.exact);
-    if (seenLocs.has(loc)) continue;
+    const where = `sitemap.xml, ${e.path}`;
+    if (excludes.some((prefix) => withSlash(e.path).startsWith(prefix))) continue;
+    const read = () =>
+      /^https?:\/\//i.test(e.path)
+        ? resolveMetaUrl(e.path, origin, "sitemap.path")
+        : buildCanonicalUrl(e.path, origin, config, e.exact);
+    const loc = valueOrWarning(where, read, "The page is left out.");
+    if (!loc || seenLocs.has(loc)) continue;
     seenLocs.add(loc);
 
     const parts = [`<url><loc>${escapeXml(loc)}</loc>`];
-    const lastmod = e.lastmod !== undefined ? normalizeLastmod(e.lastmod) : undefined;
+    const { lastmod: date } = e;
+    const lastmod = date && valueOrWarning(where, () => normalizeLastmod(date), "The date is left out.");
     if (lastmod) parts.push(`<lastmod>${escapeXml(lastmod)}</lastmod>`);
     let xhtml = false,
       img = false;
     for (const [hl, raw] of Object.entries(e.languages ?? {})) {
       if (CONTROL_CHARS.test(hl)) throw new Error(`Invalid hreflang in sitemap: "${hl}"`);
-      parts.push(
-        `<xhtml:link rel="alternate" hreflang="${escapeXml(hl)}" href="${escapeXml(resolveMetaUrl(raw, origin, { field: `sitemap.languages.${hl}` }))}"/>`,
-      );
+      const field = `sitemap.languages.${hl}`;
+      const href = valueOrWarning(where, () => resolveMetaUrl(raw, origin, field), "The link is left out.");
+      if (!href) continue;
+      parts.push(`<xhtml:link rel="alternate" hreflang="${escapeXml(hl)}" href="${escapeXml(href)}"/>`);
       xhtml = true;
     }
     const seenImg = new Set<string>();
     for (const raw of e.images ?? []) {
       if (seenImg.size >= 1000) break;
-      const u = resolveMetaUrl(raw, origin, { field: "sitemap.images" });
-      if (seenImg.has(u)) continue;
+      const field = "sitemap.images";
+      const u = valueOrWarning(where, () => resolveMetaUrl(raw, origin, field), "The picture is left out.");
+      if (!u || seenImg.has(u)) continue;
       seenImg.add(u);
       parts.push(`<image:image><image:loc>${escapeXml(u)}</image:loc></image:image>`);
       img = true;
@@ -238,8 +241,7 @@ export function generateRobotsTxt({
   const footer: string[] = [];
   if (robots?.host) footer.push(`Host: ${safeLine(robots.host, "host")}`);
   const sms = new Set<string>(hasSitemap && origin ? [`${origin}${config.basePath}/sitemap.xml`] : []);
-  for (const sm of robots?.sitemaps ?? [])
-    sms.add(safeLine(resolveMetaUrl(sm, origin, { field: "robots.sitemaps" }), "sitemap"));
+  for (const sm of robots?.sitemaps ?? []) sms.add(safeLine(resolveMetaUrl(sm, origin, "robots.sitemaps"), "sitemap"));
   for (const sm of sms) footer.push(`Sitemap: ${sm}`);
   if (footer.length) {
     if (blocks.length === 1 && !robots?.rules && !robots?.ai && !robots?.host)
@@ -247,4 +249,30 @@ export function generateRobotsTxt({
     blocks.push(footer.join("\n"));
   }
   return blocks.join("\n\n") + "\n";
+}
+
+type SitemapLoc = { loc?: string | { "#text"?: string } };
+
+/**
+ * The addresses in a sitemap or an index of sitemaps. One entry is an object and several are a list. An address is an
+ * object too when its element has attributes.
+ */
+async function readLocs(file: string): Promise<{ locs: string[]; isIndex: boolean }> {
+  const xml = Bun.XML.parse(await Bun.file(file).text()) as Record<string, Record<string, SitemapLoc | SitemapLoc[]>>;
+  const entries = [xml.urlset?.url ?? xml.sitemapindex?.sitemap ?? []].flat();
+  const locs = entries.flatMap(({ loc }) => (typeof loc === "object" ? loc["#text"] : loc) ?? []);
+  return { locs, isIndex: "sitemapindex" in xml };
+}
+
+export async function readSitemapUrls(distDir: string, hasShard?: (name: string) => boolean): Promise<string[]> {
+  const { locs, isIndex } = await readLocs(join(distDir, "sitemap.xml"));
+  if (!isIndex) return locs;
+  const out: string[] = [];
+  for (const shardUrl of locs) {
+    const name = (URL.parse(shardUrl)?.pathname ?? shardUrl).split("/").pop();
+    if (!name) continue;
+    const shard = join(distDir, name);
+    if (hasShard ? hasShard(name) : await Bun.file(shard).exists()) out.push(...(await readLocs(shard)).locs);
+  }
+  return out;
 }

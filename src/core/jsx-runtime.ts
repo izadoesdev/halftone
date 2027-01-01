@@ -1,13 +1,16 @@
-import { Fragment, h, isValidElement, options, type VNode } from "preact";
+import { Fragment, h, options, type VNode } from "preact";
+import { RAW_HTML, readyHtml } from "./internal";
+import { isScriptUrl } from "./script-url";
+import { unwrapSignal } from "./signal";
 
 const ESCAPE_RE = /["&<]/;
 
 export function escapeHtml(text: string): string {
-  if (!text.length || !ESCAPE_RE.test(text)) return text;
+  const first = text.search(ESCAPE_RE);
+  if (first < 0) return text;
   let out = "";
   let last = 0;
-  let i = 0;
-  for (; i < text.length; i++) {
+  for (let i = first; i < text.length; i++) {
     const code = text.charCodeAt(i);
     const rep = code === 34 ? "&quot;" : code === 38 ? "&amp;" : code === 60 ? "&lt;" : "";
     if (!rep) continue;
@@ -15,7 +18,7 @@ export function escapeHtml(text: string): string {
     out += rep;
     last = i + 1;
   }
-  return last !== i ? out + text.slice(last, i) : out;
+  return out + text.slice(last);
 }
 
 const STYLE_CACHE = new Map<string, string>();
@@ -73,22 +76,12 @@ export function styleObjToCss(styleObj: Record<string, unknown>): string | undef
   return css || undefined;
 }
 
-export function unwrapSignal(value: unknown): unknown {
-  if (
-    value !== null &&
-    typeof value === "object" &&
-    typeof (value as { peek?: unknown }).peek === "function" &&
-    "value" in value
-  ) {
-    return (value as { value: unknown }).value;
-  }
-  return value;
-}
-
 export function attr(name: string, raw: unknown): string {
   const value = unwrapSignal(raw);
   if (value == null || value === false || (typeof value === "function" && name !== "class")) return "";
-  return value === true || value === "" ? " " + name : " " + name + '="' + escapeHtml("" + value) + '"';
+  if (value === true || value === "") return " " + name;
+  const text = "" + value;
+  return isScriptUrl(name, text) ? "" : " " + name + '="' + escapeHtml(text) + '"';
 }
 
 export function attrEnum(name: string, raw: unknown): string {
@@ -118,30 +111,17 @@ export function describeInvalidObject(value: object): string {
   return Object.prototype.toString.call(value);
 }
 
-/** Child expression helper: handles primitives, VNodes, arrays, Promises, iterables, and rejects invalid children. */
-export function expr(raw: unknown): unknown {
-  if (typeof raw === "string") return escapeHtml(raw);
-  if (typeof raw === "number") return "" + raw;
-  if (raw == null || typeof raw === "boolean") return null;
-  const value = unwrapSignal(raw);
-  if (value == null || typeof value === "boolean") return null;
+export function invalidChildError(value: unknown): TypeError {
   const kind = typeof value;
-  if (kind === "number" || kind === "bigint") return "" + value;
-  if (kind === "string") return escapeHtml(value as string);
   if (kind === "function") {
     const fnName = (value as { name?: string }).name || "anonymous";
-    throw new TypeError(`Functions are not valid JSX children (got function "${fnName}"). Did you mean <${fnName} />?`);
+    return new TypeError(
+      `Functions are not valid JSX children (got function "${fnName}"). Did you mean <${fnName} />?`,
+    );
   }
-  if (kind === "symbol") {
-    throw new TypeError(`Symbols are not valid JSX children (got ${String(value)}).`);
-  }
-  if (Array.isArray(value) || isValidElement(value)) return value;
-  if (typeof (value as { then?: unknown }).then === "function") return value;
-  if (typeof (value as Iterable<unknown>)[Symbol.iterator] === "function") {
-    return [...(value as Iterable<unknown>)];
-  }
+  if (kind === "symbol") return new TypeError(`Symbols are not valid JSX children (got ${String(value)}).`);
   const found = describeInvalidObject(value as object);
-  throw new TypeError(
+  return new TypeError(
     `Objects are not valid JSX children (found ${found}). Render a string, number, or JSX element instead.`,
   );
 }
@@ -149,24 +129,98 @@ export function expr(raw: unknown): unknown {
 export const VNODE_SYMBOL = Symbol.for("pv");
 let vnodeCounter = 0;
 
-export type TplOp = 0 | 1 | 2 | 3 | string;
-export type TplMaterializer = (exprs?: unknown[]) => VNode;
+/** What fills a gap: 0 a child, 1 nothing, 2 raw HTML, or the name of an attribute. */
+export type TplOp = 0 | 1 | 2 | string;
+
+/** An element as the compiler found it in the source. Each render only adds the values for the gaps. */
+export interface Template {
+  /** The HTML around the gaps. */
+  strings: readonly string[];
+  /** What fills each gap. Without it, all of them are children. */
+  ops: readonly TplOp[] | undefined;
+  /** Makes the element as `h` would, for code that looks inside. */
+  element: ((values: any) => VNode) | undefined;
+  /** Writes the element at once, or returns null when a value needs the renderer. */
+  write: (values: any, store?: RawHtmlStore) => string | null;
+  /** Puts the values in the order of the gaps. The code of a site names each value, so none can move to another gap. */
+  list: ((values: any) => unknown[]) | undefined;
+}
+
+/** A template around HTML that is ready, with a child in each gap. Its values are a list already. */
+export const htmlTemplate = (strings: readonly string[]): Template => ({
+  strings,
+  ops: undefined,
+  element: undefined,
+  write: () => (strings.length === 1 ? strings[0]! : null),
+  list: undefined,
+});
+
+/** For a template: the HTML of a child, or null when it needs the renderer. */
+export function childText(value: unknown): string | null {
+  if (typeof value === "string") return escapeHtml(value);
+  if (value == null || typeof value === "boolean") return "";
+  return typeof value === "number" || typeof value === "bigint" ? "" + value : null;
+}
+
+/** For a template: what goes between the quotes of an attribute, or null when it needs the renderer. */
+export function attrText(name: string, value: unknown): string | null {
+  if (typeof value === "string") return value && !isScriptUrl(name, value) ? escapeHtml(value) : null;
+  return typeof value === "number" || typeof value === "bigint" ? "" + value : null;
+}
+
+const COMMENT_MARKS = ["$i:", "/$i", "$l:", "$s", "/$s", "$m", "/$m", "$h"];
+/** Whether this is the text of a comment that Bloodjet wrote for the browser. */
+export const isCommentMark = (text: string): boolean => COMMENT_MARKS.some((mark) => text.startsWith(mark));
+
+/** To a browser `<!x>` and `</$x>` are comments too, with the same text as `<!--x-->`. */
+const COMMENT_STARTS = ["<!--", "<!", "</"];
+
+/**
+ * The `__html` of a `dangerouslySetInnerHTML`. A sanitizer may keep comments, and one could read like a mark of ours, so
+ * a space goes before such a text. Nothing else in the HTML changes.
+ */
+export function siteHtml(html: unknown): string {
+  const value = unwrapSignal(html);
+  let text = value == null ? "" : String(value);
+  for (const start of COMMENT_STARTS) {
+    if (!text.includes(`${start}$`) && !text.includes(`${start}/$`)) continue;
+    for (const mark of COMMENT_MARKS) text = text.replaceAll(start + mark, `${start} ${mark}`);
+  }
+  return text;
+}
+
+/**
+ * Marks a `dangerouslySetInnerHTML` where its author wrote it. No JSON and no other data of a request has a symbol as
+ * a key, so none of it can pass for raw HTML, whichever gap it ends up in.
+ */
+export const markRawHtml = (props: unknown): { [RAW_HTML]: unknown } => ({ [RAW_HTML]: props });
+
+/** The value of a `dangerouslySetInnerHTML` that `markRawHtml` marked. Anything else throws. */
+export function rawHtmlProps(value: unknown): unknown {
+  if (value === null || typeof value !== "object" || !(RAW_HTML in value)) {
+    throw new Error("A value that is not marked as raw HTML can't be written as such");
+  }
+  return value[RAW_HTML];
+}
+
+/** Keeps HTML that the site did not write apart from the page while the page is made, see foreign-html.ts. */
+export type RawHtmlStore = { keep(html: string): string };
+
+/** Writes the gap between the attributes of an element and the end of its raw HTML. */
+export function rawHtml(value: unknown, store?: RawHtmlStore): string {
+  const props = rawHtmlProps(value);
+  if (props === null || typeof props !== "object") return ">";
+  const html = siteHtml((unwrapSignal(props) as { __html?: unknown } | null)?.__html);
+  return ">" + (store ? store.keep(html) : html);
+}
 
 function materializeTpl(node: TplVNode): VNode {
-  const build = node._m;
-  const strings = node._s!;
-  const rawExprs = node._e;
+  const { element, strings } = node._t!;
+  const values = node._e;
   // Clear template metadata first so Bloodjet SSR renders the materialized (and possibly mutated) real VNode.
-  node._s = null;
+  node._t = null;
   node._e = undefined;
-  node._o = undefined;
-  node._m = undefined;
-  const real = build
-    ? build(rawExprs)
-    : (h(
-        Fragment,
-        (rawExprs ? { tpl: strings, exprs: rawExprs } : { tpl: strings }) as Record<string, unknown>,
-      ) as VNode);
+  const real = element ? element(values) : readyHtml(strings, values as unknown[] | undefined);
   Object.defineProperty(node, "type", { value: real.type, enumerable: true, writable: true, configurable: true });
   Object.defineProperty(node, "props", { value: real.props, enumerable: true, writable: true, configurable: true });
   if (node.key === undefined && real.key !== undefined) node.key = real.key;
@@ -175,10 +229,8 @@ function materializeTpl(node: TplVNode): VNode {
 }
 
 export class TplVNode {
-  _s: readonly string[] | null;
-  _e: unknown[] | undefined;
-  _o: readonly TplOp[] | undefined;
-  _m: TplMaterializer | undefined;
+  _t: Template | null;
+  _e: unknown;
   key: unknown;
   ref: unknown;
   __k: unknown = null;
@@ -190,20 +242,9 @@ export class TplVNode {
   __i = -1;
   __u = 0;
 
-  constructor(
-    strings: readonly string[],
-    exprs: unknown[] | undefined,
-    mat: TplMaterializer | undefined,
-    ops: readonly TplOp[] | undefined,
-    key: unknown,
-    ref: unknown,
-  ) {
-    this._s = strings;
-    this._e = exprs;
-    this._o = ops;
-    this._m =
-      mat ??
-      ((e) => h(Fragment, (e ? { tpl: strings, exprs: e } : { tpl: strings }) as Record<string, unknown>) as VNode);
+  constructor(template: Template, values: unknown, key: unknown, ref: unknown) {
+    this._t = template;
+    this._e = values;
     this.key = key;
     this.ref = ref;
     this.__v = --vnodeCounter;
@@ -240,23 +281,16 @@ Object.defineProperty(TplVNode.prototype, "$$typeof", {
 export function getTplNode(value: unknown): TplVNode | null {
   if (!value || typeof value !== "object") return null;
   const v = value as TplVNode & { constructor?: unknown };
-  return v.constructor === VNODE_SYMBOL && v._s != null ? v : null;
+  return v.constructor === VNODE_SYMBOL && v._t != null ? v : null;
 }
 
-export function tpl(
-  strings: readonly string[],
-  exprs?: unknown[],
-  mat?: TplMaterializer,
-  ops?: readonly TplOp[],
-  key?: unknown,
-  ref?: unknown,
-): VNode {
-  return new TplVNode(strings, exprs, mat, ops, key, ref) as unknown as VNode;
+export function tpl(template: Template, values?: unknown, key?: unknown, ref?: unknown): VNode {
+  return new TplVNode(template, values, key, ref) as unknown as VNode;
 }
 
 export { Fragment, h };
-
-// --- Shared HTML/SVG attribute & tag tables (also reused by src/render/ssr.ts) ---
+/** Like `h`, but the element takes the props object as it is, so nothing else may hold that object. */
+export { jsx as component } from "preact/jsx-runtime";
 
 export const INVALID_NAME = /[\s\n\\/='"\0<>]/;
 export const XML_NS = /^(xlink|xmlns|xml)([A-Z])/;
@@ -265,6 +299,7 @@ export const HTML_LOWER =
 export const SVG_CAMEL =
   /^ac|^ali|arabic|basel|cap|clipPath$|clipRule$|color|dominant|enable|fill|flood|font|glyph[^R]|horiz|image|letter|lighting|marker[^WUH]|overline|panose|pointe|paint|rendering|shape|stop|strikethrough|stroke|text[^L]|transform|underline|unicode|units|^v[^i]|^w|^xH/;
 export const ENUM_ATTRS = new Set(["draggable", "spellcheck"]);
+export const SUBMIT_HANDLER = /^onsubmit(?:capture)?$/i;
 export const VOID_TAGS = new Set([
   "area",
   "base",

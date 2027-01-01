@@ -38,12 +38,14 @@ describe("dev/project-graph: isolation, single-copy invariants, concurrency, and
     write(
       dir,
       "Counter.tsx",
-      `import { useState } from "preact/hooks";
-import { island } from "bloodjet";
-export default island(import.meta, function Counter({ label = "old" }: { label?: string }) {
+      `"use client";
+import { useState } from "preact/hooks";
+
+export const hydrate = "load";
+export default function Counter({ label = "old" }: { label?: string }) {
   const [n, setN] = useState(0);
   return <button data-counter={label} onClick={() => setN(n + 1)}>{label}:{n}</button>;
-}, "load");
+}
 `,
     );
     write(
@@ -66,12 +68,13 @@ const rt = createRealtime();
 const updates = rt.channel("updates");
 const sess = createSession<{ user?: string }>({
   store: sqliteSessionStore(":memory:"),
-  secrets: ["dev-secret-value-at-least-32-chars-long"],
 });
 
 function Consumer() {
   return <span data-theme={useContext(ThemeCtx)}>{useContext(ThemeCtx)}</span>;
 }
+
+const getIsoK = cached("iso-k", () => "cached-v1", { ttl: 60 });
 
 export default {
   origin: "https://iso.test",
@@ -80,7 +83,7 @@ export default {
     ctx.locals.session = await sess.get(ctx as never);
     return next();
   },
-  pages: [
+  visitor: null, pages: [
     {
       path: "/",
       meta: { title: "Home v1", description: "d" },
@@ -98,7 +101,7 @@ export default {
       meta: { title: "RT", description: "d" },
       body: null,
       render: async () => {
-        const val = await cached("iso-k", () => "cached-v1", { ttl: 60 });
+        const val = await getIsoK();
         return (
           <main>
             <p data-cached={val}>{val}</p>
@@ -112,7 +115,7 @@ export default {
       meta: { title: "Leak", description: "d" },
       body: null,
       render: async (ctx: { cookies: { get: (k: string) => string | undefined } }) => {
-        const v = await cached("bad", () => ctx.cookies.get("u") ?? "none");
+        const v = await cached("bad", () => ctx.cookies.get("u") ?? "none")();
         return <p>{v}</p>;
       },
     },
@@ -129,7 +132,11 @@ export default {
       expect(h1).toContain('data-theme="dark-v1"');
       expect(h1).toContain('data-counter="old"');
       expect((await fetch(`${base}/removed/`)).status).toBe(200);
+      const scriptsOf = (html: string) =>
+        [...html.matchAll(/<script[^>]+src="([^"]+)"/g)].map((m) => m[1]).filter((s) => !s.endsWith("/dev.js"));
+      expect(scriptsOf(h1)).not.toHaveLength(0);
       expect(await (await fetch(`${base}/api/ping`)).text()).toBe("pong-v1");
+      expect(await (await fetch(`${base}/api/ping`, { method: "POST" })).text()).toBe("posted-v1");
       const rt1 = await (await fetch(`${base}/live-rt/`)).text();
       expect(rt1).toContain("cached-v1");
       expect(rt1).toContain('data-live-id="rt-box"');
@@ -169,10 +176,7 @@ export default {
       expect(h2).toContain("Home v2");
       expect(h2).toContain('data-theme="fallback-v2"');
       expect(h2).not.toContain('data-counter="old"');
-      const nonDevScripts = [...h2.matchAll(/<script[^>]+src="([^"]+)"/g)]
-        .map((m) => m[1])
-        .filter((s) => !s.endsWith("/dev.js"));
-      expect(nonDevScripts).toHaveLength(0);
+      expect(scriptsOf(h2)).toHaveLength(0);
       expect((await fetch(`${base}/removed/`)).status).toBe(404);
       expect((await fetch(`${base}/live-rt/`)).status).toBe(404);
       expect((await fetch(`${base}/api/ping`)).status).toBe(404);
@@ -196,10 +200,10 @@ export default {
       `import * as p from "preact";
 import * as h from "preact/hooks";
 import * as r from "react";
-import * as bj from "bloodjet";
+import { Image } from "bloodjet";
 export const NmCtx = p.createContext("nm-default");
 export const NmReactCtx = r.createContext("nm-react-default");
-export const nmRefs = { p, h, r, bj };
+export const nmRefs = { p, h, r, bj: { Image } };
 export function useNm() { return h.useContext(NmCtx) + ":" + r.useContext(NmReactCtx); }
 `,
     );
@@ -211,7 +215,7 @@ export function useNm() { return h.useContext(NmCtx) + ":" + r.useContext(NmReac
     write(
       wsPkg,
       "index.mjs",
-      'import * as p from "preact";\nimport * as bj from "bloodjet";\nexport const WsCtx = p.createContext("ws-default");\nexport const wsRefs = { p, bj };\n',
+      'import * as p from "preact";\nimport { Image } from "bloodjet";\nexport const WsCtx = p.createContext("ws-default");\nexport const wsRefs = { p, bj: { Image } };\n',
     );
     symlinkSync(wsPkg, join(dir, "linked-ws"), process.platform === "win32" ? "junction" : "dir");
     write(
@@ -225,11 +229,12 @@ export function useNm() { return h.useContext(NmCtx) + ":" + r.useContext(NmReac
       dir,
       "Widget.tsx",
       `/** @jsxImportSource react */
+"use client";
 import * as p from "preact";
 import * as h from "preact/hooks";
 import * as compat from "preact/compat";
 import * as reactMod from "react";
-import * as bj from "bloodjet";
+import { Image } from "bloodjet";
 import { NmCtx, NmReactCtx, nmRefs, useNm } from "fake-ui";
 import { WsCtx, wsRefs } from "./linked-ws/index.mjs";
 import { LocalCtx, localRefs } from "./local.mjs";
@@ -244,7 +249,7 @@ function Inner() {
 
 function Widget() {
   (globalThis as Record<string, unknown>)[${JSON.stringify(probeKey)}] = {
-    tsx: { p, h, compat, reactMod, bj },
+    tsx: { p, h, compat, reactMod, bj: { Image } },
     nm: nmRefs,
     ws: wsRefs,
     local: localRefs,
@@ -261,7 +266,8 @@ function Widget() {
     </NmCtx.Provider>
   );
 }
-export default bj.island(import.meta, Widget, "load");
+export const hydrate = "load";
+export default Widget;
 `,
     );
     write(
@@ -298,9 +304,9 @@ export default {
       expect((rec.nm.r as { forwardRef: unknown }).forwardRef).toBe(
         (rec.tsx.compat as { forwardRef: unknown }).forwardRef,
       );
-      expect((rec.tsx.bj as typeof hostBloodjet).island).toBe(hostBloodjet.island);
-      expect((rec.nm.bj as typeof hostBloodjet).island).toBe(hostBloodjet.island);
-      expect((rec.ws.bj as typeof hostBloodjet).island).toBe(hostBloodjet.island);
+      expect((rec.tsx.bj as typeof hostBloodjet).Image).toBe(hostBloodjet.Image);
+      expect((rec.nm.bj as typeof hostBloodjet).Image).toBe(hostBloodjet.Image);
+      expect((rec.ws.bj as typeof hostBloodjet).Image).toBe(hostBloodjet.Image);
 
       write(dir, "src/index.ts", 'export const USER_SRC = "user-src-v2-updated";\n');
       site.touch("src/index.ts");
@@ -326,7 +332,7 @@ export default {
       `import { BANNER } from "./banner";
 export default {
   origin: "https://conc.test",
-  pages: [
+  visitor: null, pages: [
     { path: "/", meta: { title: "Home", description: "d" }, body: <main><h1>{BANNER}</h1></main> },
     {
       path: "/slow/",
@@ -459,7 +465,7 @@ export default {
       `import { TEXT } from "./data";
 export default {
   origin: "https://ws.test",
-  pages: [
+  visitor: null, pages: [
     { path: "/", meta: { title: "Static", description: "d" }, body: <main><h1>{TEXT}</h1></main> },
     { path: "/live/", meta: { title: "Live", description: "d" }, body: null, render: () => <main><h1>live-{TEXT}</h1></main> },
   ],

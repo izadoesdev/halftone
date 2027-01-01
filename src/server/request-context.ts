@@ -1,21 +1,44 @@
-import { PageContext } from "../core/page-context";
-import { assertNotCaching, isCacheTraceOn } from "../batteries/cache";
+import { isCacheTraceOn } from "../batteries/cache";
 import type { ObservabilityRuntime, RequestLogger } from "../batteries/observability";
-import { noLog } from "../core/constants";
-import { type ClientInfo, getRequestScope, type RequestScope, runScope } from "../core/request-scope";
+import { type CspHashes, noLog } from "../core/constants";
+import {
+  accessScopedCookies,
+  cookieHeaderContains,
+  cookieText,
+  takeSetCookieHeaders,
+  wrapScopedCookies,
+} from "../core/cookies";
+import type { ErrorLook } from "../core/error-page";
+import { PageContext } from "../core/page-context";
+import {
+  refuseInSharedWork,
+  type ClientInfo,
+  getRequestScope,
+  heardRevokes,
+  keepPrivate,
+  type RequestScope,
+  runScope,
+} from "../core/request-scope";
 import { type Context, notFound, type Site } from "../index";
+import type { Notice } from "../render/field-errors";
+import { UNKNOWN_PEER_IP } from "../routing/proxy";
 import type { RouteParamsRecord } from "../routing/route-match";
 import { directClientInfo } from "../routing/rules";
+import { finish } from "./finish";
 import type { StatusResponder } from "./status";
 
 export type Params = RouteParamsRecord;
 export type ClientResolver = (req: Request, peerIp?: string) => ClientInfo;
 
 export type RequestContext = {
+  /** Why a form didn't run, for the form to say. */
+  formNotice?: Notice;
   value: Context;
-  send(response: Response, knownPrivate?: boolean): Response;
-  peekNonce?: () => unknown;
-  cookiesTouched?: boolean;
+  send(response: Response): Response;
+  useNonce?: () => string | undefined;
+  useCspHashes?: (hashes: CspHashes) => void;
+  /** On a page that knows no visitor: runs its personal parts for the one who asked. */
+  forVisitor?: <T>(run: (context: Context, formTokens?: ReadonlySet<string>) => T) => T;
   cookieHeaders?: () => string[];
 };
 
@@ -28,13 +51,26 @@ export type Handler = (
   rawReq?: Request,
 ) => Response | Promise<Response>;
 
-/** A pattern with :name single-segment and *name catch-all segments, such as /shows/:city/ or /docs/*slug/. */
-export type Route = { path: string; methods: Record<string, Handler>; allow?: string; page?: boolean };
+export type Route = {
+  path: string;
+  /** The path as its file or page writes it, such as `/order/[id]/`. */
+  pattern?: string;
+  methods: Record<string, Handler>;
+  allow?: string;
+  page?: boolean;
+  /** A page with a `formAction()`, whose forms run once. */
+  runsForms?: boolean;
+  /** For the Markdown of a page: the path of that page. */
+  markdownOf?: string;
+  fastHit?: (req: Request) => Response | null;
+};
 
-const NS = "X-Content-Type-Options";
-export const NO_STORE = { "Cache-Control": "no-store", [NS]: "nosniff" };
+/** The address of the page behind a Markdown address. A page keeps the last slash its path was written with. */
+export const markdownPagePath = (markdownPath: string, pagePath: string): string =>
+  pagePath === "/" ? "/" : markdownPath.slice(0, -".md".length) + (pagePath.endsWith("/") ? "/" : "");
+
 export const explicitMdRequests = new WeakSet<Request>();
-export const DRAFT_COOKIE = "__bloodjet_draft";
+export const hasDraftCookie = (req: Request) => cookieHeaderContains(req, "bloodjet_draft");
 export const hasDraft = (site: Site, dev: boolean) => !!(site.draftSecret || Bun.env.BLOODJET_DRAFT_SECRET || dev);
 export const isPromise = <T = unknown>(v: unknown): v is Promise<T> =>
   !!v && typeof (v as PromiseLike<T>).then === "function";
@@ -73,74 +109,21 @@ export function runInDraftScope(
       ci,
       (cur) => {
         cur.value.draft = true;
+        keepPrivate(cur instanceof ReqScope ? cur : getRequestScope());
         return mod.runWithDraft(true, () => onDraft(cur));
       },
       resolver,
       srv,
       rawReq,
+      undefined,
+      site.origin ?? null,
+      dev,
     );
   });
 }
 
 export const ctrlFlow = (v: unknown, s?: StatusResponder) => (v instanceof Response ? v : s?.(v));
-export const notFoundRes = (s?: StatusResponder) =>
-  s?.(notFound) ?? new Response("Page not found", { status: 404, headers: NO_STORE });
-export const stripAgentOnly = async (s: string) =>
-  s.includes("data-ai-only") ? (await import("../seo/markdown")).stripAgentOnlyHtml(s) : s;
-
-const peerSockets = new WeakMap<Request, [Bun.Server<unknown>, Request]>();
-const trustedPeers = new WeakMap<Request, string>();
-let peerOn = false;
-export const enablePeers = () => {
-  peerOn = true;
-};
-
-/** Bind a verified peer IP from Blood's private Unix-socket upstream and strip the internal header. */
-export function bindInternalPeer(req: Request, headerName: string): Request {
-  const raw = req.headers.get(headerName);
-  if (raw !== null) {
-    req.headers.delete(headerName);
-    const trimmed = raw.trim();
-    if (/^[0-9a-fA-F:.]+$/.test(trimmed)) trustedPeers.set(req, trimmed);
-  }
-  return req;
-}
-
-export const internalPeerOf = (req: Request): string | undefined => trustedPeers.get(req);
-
-export function setPeer(req: Request, src: Bun.Server<unknown> | Request): Request {
-  if (src instanceof Request) {
-    const trusted = trustedPeers.get(src);
-    if (trusted) trustedPeers.set(req, trusted);
-  }
-  if (!peerOn) return req;
-  const entry = src instanceof Request ? peerSockets.get(src) : ([src, req] as [Bun.Server<unknown>, Request]);
-  if (entry) peerSockets.set(req, entry);
-  return req;
-}
-
-export function requestIp(req: Request): string | undefined {
-  const trusted = trustedPeers.get(req);
-  if (trusted) return trusted;
-  const p = peerOn ? peerSockets.get(req) : undefined;
-  return p ? p[0].requestIP(p[1])?.address : undefined;
-}
-
-const peerOf = (req: Request, srv?: Bun.Server<unknown>, rawReq?: Request) =>
-  trustedPeers.get(rawReq ?? req) ??
-  trustedPeers.get(req) ??
-  (srv ? srv.requestIP(rawReq ?? req)?.address : requestIp(req));
-
-export function resolveClientNow(
-  req: Request,
-  passed?: RequestContext,
-  client?: ClientInfo,
-  resolver: ClientResolver = directClientInfo,
-  srv?: Bun.Server<unknown>,
-  rawReq?: Request,
-): ClientInfo {
-  return passed?.value.client ?? client ?? resolver(req, peerOf(req, srv, rawReq));
-}
+export const notFoundRes = (s?: StatusResponder) => s?.(notFound) ?? new Response("Page not found", { status: 404 });
 
 class LivePageContext extends PageContext {
   #scope: ReqScope;
@@ -170,43 +153,69 @@ class LivePageContext extends PageContext {
   }
 }
 
+export interface ReqScopeInit {
+  request: Request;
+  params: Params;
+  originalRequest?: Request;
+  peerIp?: string;
+  siteOrigin?: string | null;
+  dev?: boolean;
+  client?: ClientInfo;
+  resolveClient?: ClientResolver;
+  observability?: ObservabilityRuntime;
+}
+
 export class ReqScope implements RequestContext, RequestScope {
   readonly request: Request;
+  readonly originalRequest: Request;
+  readonly arrivedCookies: string;
+  heardBefore: RequestScope["heardBefore"];
+  readonly peerIp: string;
+  readonly siteOrigin: string | null;
+  readonly dev: boolean;
   readonly value: Context;
   declare nonce?: string;
-  declare nonceStamped?: boolean;
+  declare nonceUsed?: boolean;
+  declare staticCspHashes?: CspHashes;
+  declare errorLook?: ErrorLook;
+  declare resolveStatus?: RequestScope["resolveStatus"];
+  declare replyToError?: RequestScope["replyToError"];
   declare dedupe?: Map<string, Promise<unknown>>;
-  declare after?: Array<() => unknown | Promise<unknown>>;
+  declare after?: RequestScope["after"];
+  declare isDone?: boolean;
+  declare parts?: ReadableStream;
+  declare trailingSlash?: boolean;
   declare locked?: boolean;
-  declare caching?: boolean;
-  declare publicSent?: boolean;
-  declare sentResponse?: Response;
+  declare isPrivate?: boolean;
+  declare isOpenToAll?: boolean;
+  declare addresses?: RequestScope["addresses"];
+  declare isForSome?: boolean;
+  declare visitorSource?: RequestScope["visitorSource"];
+  declare visitor?: RequestScope["visitor"];
   declare cacheEvents?: RequestScope["cacheEvents"];
-  cookiesTouched = false;
-  private _cookies?: Bun.CookieMap;
+  declare isFetchedAhead?: boolean;
+  rawCookies?: Bun.CookieMap;
   private _locals?: Record<string, unknown>;
   private _client?: ClientInfo;
   private _resolveClient: ClientResolver;
-  private _server?: Bun.Server<unknown>;
-  private _rawRequest?: Request;
   private _observability?: ObservabilityRuntime;
 
-  constructor(
-    request: Request,
-    params: Params,
-    client?: ClientInfo,
-    resolveClient: ClientResolver = directClientInfo,
-    server?: Bun.Server<unknown>,
-    rawRequest?: Request,
-    observability?: ObservabilityRuntime,
-  ) {
-    this.request = request;
-    this._client = client;
-    this._resolveClient = resolveClient;
-    this._server = server;
-    this._rawRequest = rawRequest;
-    this._observability = observability;
-    this.value = new LivePageContext(request, params, this);
+  constructor(init: ReqScopeInit) {
+    const active = getRequestScope();
+    this.request = init.request;
+    this.originalRequest = init.originalRequest ?? active?.originalRequest ?? init.request;
+    this.heardBefore = active?.heardBefore ?? heardRevokes.last;
+    this.arrivedCookies =
+      active?.originalRequest === this.originalRequest
+        ? active.arrivedCookies
+        : cookieText(this.originalRequest.headers);
+    this.peerIp = init.peerIp ?? init.client?.ip ?? active?.peerIp ?? UNKNOWN_PEER_IP;
+    this.siteOrigin = init.siteOrigin !== undefined ? init.siteOrigin : (active?.siteOrigin ?? null);
+    this.dev = init.dev ?? Boolean(active?.dev);
+    this._client = init.client;
+    this._resolveClient = init.resolveClient ?? directClientInfo;
+    this._observability = init.observability;
+    this.value = new LivePageContext(init.request, init.params, this);
   }
 
   get params(): Params {
@@ -220,8 +229,9 @@ export class ReqScope implements RequestContext, RequestScope {
     else this.value.draft = next;
   }
   get client(): ClientInfo {
+    refuseInSharedWork("client");
     if (!this._client) {
-      this._client = this._resolveClient(this.request, peerOf(this.request, this._server, this._rawRequest));
+      this._client = this._resolveClient(this.request, this.peerIp);
     }
     return this._client;
   }
@@ -232,58 +242,35 @@ export class ReqScope implements RequestContext, RequestScope {
     return this._observability?.getLogger() ?? noLog;
   }
   get locals(): Record<string, unknown> {
-    assertNotCaching("locals");
-    return (this._locals ??= {});
+    refuseInSharedWork("locals");
+    if (!this._locals) this._locals = {};
+    return this._locals;
   }
-  peekNonce(): unknown {
-    return this._locals?.nonce ?? this.nonce;
+  useNonce(): string | undefined {
+    if (typeof this.nonce !== "string") return undefined;
+    this.nonceUsed = true;
+    return this.nonce;
+  }
+  useCspHashes(hashes: CspHashes): void {
+    this.staticCspHashes = hashes;
   }
   get cookies(): Bun.CookieMap {
-    assertNotCaching("cookies");
-    this.cookiesTouched = true;
-    return (this._cookies ??= new Bun.CookieMap(this.request.headers.get("cookie") ?? ""));
+    return accessScopedCookies(this);
   }
   set cookies(next: Bun.CookieMap) {
-    this._cookies = next;
+    this.rawCookies = next;
+    wrapScopedCookies(next, this);
   }
   cookieHeaders(): string[] {
-    return this._cookies?.toSetCookieHeaders() ?? [];
+    return takeSetCookieHeaders(this);
   }
-  send(response: Response, knownPrivate = false): Response {
-    const changes = this._cookies?.toSetCookieHeaders();
-    if (!changes?.length) {
-      if (!knownPrivate) this.sentResponse = response;
-      if (!this.cookiesTouched || knownPrivate) return response;
-      const cc = response.headers.get("Cache-Control") ?? "";
-      if (!/\bpublic\b/i.test(cc) || /\b(?:private|no-store)\b/i.test(cc)) return response;
-    }
-    const cc = knownPrivate ? "private, no-store" : (response.headers.get("Cache-Control") ?? "");
-    const copy = new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-    if (changes) for (const c of changes) copy.headers.append("Set-Cookie", c);
-    if (!/\bno-store\b/i.test(cc)) {
-      copy.headers.set("Cache-Control", "private, no-store");
-      for (const h of ["ETag", "Last-Modified", "CDN-Cache-Control", "Cache-Tag", "Vercel-Cache-Tag"]) {
-        copy.headers.delete(h);
-      }
-    }
-    return copy;
+  send(response: Response): Response {
+    return finish(response, { scope: this, headOnly: this.request.method === "HEAD" });
   }
 }
 
-export function makeCtx(
-  request: Request,
-  params: Params,
-  ci: ClientInfo | undefined,
-  resolver: ClientResolver,
-  srv?: Bun.Server<unknown>,
-  rawReq?: Request,
-  obs?: ObservabilityRuntime,
-): ReqScope {
-  const cur = new ReqScope(request, params, ci, resolver, srv, rawReq, obs);
+export function makeCtx(init: ReqScopeInit): ReqScope {
+  const cur = new ReqScope(init);
   if (isCacheTraceOn()) {
     const parent = getRequestScope();
     if (parent?.cacheEvents) cur.cacheEvents = parent.cacheEvents;
@@ -298,22 +285,36 @@ export function withScope<T>(
   ci: ClientInfo | undefined,
   fn: (cur: RequestContext) => T,
   resolver: ClientResolver = directClientInfo,
-  srv?: Bun.Server<unknown>,
+  _srv?: Bun.Server<unknown>,
   rawReq?: Request,
   obs?: ObservabilityRuntime,
+  siteOrigin: string | null = null,
+  dev = false,
 ): T {
-  if (passed) return fn(passed);
-  const cur = makeCtx(request, params, ci, resolver, srv, rawReq, obs);
+  if (passed) {
+    if (params && Object.keys(params).length) {
+      passed.value.params = params as Record<string, string>;
+    }
+    return fn(passed);
+  }
+  const cur = makeCtx({
+    request,
+    originalRequest: rawReq,
+    siteOrigin,
+    dev,
+    params,
+    client: ci,
+    resolveClient: resolver,
+    observability: obs,
+  });
   return runScope(cur, fn, cur);
 }
 
 export function pathnameOf(url: string) {
   const s = url.indexOf("/", url.indexOf("://") + 3);
   if (s === -1) return "/";
-  const q = url.indexOf("?", s);
-  const h = url.indexOf("#", s);
-  const e = q === -1 ? h : h === -1 ? q : Math.min(q, h);
-  return e === -1 ? url.slice(s) : url.slice(s, e);
+  const end = url.indexOf("?", s);
+  return end === -1 ? url.slice(s) : url.slice(s, end);
 }
 
 export const stripBasePath = (pathname: string, basePath: string) =>

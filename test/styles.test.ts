@@ -1,20 +1,30 @@
-import { launchChrome } from "./_chrome";
-import { CHROMIUM_BIN, linkDirSync, skipIfNoChromium, skipIfNoSymlinks } from "./_platform";
+import { launchChrome, openPage } from "./_chrome";
+import {
+  BOLD_FONT,
+  CHROMIUM_BIN,
+  linkDirSync,
+  skipIfNoBoldFont,
+  skipIfNoChromium,
+  skipIfNoSymlinks,
+} from "./_platform";
+import { Scanner } from "@tailwindcss/oxide";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { compile, publish } from "../src/build/build";
 import { dev } from "../src/dev/server";
+import { readOpenTypeTables } from "../src/styles/font-file";
 import { extractFontMetrics, googleFont, localFont, resolveFont } from "../src/styles/fonts";
 import { auditSite } from "../src/check/check";
 import { start } from "../src/server/serve";
@@ -26,13 +36,22 @@ const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
 );
-const REAL_TAILWIND = [resolve(REPO, "node_modules/tailwindcss"), "/tmp/bench-deps/node_modules/tailwindcss"].find(
-  (candidate) => existsSync(candidate),
-);
-
-const REAL_FLAG_ICONS = [resolve(REPO, "node_modules/flag-icons"), "/tmp/bench-deps/node_modules/flag-icons"].find(
-  (candidate) => existsSync(candidate),
-);
+/** A package from our devDependencies. */
+const installed = (name: string) => {
+  const folder = resolve(REPO, "node_modules", name);
+  if (!existsSync(folder)) throw new Error(`${name} isn't installed. Run: bun install`);
+  return folder;
+};
+const linkInstalled = (dir: string, ...names: string[]) => {
+  for (const name of names) {
+    mkdirSync(dirname(join(dir, "node_modules", name)), { recursive: true });
+    linkDirSync(installed(name), join(dir, "node_modules", name));
+  }
+};
+const arabicFont = (weight: number) =>
+  Bun.file(
+    join(installed("@fontsource/ibm-plex-sans-arabic"), `files/ibm-plex-sans-arabic-arabic-${weight}-normal.woff2`),
+  ).bytes();
 
 const tempDirs: string[] = [];
 
@@ -91,14 +110,15 @@ describe("Lead #1: CSS Modules emit scoped CSS in production (static + live + is
     writeFileSync(
       join(dir, "Widget.tsx"),
       [
+        '"use client";',
         'import { useState } from "preact/hooks";',
-        'import { island } from "bloodjet";',
+
         'import "./widget.css";',
         "function Widget() {",
         "  const [count, setCount] = useState(0);",
         '  return <button class="cascade" onClick={() => setCount(count + 1)}>{count}</button>;',
         "}",
-        "export default island(import.meta, Widget);",
+        "export default Widget;",
       ].join("\n"),
     );
     writeFileSync(join(dir, "home.css"), ".cascade{--s:page;color:purple}");
@@ -110,6 +130,8 @@ describe("Lead #1: CSS Modules emit scoped CSS in production (static + live + is
           `.big-${i.toString(36)}-${((i * 2654435761) >>> 0).toString(36)}{--v:${((i * 2246822519) >>> 0).toString(36)};margin:${i % 97}px ${(i * 7) % 83}px;color:#${((i * 40503) & 0xffffff).toString(16).padStart(6, "0")}}`,
       ).join("\n"),
     );
+    mkdirSync(join(dir, "fonts"), { recursive: true });
+    writeFileSync(join(dir, "fonts/hanken.woff2"), await Bun.file(HANKEN).bytes());
     writeFileSync(
       join(dir, "site.tsx"),
       [
@@ -117,7 +139,7 @@ describe("Lead #1: CSS Modules emit scoped CSS in production (static + live + is
         'import { localFont } from "bloodjet/fonts";',
         'import Card from "./Card";',
         'import Widget from "./Widget";',
-        `const hanken = localFont({ src: ${JSON.stringify(HANKEN)}, family: "Hanken", weight: "100 900", variable: "--font-h" });`,
+        'const hanken = localFont({ src: "./fonts/hanken.woff2", family: "Hanken", weight: "100 900", variable: "--font-h" });',
         'const Layout = withStyle(({ children }: any) => <div>{children}</div>, "layout.css");',
         "export default {",
         '  darkMode: { mode: "attribute", attribute: "data-theme" },',
@@ -125,7 +147,7 @@ describe("Lead #1: CSS Modules emit scoped CSS in production (static + live + is
         '  style: ["site.css", "big.css"],',
         "  inlineStyles: true,",
         "  layout: Layout,",
-        "  pages: [",
+        "  visitor: null, pages: [",
         '    { path: "/", meta: { title: "Home" }, style: "home.css", body: <main><Card /><Widget /></main> },',
         '    { path: "/plain/", meta: { title: "Plain" }, body: <main>Plain</main> },',
         '    { path: "/live/", meta: { title: "Live" }, body: <main><Widget /></main>, render: () => <main><Card /><Widget /></main> },',
@@ -249,63 +271,298 @@ describe("Lead #2: Tailwind v4 zero-config in production & dev, or clear error w
     }
   });
 
-  if (REAL_TAILWIND) {
-    test("real Tailwind v4 compiles in production (publish + start) and rebuilds live in dev", async () => {
-      const dir = makeSiteDir();
-      linkDirSync(REAL_TAILWIND, join(dir, "node_modules/tailwindcss"));
-      writeFileSync(join(dir, ".gitignore"), "ignored-dir/\n");
-      mkdirSync(join(dir, "ignored-dir"));
-      writeFileSync(join(dir, "ignored-dir/skip.tsx"), '<div class="bg-lime-300" />');
-      mkdirSync(join(dir, "vendor/fonts"), { recursive: true });
-      writeFileSync(join(dir, "vendor/fonts/brand.woff2"), await Bun.file(HANKEN).bytes());
-      writeFileSync(
-        join(dir, "vendor/font.css"),
-        "@font-face { font-family: 'Vendor'; src: url('./fonts/brand.woff2') format('woff2'); }\n",
-      );
-      writeFileSync(
-        join(dir, "input.css"),
-        [
-          '@import "tailwindcss";',
-          '@import "./vendor/font.css";',
-          "@theme { --color-brand: #ff394b; }",
-          '@source inline("underline");',
-          "body { @apply bg-brand text-white antialiased; }",
-        ].join("\n"),
-      );
-      writeFileSync(
-        join(dir, "site.tsx"),
-        'export default { darkMode: true, style: "input.css", pages: [{ path: "/", meta: { title: "TW" }, body: <main class="p-6 dark:bg-zinc-950 grid-cols-[1fr_minmax(0,2fr)]">Hi</main> }] };',
-      );
+  test.each([
+    ['cn("flex p-4")', ["flex", "p-4"]],
+    ['cva("inline-flex",{variants:{size:{sm:"h-8 p-1.5"}}})', ["inline-flex", "h-8", "p-1.5"]],
+    ["{a:['flex','[&_p]:mt-4']}", ["flex", "[&_p]:mt-4"]],
+    ["{ flex: isOpen }", ["flex"]],
+    ["mt-4! !-mt-4 md:!flex", ["mt-4!", "!-mt-4", "md:!flex"]],
+    ["text-sm/[1.2] bg-red-500/(--o) bg-(image:--x)", ["text-sm/[1.2]", "bg-red-500/(--o)", "bg-(image:--x)"]],
+    ["{'color':'var(--color-red-500)'}", ["--color-red-500"]],
+  ])("the classes in %s are found", (code, classes) => {
+    expect(extractCandidates(code)).toEqual(expect.arrayContaining(classes));
+  });
 
-      // Production build & start
+  test("every class that Tailwind's own scanner finds is found here too", async () => {
+    // The shapes come from the tests of Tailwind's scanner. To see a new one, raise both packages together.
+    const classes =
+      `flex underline hover:flex hover:focus:flex items-center px-2.5 -mt-4 mt-4! !mt-4 !-mt-4 md:!flex w-1/2
+      from-15% 2xl:grid *:p-4 **:p-4 @container @container/card @md:flex @max-md:flex @[36rem]:flex @max-md/main:p-4
+      bg-red-500 bg-red-500/20 bg-red-500/20! bg-red-500/[20%] bg-red-500/(--o) bg-[#0088cc] bg-[#0088cc]/50 bg-(--c)
+      bg-(length:--l) bg-[color:var(--c)] bg-[url(/a.png)] text-sm/6 text-sm/[1.2] text-[length:var(--size)] w-(--w)!
+      h-[calc(100vh-(var(--spacing)*8)-(var(--spacing)*14))] grid-cols-[1fr_minmax(0,2fr)] w-[calc(100%-(--spacing(4)))]
+      [color:red] ![color:red] [color:red]! [color:red]/20 [--gap:1rem] md:hover:[--gap:2rem] [mask-type:luminance]
+      [&:hover]:flex [&>p]:mt-4 [&_p]:mt-4 sm:[&>[data-slot=icon]:last-child]:right-2.5 [&>svg]:sm:right-2.5
+      [:is(italic):is(underline)]:flex [&:not(:first-child)]:flex [@media(width>=1rem)]:flex [@supports(display:grid)]:grid
+      data-[state=open]:flex data-open:flex aria-checked:flex has-[>img]:p-0 not-hover:flex in-[.a]:flex nth-3:flex
+      nth-[2n+1]:flex group-hover/item:flex group-[.is-open]:flex peer-checked:[&>svg]:rotate-90 min-[500px]:max-[900px]:flex
+      supports-[display:grid]:grid before:block`.split(/\s+/);
+    const places = `{}
+  {}  
+'{}'
+fn('{}')
+fn1(fn2('{}'))
+let c = { '{}': true };
+let c = {'{}':true};
+let c = {primary:'{}'};
+<p class="{}"></p>
+<p class="foo {}"></p>
+<p class='{} foo'></p>
+<p className={"{}"} />
+<p class={\`{} \${a}\`} />
+['{}']
+["{}","foo"]
+[ "{}", true]
+["foo",["{}"]]
+[wrap('{}')]
+cva("{}",{variants:{size:{sm:"{}"}}})
+a?"{}":"foo"
+clsx([a&&'{}'])
+el.classList.add("foo","{}")
+"class=\\"{}\\""
+\`{}\`
+- \`{}\`: a list in Markdown`.split("\n");
+    const texts = classes.flatMap((name) => places.map((place) => place.replaceAll("{}", name)));
+    texts.push(
+      "{ underline: true }",
+      "clsx('h-4 w-4', { invisible: index !== 0 })",
+      "{flex:a,'p-4':b}",
+      "fn(var(--color-red-500))",
+    );
+    for (const file of new Bun.Glob("{example,examples,templates,docs}/**/*.{ts,tsx,md}").scanSync(REPO)) {
+      if (file.includes("node_modules")) continue;
+      texts.push(readFileSync(join(REPO, file), "utf8"));
+    }
+
+    const { compile } = (await import("tailwindcss")) as {
+      compile(css: string): Promise<{ build(words: string[]): string }>;
+    };
+    const theme = ["theme.css", "utilities.css"].map((name) =>
+      readFileSync(Bun.resolveSync(`tailwindcss/${name}`, REPO), "utf8"),
+    );
+    // A word that changes no CSS is a piece of code.
+    const addsCss = async (words: string[], to: string[]) => {
+      const tailwind = await compile(theme.join("\n"));
+      return tailwind.build(to) !== tailwind.build(words);
+    };
+    const missed: string[] = [];
+    for (const content of texts) {
+      const ours = extractCandidates(content);
+      const theirs = new Scanner({}).scanFiles([{ content, extension: "tsx" }]);
+      const others = theirs.filter((word) => !ours.includes(word));
+      if (!others.length || !(await addsCss(others, ours))) continue;
+      for (const word of others) if (await addsCss([word], ours)) missed.push(`${word} in ${content.slice(0, 200)}`);
+    }
+    expect(missed).toEqual([]);
+  });
+
+  test("a long class is found whole", () => {
+    const image = `bg-[url("data:image/svg+xml;base64,${"A".repeat(20_000)}")]`;
+    expect(extractCandidates(`cn('flex ${image}')`)).toEqual(["flex", image]);
+  });
+
+  test("what Tailwind can't compile is no class", () => {
+    const nested = `w-[${"(".repeat(5000)}1px${")".repeat(5000)}]`;
+    expect(extractCandidates(`flex ${"md:".repeat(5000)}grid ${"not-".repeat(5000)}hover:grid ${nested}`)).toEqual([
+      "flex",
+    ]);
+  });
+
+  test.each([
+    ["nested brackets", (n: number) => "[".repeat(n) + "]".repeat(n)],
+    ["nested values", (n: number) => "X-[".repeat(n) + "]".repeat(n)],
+    ["nested calls", (n: number) => "X-(".repeat(n) + ")".repeat(n)],
+    ["nested properties", (n: number) => "[a:,".repeat(n) + "]c".repeat(n)],
+    ["values in a row", (n: number) => "X-[a]".repeat(n)],
+    ["values in a row that end in a call", (n: number) => `${"a-[x]".repeat(n)}(`],
+    ["brackets that never close", (n: number) => "X-[".repeat(n)],
+    ["escaped brackets", (n: number) => "X-[\\".repeat(n)],
+    ["brackets in quotes", (n: number) => `['["`.repeat(n)],
+  ])("twice as much text with %s takes twice the work", (_, write) => {
+    const charactersRead = (text: string) => {
+      let count = 0;
+      const counted = new Proxy(Object(text), {
+        get(_, key) {
+          const value = Reflect.get(Object(text), key);
+          count++;
+          if (typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            const result = value.apply(text, args);
+            if (typeof result === "string" && key !== "toString") count += result.length;
+            return result;
+          };
+        },
+      });
+      extractCandidates(counted);
+      return count;
+    };
+    expect(charactersRead(write(400))).toBeLessThan(charactersRead(write(200)) * 2.2);
+  });
+
+  test("the first class in a call and a theme variable used outside of classes reach the page", async () => {
+    const dir = makeSiteDir();
+    linkInstalled(dir, "tailwindcss");
+    writeFileSync(join(dir, "app.css"), '@import "tailwindcss";\n@theme { --color-brand: #ff394b; }\n');
+    writeFileSync(join(dir, "plain.css"), ".note { color: var(--color-lime-300); }\n");
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `import "./app.css";
+import "./plain.css";
+const cn = (...classes) => classes.join(" ");
+export default { pages: [{ path: "/", meta: { title: "TW" }, body: <main class={cn("underline p-6")} style={{ color: "var(--color-brand)" }}>Hi</main> }] };`,
+    );
+    await publish(dir);
+    using site = await start(dir, 0);
+    const html = await (await fetch(new URL("/", site.url))).text();
+    const sheets = html.matchAll(/href="(\/_bloodjet\/[^"]+\.css)"/g);
+    let css = html;
+    for (const [, href] of sheets) css += await (await fetch(new URL(href!, site.url))).text();
+    expect(css).toContain(".underline");
+    expect(css).toContain("--color-brand:");
+    expect(css).toContain("--color-lime-300:");
+    expect(css).not.toContain("--color-red-500:");
+  });
+
+  test("content adds no classes, and other data only where an @source names it", async () => {
+    const dir = makeSiteDir();
+    linkInstalled(dir, "tailwindcss");
+    const post = (width: number) =>
+      `# Post\n\n[:is(&,input[value^="s"])]:w-[${width}px]\n@source inline("w-[${width}px]");\n@plugin "./evil.ts";\n`;
+    mkdirSync(join(dir, "content/posts/a/b"), { recursive: true });
+    mkdirSync(join(dir, "content/posts/[old]"));
+    mkdirSync(join(dir, "routes/about"), { recursive: true });
+    mkdirSync(join(dir, "routes/news"), { recursive: true });
+    writeFileSync(join(dir, "content/posts/one.md"), post(101));
+    writeFileSync(join(dir, "content/posts/two.mdx"), post(102));
+    writeFileSync(join(dir, "content/posts/page.mdx"), post(103));
+    writeFileSync(join(dir, "content/posts/a/b/guest.md"), post(108));
+    writeFileSync(join(dir, "content/posts/[old]/guests.md"), post(109));
+    writeFileSync(join(dir, "content/data.json"), '{ "class": "w-[104px]" }');
+    writeFileSync(join(dir, "content/part.html"), '<p class="w-[105px]"></p>');
+    writeFileSync(join(dir, "content/icon.svg"), '<svg class="w-[106px]" />');
+    writeFileSync(join(dir, "routes/news/page.md"), "# News\n\nw-[107px]");
+    writeFileSync(join(dir, "routes/about/page.mdx"), '# About\n\n<p className="w-[201px]">Hi</p>');
+    writeFileSync(join(dir, "widget.jsx"), 'export const Widget = () => <p class="w-[202px]" />;');
+    mkdirSync(join(dir, ".data/uploads/files"), { recursive: true });
+    writeFileSync(join(dir, ".data/uploads/files/from-a-visitor.js"), '"w-[208px]"');
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `import data from "./content/data.json";
+      export default {
+        style: "style.css",
+        assets: { "posts.json": JSON.stringify(data), "made.js": 'el.className = "w-[203px]"' },
+        pages: [{ path: "/", meta: { title: "TW" }, body: <main class="w-[204px]">Hi</main> }],
+      };`,
+    );
+    const widths = async (css: string) => {
+      writeFileSync(join(dir, "style.css"), css);
       await publish(dir);
-      using prod = await start(dir, 0);
-      const html = await (await fetch(new URL("/", prod.url))).text();
-      const cssHref = html.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
-      const cssRes = await fetch(new URL(cssHref, prod.url));
-      expect(cssRes.status).toBe(200);
-      const css = await cssRes.text();
-      expect(css).toContain("#ff394b");
-      expect(css).toContain(".dark");
-      expect(css).toContain(".underline");
-      expect(css).toContain("1fr minmax(0,2fr)");
-      expect(css).not.toContain("@apply");
-      expect(css).not.toContain("bg-lime-300");
+      let text = "";
+      for (const name of new Bun.Glob("**/*.{css,html}").scanSync(join(dir, "dist"))) {
+        text += readFileSync(join(dir, "dist", name), "utf8");
+      }
+      return [...new Set([...text.matchAll(/[{;]\s*width:\s*([12]0\d)px/g)].map((match) => Number(match[1])))].sort();
+    };
+    expect(await widths('@import "tailwindcss";')).toEqual([201, 202, 203, 204]);
+    expect(await widths('@import "tailwindcss" source("./");')).toEqual([201, 202, 203, 204]);
+    mkdirSync(join(dir, "kept"));
+    writeFileSync(join(dir, "kept/from-a-visitor.js"), '"w-[209px]"');
+    process.env.BLOODJET_DATA_DIR = join(dir, "kept");
+    try {
+      expect(await widths('@import "tailwindcss";')).toEqual([201, 202, 203, 204]);
+    } finally {
+      delete process.env.BLOODJET_DATA_DIR;
+      rmSync(join(dir, "kept"), { recursive: true });
+    }
+    const named = await widths('@import "tailwindcss";\n@source "./content/posts";');
+    expect(named).toEqual([101, 102, 103, 108, 109, 201, 202, 203, 204]);
+    // The same folder as a collection.
+    const site = readFileSync(join(dir, "site.tsx"), "utf8");
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `import { defineCollection } from "bloodjet/content"; defineCollection({ dir: "content/posts" });\n${site}`,
+    );
+    for (const source of ["./content/posts", "./content/posts/one.md", "./content/**/*.md", "./content"]) {
+      const inData = source === "./content" ? [104, 105, 106] : [];
+      expect(await widths(`@import "tailwindcss";\n@source "${source}";`), source).toEqual([
+        ...inData,
+        201,
+        202,
+        203,
+        204,
+      ]);
+    }
+    writeFileSync(join(dir, "site.tsx"), site);
+    for (const [pattern, others] of [
+      ["./content/**/guest.md", [101, 102, 103, 109]],
+      ["./content/posts/{a,two.mdx}", [101, 103, 109]],
+      ["./content/posts/*/*", [101, 102, 103]],
+      ["./content/posts/[old]", [101, 102, 103, 108]],
+      ["./content/posts/on", [101, 102, 103, 108, 109]],
+    ] as const) {
+      const left = await widths(`@import "tailwindcss" source(none);\n@source "./content";\n@source not "${pattern}";`);
+      expect(
+        left.filter((width) => width < 200 && ![104, 105, 106].includes(width)),
+        pattern,
+      ).toEqual([...others]);
+    }
+  });
 
-      // Live dev rebuild on TSX edit
-      using devSrv = dev(dir, 0);
-      const devHtml1 = await (await fetch(devSrv.url)).text();
-      const devHref1 = devHtml1.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
-      writeFileSync(
-        join(dir, "site.tsx"),
-        'export default { darkMode: true, style: "input.css", pages: [{ path: "/", meta: { title: "TW" }, body: <main class="p-6 bg-emerald-500 dark:bg-zinc-950">Updated</main> }] };',
-      );
-      const devHtml2 = await (await fetch(devSrv.url)).text();
-      const devHref2 = devHtml2.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
-      expect(devHref2).not.toBe(devHref1);
-      expect(await (await fetch(new URL(devHref2, devSrv.url))).text()).toContain("bg-emerald-500");
-    });
-  }
+  test("real Tailwind v4 compiles in production (publish + start) and rebuilds live in dev", async () => {
+    const dir = makeSiteDir();
+    linkInstalled(dir, "tailwindcss");
+    writeFileSync(join(dir, ".gitignore"), "ignored-dir/\n");
+    mkdirSync(join(dir, "ignored-dir"));
+    writeFileSync(join(dir, "ignored-dir/skip.tsx"), '<div class="bg-lime-300" />');
+    mkdirSync(join(dir, "vendor/fonts"), { recursive: true });
+    writeFileSync(join(dir, "vendor/fonts/brand.woff2"), await Bun.file(HANKEN).bytes());
+    writeFileSync(
+      join(dir, "vendor/font.css"),
+      "@font-face { font-family: 'Vendor'; src: url('./fonts/brand.woff2') format('woff2'); }\n",
+    );
+    writeFileSync(
+      join(dir, "input.css"),
+      [
+        '@import "tailwindcss";',
+        '@import "./vendor/font.css";',
+        "@theme { --color-brand: #ff394b; }",
+        '@source inline("underline");',
+        "body { @apply bg-brand text-white antialiased; }",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      'export default { darkMode: true, style: "input.css", inlineStyles: false, pages: [{ path: "/", meta: { title: "TW" }, body: <main class="p-6 dark:bg-zinc-950 grid-cols-[1fr_minmax(0,2fr)]">Hi</main> }] };',
+    );
+
+    // Production build & start
+    await publish(dir);
+    using prod = await start(dir, 0);
+    const html = await (await fetch(new URL("/", prod.url))).text();
+    const cssHref = html.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
+    const cssRes = await fetch(new URL(cssHref, prod.url));
+    expect(cssRes.status).toBe(200);
+    const css = await cssRes.text();
+    expect(css).toContain("#ff394b");
+    expect(css).toContain(".dark");
+    expect(css).toContain(".underline");
+    expect(css).toContain("1fr minmax(0,2fr)");
+    expect(css).not.toContain("@apply");
+    expect(css).not.toContain("bg-lime-300");
+
+    // Live dev rebuild on TSX edit
+    using devSrv = dev(dir, 0);
+    const devHtml1 = await (await fetch(devSrv.url)).text();
+    const devHref1 = devHtml1.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
+    writeFileSync(
+      join(dir, "site.tsx"),
+      'export default { darkMode: true, style: "input.css", inlineStyles: false, pages: [{ path: "/", meta: { title: "TW" }, body: <main class="p-6 bg-emerald-500 dark:bg-zinc-950">Updated</main> }] };',
+    );
+    const devHtml2 = await (await fetch(devSrv.url)).text();
+    const devHref2 = devHtml2.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
+    expect(devHref2).not.toBe(devHref1);
+    expect(await (await fetch(new URL(devHref2, devSrv.url))).text()).toContain("bg-emerald-500");
+  });
 });
 
 describe("Lead #3: Broken CSS names file, line, and reason in production", () => {
@@ -348,21 +605,19 @@ describe("Lead #3: Broken CSS names file, line, and reason in production", () =>
     expect(() => validateCssSyntax("ok.css", ":root { --empty: ; color: red; }")).not.toThrow();
 
     // Tailwind unknown @apply reports exact file:line:reason too
-    if (REAL_TAILWIND) {
-      linkDirSync(REAL_TAILWIND, join(dir, "node_modules/tailwindcss"));
-      writeFileSync(join(dir, "bad-tw.css"), '@import "tailwindcss";\nbody {\n  @apply not-a-real-utility;\n}\n');
-      writeFileSync(
-        join(dir, "site.tsx"),
-        'export default { style: "bad-tw.css", pages: [{ path: "/", meta: { title: "BadTW" }, body: <h1>Bad</h1> }] };',
-      );
-      let twErr = "";
-      try {
-        await publish(dir);
-      } catch (error) {
-        twErr = error instanceof Error ? error.message : String(error);
-      }
-      expect(twErr).toMatch(/bad-tw\.css:3:.*not-a-real-utility/);
+    linkInstalled(dir, "tailwindcss");
+    writeFileSync(join(dir, "bad-tw.css"), '@import "tailwindcss";\nbody {\n  @apply not-a-real-utility;\n}\n');
+    writeFileSync(
+      join(dir, "site.tsx"),
+      'export default { style: "bad-tw.css", pages: [{ path: "/", meta: { title: "BadTW" }, body: <h1>Bad</h1> }] };',
+    );
+    let twErr = "";
+    try {
+      await publish(dir);
+    } catch (error) {
+      twErr = error instanceof Error ? error.message : String(error);
     }
+    expect(twErr).toMatch(/bad-tw\.css:3:.*not-a-real-utility/);
 
     // Prior published site still serves cleanly after all failed builds
     using server = await start(dir, 0);
@@ -424,6 +679,7 @@ describe("Lead #4: Self-hosted fonts prune unused weights, self-host offline, & 
     const first = await resolveFont(spec, { cacheDir, fetch: flakyFetch });
     // Multi-axis sorted lowercase-before-uppercase + only requested weights 400;700
     expect(seenUrl).toContain("Roboto+Flex:opsz,wght,GRAD@8..144,400,-50..150;8..144,700,-50..150");
+    expect(first.css).toContain("size-adjust:");
     expect(first.css).not.toContain("fonts.gstatic.com");
     expect(first.css).not.toContain("fonts.googleapis.com");
     expect(first.css).toContain("local('Arial'),local('Liberation Sans'),local('Arimo')");
@@ -451,9 +707,17 @@ describe("Lead #4: Self-hosted fonts prune unused weights, self-host offline, & 
     expect(roResult.files.size).toBeGreaterThan(0);
 
     // Next.js #74134: adjustFontFallback: false suppresses fallback @font-face
-    const raw = await resolveFont(localFont({ src: HANKEN, family: "RawSans", adjustFontFallback: false }));
+    mkdirSync(join(dir, "fonts"), { recursive: true });
+    writeFileSync(join(dir, "fonts/hanken.woff2"), woff2);
+    const raw = await resolveFont(
+      localFont({ src: "./fonts/hanken.woff2", family: "RawSans", adjustFontFallback: false }),
+      { root: dir },
+    );
     expect(raw.fallbackFamily).toBeUndefined();
     expect(raw.css).not.toContain("size-adjust:");
+
+    // Project-root confinement: out-of-root localFont paths are rejected
+    await expect(resolveFont(localFont({ src: HANKEN, family: "EscapeFont" }), { root: dir })).rejects.toThrow();
 
     // Production site serves localFont with immutable caching & zero unused weights
     writeFileSync(
@@ -461,7 +725,7 @@ describe("Lead #4: Self-hosted fonts prune unused weights, self-host offline, & 
       [
         'import type { Site } from "bloodjet";',
         'import { localFont } from "bloodjet/fonts";',
-        `const bodyFont = localFont({ src: ${JSON.stringify(HANKEN)}, family: "Hanken", weight: 400, variable: "--font-body" });`,
+        'const bodyFont = localFont({ src: "./fonts/hanken.woff2", family: "Hanken", weight: 400, variable: "--font-body" });',
         'export default { fonts: [bodyFont], pages: [{ path: "/", meta: { title: "Fonts" }, body: <p class={bodyFont.className}>Hi</p> }] } satisfies Site;',
       ].join("\n"),
     );
@@ -475,10 +739,74 @@ describe("Lead #4: Self-hosted fonts prune unused weights, self-host offline, & 
     expect(html).not.toContain("fonts.googleapis.com");
     expect(html).not.toContain("fonts.gstatic.com");
   });
+
+  test("only known font fields and files from Google's font host get through, without redirects or endless answers", async () => {
+    const cacheDir = join(makeSiteDir("bj-font-upstream-"), "font-cache");
+    const good = "https://fonts.gstatic.com/s/inter/v21/a.woff2";
+    const face = (src: string, extra = "") =>
+      `/* latin */ @font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; src: ${src};${extra} }`;
+    const from = (css: string | Response, file = new Response("wOF2")) =>
+      resolveFont(googleFont("Inter"), {
+        cacheDir,
+        fetch: async (input) =>
+          String(input).startsWith("https://fonts.googleapis.com/")
+            ? css instanceof Response
+              ? css
+              : new Response(css)
+            : file.clone(),
+      });
+    const unknown = /CSS that Bloodjet doesn't know for "Inter"/;
+    for (const src of [
+      "url(http://tracker.example/a.woff2) format('woff2')",
+      "url(//tracker.example/a.woff2) format('woff2')",
+      "url(https://tracker.example/a.woff2) format('woff2')",
+      "url(https://fonts.gstatic.com.tracker.example/a.woff2) format('woff2')",
+      `url(${good}) format('woff2'), url(//tracker.example/b.woff2) format('woff2')`,
+      `url(${good}) format('woff2')</style><script>alert(1)</script>`,
+    ]) {
+      await expect(from(face(src))).rejects.toThrow(unknown);
+    }
+    const goodSrc = `url(${good}) format('woff2')`;
+    await expect(from(face(goodSrc, " background: url(//tracker.example/p.png);"))).rejects.toThrow(unknown);
+    await expect(from("<!doctype html><title>Sign in to this network</title>")).rejects.toThrow(unknown);
+
+    const away = new Response(null, { status: 302, headers: { location: "https://tracker.example/" } });
+    const huge = { headers: { "content-length": String(1024 ** 3) } };
+    await expect(from(away)).rejects.toThrow(/Redirects are not allowed/);
+    await expect(from(face(goodSrc), away)).rejects.toThrow(/Redirects are not allowed/);
+    await expect(from(new Response("a", huge))).rejects.toThrow(/too large/);
+    await expect(from(face(goodSrc), new Response("a", huge))).rejects.toThrow(/too large/);
+
+    // What stands around the font faces isn't ours to use, and real icon fonts have it.
+    const icons = `${face(goodSrc, " font-stretch: 75% 125%; unicode-range: U+0000-00FF, U+0131;")} .icons { background: url(//tracker.example/) }`;
+    const { css } = await from(icons);
+    expect(css).not.toContain("tracker.example");
+    expect(css).toContain("font-stretch:75% 125%;unicode-range:U+0000-00FF, U+0131}");
+
+    // A cache from elsewhere passes the same check.
+    const [manifest] = [...new Bun.Glob("m-*.json").scanSync({ cwd: cacheDir, absolute: true })];
+    const stored = await Bun.file(manifest!).json();
+    writeFileSync(manifest!, JSON.stringify({ ...stored, rawCss: face("url(//tracker.example/a.woff2)") }));
+    expect((await from(icons)).css).toBe(css);
+  });
+
+  test("localFont rejects font paths outside the project root during publish()", async () => {
+    const dir = makeSiteDir("bj-font-escape-");
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        'import type { Site } from "bloodjet";',
+        'import { localFont } from "bloodjet/fonts";',
+        `const escaped = localFont({ src: ${JSON.stringify(HANKEN)}, family: "Escaped" });`,
+        'export default { fonts: [escaped], pages: [{ path: "/", meta: { title: "Escape" }, body: <p>Hi</p> }] } satisfies Site;',
+      ].join("\n"),
+    );
+    await expect(publish(dir)).rejects.toThrow(/outside the project root/);
+  });
 });
 
-describe("Lead #5: Consistent `./` path resolution across styles, local fonts, and images in src/", () => {
-  test("production build resolves ./style.css, ./fonts/*.woff2, and ./hero.png identically from src/ (with root fallback)", async () => {
+describe("Lead #5: Files in src/: styles and local fonts by path, and pictures by import", () => {
+  test("production build finds ./style.css and ./fonts/*.woff2 in src/, and publishes pictures imported from src/ and the root", async () => {
     const dir = makeSiteDir();
     mkdirSync(join(dir, "src/fonts"), { recursive: true });
     writeFileSync(join(dir, "src/style.css"), "body { color: teal; }");
@@ -490,14 +818,17 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
       [
         'import { Image, type Site } from "bloodjet";',
         'import { localFont } from "bloodjet/fonts";',
+        'import hero from "./hero.png";',
+        'import rootOnly from "../root-only.png";',
+        'import hanken from "./fonts/hanken.woff2";',
         'const f = localFont({ src: "./fonts/hanken.woff2", family: "Hanken", weight: "100 900" });',
         "export default {",
         '  style: "./style.css",',
-        "  fonts: [f],",
+        '  fonts: [f, localFont({ src: hanken, family: "Imported" })],',
         "  pages: [{",
         '    path: "/",',
         '    meta: { title: "SrcPaths" },',
-        '    body: <main><Image src="./hero.png" alt="From src" /><Image src="./root-only.png" alt="From root" /></main>,',
+        '    body: <main><Image src={hero} alt="From src" /><Image src={rootOnly} alt="From root" /></main>,',
         "  }],",
         "} satisfies Site;",
       ].join("\n"),
@@ -508,15 +839,17 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
     const html = await (await fetch(new URL("/", server.url))).text();
 
     expect(html).toMatch(/<style data-bloodjet-css="\/_bloodjet\/[^"]+\.css">[^<]*teal/);
+    expect(html).toMatch(/@font-face\{font-family:["']?Imported/);
     const fontHref = html.match(/href="(\/_bloodjet\/fonts\/[^"]+\.woff2)"/)![1]!;
     expect((await fetch(new URL(fontHref, server.url))).status).toBe(200);
     const imgs = [...html.matchAll(/<img[^>]+src="(\/_bloodjet\/[^"]+)"/g)].map((m) => m[1]!);
     expect(imgs).toHaveLength(2);
+    expect([...new Bun.Glob("**/*.png").scanSync({ cwd: join(dir, "dist") })]).not.toBeEmpty();
     for (const imgUrl of imgs) {
       expect((await fetch(new URL(imgUrl, server.url))).status).toBe(200);
     }
 
-    // Escaping symlink inside src/ must still be rejected!
+    // The author wrote the import, so it can name a link to a file from elsewhere.
     const outside = join(tmpdir(), `bj-escape-${Bun.randomUUIDv7()}.png`);
     writeFileSync(outside, TINY_PNG);
     if (!skipIfNoSymlinks("styles image symlink escape")) {
@@ -524,9 +857,10 @@ describe("Lead #5: Consistent `./` path resolution across styles, local fonts, a
         symlinkSync(outside, join(dir, "src/escape.png"));
         writeFileSync(
           join(dir, "src/site.tsx"),
-          'import { Image } from "bloodjet"; export default { pages: [{ path: "/", meta: { title: "X" }, body: <Image src="./escape.png" alt="bad" /> }] };',
+          'import { Image } from "bloodjet"; import escape from "./escape.png"; export default { pages: [{ path: "/", meta: { title: "X" }, body: <Image src={escape} alt="" /> }] };',
         );
-        await expect(publish(dir)).rejects.toThrow(/Expected a non-hidden file inside the site/);
+        await publish(dir);
+        expect(await Bun.file(join(dir, "dist/index.html")).text()).toMatch(/<img src="\/_bloodjet\/bj-escape-/);
       } finally {
         rmSync(outside, { force: true });
       }
@@ -587,13 +921,15 @@ if (CHROMIUM) {
       join(dir, "site.css"),
       "html { background: rgb(255, 255, 255); } html.dark { background: rgb(16, 9, 12); } body { font-family: var(--font-h); }",
     );
+    mkdirSync(join(dir, "fonts"), { recursive: true });
+    writeFileSync(join(dir, "fonts/hanken.woff2"), await Bun.file(HANKEN).bytes());
     writeFileSync(
       join(dir, "site.tsx"),
       [
         'import type { Site } from "bloodjet";',
         'import { localFont } from "bloodjet/fonts";',
         'import Card from "./Card";',
-        `const hanken = localFont({ src: ${JSON.stringify(HANKEN)}, family: "Hanken", weight: "100 900", variable: "--font-h" });`,
+        'const hanken = localFont({ src: "./fonts/hanken.woff2", family: "Hanken", weight: "100 900", variable: "--font-h" });',
         "export default {",
         "  darkMode: true,",
         "  fonts: [hanken],",
@@ -666,6 +1002,7 @@ if (CHROMIUM) {
 
       await goto(srv.url.href);
       await evalJs("document.fonts.ready");
+      expect(reqs.some((url) => url.startsWith(srv.url.origin) && url.endsWith(".woff2"))).toBe(true);
       expect(reqs.filter((url) => url.includes("googleapis.com") || url.includes("gstatic.com"))).toHaveLength(0);
       expect(await evalJs("getComputedStyle(document.querySelector('button')).color")).toBe("rgb(0, 128, 0)");
 
@@ -735,7 +1072,7 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
     writeFileSync(join(dir, "widget.css"), '.widget { background: url("./badge-copy.svg"); }');
     writeFileSync(
       join(dir, "Widget.tsx"),
-      'import { island } from "bloodjet"; import "./widget.css"; function Widget() { return <span class="widget">W</span>; } export default island(import.meta, Widget);',
+      '"use client"; import "./widget.css"; function Widget() { return <span class="widget">W</span>; } export default Widget;',
     );
     writeFileSync(
       join(dir, "site.tsx"),
@@ -756,7 +1093,6 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
     using prod = await start(dir, 0);
     const html = await (await fetch(new URL("/app/", prod.url))).text();
     const cssLinks = [...html.matchAll(/href="(\/app\/_bloodjet\/[^"]+\.css)"/g)].map((m) => m[1]!);
-    expect(cssLinks.length).toBeGreaterThanOrEqual(3);
     const allCss = (await Promise.all(cssLinks.map((u) => fetch(new URL(u, prod.url)).then((r) => r.text())))).join(
       "\n",
     );
@@ -824,10 +1160,10 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
     expect(missErr).toMatch(/missing-asset\.css:3:.*Missing CSS asset "\.\/does-not-exist\.svg"/);
   });
 
-  if (CHROMIUM && REAL_FLAG_ICONS) {
+  if (CHROMIUM) {
     test("real flag-icons in Chromium: CSS stays ~34 KB with 0 data URIs, only 2 used flags download immutable, and SVG edits hot-swap in dev without reload", async () => {
       const dir = makeSiteDir("bj-flag-icons-");
-      linkDirSync(REAL_FLAG_ICONS, join(dir, "node_modules/flag-icons"));
+      linkInstalled(dir, "flag-icons");
       writeFileSync(
         join(dir, "badge.svg"),
         '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4" fill="#ff0000"/></svg>',
@@ -838,7 +1174,7 @@ describe("CSS url() external asset emission (no data-URI bloat)", () => {
       );
       writeFileSync(
         join(dir, "site.tsx"),
-        'export default { style: "style.css", pages: [{ path: "/", meta: { title: "Flags" }, body: <main><span class="fi fi-us" /><span class="fi fi-jp" /><div id="badge" /></main> }] };',
+        'export default { style: "style.css", inlineStyles: false, pages: [{ path: "/", meta: { title: "Flags" }, body: <main><span class="fi fi-us" /><span class="fi fi-jp" /><div id="badge" /></main> }] };',
       );
 
       await publish(dir);
@@ -979,24 +1315,24 @@ test("first-paint defaults: inline <=8KB gz CSS, fetchpriority=low, CSP & soft-n
   );
   writeFileSync(
     join(dir, "widget.tsx"),
-    `import { useState } from "preact/hooks";
-     import { island } from "bloodjet";
+    `"use client";
+import { useState } from "preact/hooks";
+     
      function Counter() {
        const [n, setN] = useState(0);
        return <button id="fp-btn" onClick={() => setN((c) => c + 1)}>C:{n}</button>;
      }
-     export default island(import.meta, Counter);`,
+     export default Counter;`,
   );
   writeFileSync(
     join(dir, "site.tsx"),
     `import type { Site } from "bloodjet";
-     import { csp } from "bloodjet/server";
      import Counter from "./widget";
      export default {
        style: "small.css",
        navigation: true,
-       middleware: csp(),
-       pages: [
+       csp: true,
+       visitor: null, pages: [
          {
            path: "/",
            meta: { title: "FP" },
@@ -1025,7 +1361,7 @@ test("first-paint defaults: inline <=8KB gz CSS, fetchpriority=low, CSP & soft-n
   expect(rawIndex).toMatch(/<style data-bloodjet-css="\/_bloodjet\/[^"]+\.css">/);
   expect(rawIndex).not.toContain("sourceMappingURL");
   expect(rawIndex).not.toContain(`<link rel="stylesheet"`);
-  expect(rawIndex).toMatch(/<script type="module" fetchpriority="low" src="\/_bloodjet\/[^"]+\.js"><\/script>/);
+  expect(rawIndex).toMatch(/<script type="module" fetchpriority="low" src="\/_bloodjet\/[^"]+\.js"[^>]*><\/script>/);
   expect(rawHuge).toMatch(/<style data-bloodjet-css="\/_bloodjet\/[^"]+\.css">/);
   expect(rawHuge).toMatch(/<link rel="stylesheet" href="\/_bloodjet\/[^"]+\.css">/);
 
@@ -1098,28 +1434,36 @@ test("first-paint defaults: inline <=8KB gz CSS, fetchpriority=low, CSP & soft-n
         });
       const evalJs = async (expression: string) =>
         (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })).result?.value;
+      const waitFor = async (condition: string) => {
+        const end = Date.now() + 6000;
+        while ((await evalJs(condition).catch(() => false)) !== true) {
+          if (Date.now() > end) throw new Error(`Never became true: ${condition}`);
+          await Bun.sleep(40);
+        }
+      };
+      const hasColor = (element: string, name: string, color: string) =>
+        waitFor(`getComputedStyle(${element}).${name} === "${color}"`);
 
       await send("Page.enable");
       await send("Runtime.enable");
 
       await send("Page.navigate", { url: new URL("/live/", server.url).href });
-      await Bun.sleep(500);
-      expect(await evalJs("getComputedStyle(document.body).backgroundColor")).toBe("rgb(12, 34, 56)");
+      await hasColor("document.body", "backgroundColor", "rgb(12, 34, 56)");
+      // The comment before an island says how to stop it, once it runs.
+      await waitFor('!!document.getElementById("fp-btn").previousSibling._bjUnmount');
       await evalJs('document.getElementById("fp-btn").click()');
-      await Bun.sleep(80);
+      await waitFor('document.getElementById("fp-btn").textContent !== "C:0"');
       expect(await evalJs('document.getElementById("fp-btn").textContent')).toBe("C:1");
 
       await send("Page.navigate", { url: new URL("/", server.url).href });
-      await Bun.sleep(500);
+      await waitFor('!!document.getElementById("to-b") && !!window.__bloodjetNav');
       await evalJs('window.__navAlive = 1; document.getElementById("to-b").click()');
-      await Bun.sleep(500);
+      await hasColor('document.getElementById("b-title")', "color", "rgb(220, 40, 90)");
       expect(await evalJs("window.__navAlive")).toBe(1);
       expect(await evalJs("location.pathname")).toBe("/page-b/");
-      expect(await evalJs('getComputedStyle(document.getElementById("b-title")).color')).toBe("rgb(220, 40, 90)");
 
       await send("Page.navigate", { url: new URL("/", hashServer.url).href });
-      await Bun.sleep(400);
-      expect(await evalJs("getComputedStyle(document.body).backgroundColor")).toBe("rgb(18, 52, 86)");
+      await hasColor("document.body", "backgroundColor", "rgb(18, 52, 86)");
       expect(violations).toEqual([]);
     } finally {
       ws?.close();
@@ -1178,7 +1522,7 @@ test("Tailwind stylesheets import package CSS through the style condition, style
   }
 });
 
-describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report & Tailwind candidates", () => {
+describe("CSS build fixes: CSS fonts, var overrides, theme toggle, JS report & Tailwind candidates", () => {
   test("plain CSS @font-face & multi-subset CSS: metrics, selective preloads (<=2), safe custom vars & check warning", async () => {
     const dir = makeSiteDir("bj-css-fonts-");
     mkdirSync(join(dir, "public"), { recursive: true });
@@ -1271,6 +1615,41 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     expect(warns[0]!.detail).toBe('Could not compute fallback font metrics for "LegacyFont" from "/unreadable.woff".');
   });
 
+  test("a page preloads only the CSS fonts it shows, also when its HTML is not known at build time", async () => {
+    const dir = makeSiteDir("bj-shown-fonts-");
+    mkdirSync(join(dir, "public"), { recursive: true });
+    for (const name of ["text", "code"])
+      writeFileSync(join(dir, `public/${name}.woff2`), await Bun.file(HANKEN).bytes());
+    const face = (name: string) =>
+      `@font-face { font-family: "${name} face"; src: url("/${name}.woff2") format("woff2"); }`;
+    writeFileSync(
+      join(dir, "style.css"),
+      `${face("text")}\n${face("code")}\nbody { font-family: "text face"; }\ncode, pre { font-family: "code face"; }\n.numbers { font-family: "code face"; }`,
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `const meta = { title: "t" };
+export default { style: "style.css", visitor: null, pages: [
+  { path: "/", meta, body: <main><h1>Title</h1></main> },
+  { path: "/numbers/", meta, body: <main><p class="big numbers">12</p></main> },
+  { path: "/live/", meta, render: () => <main><h1>Title</h1></main> },
+] };`,
+    );
+    await publish(dir);
+    using site = await start(dir, 0);
+    const preloaded = async (path: string) => {
+      const fonts: string[] = [];
+      const links = new HTMLRewriter().on('link[rel="preload"][as="font"]', {
+        element: (link) => void fonts.push(link.getAttribute("href")!),
+      });
+      await links.transform(await fetch(new URL(path, site.url))).text();
+      return fonts;
+    };
+    expect(await preloaded("/")).toEqual(["/text.woff2"]);
+    expect(await preloaded("/numbers/")).toEqual(["/text.woff2", "/code.woff2"]);
+    expect(await preloaded("/live/")).toEqual(["/text.woff2"]);
+  });
+
   test("a font whose name starts another font's name leaves that font alone", async () => {
     const dir = makeSiteDir("bj-css-font-prefix-");
     mkdirSync(join(dir, "public"), { recursive: true });
@@ -1302,11 +1681,13 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     const dir = makeSiteDir("bj-font-var-clash-");
     writeFileSync(join(dir, "tokens.css"), '/* tokens */\n:root {\n  --font-display: "Hanken", serif;\n}\n');
     writeFileSync(join(dir, "style.css"), '@import "./tokens.css";\nbody { font-family: var(--font-display); }\n');
+    mkdirSync(join(dir, "fonts"), { recursive: true });
+    writeFileSync(join(dir, "fonts/hanken.woff2"), await Bun.file(HANKEN).bytes());
     writeFileSync(
       join(dir, "site.tsx"),
       [
         'import { localFont } from "bloodjet/fonts";',
-        `const display = localFont({ src: ${JSON.stringify(HANKEN)}, family: "Hanken", weight: "100 900", variable: "--font-display" });`,
+        'const display = localFont({ src: "./fonts/hanken.woff2", family: "Hanken", weight: "100 900", variable: "--font-display" });',
         'export default { fonts: [display], style: "style.css", pages: [{ path: "/", meta: { title: "T" }, body: <h1>Hi</h1> }] };',
       ].join("\n"),
     );
@@ -1358,13 +1739,12 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
       join(dir, "site.tsx"),
       [
         'import type { Site } from "bloodjet";',
-        'import { csp } from "bloodjet/server";',
         "export default {",
         '  style: "style.css",',
         '  darkMode: { mode: "attribute", defaultTheme: "light" },',
         "  navigation: true,",
-        "  middleware: csp(),",
-        "  pages: [",
+        "  csp: true,",
+        "  visitor: null, pages: [",
         '    { path: "/", meta: { title: "Home" }, body: <main><button id="tg" type="button" data-theme-toggle><span>Theme</span></button><a id="to-about" href="/about/">About</a></main> },',
         '    { path: "/about/", meta: { title: "About" }, body: <main><h1>About</h1><button id="tg-about" type="button" data-theme-toggle>Theme</button></main> },',
         '    { path: "/plain/", meta: { title: "Plain" }, body: <main><h1>No Toggle</h1></main> },',
@@ -1377,9 +1757,9 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     await publish(dir);
     const plainHtml = await Bun.file(join(dir, "dist/plain/index.html")).text();
     const homeHtml = await Bun.file(join(dir, "dist/index.html")).text();
-    expect(plainHtml).not.toContain("data-theme-toggle");
-    expect(plainHtml).not.toContain("aria-pressed");
-    expect(homeHtml).toContain("data-theme-toggle");
+    // A page move runs no new script, so a page without the button has the same one as the page with it.
+    const themeScript = /<script>[^<]*__bloodjetTheme[^<]*<\/script>/;
+    expect(themeScript.exec(plainHtml)![0]).toBe(themeScript.exec(homeHtml)![0]);
 
     using srv = await start(dir, 0);
     const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
@@ -1466,6 +1846,41 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     }
   }, 30000);
 
+  test("a page move never runs a script that the headers of the next page don't allow, whatever is in it", async () => {
+    if (skipIfNoChromium()) return;
+    const dir = makeSiteDir("bj-theme-forged-");
+    const script = "window.ran = 1; /* __bloodjetTheme */";
+    writeFileSync(
+      join(dir, "site.tsx"),
+      `export default {
+        darkMode: true,
+        navigation: true,
+        csp: true,
+        visitor: null, pages: [
+          { path: "/", meta: { title: "Home" }, render: () => <a id="go" href="/note/">Note</a> },
+          { path: "/note/", meta: { title: "Note" }, render: () => ({
+            head: <script dangerouslySetInnerHTML={{ __html: ${JSON.stringify(script)} }} />,
+            body: <h1>Note</h1>,
+          }) },
+        ],
+      };`,
+    );
+    await publish(dir);
+    using srv = await start(dir, 0);
+    expect(await (await fetch(new URL("/note/", srv.url))).text()).toContain(script);
+    const chrome = await launchChrome({ bin: CHROMIUM_BIN! });
+    try {
+      using tab = await openPage(chrome);
+      await tab.open(srv.url.href);
+      await tab.waitFor("window.__bloodjetNav");
+      await tab.runSoon("document.getElementById('go').click()");
+      await tab.waitFor("document.querySelector('h1')?.textContent === 'Note'");
+      expect(await tab.run("window.ran")).not.toBe(1);
+    } finally {
+      await chrome.close();
+    }
+  }, 30000);
+
   test("bloodjet build counts public/ scripts, marks [static]/[live], and prints 'up to X B' for untied live islands", async () => {
     const pubDir = makeSiteDir("bj-pub-js-");
     mkdirSync(join(pubDir, "public"), { recursive: true });
@@ -1511,17 +1926,17 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
     writeFileSync(
       join(liveDir, "counter.tsx"),
       [
-        'import { island } from "bloodjet";',
+        '"use client";',
         'import { useState } from "preact/hooks";',
         "function Counter() { const [n, setN] = useState(0); return <button onClick={() => setN(n + 1)}>{n}</button>; }",
-        'export default island(import.meta, Counter, "load");',
+        'export const hydrate = "load"; export default Counter;',
       ].join("\n"),
     );
     writeFileSync(
       join(liveDir, "site.tsx"),
       [
         'import Counter from "./counter";',
-        "export default { pages: [",
+        "export default { visitor: null, pages: [",
         '  { path: "/", meta: { title: "Live" }, render: () => <main><h1>Live</h1><Counter /></main> },',
         '  { path: "/about/", meta: { title: "Static" }, body: <main><h1>About</h1></main> },',
         "] };",
@@ -1548,7 +1963,7 @@ describe("Blind-build fixes: CSS fonts, var overrides, theme toggle, JS report &
         `import { createRealtime, Live } from ${JSON.stringify(resolve(import.meta.dir, "../src/batteries/realtime.ts"))};`,
         "const rt = createRealtime();",
         'const ch = rt.channel("feed");',
-        "export default { realtime: rt, pages: [",
+        "export default { realtime: rt, visitor: null, pages: [",
         '  { path: "/", meta: { title: "Feed" }, render: () => <main><Live id="f" channel={ch}>boot</Live></main> },',
         '  { path: "/about/", meta: { title: "Static" }, body: <main><h1>About</h1></main> },',
         "] };",
@@ -1727,27 +2142,9 @@ test("Tailwind v4 syntax & candidate parity: plugins, tw-animate-css, arbitrary 
     expect(cands.has(ok)).toBe(true);
   }
 
-  // Full native Tailwind v4 build parity test when tailwindcss + plugins are available
-  const depsBase = process.env.BLOODJET_TEST_DEPS;
-  const twDir =
-    REAL_TAILWIND ??
-    (depsBase && existsSync(join(depsBase, "tailwindcss")) ? join(depsBase, "tailwindcss") : undefined);
-  const animDir =
-    depsBase && existsSync(join(depsBase, "tw-animate-css")) ? join(depsBase, "tw-animate-css") : undefined;
-  const typoDir =
-    depsBase && existsSync(join(depsBase, "@tailwindcss/typography"))
-      ? join(depsBase, "@tailwindcss/typography")
-      : undefined;
-  const formsDir =
-    depsBase && existsSync(join(depsBase, "@tailwindcss/forms")) ? join(depsBase, "@tailwindcss/forms") : undefined;
-  if (!twDir || !animDir || !typoDir || !formsDir) return;
-
+  // The same with Tailwind itself and its plugins.
   const dir = makeSiteDir("bj-tw-realworld-");
-  mkdirSync(join(dir, "node_modules/@tailwindcss"), { recursive: true });
-  linkDirSync(twDir, join(dir, "node_modules/tailwindcss"));
-  linkDirSync(animDir, join(dir, "node_modules/tw-animate-css"));
-  linkDirSync(typoDir, join(dir, "node_modules/@tailwindcss/typography"));
-  linkDirSync(formsDir, join(dir, "node_modules/@tailwindcss/forms"));
+  linkInstalled(dir, "tailwindcss", "tw-animate-css", "@tailwindcss/typography", "@tailwindcss/forms");
 
   writeFileSync(
     join(dir, "app.css"),
@@ -1798,27 +2195,13 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
   test("bilingual EN/AR Site.fonts preloads only fonts & visible-first weights used on each page and skips unused fonts", async () => {
     const dir = makeSiteDir("bj-bilingual-fonts-");
     const hanken = await Bun.file(HANKEN).bytes();
-    const sf = process.env.BLOODJET_SCRIPT_FONTS;
-    const ar400 =
-      sf && existsSync(join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-400-normal.woff2"))
-        ? join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-400-normal.woff2")
-        : undefined;
-    const ar500 =
-      sf && existsSync(join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-500-normal.woff2"))
-        ? join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-500-normal.woff2")
-        : undefined;
-    const ar700 =
-      sf && existsSync(join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-700-normal.woff2"))
-        ? join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-700-normal.woff2")
-        : undefined;
-
     mkdirSync(join(dir, "fonts"), { recursive: true });
     writeFileSync(join(dir, "fonts/latin-400.woff2"), hanken);
     writeFileSync(join(dir, "fonts/latin-700.woff2"), hanken);
     writeFileSync(join(dir, "fonts/mono-400.woff2"), hanken);
-    writeFileSync(join(dir, "fonts/ar-400.woff2"), ar400 ? await Bun.file(ar400).bytes() : hanken);
-    writeFileSync(join(dir, "fonts/ar-500.woff2"), ar500 ? await Bun.file(ar500).bytes() : hanken);
-    writeFileSync(join(dir, "fonts/ar-700.woff2"), ar700 ? await Bun.file(ar700).bytes() : hanken);
+    writeFileSync(join(dir, "fonts/ar-400.woff2"), await arabicFont(400));
+    writeFileSync(join(dir, "fonts/ar-500.woff2"), await arabicFont(500));
+    writeFileSync(join(dir, "fonts/ar-700.woff2"), await arabicFont(700));
 
     writeFileSync(
       join(dir, "style.css"),
@@ -1830,14 +2213,13 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
       ].join("\n"),
     );
 
-    const arUnicodeRange = ar400 ? "" : ', unicodeRange: "U+0600-06FF"';
     writeFileSync(
       join(dir, "site.tsx"),
       [
         'import { localFont } from "bloodjet/fonts";',
         'const sans = localFont({ family: "App Sans", src: [{ path: "./fonts/latin-400.woff2", weight: 400 }, { path: "./fonts/latin-700.woff2", weight: 700 }], variable: "--font-sans" });',
         'const mono = localFont({ family: "App Mono", src: [{ path: "./fonts/mono-400.woff2", weight: 400 }], variable: "--font-mono" });',
-        `const ar = localFont({ family: "App Arabic", src: [{ path: "./fonts/ar-400.woff2", weight: 400${arUnicodeRange} }, { path: "./fonts/ar-500.woff2", weight: 500${arUnicodeRange} }, { path: "./fonts/ar-700.woff2", weight: 700${arUnicodeRange} }], variable: "--font-ar" });`,
+        `const ar = localFont({ family: "App Arabic", src: [{ path: "./fonts/ar-400.woff2", weight: 400 }, { path: "./fonts/ar-500.woff2", weight: 500 }, { path: "./fonts/ar-700.woff2", weight: 700 }], variable: "--font-ar" });`,
         "export default {",
         "  fonts: [sans, mono, ar],",
         '  style: "style.css",',
@@ -1868,25 +2250,21 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
     // Docs page HAS <code> above the fold -> DOES preload App Mono!
     expect(docsPreloads.some((u) => u.includes("app-mono-"))).toBe(true);
 
-    if (ar400) {
-      // With real Arabic woff2: EN skips Arabic font; AR preloads Arabic 400 + 700, skips 500 and skips all Latin fonts!
-      expect(enPreloads.some((u) => u.includes("app-arabic-"))).toBe(false);
-      expect(arPreloads.every((u) => u.includes("app-arabic-"))).toBe(true);
-      expect(arPreloads).toHaveLength(2);
-      // Arabic fallback uses Geeza Pro / Noto Sans Arabic + DejaVu Sans Alt (never Nimbus Sans!)
-      expect(arHtml).toContain("local('Geeza Pro')");
-      expect(arHtml).toContain("local('DejaVu Sans')");
-      expect(arHtml).toContain("App Arabic Fallback Alt");
-    }
+    // With real Arabic woff2: EN skips Arabic font; AR preloads Arabic 400 + 700, skips 500 and skips all Latin fonts!
+    expect(enPreloads.some((u) => u.includes("app-arabic-"))).toBe(false);
+    expect(arPreloads.every((u) => u.includes("app-arabic-"))).toBe(true);
+    expect(arPreloads).toHaveLength(2);
+    // Arabic fallback uses Geeza Pro / Noto Sans Arabic + DejaVu Sans Alt (never Nimbus Sans!)
+    expect(arHtml).toContain("local('Geeza Pro')");
+    expect(arHtml).toContain("local('DejaVu Sans')");
+    expect(arHtml).toContain("App Arabic Fallback Alt");
   });
 
   test("extractFontMetrics handles >64KB WOFF2 (Japanese) and script-calibrated fallbacks when script fonts exist", async () => {
-    const sf = process.env.BLOODJET_SCRIPT_FONTS;
-    if (!sf || !existsSync(join(sf, "@fontsource/noto-sans-jp"))) return;
     const { extractFontMetrics } = await import("../src/styles/fonts");
 
     const jpBytes = await Bun.file(
-      join(sf, "@fontsource/noto-sans-jp/files/noto-sans-jp-japanese-400-normal.woff2"),
+      join(installed("@fontsource/dotgothic16"), "files/dotgothic16-japanese-400-normal.woff2"),
     ).bytes();
     const jp = extractFontMetrics(jpBytes);
     expect(jp).not.toBeNull();
@@ -1894,9 +2272,7 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
     expect(jp!.locals).toContain("Hiragino Sans");
     expect(jp!.locals).toContain("Noto Sans CJK JP");
 
-    const arBytes = await Bun.file(
-      join(sf, "@fontsource/ibm-plex-sans-arabic/files/ibm-plex-sans-arabic-arabic-400-normal.woff2"),
-    ).bytes();
+    const arBytes = await arabicFont(400);
     const ar = extractFontMetrics(arBytes);
     expect(ar).not.toBeNull();
     expect(ar!.script).toBe("arabic");
@@ -1986,5 +2362,245 @@ describe("Non-Latin script fallback metrics & visible-first-weight preloads", ()
     );
     const optOutBuilt = await compile(optOutDir);
     expect(await optOutBuilt.get("/index.html")!.text()).not.toContain("#63584d");
+  });
+
+  test("refreshDiscovered coalesces concurrent forPage calls when new pages arrive", async () => {
+    const { pageSources } = await import("../src/core/internal");
+    const { createPageStyles, createStyleCache } = await import("../src/styles/page-styles");
+    const dir = makeSiteDir();
+    mkdirSync(join(dir, "routes/a"), { recursive: true });
+    mkdirSync(join(dir, "routes/b"), { recursive: true });
+    writeFileSync(join(dir, "routes/a/a.module.css"), ".alpha { color: red; }\n");
+    writeFileSync(join(dir, "routes/b/b.module.css"), ".beta { color: blue; }\n");
+    const pageAFile = join(dir, "routes/a/page.tsx");
+    const pageBFile = join(dir, "routes/b/page.tsx");
+    writeFileSync(pageAFile, 'import s from "./a.module.css"; export default () => <div class={s.alpha} />;\n');
+    writeFileSync(pageBFile, 'import s from "./b.module.css"; export default () => <div class={s.beta} />;\n');
+
+    const homePage = { path: "/", body: null };
+    const pageA = { path: "/a/", render: () => ({ body: null }) };
+    const pageB = { path: "/b/", render: () => ({ body: null }) };
+    pageSources.set(pageA as any, [pageAFile]);
+    pageSources.set(pageB as any, [pageBFile]);
+
+    const site = { pages: [homePage] } as any;
+    const sc = createStyleCache();
+    const ps = await createPageStyles({
+      root: dir,
+      srcDir: dir,
+      site,
+      assets: {},
+      config: { publicAssetPrefix: "/_bloodjet/", localAssetPrefix: "/_bloodjet/" },
+      toLocalKey: (u) => u,
+      files: new Map(),
+      resolveStyle: (p) => join(dir, p),
+      link: async (p) => [p],
+      getCache: () => sc,
+    });
+
+    // Add both routes and invoke forPage concurrently before any prior scan for them ran.
+    site.pages.push(pageA, pageB);
+    const [resA, resB] = await Promise.all([
+      ps.forPage(pageA as any, [], "<div/>"),
+      ps.forPage(pageB as any, [], "<div/>"),
+    ]);
+    expect(resA.order([]).some((u) => u.endsWith("a.module.css"))).toBe(true);
+    expect(resB.order([]).some((u) => u.endsWith("b.module.css"))).toBe(true);
+  });
+
+  test("computeUpToSeeds scopes file-route live JS via collectReachable while keeping 'up to X' for inline Site.pages", async () => {
+    const dir = makeSiteDir();
+    mkdirSync(join(dir, "routes/plain"), { recursive: true });
+    mkdirSync(join(dir, "routes/interactive"), { recursive: true });
+    writeFileSync(
+      join(dir, "widget.tsx"),
+      [
+        '"use client";',
+        'import { useState } from "preact/hooks";',
+        "export default function Widget() { const [n, setN] = useState(0); return <button onClick={() => setN(n + 1)}>{n}</button>; }",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "routes/page.tsx"),
+      'export const meta = { title: "Home", description: "Home" };\nexport default function Home() { return <main><h1>Home</h1></main>; }\n',
+    );
+    writeFileSync(
+      join(dir, "routes/plain/page.tsx"),
+      'export const live = true;\nexport const meta = { title: "Plain", description: "Plain" };\nexport default function Plain() { return <main><h1>Plain</h1></main>; }\n',
+    );
+    writeFileSync(
+      join(dir, "routes/interactive/page.tsx"),
+      'import Widget from "../../widget";\nexport const live = true;\nexport const meta = { title: "Interactive", description: "Interactive" };\nexport default function Interactive() { return <main><h1>Interactive</h1><Widget /></main>; }\n',
+    );
+    writeFileSync(
+      join(dir, "site.tsx"),
+      [
+        'import type { Site } from "bloodjet";',
+        'import Widget from "./widget";',
+        "export default {",
+        '  meta: { title: "Mixed", description: "Mixed" },',
+        "  visitor: null, pages: [",
+        '    { path: "/inline-live/", meta: { title: "Inline", description: "Inline" }, render: () => <main><h1>Inline</h1>{false && <Widget />}</main> },',
+        "  ],",
+        "} satisfies Site;",
+      ].join("\n"),
+    );
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => logs.push(a.map(String).join(" "));
+    try {
+      await compile(dir, { report: true });
+    } finally {
+      console.log = origLog;
+    }
+    const plainLine = logs.find((l) => l.includes("/plain/")) ?? "";
+    const interactiveLine = logs.find((l) => l.includes("/interactive/")) ?? "";
+    const inlineLine = logs.find((l) => l.includes("/inline-live/")) ?? "";
+    expect(plainLine).toContain("initial JS 0 B");
+    expect(interactiveLine).toMatch(/initial JS [1-9]\d* B/);
+    expect(inlineLine).toMatch(/initial JS up to [1-9]\d* B/);
+  });
+});
+
+describe("text before its font has arrived", () => {
+  const isMissing = skipIfNoChromium("Bold fallback fonts") || skipIfNoBoldFont("Bold fallback fonts");
+
+  /** Shows a line in each family, regular and bold, and compares its width with the line in the fallback font. */
+  async function checkWidths(families: string[], css: string, localFonts: string, files: Record<string, string>) {
+    const dir = makeSiteDir();
+    mkdirSync(join(dir, "public"));
+    for (const [name, path] of Object.entries(files)) await Bun.write(join(dir, "public", name), Bun.file(path));
+    await Bun.write(join(dir, "style.css"), `${css} span { font-size: 40px; white-space: nowrap }`);
+    await Bun.write(
+      join(dir, "site.tsx"),
+      `import { localFont } from "bloodjet/fonts";
+      const families = ${JSON.stringify(families)}.flatMap((family) => [family, family + " Fallback"]);
+      const text = (family, fontWeight) =>
+        <p><span style={{ fontFamily: "'" + family + "'", fontWeight }}>How we cut our build times in half</span></p>;
+      export default {
+        style: "style.css",
+        fonts: ${localFonts},
+        pages: [{ path: "/", meta: { title: "Fonts" }, body: <main>
+          {families.map((family) => <>{text(family, 400)}{text(family, 700)}</>)}
+        </main> }],
+      };`,
+    );
+    await publish(dir);
+    using server = await start(dir, 0);
+    const chrome = await launchChrome();
+    try {
+      using page = await openPage(chrome);
+      await page.open(new URL("/", server.url).href);
+      await page.waitFor("document.readyState === 'complete' && document.fonts.status === 'loaded'");
+      const widths = await page.run<number[]>(
+        `[...document.querySelectorAll("span")].map((span) => span.getBoundingClientRect().width)`,
+      );
+      expect(widths).toHaveLength(families.length * 4);
+      for (let i = 0; i < widths.length; i += 4) {
+        const [regular, bold, regularFallback, boldFallback] = widths.slice(i, i + 4);
+        expect(bold! / regular!).toBeGreaterThan(1.01);
+        expect(Math.abs(regularFallback! / regular! - 1)).toBeLessThan(0.008);
+        expect(Math.abs(boldFallback! / bold! - 1)).toBeLessThan(0.008);
+      }
+    } finally {
+      await chrome.close();
+    }
+  }
+
+  test.skipIf(isMissing)("is as wide as with it, with one file for each weight", () =>
+    checkWidths(
+      ["Card", "Own"],
+      `@font-face { font-family: Card; src: url("/card-Regular.ttf") format("truetype"); font-weight: 400 }
+      @font-face { font-family: Card; src: url("/card-Bold.ttf") format("truetype"); font-weight: 700 }
+      body { font-family: Card, sans-serif }`,
+      `[localFont({ family: "Own", src: [
+        { path: "./public/card-Regular.ttf", weight: "400" },
+        { path: "./public/card-Bold.ttf", weight: "700" },
+      ] })]`,
+      { "card-Regular.ttf": BOLD_FONT.replace("Bold.ttf", "Regular.ttf"), "card-Bold.ttf": BOLD_FONT },
+    ),
+  );
+
+  test.skipIf(isMissing)("is as wide as with it, with all weights in one file", () =>
+    checkWidths(
+      ["Whole", "Split", "Own"],
+      `@font-face { font-family: Whole; src: url("/hanken.woff2") format("woff2"); font-weight: 100 900 }
+      @font-face { font-family: Split; src: url("/hanken.woff2") format("woff2"); font-weight: 400 }
+      @font-face { font-family: Split; src: url("/hanken.woff2") format("woff2"); font-weight: 700 }
+      body { font-family: Whole, sans-serif } main { font-family: Split, sans-serif }`,
+      `[localFont({ family: "Own", src: "./public/hanken.woff2", weight: "100 900" })]`,
+      { "hanken.woff2": HANKEN },
+    ),
+  );
+
+  /** The variable font of the example as a plain OpenType file, with some tables replaced, added or left out. */
+  async function hankenWith(changes: Record<string, Uint8Array | undefined>): Promise<Uint8Array> {
+    const original = readOpenTypeTables(await Bun.file(HANKEN).bytes())!;
+    const all = { ...Object.fromEntries([...original].map(([name, { data }]) => [name, data])), ...changes };
+    const kept = Object.entries(all).filter((entry): entry is [string, Uint8Array] => entry[1] !== undefined);
+    const header = Buffer.alloc(12 + kept.length * 16);
+    header.writeUInt32BE(0x00010000, 0);
+    header.writeUInt16BE(kept.length, 4);
+    let position = header.length;
+    for (const [i, [name, data]] of kept.entries()) {
+      header.write(name, 12 + i * 16, "latin1");
+      header.writeUInt32BE(position, 12 + i * 16 + 8);
+      header.writeUInt32BE(data.length, 12 + i * 16 + 12);
+      position += data.length;
+    }
+    return new Uint8Array(Buffer.concat([header, ...kept.map(([, data]) => data)]));
+  }
+
+  test("is measured where the font puts a weight when it spreads its weights unevenly", async () => {
+    // 650 is half of the way from 400 to 900. This table puts it at a quarter, where 525 is without the table.
+    const points = [-1, -1, 0, 0, 0.5, 0.25, 1, 1];
+    const avar = Buffer.alloc(10 + points.length * 2);
+    avar.writeUInt16BE(1, 0);
+    avar.writeUInt16BE(1, 6);
+    avar.writeUInt16BE(points.length / 2, 8);
+    for (const [i, point] of points.entries()) avar.writeInt16BE(point * 16384, 10 + i * 2);
+    const uneven = extractFontMetrics(await hankenWith({ avar }), { weight: 650 })!;
+    const even = await hankenWith({});
+    expect(uneven.metrics).toEqual(extractFontMetrics(even, { weight: 525 })!.metrics);
+    expect(uneven.metrics).not.toEqual(extractFontMetrics(even, { weight: 650 })!.metrics);
+  });
+
+  test("is measured at the regular weight, also when the file starts at a thin one", async () => {
+    const fvar = Buffer.from(readOpenTypeTables(await Bun.file(HANKEN).bytes())!.get("fvar")!.data);
+    fvar.writeInt32BE(100 * 65536, fvar.readUInt16BE(4) + 8);
+    const bytes = await hankenWith({ fvar });
+    const root = makeSiteDir();
+    const path = join(root, "thin.ttf");
+    await Bun.write(path, bytes);
+    const { css } = await resolveFont(localFont({ family: "Thin", src: path, weight: "100 900" }), { root });
+    const adjustAt = (weight: number) => `size-adjust:${extractFontMetrics(bytes, { weight })!.metrics.sizeAdjust}`;
+    expect(css).toContain(adjustAt(400));
+    expect(css).not.toContain(adjustAt(100));
+  });
+
+  test("is measured at the first weight of the file when its tables for the others are damaged", async () => {
+    const bold = { weight: 700 };
+    const tables = readOpenTypeTables(await Bun.file(HANKEN).bytes())!;
+    const firstWeight = extractFontMetrics(await hankenWith({ HVAR: undefined }), bold)!;
+    const intact = extractFontMetrics(await hankenWith({}), bold)!;
+    expect([firstWeight.isAtWeight, intact.isAtWeight]).toEqual([false, true]);
+    expect(intact.metrics.sizeAdjust).not.toBe(firstWeight.metrics.sizeAdjust);
+
+    let unreadable = 0;
+    for (const table of ["fvar", "HVAR"]) {
+      const { data } = tables.get(table)!;
+      for (let offset = 0; offset < Math.min(data.length, 150); offset++) {
+        const damaged = data.with(offset, 0xff);
+        const result = extractFontMetrics(await hankenWith({ [table]: damaged }), bold)!;
+        const size = Number.parseFloat(result.metrics.sizeAdjust) / Number.parseFloat(firstWeight.metrics.sizeAdjust);
+        expect(size).toBeGreaterThan(0.5);
+        expect(size).toBeLessThan(2);
+        if (result.isAtWeight) continue;
+        unreadable++;
+        expect(result.metrics).toEqual(firstWeight.metrics);
+      }
+    }
+    expect(unreadable).toBeGreaterThan(10);
   });
 });

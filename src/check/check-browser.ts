@@ -1,20 +1,17 @@
-/** Real-browser site orchestration, template batching, finding deduplication, and screenshots. */
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { cpus } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { parseErrorLocation } from "../core/constants";
+import { PLAIN_FORM } from "../core/form-address";
+import { inferTextDir } from "../core/http-utils";
+import { isOwnPath } from "../core/redirect";
+import { isProjectDir, refuseReadFolder } from "../core/project-folders";
 import { onServerRenderIssue } from "../render/hook-guard";
 import { routePatternToRegex } from "../seo/structured-data";
 import { start } from "../server/serve";
 import { loadSite } from "../site/load";
-import {
-  type BrowserPageJob,
-  createBrowserWorker,
-  normalizeSelector,
-  type RawBrowserFinding,
-  RTL_RE,
-} from "./browser-worker";
+import { type BrowserPageJob, createBrowserWorker, normalizeSelector, type RawBrowserFinding } from "./browser-worker";
 import {
   type BrowserCheckSummary,
   type BrowserPageCoverage,
@@ -23,7 +20,6 @@ import {
   type CheckReport,
   compileToTempDist,
   ERROR_FILES,
-  isProjectDir,
   pagePathOf,
 } from "./shared";
 
@@ -129,30 +125,64 @@ async function discoverSitePages(
     for (const raw of [...new Bun.Glob("**/*.html").scanSync({ cwd: distDir })].sort()) {
       const rel = raw.replaceAll("\\", "/");
       const text = await Bun.file(join(distDir, rel)).text();
-      const htmlTag = text.match(/<html\b[^>]*>/i)?.[0] ?? "";
-      if (
-        /\bdir\s*=\s*["']?rtl/i.test(htmlTag) ||
-        RTL_RE.test(htmlTag.match(/\blang\s*=\s*["']([^"']+)/i)?.[1] ?? "")
-      ) {
-        siteHasRtl = true;
-      }
-      if (ERROR_FILES.has(rel)) continue;
+      const isError = ERROR_FILES.has(rel);
+      let hasForm = false,
+        hasDialog = false,
+        hasDetails = false;
+      let headerLen = 0,
+        footerLen = 0;
+      let inHeader = false,
+        inFooter = false;
+      const pageScripts: string[] = [];
+      new HTMLRewriter()
+        .on("html", {
+          element(el) {
+            if (/^rtl$/i.test(el.getAttribute("dir") ?? "") || inferTextDir(el.getAttribute("lang") ?? "") === "rtl") {
+              siteHasRtl = true;
+            }
+          },
+        })
+        .on("header,footer,script[src],form,dialog,details,a[href]", {
+          element(el) {
+            if (isError) return;
+            const tag = el.tagName;
+            if (tag === "header") {
+              inHeader = true;
+              el.onEndTag(() => {
+                inHeader = false;
+              });
+            } else if (tag === "footer") {
+              inFooter = true;
+              el.onEndTag(() => {
+                inFooter = false;
+              });
+            } else if (tag === "script") {
+              const src = el.getAttribute("src");
+              if (src) pageScripts.push(src);
+            } else if (tag === "form") hasForm = true;
+            else if (tag === "dialog") hasDialog = true;
+            else if (tag === "details") hasDetails = true;
+            else if (tag === "a") {
+              const href = (el.getAttribute("href") ?? "").split(/[?#]/, 1)[0];
+              if (isOwnPath(href) && !/\.[a-z0-9]{2,5}$/i.test(href)) links.add(href);
+            }
+          },
+        })
+        .onDocument({
+          text(chunk) {
+            if (inHeader) headerLen += chunk.text.length;
+            if (inFooter) footerLen += chunk.text.length;
+          },
+        })
+        .transform(text);
+      if (isError) continue;
       const page = pagePathOf(rel, trailingSlash);
       htmlFiles.set(page, rel);
-      const headerLen = text.match(/<header\b[^>]*>[\s\S]*?<\/header>/i)?.[0]?.length ?? 0;
-      const footerLen = text.match(/<footer\b[^>]*>[\s\S]*?<\/footer>/i)?.[0]?.length ?? 0;
-      const scripts = [...text.matchAll(/<script\b[^>]+src="([^"]+)"/gi)]
-        .map((match) => match[1])
-        .sort()
-        .join(",");
+      const scripts = pageScripts.sort().join(",");
       templateSigs.set(
         page,
-        `${page === "/" ? "/" : ""}|${headerLen}|${footerLen}|${scripts}|${/<form\b/i.test(text)}|${/<dialog\b/i.test(text)}|${/<details\b/i.test(text)}|${text.includes("<!--$i:")}|${text.includes("data-defer")}`,
+        `${page === "/" ? "/" : ""}|${headerLen}|${footerLen}|${scripts}|${hasForm}|${hasDialog}|${hasDetails}|${text.includes("<!--$i:")}|${text.includes("data-bj-late")}`,
       );
-      for (const match of text.matchAll(/<a[^>]+href="([^"]+)"/gi)) {
-        const href = match[1].split(/[?#]/, 1)[0];
-        if (href.startsWith("/") && !href.startsWith("//") && !/\.[a-z0-9]{2,5}$/i.test(href)) links.add(href);
-      }
     }
   }
 
@@ -282,7 +312,9 @@ function mergeBrowserFindings(
       finding.line = 1;
       finding.located = true;
       finding.detail = `Missing ${finding.element} (HTTP 404)`;
-      finding.fix = "Add public/favicon.ico or set meta.icons.";
+      finding.severity = "warning";
+      finding.fix =
+        'Every browser asks for an icon. Save one as public/favicon.ico, or name it in site.tsx: meta: { icons: { icon: "/icon.svg" } }.';
       if (!merged.has("favicon")) merged.set("favicon", finding);
       continue;
     }
@@ -365,6 +397,8 @@ async function finalizeBrowserFindings(root: string, merged: Map<string, RawBrow
 export async function auditSiteBrowser(targetDir: string, options: BrowserCheckOptions = {}): Promise<CheckReport> {
   const started = performance.now();
   const root = resolve(targetDir);
+  const shotsDir = options.shotsDir ?? join(root, ".bloodjet-cache", "check-shots");
+  refuseReadFolder("--shots-dir", shotsDir, root);
   let loaded = options.loaded;
   if (!loaded && isProjectDir(root)) loaded = await loadSite(root);
 
@@ -382,7 +416,8 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
   try {
     const discovered = await discoverSitePages(root, distDir, loaded, options.pages);
     const serverErrors = new Map<string, ServerErrorRecord>();
-    const onError = (err: unknown, path: string) => {
+    const rawFindings: RawBrowserFinding[] = [];
+    const onError = (err: unknown, path = "") => {
       if (serverErrors.has(path)) return;
       const msg = err instanceof Error ? err.message : String(err);
       const loc = parseErrorLocation(err instanceof Error ? (err.stack ?? msg) : msg);
@@ -394,27 +429,46 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       const fix = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed|Unable to connect/i.test(msg)
         ? "Start the upstream service or check its URL/env config, and handle connection errors."
         : "Fix the server error at the reported location.";
-      serverErrors.set(path, { msg, file, line: loc.line ?? 1, fix });
+      if (path) return void serverErrors.set(path, { msg, file, line: loc.line ?? 1, fix });
+      rawFindings.push({
+        kind: "uncaught-error",
+        severity: "error",
+        page: "/",
+        file: "index.html",
+        sourceFile: file,
+        line: loc.line ?? 1,
+        detail: `Nobody caught this error in the server code: ${msg.slice(0, 180)}`,
+        fix: "Catch it where it happens. In production the request that caused it may never get an answer.",
+        width: 1280,
+        state: "ssr",
+        element: "server",
+        located: true,
+      });
     };
 
     const appServer = options.baseUrl ? null : await start(root, 0, false, { ...(files ? { files } : {}), onError });
     const origin = options.baseUrl ? new URL(options.baseUrl).origin : `http://127.0.0.1:${appServer!.port}`;
-    const rawFindings: RawBrowserFinding[] = [];
     const coveragePages: Record<string, BrowserPageCoverage> = {};
 
+    const seenServerIssues = new Set<string>();
     onServerRenderIssue((kind, page, err) => {
+      const key = `${kind}\0${page}`;
+      if (seenServerIssues.has(key)) return;
+      seenServerIssues.add(key);
       rawFindings.push({
         kind,
-        severity: kind === "server-hook" ? "error" : "warning",
+        severity: kind === "server-hook" || kind === "plain-form" ? "error" : "warning",
         page,
         file: discovered.htmlFiles.get(page) ?? page.replace(/^\//, ""),
         sourceFile: discovered.srcMap.get(page) ?? discovered.defaultSrc,
         line: 1,
-        detail: err.message,
+        detail: kind === "plain-form" ? PLAIN_FORM.detail : err.message,
         fix:
           kind === "server-hook"
-            ? "Move client hooks to an island(import.meta, Component)."
-            : 'Add method="post" or use <Form>.',
+            ? 'Move client hooks to a file with "use client" at the top.'
+            : kind === "revalidate-with-defer"
+              ? "Use cached() inside <Defer> without page revalidate, or drop <Defer>."
+              : PLAIN_FORM.fix,
         width: 1280,
         state: "ssr",
         element: "server",
@@ -445,11 +499,10 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
     }
 
     const merged = mergeBrowserFindings(rawFindings, serverErrors, discovered.defaultSrc);
-    const shotsDir = options.shotsDir ?? join(root, ".bloodjet", "check-shots");
     const { issues, wroteShots } = await finalizeBrowserFindings(root, merged, shotsDir);
 
     return buildReport({
-      root: distDir,
+      root,
       pages: Object.keys(coveragePages).length,
       files: discovered.htmlFiles.size,
       issues,

@@ -1,5 +1,7 @@
 import { Fragment, options, type VNode } from "preact";
+import { isReadyHtml } from "../core/internal";
 import { describeInvalidObject, getTplNode } from "../core/jsx-runtime";
+import type { ForeignHtml } from "./foreign-html";
 export { describeInvalidObject };
 import { forbidden, notFound, unauthorized } from "../index";
 
@@ -16,6 +18,7 @@ export const VNODE_MASK = "__m";
 export const COMP_VNODE = "__v";
 export const COMP_DIRTY = "__d";
 const COMP_BITS = "__g";
+export const COMP_RENDER = "__bjRender";
 export const COMP_NEXT_STATE = "__s";
 export const COMP_CHILD_SUSPEND = "__c";
 const DIRTY_BIT = 1 << 3;
@@ -25,10 +28,8 @@ export const EMPTY_ARR: unknown[] = [];
 const RECOVERABLE_TYPE = Symbol.for("react.recoverable");
 export const ASYNC_FN_CTOR = (async () => {}).constructor;
 
-/** Internal sentinel thrown by renderServerSync when a tree hits async work. */
 export const ASYNC_BAIL = Symbol("bloodjet.asyncBail");
 
-/** True for HTTP control-flow values that must bypass ErrorBoundary and bubble to route handlers. */
 export function isControlFlow(value: unknown): boolean {
   return value === notFound || value === unauthorized || value === forbidden || value instanceof Response;
 }
@@ -62,14 +63,6 @@ export function setDirty(component: Record<string, unknown>) {
   }
 }
 
-function unsetDirty(component: Record<string, unknown>) {
-  if (component[COMP_BITS] !== undefined) {
-    component[COMP_BITS] = (component[COMP_BITS] as number) & ~DIRTY_BIT;
-  } else {
-    component[COMP_DIRTY] = false;
-  }
-}
-
 export function isDirty(component: Record<string, unknown>): boolean {
   if (component[COMP_BITS] !== undefined) {
     return ((component[COMP_BITS] as number) & DIRTY_BIT) !== 0;
@@ -93,10 +86,13 @@ export type CapturedHooks = {
   deferred?: Set<unknown>;
   done: boolean;
   bailOnAsync: boolean;
+  foreign?: ForeignHtml;
   path: number[];
+  /** This render's own copies of elements that an earlier render already used. */
+  reused?: Map<Record<string, unknown>, Record<string, unknown>>;
 };
 
-export function captureHooks(bailOnAsync: boolean): CapturedHooks {
+export function captureHooks(bailOnAsync: boolean, foreign?: ForeignHtml): CapturedHooks {
   const opts = options as Record<string, unknown>;
   return {
     beforeDiff: opts[OPT_DIFF] as CapturedHooks["beforeDiff"],
@@ -108,8 +104,25 @@ export function captureHooks(bailOnAsync: boolean): CapturedHooks {
     errorBoundaries: opts.errorBoundaries !== false,
     done: false,
     bailOnAsync,
+    foreign,
     path: [],
   };
+}
+
+/**
+ * An element made once, such as one at the top of a file, comes back in the render of every visitor. The first render
+ * leaves its component on it, with that visitor's state, so every later render works on a copy without one.
+ */
+export function ownElement(vnode: Record<string, unknown>, hooks: CapturedHooks): Record<string, unknown> {
+  const component = vnode[VNODE_COMPONENT] as Record<string, unknown> | null | undefined;
+  if (!component || component[COMP_RENDER] === hooks) return vnode;
+  const reused = (hooks.reused ??= new Map());
+  let own = reused.get(vnode);
+  if (!own) {
+    own = { ...vnode, [VNODE_COMPONENT]: null, _suspended: undefined };
+    reused.set(vnode, own);
+  }
+  return own;
 }
 
 function findMaskPrefix(node: Record<string, unknown> | undefined): string {
@@ -203,8 +216,7 @@ export function flattenTopLevelFragment(rendered: unknown): unknown {
     !getTplNode(rendered) &&
     (rendered as VNode).type === Fragment &&
     (rendered as VNode).key == null &&
-    ((rendered as VNode).props as Record<string, unknown>)?.tpl == null &&
-    !("UNSTABLE_comment" in ((rendered as VNode).props as Record<string, unknown>))
+    !isReadyHtml(((rendered as VNode).props as Record<string, unknown>)?.tpl)
   ) {
     return ((rendered as VNode).props as Record<string, unknown>).children;
   }
@@ -213,6 +225,7 @@ export function flattenTopLevelFragment(rendered: unknown): unknown {
 
 export function renderClassComponent(
   vnode: Record<string, unknown>,
+  props: Record<string, unknown>,
   cctx: unknown,
   hooks: CapturedHooks,
   globalContext: Record<string, unknown>,
@@ -230,11 +243,12 @@ export function renderClassComponent(
     component = vnode[VNODE_COMPONENT] as Record<string, unknown>;
     component.state = component[COMP_NEXT_STATE];
   } else {
-    component = new CompClass(vnode.props, cctx);
+    component = new CompClass(props, cctx);
+    component[COMP_RENDER] = hooks;
   }
   vnode[VNODE_COMPONENT] = component;
   component[COMP_VNODE] = vnode;
-  component.props = vnode.props;
+  component.props = props;
   component.context = cctx;
   component.__n = globalContext;
   setDirty(component);

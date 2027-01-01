@@ -15,14 +15,15 @@ afterEach(() => rm(root, { force: true, recursive: true }));
 test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, and isolates sessions with no server or dist/", async () => {
   await write(
     "counter.tsx",
-    `import { useId, useState } from "preact/hooks";
-    import { island } from "bloodjet";
+    `"use client";
+import { useId, useState } from "preact/hooks";
+    
     function Counter({ start = 0, label = "Count", at }: { start?: number; label?: string; at?: Date }) {
       const id = useId();
       const [n, setN] = useState(start);
       return <button id={id} type="button" onClick={() => setN(n + 1)}>{label}: {n}{at ? "@" + at.getUTCFullYear() : ""}</button>;
     }
-    export default island(import.meta, Counter);`,
+    export default Counter;`,
   );
   await write("enh.ts", "export default (el: HTMLElement, p: { tag: string }) => { el.dataset.tag = p.tag; };");
   await write(
@@ -70,7 +71,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
         if (path.startsWith("/account") && !user) return unauthorized;
         return next();
       },
-      pages: [
+      visitor: null, pages: [
         { path: "/", meta: { title: "Home" }, body: <main><h1>Notes App</h1><Counter start={2} label="Clicks" /></main> },
         { path: "/about/", meta: { title: "About" }, body: <main><h1>About Notes</h1></main> },
         { path: "/401", meta: { title: "Unauthorized" }, body: <main><h1>Please sign in</h1></main> },
@@ -152,9 +153,11 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
   expect(headRes.status).toBe(200);
   expect(await headRes.text()).toBe("");
 
-  expect((await app.get("//account/")).status).toBe(401);
-  expect((await app.get("/\\account/")).status).toBe(401);
-  expect((await app.get("\\account/")).status).toBe(401);
+  // A browser doesn't send the end of an address either.
+  expect((await app.get("/about/?a=1#team")).status).toBe(200);
+  expect((await app.get("//account/")).status).toBe(400);
+  expect((await app.get("/\\account/")).status).toBe(400);
+  expect((await app.get("\\account/")).status).toBe(400);
 
   const redir = await app.get("/old");
   expect(redir.status).toBe(301);
@@ -252,7 +255,7 @@ test("bloodjet/test requests pages, submits forms, calls endpoints, signs in, an
   expect(enhRendered.html).toContain("<span>beta</span>");
 
   const Plain = ({ x }: { x: string }) => x as any;
-  await expect(renderIsland(Plain, { x: "hi" })).rejects.toThrow(/island\(\) or enhance\(\)/);
+  await expect(renderIsland(Plain, { x: "hi" })).rejects.toThrow(/"use client" or enhance\(\)/);
 });
 
 test("RFC 6265 cookie jar: Path scoping, longest-path-first order, Secure gating, redirect Set-Cookie precedence, and special chars", async () => {
@@ -326,7 +329,7 @@ export const POST = async (r: Request) => new Response(await r.text(), { status:
     "/members.md",
     "/members",
     "/%6dembers/",
-    "//members/",
+    "/members//sub/",
     "/u/1/",
     "/u/1",
     "/u/a%2Fb/",
@@ -400,7 +403,7 @@ export const POST = async (r: Request) => new Response(await r.text(), { status:
       export default {
         origin: "https://example.com",
         meta: { title: "T", description: "d" },
-        middleware: { match: ["/members/*", "/api/private/*"], handle: auth },
+        middleware: { match: ["/members", "/api/private"], handle: auth },
         ${
           withRules
             ? `redirects: [{ from: "/old", to: "/posts/x/", status: 301 }],
@@ -408,7 +411,7 @@ export const POST = async (r: Request) => new Response(await r.text(), { status:
         headers: [{ match: "/*", set: { "X-A": "1" } }],`
             : ""
         }
-        pages: [
+        visitor: null, pages: [
           { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
           { path: "/members/", meta: { title: "M" }, body: <main>STATICSECRET</main> },
           { path: "/live/", body: null, render: ({ request: r }) => <main>{new URL(r.url).search}</main> },
@@ -427,7 +430,7 @@ export const POST = async (r: Request) => new Response(await r.text(), { status:
     const diffs: string[] = [];
     for (const p of paths) {
       for (const [label, baseInit] of probes) {
-        if (p === "//members/" && label === "GET auth") continue;
+        if (p === "/members//sub/" && label === "GET auth") continue;
         const hd = new Headers(baseInit.headers);
         if (!hd.has("accept-encoding")) hd.set("accept-encoding", "identity");
         const init = { ...baseInit, headers: hd, redirect: "manual" as const, decompress: false };
@@ -479,10 +482,10 @@ export const POST = async (r: Request) => new Response(await r.text(), { status:
       });
       return done.promise;
     };
-    expect(await rawStatus()).toBe(401);
-    expect((await app.session().get("//members/")).status).toBe(401);
-    expect(await rawStatus("s=1")).toBe(404);
-    expect((await app.session({ cookies: { s: "1" } }).get("//members/")).status).toBe(404);
+    expect(await rawStatus()).toBe(400);
+    expect((await app.session().get("//members/")).status).toBe(400);
+    expect(await rawStatus("s=1")).toBe(400);
+    expect((await app.session({ cookies: { s: "1" } }).get("//members/")).status).toBe(400);
   }
   expect(log).toHaveBeenCalled();
 });
@@ -518,11 +521,11 @@ test("createTestApp supports basePath, trailingSlash: false, automatic gzip nego
       "-e",
       `import { compile } from ${JSON.stringify(import.meta.dir + "/../src/build/build.tsx")};
        await compile(${JSON.stringify(root)});
-       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/server/test-helpers.ts"))));`,
+       console.log(JSON.stringify(Object.keys(require.cache).filter((k) => k.endsWith("src/build/build.tsx") || k.endsWith("src/server/test-helpers.ts")).map((k) => k.split("src/").pop())));`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
   const out = await new Response(proc.stdout).text();
   expect(await proc.exited).toBe(0);
-  expect(JSON.parse(out.trim())).toEqual([]);
+  expect(JSON.parse(out.trim())).toEqual(["build/build.tsx"]);
 });

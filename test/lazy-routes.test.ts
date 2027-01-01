@@ -1,4 +1,4 @@
-import { compile } from "../src/build/build";
+import { compile, createBuildCache, type LazyBuild } from "../src/build/build";
 import { compileFileRoutes } from "../src/routing/routes";
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -93,8 +93,8 @@ export default () => <h1>Page ${i}</h1>;\n`,
     // 2a. Bad export in unopened route
     wsMsgs.length = 0;
     writeFileSync(join(dir, "routes/p25/page.tsx"), `export const notDefault = 123;\n`);
-    const badExp = await waitWs((m) => typeof m.error === "string" && m.error.includes("export default or render"));
-    expect(badExp.error).toContain("routes/p25/page.tsx");
+    const badExp = await waitWs((m) => m.error?.text.includes("export default or render"));
+    expect(badExp.error.text).toContain("routes/p25/page.tsx");
     wsMsgs.length = 0;
     writeFileSync(join(dir, "routes/p25/page.tsx"), `export default () => <h1>Page 25 fixed</h1>;\n`);
     await waitWs((m) => m.id && !m.error);
@@ -106,8 +106,8 @@ export default () => <h1>Page ${i}</h1>;\n`,
       join(dir, "routes/p28/page.tsx"),
       `throw new Error("unopened-route-throw");\nexport default () => <h1/>;\n`,
     );
-    const threw = await waitWs((m) => typeof m.error === "string" && m.error.includes("unopened-route-throw"));
-    expect(threw.error).toContain("unopened-route-throw");
+    const threw = await waitWs((m) => m.error?.text.includes("unopened-route-throw"));
+    expect(threw.error.text).toContain("unopened-route-throw");
     wsMsgs.length = 0;
     writeFileSync(join(dir, "routes/p28/page.tsx"), `export default () => <h1>Page 28 ok</h1>;\n`);
     await waitWs((m) => m.id && !m.error);
@@ -117,8 +117,8 @@ export default () => <h1>Page ${i}</h1>;\n`,
     wsMsgs.length = 0;
     mkdirSync(join(dir, "routes/(grp)/p5"), { recursive: true });
     writeFileSync(join(dir, "routes/(grp)/p5/page.tsx"), `export default () => <h1>Dup</h1>;\n`);
-    const clash = await waitWs((m) => typeof m.error === "string" && m.error.includes("Clashing routes"));
-    expect(clash.error).toContain("/p5/");
+    const clash = await waitWs((m) => m.error?.text.includes("Clashing routes"));
+    expect(clash.error.text).toContain("/p5/");
     wsMsgs.length = 0;
     rmSync(join(dir, "routes/(grp)"), { recursive: true, force: true });
     await waitWs((m) => m.id && !m.error);
@@ -126,8 +126,8 @@ export default () => <h1>Page ${i}</h1>;\n`,
     // 2d. Unused route file (fail immediately in Phase 1!)
     wsMsgs.length = 0;
     writeFileSync(join(dir, "routes/stray.tsx"), `export default () => <h1>Stray</h1>;\n`);
-    const stray = await waitWs((m) => typeof m.error === "string" && /stray\.tsx/i.test(m.error));
-    expect(stray.error).toContain("stray.tsx");
+    const stray = await waitWs((m) => /stray\.tsx/i.test(m.error?.text));
+    expect(stray.error.text).toContain("stray.tsx");
     wsMsgs.length = 0;
     rmSync(join(dir, "routes/stray.tsx"));
     await waitWs((m) => m.id && !m.error);
@@ -163,7 +163,7 @@ test("lazy routes/: unloaded pages, API routes, dynamic/catch-all, nested layout
   sitemap: true,
   meta: { title: "All", description: "d" },
   middleware: {
-    match: ["/members", "/members/*"],
+    match: ["/members"],
     handle(req: Request, _ctx: any, next: () => Promise<Response>) {
       if (req.headers.get("x-auth") !== "ok") return new Response("Locked", { status: 401 });
       return next();
@@ -409,6 +409,7 @@ export default () => <h1>Page ${i}</h1>;\n`,
     expect(missing.status).toBe(404);
     expect(await missing.text()).toContain("Custom Missing");
     const loaded = (globalThis as Record<string, unknown>).__bj404Loaded as string[];
+    expect(loaded).toContain("p2");
     expect(loaded).not.toContain("p1");
     expect(loaded).not.toContain("p30");
     releaseBarrier();
@@ -453,6 +454,44 @@ test("lazy routes/: a sharing image with its own path opens before its page has 
     expect(card.headers.get("content-type")).toBe("image/png");
   } finally {
     await server.stop(true);
+    await rmSafe(dir);
+  }
+});
+
+test("lazy background finish syncs partial cache in O(N) rather than O(N^2)", async () => {
+  const dir = join(import.meta.dir, ".lazy-on-" + Bun.randomUUIDv7());
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "site.tsx"),
+    `export default {
+      pages: [
+        { path: "/", og: false, meta: { title: "Home" }, body: <main><h1>Home</h1></main> },
+        ...Array.from({ length: 120 }, (_, i) => ({
+          path: \`/p-\${i}/\`,
+          og: false,
+          meta: { title: \`Page \${i}\` },
+          body: <main><h1>Page {i}</h1></main>,
+        })),
+      ],
+    };`,
+  );
+  try {
+    const cache = createBuildCache();
+    let pageSets = 0;
+    const origSet = cache.pages.set.bind(cache.pages);
+    cache.pages.set = ((k: string, v: any) => {
+      pageSets++;
+      return origSet(k, v);
+    }) as typeof cache.pages.set;
+    const lazyOut: { value?: LazyBuild } = {};
+    await compile(dir, { cache, priorityPaths: new Set(["/"]), lazyOut });
+    expect(lazyOut.value).toBeDefined();
+    const ok = await lazyOut.value!.finish(() => false);
+    expect(ok).toBe(true);
+    expect(cache.pages.size).toBeGreaterThanOrEqual(121);
+    // O(N^2) called cache.pages.set ~7,300 times for 121 pages; O(N) stays linear (~125).
+    expect(pageSets).toBeLessThanOrEqual(300);
+  } finally {
     await rmSafe(dir);
   }
 });
