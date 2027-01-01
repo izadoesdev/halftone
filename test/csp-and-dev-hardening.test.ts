@@ -660,7 +660,11 @@ describe("Dev tools peer IP guard, error credential redaction, unified chunked b
         const page = await (await fetch(`${base}/ran/`)).text();
         return hooks.filter((hook) => !page.includes(hook));
       };
-      while ((await missing()).length) await Bun.sleep(5);
+      const started = performance.now();
+      for (let left = await missing(); left.length; left = await missing()) {
+        if (performance.now() - started > 15_000) throw new Error(`The site did not run ${left.join(" and ")}`);
+        await Bun.sleep(5);
+      }
     };
     const signedIn = await fetch(`${base}/role/owner/`);
     // The same cookie, so that without the mark one check would be for both.

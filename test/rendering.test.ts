@@ -1212,6 +1212,13 @@ import { useState } from "preact/hooks";
       await Bun.sleep(ms);
       return <div data-id={id} data-theme={theme}>GOT-{n}</div>;
     };
+    const second = Promise.withResolvers<void>();
+    const Meets = async ({ n }: { n: string }) => {
+      const id = useId();
+      if (n === "SECOND") second.resolve();
+      await second.promise;
+      return <div data-id={id}>GOT-{n}</div>;
+    };
     const Cookie = personal("async-cookie", ({ name }: { name: string }, { cookies }) => cookies.get(name) ?? "none");
     const AsyncWithPersonal = async () => {
       await Bun.sleep(25);
@@ -1248,7 +1255,7 @@ import { useState } from "preact/hooks";
         { path: "/defer/", meta: { title: "Defer" }, body: null, render: () => <main><Defer fallback="w">{async () => <Slow n="defer" />}</Defer></main> },
         { path: "/withdefer/", meta: { title: "WD" }, body: null, render: () => <main><Slow n="wd" /><Defer fallback="w">{async () => <b>x</b>}</Defer></main> },
         { path: "/defer-in-async/", meta: { title: "DIA" }, body: null, render: () => <main><AsyncWithDefer /></main> },
-        { path: "/parallel/", meta: { title: "Par" }, body: null, render: () => <main><Slow n="FIRST" ms={60} /><Slow n="SECOND" ms={60} /></main> },
+        { path: "/parallel/", meta: { title: "Par" }, body: null, render: () => <main><Meets n="FIRST" /><Meets n="SECOND" /></main> },
         {
           path: "/late-personal/",
           meta: { title: "LateP" },
@@ -1306,11 +1313,8 @@ import { useState } from "preact/hooks";
     expect(await res.text()).toContain(expected);
   }
 
-  // Parallel sibling loading: 2 x 60ms siblings must finish in < 110ms and keep doc order
-  const t0 = performance.now();
+  // Siblings load at the same time, or the first would wait for the second for ever, and keep their order.
   const parHtml = await (await get("/parallel/")).text();
-  const elapsed = performance.now() - t0;
-  expect(elapsed).toBeLessThan(110);
   expect(parHtml.indexOf("GOT-FIRST")).toBeGreaterThan(-1);
   expect(parHtml.indexOf("GOT-FIRST")).toBeLessThan(parHtml.indexOf("GOT-SECOND"));
   const ids = [...parHtml.matchAll(/data-id="([^"]+)"/g)].map((m) => m[1]);
