@@ -48,7 +48,9 @@ export function devSite(
   let ssrDirty = false;
   let closed = false;
   let buildSeq = 0;
-  let bgGen = 0;
+  /** Counts the reported edits. The pages nobody has open are only built while none came after the newest build. */
+  let reportedEdits = 0;
+  let builtEdits = 0;
   let current: Snapshot | undefined;
   let pending: Promise<Snapshot> | undefined;
   let isLoading = false;
@@ -230,6 +232,7 @@ export function devSite(
 
   async function refresh(isRequest: boolean, priorityPaths?: ReadonlySet<string>) {
     if (closed && current) return current;
+    const editsBefore = reportedEdits;
     let changed = watch.changes();
     if (failure) {
       if (!changed.size && !isRequest) throw failure.error;
@@ -259,7 +262,11 @@ export function devSite(
     const forceSsrFlush = isRequest && ssrDirty;
     // The open pages already have these edits, so they must not treat the server catching up as a new build.
     const catchUpId = valid && forceSsrFlush && !changed.size ? current?.id : undefined;
-    if (valid && current && !changed.size && !forceSsrFlush) return current;
+    if (valid && current && !changed.size && !forceSsrFlush) {
+      // The system can report one save twice, and the second time there is nothing to build.
+      builtEdits = editsBefore;
+      return current;
+    }
     const started = performance.now();
 
     buildSeq++;
@@ -341,11 +348,11 @@ export function devSite(
         };
         const lazy = lazyOut.value;
         if (lazy) {
-          const myBgGen = bgGen;
+          builtEdits = reportedEdits;
           attachLazyLifecycle(snap, pg, lazy, obs, loadedOut.value, {
             isClosed: () => closed,
             isSuperseded: () => mySeq !== buildSeq,
-            isBgCancelled: () => myBgGen !== bgGen,
+            isBgCancelled: () => builtEdits !== reportedEdits,
             isCurrent: () => snap.graph === current?.graph,
             onComplete: syncImportedDbs,
             onError: (err) => {
@@ -425,7 +432,7 @@ export function devSite(
     hasSilentFiles: () => watch.hasSilentFiles || isOverWatchLimit,
     touch: (path: string) => {
       const matched = watch.hint(resolve(root, path));
-      if (matched) bgGen++;
+      if (matched) reportedEdits++;
       return matched;
     },
     check,

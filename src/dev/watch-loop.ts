@@ -43,7 +43,9 @@ export function createWatchLoop(root: string, site: ReturnType<typeof devSite>, 
     clearTimeout(bgTimer);
     bgTimer = setTimeout(
       () => {
-        void complete().catch((error) => {
+        // A report of an edit ends the work at hand, also one that turns out to change nothing. Then it starts again.
+        const isDone = complete().then((done) => done || complete());
+        void isDone.catch((error) => {
           if (site.build() === buildId || !site.build()) {
             const message = errorMessage(error);
             if (message.here === status.here) return;

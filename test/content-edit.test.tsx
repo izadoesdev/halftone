@@ -764,3 +764,41 @@ test("real CLI bloodjet dev reloads .env (change, add, remove, $VAR, quotes, .en
     await rmSafe(d);
   }
 }, 25000);
+
+test("a save that is reported twice doesn't end the check of the pages nobody has open", async () => {
+  const dir = resolve(import.meta.dir, ".content-edit-twice-" + Bun.randomUUIDv7());
+  mkdirSync(dir, { recursive: true });
+  const write = (isBroken: boolean) =>
+    writeFileSync(
+      resolve(dir, "site.tsx"),
+      `const Closed = () => { if (${isBroken}) throw new Error("closed page broke"); return <p>Fine</p>; };
+      export default { visitor: null, pages: [
+        { path: "/", meta: { title: "Open" }, body: <p>Open</p> },
+        { path: "/closed/", meta: { title: "Closed" }, body: <Closed /> },
+      ] };`,
+    );
+  write(false);
+  const site = devSite(dir);
+  const open = new Set(["/"]);
+  try {
+    await site.load(open);
+    for (const isReportedDuringCheck of [false, true]) {
+      write(false);
+      site.touch("site.tsx");
+      await (await site.check(open)).complete?.();
+      write(true);
+      site.touch("site.tsx");
+      const built = await site.check(open);
+      const checked = isReportedDuringCheck ? built.complete!() : undefined;
+      site.touch("site.tsx");
+      // Until somebody has looked, this may be a new edit.
+      if (checked) expect(await checked).toBe(false);
+      const same = await site.check(open);
+      expect(same.id).toBe(built.id);
+      await expect(same.complete!()).rejects.toThrow("closed page broke");
+    }
+  } finally {
+    site.close();
+    await rmSafe(dir);
+  }
+});
