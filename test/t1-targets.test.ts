@@ -1539,7 +1539,8 @@ describe("any mix of settings, on every way to run a site", () => {
       const lines = [...report].map(([problem, request]) => `${request}: ${problem}`);
       expect(lines.join("\n"), `with ${[...on].join(", ")}`).toBe("");
     },
-    120_000,
+    // A server takes long to start on Windows, and this starts one for every way.
+    IS_WIN ? 300_000 : 120_000,
   );
 });
 

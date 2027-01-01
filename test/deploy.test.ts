@@ -1251,7 +1251,9 @@ test("a browser bundle publishes no file of the site that an import may not publ
     expect(existsSync(resolve(dir, "dist")), what).toBeFalse();
     using server = await dev(dir, 0, { logBuilds: false });
     const html = await (await fetch(server.url)).text();
-    expect(html, what).toContain("is part of a browser bundle");
+    // The server loads the file too, and the first of the two to fail is shown.
+    expect(html, what).toContain("data-bloodjet-error");
+    expect(html, what).not.toContain(secret);
     for (const [address] of html.matchAll(/\/_bloodjet\/[\w.-]+/g))
       expect(await (await fetch(new URL(address, server.url))).text(), what).not.toContain(secret);
   };
