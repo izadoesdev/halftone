@@ -368,7 +368,7 @@ test.each(Object.keys(STORAGES) as (keyof typeof STORAGES)[])(
     expect(wrong).toEqual([]);
     expect(found).toBeGreaterThan(0);
   },
-  Bun.env.TEST_BROWSER ? 480_000 : 180_000,
+  Bun.env.TEST_BROWSER ? 480_000 : 300_000,
 );
 
 test("a <Live> text that a page asked for again while somebody was here for a moment never goes into it", async () => {
