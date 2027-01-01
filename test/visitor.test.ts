@@ -1369,13 +1369,18 @@ export default {
     await tab.runFirst(`addEventListener("pageshow", () => (sessionStorage.pages = +(sessionStorage.pages ?? 0) + 1))`);
     await tab.open(new URL(path, site.url).href);
     await tab.waitFor(`document.querySelector("[data-live-id]") && document.readyState === "complete"`);
+    const loaded = performance.now();
     for (const [index, wait] of waits.entries()) {
       await Bun.sleep(wait);
       await other.run(`fetch("/api/sign?${index % 2 ? "" : "ann"}").then(() => {})`);
     }
+    // The page looks half a second later who is there. By then the connection of the guest can be answered, after 1.5
+    // seconds, and then ann gets a page of her own. A busy computer can be that slow.
+    const isBeforeConnection = performance.now() - loaded < 700;
     await tab.waitFor(isLive, 10);
     // A page that was nobody's is ann's now as it is.
-    if (waits.length === 1) expect([path, await tab.run<string>("sessionStorage.pages")]).toEqual([path, "1"]);
+    if (waits.length === 1 && isBeforeConnection)
+      expect([path, await tab.run<string>("sessionStorage.pages")]).toEqual([path, "1"]);
     // No page loads more often than somebody came or went, but for one that was asked for just before.
     expect(await tab.run<number>("+sessionStorage.pages")).toBeLessThanOrEqual(2 * waits.length);
   };
