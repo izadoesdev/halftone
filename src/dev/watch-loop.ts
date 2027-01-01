@@ -1,6 +1,6 @@
 import { watch, type FSWatcher } from "node:fs";
-import { resolve } from "node:path";
 import { fromElsewhere, runAsArrived } from "../core/elsewhere";
+import { resolve } from "../core/paths";
 import { sanitizeTerminalLine, writeOut } from "../core/terminal";
 import type { RealtimeServer } from "../index";
 import { resolvePushableHtml } from "./push-html";

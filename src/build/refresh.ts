@@ -1,5 +1,4 @@
 import { probeModuleExports } from "../core/project-state";
-import { dirname, relative, resolve } from "node:path";
 import {
   checkIncompatiblePackage,
   INCOMPATIBLE_SPECIFIER,
@@ -12,6 +11,7 @@ import { IS_DIST, fwPath, resolveDevBloodjetExport } from "../core/fw-path";
 
 import { hash } from "../core/cache";
 import { clientLoaderFor, importTypesIn } from "../core/client-boundary";
+import { dirname, relative, resolve, resolveModule, slash, toNative } from "../core/paths";
 import { collectReachable } from "../routing/route-scan";
 import { serverOnlyPlugin } from "../site/client-files";
 import {
@@ -20,7 +20,6 @@ import {
   isShared,
   loadHeldModule,
   printForPatch,
-  slash,
   type DevModules,
   type LoadedSource,
   type PatchedModule,
@@ -68,7 +67,7 @@ export async function refreshRuntime(root: string) {
       {
         name: "one-preact",
         setup(build) {
-          resolveBrowserPreact(build, (specifier) => Bun.resolveSync(specifier, root));
+          resolveBrowserPreact(build, (specifier) => resolveModule(specifier, root));
         },
       },
     ],
@@ -134,7 +133,6 @@ type RefreshBuild = {
  */
 export async function runRefreshBuild(build: RefreshBuild, isCheck = false): Promise<Bun.BuildOutput> {
   const { root, entry, source, assets, runtime, define, plugins, load } = build;
-  const entryNorm = slash(entry);
   const name = "[hash].[ext]";
   let isUnsure = false;
   const output = await Bun.build({
@@ -169,7 +167,7 @@ export async function runRefreshBuild(build: RefreshBuild, isCheck = false): Pro
           if (!IS_DIST) {
             build.onResolve({ filter: /^bloodjet(?:\/.*)?$/ }, ({ path }) => {
               const devTarget = resolveDevBloodjetExport(path);
-              return devTarget ? { path: devTarget } : undefined;
+              return devTarget ? { path: toNative(devTarget) } : undefined;
             });
           }
           build.onResolve({ filter: /^\/_bloodjet\/refresh-/ }, ({ path }) => ({ path, external: true }));
@@ -196,10 +194,10 @@ export async function runRefreshBuild(build: RefreshBuild, isCheck = false): Pro
             if (!shared) return;
             if (runtime.shared.includes(shared)) return { path: shared, namespace: "shared" };
             const mapped = path.startsWith("react-dom/server") ? "preact/compat/server.browser" : shared;
-            return { path: Bun.resolveSync(mapped, root) };
+            return { path: toNative(resolveModule(mapped, root)) };
           });
           build.onLoad({ filter: /.*/, namespace: "shared" }, async ({ path }) => {
-            const resolved = Bun.resolveSync(path, root);
+            const resolved = resolveModule(path, root);
             let names = sharedExportNames.get(resolved);
             if (!names) {
               names = await probeModuleExports(resolved);
@@ -221,8 +219,8 @@ export async function runRefreshBuild(build: RefreshBuild, isCheck = false): Pro
           });
           build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async ({ path }) => {
             const p = slash(path);
-            if (p === entryNorm || p.includes("/node_modules/")) return;
-            const text = assets[path] ?? assets[p] ?? (await Bun.file(path).text());
+            if (p === entry || p.includes("/node_modules/")) return;
+            const text = assets[p] ?? (await Bun.file(path).text());
             return isCheck ? { contents: text, loader: clientLoaderFor(p) } : load(p, text);
           });
         },
@@ -277,7 +275,7 @@ export async function refreshBundle(
       ? `C${id}`
       : `import(${JSON.stringify(path)}).then(m => m[${JSON.stringify(exportName ?? "default")}])`;
     const ver = mode === "enhance" ? `, version: ${versionsPlaceholder}[${id}]` : "";
-    const key = JSON.stringify(`${slash(relative(root, path))}:${exportName ?? "default"}`);
+    const key = JSON.stringify(`${relative(root, path)}:${exportName ?? "default"}`);
     return `{ mode: "${mode}"${ver}, key: ${key}, load: async () => ${load} }`;
   });
   const entries = [...clients, ...mergedRefs.values()].map(({ path }) => path);
@@ -297,7 +295,7 @@ export async function refreshBundle(
     load: (path, raw) => loadHeldModule(root, path, raw, types.get(path), runtime.url, modules),
   });
   if (!metafile) return none;
-  const inputs = new Set(Object.keys(metafile.inputs).map((name) => slash(resolve(name))));
+  const inputs = new Set(Object.keys(metafile.inputs).map((name) => resolve(name)));
   const versions = clients.some((c) => c.mode === "enhance")
     ? await enhanceVersions(clients, metafile, assets)
     : undefined;
@@ -346,7 +344,7 @@ export async function buildPatch(
     }
     const isPatched = (path: string) => (specifier: string) => {
       try {
-        return patched.has(slash(Bun.resolveSync(specifier, dirname(path))));
+        return patched.has(resolveModule(specifier, dirname(path)));
       } catch {
         return false;
       }
@@ -380,8 +378,7 @@ export async function buildPatch(
     queue = [...new Set(queue)];
     if (queue.length) continue;
     // An enhance() client is a plain function that has to be attached to its element again.
-    if (outputs.length > 1 || island.clients.some((c) => c.mode === "enhance" && patched.has(slash(resolve(c.path)))))
-      return undefined;
+    if (outputs.length > 1 || island.clients.some((c) => c.mode === "enhance" && patched.has(c.path))) return undefined;
     return {
       url: assetPrefix + file.path.slice(2),
       file,

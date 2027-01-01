@@ -2,7 +2,7 @@ import { timingSafeEqual } from "../core/crypto";
 import { parseSafeJson, readBoundedBody, validateStandardSchema, type StandardSchemaV1 } from "../core/http-body";
 import { NO_STORE, requirePositiveInt } from "../core/http-utils";
 import { logError } from "../core/log-error";
-import { resolve } from "node:path";
+import { resolve } from "../core/paths";
 import { toMarkdownPath } from "../routing/negotiate";
 import { checkOrigin, OWN_ORIGIN_CHECK } from "../routing/origin";
 import { normalizeNfc } from "../routing/route-match";
@@ -90,8 +90,7 @@ export function pageResources(options: {
     const twinPath = toMarkdownPath(cleanPath);
     if (twinPath.includes("..") || twinPath.includes("\\")) throw new Error(`Unsafe page path: "${p.path}"`);
     const filePath = resolve(dir, "." + twinPath);
-    if (!filePath.replaceAll("\\", "/").startsWith(dir.replaceAll("\\", "/") + "/"))
-      throw new Error(`Unsafe page path: "${p.path}"`);
+    if (!filePath.startsWith(dir + "/")) throw new Error(`Unsafe page path: "${p.path}"`);
     return defineResource({
       uri: options.origin ? new URL(cleanPath, options.origin).href : `bloodjet://page${cleanPath}`,
       name: p.name ?? cleanPath,

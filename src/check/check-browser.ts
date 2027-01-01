@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { cpus } from "node:os";
-import { join, relative, resolve } from "node:path";
 import { parseErrorLocation } from "../core/constants";
 import { PLAIN_FORM } from "../core/form-address";
 import { inferTextDir } from "../core/http-utils";
+import { join, relative, resolve, slash } from "../core/paths";
 import { isOwnPath } from "../core/redirect";
 import { isProjectDir, refuseReadFolder } from "../core/project-folders";
 import { onServerRenderIssue } from "../render/hook-guard";
@@ -73,8 +73,6 @@ interface DiscoveredSitePages {
 const MERGE_ACROSS_PAGES =
   /^(?:failed-request|oversized-image|horizontal-overflow|low-contrast|small-tap-target|text-clipped|focus-invisible|unexpected-movement)$/;
 
-const toPosixRel = (root: string, abs: string) => relative(root, abs).replaceAll("\\", "/");
-
 function compareFindings(a: CheckFinding, b: CheckFinding): number {
   return (
     a.sourceFile.localeCompare(b.sourceFile) ||
@@ -123,7 +121,7 @@ async function discoverSitePages(
 
   if (existsSync(distDir)) {
     for (const raw of [...new Bun.Glob("**/*.html").scanSync({ cwd: distDir })].sort()) {
-      const rel = raw.replaceAll("\\", "/");
+      const rel = slash(raw);
       const text = await Bun.file(join(distDir, rel)).text();
       const isError = ERROR_FILES.has(rel);
       let hasForm = false,
@@ -346,7 +344,7 @@ async function finalizeBrowserFindings(root: string, merged: Map<string, RawBrow
   const sources: SourceFileContent[] = merged.size
     ? await Promise.all(
         [...new Bun.Glob("**/*.{tsx,ts,jsx,js,css}").scanSync({ cwd: root })]
-          .map((rel) => rel.replaceAll("\\", "/"))
+          .map(slash)
           .filter((rel) => !/^(?:node_modules|dist|\.bloodjet|test|tests)\/|\.test\.|\.spec\.|\.d\.ts$/.test(rel))
           .slice(0, 60)
           .map(
@@ -380,7 +378,7 @@ async function finalizeBrowserFindings(root: string, merged: Map<string, RawBrow
         );
       const absShot = join(shotsDir, `${slug}.webp`);
       await Bun.write(absShot, Buffer.from(screenshotBase64, "base64"));
-      clean.shot = toPosixRel(root, absShot);
+      clean.shot = relative(root, absShot);
     }
     if (!located && clean.element) {
       const loc = locateSource(sources, clean.element, clean.sourceFile);
@@ -423,8 +421,8 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       const loc = parseErrorLocation(err instanceof Error ? (err.stack ?? msg) : msg);
       const file = loc.file
         ? loc.file.startsWith(root)
-          ? toPosixRel(root, loc.file)
-          : loc.file.replaceAll("\\", "/")
+          ? relative(root, loc.file)
+          : loc.file
         : (discovered.srcMap.get(path) ?? discovered.defaultSrc);
       const fix = /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed|Unable to connect/i.test(msg)
         ? "Start the upstream service or check its URL/env config, and handle connection errors."
@@ -507,7 +505,7 @@ export async function auditSiteBrowser(targetDir: string, options: BrowserCheckO
       files: discovered.htmlFiles.size,
       issues,
       started,
-      browser: { pages: coveragePages, ...(wroteShots ? { shotsDir: toPosixRel(root, shotsDir) } : {}) },
+      browser: { pages: coveragePages, ...(wroteShots ? { shotsDir: relative(root, shotsDir) } : {}) },
     });
   } finally {
     built?.cleanup();

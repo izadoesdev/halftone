@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join } from "../core/paths";
 import { isOwnPath } from "../core/redirect";
 import { probeImageFile } from "../images/optimize";
 import type { Site } from "../index";

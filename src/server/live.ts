@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logError } from "../core/log-error";
 import { EMPTY_PARAMS, renderView, SharedContext } from "../core/page-context";
-import { resolve } from "node:path";
 import { type ComponentType, h, isValidElement } from "preact";
 import {
   filterQueryString,
@@ -87,6 +86,7 @@ import {
 } from "./request-context";
 import { compileApiEndpoints, compileFileEndpoints, type EndpointRuntime } from "./endpoints";
 import type { FormFailure } from "../batteries/forms";
+import { resolve } from "../core/paths";
 import { mainOfStatusPage, type FinishedPage, type Refused } from "../render/finish-page";
 import { refuseOldPage } from "./request-guard";
 import { refuseEarly } from "./fetched-ahead";

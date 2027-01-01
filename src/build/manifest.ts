@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
 import { hash } from "../core/cache";
 import {
   errorOutputs,
@@ -11,6 +10,7 @@ import {
 } from "../core/constants";
 import { pageSources, secretGuard } from "../core/internal";
 import { logError } from "../core/log-error";
+import { dirname, join, relative, resolve, slash } from "../core/paths";
 import type { RegisteredClient } from "../core/project-state";
 import type { Page, Site } from "../index";
 import { islandKey } from "../render/head";
@@ -304,7 +304,7 @@ export async function learnSecrets(
       } catch (error) {
         // A variable that only the server has can't be in the build either, and those that are there are known by now.
         const { name, stack } = error as Partial<Error>;
-        if (name === "EnvValidationError" && stack?.includes(file)) return;
+        if (name === "EnvValidationError" && slash(stack ?? "").includes(file)) return;
         const path = relative(root, file);
         if (saidOfFailed.has(path)) return;
         saidOfFailed.add(path);

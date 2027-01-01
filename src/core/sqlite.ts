@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
 import { openDataFolder, storePath, type StoreKind } from "./data-folder";
+import { dirname } from "./paths";
 
 export function runSqliteBusyRetry<T>(operation: () => T, attempts = 20): T {
   for (let attempt = 0; ; attempt++) {

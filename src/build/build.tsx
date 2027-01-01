@@ -2,7 +2,6 @@ import { defaultErrors } from "./error-pages";
 import { describeFailure, failuresError, type PageFailure } from "./page-failures";
 import { collectLoadedCssModules, loadBuiltCssModules } from "../styles/loaded-css";
 import { existsSync, statSync } from "node:fs";
-import { resolve } from "node:path";
 import {
   assetPrefix,
   errorOutputs,
@@ -23,6 +22,7 @@ import { refuseReadFolder } from "../core/project-folders";
 import { importUserModule, listRegisteredClients, projectState, type RegisteredClient } from "../core/project-state";
 import type { OnFailedPart } from "../core/request-scope";
 import { logError } from "../core/log-error";
+import { resolve } from "../core/paths";
 import { writeWarn } from "../core/terminal";
 import { formatDevError, readStacks } from "../core/site-errors";
 import { createImageCache, imageKey, type LocalImageOptions, media } from "../images/optimize";
@@ -166,9 +166,7 @@ async function validateProject(
     }
     valMod.assertEndpointMethodNames(mod, file);
   }
-  const normSiteEntry = siteEntry?.replaceAll("\\", "/");
-  const changedNorm = changed ? [...changed].map((p) => p.replaceAll("\\", "/")) : [];
-  const siteEntryChanged = !changed || !normSiteEntry || changedNorm.includes(normSiteEntry);
+  const siteEntryChanged = !changed || !siteEntry || changed.has(siteEntry);
   const canSkipLayoutCheck =
     Boolean(cache) &&
     treeVersion !== undefined &&
@@ -573,21 +571,13 @@ export async function compile(
     cache.routeScan = fileRoutes.scan;
   }
   if (next && treeVersion !== undefined && treeVersion > 0) next.layoutTreeVersion = treeVersion;
-  const updates = changed ? [...changed].map((p) => p.replaceAll("\\", "/")) : [];
-  const allChanged =
-    changed || ssrChanged
-      ? new Set([...updates, ...(ssrChanged ? [...ssrChanged].map((p) => p.replaceAll("\\", "/")) : [])])
-      : undefined;
+  const updates = changed ? [...changed] : [];
+  const allChanged = changed || ssrChanged ? new Set([...updates, ...(ssrChanged ?? [])]) : undefined;
   const before = changed && cache;
 
   const hashedAssets = new Set<string>();
-  const normRoot = root.replaceAll("\\", "/");
   const reusePublic =
-    before &&
-    !updates.some((path) => {
-      const p = path.replaceAll("\\", "/");
-      return p === normRoot + "/public" || p.startsWith(normRoot + "/public/");
-    });
+    before && !updates.some((path) => path === root + "/public" || path.startsWith(root + "/public/"));
   const { files, publicHtml } = collectPublicFiles(
     root,
     config.localAssetPrefix,
@@ -1130,7 +1120,7 @@ export async function compile(
       );
       const serverCode = [...serverEntries, ...projectState().serverImports];
       const reached = collectReachable(serverCode, scanCache, { intoClientFiles: true, stopAt: new Set(islands) });
-      for (const path of [...reached.files, ...reached.data]) next.pageInputs.add(path.replaceAll("\\", "/"));
+      for (const path of [...reached.files, ...reached.data]) next.pageInputs.add(path);
     }
     if (cache && next) Object.assign(cache, next);
   };

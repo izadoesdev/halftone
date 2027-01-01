@@ -4,6 +4,7 @@ import type { BuiltPage } from "../render/finish-page";
 import type { SocialImage } from "../seo/head";
 import type { ErrorLook } from "./error-page";
 import type { Mode } from "./internal";
+import { slash } from "./slashes";
 
 export type FormValues = Record<string, string | string[]>;
 export type ActionBrand<I, O> = { readonly "~action"?: { input: I; output: O } };
@@ -182,7 +183,7 @@ export function parseErrorLocation(text: string): { file?: string; line?: number
   for (const part of text.split(/[\r\n]+|\bat\s/)) {
     const [, file, line, column] =
       /^(?:[^()]*\s\()?((?:[A-Za-z]:)?[^():]+\.[cm]?[jt]sx?):(\d+)(?::(\d+))?/.exec(part.trim()) ?? [];
-    if (file) return { file: file.trim(), line: Number(line), column: column ? Number(column) : undefined };
+    if (file) return { file: slash(file.trim()), line: Number(line), column: column ? Number(column) : undefined };
   }
   return {};
 }

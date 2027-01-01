@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { version } from "../package.json";
 import { showOwnFiles } from "./core/constants";
 import { projectRoot } from "./core/fw-path";
 import { readPort } from "./core/http-utils";
 import { logError } from "./core/log-error";
+import { dirname, resolve } from "./core/paths";
 import { checkBunVersion, cliFixFor, formatDevError } from "./core/site-errors";
 import { restart } from "./core/restart";
 import { countOf, serverLine, writeErr, writeJson, writeOut, writeStyled } from "./core/terminal";
@@ -42,7 +42,7 @@ const messageOf = (error: unknown): string => showOwnFiles(error instanceof Erro
  */
 async function enterSite(directory: string, args: string[]) {
   const root = projectRoot(directory);
-  if (root === process.cwd() || !existsSync(root)) return;
+  if (root === projectRoot(process.cwd()) || !existsSync(root)) return;
   await restart(root, [], args);
   process.exit();
 }

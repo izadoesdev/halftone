@@ -1,12 +1,13 @@
 import { readdirSync } from "node:fs";
-import { mkdir, rename } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
 import { crc32 } from "node:zlib";
 import { mapPool } from "../core/constants";
 import { errorContent, type ErrorLook } from "../core/error-page";
 import { fwPath } from "../core/fw-path";
 import { replacedAssetsFolder } from "../core/data-folder";
+import { replaceFile } from "../core/local-file";
 import { OTHER_FORM_CACHING } from "../core/page-mark";
+import { join, resolve } from "../core/paths";
 import { runRequestScope } from "../core/request-scope";
 import { prepare } from "../http/delivery";
 import { cspSha256 } from "../render/head";
@@ -335,7 +336,7 @@ async function refusedMethod(
 async function writeAtomic(target: string, data: Uint8Array | string): Promise<void> {
   const tmp = `${target}.${Bun.randomUUIDv7()}`;
   await Bun.write(tmp, data);
-  await rename(tmp, target);
+  await replaceFile(tmp, target);
 }
 
 const builtRoots = new Set<string>();

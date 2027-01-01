@@ -1,5 +1,6 @@
-import { type BigIntStats, readdirSync, readFileSync, realpathSync, statfsSync, statSync } from "node:fs";
-import { dirname, resolve, sep } from "node:path";
+import { type BigIntStats, readdirSync, readFileSync, statfsSync, statSync } from "node:fs";
+import { realPath } from "../core/local-file";
+import { dirname, resolve } from "../core/paths";
 import { trimEndSlashes } from "../core/slashes";
 
 export const DB_FILE_RE = /(?:\.(?:sqlite3?|db3?)|-(?:wal|shm|journal))$/i;
@@ -99,16 +100,12 @@ export function createFileWatch(
   isImported?: (relPath: string) => boolean,
 ): FileWatch {
   const isWin = process.platform === "win32";
-  const normRoot = trimEndSlashes(root.replaceAll("\\", "/"));
-  const rootPrefix = normRoot + "/";
-  const toRel = (p: string) => {
-    const n = p.replaceAll("\\", "/");
-    return n.startsWith(rootPrefix) ? n.slice(rootPrefix.length) : n;
-  };
+  const rootPrefix = trimEndSlashes(root) + "/";
+  const toRel = (p: string) => (p.startsWith(rootPrefix) ? p.slice(rootPrefix.length) : p);
   const currentDist = () => {
     const raw = getDistDir?.();
     if (!raw) return "dist";
-    const resolved = resolve(root, raw).replaceAll("\\", "/");
+    const resolved = resolve(root, raw);
     return resolved.startsWith(rootPrefix) ? resolved.slice(rootPrefix.length) : raw;
   };
 
@@ -138,9 +135,9 @@ export function createFileWatch(
 
   const linkKind = (link: string) => {
     try {
-      const real = realpathSync(link);
+      const real = realPath(link);
       for (let dir = dirname(link); dir.length >= root.length; dir = dirname(dir)) {
-        if (realpathSync(dir) === real) return "loop";
+        if (realPath(dir) === real) return "loop";
         if (dir === dirname(dir)) break;
       }
       return statSync(real).isDirectory() ? "dir" : "file";
@@ -151,7 +148,7 @@ export function createFileWatch(
 
   const leadsOutside = (link: string) => {
     try {
-      return !realpathSync(link).startsWith(realpathSync(root) + sep);
+      return !realPath(link).startsWith(realPath(root) + "/");
     } catch {
       return false;
     }
@@ -299,15 +296,15 @@ export function createFileWatch(
       return fullScan();
     },
     hint(path: string): boolean {
-      const resolved = resolve(root, path).replaceAll("\\", "/");
-      if (resolved === normRoot) return false;
+      const resolved = resolve(root, path);
+      if (resolved === root) return false;
       if (!resolved.startsWith(rootPrefix)) {
         if (inputs.has(resolved) && !inputs.get(resolved)?.children) {
           hinted.add(resolved);
           return true;
         }
         try {
-          const real = realpathSync(resolved).replaceAll("\\", "/");
+          const real = realPath(resolved);
           if (inputs.has(real) && !inputs.get(real)?.children) {
             hinted.add(real);
             return true;
@@ -316,10 +313,9 @@ export function createFileWatch(
         return false;
       }
       const rel = resolved.slice(rootPrefix.length);
-      const key = root + "/" + rel;
-      if (inputs.get(path)?.children || inputs.get(key)?.children || inputs.get(resolved)?.children) return false;
+      if (inputs.get(resolved)?.children) return false;
       if (isIgnoredDevPath(rel, currentDist(), false, isImported)) return false;
-      hinted.add(key);
+      hinted.add(resolved);
       return true;
     },
     watch(paths: Iterable<string>) {

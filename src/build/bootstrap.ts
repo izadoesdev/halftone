@@ -476,10 +476,8 @@ export async function resolveClientExports(root: string, clients: Client[], useC
     todo.push(c);
   }
   if (!todo.length) return;
-  const normRoot = root.replaceAll("\\", "/");
   for (const client of todo) {
-    const normPath = client.path.replaceAll("\\", "/");
-    const rel = normPath.startsWith(normRoot + "/") ? normPath.slice(normRoot.length + 1) : normPath;
+    const rel = client.path.startsWith(root + "/") ? client.path.slice(root.length + 1) : client.path;
     if (client.mode === "enhance") {
       const src = await Bun.file(client.path).text();
       const ext = client.path.slice(client.path.lastIndexOf(".") + 1);

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { basename, dirname, join, posix } from "node:path";
+import { posix } from "node:path";
+import { basename, dirname, join } from "../core/paths";
 import { addressOf } from "../core/site-files";
 import { readPicture } from "../images/optimize";
 

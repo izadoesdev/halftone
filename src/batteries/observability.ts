@@ -3,10 +3,10 @@ import { logError } from "../core/log-error";
 import { logProcessError } from "../core/process-errors";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
 import type { RequestLogger } from "../core/constants";
 import { fwPath } from "../core/fw-path";
 import { NO_STORE, patchHeaders, withTimeout } from "../core/http-utils";
+import { resolve, toNative } from "../core/paths";
 import {
   type BackgroundObserver,
   keepAlive,
@@ -183,8 +183,8 @@ async function loadObservabilityModules(root: string): Promise<ObservabilityModu
     return Object.fromEntries(parts) as EvlogModules;
   };
   const [instrumentation, evlogConfig, evlogModules] = await Promise.all([
-    files.instrumentation && import(files.instrumentation),
-    files.evlogConfig && import(files.evlogConfig),
+    files.instrumentation && import(toNative(files.instrumentation)),
+    files.evlogConfig && import(toNative(files.evlogConfig)),
     evlog && getOrLoad(moduleCache, evlog[0]![1], loadEvlog).catch(() => undefined),
   ]);
   return { instrumentation, evlogConfig, evlog: evlogModules };

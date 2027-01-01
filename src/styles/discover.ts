@@ -1,6 +1,7 @@
-import { realpathSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { statSync } from "node:fs";
 import { transpilerForPath, tryResolve } from "../core/client-boundary";
+import { realPath } from "../core/local-file";
+import { dirname, resolve } from "../core/paths";
 import { importUserModule, listRegisteredClients } from "../core/project-state";
 import { getCssLog, normDir } from "./loaded-css";
 
@@ -44,8 +45,8 @@ const ROUTE_BOUNDARY_RE = /[\\/](?:not-found|error|unauthorized|forbidden|layout
 const NM_PKG_RE = /^(.*[\\/]node_modules[\\/](?:@[^\\/]+[\\/])?[^\\/]+[\\/])/;
 
 export function compareRouteFiles(a: string, b: string): number {
-  const an = a.replaceAll("\\", "/");
-  const bn = b.replaceAll("\\", "/");
+  const an = a;
+  const bn = b;
   const tier = (p: string) => (LAYOUT_FILE_RE.test(p) ? 0 : /\/page\.[cm]?[jt]sx?$/.test(p) ? 1 : 2);
   const ta = tier(an);
   const tb = tier(bn);
@@ -81,8 +82,8 @@ export function getRuntimeLoadedCss(root?: string) {
 function getIslandFileSet(): Set<string> {
   const out = new Set<string>();
   for (const c of listRegisteredClients()) {
-    if (c.path) out.add(c.path.replaceAll("\\", "/"));
-    if (c.owner) out.add(c.owner.replaceAll("\\", "/"));
+    if (c.path) out.add(c.path);
+    if (c.owner) out.add(c.owner);
   }
   return out;
 }
@@ -125,16 +126,15 @@ async function scanStyleImports(
   cssPkgSig: string,
   cache?: { serverStyles: Map<string, ScannedFileStyles> },
 ): Promise<ScannedFileStyles | null> {
-  const norm = filePath.replaceAll("\\", "/");
   const rawSig = assets[filePath] === undefined ? fileSig(filePath) : undefined;
   const sig = rawSig ? `${rawSig}|${cssPkgSig}` : undefined;
-  const cached = sig ? cache?.serverStyles.get(norm) : undefined;
+  const cached = sig ? cache?.serverStyles.get(filePath) : undefined;
   if (cached && cached.sig === sig) return cached;
 
   const source = await readTextIfExists(filePath, assets);
   if (source === undefined) return null;
 
-  const isIsland = islandFiles.has(norm) || /\b(?:island|enhance)\s*\(\s*import\.meta\b/.test(source);
+  const isIsland = islandFiles.has(filePath) || /\b(?:island|enhance)\s*\(\s*import\.meta\b/.test(source);
   const hasDynamicImport = /\bimport\s*\(/.test(source);
   const nextImports: string[] = [];
   const plainCss: string[] = [];
@@ -163,11 +163,11 @@ async function scanStyleImports(
       const inNm = IN_NODE_MODULES.test(resolved);
       let ok = !inNm;
       if (inNm) {
-        const pm = resolved.replaceAll("\\", "/").match(NM_PKG_RE);
+        const pm = resolved.match(NM_PKG_RE);
         ok = Boolean(pm && cssPkgDirs.has(pm[1]!));
         if (!ok) {
           try {
-            ok = !IN_NODE_MODULES.test(realpathSync.native(resolved));
+            ok = !IN_NODE_MODULES.test(realPath(resolved));
           } catch {
             // Broken symlinks stay treated as regular node_modules files.
           }
@@ -185,7 +185,7 @@ async function scanStyleImports(
     plainCss,
     moduleCss,
   };
-  if (sig && cache) cache.serverStyles.set(norm, rec);
+  if (sig && cache) cache.serverStyles.set(filePath, rec);
   return rec;
 }
 
@@ -218,24 +218,21 @@ export async function discoverServerStyles(
     let hasDynamicImport = false;
 
     const walk = async (filePath: string, isRoot: boolean): Promise<void> => {
-      const norm = filePath.replaceAll("\\", "/");
-      if (visited.has(norm)) return;
-      visited.add(norm);
+      if (visited.has(filePath)) return;
+      visited.add(filePath);
       const rec = await scan(filePath);
       if (!rec || (!isRoot && rec.isIsland)) return;
       if (rec.hasDynamicImport) hasDynamicImport = true;
-      serverFiles.add(norm);
+      serverFiles.add(filePath);
       for (const nextPath of rec.imports) await walk(nextPath, false);
       // Imported files first (post-order DFS prevents Vite #3924 order inversion).
       for (const cssPath of rec.plainCss) {
-        const cn = cssPath.replaceAll("\\", "/");
-        if (!seenEP.has(cn) && seenEP.add(cn)) plain.push(cssPath);
-        if (!seenPlain.has(cn) && seenPlain.add(cn) && recordDynamic) dynamic.plain.push(cssPath);
+        if (!seenEP.has(cssPath) && seenEP.add(cssPath)) plain.push(cssPath);
+        if (!seenPlain.has(cssPath) && seenPlain.add(cssPath) && recordDynamic) dynamic.plain.push(cssPath);
       }
       for (const modPath of rec.moduleCss) {
-        const mn = modPath.replaceAll("\\", "/");
-        if (!seenEM.has(mn) && seenEM.add(mn)) mods.push(modPath);
-        if (!seenModules.has(mn) && seenModules.add(mn)) {
+        if (!seenEM.has(modPath) && seenEM.add(modPath)) mods.push(modPath);
+        if (!seenModules.has(modPath) && seenModules.add(modPath)) {
           moduleOrder.push(modPath);
           if (recordDynamic) dynamic.modules.push(modPath);
         }
@@ -243,7 +240,7 @@ export async function discoverServerStyles(
     };
 
     await walk(rootEntry, true);
-    byEntry.set(rootEntry.replaceAll("\\", "/"), { plain, modules: mods, hasDynamicImport });
+    byEntry.set(rootEntry, { plain, modules: mods, hasDynamicImport });
   };
 
   for (const rootEntry of entries) await walkEntry(rootEntry);
@@ -253,8 +250,7 @@ export async function discoverServerStyles(
   for (const queue = [...islandFiles]; queue.length; ) {
     const rec = await scan(queue.pop()!);
     for (const nextPath of rec?.imports ?? []) {
-      const nn = nextPath.replaceAll("\\", "/");
-      if (!islandReachable.has(nn) && islandReachable.add(nn)) queue.push(nextPath);
+      if (!islandReachable.has(nextPath) && islandReachable.add(nextPath)) queue.push(nextPath);
     }
   }
   const isIslandOnly = (importers: Set<string>) =>

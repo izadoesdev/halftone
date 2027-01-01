@@ -1,6 +1,6 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { lstatSync, statSync } from "node:fs";
 import { type CspHashes, errorOutputs, type Files, mapPool, mdPagePath } from "../core/constants";
+import { realPath } from "../core/local-file";
 import { type ClientInfo, getRequestScope, markPublicResponse } from "../core/request-scope";
 import { asset, fileHeaders, type RawAsset, readRawAsset } from "../http/delivery";
 import { mdHeaders } from "../render/head";
@@ -9,6 +9,7 @@ import { outputToPath } from "../routing/route-match";
 import type { ResolvedConfig } from "../routing/rules";
 import type { SiteRuntime } from "../site/load";
 import { markRenderedPage, OTHER_FORM_CACHING } from "../core/page-mark";
+import { dirname, join, resolve, slash } from "../core/paths";
 import { finish, stampPrebakedPublic, validatePrebakedPublic } from "./finish";
 import type { Route } from "./live";
 import type { RequestContext } from "./request-context";
@@ -97,14 +98,14 @@ export const distReader =
 
 const tryRealpath = (p: string): string | null => {
   try {
-    return realpathSync.native(p);
+    return realPath(p);
   } catch {
     return null;
   }
 };
 const confinedRealpath = (target: string, realRoot: string): string | null => {
   const real = tryRealpath(target);
-  return real && (real === realRoot || real.startsWith(realRoot + sep)) ? real : null;
+  return real && (real === realRoot || real.startsWith(realRoot + "/")) ? real : null;
 };
 
 /** Finds each file the build listed. dist/ itself is never searched, so a file added there later stays private. */
@@ -459,7 +460,7 @@ export function createPrevAssetLookup(
   if (realPrev) {
     try {
       for (const raw of new Bun.Glob("**/*").scanSync({ cwd: realPrev, onlyFiles: true, dot: true })) {
-        const rel = raw.replaceAll("\\", "/");
+        const rel = slash(raw);
         if (confinedRealpath(resolve(realPrev, rel), realPrev)) existingKeys.add(`/${rel}`);
       }
     } catch {}

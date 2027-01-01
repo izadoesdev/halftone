@@ -1,6 +1,6 @@
 import { valueOrWarning } from "../core/value-warning";
-import { join } from "node:path";
 import { asList, CONTROL_CHARS } from "../core/http-utils";
+import { join } from "../core/paths";
 import { href as buildRouteHref, normalizeNfc } from "../routing/route-match";
 import type { ResolvedConfig } from "../routing/rules";
 import { buildCanonicalUrl, resolveMetaUrl } from "./head";

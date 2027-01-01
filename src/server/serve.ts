@@ -1,6 +1,5 @@
 import { demandVisitor } from "../site/visitor-line";
 import { logError } from "../core/log-error";
-import { join, resolve } from "node:path";
 import { bodyMemory } from "../core/body-memory";
 import { SizedCache } from "../core/sized-cache";
 import { type Files, IDLE_SECONDS, manifestPath, readBuiltManifest } from "../core/constants";
@@ -10,6 +9,7 @@ import { patchHeaders } from "../core/http-utils";
 import { logProcessError, surviveErrors } from "../core/process-errors";
 import { addUntilDone } from "../core/request-scope";
 import { dataFolder, replacedAssetsFolder } from "../core/data-folder";
+import { join, resolve } from "../core/paths";
 import { asset, fileHeaders, httpCache, readRawAsset, uncached } from "../http/delivery";
 import { notFound } from "../index";
 import { acceptsErrorHtml } from "../routing/negotiate";

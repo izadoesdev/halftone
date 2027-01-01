@@ -2,9 +2,9 @@ import { writeWarn } from "../core/terminal";
 import { importUserModule } from "../core/project-state";
 import { readFileSync, statSync } from "node:fs";
 import { transpilerForPath } from "../core/client-boundary";
-import { dirname, join, resolve } from "node:path";
 import type { Page, Site } from "../index";
 import { compileAllowedOrigins } from "../core/outbound";
+import { dirname, join, resolve, resolveModule } from "../core/paths";
 import { HTTP_VERB_SET } from "../routing/endpoints";
 import { compileTrustProxy } from "../routing/proxy";
 import { scanForeignRouteFiles, SKIP_NON_ROUTE, suggestedRoutePath } from "./foreign-routes";
@@ -217,7 +217,7 @@ export function collectReachable(
     for (const imp of imports) {
       if (imp.path.startsWith("node:") || imp.path.startsWith("bun:")) continue;
       try {
-        const res = Bun.resolveSync(imp.path, dir);
+        const res = resolveModule(imp.path, dir);
         if (res.startsWith(normR) && !res.includes("/node_modules/") && /\.[cm]?[jt]sx?$/.test(res)) q.push(res);
       } catch {
         unresolved = true;

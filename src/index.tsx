@@ -4,6 +4,7 @@ import { isOwnPath, safeLocation } from "./core/redirect";
 import { projectState } from "./core/project-state";
 import { Component, Fragment, h, type ComponentChildren, type ComponentType, type JSX } from "preact";
 import { useContext } from "preact/hooks";
+import { slash } from "./core/slashes";
 import type { ObservabilityConfig, RequestLogger } from "./batteries/observability";
 import type { DefinedEnv } from "./site/env";
 import {
@@ -675,7 +676,7 @@ function interactive<P extends object>(
             if (!meta) return null;
             const refKey = regRefKey
               ? regRefKey(meta.path, meta.exportName)
-              : Bun.hash(meta.path.replaceAll("\\", "/") + "#" + (meta.exportName || "default")).toString(36);
+              : Bun.hash(meta.path + "#" + (meta.exportName || "default")).toString(36);
             const list = deps!;
             const late = !eager && Boolean(isLate?.(path, meta.path, meta.exportName));
             if (!list.some((d) => d.key === refKey)) {
@@ -896,8 +897,8 @@ export function enhance<P extends object>(meta: ImportMeta, Component: Component
   if (!meta?.dir) throw new TypeError("enhance() needs import.meta");
   // Bundled servers (docker, binary, vercel) carry their client files' ids; the files themselves aren't shipped.
   const bundled = (meta as ImportMeta & { clients?: Record<string, string> }).clients?.[client];
-  const target = bundled ?? (client.startsWith("/") ? client : Bun.resolveSync(client, meta.dir));
-  const wrapped = interactive(Component, target, "enhance", undefined, meta.path);
+  const target = bundled ?? (client.startsWith("/") ? client : slash(Bun.resolveSync(client, meta.dir)));
+  const wrapped = interactive(Component, target, "enhance", undefined, slash(meta.path));
   enhanceWrappers.add(wrapped);
   return wrapped;
 }

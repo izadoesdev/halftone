@@ -1,7 +1,8 @@
-import { mkdir, rename } from "node:fs/promises";
-import { basename, extname, join, resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
 import { hash } from "../core/cache";
+import { replaceFile } from "../core/local-file";
 import { type FetchLike, fetchAllowedOrigin, type OutboundError } from "../core/outbound";
+import { basename, extname, join, resolve } from "../core/paths";
 import { fileAt } from "../core/site-files";
 import { assertClientCssAsset } from "../site/client-files";
 import { closestWeight, readOpenTypeTables, readTag4, readWidthChanges, viewOf } from "./font-file";
@@ -766,7 +767,7 @@ async function tryWriteAtomic(target: string, data: Uint8Array | string): Promis
   try {
     const tempPath = `${target}.${Bun.randomUUIDv7()}.tmp`;
     await Bun.write(tempPath, data);
-    await rename(tempPath, target);
+    await replaceFile(tempPath, target);
   } catch {
     // Read-only or full cache directories must not fail builds.
   }

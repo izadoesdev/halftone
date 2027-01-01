@@ -1,5 +1,4 @@
 import { statSync } from "node:fs";
-import { resolve } from "node:path";
 import { rebuildStyle, type StyleEntryMeta, type createBuildCache } from "../build/build";
 import { keepEarlierBundles } from "../build/bundle";
 import { writePage } from "../build/pages";
@@ -13,6 +12,7 @@ import {
   type Manifest,
 } from "../core/constants";
 import { escapeInlineCss } from "../core/http-utils";
+import { resolve } from "../core/paths";
 import type { ScriptSwap, Snapshot } from "./snapshot";
 
 type BuildCache = ReturnType<typeof createBuildCache>;
@@ -24,7 +24,6 @@ async function cssSwap(oldUrl: string, newUrl: string, css: Blob | undefined): P
   return css && css.size <= 65_536 ? [oldUrl, newUrl, escapeInlineCss(await css.text())] : [oldUrl, newUrl];
 }
 
-const normPath = (path: string) => path.replaceAll("\\", "/");
 const sha256Token = (content: string) => `'sha256-${new Bun.CryptoHasher("sha256").update(content).digest("base64")}'`;
 
 async function updateManifestHashedAssets(
@@ -224,7 +223,7 @@ export async function tryCssFastPath(
 ): Promise<{ snapshot: Snapshot; swaps: CssSwap[]; hadIncomplete: boolean } | undefined> {
   if (!cache.styleEntries.size) return undefined;
   const hadIncomplete = Boolean(current.complete);
-  const files = [...changed].filter((p) => p !== root).map(normPath);
+  const files = [...changed].filter((p) => p !== root);
   if (!files.length || files.some((f) => !f.endsWith(".css"))) return undefined;
 
   const affected = matchAffected(cache.styleEntries.values(), files);
@@ -262,12 +261,12 @@ export async function tryIslandFastPath(
 ): Promise<{ snapshot: Snapshot; dirtyFiles: string[] } | undefined> {
   if (!cache.refresh || !cache.refreshEntries.size || (current.complete && !cache.pageInputs.size)) return undefined;
   const hadIncomplete = Boolean(current.complete);
-  const files = [...changed].filter((p) => p !== root).map(normPath);
+  const files = [...changed].filter((p) => p !== root);
   if (!files.length) return undefined;
   const isCode = (p: string) => /\.(?:[cm]?[jt]sx?|css)$/.test(p);
   if (files.some((f) => !isCode(f) || statSync(f, { throwIfNoEntry: false })?.isDirectory())) return undefined;
-  const siteTsx = normPath(resolve(root, "site.tsx"));
-  const siteTs = normPath(resolve(root, "site.ts"));
+  const siteTsx = resolve(root, "site.tsx");
+  const siteTs = resolve(root, "site.ts");
   if (files.some((f) => f === siteTsx || f === siteTs)) return undefined;
   if (files.some((f) => f.includes("/routes/") || f.endsWith("/routes"))) return undefined;
   if (files.some((f) => cache.styleEntries.has(f) || cache.pageInputs.has(f))) return undefined;

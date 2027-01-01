@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { mkdir, open, readdir } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
 import { version } from "../../package.json";
+import { basename, join, resolve } from "../core/paths";
 import { sanitizeTerminalLine, writeJson, writeOut } from "../core/terminal";
 
 const TEMPLATES_DIR = resolve(import.meta.dir, "../../templates");

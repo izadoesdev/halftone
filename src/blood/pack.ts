@@ -1,7 +1,7 @@
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import { dockerIgnore, localFileDepCopies } from "../core/data-folder";
+import { dirname, resolve } from "../core/paths";
 import { writeErr } from "../core/terminal";
 import type { ResolvedConfig } from "../routing/rules";
 import { bloodVersion, resolveBloodBinary } from "./compiler";

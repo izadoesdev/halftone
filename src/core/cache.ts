@@ -1,5 +1,6 @@
 import { readdirSync } from "node:fs";
-import { rename, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
+import { replaceFile } from "./local-file";
 
 /** A file changed this recently may change again within one clock tick, so its timestamp proves nothing. */
 export const RECENT_NS = 2_000_000_000n;
@@ -48,7 +49,7 @@ export function contentCache(root: string, kind: "images" | "http" | "data" | "o
       const target = root + "/" + path;
       const temp = target + "." + Bun.randomUUIDv7();
       await Bun.write(temp, bytes);
-      await rename(temp, target);
+      await replaceFile(temp, target);
       const old = entries.get(source + "." + ext);
       if (old) unused.add(old.path);
       unused.delete(path);

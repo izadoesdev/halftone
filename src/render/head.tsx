@@ -1,6 +1,4 @@
 /** @jsxImportSource preact */
-import { realpathSync } from "node:fs";
-import { relative, resolve } from "node:path";
 import { renderView } from "../core/page-context";
 import { Fragment, type ComponentChildren } from "preact";
 import { hash } from "../core/cache";
@@ -31,6 +29,8 @@ import {
 } from "../core/internal";
 export { staticPageMeta };
 import type { ClientDep } from "../core/constants";
+import { realPath } from "../core/local-file";
+import { relative, resolve } from "../core/paths";
 import type { Context, BodyAttrs, Layout, Page, Site } from "../index";
 import { markdownLinkHeader, toMarkdownPath } from "../routing/negotiate";
 import { createRouteMatcher, encodePathSegment, parseRouteSegment } from "../routing/route-match";
@@ -424,19 +424,17 @@ export function wrapLayouts(options: WrapLayoutsOptions) {
 const realRootCache = new Map<string, string>();
 
 export function siteRelPath(root: string, filePath: string): string | null {
-  const normRoot = root.replaceAll("\\", "/");
-  const normSrc = filePath.replaceAll("\\", "/");
-  if (normSrc.startsWith(normRoot + "/")) return normSrc.slice(normRoot.length);
+  if (filePath.startsWith(root + "/")) return filePath.slice(root.length);
   let real = realRootCache.get(root);
   if (real === undefined) {
     try {
-      real = realpathSync.native(root).replaceAll("\\", "/");
+      real = realPath(root);
     } catch {
-      real = normRoot;
+      real = root;
     }
     realRootCache.set(root, real);
   }
-  return normSrc.startsWith(real + "/") ? normSrc.slice(real.length) : null;
+  return filePath.startsWith(real + "/") ? filePath.slice(real.length) : null;
 }
 
 /** The keys of the components in the props of an island that starts at once, see `leadIslandTags`. */
@@ -444,9 +442,7 @@ export const propPartsOf = (mode: Mode, deps: readonly ClientDep[] = []): string
   mode === "load" || mode === "only" ? deps.map(({ key }) => key) : [];
 
 export function clientRefKey(root: string | undefined, sourcePath: string, exportName = "default"): string {
-  const rel = root
-    ? (siteRelPath(root, sourcePath) ?? sourcePath.replaceAll("\\", "/"))
-    : sourcePath.replaceAll("\\", "/");
+  const rel = root ? (siteRelPath(root, sourcePath) ?? sourcePath) : sourcePath;
   return hash(rel + "#" + (exportName || "default"));
 }
 
@@ -468,7 +464,7 @@ export function islandKey(
   const source = mode + ":" + sourcePath + suffix;
   const cached = keys?.get(source);
   if (cached !== undefined) return cached;
-  const rel = siteRelPath(root, sourcePath) ?? sourcePath.replaceAll("\\", "/");
+  const rel = siteRelPath(root, sourcePath) ?? sourcePath;
   const key = hash(mode + ":" + rel + suffix);
   keys?.set(source, key);
   return key;

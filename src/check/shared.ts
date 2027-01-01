@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, slash } from "../core/paths";
 
 export interface BrowserPageCoverage {
   cls: number;
@@ -128,7 +128,7 @@ export function buildReport(input: BuildReportInput): CheckReport {
 }
 
 export function pagePathOf(rawRel: string, trailingSlash = true): string {
-  const rel = rawRel.replaceAll("\\", "/");
+  const rel = slash(rawRel);
   if (ERROR_FILES.has(rel)) return "/" + rel.slice(0, -5);
   if (rel === "index.html") return "/";
   if (rel.endsWith("/index.html"))

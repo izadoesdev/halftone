@@ -1,7 +1,6 @@
 import { writeWarn } from "../core/terminal";
 import { getProjectRuntime, resolveSharedFramework } from "../core/project-state";
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 import { nodeModulePackageRoot } from "../core/client-boundary";
 
 export const REACT_SPECIFIER = new RegExp(
@@ -87,6 +86,7 @@ export function checkIncompatiblePackage(specifier: string) {
 }
 
 import { IS_DIST, fwPath, resolveDevBloodjetExport } from "../core/fw-path";
+import { isAbsolute, join, resolve, resolveModule, toNative } from "../core/paths";
 
 const SERVER_SHIM = fwPath(import.meta.dir, "../render/compat-server.ts");
 
@@ -112,11 +112,11 @@ const BROWSER_COMPAT_MAP: Record<string, string> = {
 };
 
 function resolveFrom(specifier: string, primary: string, fallback: string): string {
-  if (specifier.startsWith("/")) return specifier;
+  if (isAbsolute(specifier)) return specifier;
   try {
-    return Bun.resolveSync(specifier, primary);
+    return resolveModule(specifier, primary);
   } catch {
-    return Bun.resolveSync(specifier, fallback);
+    return resolveModule(specifier, fallback);
   }
 }
 
@@ -131,7 +131,7 @@ function resolveOnePreact(build: Bun.PluginBuilder, lookup: (specifier: string) 
   build.onResolve({ filter: PREACT_SPECIFIER }, (wanted) => {
     try {
       const path = lookup(wanted.path);
-      return path ? { path } : undefined;
+      return path ? { path: toNative(path) } : undefined;
     } catch {
       return undefined; // Only that package has it, so there is no second copy.
     }
@@ -142,7 +142,7 @@ function resolveOnePreact(build: Bun.PluginBuilder, lookup: (specifier: string) 
 export function resolveBrowserPreact(build: Bun.PluginBuilder, lookup: (specifier: string) => string): void {
   build.onResolve({ filter: /^preact(?:\/compat)?$/ }, ({ path, importer }) => {
     const own = OWN_PREACT.get(path)!;
-    return { path: resolve(importer) === own ? lookup(path) : own };
+    return { path: toNative(resolve(importer) === own ? lookup(path) : own) };
   });
   resolveOnePreact(build, lookup);
 }
@@ -167,7 +167,7 @@ export function reactCompatPlugin(root: string, target: "browser" | "bun" = "bro
       if (!IS_DIST) {
         build.onResolve({ filter: /^bloodjet(?:\/.*)?$/ }, ({ path }) => {
           const devTarget = resolveDevBloodjetExport(path);
-          return devTarget ? { path: devTarget } : undefined;
+          return devTarget ? { path: toNative(devTarget) } : undefined;
         });
       }
       build.onResolve({ filter: NEXT_SPECIFIER }, ({ path, importer, resolveDir }) => {
@@ -181,7 +181,7 @@ export function reactCompatPlugin(root: string, target: "browser" | "bun" = "bro
       build.onResolve({ filter: REACT_SPECIFIER }, ({ path }) => {
         const mapped = map[path];
         if (!mapped) return;
-        return { path: (target === "browser" && OWN_PREACT.get(mapped)) || lookup(mapped) };
+        return { path: toNative((target === "browser" && OWN_PREACT.get(mapped)) || lookup(mapped)) };
       });
     },
   };

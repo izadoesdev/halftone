@@ -1,12 +1,13 @@
 import { once } from "../core/once";
 import { logError } from "../core/log-error";
 import { hkdfSync } from "node:crypto";
-import { link, lstat, mkdir, open, opendir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { link, lstat, mkdir, open, opendir, realpath, rm, writeFile } from "node:fs/promises";
 import { randomId, timingSafeEqual, toBase64Url } from "../core/crypto";
 import { isDevelopment } from "../core/development";
 import { parseByteRange } from "../core/http-utils";
 import { openDataFolder, storePath } from "../core/data-folder";
+import { replaceFile } from "../core/local-file";
+import { dirname, join, resolve, slash } from "../core/paths";
 import { runDetached } from "../core/request-scope";
 import { fail, UploadError, type StoredType } from "./uploads-input";
 
@@ -383,7 +384,7 @@ export function localStorage(
   const getRoot = once(async () => {
     openDataFolder();
     await mkdir(root, { recursive: true });
-    return realpath(root);
+    return slash(await realpath(root));
   });
 
   async function safePath(key: string, mk = false) {
@@ -393,7 +394,7 @@ export function localStorage(
     let cur = r;
     for (let i = 0; i < segments.length; i++) {
       cur = resolve(cur, segments[i]!);
-      if (cur === r || !cur.startsWith(r + sep)) {
+      if (cur === r || !cur.startsWith(r + "/")) {
         fail(400, "INVALID_KEY", "Path escapes storage root");
       }
       const st = await lstat(cur).catch(() => null);
@@ -401,8 +402,8 @@ export function localStorage(
       if (st.isSymbolicLink()) {
         fail(400, "INVALID_KEY", "Symlinks are refused");
       }
-      const rp = await realpath(cur).catch(() => null);
-      if (!rp || (rp !== r && !rp.startsWith(r + sep))) {
+      const rp = await realpath(cur).then(slash, () => null);
+      if (!rp || (rp !== r && !rp.startsWith(r + "/"))) {
         fail(400, "INVALID_KEY", "Symlink escapes storage root");
       }
       if (i < segments.length - 1 && !st.isDirectory()) {
@@ -410,14 +411,14 @@ export function localStorage(
       }
     }
     const full = resolve(r, key);
-    if (full === r || !full.startsWith(r + sep)) {
+    if (full === r || !full.startsWith(r + "/")) {
       fail(400, "INVALID_KEY", "Path escapes storage root");
     }
     const parent = dirname(full);
     if (mk && parent !== r) {
       await mkdir(parent, { recursive: true });
-      const prp = await realpath(parent).catch(() => null);
-      if (!prp || (prp !== r && !prp.startsWith(r + sep))) {
+      const prp = await realpath(parent).then(slash, () => null);
+      if (!prp || (prp !== r && !prp.startsWith(r + "/"))) {
         fail(400, "INVALID_KEY", "Symlink escapes storage root");
       }
     }
@@ -465,7 +466,7 @@ export function localStorage(
           await using file = await open(tmp, "w");
           for await (const piece of body instanceof Uint8Array ? [body] : body) await file.writeFile(piece);
         }
-        await rename(tmp, full);
+        await replaceFile(tmp, full);
       } catch (error) {
         await rm(tmp, { force: true }).catch(() => {});
         if (error instanceof UploadError) throw error;
@@ -478,7 +479,7 @@ export function localStorage(
       const tmp = resolve(await getRoot(), `.tmp-${Bun.randomUUIDv7()}`);
       try {
         await writeFile(tmp, bytes);
-        if (o.overwrite) await rename(tmp, full);
+        if (o.overwrite) await replaceFile(tmp, full);
         else await link(tmp, full);
       } catch (e) {
         if ((e as { code?: string } | null)?.code === "EEXIST") keyExists(key);
@@ -492,7 +493,7 @@ export function localStorage(
       const srcPath = await safePath(src);
       const dstPath = await safePath(dst, true);
       if (o.overwrite) {
-        await rename(srcPath, dstPath);
+        await replaceFile(srcPath, dstPath);
       } else {
         try {
           await link(srcPath, dstPath);

@@ -1,8 +1,8 @@
-import { resolve } from "node:path";
 import { requirePositiveInt } from "../core/http-utils";
 import { findInFolder } from "../core/local-file";
 import { fileAt } from "../core/site-files";
 import { compileAllowedOrigins, fetchAllowedOrigin, OutboundError, type FetchLike } from "../core/outbound";
+import { resolve } from "../core/paths";
 import { probeImage, type ProbedImage } from "./optimize";
 
 /** Finds what an address without an origin names, instead of a file in `root`. Undefined for one that isn't published. */

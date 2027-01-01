@@ -1,5 +1,4 @@
 import { statSync } from "node:fs";
-import { basename, resolve } from "node:path";
 import { hash } from "../core/cache";
 import {
   assetPrefix,
@@ -11,6 +10,7 @@ import {
   type Manifest,
 } from "../core/constants";
 import { fwPath } from "../core/fw-path";
+import { basename, resolve, slash, toNative } from "../core/paths";
 import { listRegisteredClients, type RegisteredClient } from "../core/project-state";
 import type { Site } from "../index";
 import { clientRefKey, islandKey, siteRelPath } from "../render/head";
@@ -110,9 +110,8 @@ function formatBuildError(error: unknown, root: string): Error {
     const pos = (item as { position?: { file?: string; line?: number; column?: number } })?.position;
     const msg = (item as { message?: string })?.message ?? String(item);
     if (!pos?.file) return msg;
-    const normRoot = root.replaceAll("\\", "/");
-    const normFile = pos.file.replaceAll("\\", "/");
-    const file = normFile.startsWith(normRoot + "/") ? normFile.slice(normRoot.length + 1) : normFile;
+    const full = slash(pos.file);
+    const file = full.startsWith(root + "/") ? full.slice(root.length + 1) : full;
     return `${file}:${pos.line ?? 0}:${pos.column ?? 0}: ${msg}`;
   });
   return new Error(`Client bundle failed:\n${lines.join("\n")}`, { cause: error });
@@ -211,9 +210,9 @@ function needsPreload(outputs: Bun.BuildArtifact[], metafile: Bun.BuildMetafile,
 const generatedFilesPlugin = (files: Record<string, string>): Bun.BunPlugin => ({
   name: "bloodjet-generated-files",
   setup(build) {
-    build.onResolve({ filter: /^[./]/ }, ({ path, importer }) => {
+    build.onResolve({ filter: /^(?:[./]|[A-Za-z]:)/ }, ({ path, importer }) => {
       const file = resolve(importer, "..", path);
-      return file in files ? { path: file } : undefined;
+      return file in files ? { path: toNative(file) } : undefined;
     });
   },
 });
@@ -371,9 +370,9 @@ export async function bundleMulti(
       files.set(loc + o.path.slice(2), o);
     }
   }
-  const inputs = new Set(Object.keys(metafile.inputs).map((n) => resolve(n).replaceAll("\\", "/")));
+  const inputs = new Set(Object.keys(metafile.inputs).map((n) => resolve(n)));
   if (options?.usedTailwind) {
-    for (const dep of options.usedTailwind.deps) inputs.add(dep.replaceAll("\\", "/"));
+    for (const dep of options.usedTailwind.deps) inputs.add(dep);
   }
   const parts = collectPartFiles(
     metafile,
@@ -477,7 +476,7 @@ export function createBundler(
       forStaticHost,
     ]),
   );
-  const virtualAssetPaths = new Set(Object.keys(assets).map((p) => resolve(p).replaceAll("\\", "/")));
+  const virtualAssetPaths = new Set(Object.keys(assets).map((p) => resolve(p)));
   if (next) next.assets = hash(JSON.stringify([assets, options, site.darkMode]));
   const reusable = Boolean(
     before &&
@@ -503,7 +502,7 @@ export function createBundler(
               if (!rawSpec || /^(?:https?:|data:|blob:|#|\/\/)/i.test(rawSpec)) return;
               const mod = await loadStyles();
               const baseDir = args.resolveDir || (args.importer ? resolve(args.importer, "..") : root);
-              return { path: await mod.resolveCssImport(rawSpec, baseDir, root, assets, args.importer) };
+              return { path: toNative(await mod.resolveCssImport(rawSpec, baseDir, root, assets, args.importer)) };
             }
             if (args.kind !== "url-token") return;
             const rawUrl = args.path.trim();
@@ -520,8 +519,9 @@ export function createBundler(
               lazyBlob: isProd,
             });
           });
-          pluginBuild.onLoad({ filter: /\.css$/ }, async ({ path }) => {
-            if (/[\\/]node_modules[\\/]/.test(path)) return;
+          pluginBuild.onLoad({ filter: /\.css$/ }, async (args) => {
+            const path = slash(args.path);
+            if (path.includes("/node_modules/")) return;
             const rawSource = assets[path] ?? (await Bun.file(path).text());
             if (!mayNeedCssProcessing(rawSource)) return;
             const mod = await loadStyles();
@@ -596,15 +596,15 @@ export function createBundler(
       Object.assign(partFiles, built.parts);
       if (built !== old) {
         for (const [assetPath, blob] of cssAssets.files) built.files.set(assetPath, blob);
-        for (const inputPath of cssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
+        for (const inputPath of cssAssets.inputs) built.inputs.add(inputPath);
         if (usedTailwind.value) {
           built.tailwind = true;
-          for (const dep of usedTailwind.deps) built.inputs.add(dep.replaceAll("\\", "/"));
+          for (const dep of usedTailwind.deps) built.inputs.add(dep);
         }
         if (diskCache && !clients && entry.endsWith(".css") && !usedTailwind.hasDynamicModule) {
           const twPkg = resolve(root, "node_modules/tailwindcss/package.json");
           if (usedTailwind.value && statSync(twPkg, { throwIfNoEntry: false })?.isFile()) {
-            built.inputs.add(twPkg.replaceAll("\\", "/"));
+            built.inputs.add(twPkg);
           }
           diskCache.writeCssBundle(
             entry,
@@ -752,12 +752,12 @@ bootNavigation({ ...options, isOwnPage: pagesOfBuild(options.routes) });`
         writeHashed(assetPath, blob);
         outFiles.set(assetPath, blob);
       }
-      for (const inputPath of cssAssets.inputs) allInputs.add(inputPath.replaceAll("\\", "/"));
+      for (const inputPath of cssAssets.inputs) allInputs.add(inputPath);
       // Tailwind output also depends on class names in files the bundle never imports.
       if (!usedTailwind.value) {
         const virtualPaths = new Set(virtualAssetPaths);
         for (const e of entries) {
-          for (const vp of Object.keys(e.code)) virtualPaths.add(resolve(vp).replaceAll("\\", "/"));
+          for (const vp of Object.keys(e.code)) virtualPaths.add(resolve(vp));
         }
         diskCache.writeJsBundle(jsCacheKey, jsConfigHash, outFiles, byKey, built, allInputs, virtualPaths);
       }
@@ -798,7 +798,7 @@ bootNavigation({ ...options, isOwnPage: pagesOfBuild(options.routes) });`
       writeHashed(assetPath, blob);
     }
     const islandMap: Record<string, string[]> = Object.fromEntries(built.byKey);
-    for (const inputPath of cssAssets.inputs) built.inputs.add(inputPath.replaceAll("\\", "/"));
+    for (const inputPath of cssAssets.inputs) built.inputs.add(inputPath);
     manifest.islands = islandMap;
     next?.bundles.set(cacheKey, {
       urls: [JSON.stringify(islandMap)],

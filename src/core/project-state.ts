@@ -1,5 +1,6 @@
 import type { ContentFileTable } from "../content/content-files";
 import type { Mode, PersonalPart } from "./internal";
+import { toNative } from "./slashes";
 
 export type RegisteredClient = {
   path: string;
@@ -127,9 +128,11 @@ export function listRegisteredClients(state = projectState()): RegisteredClient[
   return [...builtinClients.values(), ...state.registeredClients.values()];
 }
 
-export function importUserModule<T = Record<string, unknown>>(specifier: string): Promise<T> {
+/** With the path as Bun writes it, or a file that other code of the site imports too would run twice on Windows. */
+export function importUserModule<T = Record<string, unknown>>(file: string): Promise<T> {
   const runtime = getProjectRuntime();
-  return runtime ? runtime.importUserModule<T>(specifier) : (import(specifier) as Promise<T>);
+  const path = toNative(file);
+  return runtime ? runtime.importUserModule<T>(path) : (import(path) as Promise<T>);
 }
 
 export function resolveSharedFramework(absPath: string, bareSpec?: string): { path: string; namespace?: string } {

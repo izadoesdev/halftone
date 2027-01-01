@@ -1,7 +1,8 @@
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, rm } from "node:fs/promises";
 import { mapPool, type Files } from "../core/constants";
+import { removePath, replaceFile } from "../core/local-file";
+import { dirname, join } from "../core/paths";
 import { buildCacheDir } from "./disk-cache";
 
 const LOCK_STALE_MS = 60_000;
@@ -71,7 +72,7 @@ export async function writeFreshDist(dist: string, temp: string, files: Files): 
     await Bun.write(temp + name, blob);
   });
   await mkdir(dirname(dist), { recursive: true });
-  await rename(temp, dist);
+  await replaceFile(temp, dist);
 }
 
 /**
@@ -109,12 +110,12 @@ export async function syncDistFiles(
       }
     }
     if (!unchanged) {
-      if (st?.isDirectory()) await rm(target, { recursive: true, force: true });
+      if (st?.isDirectory()) await removePath(target);
       await ensureDir(dirname(target));
       const tmp = `${target}.${Bun.randomUUIDv7()}.bjtmp`;
       try {
         await Bun.write(tmp, bytes);
-        await rename(tmp, target);
+        await replaceFile(tmp, target);
       } catch (err) {
         await rm(tmp, { force: true }).catch(() => {});
         throw err;
@@ -123,7 +124,7 @@ export async function syncDistFiles(
   });
 
   if (staleFiles.length) {
-    await mapPool(staleFiles, 256, (rel) => rm(dist + rel, { recursive: true, force: true }));
+    await mapPool(staleFiles, 256, (rel) => removePath(dist + rel));
     for (const dir of existing.dirs) {
       try {
         if (readdirSync(dir).length === 0) await rm(dir, { recursive: true, force: true });

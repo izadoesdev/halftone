@@ -1,11 +1,12 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
-import { dirname, join, posix, relative, resolve } from "node:path";
+import { posix } from "node:path";
 import { errorPages, type Manifest, manifestPath, showOwnFiles } from "../core/constants";
 import { valueWarningsFile } from "../build/disk-cache";
 import { PKG_DIR, PKG_ROOT, projectRoot } from "../core/fw-path";
 import { pageSources } from "../core/internal";
 import { dataFoldersIn } from "../core/data-folder";
+import { dirname, join, relative, resolve, slash } from "../core/paths";
 import { isProjectDir } from "../core/project-folders";
 import { watchEnvValues } from "../core/secrets";
 import { countOf, sanitizeTerminalText, writeJson, writeStyled } from "../core/terminal";
@@ -587,19 +588,19 @@ function parseCheckCliArgs(rawArgs: string[]): ParsedCheckArgs {
   return { target, json, noColor, options };
 }
 
-const BLOODJET_ROOT_SLASH = PKG_ROOT.replaceAll("\\", "/").replace(/\/?$/, "/");
+const BLOODJET_ROOT_SLASH = `${PKG_ROOT}/`;
 
 function isBloodjetInternalPath(absTarget: string, rawFile: string): boolean {
-  const norm = rawFile.replaceAll("\\", "/");
+  const norm = slash(rawFile);
   if (/(?:^|\/)node_modules\/bloodjet\/(?:src|dist)\//.test(norm) || norm === ".bloodjet/routes.d.ts") return true;
-  const resolved = resolve(absTarget, rawFile).replaceAll("\\", "/");
+  const resolved = resolve(absTarget, rawFile);
   return resolved.startsWith(`${BLOODJET_ROOT_SLASH}src/`) || resolved.startsWith(`${BLOODJET_ROOT_SLASH}dist/`);
 }
 
 function listProjectTsFiles(absTarget: string): string[] {
   const files: string[] = [];
   for (const rel of new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: absTarget, onlyFiles: true })) {
-    const norm = rel.replaceAll("\\", "/");
+    const norm = slash(rel);
     const segs = norm.split("/");
     if (segs.some((s) => s === "node_modules" || s === "dist" || s === ".vercel" || s.startsWith(".bloodjet")))
       continue;

@@ -2,12 +2,13 @@ import { escapeInlineCss } from "../core/http-utils";
 import { dataFolder } from "../core/data-folder";
 import { importUserModule, projectState } from "../core/project-state";
 export { escapeInlineCss };
-import { type BigIntStats, existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { type BigIntStats, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { hash, RECENT_NS } from "../core/cache";
 import { trimEndSlashes } from "../core/slashes";
 import { assertClientCssAsset, CLIENT_CSS_ASSET_EXTS } from "../site/client-files";
 import { tryResolve } from "../core/client-boundary";
+import { realPath } from "../core/local-file";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, resolveModule, slash } from "../core/paths";
 import { IN_NODE_MODULES, readTextIfExists } from "./discover";
 
 export interface DarkModeConfig {
@@ -524,7 +525,7 @@ function locatePackage(name: string | undefined, fromDir: string): PackageLocati
 
 /** The package a stylesheet folder belongs to. A linked workspace package has no node_modules in its real path. */
 function importingPackage(dir: string, projectRoot: string): PackageLocation | undefined {
-  const normalized = `${dir.replaceAll("\\", "/")}/`;
+  const normalized = `${dir}/`;
   const marker = "/node_modules/";
   const start = normalized.lastIndexOf(marker);
   if (start !== -1) return locatePackage(PACKAGE_NAME_RE.exec(normalized.slice(start + marker.length))?.[1], dir);
@@ -551,7 +552,7 @@ function assertStyleFile(
 ): void {
   if (source) {
     const packageDir = join(source.owner, "node_modules", source.name);
-    const inPackage = relative(realpathSync(packageDir), realpathSync(filePath));
+    const inPackage = relative(realPath(packageDir), realPath(filePath));
     if (!inPackage.startsWith("..") && !isAbsolute(inPackage)) {
       assertClientCssAsset(join(packageDir, inPackage), source.owner, undefined, false, specifier, kind);
       return;
@@ -594,12 +595,12 @@ async function findCssImport(
     }
     return resolved;
   };
-  if (specifier === "tailwindcss") return check(Bun.resolveSync("tailwindcss/index.css", baseDir), "tailwindcss");
+  if (specifier === "tailwindcss") return check(resolveModule("tailwindcss/index.css", baseDir), "tailwindcss");
   if (specifier.startsWith("tailwindcss/")) {
     const target = specifier.endsWith(".css") ? specifier : `${specifier}.css`;
-    return check(Bun.resolveSync(target, baseDir), "tailwindcss");
+    return check(resolveModule(target, baseDir), "tailwindcss");
   }
-  if (specifier.startsWith(".") || specifier.startsWith("/")) {
+  if (specifier.startsWith(".") || isAbsolute(specifier)) {
     const absPath = resolve(baseDir, specifier);
     if (isAvailable(absPath)) return check(absPath);
     if (!absPath.endsWith(".css") && isAvailable(`${absPath}.css`)) return check(`${absPath}.css`);
@@ -618,7 +619,7 @@ async function findCssImport(
     if (await manifest.exists()) {
       const { exports, style } = await manifest.json();
       const target = findStyle(exports?.["." + subpath]) ?? (subpath ? undefined : findStyle([exports?.style, style]));
-      if (target) return check(Bun.resolveSync(join(root, target), dir), name);
+      if (target) return check(resolveModule(join(root, target), dir), name);
       break;
     }
     if (dir === dirname(dir)) break;
@@ -678,7 +679,7 @@ function statOrSkip(filePath: string) {
 /** Whether an `@source` names a file, or a folder around it. The name of a folder can hold signs of a pattern. */
 function namesFile({ base, pattern }: { base: string; pattern: string }): (absPath: string) => boolean {
   // Only what is below the base, because the folder of the project can have any name.
-  const pathOf = (absPath: string) => trimEndSlashes(`/${relative(base, absPath).replaceAll(sep, "/")}`);
+  const pathOf = (absPath: string) => trimEndSlashes(`/${relative(base, absPath)}`);
   const name = pathOf(resolve(base, pattern));
   const globs = [new Bun.Glob(name), new Bun.Glob(`${name}/**`)];
   return (absPath) => {
@@ -702,7 +703,7 @@ export async function listTailwindFiles(
     projectState().collections.values(),
     ({ dir }) =>
       (absPath: string) =>
-        absPath.startsWith(dir + sep),
+        absPath.startsWith(dir + "/"),
   );
 
   if (twRoot !== "none") {
@@ -721,15 +722,13 @@ export async function listTailwindFiles(
   }
 
   const distAbs = resolve(root, distDir);
-  const distNormPrefix = `${distAbs.replaceAll("\\", "/")}/`;
   // By their real paths, because the same folder can be reached through a link.
-  const skippedDirs = [distAbs, dataFolder(root)].filter((dir) => existsSync(dir)).map((dir) => realpathSync(dir));
+  const skippedDirs = [distAbs, dataFolder(root)].filter((dir) => existsSync(dir)).map((dir) => realPath(dir));
   const gitIgnoredDirs = await readGitIgnoreDirs(root);
   const gitIgnoredSet = new Set(gitIgnoredDirs);
   const seenFiles = new Set<string>();
 
-  const isCode = (absPath: string) =>
-    CODE_FILE_RE.test(absPath) || MDX_ROUTE_RE.test(relative(root, absPath).replaceAll("\\", "/"));
+  const isCode = (absPath: string) => CODE_FILE_RE.test(absPath) || MDX_ROUTE_RE.test(relative(root, absPath));
 
   const visitFile = (absPath: string, checkGitIgnore: boolean, isNamed: boolean) => {
     if (seenFiles.has(absPath)) return;
@@ -749,7 +748,7 @@ export async function listTailwindFiles(
     let entries;
     try {
       // A link back to a parent folder would otherwise be walked forever.
-      const realDir = realpathSync(dir);
+      const realDir = realPath(dir);
       if (visitedDirs.has(realDir)) return;
       visitedDirs.add(realDir);
       entries = readdirSync(dir, { withFileTypes: true });
@@ -794,9 +793,8 @@ export async function listTailwindFiles(
     }
     for (const relPath of new Bun.Glob(source.pattern).scanSync({ cwd: base })) {
       const absPath = join(base, relPath);
-      const normRel = relPath.replaceAll("\\", "/");
-      if (absPath.replaceAll("\\", "/").startsWith(distNormPrefix)) continue;
-      if (normRel.split("/").some(shouldPruneDir)) continue;
+      if (absPath.startsWith(`${distAbs}/`)) continue;
+      if (slash(relPath).split("/").some(shouldPruneDir)) continue;
       visitFile(absPath, checkGitIgnore, isNamed);
     }
   }
@@ -940,7 +938,7 @@ export async function processCssFile(
       ? findTailwindConfig(options.root)
       : null;
   if (autoTwConfig) {
-    const relCfg = relative(dirname(filePath), autoTwConfig).replaceAll("\\", "/");
+    const relCfg = relative(dirname(filePath), autoTwConfig);
     const cfgSpec = relCfg.startsWith(".") ? relCfg : `./${relCfg}`;
     source = source.replace(
       /@import\s+(?:url\()?["']tailwindcss["']\)?\s*;/,
@@ -1021,7 +1019,7 @@ export async function processCssFile(
                 const loc = formatMissingUrlLoc(resolvedPath, ref, content, options.root);
                 throw new Error(`${loc}: Missing CSS asset "${ref}"`);
               }
-              const relUrl = relative(entryDir, targetAbs).replaceAll("\\", "/");
+              const relUrl = relative(entryDir, targetAbs);
               const prefixed = relUrl.startsWith(".") ? relUrl : `./${relUrl}`;
               return `url(${quote}${prefixed}${tail}${quote})`;
             });
@@ -1030,7 +1028,7 @@ export async function processCssFile(
         },
         async loadModule(id: string, base: string) {
           options.usedTailwind.hasDynamicModule = true;
-          const resolvedPath = Bun.resolveSync(id, base);
+          const resolvedPath = resolveModule(id, base);
           deps.push(resolvedPath);
           options.usedTailwind.deps.add(resolvedPath);
           const mod = await importUserModule(resolvedPath);
@@ -1089,7 +1087,7 @@ export async function attachCssMapUrls(
     if (root && output.path.endsWith(".css.map")) {
       const map = JSON.parse(await blob.text()) as { sources?: string[] };
       map.sources &&= map.sources.map((source) => {
-        const rel = relative(root, resolve(source)).replaceAll("\\", "/");
+        const rel = relative(root, resolve(source));
         return rel.startsWith("..") ? basename(source) : rel;
       });
       blob = new Blob([JSON.stringify(map)], { type: output.type });

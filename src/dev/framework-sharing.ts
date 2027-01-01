@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { options as preactOptions } from "preact";
 import { IS_DIST, resolveDevBloodjetExport } from "../core/fw-path";
+import { realPath } from "../core/local-file";
+import { dirname, resolve, slash, toNative } from "../core/paths";
 import {
   configureProjectRuntime,
   createProjectState,
@@ -31,14 +31,14 @@ export function ensureFrameworkSharing(): ProjectRuntime {
 
   const isWindows = process.platform === "win32";
   const normalizePath = (filePath: string) => {
-    const slashed = filePath.replaceAll("\\", "/");
+    const slashed = slash(filePath);
     return isWindows ? slashed.toLowerCase() : slashed;
   };
   const toRealPath = (filePath: string) => {
     try {
-      return realpathSync(filePath).replaceAll("\\", "/");
+      return realPath(filePath);
     } catch (error) {
-      if (isResolveMiss(error)) return filePath.replaceAll("\\", "/");
+      if (isResolveMiss(error)) return slash(filePath);
       throw error;
     }
   };
@@ -82,7 +82,7 @@ export function ensureFrameworkSharing(): ProjectRuntime {
     if (isCompat) markCompatIfActive();
     const cached = hostModules.get(absPath);
     if (cached) return cached;
-    const specifier = bareSpecifierByAbsPath.get(absPath) ?? absPath;
+    const specifier = bareSpecifierByAbsPath.get(absPath) ?? toNative(absPath);
     const opts = preactOptions as unknown as Record<string, unknown>;
     const captureCompatHooks = isCompat && !compatOptionsScoped;
     if (captureCompatHooks) compatOptionsScoped = true;
@@ -167,7 +167,7 @@ export function ensureFrameworkSharing(): ProjectRuntime {
             const devTarget = resolveDevBloodjetExport(path);
             if (devTarget) {
               realPath = toRealPath(devTarget);
-              if (!bareSpecifierByAbsPath.has(realPath)) bareSpecifierByAbsPath.set(realPath, devTarget);
+              if (!bareSpecifierByAbsPath.has(realPath)) bareSpecifierByAbsPath.set(realPath, toNative(devTarget));
             } else {
               realPath = null;
             }

@@ -1,5 +1,5 @@
+import { resolve } from "../core/paths";
 import { writeJson, writeOut } from "../core/terminal";
-import { resolve } from "node:path";
 import { readSitemapUrls } from "./sitemaps";
 
 const DEFAULT_INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";

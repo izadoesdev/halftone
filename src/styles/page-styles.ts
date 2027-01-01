@@ -1,7 +1,7 @@
-import { dirname, relative, resolve } from "node:path";
 import { hash } from "../core/cache";
 import { asList } from "../core/http-utils";
 import { pageSources, staticPageMeta } from "../core/internal";
+import { dirname, relative, resolve } from "../core/paths";
 import { warnAboutValue } from "../core/value-warning";
 import type { Layout, Page, Site } from "../index";
 import { mayLimitStyles } from "../routing/rules";
@@ -126,12 +126,11 @@ function selectPageStylePaths(
   const seenPlain = new Set<string>();
   const pushPlain = (target: string[], list?: readonly string[]) => {
     for (const p of list ?? []) {
-      const key = resolve(p).replaceAll("\\", "/");
+      const key = resolve(p);
       if (!seenPlain.has(key) && seenPlain.add(key)) target.push(p);
     }
   };
-  const siteNorm = siteEntry?.replaceAll("\\", "/");
-  const siteRec = siteNorm ? disc.byEntry.get(siteNorm) : undefined;
+  const siteRec = siteEntry ? disc.byEntry.get(siteEntry) : undefined;
   const sitePaths: string[] = [];
   pushPlain(sitePaths, siteRec?.plain);
   pushPlain(sitePaths, asStyleList(site.style).map(resolveStyle));
@@ -147,8 +146,7 @@ function selectPageStylePaths(
     const seenOrd = new Set<string>();
     const addMods = (list?: readonly string[]) => {
       for (const m of list ?? []) {
-        const n = m.replaceAll("\\", "/");
-        if (!seenOrd.has(n) && seenOrd.add(n)) ordered.push(m);
+        if (!seenOrd.has(m) && seenOrd.add(m)) ordered.push(m);
       }
     };
     addMods(siteRec?.modules);
@@ -160,7 +158,7 @@ function selectPageStylePaths(
     ];
     let hasDyn = Boolean(siteRec?.hasDynamicImport);
     for (const f of layoutSrcs) {
-      const rec = disc.byEntry.get(f.replaceAll("\\", "/"));
+      const rec = disc.byEntry.get(f);
       if (rec?.hasDynamicImport) hasDyn = true;
       pushPlain(layoutPaths, rec?.plain);
       addMods(rec?.modules);
@@ -170,7 +168,7 @@ function selectPageStylePaths(
       layouts.flatMap((l) => asStyleList(l.style).map(resolveStyle)),
     );
     for (const f of restSrcs) {
-      const rec = disc.byEntry.get(f.replaceAll("\\", "/"));
+      const rec = disc.byEntry.get(f);
       if (rec?.hasDynamicImport) hasDyn = true;
       pushPlain(pagePaths, rec?.plain);
       addMods(rec?.modules);
@@ -182,13 +180,11 @@ function selectPageStylePaths(
     if (isLive) {
       modPaths = ordered;
     } else {
-      const directSet = new Set(ordered.map((m) => m.replaceAll("\\", "/")));
+      const directSet = new Set(ordered);
       addMods([...disc.modules.keys()]);
       modPaths = ordered.filter((modPath) => {
         const classes = disc.modules.get(modPath) ?? [];
-        return classes.length
-          ? classes.some((cls) => bodyHtml.includes(cls))
-          : directSet.has(modPath.replaceAll("\\", "/"));
+        return classes.length ? classes.some((cls) => bodyHtml.includes(cls)) : directSet.has(modPath);
       });
     }
   } else {
@@ -233,8 +229,7 @@ export async function createPageStyles(options: {
     const seen = new Set<string>();
     const add = (p?: string) => {
       if (!p) return;
-      const n = p.replaceAll("\\", "/");
-      if (!seen.has(n) && seen.add(n)) roots.push(p);
+      if (!seen.has(p) && seen.add(p)) roots.push(p);
     };
     add(options.siteEntry);
     const routeFiles = (site.pages ?? []).flatMap((p) => [...(pageSources.get(p) ?? [])]).sort(compareRouteFiles);
@@ -406,7 +401,7 @@ export async function createPageStyles(options: {
         for (const cls of classes) {
           if (!htmlClasses.has(cls) || hasCssClassRule(pageCss, cls)) continue;
           if (hasCssClassRule(await readCss(await options.link(modPath)), cls)) {
-            const label = (relative(options.root, modPath) || modPath).replaceAll("\\", "/");
+            const label = relative(options.root, modPath) || modPath;
             // The name can come from data of the site, so the build goes on.
             warnAboutValue(
               `Page ${pagePath}: class "${cls}" is one of "${label}", but the page doesn't load its rules.`,

@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
-import { basename, extname } from "node:path";
 import { hashContent, RECENT_NS } from "./cache";
 import { assetPrefix } from "./constants";
+import { basename, extname } from "./paths";
 
 /**
  * A file of the project that a page can show has one public address: its name and a hash of its bytes. An import gives

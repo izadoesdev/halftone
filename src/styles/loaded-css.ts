@@ -1,9 +1,9 @@
 import { writeWarn } from "../core/terminal";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { manifestPath, type Manifest } from "../core/constants";
+import { dirname, join } from "../core/paths";
 import { projectState } from "../core/project-state";
-import { trimEndSlashes } from "../core/slashes";
+import { slash, trimEndSlashes } from "../core/slashes";
 
 const CSS_LOG_KEY = Symbol.for("bloodjet.loadedCss");
 const CSS_PLUGIN_KEY = Symbol.for("bloodjet.cssPlugin");
@@ -21,7 +21,7 @@ export type LoadedCssLog = {
   loading: number;
 };
 
-export const normDir = (path: string) => trimEndSlashes(path.replaceAll("\\", "/"));
+export const normDir = (path: string) => trimEndSlashes(slash(path));
 
 export const getCssLog = (): LoadedCssLog => {
   const g = globalThis as Record<symbol, unknown>;
@@ -110,7 +110,7 @@ export function enableCssModuleTracking(root: string): void {
   const record = (rawPath: string, importer?: string) => {
     const clean = rawPath.split(/[?#]/, 1)[0]!;
     if (!clean.endsWith(".css")) return;
-    const norm = clean.replaceAll("\\", "/");
+    const norm = slash(clean);
     const log = getCssLog();
     const map = norm.endsWith(".module.css") ? log.modules : log.plain;
     let entry = map.get(norm);
@@ -130,7 +130,7 @@ export function enableCssModuleTracking(root: string): void {
         );
       }
     }
-    if (importer) entry.importers.add(importer.replaceAll("\\", "/"));
+    if (importer) entry.importers.add(slash(importer));
   };
   Bun.plugin({
     name: "bloodjet-css-tracker",
@@ -152,7 +152,7 @@ export function enableCssModuleTracking(root: string): void {
         if (!path.endsWith(".module.css")) return undefined;
         const activeRoot = g[CSS_ROOT_KEY] as string | undefined;
         if (!activeRoot) return undefined;
-        const normalizedPath = path.replaceAll("\\", "/");
+        const normalizedPath = slash(path);
         if (!normalizedPath.startsWith(activeRoot + "/")) return undefined;
         const classMap = getCssLog().built?.get(activeRoot)?.[normalizedPath.slice(activeRoot.length + 1)];
         return classMap ? { exports: { default: classMap, ...classMap }, loader: "object" } : undefined;

@@ -1,5 +1,5 @@
-import { resolve } from "node:path";
 import type { ComponentType } from "preact";
+import { resolve } from "../core/paths";
 import type { Layout, Page } from "../index";
 import type { Metadata } from "../seo/head";
 import { validateLayoutExports, validatePageFnSignature } from "../site/validate";

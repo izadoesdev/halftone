@@ -1,8 +1,7 @@
 import { loadBuiltCssModules } from "../styles/loaded-css";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Site } from "../index";
 import {
   clientLoaderFor,
@@ -14,8 +13,9 @@ import { manifestPath, readBuiltManifest, type Files } from "../core/constants";
 import { fwPath, projectRoot } from "../core/fw-path";
 import { NO_STORE } from "../core/http-utils";
 import { jsxPrecompilePlugin } from "../core/jsx-precompile";
-import { findInFolder } from "../core/local-file";
 import { dockerIgnore, localFileDepCopies, siteNameOf } from "../core/data-folder";
+import { findInFolder, realPath, removePath } from "../core/local-file";
+import { basename, dirname, isAbsolute, join, relative, resolve, resolveModule, slash, toNative } from "../core/paths";
 import { realPathOf, refuseReadFolder, REPLACED_FOLDERS } from "../core/project-folders";
 import { listServerContent, projectState } from "../core/project-state";
 import { writeOut, writeWarn } from "../core/terminal";
@@ -121,8 +121,8 @@ const copyKeys = (src: string, dst: string, keys: string[]) =>
 function relImport(fromFile: string, toFile: string): string {
   const realDir = realPathOf(dirname(fromFile));
   const realTarget = realPathOf(toFile);
-  const rel = relative(realDir, realTarget).replaceAll("\\", "/");
-  if (isAbsolute(rel) || /^[a-zA-Z]:\//.test(rel)) return realTarget.replaceAll("\\", "/");
+  const rel = relative(realDir, realTarget);
+  if (isAbsolute(rel)) return realTarget;
   return rel.startsWith(".") ? rel : "./" + rel;
 }
 
@@ -135,10 +135,10 @@ const ownMeta = Object.fromEntries(
 );
 
 function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
-  const normRoot = realpathSync(root).replaceAll("\\", "/");
-  const normDist = realpathSync(distDir).replaceAll("\\", "/");
+  const normRoot = realPath(root);
+  const normDist = realPath(distDir);
   const toStable = (abs: string) => {
-    const n = realpathSync(abs).replaceAll("\\", "/");
+    const n = realPath(abs);
     return n.startsWith(normRoot + "/") ? n.slice(normRoot.length) : n;
   };
   const cssModules = loadBuiltCssModules(distDir);
@@ -162,7 +162,9 @@ function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
           const classMap = cssModules[toStable(args.path).slice(1)];
           return classMap ? { contents: `export default ${JSON.stringify(classMap)};`, loader: "js" } : undefined;
         });
-      build.onResolve({ filter: /^bloodjet:index$/ }, () => ({ path: fwPath(import.meta.dir, "../index.tsx") }));
+      build.onResolve({ filter: /^bloodjet:index$/ }, () => ({
+        path: toNative(fwPath(import.meta.dir, "../index.tsx")),
+      }));
       build.onResolve({ filter: /^\0bj-raw:/ }, (args) => ({
         path: args.path.slice("\0bj-raw:".length),
         namespace: "bj-raw",
@@ -170,7 +172,7 @@ function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
       build.onResolve({ filter: /^[^./]/ }, (args) => {
         if (args.namespace === "bj-raw") return undefined;
         const hit = resolveClientModule(args.path, args.importer, args.resolveDir, clientFiles);
-        if (!hit || !/[\\/]node_modules[\\/]/.test(hit.resolved)) return undefined;
+        if (!hit || !hit.resolved.includes("/node_modules/")) return undefined;
         const id = toStable(hit.resolved);
         const proxy = proxyFor(hit.resolved, readFileSync(hit.resolved, "utf8"));
         if (!proxy) return undefined;
@@ -187,20 +189,20 @@ function islandIdPlugin(root: string, distDir: string): Bun.BunPlugin {
         return { contents: text, loader: clientLoaderFor(file), resolveDir: dirname(file) };
       });
       build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
-        const p = args.path.replaceAll("\\", "/");
-        if (isBloodjetInternalPath(args.path) || p.includes("/.bloodjet/") || p.startsWith(normDist + "/")) return;
+        const p = slash(args.path);
+        if (isBloodjetInternalPath(p) || p.includes("/.bloodjet/") || p.startsWith(normDist + "/")) return;
         const inRoot = p.startsWith(normRoot + "/");
         if (!inRoot || p.includes("/node_modules/")) return;
-        const text = await Bun.file(args.path).text();
-        const id = toStable(args.path);
-        const proxy = proxyFor(args.path, text);
-        if (proxy) clientFiles.add(args.path);
+        const text = await Bun.file(p).text();
+        const id = toStable(p);
+        const proxy = proxyFor(p, text);
+        if (proxy) clientFiles.add(p);
         if (proxy !== null) return { contents: proxy, loader: "js" };
         if (!text.includes("import.meta")) return;
         const clients: Record<string, string> = {};
         for (const [, , spec] of text.matchAll(/,\s*(["'])([^"'\n]+)\1\s*,?\s*\)/g)) {
           try {
-            clients[spec] = toStable(Bun.resolveSync(spec, dirname(args.path)));
+            clients[spec] = toStable(resolveModule(spec, dirname(p)));
           } catch {
             // The last string argument of some other call, not a file.
           }
@@ -245,7 +247,7 @@ async function pickContent({ root, target, content }: PrepareOptions) {
 }
 
 async function copyContent(root: string, { folders, picked }: Info["content"], to: string): Promise<string[]> {
-  await rm(to, { recursive: true, force: true });
+  await removePath(to);
   // Keeps a folder without entries. A hidden file is none.
   const markers = folders.map((dir) => `${dir}/.folder`);
   await Promise.all([".folder", ...markers].map((path) => Bun.write(resolve(to, path), "\n")));
@@ -433,7 +435,7 @@ const MISSING_LOAD_RE = /\bENOENT\b|ERR_MODULE_NOT_FOUND|Cannot find (?:module|p
 
 /** What a built server didn't find, and what to do about it. */
 function explainMissing(stderr: string): string {
-  const path = /ENOENT[^'\n]*'([^'\n]+)'/.exec(stderr)?.[1]?.replaceAll("\\", "/");
+  const path = /ENOENT[^'\n]*'([^'\n]+)'/.exec(slash(stderr))?.[1];
   if (!path) return "It has no node_modules, only what the code imports by name.";
   const file = path.replace(/^.*\/(?:bloodjet-verify-[^/]+|\$bunfs\/root|~BUN\/root)\/(?:\.bloodjet\/)?/, "");
   return (
@@ -485,7 +487,7 @@ async function verifyBundledEntry(
     if (!o.quiet) writeWarn(`[bloodjet] ${msg}`);
     return msg;
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removePath(dir);
   }
 }
 
@@ -922,7 +924,7 @@ function joinPatterns(patterns: readonly string[]): string[] {
 async function buildVercel(o: DeployOptions, info: Info): Promise<DeployResult> {
   const outDir = resolve(o.root, REPLACED_FOLDERS.vercel);
   const bp = o.config.basePath;
-  await rm(outDir, { recursive: true, force: true });
+  await removePath(outDir);
 
   if (info.runtime) {
     const fDir = resolve(outDir, "functions/index.func");
@@ -1063,7 +1065,7 @@ export async function runDeployTarget(options: DeployOptions): Promise<DeployRes
   const files: Files = new Map([[manifestPath, inDist(manifestPath.slice(1))]]);
   if (options.target === "static") {
     const names = new Bun.Glob("**/*").scanSync({ cwd: options.distDir, dot: true });
-    for (const name of names) files.set(`/${name.replaceAll("\\", "/")}`, inDist(name));
+    for (const name of names) files.set(`/${slash(name)}`, inDist(name));
     // The one in dist/ may be from an earlier deploy, and only the author's own is to be completed.
     files.delete("/_headers");
     const own = Bun.file(resolve(options.root, "public/_headers"));

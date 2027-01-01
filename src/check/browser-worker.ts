@@ -265,17 +265,16 @@ async function openBrowserTab(origin: string): Promise<BrowserTab> {
 
 async function checkIslandsAndHydration(ctx: PageRunContext) {
   let scan = await ctx.tab.callProbe<IslandScanResult>("islands");
-  if (!ctx.findings.some((f) => f.kind === "console-error" || f.kind === "failed-request")) {
-    for (
-      let attempt = 0;
-      attempt < 16 &&
-      (scan.islands.some((item) => item.hasBox && !item.hydrated) ||
-        (!ctx.config.hasNavigation && !scan.hasNavigation && scan.unmountedEnhance.length > 0));
-      attempt++
-    ) {
-      await Bun.sleep(50);
-      scan = await ctx.tab.callProbe<IslandScanResult>("islands");
-    }
+  // Also on a page with an error, which may have nothing to do with them: one that only starts late isn't broken.
+  for (
+    let attempt = 0;
+    attempt < 16 &&
+    (scan.islands.some((item) => item.hasBox && !item.hydrated) ||
+      (!ctx.config.hasNavigation && !scan.hasNavigation && scan.unmountedEnhance.length > 0));
+    attempt++
+  ) {
+    await Bun.sleep(50);
+    scan = await ctx.tab.callProbe<IslandScanResult>("islands");
   }
   ctx.islands = scan.islands;
   ctx.visibleBlocks = scan.visibleBlocks;

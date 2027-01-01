@@ -1,7 +1,7 @@
 import { chmod, copyFile, lstat, mkdir, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
 import { hash } from "../core/cache";
+import { resolve } from "../core/paths";
 
 const nativeDir = resolve(import.meta.dir, "../../native");
 const staticPkgDir = resolve(nativeDir, "static");

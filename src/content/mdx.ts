@@ -1,10 +1,10 @@
 import { isBuiltin } from "node:module";
-import { dirname } from "node:path";
 import { h, type ComponentType, type VNode } from "preact";
 import { FILE_IMPORT_RE, importedAddress } from "../core/client-boundary";
 import { FORBIDDEN_KEYS } from "../core/http-body";
 import { htmlTemplate, tpl } from "../core/jsx-precompile";
 import { unguessable } from "../core/internal";
+import { dirname, resolveModule } from "../core/paths";
 import { importUserModule, projectState } from "../core/project-state";
 import { renderContent } from "../render/document-defer";
 import {
@@ -560,7 +560,7 @@ export async function renderMdxPage(
   for (const { specifier, line, defaultName, namespaceName, named } of imports) {
     let file: string;
     try {
-      file = Bun.resolveSync(specifier, dirname(filePath));
+      file = resolveModule(specifier, dirname(filePath));
     } catch {
       return fail(`Can't find "${specifier}"`, filePath, line);
     }

@@ -1,5 +1,4 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { existsSync, statSync } from "node:fs";
 import { h, type ComponentChildren, type ComponentType } from "preact";
 import { mapPool } from "../core/constants";
 import { validateStandardSchema, type StandardSchemaV1 } from "../core/http-body";
@@ -10,6 +9,8 @@ import { inferTextDir } from "../core/http-utils";
 import { fileAt } from "../core/site-files";
 import { ROW_PAGE } from "../core/internal";
 import { dataFolder } from "../core/data-folder";
+import { realPath } from "../core/local-file";
+import { dirname, join, relative, resolve, slash } from "../core/paths";
 import { pathsOverlap, realPathOf } from "../core/project-folders";
 import { projectState, type RegisteredCollection } from "../core/project-state";
 import { getRequestScope, getSharedWork } from "../core/request-scope";
@@ -311,7 +312,7 @@ function mergeCollectionMeta(baseMeta: Metadata, og: Metadata["openGraph"], extr
 function refuseSharedFolder(dir: string, contentDir: string, rootDir: string): void {
   // A folder can be a link to another one.
   const real = realPathOf(contentDir);
-  const isAboveProject = join(realPathOf(rootDir), sep).startsWith(join(real, sep));
+  const isAboveProject = join(realPathOf(rootDir), "/").startsWith(join(real, "/"));
   const codeFolders = ["routes", "src", "src/routes", "public", "dist"].map((name) => realPathOf(join(rootDir, name)));
   if (isAboveProject || codeFolders.includes(real)) {
     throw new Error(
@@ -451,11 +452,11 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
   const contentDir = options.dir ? resolve(rootDir, options.dir) : undefined;
   if (contentDir) refuseSharedFolder(options.dir!, contentDir, rootDir);
   const contentFiles = contentDir
-    ? createContentFiles(contentDir, relative(rootDir, contentDir).replaceAll("\\", "/"), getBuildCtx()?.contentFiles)
+    ? createContentFiles(contentDir, relative(rootDir, contentDir), getBuildCtx()?.contentFiles)
     : undefined;
   /** Only for an entry that was read from a file, by the path of that file. */
   const filesOf = (filePath: string) => {
-    const folder = relative(contentDir!, dirname(filePath)).replaceAll("\\", "/").normalize("NFC");
+    const folder = relative(contentDir!, dirname(filePath)).normalize("NFC");
     return contentFiles?.filesFor(folder || ".");
   };
   const pattern = (options.glob ?? "**/*.{md,mdx}").replace(/^(?:\.\/)+/, "");
@@ -471,8 +472,7 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
     const norm = rel.replaceAll("\\", "/");
     return glob.match(norm) && !isExcludedDir(norm) && !excludes.some((g) => g.match(norm));
   };
-  const listFiles = (dir: string) =>
-    [...glob.scanSync({ cwd: dir, onlyFiles: true })].map((rel) => rel.replaceAll("\\", "/")).filter(isAllowedRel);
+  const listFiles = (dir: string) => [...glob.scanSync({ cwd: dir, onlyFiles: true })].map(slash).filter(isAllowedRel);
   /**
    * What the pages have found in their entries since the files were last listed, so that listing renders only the entries
    * that no page shows. A picture can change later, so nothing stays for the next list.
@@ -661,10 +661,8 @@ export function defineCollection<T = Rec>(options: CollectionOptions<T>): Conten
   function isSurelyListed(rel: string): boolean {
     if (!isAllowedRel(rel) || /(?:^|\/)\./.test(rel)) return false;
     try {
-      const realPath = realpathSync.native(join(contentDir!, rel));
-      return (
-        realPath === realpathSync.native(contentDir!) + sep + rel.replaceAll("/", sep) && statSync(realPath).isFile()
-      );
+      const real = realPath(join(contentDir!, rel));
+      return real === `${realPath(contentDir!)}/${rel}` && statSync(real).isFile();
     } catch {
       return false; // There is no such file, or no file can have this name.
     }

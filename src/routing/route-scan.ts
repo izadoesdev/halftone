@@ -1,8 +1,9 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { CONTROL_CHARS } from "../core/http-utils";
 import type { Mode } from "../core/internal";
 import { isBloodjetInternalPath, transpilerForPath } from "../core/client-boundary";
+import { realPath } from "../core/local-file";
+import { basename, dirname, extname, join, relative, resolve, resolveModule } from "../core/paths";
 import { importUserModule, projectState } from "../core/project-state";
 import { validateSpecialRouteName, validateUnusedRouteFiles, type CandidateRouteFile } from "../site/validate";
 import { createRouteClaimer, RESERVED_ERROR_NAMES } from "./route-claims";
@@ -64,7 +65,7 @@ export function collectStaticImports(entryFile: string, importsOf: Map<string, s
     const file = queue.pop()!;
     if (files.has(file)) continue;
     files.add(file);
-    if (file.includes(`${sep}node_modules${sep}`)) continue;
+    if (file.includes("/node_modules/")) continue;
     queue.push(...importsOf.getOrInsertComputed(file, () => resolveStaticImports(file)));
   }
   return files;
@@ -75,7 +76,7 @@ function resolveStaticImports(file: string): string[] {
   for (const { kind, path } of transpilerForPath(file).scanImports(readFileSync(file, "utf8"))) {
     if (kind === "dynamic-import" || path.startsWith("node:") || path.startsWith("bun:")) continue;
     try {
-      const target = Bun.resolveSync(path, dirname(file));
+      const target = resolveModule(path, dirname(file));
       if (/\.[cm]?[jt]sx?$/.test(target)) resolved.push(target);
     } catch {
       // A virtual or external specifier: not a file of the site.
@@ -104,7 +105,7 @@ export function collectReachable(
     const file = queue.pop()!;
     if (files.has(file) || stopAt?.has(file)) continue;
     files.add(file);
-    if (file.includes(`${sep}node_modules${sep}`)) continue;
+    if (file.includes("/node_modules/")) continue;
     const passedOn = clientModules.get(file);
     if (passedOn && !intoClientFiles) {
       queue.push(...passedOn);
@@ -122,7 +123,7 @@ export function collectReachable(
           if (imp.path.startsWith("node:") || imp.path.startsWith("bun:")) continue;
           if (!imp.path.startsWith(".") && !imp.path.startsWith("/")) imports.push("pkg:" + imp.path);
           try {
-            const resolved = Bun.resolveSync(imp.path, dir);
+            const resolved = resolveModule(imp.path, dir);
             if (isBloodjetInternalPath(resolved)) continue;
             if (/\.[cm]?[jt]sx?$/.test(resolved)) imports.push(resolved);
             else imports.push("data:" + resolved);
@@ -167,16 +168,16 @@ export function discoverIslands(
 }
 
 function resolveSafeSymlink(fullPath: string, realRoot: string): { isDir: boolean; realPath: string } {
-  let realPath: string;
+  let real: string;
   try {
-    realPath = realpathSync(fullPath);
+    real = realPath(fullPath);
   } catch {
     throw new Error(`Symlink "${fullPath}" is broken or escapes project root "${realRoot}"`);
   }
-  if (realPath !== realRoot && !realPath.startsWith(realRoot + sep)) {
+  if (real !== realRoot && !real.startsWith(realRoot + "/")) {
     throw new Error(`Symlink "${fullPath}" escapes project root "${realRoot}"`);
   }
-  return { isDir: statSync(realPath).isDirectory(), realPath };
+  return { isDir: statSync(real).isDirectory(), realPath: real };
 }
 
 function checkDirectory(candidate: string, realRoot: string): string | undefined {
@@ -189,7 +190,7 @@ function checkDirectory(candidate: string, realRoot: string): string | undefined
 export function findRoutesDir(root: string): { dir: string; srcDir: string } | undefined {
   const absRoot = resolve(root);
   if (!lstatSync(absRoot, { throwIfNoEntry: false })) return undefined;
-  const realRoot = realpathSync(absRoot);
+  const realRoot = realPath(absRoot);
   const rootRoutes = checkDirectory(join(absRoot, "routes"), realRoot);
   const srcDir = join(absRoot, "src");
   const srcRoutes = checkDirectory(srcDir, realRoot) ? checkDirectory(join(srcDir, "routes"), realRoot) : undefined;
@@ -216,10 +217,10 @@ export interface RouteSource {
 }
 
 export function diskRouteSource(absRoot: string, routesDir: string): RouteSource {
-  const realRoot = realpathSync(absRoot);
+  const realRoot = realPath(absRoot);
   return {
     dir: routesDir,
-    realDir: realpathSync(routesDir),
+    realDir: realPath(routesDir),
     list: (absDir, realDir) =>
       readdirSync(absDir, { withFileTypes: true }).map((entry) => {
         if (entry.isSymbolicLink()) {
@@ -370,7 +371,7 @@ export function toLiveSyntax(bracketPath: string): string {
     .replace(/\[(\w+)\]/g, ":$1");
 }
 
-export const relPath = (absRoot: string, abs: string) => relative(absRoot, abs).replaceAll("\\", "/");
+export const relPath = (absRoot: string, abs: string) => relative(absRoot, abs);
 
 export function indexScannedNodes(
   absRoot: string,

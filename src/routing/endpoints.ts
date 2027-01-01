@@ -1,6 +1,7 @@
-import { readFileSync, realpathSync } from "node:fs";
-import { join, relative } from "node:path";
+import { readFileSync } from "node:fs";
 import { transpilerForPath } from "../core/client-boundary";
+import { realPath } from "../core/local-file";
+import { join, relative, slash } from "../core/paths";
 
 const API_STATIC_SEG = /^[a-zA-Z0-9._-]+$/;
 const API_PARAM_SEG = /^(?:\[\[(\.\.\.)?([a-zA-Z]\w*)\]\]|\[(\.\.\.)?([a-zA-Z]\w*)\])$/;
@@ -70,7 +71,7 @@ const endpointShape = (routePath: string) =>
 const sameDir = (a: string, b: string) => {
   if (a === b) return true;
   try {
-    return realpathSync.native(a) === realpathSync.native(b);
+    return realPath(a) === realPath(b);
   } catch {
     return false;
   }
@@ -93,10 +94,10 @@ export function scanEndpoints(
   const seen = new Map<string, string>();
   for (const dir of dirs) {
     for (const rawName of [...new Bun.Glob("api/**/*.ts").scanSync({ cwd: dir, dot: true })].sort()) {
-      const name = rawName.replaceAll("\\", "/");
+      const name = slash(rawName);
       if (SKIP_ROUTE_FILE.test(name)) continue;
       const abs = join(dir, name);
-      const displayPath = relative(root, abs).replaceAll("\\", "/") || name;
+      const displayPath = relative(root, abs) || name;
       const exported = scanFileExports(abs, displayPath);
       validateExports?.(exported, name, abs);
       if (!exported.some((e) => HTTP_VERB_SET.has(e))) continue;

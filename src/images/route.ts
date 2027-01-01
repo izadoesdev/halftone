@@ -2,8 +2,7 @@ import { logError, printFew } from "../core/log-error";
 import { SizedCache } from "../core/sized-cache";
 import { writeWarn } from "../core/terminal";
 import { warnAboutValue } from "../core/value-warning";
-import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { hash } from "../core/cache";
 import { timingSafeEqual } from "../core/crypto";
 import { decodeEntities } from "../core/entities";
@@ -16,6 +15,8 @@ import {
   type FetchLike,
 } from "../core/outbound";
 import { markImageLayout } from "../core/image-layout";
+import { replaceFile } from "../core/local-file";
+import { join } from "../core/paths";
 import { safeLocation } from "../core/redirect";
 import {
   createLimiter,
@@ -354,7 +355,7 @@ function createDiskMemoryCache(maxMemBytes: number, dir?: string, maxDiskBytes =
         const head = Buffer.from(`${entry.type}\t${entry.etag}\t${entry.ttl}\t${entry.exp}\n`);
         const out = Buffer.concat([head, entry.bytes]);
         await Bun.write(tmpPath, out);
-        await rename(tmpPath, join(dir, key));
+        await replaceFile(tmpPath, join(dir, key));
         for (const evicted of disk.set(key, out.byteLength, out.byteLength)) {
           await removeQuietly(join(dir, evicted.key));
         }

@@ -1,8 +1,8 @@
 import { rm, stat } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
 import { errorOutputs, errorPages, manifestPath, mapPool, type Files, type Manifest } from "../core/constants";
 import { fwPath, projectRoot } from "../core/fw-path";
 import { dataFolder, openDataFolder, replacedAssetsFolder } from "../core/data-folder";
+import { join, relative, resolve, slash } from "../core/paths";
 import { getProjectRuntime } from "../core/project-state";
 import { countOf, writeJson, writeOut, writeWarn } from "../core/terminal";
 import { filename } from "../routing/route-match";
@@ -48,7 +48,7 @@ async function pruneReplacedAssets(store: string, nextFiles: Files): Promise<voi
     for (const n of new Bun.Glob("**/*").scanSync({ cwd: store, dot: true })) {
       const f = resolve(store, n);
       const st = await stat(f).catch(() => null);
-      if (!st || nextFiles.has(`/${n.replaceAll("\\", "/")}`) || (ttlMs > 0 && st.mtimeMs < cutoff)) {
+      if (!st || nextFiles.has(`/${slash(n)}`) || (ttlMs > 0 && st.mtimeMs < cutoff)) {
         await rm(f, { force: true });
       } else kept.push([f, st.mtimeMs]);
     }
@@ -196,7 +196,7 @@ export async function publish(
   } else {
     writeOut(`Bloodjet built ${countOf(pages, "page")} and ${countOf(assets, "asset")} in ${durationMs} ms`);
     if (deploy) {
-      const shown = relative(root, deploy.files?.[0] ?? deploy.outDir).replaceAll("\\", "/") || ".";
+      const shown = relative(root, deploy.files?.[0] ?? deploy.outDir) || ".";
       writeOut(`  Deploy target ${deploy.target} -> ${shown}`);
     }
     if (createdSqlite.length) {

@@ -3,7 +3,7 @@ import { writeWarn } from "../core/terminal";
 import { logError } from "../core/log-error";
 import { SizedCache } from "../core/sized-cache";
 import { statSync } from "node:fs";
-import { isAbsolute, posix, resolve } from "node:path";
+import { posix } from "node:path";
 import type { ComponentChildren } from "preact";
 import { contentCache, hash } from "../core/cache";
 import { decodeEntities } from "../core/entities";
@@ -17,6 +17,7 @@ import { getRequestScope, getSharedWork, SharedWork } from "../core/request-scop
 import { createLimiter } from "../images/optimize";
 import { loadSafeImage, safeLocalPath, type FindPicture } from "../images/safe";
 import { assetPrefix, errorPages, type Manifest } from "../core/constants";
+import { isAbsolute, resolve } from "../core/paths";
 import { fileAt, isFileAddress } from "../core/site-files";
 import { warnAboutPicture } from "../core/value-warning";
 import type { Address, Page, Site } from "../index";

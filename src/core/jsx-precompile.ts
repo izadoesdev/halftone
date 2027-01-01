@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, extname, join, relative } from "node:path";
 import {
   clientLoaderFor,
   clientProxyForModule,
@@ -34,6 +33,7 @@ import {
   type Gap,
   type JsxElement,
 } from "./jsx-scan";
+import { basename, dirname, extname, join, relative, slash } from "./paths";
 
 export {
   attr,
@@ -672,7 +672,7 @@ function refuseRelativePictures(source: string, file: string, siteRoots: Iterabl
   const found = [folder, ...[...siteRoots].flatMap((root) => [join(root, "src"), root])]
     .map((base) => join(base, path))
     .find((candidate) => existsSync(candidate));
-  const written = found ? relative(folder, found).replaceAll("\\", "/") : path;
+  const written = found ? relative(folder, found) : path;
   const specifier = written.startsWith(".") ? written : `./${written}`;
   const words = basename(path, extname(path)).split(/[^a-z0-9]+/i);
   const name = words.map((word, i) => (i ? word.slice(0, 1).toUpperCase() + word.slice(1) : word)).join("");
@@ -705,7 +705,7 @@ export function jsxPrecompilePlugin(siteRoots: ReadonlySet<string> = new Set()):
       publishImports(build);
       build.onLoad({ filter: /\.[jt]sx(?:\?.*)?$/ }, (args) => {
         const qPos = args.path.indexOf("?");
-        const realPath = qPos >= 0 ? args.path.slice(0, qPos) : args.path;
+        const realPath = slash(qPos >= 0 ? args.path.slice(0, qPos) : args.path);
         if (isBloodjetInternalPath(realPath) || /[\\/]node_modules[\\/]/.test(realPath)) return undefined;
         const query = qPos >= 0 ? args.path.slice(qPos + 1) : "";
         const isRaw = `?${query}&`.startsWith(`${RAW_MODULE}&`);

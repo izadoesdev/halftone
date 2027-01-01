@@ -1,5 +1,3 @@
-import { realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
 import type { ObservabilityRuntime } from "../batteries/observability";
 import { createBuildCache, type LazyBuild } from "../build/build";
 import { assetPrefix, type Files } from "../core/constants";
@@ -12,6 +10,8 @@ import { loadClientResolver } from "../routing/rules";
 import { createDevEnvSync, ENV_FILE_RE } from "./env-sync";
 import { rewritePageStyles, tryCssFastPath, tryIslandFastPath, type CssSwap } from "./fast-rebuild";
 import { dataFolder } from "../core/data-folder";
+import { realPath } from "../core/local-file";
+import { dirname, join, resolve } from "../core/paths";
 import { createFileWatch, DB_FILE_RE, isIgnoredDevPath } from "./file-watch";
 import { createProjectGraph, type ProjectGraph } from "./project-graph";
 import { attachLazyLifecycle, type Snapshot } from "./snapshot";
@@ -37,9 +37,7 @@ export function devSite(
   const importedDbs = new Set<string>();
   const externalWatchDirs = new Set<string>();
   let isOverWatchLimit = false;
-  const normRootPath = trimEndSlashes(root.replaceAll("\\", "/"));
-  const normRootPrefix = normRootPath + "/";
-  const prefix = root.endsWith("/") ? root : root + "/";
+  const prefix = trimEndSlashes(root) + "/";
 
   let distDir = "dist";
   let valid = false;
@@ -58,21 +56,20 @@ export function devSite(
   /** Edits that failed to build. `current` stays the last good build, and the next one takes these along. */
   const unbuilt = new Set<string>();
 
-  const isImported = (rel: string) => importedDbs.has(resolve(root, rel).replaceAll("\\", "/"));
+  const isImported = (rel: string) => importedDbs.has(resolve(root, rel));
   const watch = createFileWatch(root, () => distDir, isImported);
 
   function syncImportedDbs() {
     importedDbs.clear();
     const extraWatched = new Set<string>();
     const consider = (path: string) => {
-      const norm = path.replaceAll("\\", "/");
-      if (norm.startsWith(normRootPrefix)) {
-        if (DB_FILE_RE.test(norm)) {
-          importedDbs.add(norm);
-          extraWatched.add(norm);
+      if (path.startsWith(prefix)) {
+        if (DB_FILE_RE.test(path)) {
+          importedDbs.add(path);
+          extraWatched.add(path);
         }
-      } else if (norm && !norm.includes("/node_modules/")) {
-        extraWatched.add(norm);
+      } else if (path && !path.includes("/node_modules/")) {
+        extraWatched.add(path);
       }
     };
     for (const path of cache.pageInputs) consider(path);
@@ -82,14 +79,14 @@ export function devSite(
     isOverWatchLimit = false;
     const realRootPrefix = (() => {
       try {
-        return trimEndSlashes(realpathSync(root).replaceAll("\\", "/")) + "/";
+        return trimEndSlashes(realPath(root)) + "/";
       } catch {
-        return normRootPrefix;
+        return prefix;
       }
     })();
     const candidateDirs = new Set<string>();
     for (const p of extraWatched) {
-      if (p.startsWith(normRootPrefix) || p.startsWith(realRootPrefix)) continue;
+      if (p.startsWith(prefix) || p.startsWith(realRootPrefix)) continue;
       if (p.includes("/node_modules/")) continue;
       candidateDirs.add(dirname(p));
     }
@@ -148,7 +145,7 @@ export function devSite(
     const trackedByReal = new Map<string, string>();
     const indexTracked = (p: string) => {
       try {
-        const real = realpathSync(p).replaceAll("\\", "/");
+        const real = realPath(p);
         if (!trackedByReal.has(real)) trackedByReal.set(real, p);
       } catch {}
     };
@@ -162,7 +159,7 @@ export function devSite(
     for (const p of changed) {
       if (p === root) continue;
       try {
-        const real = realpathSync(p).replaceAll("\\", "/");
+        const real = realPath(p);
         const tracked = trackedByReal.get(real);
         if (tracked) {
           out.add(tracked);
@@ -270,7 +267,7 @@ export function devSite(
     const started = performance.now();
 
     buildSeq++;
-    if ([...changed].some((p) => ENV_FILE_RE.test(p.replaceAll("\\", "/")))) envSync.sync();
+    if ([...changed].some((p) => ENV_FILE_RE.test(p))) envSync.sync();
     cssSwaps.length = 0;
     const pendingSsr = ssrDirty ? new Set(ssrDirtyFiles) : undefined;
     if (ssrDirty) {
@@ -278,10 +275,7 @@ export function devSite(
       ssrDirtyFiles.clear();
     }
 
-    const isPublic = (path: string) => {
-      const norm = path.replaceAll("\\", "/");
-      return norm === normRootPath + "/public" || norm.startsWith(normRootPath + "/public/");
-    };
+    const isPublic = (path: string) => path === prefix + "public" || path.startsWith(prefix + "public/");
     const initial = !current;
     const edited = new Set<string>();
     let isCacheAhead = false;

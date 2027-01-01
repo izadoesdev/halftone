@@ -1,13 +1,11 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
 import { RAW_MODULE } from "./constants";
 import { addressOf } from "./site-files";
 import { fwPath } from "./fw-path";
+import { basename, dirname, join, resolve, resolveModule, slash, toNative } from "./paths";
 import { trimEndSlashes } from "./slashes";
 
-const IS_WIN = process.platform === "win32";
-const BLOODJET_SRC_DIR = resolve(import.meta.dir, "..").replaceAll("\\", "/") + "/";
-const BLOODJET_SRC_DIR_CMP = IS_WIN ? BLOODJET_SRC_DIR.toLowerCase() : BLOODJET_SRC_DIR;
+const BLOODJET_SRC_DIR = resolve(import.meta.dir, "..") + "/";
 const INDEX_SPECIFIER = JSON.stringify(fwPath(import.meta.dir, "../index.tsx"));
 const REACT_PKG_IMPORT_RE = /^(?:react|react-dom|preact\/hooks|preact\/compat)(?:\/|$)/;
 const CLIENT_HOOK_IDENT_RE = /\buse(?:State|Reducer|Effect|LayoutEffect|ImperativeHandle|SyncExternalStore)\b/;
@@ -35,10 +33,8 @@ export function transpilerForPath(filePath: string): Bun.Transpiler {
   return getClientTranspiler(clientLoaderFor(filePath));
 }
 
-export function isBloodjetInternalPath(path: string): boolean {
-  const norm = path.replaceAll("\\", "/");
-  return IS_WIN ? norm.toLowerCase().startsWith(BLOODJET_SRC_DIR_CMP) : norm.startsWith(BLOODJET_SRC_DIR);
-}
+export const isBloodjetInternalPath = (path: string): boolean =>
+  path.replaceAll("\\", "/").startsWith(BLOODJET_SRC_DIR);
 
 function transpileClean(source: string, loader: ClientLoaderKind): string | null {
   try {
@@ -68,7 +64,7 @@ export function assertNoUseServerDirective(realPath: string, source: string, loa
 const pkgReactDepCache = new Map<string, boolean>();
 
 export function nodeModulePackageRoot(filePath: string): string | null {
-  const norm = filePath.replaceAll("\\", "/");
+  const norm = slash(filePath);
   const idx = norm.lastIndexOf("/node_modules/");
   if (idx < 0) return null;
   const rest = norm.slice(idx + "/node_modules/".length);
@@ -153,7 +149,7 @@ export function nodeModuleUsesClientHooks(
       if (imp.kind === "dynamic-import" || imp.path.startsWith("node:") || REACT_PKG_IMPORT_RE.test(imp.path)) continue;
       let depPath: string;
       try {
-        depPath = Bun.resolveSync(imp.path, dir);
+        depPath = resolveModule(imp.path, dir);
       } catch {
         continue;
       }
@@ -188,7 +184,7 @@ function starComponentNames(
     let targetSource: string;
     let targetExports: string[];
     try {
-      target = Bun.resolveSync(path, dirname(filePath));
+      target = resolveModule(path, dirname(filePath));
       if (visited.has(target)) continue;
       targetSource = readFileSync(target, "utf8");
       targetExports = getClientTranspiler(clientLoaderFor(target)).scan(targetSource).exports;
@@ -278,7 +274,7 @@ export function clientProxyForModule(
 
 export function tryResolve(specifier: string, baseDir: string): string | undefined {
   try {
-    return Bun.resolveSync(specifier, baseDir);
+    return resolveModule(specifier, baseDir);
   } catch {
     // Probing candidate specifiers; callers fall back or surface a clear error.
     return undefined;
@@ -299,7 +295,7 @@ export function resolveClientModule(
     importer.includes(RAW_MODULE) ||
     /[\\/]node_modules[\\/]/.test(importer) ||
     isBloodjetInternalPath(importer) ||
-    clientFiles?.has(importer)
+    clientFiles?.has(slash(importer))
   )
     return null;
   const resolved = tryResolve(specifier, resolveDir);
@@ -421,7 +417,7 @@ const typeOfImport = async (file: string, specifier: string) => (await importTyp
 export async function publicImportsOf(file: string): Promise<string[]> {
   if (!isAuthorCode(file)) return [];
   const published = [...(await importTypesOf(file))].filter(([path, type]) => FILE_IMPORT_RE.test(path) && !type);
-  return published.map(([path]) => Bun.resolveSync(path, dirname(file)));
+  return published.map(([path]) => resolveModule(path, dirname(file)));
 }
 
 /**
@@ -511,7 +507,7 @@ export function publishImports(build: Bun.PluginBuilder): void {
   }));
   if (!isBundle)
     build.onLoad({ filter: FILE_IMPORT_RE }, ({ path }) => {
-      const file = path.split("?", 1)[0]!;
+      const file = slash(path.split("?", 1)[0]!);
       if (!unnamed.has(file)) return undefined;
       const name = basename(file);
       throw new Error(
@@ -528,7 +524,7 @@ export function publishImports(build: Bun.PluginBuilder): void {
   build.onLoad({ filter: /.*/, namespace: "bj-import" }, async (args) => {
     const { from, path, file } = JSON.parse(args.path) as { from: string; path: string; file: string };
     const type = await typeOfImport(from, path);
-    if (type === "file") return { contents: `export default ${JSON.stringify(file)};`, loader: "js" };
+    if (type === "file") return { contents: `export default ${JSON.stringify(toNative(file))};`, loader: "js" };
     const contents = type
       ? `export { default } from ${JSON.stringify(file)} with { type: ${JSON.stringify(type)} };`
       : `export default ${JSON.stringify(importedAddress(file))};`;

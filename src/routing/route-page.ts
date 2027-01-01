@@ -1,7 +1,7 @@
-import { dirname, relative } from "node:path";
 import { h, isValidElement, type ComponentChildren, type ComponentType } from "preact";
 import { pageSources } from "../core/internal";
 import { PageContext, pageContexts, renderView, SharedContext } from "../core/page-context";
+import { dirname, relative } from "../core/paths";
 import {
   forbidden,
   notFound,
@@ -398,7 +398,7 @@ async function loadMdxPageModule(pageFile: string, { root, routesDir }: RouteTre
   const { parseFrontmatter, readWritten, renderMarkdown } = await import("../content/parse");
   const { data, body, bodyLine } = parseFrontmatter(await readWritten(pageFile), pageFile);
   const { createContentFiles } = await import("../content/content-files");
-  const folder = relative(routesDir, dirname(pageFile)).replaceAll("\\", "/").normalize("NFC") || ".";
+  const folder = relative(routesDir, dirname(pageFile)).normalize("NFC") || ".";
   const { picture } = createContentFiles(routesDir, relPath(root, routesDir)).filesFor(folder);
   const files = { picture, download: () => undefined };
   const mdOpts = { filePath: pageFile, files, lineOffset: bodyLine };

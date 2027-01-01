@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { realPath } from "./local-file";
+import { basename, join, resolve, slash } from "./paths";
 
 const PKG_DIR_PATH = resolve(import.meta.dir, "..");
 export const PKG_DIR: "dist" | "src" = basename(PKG_DIR_PATH) === "dist" ? "dist" : "src";
@@ -14,11 +15,12 @@ export const fwPath = (dir: string, rel: string) => resolve(dir, IS_DIST ? rel.r
  */
 export function projectRoot(directory: string): string {
   try {
-    const real = realpathSync.native(resolve(directory));
-    const realDir = realpathSync.native(import.meta.dir);
+    const real = realPath(resolve(directory));
+    const ownDir = slash(import.meta.dir);
+    const realDir = realPath(ownDir);
     // A project that holds Bloodjet itself is spelled the way its modules are, which can differ in upper case.
-    const suffix = realDir.startsWith(real + sep) ? realDir.slice(real.length) : "";
-    return suffix && import.meta.dir.endsWith(suffix) ? import.meta.dir.slice(0, -suffix.length) : real;
+    const suffix = realDir.startsWith(real + "/") ? realDir.slice(real.length) : "";
+    return suffix && ownDir.endsWith(suffix) ? ownDir.slice(0, -suffix.length) : real;
   } catch {
     // `bloodjet init` names a folder that does not exist yet.
     return resolve(directory);

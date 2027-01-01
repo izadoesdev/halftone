@@ -1,9 +1,9 @@
-import { resolve } from "node:path";
 import { h, type ComponentType } from "preact";
 import { renderServer } from "../render/ssr";
 import { compile } from "../build/build";
 import { createCookieJar } from "../core/cookies";
 import { Islands, type Mode } from "../core/internal";
+import { resolve } from "../core/paths";
 import { encodeProps } from "../core/props";
 import { createFetch } from "./serve";
 

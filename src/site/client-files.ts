@@ -1,7 +1,7 @@
-import { realpathSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { refuseServerFiles } from "../core/client-boundary";
 import { fwPath } from "../core/fw-path";
+import { dirname, extname, isAbsolute, join, relative, resolve, resolveModule } from "../core/paths";
+import { realPathOf } from "../core/project-folders";
 import { trimEndSlashes } from "../core/slashes";
 
 /** Bloodjet's own files that may be in a browser bundle. The build refuses every other one. */
@@ -83,18 +83,10 @@ const NODE_MODULES_RE = /(?:^|\/)node_modules\//;
 const PKG_SUBPATH_RE = /(?:^|\/)node_modules\/bloodjet\/(?:src|dist)\/(.+)$/;
 
 const stripQuery = (p: string) => p.replaceAll("\\", "/").split(/[?#]/, 1)[0]!;
+/** A path with a drive letter counts on every system, so that a check is never looser than on Windows. */
 const isAbsPath = (p: string) => isAbsolute(p) || /^[A-Za-z]:\//.test(p);
-
-function real(p: string): string {
-  try {
-    return realpathSync(p).replaceAll("\\", "/");
-  } catch {
-    // A path that doesn't exist yet still needs its real folder: macOS /var/folders is /private/var/folders.
-    const parent = dirname(p);
-    const resolved = isAbsolute(p) && parent !== p ? join(real(parent), basename(p)) : p;
-    return resolved.replaceAll("\\", "/");
-  }
-}
+/** A name that leads to no place on the disk stays as it is. */
+const real = (p: string) => (isAbsPath(p) ? realPathOf(p) : p);
 
 const PKG_ROOT = resolve(import.meta.dir, "../..");
 const BLOODJET_DIRS = [join(PKG_ROOT, "src"), join(PKG_ROOT, "dist")].map(real);
@@ -110,16 +102,7 @@ for (const entry of CLIENT_ALLOWLIST) {
 }
 
 function relToRoot(p: string, root: string): string {
-  if (!isAbsPath(p)) return p;
-  const rp = real(p);
-  const rr = trimEndSlashes(real(root));
-  if (/^[A-Za-z]:\//.test(rp) && /^[A-Za-z]:\//.test(rr)) {
-    const lowP = rp.toLowerCase();
-    const lowR = rr.toLowerCase();
-    if (lowP.startsWith(lowR + "/")) return rp.slice(rr.length + 1);
-    return rp;
-  }
-  return relative(rr, rp).replaceAll("\\", "/");
+  return isAbsPath(p) ? relative(real(root), real(p)) : p;
 }
 
 function deny(target: string, by?: string): never {
@@ -231,11 +214,7 @@ export const CLIENT_CSS_ASSET_EXTS = new Set([
 ]);
 
 function isInsideDir(target: string, dir: string): boolean {
-  const base = trimEndSlashes(dir);
-  if (/^[A-Za-z]:\//.test(target) && /^[A-Za-z]:\//.test(base)) {
-    return target.toLowerCase().startsWith(base.toLowerCase() + "/");
-  }
-  return target.startsWith(base + "/");
+  return target.startsWith(trimEndSlashes(dir) + "/");
 }
 
 function denyCssAsset(reason: string, target: string, by?: string): never {
@@ -261,9 +240,9 @@ export function assertClientCssAsset(
 ): void {
   const clean = stripQuery(rawPath);
   const display = label ?? clean;
-  const lexicalAbs = resolve(clean).replaceAll("\\", "/");
+  const lexicalAbs = resolve(clean);
   const realRoot = trimEndSlashes(real(root));
-  const lexicalRoot = trimEndSlashes(resolve(root).replaceAll("\\", "/"));
+  const lexicalRoot = trimEndSlashes(resolve(root));
   const rp = virtual ? lexicalAbs : real(clean);
 
   for (const dir of BLOODJET_DIRS) {
@@ -326,7 +305,7 @@ function resolveCandidate(clean: string, importer: string): string {
   const dir = importer && isAbsPath(importer) ? dirname(importer) : "";
   if (dir) {
     try {
-      return Bun.resolveSync(clean, dir);
+      return resolveModule(clean, dir);
     } catch {
       // Synthetic path or unresolved specifier: fall back to lexical path join.
     }

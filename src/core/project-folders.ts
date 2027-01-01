@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { realPath } from "./local-file";
+import { basename, dirname, join, resolve } from "./paths";
 import { projectState } from "./project-state";
 
 /** All of public/ is published, and files in the others become pages and endpoints. */
@@ -54,7 +55,7 @@ export function createFileKey(root: string): (path: string) => string {
 export function realPathOf(path: string): string {
   const full = resolve(path);
   try {
-    return realpathSync.native(full);
+    return realPath(full);
   } catch {
     const parent = dirname(full);
     return parent === full ? full : join(realPathOf(parent), basename(full));
@@ -63,7 +64,7 @@ export function realPathOf(path: string): string {
 
 /** Whether two paths are the same or one is inside the other, on any disk. */
 export function pathsOverlap(first: string, second: string): boolean {
-  const [a, b] = [first, second].map((path) => join(sameFileKey(realPathOf(path)), sep)) as [string, string];
+  const [a, b] = [first, second].map((path) => join(sameFileKey(realPathOf(path)), "/")) as [string, string];
   return a.startsWith(b) || b.startsWith(a);
 }
 

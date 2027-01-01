@@ -3,7 +3,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { chmodSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join } from "../core/paths";
 import { serverLine, writeOut, writeStyled } from "../core/terminal";
 import { getShutdown } from "../server/shutdown";
 import { checkPortAvailable, parseWorkerCount, supervise } from "../server/workers";

@@ -1,11 +1,11 @@
-import { realpathSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
 import { assetPrefix, errorOutputs, type Files } from "../core/constants";
 import { ROW_PAGE } from "../core/internal";
 import { createFileKey, realPathOf, sameFileKey } from "../core/project-folders";
 import { projectState } from "../core/project-state";
 import type { Page, Site } from "../index";
 import { asList } from "../core/http-utils";
+import { realPath } from "../core/local-file";
+import { relative, resolve, resolveModule, slash } from "../core/paths";
 import { warnAboutValue } from "../core/value-warning";
 import { filename } from "../routing/route-match";
 
@@ -96,13 +96,13 @@ export function collectPublicFiles(
 ): { files: Files; publicHtml: string[] } {
   const files: Files = new Map(cachedPublic);
   if (!cachedPublic) {
-    const realRoot = realpathSync(root);
+    const realRoot = realPath(root);
     const scanned = [
       ...new Bun.Glob("public/**/*").scanSync({ cwd: root }),
       ...new Bun.Glob("public/.well-known/**/*").scanSync({ cwd: root }),
     ];
     for (const raw of scanned) {
-      const name = raw.replaceAll("\\", "/");
+      const name = slash(raw);
       const p = name.slice(6);
       const allowed =
         p === "/_headers" ||
@@ -110,7 +110,7 @@ export function collectPublicFiles(
         /^\/\.well-known(?:\/[\w-][\w.-]*)+$/.test(p) ||
         /^\/(?:[\w-]+\/)*[\w-][\w.-]*\.\w+$/.test(p);
       refuseUnderAssetPrefix("Public file", p, localAssetPrefix);
-      if (!allowed || /^\/api\//i.test(p) || Bun.resolveSync("./" + name, realRoot) !== resolve(realRoot, name)) {
+      if (!allowed || /^\/api\//i.test(p) || resolveModule("./" + name, realRoot) !== resolve(realRoot, name)) {
         throw new Error(`Invalid public asset path: ${p}`);
       }
       files.set(p, Bun.file(resolve(root, name)));
@@ -125,9 +125,9 @@ export function refuseNestedCollections(root: string): void {
   const dirs = new Map([...projectState().collections.values()].map(({ dir }) => [realPathOf(dir), dir]));
   const places = [...dirs.keys()].sort();
   for (const outer of places) {
-    const inner = places.find((place) => place.startsWith(outer + sep));
+    const inner = places.find((place) => place.startsWith(outer + "/"));
     if (!inner) continue;
-    const names = [inner, outer].map((place) => `"${relative(root, dirs.get(place)!).replaceAll("\\", "/")}"`);
+    const names = [inner, outer].map((place) => `"${relative(root, dirs.get(place)!)}"`);
     throw new Error(
       `The content collection in ${names[0]} is inside the one in ${names[1]}. Give each a folder of its own.`,
     );

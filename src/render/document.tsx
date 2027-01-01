@@ -350,7 +350,7 @@ export async function document(
     previous?.signature === signature &&
     !previous.hasUnresolved &&
     build?.next &&
-    ![...previous.refs.values()].some((ref) => build.changed?.has(ref.path.replaceAll("\\", "/")))
+    ![...previous.refs.values()].some((ref) => build.changed?.has(ref.path))
   ) {
     for (const [key, ref] of previous.refs) {
       recordManifestAsset(manifest, key, ref.src, ref.asset);

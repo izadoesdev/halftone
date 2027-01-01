@@ -8,13 +8,14 @@ import {
   statSync,
   utimesSync,
 } from "node:fs";
-import { rename, rm } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { rm } from "node:fs/promises";
 import { version } from "../../package.json";
 import { hash } from "../core/cache";
 import { randomId } from "../core/crypto";
 import type { Bundle, Files, LazyFiles } from "../core/constants";
 import { IS_DIST } from "../core/fw-path";
+import { replaceFile } from "../core/local-file";
+import { basename, dirname, extname, join, resolve } from "../core/paths";
 import type { StyleCache, TailwindScan } from "../styles";
 
 const CACHE_VERSION = 5;
@@ -123,7 +124,7 @@ export async function writeAtomicJson(target: string, data: unknown): Promise<vo
   mkdirSync(dirname(target), { recursive: true });
   const temp = `${target}.${Bun.randomUUIDv7()}.tmp`;
   await Bun.write(temp, JSON.stringify(data));
-  await rename(temp, target);
+  await replaceFile(temp, target);
 }
 
 /** Its date tells when a build last used a cached file, see `removeUnusedFiles`. */
@@ -234,18 +235,18 @@ export function createDiskBuildCache(root: string, distDir: string) {
     const expanded = new Set<string>();
     const configs = new Set<string>();
     const folders = new Set<string>([root]);
-    const dirSet = new Set<string>([resolve(root).replaceAll("\\", "/")]);
-    const srcCandidate = resolve(root, "src").replaceAll("\\", "/");
+    const dirSet = new Set<string>([resolve(root)]);
+    const srcCandidate = resolve(root, "src");
     if (statSync(srcCandidate, { throwIfNoEntry: false })?.isDirectory()) dirSet.add(srcCandidate);
     for (const p of inputPaths) {
       if (virtualPaths?.has(p)) continue;
       expanded.add(p);
       folders.add(dirname(p));
       if (!p.includes("/node_modules/")) {
-        let d = dirname(p).replaceAll("\\", "/");
+        let d = dirname(p);
         dirSet.add(d);
-        const parent = dirname(d).replaceAll("\\", "/");
-        if (parent.startsWith(resolve(root).replaceAll("\\", "/"))) dirSet.add(parent);
+        const parent = dirname(d);
+        if (parent.startsWith(resolve(root))) dirSet.add(parent);
       }
     }
     for (const folder of folders) {
@@ -253,7 +254,7 @@ export function createDiskBuildCache(root: string, distDir: string) {
       if (folder.includes("/node_modules/")) continue;
       for (const path of closestFiles(folder, ["tsconfig.json", "jsconfig.json"])) addTsConfig(path, configs);
     }
-    for (const path of configs) expanded.add(path.replaceAll("\\", "/"));
+    for (const path of configs) expanded.add(path);
     const sorted = [...expanded].sort();
     const inputs: [string, string][] = [];
     for (const p of sorted) {
@@ -296,7 +297,7 @@ export function createDiskBuildCache(root: string, distDir: string) {
     for (const [key, blob] of files) {
       const rawName = (blob as { name?: unknown }).name;
       if (typeof rawName === "string") {
-        const norm = resolve(rawName).replaceAll("\\", "/");
+        const norm = resolve(rawName);
         if (verifiedInputs.has(norm)) {
           const contentHash = hash(readFileSync(norm));
           refs.push({ key, srcPath: norm, size: blob.size, contentHash });
@@ -319,7 +320,7 @@ export function createDiskBuildCache(root: string, distDir: string) {
       const existing = statSync(target, { throwIfNoEntry: false });
       if (!existing?.isFile() || existing.size !== bytes.byteLength) {
         const temp = `${target}.${Bun.randomUUIDv7()}.tmp`;
-        writes.push(Bun.write(temp, bytes).then(() => rename(temp, target)));
+        writes.push(Bun.write(temp, bytes).then(() => replaceFile(temp, target)));
       } else markUsed(target);
     }
     if (writes.length) await Promise.all(writes);

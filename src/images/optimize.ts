@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { contentCache, hash, hashContent } from "../core/cache";
 import { assetPrefix, type Files } from "../core/constants";
+import { join } from "../core/paths";
 import { fileAt } from "../core/site-files";
 
 export type ImageFormat = "webp" | "avif" | "png" | "jpeg";

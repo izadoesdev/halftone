@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve } from "../core/paths";
 
 const ENV_FILES = [".env", ".env.local", ".env.development", ".env.development.local"];
 export const ENV_FILE_RE = /(?:^|\/)\.env(?:\.(?:local|development(?:\.local)?))?$/;

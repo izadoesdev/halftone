@@ -1,11 +1,10 @@
-import { dirname, relative, resolve } from "node:path";
 import { clientLoaderFor, type ClientLoaderKind } from "../core/client-boundary";
 import { scanNonPunct } from "../core/jsx-precompile";
+import { dirname, relative, resolve } from "../core/paths";
 import { PREACT_SPECIFIER, REACT_SPECIFIER } from "../site/compat";
 
 /** Every bundle uses the runtime's own copy of these, so nobody has to hold them. */
 export const isShared = (specifier: string) => PREACT_SPECIFIER.test(specifier) || REACT_SPECIFIER.test(specifier);
-export const slash = (path: string) => path.replaceAll("\\", "/");
 
 /** What a file asks other files for: per import, the exported names it uses and what it calls them. */
 export type ModuleImports = Map<string, Map<string, string>>;
@@ -277,7 +276,7 @@ function printModule(root: string, path: string, raw: string): PrintedModule {
   const loader = clientLoaderFor(path);
   const isJsx = loader.endsWith("x");
   const transpiler = getRefreshTranspiler(loader);
-  const id = slash(relative(root, path));
+  const id = relative(root, path);
   const lowered = transpiler.transformSync(raw);
   const { exports } = transpiler.scan(raw);
   // Bun 1.4 and 1.5 declare a default-exported function with hooks twice.
@@ -349,7 +348,7 @@ export function printForPatch(root: string, path: string, raw: string): PatchedM
   const { id, printed, exports } = printModule(root, path, raw);
   const { imports, edits, defaultName = "default", fixed } = scanImports(id, printed);
   // Bun names a component by its file's path from the working directory, which isn't always the site's folder.
-  const registered = slash(relative(process.cwd(), path));
+  const registered = relative(process.cwd(), path);
   return {
     id,
     imports,
@@ -376,7 +375,7 @@ export function addImporters(modules: DevModules, metafile: Bun.BuildMetafile): 
     const importer = resolve(name);
     for (const { path } of imports) {
       const target = path.startsWith(".") ? resolve(dirname(importer), path) : resolve(path);
-      modules.get(slash(target))?.importers.add(slash(importer));
+      modules.get(target)?.importers.add(importer);
     }
   }
 }

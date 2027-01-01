@@ -1,4 +1,3 @@
-import { join, relative, resolve } from "node:path";
 import { brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 import { version } from "../../package.json";
 import { createMcpHandler, defineTool } from "../batteries/mcp";
@@ -6,6 +5,7 @@ import { scanHtml } from "../check/check";
 import { createFormChecker } from "../check/html";
 import { formatServerTiming, parseErrorLocation, showOwnFiles } from "../core/constants";
 import { fwPath } from "../core/fw-path";
+import { join, relative, resolve } from "../core/paths";
 import { openScripts } from "../render/head";
 import { getRevalidateDeferWarning } from "../render/hook-guard";
 import { filename, isValidRoutePath } from "../routing/route-match";

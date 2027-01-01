@@ -1,13 +1,20 @@
 import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { rename, rm } from "node:fs/promises";
+import { isAbsolute, relative, resolve, slash } from "./paths";
+
+/**
+ * Where a file really is after all links, or an error if there is none. It has the letters that the disk has for it, and
+ * so a check of its name holds: Windows opens a file under any case and under a short name.
+ */
+export const realPath = (path: string): string => slash(realpathSync.native(path));
 
 /** `real` is where the file is after all links, and `path` leads there from the folder. */
 export type LocalFile = { real: string; path: string };
 
 /** Bun can't follow links inside a compiled binary, and nobody can put one there. */
 export function resolveLinks(path: string): string {
-  const isEmbedded = Bun.isStandaloneExecutable && (resolve(path) + sep).startsWith(import.meta.dir + sep);
-  return isEmbedded ? resolve(path) : realpathSync(path);
+  const isEmbedded = Bun.isStandaloneExecutable && `${resolve(path)}/`.startsWith(`${slash(import.meta.dir)}/`);
+  return isEmbedded ? resolve(path) : realPath(path);
 }
 
 /**
@@ -23,8 +30,29 @@ export function findInFolder(folder: string, file: string): LocalFile | "missing
   } catch {
     // Nothing is there, so only the written path can say whether it would be in the folder.
   }
-  const path = relative(base, real).replaceAll("\\", "/");
+  const path = relative(base, real);
   if (!path || path === ".." || path.startsWith("../") || isAbsolute(path)) return "outside";
   if (!isFile) return "missing";
   return path.split("/").some((part) => part.startsWith(".")) ? "hidden" : { real, path };
 }
+
+/** Windows refuses to replace or remove what somebody reads, so this tries again for 2 s. */
+async function whenFree(act: () => Promise<void>): Promise<void> {
+  for (let wait = 1; ; wait *= 2) {
+    try {
+      return await act();
+    } catch (error) {
+      const isInUse =
+        process.platform === "win32" && /^(?:EPERM|EACCES|EBUSY)$/.test((error as Bun.SystemError).code ?? "");
+      if (!isInUse || wait > 1000) throw error;
+      await Bun.sleep(wait);
+    }
+  }
+}
+
+/** Puts a finished file or folder in its place. */
+export const replaceFile = (finished: string, target: string): Promise<void> =>
+  whenFree(() => rename(finished, target));
+
+/** Removes a file, or a folder with all that is in it, if it is there. */
+export const removePath = (path: string): Promise<void> => whenFree(() => rm(path, { recursive: true, force: true }));

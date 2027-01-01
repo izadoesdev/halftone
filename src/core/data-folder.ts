@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, slash } from "./paths";
 import { isProjectDir, realPathOf, refuseReadFolder } from "./project-folders";
 import { projectState } from "./project-state";
 
@@ -17,7 +17,7 @@ function projectFolder(): string {
   if (Bun.isStandaloneExecutable) return dirname(process.execPath);
   const built = builtSite();
   if (built) return built.folder;
-  const start = process.cwd();
+  const start = slash(process.cwd());
   for (let dir = start; ; dir = dirname(dir)) {
     if (isProjectDir(dir) || existsSync(join(dir, "package.json"))) return dir;
     if (dir === dirname(dir)) return start;
@@ -61,7 +61,7 @@ export function dataFolder(root = projectFolder()): string {
 
 /** The folders inside the project that hold such data, relative to it, wherever a link leads. A copy of the project must leave them out. */
 export function dataFoldersIn(root: string, folder = dataFolder(root)): string[] {
-  const now = relative(realPathOf(root), realPathOf(folder)).replaceAll(sep, "/");
+  const now = relative(realPathOf(root), realPathOf(folder));
   return [...new Set([".data", ...(isAbsolute(now) || /^\.\.(?:\/|$)/.test(now) ? [] : [now])])];
 }
 
@@ -139,12 +139,12 @@ export async function localFileDepCopies(root: string): Promise<string[]> {
       const spec = raw.slice(5);
       const abs = resolve(root, spec);
       const realAbs = realPathOf(abs);
-      if (realAbs !== realRoot && !realAbs.startsWith(realRoot + sep)) {
+      if (realAbs !== realRoot && !realAbs.startsWith(realRoot + "/")) {
         throw new Error(
           `docker target: local dependency "${name}" (${raw}) points outside the project root and cannot be copied into Docker build context.`,
         );
       }
-      const rel = relative(realRoot, realAbs).replaceAll("\\", "/");
+      const rel = relative(realRoot, realAbs);
       if (!rel || seen.has(rel)) continue;
       seen.add(rel);
       copies.push(`COPY ${rel} ./${rel}`);

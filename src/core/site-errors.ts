@@ -1,13 +1,14 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { trimEndSlashes } from "./slashes";
 import { showOwnFiles } from "./constants";
 import type { DevProblem, MarkedCode } from "./dev-error";
 import { PKG_ROOT } from "./fw-path";
+import { realPath } from "./local-file";
+import { basename, relative, resolve, slash } from "./paths";
 
-const PKG_ROOT_SLASH = PKG_ROOT.replaceAll("\\", "/").replace(/\/?$/, "/");
 const isFrameworkFile = (f: string) => {
-  const norm = f.replaceAll("\\", "/");
-  return norm.startsWith(`${PKG_ROOT_SLASH}src/`) || norm.startsWith(`${PKG_ROOT_SLASH}dist/`);
+  const file = slash(f);
+  return file.startsWith(`${PKG_ROOT}/src/`) || file.startsWith(`${PKG_ROOT}/dist/`);
 };
 const ENTRIES = [
   "site.tsx",
@@ -105,7 +106,7 @@ const isRegularFile = (path: string) => existsSync(path) && statSync(path).isFil
 function isProjectSource(file: string, root?: string): boolean {
   if (!root || !/\.(?:[cm]?[jt]sx?|css|mdx?)$/.test(file) || !isRegularFile(file)) return false;
   if (/[\\/]node_modules[\\/]/.test(file) || isFrameworkFile(file)) return false;
-  return realpathSync(file).startsWith(realpathSync(root) + sep);
+  return realPath(file).startsWith(realPath(root) + "/");
 }
 
 const errors = Error as unknown as { prepareStackTrace?: StackWriter };
@@ -173,17 +174,13 @@ function findPlaces(error: unknown, root?: string): Place[] {
 /** The same places as text, such as `src/prices.ts:3`. */
 export function findSourcePlaces(error: unknown, root: string): string[] {
   noteStackFrames();
-  return findPlaces(error, root).map(
-    ({ file, line = 1 }) => `${relative(realpathSync(root), realpathSync(file)).replaceAll("\\", "/")}:${line}`,
-  );
+  return findPlaces(error, root).map(({ file, line = 1 }) => `${relative(realPath(root), realPath(file))}:${line}`);
 }
 
 /** The site's files a build error names. Never for a request's error, whose message can hold text from the request. */
 function findNamedFiles(message: string, hint: Hint, root: string): Place[] {
   if (hint.file && isProjectSource(hint.file, root)) return [{ file: hint.file }];
-  const names = message.matchAll(
-    /(?:^|[\s"'(])((?:\/|src\/|routes\/|api\/)?[^\s"':]+\.(?:[cm]?[jt]sx?|css))(?::(\d+))?/g,
-  );
+  const names = message.matchAll(/(?:^|[\s"'(])((?:[A-Za-z]:)?[^\s"':]+\.(?:[cm]?[jt]sx?|css))(?::(\d+))?/g);
   return [...names]
     .map(([, name, line]) => ({ file: resolve(root, name!), line: line ? Number(line) : undefined }))
     .filter(({ file }) => isProjectSource(file, root));
@@ -194,18 +191,23 @@ function defaultEntryFile(root?: string): string | undefined {
   return ENTRIES.map((name) => resolve(root, name)).find(isRegularFile) ?? resolve(root, "site.tsx");
 }
 
-function rootPrefixes(root?: string): string[] {
-  if (!root) return [];
-  const out = new Set<string>();
-  const add = (p: string) => {
-    const n = p.replaceAll("\\", "/");
-    out.add(n.endsWith("/") ? n : n + "/");
-  };
-  add(root);
+/**
+ * Leaves the folder of the project out of a message. On Windows a path in it has "\\", or "\\\\" where it is quoted as in
+ * JSON.
+ */
+function shortenPaths(text: string, root?: string): string {
+  if (!root) return text;
+  const folders = new Set([root]);
   try {
-    add(realpathSync(root));
-  } catch {}
-  return [...out].sort((a, b) => b.length - a.length);
+    folders.add(realPath(root));
+  } catch {
+    // The folder is gone, and the message may say so.
+  }
+  const toSource = (folder: string) => folder.split("/").map(RegExp.escape).join("[\\\\/]+");
+  return [...folders]
+    .sort((a, b) => b.length - a.length)
+    .map((folder) => new RegExp(`${toSource(trimEndSlashes(folder))}[\\\\/]+([^\\s"'\`:]*)`, "g"))
+    .reduce((shorter, path) => shorter.replace(path, (_, rest: string) => slash(rest).replace(/\/{2,}/g, "/")), text);
 }
 
 function findNeedle(lines: string[], needles: (string | RegExp)[]): Omit<Place, "file"> | undefined {
@@ -258,7 +260,7 @@ function resolveHint(msg: string, root?: string, kind: "build" | "runtime" = "bu
     };
   }
   if ((match = /Could not find the entry point "([^"]+)"/.exec(msg))) {
-    const base = match[1].split("/").pop()!;
+    const base = basename(match[1]);
     return { fix: `Create "${base}" or update "style" in site.tsx.`, needles: [base, "style:"] };
   }
   if ((match = /Cannot find (?:module|package) ['"]([^'"]+)['"] (?:imported )?from ['"]?([^\s'"]+)['"]?/.exec(msg))) {
@@ -344,12 +346,11 @@ function describeProblem(item: unknown, root: string | undefined, kind: "build" 
   const marked =
     place.line && place.line > 0 ? place : kind === "build" ? findInBuild(message, hint, lines) : undefined;
 
-  const shorten = (text: string) =>
-    rootPrefixes(root).reduce((shorter, prefix) => shorter.replaceAll(prefix, ""), text);
+  const shorten = (text: string) => shortenPaths(text, root);
   const files = [...new Set([file, ...named.map((other) => other.file)])].filter((name) => name !== undefined);
   return {
     title: shorten(heading),
-    files: files.map((name) => shorten(name.replaceAll("\\", "/"))),
+    files: files.map((name) => shorten(slash(name))),
     ...(marked && marked.line! <= lines.length && { source: markCode(lines, marked) }),
     ...(hint.fix && { fix: shorten(hint.fix) }),
   };

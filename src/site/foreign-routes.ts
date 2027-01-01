@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, slash } from "../core/paths";
 
 export const SKIP_NON_ROUTE = /\.(?:test|spec|stories)\.[^./]+$|\.d\.ts$/i;
 
@@ -26,7 +26,7 @@ export function scanForeignRouteFiles(root: string): { dir: string; f: string; a
     const abs = join(root, dir);
     if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const raw of new Bun.Glob(glob).scanSync({ cwd: abs })) {
-      const f = raw.replaceAll("\\", "/");
+      const f = slash(raw);
       if (SKIP_NON_ROUTE.test(f)) continue;
       if (!f.split("/").some((s) => s[0] === "_" || s[0] === ".")) {
         found.push({ dir, f, abs: resolve(abs, f), target: suggestedRoutePath(dir, f) });

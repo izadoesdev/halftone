@@ -1,6 +1,7 @@
-import { rename, rm } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { rm } from "node:fs/promises";
 import { CONTROL_CHARS } from "../core/http-utils";
+import { replaceFile } from "../core/local-file";
+import { join, relative, resolve } from "../core/paths";
 import { parseRouteSegment } from "./route-match";
 import { formatRoutePath, type RouteTreeScan } from "./route-scan";
 import { trimEndSlashes } from "../core/slashes";
@@ -158,9 +159,7 @@ export function generateRouteChecks(outDir: string, scan?: RouteTreeScan): strin
       if (!file || !/\.tsx?$/.test(file)) return [];
       const path = JSON.stringify(formatRoutePath(node.segments, scan!.trailingSlash, kind === "route"));
       const expected = kind === "layout" ? EXPORT_TYPES[kind] : `${EXPORT_TYPES[kind]}<${path}>`;
-      const from = relative(outDir, file)
-        .replaceAll("\\", "/")
-        .replace(/\.tsx?$/, ".js");
+      const from = relative(outDir, file).replace(/\.tsx?$/, ".js");
       return `  Check<${expected}, typeof import(${JSON.stringify(from)})>,`;
     }),
   );
@@ -181,16 +180,7 @@ async function writeIfChanged(path: string, content: string): Promise<void> {
   const tempPath = `${path}.${Bun.randomUUIDv7()}.tmp`;
   try {
     await Bun.write(tempPath, content);
-    try {
-      await rename(tempPath, path);
-    } catch (err) {
-      const code = (err as { code?: string })?.code;
-      if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-        await Bun.write(path, content);
-      } else {
-        throw err;
-      }
-    }
+    await replaceFile(tempPath, path);
   } finally {
     await rm(tempPath, { force: true }).catch(() => {});
   }
