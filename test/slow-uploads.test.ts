@@ -265,7 +265,7 @@ describe.concurrent.each(["bun", "blood"])("large bodies on %s, with 48 MB of me
       uploadRaw(port, { bytes: 1000, seconds: everySecond(100, 10), path: "/ask/", head: form }),
     ]);
 
-    expect(Number(photo)).toBe(8 * MB);
+    expect(photo).toBe(String(8 * MB));
     expect(smallForm).toStartWith("HTTP/1.1 303");
     const page = await slowForm;
     expect(page).toStartWith("HTTP/1.1 503");

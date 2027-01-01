@@ -17,12 +17,15 @@ jobs:
           - label: macOS arm64
             os: macos-latest
             processes: 2
+            together: 20
           - label: macOS x64
             os: macos-15-intel
             processes: 1
+            together: 6
           - label: Windows x64
             os: windows-latest
             processes: 4
+            together: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -69,6 +72,7 @@ jobs:
       - name: Give the tests enough ports on Windows
         if: runner.os == 'Windows'
         run: netsh int ipv4 set dynamicport tcp start=32768 num=32767
-      # A browser test needs more than one core, and some tests are about seconds. The older Mac is slow.
+      # A browser test needs more than one core, and some tests are about seconds. The older Mac is slow, so
+      # fewer tests of a file run at the same time there.
       - name: Run full test suite
-        run: bun run test --parallel=${{ matrix.processes }}
+        run: bun run test --parallel=${{ matrix.processes }} --max-concurrency=${{ matrix.together }}

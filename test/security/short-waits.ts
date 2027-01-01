@@ -5,7 +5,12 @@
  */
 const CHANGES: [file: RegExp, ...changes: [from: string, to: string][]][] = [
   [/[\\/]src[\\/]core[\\/]constants\.ts$/, ["IDLE_SECONDS = 60;", "IDLE_SECONDS = 14;"]],
-  [/[\\/]src[\\/]core[\\/]http-body\.ts$/, ["BYTES_TO_STAY_OPEN = 60 * 1024;", "BYTES_TO_STAY_OPEN = 14 * 1024;"]],
+  [
+    /[\\/]src[\\/]core[\\/]http-body\.ts$/,
+    ["BYTES_TO_STAY_OPEN = 60 * 1024;", "BYTES_TO_STAY_OPEN = 14 * 1024;"],
+    // Somebody slow can look fast once more just before this is over. Two of them still have to fit into the longest wait.
+    ["SLOW_SECONDS = 5;", "SLOW_SECONDS = 3;"],
+  ],
   [
     /[\\/]src[\\/]core[\\/]body-memory\.ts$/,
     ["(processMemory() - MEMORY_OF_SERVER) / 8", "0"],
