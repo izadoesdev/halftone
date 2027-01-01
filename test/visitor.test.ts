@@ -1425,17 +1425,26 @@ const page = (path, transport) => ({ path, meta: { title: path }, render: () => 
 export default {
   realtime: rt,
   visitor: ({ url }) => { if (url.includes("/_bloodjet/rt")) return "ann"; throw new Error("The database is down"); },
-  pages: [{ path: "/", meta: { title: "Home" }, body: "home" }, page("/ws/"), page("/sse/", "sse")],
+  pages: [{ path: "/", meta: { title: "Home" }, body: "home" }, page("/ws/"), page("/sse/", "sse"), page("/late/", "sse")],
 };`,
   );
   await publish(dir);
   using site = await start(dir, 0);
   await using chrome = await launchChrome().then((it) => ({ ...it, [Symbol.asyncDispose]: it.close }));
-  for (const path of ["/ws/", "/sse/"]) {
+  for (const path of ["/ws/", "/sse/", "/late/"]) {
     using tab = await openPage(chrome, await chrome.newContext());
+    // The cookie that comes with the refusal can end the page before it hears of the refusal itself.
+    if (path === "/late/")
+      await tab.runFirst(`if (!sessionStorage.isSecond) {
+        sessionStorage.isSecond = "yes";
+        const listen = EventSource.prototype.addEventListener;
+        EventSource.prototype.addEventListener = function (type, act) {
+          if (type !== "visitor") listen.call(this, type, act);
+        };
+      }`);
     await tab.open(new URL(path, site.url).href);
     await Bun.sleep(2500);
-    expect(made.filter((it) => it === path)).toHaveLength(2);
+    expect([path, made.filter((it) => it === path).length]).toEqual([path, 2]);
   }
 }, 30_000);
 

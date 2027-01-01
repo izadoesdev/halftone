@@ -126,6 +126,8 @@ export function loadAfterRefusal(href = globalThis.location?.href): boolean {
   // nobody could tell is refused all the time.
   const isGone = documentMark() !== UNKNOWN && visitorChanged();
   const mayLoad = isGone ? mayLoadFor("bjRow", MOST_IN_A_ROW) : mayLoadFor("bjRefused");
+  // The fresh page is on its way already, for instance because the refusal brought a cookie.
+  if (shared.loadsAnew) return true;
   if (mayLoad === false) return false;
   shared.refusedAt = href;
   // Something else that this page sent is still on its way, and loading now would cut it off.
@@ -234,6 +236,8 @@ function leaveIfChanged(next?: string): void {
     : inCookie !== stayedFor &&
       mayLoadFor("bjRow", MOST_IN_A_ROW) &&
       (inCookie !== markAtStart || mayLoadFor("bjVisitor", MOST_LOADS));
+  // The cookie that ends this page may have come with a refusal that is still on its way, and the next page is refused too.
+  if (documentMark() === UNKNOWN) mayLoadFor("bjRefused");
   if (endPage(mayLoad, next ?? shared.refusedAt)) return;
   stayedFor = shared.guest = inCookie;
   showPage();
