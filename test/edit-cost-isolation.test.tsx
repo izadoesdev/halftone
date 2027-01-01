@@ -607,6 +607,7 @@ export default {
           window.fetch = (...args) => { window.__fetches.push(String(args[0])); return origFetch(...args); };
           window.WebSocket = class extends OrigWS {
             send(data) {
+              if (typeof data === "string" && data.includes('"path"')) window.__saidWhere = true;
               if (window.__dropNextPathSend && typeof data === "string" && data.includes('"path"')) {
                 window.__dropNextPathSend = false;
                 return;
@@ -618,6 +619,8 @@ export default {
       });
       await send("Page.navigate", { url: `${base}/a/` });
       await waitFor('document.querySelector("h1")?.textContent === "PageA-v0"');
+      // Until the server knows which page is open, the page fetches an edit itself.
+      await waitFor("window.__saidWhere");
       await Bun.sleep(150);
       await evalJs('window.__marker = "alive"; window.__fetches.length = 0;');
 

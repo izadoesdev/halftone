@@ -739,7 +739,7 @@ test("global middleware sees internal rewrite destination and ctx.publicUrl, mis
       const body = new ReadableStream({
         async start(ctrl) {
           ctrl.enqueue(new TextEncoder().encode("part1:"));
-          await Bun.sleep(120);
+          await Bun.sleep(1_500);
           ctrl.enqueue(new TextEncoder().encode("part2"));
           ctrl.close();
         },
@@ -747,7 +747,7 @@ test("global middleware sees internal rewrite destination and ctx.publicUrl, mis
       return new Response(body, { status: 200, headers: { "Content-Type": "text/plain" } });
     },
   });
-  const streamed = await proxyRewrite(new Request("http://site/s"), new URL("/", slowStream.url), { timeoutMs: 60 });
+  const streamed = await proxyRewrite(new Request("http://site/s"), new URL("/", slowStream.url), { timeoutMs: 1_000 });
   expect(streamed.status).toBe(200);
   expect(await streamed.text()).toBe("part1:part2");
 
