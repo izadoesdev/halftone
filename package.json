@@ -1,6 +1,6 @@
 {
   "name": "bloodjet",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Bloodjet is a web framework for Bun that ships static HTML with zero JavaScript by default.",
   "license": "MIT",
   "author": "Issa Nassar",
