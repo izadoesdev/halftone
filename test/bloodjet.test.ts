@@ -1,18 +1,23 @@
-import assert from "node:assert/strict";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { dev, publish, start } from "../src/cli";
+import { publish } from "../src/build/build";
+import { dev } from "../src/dev/server";
+import { start } from "../src/server/serve";
+import { rmSafe, skipIfNoSymlinks, scanFiles, spellingsOf } from "./_platform";
 
 let root: string;
 const write = (name: string, body: string | Blob) => Bun.write(root + "/" + name, body);
 const home = () => Bun.file(root + "/dist/index.html").text();
-const site = (body: string, pages = "") =>
-  write("site.tsx", `export default { pages: [{ path: "/", title: "Home", body: ${body} }, ${pages}] }`);
+const site = (body: string, pages = "", imports = "") =>
+  write(
+    "site.tsx",
+    `${imports}export default { pages: [{ path: "/", meta: { title: "Home" }, body: ${body} }, ${pages}] }`,
+  );
 
 beforeEach(() => {
   root = import.meta.dir + "/.site-" + Bun.randomUUIDv7();
 });
 afterEach(async () => {
-  await Bun.$`rm -rf ${root}`;
+  await rmSafe(root);
 });
 
 test("builds an escaped static page and hydrates only the pages with islands", async () => {
@@ -20,8 +25,8 @@ test("builds an escaped static page and hydrates only the pages with islands", a
   await write(
     "widget.tsx",
     `
-    import { island } from "bloodjet";
-    export default island(import.meta, ({name}) => <button>{name}</button>);
+    "use client";
+    export default ({name}) => <button>{name}</button>;
   `,
   );
   await write(
@@ -29,8 +34,8 @@ test("builds an escaped static page and hydrates only the pages with islands", a
     `
     import Widget from "./widget";
     export default { style: "style.css", layout: ({children}) => <main>{children}</main>, pages: [
-      { path: "/", title: 'A & B', body: <h1>{'<test>'}</h1> },
-      { path: "/work/a", title: 'Demo', body: <><Widget name={'"demo" & <script>'}/><Widget name="B"/></> }
+      { path: "/", meta: { title: 'A & B' }, body: <h1>{'<test>'}</h1> },
+      { path: "/work/a", meta: { title: 'Demo' }, body: <><Widget name={'"demo" & <script>'}/><Widget name="B"/></> }
     ] };
   `,
   );
@@ -38,38 +43,64 @@ test("builds an escaped static page and hydrates only the pages with islands", a
   const html = await home();
   expect(html).toContain("<title>A &amp; B</title>");
   expect(html).toContain("<main><h1>&lt;test>");
-  expect(html).not.toContain("<script");
+  expect(html).not.toContain('<script type="module"');
   const demo = await Bun.file(root + "/dist/work/a/index.html").text();
-  expect(demo.match(/<script/g)).toHaveLength(1);
-  expect(demo.match(/data-island="0"/g)).toHaveLength(2);
+  expect(demo.match(/<script type="module"/g)).toHaveLength(1);
+  expect(demo.match(/<script type="bj" data-bj-p="" data-props='/g)).toHaveLength(1);
+  expect(demo.match(/<!--\$i:0:/g)).toHaveLength(2);
   expect(demo).toContain("<button>B</button>");
   for (const [, url] of demo.matchAll(/(?:src|href)="(\/_bloodjet\/[^"]+)"/g)) {
     const bundle = await Bun.file(root + "/dist" + url).text();
     expect(bundle.length).toBeGreaterThan(0);
-    expect(bundle).not.toContain(root);
+    for (const path of spellingsOf(root)) expect(bundle).not.toContain(path);
   }
   await site("<p>Changed</p>");
   await publish(root);
   expect(await Bun.file(root + "/dist/work/a/index.html").exists()).toBe(false);
 });
 
-test("rejects invalid routes and unsafe assets without replacing the last good build", async () => {
+test("rejects invalid routes without replacing the last good build", async () => {
   await site("<p>Ready</p>");
   await publish(root);
   const original = await home();
   for (const path of ["/", "/../outside", "/a//b", "/_bloodjet/css", "/x?y"]) {
-    await site("null", `{path: "${path}", title: "Test", body: null}`);
+    await site("null", `{path: "${path}", meta: { title: "Test" }, body: null}`);
     await expect(publish(root)).rejects.toThrow(/route/);
   }
-  await write(".hidden", "private");
-  await Bun.$`ln -s ${import.meta.path} ${root + "/other.txt"}`;
-  for (const src of ["./.hidden", "./../bloodjet.test.ts", "./other.txt"]) {
-    await site(`<a download href="${src}">Download</a>`);
-    await expect(publish(root)).rejects.toThrow("inside the site");
-  }
-  await site('<img src="./photo.png" srcset="./large.png 2x" />');
-  await expect(publish(root)).rejects.toThrow("srcset");
   expect(await home()).toBe(original);
+});
+
+test("an address that can't be published stays as it is and stops no build, since data can hold any", async () => {
+  await write(".hidden.png", "private");
+  await write("photo.png", Bun.file(import.meta.dir + "/fixture.png"));
+  const badAssets = ["./.hidden.png", "./../bloodjet.test.ts"];
+  if (!skipIfNoSymlinks("bloodjet unsafe symlink asset")) {
+    await Bun.$`ln -s ${import.meta.path} ${root + "/other.png"}`;
+    badAssets.push("./other.png");
+  }
+  const picture = (src: string, more = "") => `["${src}"].map((src) => <img alt="" src={src}${more}/>)`;
+  const unknown = "/_bloodjet/photo-1a2b3c4d5e1a2b3c4d5e.png";
+  const bodies: [body: string, address: string, reason: RegExp][] = [
+    [picture("./photo.png", ' srcset="./large.png 2x"'), "./photo.png", /srcset/],
+    [picture("./photo.png"), "./photo.png", /import picture from "\.\/photo\.png"/],
+    [picture(unknown), unknown, /isn't a picture that this site/],
+  ];
+  for (const src of badAssets) bodies.push([picture(src), src, /names no picture/]);
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    for (const [body, address, reason] of bodies) {
+      await site(body);
+      await publish(root);
+      expect(await home()).toContain(`"${address}"`);
+      expect(warn.mock.lastCall?.[0]).toContain("Page /: ");
+      expect(warn.mock.lastCall?.[0]).toMatch(reason);
+      warn.mockClear();
+    }
+  } finally {
+    warn.mockRestore();
+  }
+  const published = scanFiles("dist/**/*.{png,ts,pdf}", { cwd: root });
+  expect(published).toEqual([]);
 });
 
 test("leaves a pre-existing output directory alone", async () => {
@@ -79,25 +110,30 @@ test("leaves a pre-existing output directory alone", async () => {
   expect(await home()).toBe("unrelated work");
 });
 
-test("does not discard component children or functions sent as island data", async () => {
+test("rejects functions sent as island data while supporting JSX children", async () => {
   await write(
     "widget.tsx",
-    'import { island } from "bloodjet"; export default island(import.meta, () => <div/>);',
+    '"use client"; export default ({ children }: { children?: unknown }) => <div>{children as any}</div>;',
   );
-  for (const jsx of ["<Widget onClick={()=>0}/>", "<Widget><b>child</b></Widget>"]) {
-    await write(
-      "site.tsx",
-      `import Widget from "./widget"; export default { pages:[{path:"/",title:"",body:${jsx}}] }`,
-    );
-    await expect(publish(root)).rejects.toThrow("JSON data");
-  }
+  await write(
+    "site.tsx",
+    'import Widget from "./widget"; export default { pages:[{path:"/",meta: { title: "" },body:<Widget onClick={()=>0}/>}] }',
+  );
+  await expect(publish(root)).rejects.toThrow("JSON data");
+  await write(
+    "site.tsx",
+    'import Widget from "./widget"; export default { pages:[{path:"/",meta: { title: "" },body:<Widget><b>child</b></Widget>}] }',
+  );
+  await publish(root);
+  expect(await home()).toContain("<b>child</b>");
 });
 
 test("serves the built snapshot, negotiates compression and validates caches", async () => {
   await write("photo.png", Bun.file(import.meta.dir + "/fixture.png"));
   await site(
-    '<img src="./photo.png" alt="" width={32}/>',
-    '{path:"/work", title:"Work", body:"Here"}, {path:"/404", title:"404", body:"Missing page"}',
+    '<img src={photo} alt="" width={32}/>',
+    '{path:"/work", meta: { title: "Work" }, body:"Here"}, {path:"/404", meta: { title: "404" }, body:"Missing page"}',
+    'import photo from "./photo.png";',
   );
   await publish(root);
   const html = await home();
@@ -123,9 +159,7 @@ test("serves the built snapshot, negotiates compression and validates caches", a
     const res = await get("/", { headers: { "Accept-Encoding": accept }, decompress: false });
     expect(res.headers.get("content-encoding")).toBe(expected);
     const body = expected
-      ? res.body?.pipeThrough(
-          new DecompressionStream(expected === "br" ? ("brotli" as CompressionFormat) : "gzip"),
-        )
+      ? res.body?.pipeThrough(new DecompressionStream(expected === "br" ? ("brotli" as CompressionFormat) : "gzip"))
       : res.body;
     expect(await new Response(body).text()).toBe(html);
   }
@@ -138,7 +172,7 @@ test("serves the built snapshot, negotiates compression and validates caches", a
   const moved = await get("/work?from=home", { redirect: "manual" });
   expect(moved.status).toBe(308);
   expect(moved.headers.get("location")).toBe("/work/?from=home");
-  const missing = await get("/site.tsx");
+  const missing = await get("/site.tsx", { headers: { Accept: "text/html" } });
   expect(missing.status).toBe(404);
   expect(await missing.text()).toContain("Missing page");
 });
@@ -146,16 +180,18 @@ test("serves the built snapshot, negotiates compression and validates caches", a
 test("dev reloads imported components and recovers after errors", async () => {
   await write(
     "site.tsx",
-    'import Title from "./title"; export default {pages:[{path:"/",title:"Test",body:<Title/>}]}',
+    'import Title from "./title"; export default {pages:[{path:"/",meta: { title: "Test" },body:<Title/>}]}',
   );
   await write("title.tsx", "export default () => <h1>Before</h1>");
   using server = dev(root, 0);
   expect(await (await fetch(server.url)).text()).toContain("<h1>Before</h1>");
-  await write("title.tsx", "export default () => {throw Error('Bad title')}");
+  await write("title.tsx", "export default () => {throw Error('Bad <script>title</script>')}");
   using log = spyOn(console, "error").mockImplementation(() => {});
   const broken = await fetch(server.url);
   expect(broken.status).toBe(500);
-  expect(await broken.text()).toContain("Bad title");
+  const brokenHtml = await broken.text();
+  expect(brokenHtml).toContain("Bad &lt;script&gt;title&lt;/script&gt;");
+  expect(brokenHtml).not.toContain("<script>title");
   await write("title.tsx", "export default () => <h1>After</h1>");
   expect(await (await fetch(server.url)).text()).toContain("<h1>After</h1>");
   expect(log).toHaveBeenCalledTimes(1);
@@ -169,7 +205,7 @@ test("public assets keep their URLs and GET endpoints stay out of static output"
     'export function GET(req) { return Response.json(new URL(req.url).searchParams.get("q")) }',
   );
   await write("style.css", 'body { background-image: url("/photo.webp"); }');
-  await write("site.tsx", 'export default { style:"style.css", pages:[{path:"/",title:"Test",body:null}] }');
+  await write("site.tsx", 'export default { style:"style.css", pages:[{path:"/",meta: { title: "Test" },body:null}] }');
   await publish(root);
   expect(await Bun.file(root + "/dist/api/data.ts").exists()).toBe(false);
   expect(await Bun.file(root + "/dist/.env").exists()).toBe(false);
@@ -191,19 +227,20 @@ test("renders private requests independently, reuses build assets and ships a st
     "site.tsx",
     `
     import { enhance } from "bloodjet";
+    import avatar from "./avatar.png";
     const Greeting = enhance(import.meta, ({user}) => <button>{user}</button>, "./attach.ts");
-    const view = user => <><img src="./avatar.png" width={32} fetchpriority="high"/><Greeting user={user}/></>;
+    const view = user => <><img src={avatar} width={32} fetchpriority="high"/><Greeting user={user}/></>;
     export default {
       origin: "https://example.org",
       layout: ({children}) => <main>{children}</main>,
-      pages: [
-        { path:"/", title:"Home", body: "Home" },
-        { path:"/hello", title:"Hello", body: view("Visitor"), render: async request => {
+      visitor: null, pages: [
+        { path:"/", meta: { title: "Home" }, body: "Home" },
+        { path:"/hello", meta: { title: "Hello" }, body: view("Visitor"), render: async ({ request }) => {
           const user = new URL(request.url).searchParams.get("name") ?? "Guest";
           await Bun.sleep(user === "Fast" ? 1 : 10);
           return view(user);
         }},
-        { path:"/404", title:"Missing", body:null },
+        { path:"/404", meta: { title: "Missing" }, body:null },
       ]
     }
   `,
@@ -213,8 +250,9 @@ test("renders private requests independently, reuses build assets and ships a st
   expect(fallback).toContain("Visitor");
   expect(fallback).toContain('rel="preload" as="image"');
   expect(fallback).toContain("imagesrcset=");
-  const script = fallback.match(/<script type="module" src="([^"]+)"/)![1];
-  expect(Bun.file(root + "/dist" + script).size).toBeLessThan(512);
+  const script = fallback.match(/<script type="module"[^>]* src="([^"]+)"/)![1];
+  expect(Bun.file(root + "/dist" + script).size).toBeLessThan(1024);
+  expect(await Bun.file(root + "/dist/.bloodjet").exists()).toBe(true);
   using production = await start(root, 0);
   using development = dev(root, 0);
   for (const server of [production, development]) {
@@ -227,7 +265,8 @@ test("renders private requests independently, reuses build assets and ships a st
     expect(html).toContain(script);
     expect(html).toContain('rel="canonical" href="https://example.org/hello"');
     expect(await fast.text()).toContain("<button>Fast</button>");
-    expect(await (await get("/hello/index.html")).text()).not.toContain("&lt;i>");
+    const asFile = await get("/hello/index.html");
+    expect([asFile.status, await asFile.text()]).toEqual([404, expect.not.stringContaining("<button>")]);
     expect((await get("/.bloodjet")).status).toBe(404);
     const sitemap = await (await get("/sitemap.xml")).text();
     expect(sitemap).toContain("<loc>https://example.org/hello</loc>");
@@ -239,23 +278,25 @@ test("delays the Preact runtime for visible and idle islands until their trigger
   for (const mode of ["visible", "idle"]) {
     await write(
       `${mode}.tsx`,
-      `import { island } from "bloodjet";
-      export default island(import.meta, () => <button>${mode}</button>, "${mode}");`,
+      `"use client";
+      export const hydrate = "${mode}"; export default () => <button>${mode}</button>;`,
     );
   }
   await write(
     "site.tsx",
     `import A from "./visible"; import B from "./idle";
-    export default { pages: [{ path:"/", title:"Test", body:<><A/><B/></> }] };`,
+    export default { pages: [{ path:"/", meta: { title: "Test" }, body:<><A/><B/></> }] };`,
   );
   await publish(root);
   const html = await home();
   expect(html).toContain("<button>visible</button>");
-  const url = html.match(/<script type="module" src="([^"]+)"/)![1];
+  const url = html.match(/<script type="module"[^>]* src="([^"]+)"/)![1];
   const entry = await Bun.file(root + "/dist" + url).text();
   expect(entry).toContain("IntersectionObserver");
   expect(entry).toContain("requestIdleCallback");
-  expect(entry.length).toBeLessThan(2000);
+  // The script that finds the islands, waits for the triggers and keeps what a visitor does meanwhile. Preact alone is
+  // three times this.
+  expect(entry.length).toBeLessThan(4300);
   for (const [, path] of entry.matchAll(/import\("([^"]+)"\)/g)) {
     expect(await Bun.file(root + "/dist" + path).exists()).toBe(true);
   }
@@ -270,55 +311,64 @@ test("a script over budget cannot replace the published site", async () => {
     "site.tsx",
     `import {enhance} from "bloodjet";
     const Button = enhance(import.meta, () => <button>Hide</button>, "./action.ts");
-    export default {maxClientBytes: 0, pages: [{path:"/", title:"Test",body:<Button/>}]}`,
+    export default {limits: { js: 0 }, pages: [{path:"/", meta: { title: "Test" },body:<Button/>}]}`,
   );
-  await expect(publish(root)).rejects.toThrow("maxClientBytes");
+  await expect(publish(root)).rejects.toThrow("limits.js");
   expect(await home()).toBe(original);
 });
 
-test("does not publish a public symlink to a file outside the site", async () => {
-  await site("null");
-  await write("public/ok.txt", "ok");
-  await Bun.$`ln -s ${import.meta.path} ${root + "/public/private.txt"}`;
-  await publish(root);
-  expect(await Bun.file(root + "/dist/private.txt").exists()).toBe(false);
-});
+test.skipIf(skipIfNoSymlinks("public symlink guard"))(
+  "does not publish a public symlink to a file outside the site",
+  async () => {
+    await site("null");
+    await write("public/ok.txt", "ok");
+    await Bun.$`ln -s ${import.meta.path} ${root + "/public/private.txt"}`;
+    await publish(root);
+    expect(await Bun.file(root + "/dist/ok.txt").text()).toBe("ok");
+    expect(await Bun.file(root + "/dist/private.txt").exists()).toBe(false);
+  },
+);
 
-test("the CLI reports its version and fails on unknown commands", async () => {
-  const cli = (arg: string) => Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", arg]);
+test("the CLI reports its version, suggests command typos, and rejects unknown flags", async () => {
+  const cli = (...args: string[]) => Bun.spawnSync([process.execPath, import.meta.dir + "/../src/cli.ts", ...args]);
   const version = cli("--version");
   expect(version.exitCode).toBe(0);
-  expect(version.stdout.toString().trim()).toBe(
-    (await Bun.file(import.meta.dir + "/../package.json").json()).version,
-  );
+  expect(version.stdout.toString().trim()).toBe((await Bun.file(import.meta.dir + "/../package.json").json()).version);
   expect(cli("--help").exitCode).toBe(0);
-  expect(cli("buid").exitCode).toBe(1);
+  const typo = cli("biuld");
+  expect(typo.exitCode).toBe(2);
+  const typoErr = typo.stderr.toString();
+  expect(typoErr).toContain('Did you mean "build"?');
+  expect(typoErr).not.toContain("Usage:");
+  expect(typoErr).not.toContain("Where:");
+  const badFlag = cli("build", "--bogus");
+  expect(badFlag.exitCode).toBe(2);
+  expect(badFlag.stderr.toString()).toContain("Unknown option: --bogus");
 });
 
 test("responsive preloads match escaped sizes and reuse unchanged variants across edits", async () => {
-  const { createBuildCache } = await import("../src/build");
+  const { createBuildCache } = await import("../src/build/build");
   const cache = createBuildCache();
   const build = async () => {
     using graph = new Bun.ModuleGraph();
-    const { compile } = await graph.import<typeof import("../src/build")>(
-      import.meta.dir + "/../src/build.tsx",
+    const { compile } = await graph.import<typeof import("../src/build/build")>(
+      import.meta.dir + "/../src/build/build.tsx",
     );
     return await graph.run(compile, root, { cache });
   };
   const photo = Bun.file(import.meta.dir + "/fixture.png");
   await write("photo.png", photo);
   const image =
-    '<img src="./photo.png" width={32} data-widths="8 16 32 256" sizes="(width < 600px) 16px, 64px" fetchpriority="high"/>';
-  await site(image);
+    '<img src={photo} width={32} data-widths="8 16 32 256" sizes="(width < 600px) 16px, 64px" fetchpriority="high"/>';
+  const show = (body: string) => site(body, "", 'import photo from "./photo.png";');
+  await show(image);
   const files = await build();
   const html = await files.get("/index.html")!.text();
   expect(html.match(/sizes="\(width &lt; 600px\) 16px, 64px"/g)).toHaveLength(2);
   expect(html).not.toContain("data-widths");
   const variants = html.match(/<img [^>]*srcset="([^"]+)"/)![1].split(",");
-  expect(variants.map((v) => Number(v.split(" ")[1].slice(0, -1))).sort((a, b) => a - b)).toEqual([
-    8, 16, 32, 64, 192,
-  ]);
-  await site(`<div>${image}</div>`);
+  expect(variants.map((v) => Number(v.split(" ")[1].slice(0, -1))).sort((a, b) => a - b)).toEqual([8, 16, 32, 64, 192]);
+  await show(`<div>${image}</div>`);
   const changed = await build();
   for (const variant of variants) {
     const [url, width] = variant.split(" ");
@@ -330,8 +380,15 @@ test("responsive preloads match escaped sizes and reuse unchanged variants acros
   expect(await resized.get("/index.html")!.text()).toContain('height="16"');
   expect(resized.has(variants[0].split(" ")[0])).toBe(false);
   expect(cache.images.size).toBe(1);
-  await site(image.replace("8 16 32 256", "12 -1"));
-  await assert.rejects(build, /Invalid image widths/);
+  await show(image.replace("8 16 32 256", "12 -1").replace("{32}", '"-32"').replace("sizes", 'data-quality="x" sizes'));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const shown = await (await build()).get("/index.html")!.text();
+    expect(shown).toMatch(/<img [^>]*srcset="[^"]* 12w/);
+    expect(warn.mock.lastCall?.[0]).toContain("has widths or a quality that no picture can have");
+  } finally {
+    warn.mockRestore();
+  }
 });
 
 test("builds responsive pictures once per size, repairs damaged cache entries and drops stale sizes", async () => {
@@ -344,15 +401,16 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
     "site.tsx",
     `
     import {Image} from "bloodjet";
-    const picture = <Image src="./grid.png" alt="Grid" priority width={512} sizes="(width < 600px) 100vw, 512px"/>;
-    export default { pages: [{path:"/",title:"Test", body:<>{picture}{picture}</>,render:()=>picture}] }`,
+    import grid from "./grid.png";
+    const picture = <Image src={grid} alt="Grid" priority width={512} sizes="(width < 600px) 100vw, 512px"/>;
+    export default { visitor: null, pages: [{path:"/",meta: { title: "Test" }, body:<>{picture}{picture}</>,render:()=>picture}] }`,
   );
   await publish(root);
   const html = await home();
   expect(html).toContain('<picture><source type="image/avif"');
   expect(html).toContain("></picture>");
   expect(html).not.toContain("data-avif");
-  expect(html).not.toContain("<script");
+  expect(html).not.toContain('<script type="module"');
   expect(html.match(/rel="preload"/g)).toHaveLength(1);
   const avif = html.match(/<source [^>]*srcset="([^"]+)"/)![1];
   const webp = html.match(/<img [^>]*srcset="([^"]+)"/)![1];
@@ -362,7 +420,8 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
     expect(set.split(",")).toHaveLength(2);
     for (const pair of set.split(",")) {
       const [url, w] = pair.split(" ");
-      const meta = await sharp(root + "/dist" + url).metadata();
+      // From memory: sharp keeps files open, and Windows lets nobody remove those.
+      const meta = await sharp(await Bun.file(root + "/dist" + url).bytes()).metadata();
       expect(meta.width).toBe(parseInt(w));
       expect(meta.height).toBe(meta.width / 2);
       expect(meta.mediaType).toBe(set === avif ? "image/avif" : "image/webp");
@@ -370,9 +429,10 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
   }
   using server = await start(root, 0);
   expect(await (await fetch(server.url)).text()).toContain(`srcset="${avif}"`);
-  const cached = () => [...new Bun.Glob(".bloodjet-cache/images/*").scanSync({ cwd: root })].sort();
+  const cached = () => scanFiles(".bloodjet-cache/images/*", { cwd: root }).sort();
   const entries = cached();
-  expect(entries).toHaveLength(4);
+  // Four that the page names, and two of its own size, for a page per request that names no other.
+  expect(entries).toHaveLength(6);
   const timestamps = () => entries.map((path) => Bun.file(root + "/" + path).lastModified);
   const before = timestamps();
   await publish(root);
@@ -382,7 +442,7 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
   expect(await home()).toBe(html);
   expect(timestamps()[0]).toBeGreaterThan(before[0]);
   expect(timestamps().slice(1)).toEqual(before.slice(1));
-  await site('<><img src="./grid.png" loading="lazy" alt=""/><a download href="./grid.png">Original</a></>');
+  await site('<img src={grid} loading="lazy" alt=""/>', "", 'import grid from "./grid.png";');
   await publish(root);
   const resized = await home();
   expect(resized).toContain('width="1024"');
@@ -390,7 +450,6 @@ test("builds responsive pictures once per size, repairs damaged cache entries an
   expect(resized).toContain('sizes="auto, (max-width: 1024px) 100vw, 1024px"');
   expect(resized).toContain(" 480w");
   expect(resized).toContain(" 768w");
-  expect(resized).toMatch(/<a [^>]*href="[^"]+\.png"/);
   expect(cached().some((p) => p.endsWith(".avif"))).toBe(false);
 });
 
@@ -412,7 +471,9 @@ test("keeps animation intact and uses oriented image dimensions", async () => {
     .toBuffer();
   await write("photo.jpg", new Blob([new Uint8Array(jpg)]));
   await site(
-    '<><img src="./motion.webp" width={8}/><img src="./photo.jpg" width={20}/><img src="./animated.png"/></>',
+    "<><img src={motion} width={8}/><img src={photo} width={20}/><img src={animated}/></>",
+    "",
+    'import motion from "./motion.webp"; import photo from "./photo.jpg"; import animated from "./animated.png";',
   );
   await publish(root);
   const [animated, upright, png] = [...(await home()).matchAll(/<img [^>]+>/g)].map((m) => m[0]);
@@ -428,15 +489,12 @@ test("keeps animation intact and uses oriented image dimensions", async () => {
 test("counts inline executable bytes in the budget and ignores data blocks", async () => {
   const markup = `<><script type="application/ld+json">{"{}"}</script><script type="module">{'void 0//🟢'}</script></>`;
   const build = async (n: number) => {
-    await write(
-      "site.tsx",
-      `export default {maxClientBytes:${n},pages:[{path:"/",title:"",body:${markup}}]}`,
-    );
+    await write("site.tsx", `export default {limits:{js:${n}},pages:[{path:"/",meta: { title: "" },body:${markup}}]}`);
     return publish(root);
   };
   const bytes = Buffer.byteLength("void 0//🟢");
   await build(bytes);
-  await expect(build(bytes - 1)).rejects.toThrow("maxClientBytes");
+  await expect(build(bytes - 1)).rejects.toThrow("limits.js");
 });
 
 test("one lazy island takes one deferred request and shared styles load only once", async () => {
@@ -444,24 +502,25 @@ test("one lazy island takes one deferred request and shared styles load only onc
     await write(id + ".css", "." + id + "{color:red}");
     await write(
       id + ".tsx",
-      `import {island} from "bloodjet";import "./${id}.css";
-       export default island(import.meta,()=><p class="${id}">${id}</p>,"visible");`,
+      `"use client";import "./${id}.css";
+       export const hydrate = "visible"; export default ()=><p class="${id}">${id}</p>;`,
     );
   }
   await write(
     "site.tsx",
     `import A from "./a";import B from "./b";
-    export default {pages:[{path:"/",title:"",body:<A/>},{path:"/both",title:"",body:<><A/><B/></>}]}`,
+    export default {pages:[{path:"/",meta: { title: "" },body:<A/>},{path:"/both",meta: { title: "" },body:<><A/><B/></>}]}`,
   );
   await publish(root);
   for (const path of ["", "both/"]) {
     const html = await Bun.file(root + "/dist/" + path + "index.html").text();
-    expect(html).not.toContain("modulepreload");
-    const styles = [...html.matchAll(/rel="stylesheet" href="([^"]+)"/g)];
+    expect(html.match(/rel="modulepreload"/g)).toHaveLength(1);
+    const styles = [...html.matchAll(/<style data-bloodjet-css="([^"]+)">([\s\S]*?)<\/style>/g)];
     expect(styles).toHaveLength(1);
-    const css = await Bun.file(root + "/dist" + styles[0][1]).text();
+    const css = styles[0][2];
     expect(css).toContain(".a");
-    const entry = await Bun.file(root + "/dist" + html.match(/type="module" src="([^"]+)"/)![1]).text();
+    const entryPath = html.match(/type="module"[^>]* src="([^"]+)"/)![1];
+    const entry = await Bun.file(root + "/dist" + entryPath).text();
     if (path) {
       expect(css).toContain(".b");
       expect(entry).toContain("modulepreload");
@@ -470,7 +529,8 @@ test("one lazy island takes one deferred request and shared styles load only onc
       expect(entry.match(/import\(/g)).toHaveLength(1);
       expect(entry).not.toContain("modulepreload");
       const deferred = await Bun.file(root + "/dist" + entry.match(/import\("([^"]+)"/)![1]).text();
-      expect(deferred).not.toMatch(/from\s*["']/);
+      // It may use the entry, which is there already.
+      expect([...deferred.matchAll(/from\s*["']([^"']+)/g)].filter(([, file]) => file !== entryPath)).toEqual([]);
     }
   }
 });
@@ -485,7 +545,7 @@ test("build data survives a new graph, expires and recovers without caching a fa
     const load = async () => Bun.file(import.meta.dir + "/source.json").json();
     const read = () => cacheJSON(import.meta.dir, "feed", load, (data) => data.day === day);
     const [a,b] = await Promise.all([read(),read()]);
-    export default { pages: [{path:"/", title:a.value,body:b.value}] }`,
+    export default { pages: [{path:"/", meta: { title: a.value },body:b.value}] }`,
   );
   await write("day", "1");
   await publish(root);
@@ -498,7 +558,7 @@ test("build data survives a new graph, expires and recovers without caching a fa
   await write("source.json", '{"day":2,"value":"recovered"}');
   await publish(root);
   expect(await home()).toContain("recovered");
-  const files = [...new Bun.Glob(".bloodjet-cache/data/*.json").scanSync({ cwd: root })];
+  const files = scanFiles(".bloodjet-cache/data/*.json", { cwd: root });
   expect(files).toHaveLength(1);
   await write(files[0], "broken");
   await write("source.json", '{"day":2,"value":"repaired"}');
@@ -506,10 +566,52 @@ test("build data survives a new graph, expires and recovers without caching a fa
   expect(await home()).toContain("repaired");
 });
 
-test("install source stays centralized in src/source.ts and aligned with README.md", async () => {
-  const { installSpec, ref } = await import("../src/source");
-  const readme = await Bun.file(import.meta.dir + "/../README.md").text();
-  expect(readme).toContain(`bunx ${installSpec} init my-site`);
-  expect(readme).toContain(`bun add preact@11 ${installSpec}`);
-  expect(readme).toContain(`--branch ${ref}`);
+test("public allows _headers, _redirects, and .well-known/* while keeping real dotfiles excluded", async () => {
+  await write("public/_headers", "/*\n  X-Test: 1\n");
+  await write("public/_redirects", "/old /new 301\n");
+  await write("public/.well-known/security.txt", "Contact: mailto:sec@example.com\n");
+  await write("public/.well-known/apple-app-site-association", '{"applinks":{}}');
+  await write("public/.env", "SECRET=1\n");
+  await write("public/.env.local", "SECRET=2\n");
+  await write("public/.well-known/.hidden", "nope\n");
+  await write(
+    "site.tsx",
+    `export default { pages: [{ path: "/", meta: { title: "Host" }, body: <main><h1>Ok</h1></main> }] }`,
+  );
+  await publish(root);
+  expect(await Bun.file(root + "/dist/_headers").text()).toContain("X-Test: 1");
+  expect(await Bun.file(root + "/dist/_redirects").text()).toContain("/old /new 301");
+  expect(await Bun.file(root + "/dist/.well-known/security.txt").text()).toContain("sec@example.com");
+  expect(await Bun.file(root + "/dist/.well-known/apple-app-site-association").text()).toContain("applinks");
+  expect(await Bun.file(root + "/dist/.env").exists()).toBe(false);
+  expect(await Bun.file(root + "/dist/.env.local").exists()).toBe(false);
+  expect(await Bun.file(root + "/dist/.well-known/.hidden").exists()).toBe(false);
+  using server = await start(root, 0);
+  expect((await fetch(new URL("/.well-known/security.txt", server.url))).status).toBe(200);
+  expect((await fetch(new URL("/.well-known/apple-app-site-association", server.url))).status).toBe(200);
+  expect((await fetch(new URL("/.env", server.url))).status).toBe(404);
 });
+
+test.each(["build", "check", "indexnow"])(
+  "%s takes what follows -- as a folder, whatever its name",
+  async (command) => {
+    const parent = `${import.meta.dir}/.cli-dashes-${Bun.randomUUIDv7()}`;
+    const site = `export default { origin: "https://own.example", pages: [{ path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1></main> }] };`;
+    try {
+      for (const name of ["plain", "-o"]) {
+        await Bun.write(`${parent}/${name}/site.tsx`, site);
+        const cli = (...args: string[]) =>
+          Bun.spawnSync([process.execPath, `${import.meta.dir}/../src/cli.ts`, ...args], { cwd: parent });
+        if (command === "indexnow") expect(cli("build", "--", name).exitCode).toBe(0);
+        const options = command === "indexnow" ? ["--dry-run", "--key", "0123456789abcdef"] : [];
+        const { stdout, stderr } = cli(command, "--json", ...options, "--", name);
+        expect(stdout.toString() + stderr, name).not.toMatch(/Unknown|"ok":\s*false/);
+        if (command === "build") expect(await Bun.file(`${parent}/${name}/dist/index.html`).exists(), name).toBe(true);
+        if (command === "indexnow") expect(stdout.toString()).toContain("https://own.example/");
+      }
+    } finally {
+      await rmSafe(parent);
+    }
+  },
+  30_000,
+);

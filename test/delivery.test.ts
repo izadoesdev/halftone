@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { asset, httpCache, prepare } from "../src/delivery";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { publish } from "../src/build/build";
+import { asset, httpCache, prepare } from "../src/http/delivery";
+import { start } from "../src/server/serve";
+import { rmSafe, scanFiles } from "./_platform";
 
 let root: string;
 const data = JSON.stringify({ countries: Array(240).fill("Palestine") });
@@ -8,11 +14,11 @@ const request = (accept: string, match?: string) =>
     headers: { "Accept-Encoding": accept, ...(match && { "If-None-Match": match }) },
   });
 
-beforeEach(async () => {
-  root = (await Bun.$`mktemp -d`.text()).trim();
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "bj-deliv-"));
 });
 afterEach(async () => {
-  await Bun.$`rm -rf ${root}`;
+  await rmSafe(root);
 });
 
 test("negotiates the prepared snapshot, including weighted and excluded encodings", async () => {
@@ -21,7 +27,7 @@ test("negotiates the prepared snapshot, including weighted and excluded encoding
   await prepare(root, new Map([["/world.geojson", file]]));
   const get = await asset(httpCache(root), file, { "Content-Type": file.type, "Cache-Control": "no-cache" });
   const missing = await asset(httpCache(root), file, { "Content-Type": file.type }, 404);
-  await Bun.$`rm -rf ${root}`;
+  await rmSafe(root);
   for (const [accept, expected] of [
     ["GZip, BR", "br"],
     ["br;q=0.3, gzip;q=0.8", "gzip"],
@@ -60,7 +66,7 @@ test("recovers from damaged compression files at startup and repairs them on the
   await Bun.write(file, data);
   const files = new Map([["/page.html", file]]);
   await prepare(root, files);
-  const stored = [...new Bun.Glob(".bloodjet-cache/http/*").scanSync({ cwd: root })];
+  const stored = scanFiles(".bloodjet-cache/http/*", { cwd: root });
   expect(stored).toHaveLength(2);
   for (const path of stored) await Bun.write(root + "/" + path, "corrupt");
   const get = await asset(httpCache(root), file, {});
@@ -94,7 +100,7 @@ test("failed preparation drains shared work and preserves the last cache until a
     ["/a.html", page],
     ["/b.html", page],
   ]);
-  const cached = () => [...new Bun.Glob(".bloodjet-cache/http/*").scanSync({ cwd: root })];
+  const cached = () => scanFiles(".bloodjet-cache/http/*", { cwd: root });
   await expect(prepare(root, files)).rejects.toMatchObject({ code: "ENOENT" });
   expect(cached()).toHaveLength(4);
   files.delete("/removed.css");
@@ -201,4 +207,212 @@ test("serves resumable downloads from a stable snapshot, with bodyless HEAD and 
   expect(head.status).toBe(200);
   expect(head.headers.get("content-length")).toBe("10");
   expect(await head.text()).toBe("");
+});
+
+async function buildSampleSite(dir: string) {
+  await Bun.write(
+    join(dir, "site.tsx"),
+    `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+export default {
+  origin: "https://lazy.example",
+  pages: [
+    { path: "/", meta: { title: "Home" }, body: <main><h1>Home</h1><p>${"hello world ".repeat(80)}</p></main> },
+    { path: "/range/", meta: { title: "Range" }, body: <main><h1>Range</h1><p>${"range body ".repeat(80)}</p></main> },
+    { path: "/head/", meta: { title: "Head" }, body: <main><h1>Head</h1><p>${"head body ".repeat(80)}</p></main> },
+    { path: "/inm/", meta: { title: "INM" }, body: <main><h1>INM</h1><p>${"inm body ".repeat(80)}</p></main> },
+  ],
+} satisfies Site;
+`,
+  );
+  await publish(dir, { json: true });
+}
+
+test("lazy startup coalesces 50 parallel first requests into one load with identical bodies and ETags", async () => {
+  await buildSampleSite(root);
+  // Without the cache every load compresses once, so gzip calls count the loads.
+  await rmSafe(join(root, ".bloodjet-cache"));
+  const origGzip = Bun.gzipSync;
+  let gzipCalls = 0;
+  (Bun as unknown as { gzipSync: typeof Bun.gzipSync }).gzipSync = ((...args: Parameters<typeof Bun.gzipSync>) => {
+    gzipCalls++;
+    return origGzip(...args);
+  }) as typeof Bun.gzipSync;
+  try {
+    using srv = await start(root, 0);
+    const resps = await Promise.all(
+      Array.from({ length: 50 }, () => fetch(new URL("/", srv.url), { headers: { "Accept-Encoding": "br, gzip" } })),
+    );
+    const bodies = await Promise.all(resps.map((r) => r.text()));
+    const etags = new Set(resps.map((r) => r.headers.get("etag")));
+    expect(resps.every((r) => r.status === 200)).toBe(true);
+    expect(resps.every((r) => r.headers.get("content-encoding") === "br")).toBe(true);
+    expect(etags.size).toBe(1);
+    expect(new Set(bodies).size).toBe(1);
+    expect(bodies[0]).toContain("<h1>Home</h1>");
+    expect(gzipCalls).toBe(1);
+
+    // Same coalescing check for .md pair (explicit + Accept: text/markdown in parallel)
+    gzipCalls = 0;
+    const mdResps = await Promise.all(
+      Array.from({ length: 50 }, (_, i) =>
+        i % 2 === 0
+          ? fetch(new URL("/range.md", srv.url), { headers: { "Accept-Encoding": "br, gzip" } })
+          : fetch(new URL("/range/", srv.url), {
+              headers: { Accept: "text/markdown", "Accept-Encoding": "br, gzip" },
+            }),
+      ),
+    );
+    const mdBodies = await Promise.all(mdResps.map((r) => r.text()));
+    expect(mdResps.every((r) => r.status === 200)).toBe(true);
+    expect(new Set(mdBodies).size).toBe(1);
+    expect(mdBodies[0]).toContain("# Range");
+    // Paired .md builds explicit + negotiated handlers once (2 gzipSync calls total, not 50 or 100)
+    expect(gzipCalls).toBe(2);
+  } finally {
+    (Bun as unknown as { gzipSync: typeof Bun.gzipSync }).gzipSync = origGzip;
+  }
+});
+
+test("lazy startup serves full static pages and markdown twins even if dist/ is deleted after boot", async () => {
+  await buildSampleSite(root);
+  using srv = await start(root, 0);
+  await rmSafe(join(root, "dist"));
+
+  const html = await fetch(new URL("/", srv.url), { headers: { "Accept-Encoding": "br" } });
+  expect(html.status).toBe(200);
+  expect(html.headers.get("content-encoding")).toBe("br");
+  expect(await html.text()).toContain("<h1>Home</h1>");
+
+  const md = await fetch(new URL("/range.md", srv.url));
+  expect(md.status).toBe(200);
+  expect(md.headers.get("content-type")).toContain("text/markdown");
+  expect(await md.text()).toContain("# Range");
+});
+
+test("lazy startup handles Range, HEAD, and If-None-Match as the very first request to a page", async () => {
+  await buildSampleSite(root);
+  using srv = await start(root, 0);
+
+  // Very first request to /range/ is Range (identity)
+  const rRange = await fetch(new URL("/range/", srv.url), {
+    headers: { "Accept-Encoding": "identity", Range: "bytes=0-14" },
+  });
+  expect(rRange.status).toBe(206);
+  expect(rRange.headers.get("content-range")).toMatch(/^bytes 0-14\//);
+  expect(await rRange.text()).toBe("<!doctype html>");
+
+  // Very first request to /head/ is HEAD
+  const rHead = await fetch(new URL("/head/", srv.url), {
+    method: "HEAD",
+    headers: { "Accept-Encoding": "br, gzip" },
+  });
+  expect(rHead.status).toBe(200);
+  expect(rHead.headers.get("content-encoding")).toBe("br");
+  expect(rHead.headers.get("etag")).toMatch(/^"[^"]+"$/);
+  expect(await rHead.text()).toBe("");
+
+  // Very first request to /inm/ is If-None-Match: *
+  const rInm = await fetch(new URL("/inm/", srv.url), {
+    headers: { "Accept-Encoding": "br, gzip", "If-None-Match": "*" },
+  });
+  expect(rInm.status).toBe(304);
+  expect(rInm.headers.get("etag")).toMatch(/^"[^"]+"$/);
+  expect(await rInm.text()).toBe("");
+});
+
+test("lazy startup compresses on first request when .bloodjet-cache is missing without 406 or ETag churn", async () => {
+  await buildSampleSite(root);
+  await rmSafe(join(root, ".bloodjet-cache"));
+  using srv = await start(root, 0);
+
+  // Even identity;q=0 with br succeeds immediately on the very first request
+  const r1 = await fetch(new URL("/", srv.url), {
+    headers: { "Accept-Encoding": "br, identity;q=0" },
+  });
+  expect(r1.status).toBe(200);
+  expect(r1.headers.get("content-encoding")).toBe("br");
+  expect(r1.headers.get("vary")).toContain("Accept-Encoding");
+  const etag1 = r1.headers.get("etag")!;
+  expect(etag1).toMatch(/^"[^"]+"$/);
+  expect(await r1.text()).toContain("<h1>Home</h1>");
+
+  // Second request has the exact same ETag and hits 304
+  const r2 = await fetch(new URL("/", srv.url), {
+    headers: { "Accept-Encoding": "br", "If-None-Match": etag1 },
+  });
+  expect(r2.status).toBe(304);
+  expect(r2.headers.get("etag")).toBe(etag1);
+});
+
+test("byte-limited static store evicts with compressed copies, serves Range/304 from disk, 404s missing/replaced pages, and preserves old hashed assets", async () => {
+  await Bun.write(join(root, "style.css"), `body { color: #111; } /* ${"a".repeat(12_000)} */`);
+  await Bun.write(
+    join(root, "site.tsx"),
+    `import type { Site } from ${JSON.stringify(join(import.meta.dir, "../src/index.tsx"))};
+export default {
+  origin: "https://budget.example",
+  style: "./style.css",
+  inlineStyles: false,
+  pages: [
+    { path: "/", og: false, meta: { title: "Home v1" }, body: <main><h1>Home v1</h1><p>${"home ".repeat(400)}</p></main> },
+    { path: "/p1/", og: false, meta: { title: "P1 v1" }, body: <main><h1>P1 v1</h1><p>${"page1 ".repeat(400)}</p></main> },
+    { path: "/p2/", og: false, meta: { title: "P2 v1" }, body: <main><h1>P2 v1</h1><p>${"page2 ".repeat(400)}</p></main> },
+    { path: "/p3/", og: false, meta: { title: "P3 v1" }, body: <main><h1>P3 v1</h1><p>${"page3 ".repeat(400)}</p></main> },
+  ],
+} satisfies Site;
+`,
+  );
+  await publish(root, { json: true });
+  const homeHtml = await Bun.file(join(root, "dist/index.html")).text();
+  const oldCssPath = homeHtml.match(/href="(\/_bloodjet\/[^"]+\.css)"/)![1]!;
+
+  // Small budget (~24 KiB) forces eviction once compressed variants are built across multiple pages.
+  using srv = await start(root, 0, false, { staticCacheBytes: 24_576 });
+
+  // Visit all pages + CSS so earlier entries are evicted from the byte-limited store.
+  for (const p of ["/", "/p1/", "/p2/", "/p3/", oldCssPath]) {
+    const r = await fetch(new URL(p, srv.url), { headers: { "Accept-Encoding": "br, gzip" } });
+    expect(r.status).toBe(200);
+    await r.arrayBuffer();
+  }
+
+  // Reloading an evicted page from disk supports Range (206) and If-None-Match (304).
+  const rRange = await fetch(new URL("/p1/", srv.url), {
+    headers: { "Accept-Encoding": "identity", Range: "bytes=0-14" },
+  });
+  expect(rRange.status).toBe(206);
+  expect(await rRange.text()).toBe("<!doctype html>");
+  const p1Full = await fetch(new URL("/p1/", srv.url), { headers: { "Accept-Encoding": "br" } });
+  const p1Etag = p1Full.headers.get("etag")!;
+  await p1Full.arrayBuffer();
+  // Push /p1/ back out of the 16 KiB store by reading the other pages + CSS, then check 304 on disk reload.
+  for (const p of ["/p2/", "/p3/", oldCssPath]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  const r304 = await fetch(new URL("/p1/", srv.url), {
+    headers: { "Accept-Encoding": "br", "If-None-Match": p1Etag },
+  });
+  expect(r304.status).toBe(304);
+
+  // Deleting an evicted file from dist/ answers 404, not 500.
+  for (const p of ["/p1/", "/p3/", oldCssPath]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  await rmSafe(join(root, "dist/p2/index.html"));
+  const rMissing = await fetch(new URL("/p2/", srv.url));
+  expect(rMissing.status).toBe(404);
+
+  // Replacing dist/ with a new build while the server runs:
+  // 1) An evicted hashed asset from the old build still serves 200 via prev-assets.
+  // 2) An evicted HTML page refuses to serve the new build's file (answers 404, never mixes builds).
+  for (const p of ["/p1/", "/p3/", "/"]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  await Bun.write(join(root, "style.css"), `body { color: #222; } /* ${"b".repeat(12_000)} */`);
+  await Bun.write(join(root, "site.tsx"), (await Bun.file(join(root, "site.tsx")).text()).replaceAll("v1", "v2"));
+  await publish(root, { json: true });
+
+  const oldCssRes = await fetch(new URL(oldCssPath, srv.url), { headers: { "Accept-Encoding": "br" } });
+  expect(oldCssRes.status).toBe(200);
+  expect(await oldCssRes.text()).toContain("color:#111");
+
+  // Evict /p1/ then request it — must NOT serve "P1 v2" from the new dist/.
+  for (const p of ["/p3/", "/"]) await (await fetch(new URL(p, srv.url))).arrayBuffer();
+  const mixedRes = await fetch(new URL("/p1/", srv.url));
+  expect(mixedRes.status).toBe(404);
+  expect(await mixedRes.text()).not.toContain("P1 v2");
 });

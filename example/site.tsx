@@ -1,13 +1,9 @@
-import { redirect, type Site } from "bloodjet";
-import { installSpec, ref, repo } from "../src/source";
+import { type Context, href, redirect, type Site } from "bloodjet";
+import { fail, formAction, type FormResult } from "bloodjet/forms";
+import { Form } from "bloodjet/navigation";
 import Install from "./copy";
 
-const [jet, copy] = await Promise.all([
-  Bun.file(import.meta.dir + "/jet.svg").text(),
-  Bun.file(import.meta.dir + "/copy.tsx").text(),
-]);
-
-const source = `https://github.com/${repo}/tree/${ref}`;
+const source = "https://github.com/izadoesdev/halftone/tree/parity";
 const description = "Bloodjet uses Bun to render Preact as HTML at build time or on request.";
 
 function Header() {
@@ -22,7 +18,12 @@ function Header() {
   );
 }
 
-function Home() {
+/** Runs in the build, so a server without the project's files has no need of these two. */
+async function Home() {
+  const [jet, copy] = await Promise.all([
+    Bun.file(import.meta.dir + "/jet.svg").text(),
+    Bun.file(import.meta.dir + "/copy.tsx").text(),
+  ]);
   return (
     <>
       <section class="hero">
@@ -38,9 +39,9 @@ function Home() {
         <div class="row">
           <div>
             <h2>Run Bloodjet locally</h2>
-            <p>Use Bun 1.4.5 or later. Bloodjet is not on npm yet.</p>
+            <p>Use Bun 1.5.0 or later.</p>
           </div>
-          <Install command={`bunx ${installSpec} init my-site
+          <Install command={`bunx bloodjet init my-site
 cd my-site
 bun install
 bun run dev`} />
@@ -48,7 +49,7 @@ bun run dev`} />
         <div class="row">
           <div>
             <h2>Make the copy button work</h2>
-            <p><code>enhance</code> attaches a click handler without loading Preact. Use <code>island</code> to hydrate an individual component.</p>
+            <p><code>enhance</code> attaches a click handler without loading Preact. Add <code>"use client"</code> at the top of a file to hydrate its components.</p>
             <a href={source + "/example/copy.client.ts"}>View the handler ↗</a>
           </div>
           <pre><code>{copy.trim()}</code></pre>
@@ -84,21 +85,21 @@ bun run dev`} />
 }
 
 export default {
+  visitor: null, // Nobody signs in here.
   style: "style.css",
-  description,
   prefetch: true,
   viewTransitions: true,
-  head: (
-    <>
-      <link rel="icon" type="image/svg+xml" href="/mark.svg" />
-      <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-      <link rel="preload" as="font" href="/hanken.woff2" type="font/woff2" crossOrigin="anonymous" />
-      <meta name="theme-color" content="#10090c" />
-      <meta property="og:image" content={`https://raw.githubusercontent.com/${repo}/${ref}/example/public/bloodjet.png`} />
-      <meta property="og:image:alt" content="Bloodjet · Render Preact with Bun and send JavaScript only where you need it." />
-      <meta name="twitter:card" content="summary_large_image" />
-    </>
-  ),
+  meta: {
+    title: { default: "Bloodjet · Bun web framework", template: "%s · Bloodjet" },
+    description,
+    themeColor: "#10090c",
+    icons: { icon: { url: "/mark.svg", type: "image/svg+xml" }, apple: "/apple-touch-icon.png" },
+    openGraph: {
+      siteName: "Bloodjet",
+      images: [{ url: "https://raw.githubusercontent.com/izadoesdev/halftone/parity/example/public/bloodjet.png", alt: "Bloodjet · Fast Bun web framework with zero JavaScript by default." }],
+    },
+  },
+  head: <link rel="preload" as="font" href="/hanken.woff2" type="font/woff2" crossOrigin="anonymous" />,
   layout: ({ children }) => (
     <main class="inner">
       <Header />
@@ -111,20 +112,20 @@ export default {
   pages: [
     {
       path: "/",
-      title: "Bloodjet · Bun and Preact web framework",
+      meta: { title: { absolute: "Bloodjet · Bun web framework" } },
       layout: false,
       body: <main><Home /></main>,
     },
     {
       path: "/static/",
-      title: "Static HTML · Bloodjet",
+      meta: { title: "Static HTML" },
       body: (
         <>
           <h1>Static HTML</h1>
           <p>Bun rendered this page at build time. The production page loads zero JavaScript.</p>
           <pre><code>{`{
   path: "/static/",
-  title: "Static HTML · Bloodjet",
+  meta: { title: "Static HTML" },
   body: <h1>Static HTML</h1>,
 }`}</code></pre>
         </>
@@ -132,29 +133,30 @@ export default {
     },
     {
       path: "/hello/[name]/",
-      title: "Hello · Bloodjet",
+      meta: { title: "Hello" },
       body: null,
-      render: (_, { params, result }) => ({
-        title: `Hello ${params.name} · Bloodjet`,
-        status: result ? 422 : 200,
+      render: ({ params, result }: Context<string, FormResult>) => ({
+        meta: { title: `Hello ${params.name}` },
         body: (
           <>
             <h1>Hello {params.name}</h1>
             <p>Bun rendered this page when you asked for it. The form works without JavaScript.</p>
-            <form method="post">
+            <Form>
               <label>Your name <input name="name" autocomplete="given-name" /></label>
               <button>Say hello</button>
-              {result ? <p role="alert">{String(result)}</p> : null}
-            </form>
+              {result?.errors?.name && <p role="alert">{result.errors.name[0]}</p>}
+            </Form>
           </>
         ),
       }),
-      async action(request) {
-        const name = String((await request.formData()).get("name") ?? "").trim();
-        return name ? redirect(`/hello/${encodeURIComponent(name)}/`) : "Enter your name first.";
-      },
+      action: formAction((input) => {
+        const name = String(input.name ?? "").trim();
+        // The name becomes part of the address, so "..", which would lead to another page, is no name.
+        const isName = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .'-]*$/u.test(name);
+        return isName ? redirect(href("/hello/[name]/", { name })) : fail({ name: "Enter a name, such as Ada." });
+      }),
     },
-    { path: "/404", title: "Page not found · Bloodjet", body: <h1>Page not found</h1> },
-    { path: "/500", title: "Server error · Bloodjet", body: <h1>Server error</h1> },
+    { path: "/404", meta: { title: "Page not found" }, body: <h1>Page not found</h1> },
+    { path: "/500", meta: { title: "Server error" }, body: <h1>Server error</h1> },
   ],
 } satisfies Site;

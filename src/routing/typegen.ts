@@ -1,0 +1,204 @@
+import { rm } from "node:fs/promises";
+import { CONTROL_CHARS } from "../core/http-utils";
+import { replaceFile } from "../core/local-file";
+import { join, relative, resolve } from "../core/paths";
+import { parseRouteSegment } from "./route-match";
+import { formatRoutePath, type RouteTreeScan } from "./route-scan";
+import { trimEndSlashes } from "../core/slashes";
+
+export interface RouteTypegenOptions {
+  basePath?: string;
+  trailingSlash?: boolean;
+  /** The folder of routes, to compare what each file exports with what Bloodjet reads. */
+  scan?: RouteTreeScan;
+}
+
+export type TypegenRouteInput = string | { path: string; kind?: "page" | "endpoint"; slash?: boolean };
+
+const ERROR_PAGE_RE = /^\/(?:401|403|404|500)\/?$/;
+/** The file that compares each route file's exports with what Bloodjet reads, from the site's folder. */
+export const ROUTE_CHECKS = ".bloodjet/checks.ts";
+const ENV_REFERENCE = '/// <reference path="./.bloodjet/routes.d.ts" />\n';
+
+function normalizeBasePath(basePath?: string): string {
+  if (!basePath || basePath === "/") return "";
+  if (
+    !basePath.startsWith("/") ||
+    CONTROL_CHARS.test(basePath) ||
+    basePath.split("/").some((segment) => segment === "." || segment === "..")
+  ) {
+    throw new Error(`Invalid basePath: "${basePath}"`);
+  }
+  return trimEndSlashes(basePath);
+}
+
+function normalizeRoutePath(rawPath: string, basePath: string, trailingSlash: boolean): string {
+  if (!rawPath.startsWith("/") || CONTROL_CHARS.test(rawPath)) {
+    throw new Error(`Invalid route path: "${rawPath}"`);
+  }
+  if (rawPath === "/") {
+    return basePath ? (trailingSlash ? basePath + "/" : basePath) : "/";
+  }
+  const full = basePath + trimEndSlashes(rawPath);
+  return trailingSlash ? full + "/" : full;
+}
+
+function formatRouteParamsType(path: string, forHrefInput: boolean): string {
+  const fields: string[] = [];
+  for (const segment of path.split("/").filter(Boolean)) {
+    const parsed = parseRouteSegment(segment);
+    if (!parsed || parsed.kind === "static") continue;
+    if (parsed.kind === "catchAll") {
+      fields.push(`${parsed.value}: ${forHrefInput ? "string | readonly string[]" : "string[]"}`);
+    } else if (parsed.kind === "optionalCatchAll") {
+      const opt = forHrefInput ? "?" : "";
+      const type = forHrefInput ? "string | readonly string[]" : "string[]";
+      fields.push(`${parsed.value}${opt}: ${type}`);
+    } else if (parsed.kind === "optional") {
+      fields.push(`${parsed.value}?: string`);
+    } else {
+      fields.push(`${parsed.value}: string`);
+    }
+  }
+  return fields.length ? `{ ${fields.join("; ")} }` : "Record<never, never>";
+}
+
+function expandHrefTokens(path: string, trailingSlash: boolean): string[] {
+  const parts = path.split("/").filter(Boolean);
+  if (parts.length === 0) return ['"/"'];
+  const tokens: string[] = [];
+  const walk = (index: number, acc: string[]) => {
+    if (index === parts.length) {
+      const raw = acc.length ? "/" + acc.join("/") + (trailingSlash ? "/" : "") : "/";
+      tokens.push(acc.includes("${string}") ? `\`${raw}\`` : JSON.stringify(raw));
+      return;
+    }
+    const parsed = parseRouteSegment(parts[index]);
+    if (!parsed || parsed.kind === "static") {
+      walk(index + 1, [...acc, parts[index].replace(/[`$\\]/g, "\\$&")]);
+      return;
+    }
+    if (parsed.kind === "optional" || parsed.kind === "optionalCatchAll") {
+      walk(index + 1, acc);
+    }
+    walk(index + 1, [...acc, "${string}"]);
+  };
+  walk(0, []);
+  return tokens;
+}
+
+export function generateRouteTypes(entries: readonly TypegenRouteInput[], options?: RouteTypegenOptions): string {
+  const basePath = normalizeBasePath(options?.basePath);
+  const pageSlash = options?.trailingSlash ?? true;
+  const routeTrailing = new Map<string, boolean>();
+  for (const item of entries) {
+    const raw = typeof item === "string" ? item : item.path;
+    if (ERROR_PAGE_RE.test(raw)) continue;
+    const slash = typeof item === "object" ? (item.slash ?? (item.kind === "endpoint" ? false : pageSlash)) : pageSlash;
+    routeTrailing.set(normalizeRoutePath(raw, basePath, slash), slash);
+  }
+
+  const sorted = [...routeTrailing.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const paramLines = sorted.length
+    ? sorted.map((p) => `    ${JSON.stringify(p)}: ${formatRouteParamsType(p, false)};`).join("\n")
+    : "    // No routes yet.";
+  const hrefParamLines = sorted.length
+    ? sorted.map((p) => `    ${JSON.stringify(p)}: ${formatRouteParamsType(p, true)};`).join("\n")
+    : "    // No routes yet.";
+  const hrefTokens = [...new Set(sorted.flatMap((p) => expandHrefTokens(p, routeTrailing.get(p)!)))];
+  const baseHref = hrefTokens.length ? hrefTokens.map((t) => `  | ${t}`).join("\n") : "  | string";
+  const hrefType = hrefTokens.length ? "BaseHref | `${BaseHref}?${string}` | `${BaseHref}#${string}`" : "string";
+
+  return [
+    "// Auto-generated by Bloodjet. Do not edit.",
+    '/// <reference path="./checks.ts" />',
+    'import type { Context } from "bloodjet";',
+    "type BaseHref =",
+    baseHref + ";",
+    "declare global {",
+    "  interface BloodjetRouteMap {",
+    paramLines,
+    "  }",
+    "  interface BloodjetHrefParams {",
+    hrefParamLines,
+    "  }",
+    "  type RoutePath = keyof BloodjetRouteMap;",
+    "  type RouteParams<P extends RoutePath> = BloodjetRouteMap[P];",
+    "  type PageContext<",
+    "    P extends RoutePath,",
+    "    R = unknown,",
+    "    L extends Record<string, unknown> = Record<string, unknown>,",
+    "  > = Context<RouteParams<P>, R, L>;",
+    "  type RouteContext<",
+    "    P extends RoutePath,",
+    "    L extends Record<string, unknown> = Record<string, unknown>,",
+    "  > = Context<RouteParams<P>, never, L>;",
+    `  type Href = ${hrefType};`,
+    "  interface BloodjetRegistry {",
+    "    routes: BloodjetHrefParams;",
+    "    href: Href;",
+    "  }",
+    "}",
+    'declare module "*.module.css" { const s: Record<string, string>; export default s; }',
+    'declare module "*.css";',
+    "export type { BloodjetRouteMap, RoutePath, RouteParams, PageContext, RouteContext, Href };",
+    "",
+  ].join("\n");
+}
+
+const EXPORT_TYPES = { page: "PageExports", layout: "LayoutExports", route: "EndpointExports" } as const;
+
+/**
+ * One line for each route file, which only type-checks when its exports are what Bloodjet reads. It is no `.d.ts` file,
+ * because `skipLibCheck` hides the errors in those.
+ */
+export function generateRouteChecks(outDir: string, scan?: RouteTreeScan): string {
+  const lines = (scan?.allNodes ?? []).flatMap((node) =>
+    (["page", "layout", "route"] as const).flatMap((kind) => {
+      const file = node.files[kind];
+      if (!file || !/\.tsx?$/.test(file)) return [];
+      const path = JSON.stringify(formatRoutePath(node.segments, scan!.trailingSlash, kind === "route"));
+      const expected = kind === "layout" ? EXPORT_TYPES[kind] : `${EXPORT_TYPES[kind]}<${path}>`;
+      const from = relative(outDir, file).replace(/\.tsx?$/, ".js");
+      return `  Check<${expected}, typeof import(${JSON.stringify(from)})>,`;
+    }),
+  );
+  return [
+    "// Auto-generated by Bloodjet. Do not edit.",
+    `import type { ${Object.values(EXPORT_TYPES).join(", ")} } from "bloodjet";`,
+    "type Check<Expected, Exports extends Expected> = Exports;",
+    "export type Checks = [",
+    ...lines.sort(),
+    "];",
+    "",
+  ].join("\n");
+}
+
+async function writeIfChanged(path: string, content: string): Promise<void> {
+  const file = Bun.file(path);
+  if ((await file.exists()) && (await file.text()) === content) return;
+  const tempPath = `${path}.${Bun.randomUUIDv7()}.tmp`;
+  try {
+    await Bun.write(tempPath, content);
+    await replaceFile(tempPath, path);
+  } finally {
+    await rm(tempPath, { force: true }).catch(() => {});
+  }
+}
+
+export async function writeRouteTypes(
+  root: string,
+  entries: readonly TypegenRouteInput[],
+  options?: RouteTypegenOptions,
+): Promise<string> {
+  const absRoot = resolve(root);
+  const outDir = join(absRoot, ".bloodjet");
+  const outPath = join(outDir, "routes.d.ts");
+  await writeIfChanged(join(absRoot, ROUTE_CHECKS), generateRouteChecks(outDir, options?.scan));
+  await writeIfChanged(outPath, generateRouteTypes(entries, options));
+  const envPath = join(absRoot, "bloodjet-env.d.ts");
+  if (!(await Bun.file(envPath).exists())) {
+    await Bun.write(envPath, ENV_REFERENCE);
+  }
+  return outPath;
+}

@@ -1,0 +1,21 @@
+{
+  "name": "bloodjet-example-sign-in",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bloodjet dev .",
+    "build": "bloodjet build .",
+    "start": "bloodjet start .",
+    "check": "bloodjet check ."
+  },
+  "dependencies": {
+    "better-auth": "1.7.32",
+    "bloodjet": "file:../..",
+    "preact": "^11.3.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "pg": "8.23.1",
+    "@types/pg": "^8.15.0"
+  }
+}

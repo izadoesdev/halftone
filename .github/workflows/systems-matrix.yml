@@ -1,0 +1,78 @@
+name: Systems Matrix (macOS & Windows)
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  systems:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS arm64
+            os: macos-latest
+            processes: 2
+            together: 20
+          - label: macOS x64
+            os: macos-15-intel
+            processes: 1
+            together: 6
+          - label: Windows x64
+            os: windows-latest
+            processes: 4
+            together: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
+      - name: Cache Redis binary on macOS
+        if: runner.os == 'macOS'
+        id: redis-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.local/redis-bin
+          key: redis-7.4.2-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Redis on macOS
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/redis-bin"
+          if [ ! -x "$HOME/.local/redis-bin/redis-server" ]; then
+            TMP="$(mktemp -d)"
+            curl -fsSL https://download.redis.io/releases/redis-7.4.2.tar.gz -o "$TMP/redis.tar.gz"
+            echo "4ddebbf09061cbb589011786febdb34f29767dd7f89dbe712d2b68e808af6a1f  $TMP/redis.tar.gz" | shasum -a 256 --check
+            tar -xzf "$TMP/redis.tar.gz" -C "$TMP"
+            make -C "$TMP/redis-7.4.2/src" -j"$(sysctl -n hw.ncpu)" MALLOC=libc BUILD_TLS=no redis-server >/dev/null
+            cp "$TMP/redis-7.4.2/src/redis-server" "$HOME/.local/redis-bin/redis-server"
+            rm -rf "$TMP"
+          fi
+          echo "$HOME/.local/redis-bin" >> "$GITHUB_PATH"
+          "$HOME/.local/redis-bin/redis-server" --version
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        run: bun check
+      - name: Build package dist/
+        run: bun run build:pkg
+      - name: Build example
+        run: bun src/cli.ts build example
+      - name: End-to-end smoke (init, dev + edit, build, start static/live/api, clean stop)
+        run: bun scripts/smoke-e2e.ts
+      # A closed connection keeps its port for 30 seconds on macOS, and the tests open more than the 16,000 it has.
+      - name: Give the tests enough ports on macOS
+        if: runner.os == 'macOS'
+        run: sudo sysctl -w net.inet.ip.portrange.first=10000 net.inet.ip.portrange.hifirst=10000 net.inet.tcp.msl=1000
+      # Windows keeps one for 2 minutes, and has as few.
+      - name: Give the tests enough ports on Windows
+        if: runner.os == 'Windows'
+        run: netsh int ipv4 set dynamicport tcp start=32768 num=32767
+      # A browser test needs more than one core, and some tests are about seconds. The older Mac is slow, so
+      # fewer tests of a file run at the same time there.
+      - name: Run full test suite
+        run: bun run test --parallel=${{ matrix.processes }} --max-concurrency=${{ matrix.together }}

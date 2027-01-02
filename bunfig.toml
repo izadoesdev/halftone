@@ -1,0 +1,2 @@
+[test]
+preload = ["./test/_every-test-runs.ts"]

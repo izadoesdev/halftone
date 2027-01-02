@@ -1,6 +1,7 @@
 Package {
   name: "bloodjet_static"
   entry: "bloodjet_static.main"
+  ffi: Ffi { symbols: ["getpeername", "setsockopt"] }
   deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
   grants: [
     Grant { via: ["http", "schedule"], caps: [.Clock] }
